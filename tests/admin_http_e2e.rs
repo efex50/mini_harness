@@ -208,6 +208,7 @@ async fn connect_worker(
             max_tasks: 1,
             max_inflight: 4,
             control: false,
+            exec_stream: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();

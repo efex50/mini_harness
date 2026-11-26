@@ -15,11 +15,13 @@ use crate::acp::types::SessionModels;
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
 use crate::fleet::proto::{
     CancelTaskParams, ControlAction, ControlParams, ERR_DENIED, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, FLEET_PROTO_VERSION, FleetTicket, RunTaskParams,
-    ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, backoff_delay,
-    event_to_json, random_hex, read_line_capped, validate_worker_id,
+    ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES,
+    EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams, FLEET_PROTO_VERSION, FleetTicket,
+    RunTaskParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello,
+    b64_encode, backoff_delay, event_to_json, random_hex, read_line_capped, validate_worker_id,
 };
 use crate::rpc::{IncomingRequest, RpcClient};
+use crate::tools::shell::{ShellArgs, ShellChunk, run_shell_streaming};
 use crate::tools::{HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard};
 
 #[derive(Debug, Clone)]
@@ -106,6 +108,8 @@ struct WorkerRuntime {
     draining: Arc<AtomicBool>,
     inflight_sem: Arc<Semaphore>,
     active_tasks: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    /// Running `fleet/exec_stream` commands by exec id (cancel senders).
+    active_execs: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     tasks_finished: Arc<Notify>,
     /// `Some(code)` once a remote `shutdown`/`restart` asks the daemon to exit with `code`.
     exit_tx: watch::Sender<Option<i32>>,
@@ -147,6 +151,7 @@ impl WorkerRuntime {
             draining: Arc::new(AtomicBool::new(false)),
             inflight_sem: Arc::new(Semaphore::new(max_inflight)),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            active_execs: Arc::new(Mutex::new(HashMap::new())),
             tasks_finished: Arc::new(Notify::new()),
             exit_tx: watch::channel(None).0,
         })
@@ -174,6 +179,12 @@ impl WorkerRuntime {
             }
             "fleet/cancel" => {
                 self.handle_cancel_task(req).await;
+            }
+            "fleet/exec_stream" => {
+                self.handle_exec_stream(req).await;
+            }
+            "fleet/exec_cancel" => {
+                self.handle_exec_cancel(req).await;
             }
             other => {
                 let _ = req
@@ -296,6 +307,173 @@ impl WorkerRuntime {
         }
     }
 
+    /// `fleet/exec_stream`: same gates as `harness/tool_call {name: "shell"}` (draining, inflight
+    /// capacity, tool allowlist, non-interactive permission policy, workspace guard + sandbox),
+    /// but output is streamed as `fleet/exec_out` notifications while the command runs.
+    async fn handle_exec_stream(&self, req: IncomingRequest) {
+        if self.draining.load(Ordering::SeqCst) {
+            let _ = req
+                .responder
+                .err(ERR_WORKER_BUSY, "worker is draining")
+                .await;
+            return;
+        }
+        let Ok(_permit) = self.inflight_sem.clone().try_acquire_owned() else {
+            let _ = req
+                .responder
+                .err(ERR_WORKER_BUSY, "worker inflight capacity reached")
+                .await;
+            return;
+        };
+        let params: ExecStreamParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if params.exec_id.trim().is_empty() || params.exec_id.len() > 128 {
+            let _ = req
+                .responder
+                .err(ERR_INVALID_PARAMS, "exec_id must be 1..=128 bytes")
+                .await;
+            return;
+        }
+        if let Some(ref allowed) = self.cfg.allow_tools
+            && !allowed.iter().any(|a| a == "shell")
+        {
+            let _ = req
+                .responder
+                .err(ERR_DENIED, "tool 'shell' is disabled on this worker")
+                .await;
+            return;
+        }
+        // The worker's direct handler is non-interactive: only `auto-all` may run shell.
+        if self.cfg.permission != PermissionMode::AutoAll {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "permission denied for shell in non-interactive mode",
+                )
+                .await;
+            return;
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut execs = self.active_execs.lock().await;
+            if execs.contains_key(&params.exec_id) {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("duplicate exec_id `{}`", params.exec_id),
+                    )
+                    .await;
+                return;
+            }
+            execs.insert(params.exec_id.clone(), cancel_tx);
+        }
+
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<ShellChunk>(64);
+        let fwd_rpc = self.rpc.clone();
+        let fwd_id = params.exec_id.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(chunk) = chunk_rx.recv().await {
+                let payload = match chunk {
+                    ShellChunk::Data(stream, data) => json!({
+                        "exec_id": fwd_id,
+                        "stream": stream.as_str(),
+                        "b64": b64_encode(&data),
+                    }),
+                    ShellChunk::Gap(n) => json!({ "exec_id": fwd_id, "gap": n }),
+                };
+                if fwd_rpc.notify("fleet/exec_out", payload).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let max_bytes = params
+            .max_bytes
+            .unwrap_or(EXEC_DEFAULT_MAX_BYTES)
+            .min(EXEC_HARD_MAX_BYTES);
+        let timeout_ms = params.timeout_ms.unwrap_or(30_000);
+        let res = run_shell_streaming(
+            &self.guard,
+            ShellArgs {
+                command: params.command,
+                cwd: params.cwd,
+                timeout_ms: Some(timeout_ms),
+                max_output: None,
+                sandbox: None,
+            },
+            chunk_tx,
+            cancel_rx,
+            EXEC_CHUNK_BYTES,
+            max_bytes,
+        )
+        .await;
+        // All output notifications are written before the reply.
+        let _ = tokio::time::timeout(Duration::from_secs(10), forwarder).await;
+        self.active_execs.lock().await.remove(&params.exec_id);
+
+        match res {
+            Ok(exit) => {
+                let status = if exit.cancelled {
+                    "cancelled"
+                } else if exit.timed_out {
+                    "timeout"
+                } else if exit.exit_code == Some(0) {
+                    "ok"
+                } else {
+                    "failed"
+                };
+                let _ = req
+                    .responder
+                    .ok(json!({
+                        "exec_id": params.exec_id,
+                        "status": status,
+                        "exitCode": exit.exit_code,
+                        "summary": exit.summary,
+                        "duration_ms": exit.duration_ms,
+                        "sandbox": exit.sandbox,
+                        "total_bytes": exit.total_bytes,
+                        "dropped_bytes": exit.dropped_bytes,
+                    }))
+                    .await;
+            }
+            Err(err) => {
+                let _ = req.responder.err(-32000, format!("{err:#}")).await;
+            }
+        }
+    }
+
+    async fn handle_exec_cancel(&self, req: IncomingRequest) {
+        let params: ExecCancelParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let found = match self.active_execs.lock().await.get(&params.exec_id) {
+            Some(tx) => {
+                let _ = tx.send(true);
+                true
+            }
+            None => false,
+        };
+        let _ = req.responder.ok(json!({ "cancelled": found })).await;
+    }
+
     async fn handle_run_task(self: &Arc<Self>, req: IncomingRequest) {
         if self.draining.load(Ordering::SeqCst) || !self.cfg.allow_prompt {
             let _ = req
@@ -380,10 +558,11 @@ impl WorkerRuntime {
 
     async fn cancel_all_and_drain(&self, grace: Duration) {
         self.draining.store(true, Ordering::SeqCst);
-        let senders: Vec<watch::Sender<bool>> = {
+        let mut senders: Vec<watch::Sender<bool>> = {
             let guard = self.active_tasks.lock().await;
             guard.values().cloned().collect()
         };
+        senders.extend(self.active_execs.lock().await.values().cloned());
         for tx in senders {
             let _ = tx.send(true);
         }
@@ -710,6 +889,7 @@ async fn run_worker_connection(
             max_tasks: cfg.max_tasks,
             max_inflight: cfg.max_inflight,
             control: cfg.allow_remote_control,
+            exec_stream: true,
         },
     };
     let mut hello_line = serde_json::to_string(&hello)?;
@@ -879,6 +1059,108 @@ mod tests {
             }
         });
         (peer_rpc, loop_task, rt_out)
+    }
+
+    #[tokio::test]
+    async fn exec_stream_streams_output_and_enforces_permission_and_allowlist() {
+        use crate::fleet::proto::b64_decode;
+        let dir = tempfile::tempdir().unwrap();
+
+        let spawn = |cfg: WorkerConfig| {
+            let guard = WorkspaceGuard::new(cfg.cwd.clone(), false).unwrap();
+            let (worker_stream, peer_stream) = tokio::io::duplex(256 * 1024);
+            let (w_read, w_write) = tokio::io::split(worker_stream);
+            let (p_read, p_write) = tokio::io::split(peer_stream);
+            let (worker_rpc, mut worker_req_rx, _wn) =
+                RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+            let (peer_rpc, _pr, peer_notif_rx) =
+                RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+            let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+            tokio::spawn(async move {
+                while let Some(req) = worker_req_rx.recv().await {
+                    let r = Arc::clone(&rt);
+                    tokio::spawn(async move { r.handle_request(req).await });
+                }
+            });
+            (peer_rpc, peer_notif_rx, _pr, _wn)
+        };
+
+        // auto-read worker refuses exec_stream like it refuses the shell tool.
+        let (peer, _n, _a, _b) = spawn(test_worker_config(
+            dir.path().to_path_buf(),
+            PermissionMode::AutoRead,
+        ));
+        let err = peer
+            .request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e1", "command": "echo hi" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("permission denied"), "{err:#}");
+
+        // allow_tools without shell refuses too.
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+        cfg.allow_tools = Some(vec!["read".to_string()]);
+        let (peer, _n, _a, _b) = spawn(cfg);
+        let err = peer
+            .request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e1", "command": "echo hi" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("disabled"), "{err:#}");
+
+        // auto-all streams chunks before the reply.
+        let (peer, mut notifs, _a, _b) = spawn(test_worker_config(
+            dir.path().to_path_buf(),
+            PermissionMode::AutoAll,
+        ));
+        let res = peer
+            .request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e2", "command": "echo out; echo err >&2; exit 4" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "failed");
+        assert_eq!(res["exitCode"], 4);
+        let mut out = String::new();
+        let mut err = String::new();
+        while let Ok(n) = notifs.try_recv() {
+            assert_eq!(n.method, "fleet/exec_out");
+            assert_eq!(n.params["exec_id"], "e2");
+            let data = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+            match n.params["stream"].as_str().unwrap() {
+                "stdout" => out.push_str(&String::from_utf8_lossy(&data)),
+                _ => err.push_str(&String::from_utf8_lossy(&data)),
+            }
+        }
+        assert_eq!(out, "out\n");
+        assert_eq!(err, "err\n");
+
+        // exec_cancel stops a long command.
+        let p2 = peer.clone();
+        let run = tokio::spawn(async move {
+            p2.request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e3", "command": "sleep 20", "timeout_ms": 30000 }),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let c = peer
+            .request("fleet/exec_cancel", json!({ "exec_id": "e3" }))
+            .await
+            .unwrap();
+        assert_eq!(c["cancelled"], true);
+        let res = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["status"], "cancelled");
     }
 
     #[tokio::test]

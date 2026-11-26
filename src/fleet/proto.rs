@@ -78,6 +78,9 @@ pub struct WorkerCaps {
     /// Worker accepts `worker/control` (drain/undrain/shutdown/restart). Old workers omit it.
     #[serde(default)]
     pub control: bool,
+    /// Worker supports `fleet/exec_stream` (chunked exec output via `fleet/exec_out`).
+    #[serde(default)]
+    pub exec_stream: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +245,94 @@ pub struct RunTaskParams {
     pub show_thoughts: bool,
     #[serde(default)]
     pub advisor: Option<AdvisorPolicy>,
+}
+
+/// Server -> worker `fleet/exec_stream` request: run `command` in the shell sandbox and stream
+/// its output as `fleet/exec_out` notifications. The reply carries the exit status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecStreamParams {
+    pub exec_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Total output bytes the worker forwards before it stops sending (rest is counted only).
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+}
+
+/// Server -> worker `fleet/exec_cancel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecCancelParams {
+    pub exec_id: String,
+}
+
+/// Maximum bytes per `fleet/exec_out` chunk (before base64).
+pub const EXEC_CHUNK_BYTES: usize = 16 * 1024;
+/// Default / hard cap of streamed exec output per command.
+pub const EXEC_DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub const EXEC_HARD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard (padded) base64 encoding.
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Standard base64 decoding (padding optional, no whitespace). `None` on invalid input.
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let bytes = s.trim_end_matches('=').as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= val(c)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Remote lifecycle action for `worker/control`.
@@ -869,5 +960,31 @@ mod tests {
         assert_eq!(adv.model.as_deref(), Some("opus"));
         assert_eq!(adv.reasoning.as_deref(), Some("high"));
         assert_eq!(adv.effective_max_calls(), 2);
+    }
+
+    #[test]
+    fn base64_roundtrip_and_rejects_garbage() {
+        for len in 0..70usize {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let enc = b64_encode(&data);
+            assert_eq!(
+                b64_decode(&enc).as_deref(),
+                Some(data.as_slice()),
+                "len {len}"
+            );
+        }
+        assert_eq!(b64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(b64_encode(b"fo"), "Zm8=");
+        assert!(b64_decode("Zm9v!").is_none());
+        assert!(b64_decode("Z").is_none());
+    }
+
+    #[test]
+    fn old_worker_caps_default_exec_stream_false() {
+        let caps: WorkerCaps = serde_json::from_value(serde_json::json!({
+            "tools": [], "prompt": true, "max_tasks": 1, "max_inflight": 1
+        }))
+        .unwrap();
+        assert!(!caps.exec_stream && !caps.control);
     }
 }
