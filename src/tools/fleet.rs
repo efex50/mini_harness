@@ -1,0 +1,332 @@
+use anyhow::{Context, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::fleet::ctl::{
+    FleetClientTarget, FleetListSnapshot, call_fleet_exec, call_fleet_prompt, call_fleet_tool,
+    fetch_fleet_list, normalize_fleet_server_addr, tls_options_from_env,
+};
+use crate::tools::RemoteSubagentTarget;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FleetToolArgs {
+    #[serde(default)]
+    pub action: String,
+    pub selector: Option<String>,
+    pub command: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_args: Option<Value>,
+    pub prompt: Option<String>,
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub cwd: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub parallel: Option<usize>,
+    pub server: Option<String>,
+    #[serde(default)]
+    pub advisor: Option<bool>,
+    #[serde(default)]
+    pub advisor_backend: Option<String>,
+    #[serde(default)]
+    pub advisor_model: Option<String>,
+    #[serde(default)]
+    pub advisor_max_calls: Option<usize>,
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolves a [`FleetClientTarget`] using explicit server, env vars, and remote session hints.
+pub fn resolve_fleet_target(
+    explicit_server: Option<&str>,
+    remote_hint: Option<&RemoteSubagentTarget>,
+) -> FleetClientTarget {
+    let raw_server = explicit_server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| env_nonempty("MINI_HARNESS_SERVER"))
+        .or_else(|| {
+            remote_hint
+                .map(|r| r.server_addr.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "127.0.0.1:7878".to_string());
+
+    let token = env_nonempty("MINI_HARNESS_CTL_TOKEN")
+        .or_else(|| {
+            remote_hint
+                .and_then(|r| r.token.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .or_else(|| env_nonempty("MINI_HARNESS_TOKEN"));
+
+    let tls = tls_options_from_env().or_else(|| remote_hint.and_then(|r| r.tls.clone()));
+
+    FleetClientTarget {
+        server: normalize_fleet_server_addr(&raw_server),
+        token,
+        tls,
+    }
+}
+
+fn require_nonempty<'a>(
+    opt: Option<&'a str>,
+    field: &str,
+    action: &str,
+) -> anyhow::Result<&'a str> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("fleet action '{action}' requires non-empty '{field}'"))
+}
+
+fn format_fleet_list_snapshot(snap: &FleetListSnapshot, selector: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    if snap.workers.is_empty() {
+        if selector.is_some() {
+            lines.push("No workers matched.".to_string());
+        } else {
+            lines.push("No workers connected.".to_string());
+        }
+    } else {
+        let headers = [
+            "ID", "OS/ARCH", "TAGS", "PERM", "CWD", "RTT", "STATUS", "TASKS",
+        ];
+        let rows: Vec<[String; 8]> = snap
+            .workers
+            .iter()
+            .map(|w| {
+                let tags = if w.tags.is_empty() {
+                    "-".to_string()
+                } else {
+                    w.tags.join(",")
+                };
+                let rtt = w
+                    .rtt_ms
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "-".to_string());
+                [
+                    w.id.clone(),
+                    format!("{}/{}", w.os, w.arch),
+                    tags,
+                    w.permission.clone(),
+                    w.cwd.clone(),
+                    rtt,
+                    w.status.clone(),
+                    format!("{}/{}", w.active_tasks, w.inflight),
+                ]
+            })
+            .collect();
+
+        let mut widths = [0usize; 8];
+        for (i, h) in headers.iter().enumerate() {
+            widths[i] = h.len();
+        }
+        for row in &rows {
+            for (i, cell) in row.iter().enumerate() {
+                widths[i] = widths[i].max(cell.len());
+            }
+        }
+
+        lines.push(format_table_row(&headers, &widths));
+        for row in &rows {
+            let refs: [&str; 8] = std::array::from_fn(|i| row[i].as_str());
+            lines.push(format_table_row(&refs, &widths));
+        }
+    }
+
+    lines.push(format!("ACP: {}/{}", snap.acp_active, snap.acp_max));
+    lines.join("\n")
+}
+
+fn format_table_row(cols: &[&str; 8], widths: &[usize; 8]) -> String {
+    let mut line = String::new();
+    for (i, (col, width)) in cols.iter().zip(widths.iter()).enumerate() {
+        if i > 0 {
+            line.push_str("  ");
+        }
+        if i == cols.len() - 1 {
+            line.push_str(col);
+        } else {
+            line.push_str(&format!("{col:<width$}"));
+        }
+    }
+    line
+}
+
+/// Executes the `fleet` MCP tool (`list`, `exec`, `tool`, `prompt`) against a fleet server.
+pub async fn run_fleet_tool_mcp(
+    args: FleetToolArgs,
+    remote_hint: Option<&RemoteSubagentTarget>,
+) -> anyhow::Result<String> {
+    let action = {
+        let trimmed = args.action.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            "list".to_string()
+        } else {
+            trimmed
+        }
+    };
+
+    let target = resolve_fleet_target(args.server.as_deref(), remote_hint);
+
+    match action.as_str() {
+        "list" => {
+            let selector = args
+                .selector
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let snap = fetch_fleet_list(&target, selector).await?;
+            Ok(format_fleet_list_snapshot(&snap, selector))
+        }
+        "exec" => {
+            let selector = require_nonempty(args.selector.as_deref(), "selector", "exec")?;
+            let command = require_nonempty(args.command.as_deref(), "command", "exec")?;
+            let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+            let parallel = args.parallel.unwrap_or(64).clamp(1, 128);
+            let cwd = args.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let (text, _any_failed) =
+                call_fleet_exec(&target, selector, command, cwd, timeout_ms, parallel).await?;
+            Ok(text)
+        }
+        "tool" => {
+            let selector = require_nonempty(args.selector.as_deref(), "selector", "tool")?;
+            let tool_name = require_nonempty(args.tool_name.as_deref(), "tool_name", "tool")?;
+            let tool_args = args.tool_args.unwrap_or_else(|| json!({}));
+            let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+            let parallel = args.parallel.unwrap_or(64).clamp(1, 128);
+            let (text, _any_failed) = call_fleet_tool(
+                &target, selector, tool_name, tool_args, timeout_ms, parallel,
+            )
+            .await?;
+            Ok(text)
+        }
+        "prompt" => {
+            let selector = require_nonempty(args.selector.as_deref(), "selector", "prompt")?;
+            let prompt = require_nonempty(args.prompt.as_deref(), "prompt", "prompt")?;
+            let timeout_secs = args
+                .timeout_ms
+                .map(|ms| ms.div_ceil(1000).max(1))
+                .unwrap_or(1800);
+            let advisor = super::subagent::build_advisor_policy_from_opts(
+                args.advisor,
+                args.advisor_backend.as_deref(),
+                args.advisor_model.as_deref(),
+                args.advisor_max_calls,
+                args.backend.as_deref(),
+            );
+            call_fleet_prompt(
+                &target,
+                selector,
+                prompt,
+                args.backend.as_deref(),
+                args.model.as_deref(),
+                args.reasoning.as_deref(),
+                timeout_secs,
+                30,
+                advisor,
+            )
+            .await
+        }
+        _ => bail!("unknown fleet action '{action}'; expected 'list', 'exec', 'tool', or 'prompt'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::WorkerView;
+
+    #[test]
+    fn format_fleet_list_snapshot_renders_workers_and_acp() {
+        let snap = FleetListSnapshot {
+            workers: vec![WorkerView {
+                id: "w1".to_string(),
+                hostname: "host1".to_string(),
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                version: "0.1.0".to_string(),
+                cwd: "/repo".to_string(),
+                tags: vec!["gpu".to_string()],
+                permission: "auto-read".to_string(),
+                allow_outside_workspace: false,
+                prompt: true,
+                peer: "127.0.0.1:4000".to_string(),
+                connected_secs: 42,
+                rtt_ms: Some(3),
+                status: "online".to_string(),
+                active_tasks: 0,
+                inflight: 0,
+                token_id: None,
+                token_name: None,
+            }],
+            acp_active: 1,
+            acp_max: 8,
+        };
+        let text = format_fleet_list_snapshot(&snap, None);
+        assert!(text.contains("ID"));
+        assert!(text.contains("w1"));
+        assert!(text.contains("linux/x86_64"));
+        assert!(text.contains("gpu"));
+        assert!(text.contains("3ms"));
+        assert!(text.ends_with("ACP: 1/8"));
+    }
+
+    #[tokio::test]
+    async fn validates_required_fields_and_unknown_action() {
+        let err = run_fleet_tool_mcp(
+            FleetToolArgs {
+                action: "bogus".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown fleet action 'bogus'"));
+
+        let err = run_fleet_tool_mcp(
+            FleetToolArgs {
+                action: "exec".to_string(),
+                selector: Some("all".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("requires non-empty 'command'"));
+
+        let err = run_fleet_tool_mcp(
+            FleetToolArgs {
+                action: "tool".to_string(),
+                selector: Some("all".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("requires non-empty 'tool_name'"));
+
+        let err = run_fleet_tool_mcp(
+            FleetToolArgs {
+                action: "prompt".to_string(),
+                selector: Some("w1".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("requires non-empty 'prompt'"));
+    }
+}

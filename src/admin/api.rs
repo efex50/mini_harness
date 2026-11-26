@@ -1,0 +1,1188 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, broadcast};
+use tokio_rustls::TlsAcceptor;
+
+use crate::admin::agent::{
+    AdminAgent, AdminAgentConfig, AdminAgentEvent, AdminAgentStatus, ApproveOutcome,
+};
+use crate::admin::auth::{
+    AdminAuth, AdminIdentity, AdminPrincipal, AuthFailure, AuthKind, LoginError,
+    SESSION_COOKIE_NAME, extract_session_cookie,
+};
+use crate::admin::http::{
+    HttpRequest, HttpResponse, ParseError, format_sse_event, read_http_request, write_sse_headers,
+};
+use crate::admin::rbac::required_level;
+use crate::config::BackendPreset;
+use crate::fleet::AdminCore;
+use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
+use crate::fleet::proto::random_hex_secure;
+use crate::fleet::registry::ConnEvent;
+use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
+use crate::tls::TlsServerOptions;
+
+const ADMIN_HTML: &str = include_str!("../../web/dist/index.html");
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// How often an open SSE stream re-validates the credential behind it.
+const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_HTTP_CONNS: usize = 256;
+
+#[derive(Debug, Clone)]
+pub struct AdminServerConfig {
+    pub listen: String,
+    pub admin_token: Option<String>,
+    pub extra_hosts: Vec<String>,
+    pub tls: Option<TlsServerOptions>,
+    pub insecure_non_loopback: bool,
+    pub agent_cfg: AdminAgentConfig,
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct CreateTokenBody {
+    name: String,
+    role: Role,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    scope: Option<TokenScope>,
+    /// Required when `role` is `admin` (admin-panel token): `viewer`, `operator` or `admin`.
+    #[serde(default)]
+    admin_level: Option<AdminLevel>,
+}
+
+#[derive(Deserialize)]
+struct PromptBody {
+    text: String,
+    #[serde(default)]
+    backend: Option<BackendPreset>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    req_id: String,
+    allow: bool,
+}
+
+struct AdminAppState {
+    core: AdminCore,
+    agent: Arc<AdminAgent>,
+    auth: AdminAuth,
+    tls_enabled: bool,
+    scheme: &'static str,
+}
+
+/// Binds to `cfg.listen` and serves the admin HTTP/HTTPS + SSE server.
+///
+/// Refuses binding to a non-loopback address without TLS unless `cfg.insecure_non_loopback` is true.
+pub async fn run_admin_server(cfg: AdminServerConfig, core: AdminCore) -> anyhow::Result<()> {
+    if let Ok(addr) = cfg.listen.parse::<SocketAddr>() {
+        ensure_safe_bind_addr(addr, cfg.tls.is_some(), cfg.insecure_non_loopback)?;
+    } else if !is_loopback_host_str(&cfg.listen) && cfg.tls.is_none() && !cfg.insecure_non_loopback
+    {
+        bail!(
+            "refusing to bind admin server to non-loopback `{}` without TLS (pass --tls-cert/--tls-key or --admin-insecure)",
+            cfg.listen
+        );
+    }
+
+    let listener = TcpListener::bind(&cfg.listen)
+        .await
+        .with_context(|| format!("failed to bind admin server on `{}`", cfg.listen))?;
+    let bound_addr = listener.local_addr()?;
+    ensure_safe_bind_addr(bound_addr, cfg.tls.is_some(), cfg.insecure_non_loopback)?;
+
+    let agent = AdminAgent::new(core.clone(), cfg.agent_cfg.clone());
+    serve_admin_with_listener(listener, cfg, core, agent).await
+}
+
+/// Serves the admin HTTP/HTTPS + SSE API on a pre-bound `TcpListener`.
+pub async fn serve_admin_with_listener(
+    listener: TcpListener,
+    cfg: AdminServerConfig,
+    core: AdminCore,
+    agent: Arc<AdminAgent>,
+) -> anyhow::Result<()> {
+    let bound_addr = listener.local_addr()?;
+    ensure_safe_bind_addr(bound_addr, cfg.tls.is_some(), cfg.insecure_non_loopback)?;
+
+    let acceptor: Option<Arc<TlsAcceptor>> = if let Some(ref tls_opts) = cfg.tls {
+        Some(Arc::new(crate::tls::build_tls_acceptor(tls_opts)?))
+    } else {
+        None
+    };
+
+    let (auth, generated_token) = AdminAuth::new(
+        bound_addr,
+        &cfg.listen,
+        cfg.admin_token.as_deref(),
+        &cfg.extra_hosts,
+    )?;
+    let auth = auth.with_tokens(Arc::clone(&core.tokens));
+
+    let tls_enabled = acceptor.is_some();
+    let scheme = if tls_enabled { "https" } else { "http" };
+    eprintln!(
+        "mini_harness admin UI listening on {scheme}://{bound_addr} (tls={})",
+        if tls_enabled { "on" } else { "off" }
+    );
+    if let Some(ref tok) = generated_token {
+        eprintln!("mini_harness admin token (generated once): {tok}");
+    }
+
+    let app = Arc::new(AdminAppState {
+        core,
+        agent,
+        auth,
+        tls_enabled,
+        scheme,
+    });
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let app_clone = Arc::clone(&app);
+        let acceptor_clone = acceptor.clone();
+
+        tokio::spawn(async move {
+            let _permit = permit;
+            let transport = match crate::tls::accept_stream(stream, acceptor_clone.as_deref()).await
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("admin client {peer} TLS accept failed: {err:#}");
+                    return;
+                }
+            };
+
+            let (reader_half, mut writer_half) = tokio::io::split(transport);
+            let mut reader = BufReader::new(reader_half);
+
+            let req = match read_http_request(&mut reader).await {
+                Ok(r) => r,
+                Err(ParseError::Eof | ParseError::Timeout) => return,
+                Err(ParseError::Io(_)) => return,
+                Err(ParseError::Http { status, message }) => {
+                    let _ = HttpResponse::error_json(status, message)
+                        .write_to(&mut writer_half)
+                        .await;
+                    return;
+                }
+            };
+
+            if !app_clone.auth.check_host(req.header("host")) {
+                let _ = HttpResponse::error_json(403, "invalid Host header")
+                    .write_to(&mut writer_half)
+                    .await;
+                return;
+            }
+
+            if req.method == "GET" && req.path == "/api/events" {
+                handle_fleet_sse(&app_clone, &req, peer, &mut writer_half).await;
+                return;
+            }
+            if req.method == "GET" && req.path == "/api/agent/stream" {
+                handle_agent_sse(&app_clone, &req, peer, &mut writer_half).await;
+                return;
+            }
+
+            let resp = dispatch_request(&app_clone, &req, peer).await;
+            let _ = resp.write_to(&mut writer_half).await;
+        });
+    }
+}
+
+async fn dispatch_request(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+) -> HttpResponse {
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+
+    // Public endpoints.
+    if method == "GET" && path == "/" {
+        return serve_admin_html();
+    }
+    if method == "GET" && path == "/api/session" {
+        let (principal, csrf) = app.auth.session_status(req, peer);
+        return HttpResponse::json(
+            200,
+            &json!({
+                "authenticated": principal.is_some(),
+                "csrf": csrf,
+                "level": principal.as_ref().map(|p| p.level),
+                "token_name": principal.as_ref().map(|p| p.token_name.clone()),
+            }),
+        );
+    }
+    if method == "POST" && path == "/api/login" {
+        return handle_login(app, req, peer);
+    }
+
+    // All remaining endpoints require authentication.
+    let identity = match app.auth.authenticate_request(req, app.scheme, peer) {
+        Ok(identity) => identity,
+        Err(AuthFailure::Unauthorized(msg)) => return HttpResponse::error_json(401, msg),
+        Err(AuthFailure::Forbidden(msg)) => return HttpResponse::error_json(403, msg),
+        Err(AuthFailure::RateLimited) => {
+            return HttpResponse::error_json(429, "too many attempts");
+        }
+    };
+
+    let actor = admin_actor(&identity, peer);
+
+    // Central RBAC check: one table, enforced before any handler runs.
+    let needed = required_level(method, path);
+    if identity.principal.level < needed {
+        let resp = HttpResponse::error_json(403, &format!("insufficient role: requires {needed}"));
+        if method != "GET" {
+            audit_admin_request(app, req, actor, &resp);
+        } else {
+            let (action, target) = admin_audit_action(method, path);
+            app.core.audit.denied(
+                &action,
+                actor,
+                target,
+                json!({ "required": needed.as_str(), "status": 403 }),
+                format!("insufficient role: requires {needed}"),
+            );
+        }
+        return resp;
+    }
+
+    if method == "GET" && path == "/api/audit" {
+        return handle_audit_query(app, req);
+    }
+
+    let resp = dispatch_authenticated(app, req, &identity).await;
+    if method != "GET" {
+        audit_admin_request(app, req, actor, &resp);
+    }
+    resp
+}
+
+/// Audit actor for an authenticated admin request: channel, token id/name and admin level.
+fn admin_actor(identity: &AdminIdentity, peer: SocketAddr) -> AuditActor {
+    let role = match identity.kind {
+        AuthKind::Bearer => "admin_bearer",
+        AuthKind::Cookie { .. } => "admin_web",
+    };
+    principal_actor(role, &identity.principal, peer)
+}
+
+fn principal_actor(role: &str, principal: &AdminPrincipal, peer: SocketAddr) -> AuditActor {
+    AuditActor::new(role)
+        .token(principal.token_id.clone(), principal.token_name.clone())
+        .admin_level(principal.level.as_str())
+        .peer(peer)
+}
+
+/// Maps an admin HTTP request to a dotted audit action name.
+fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
+    let segs: Vec<&str> = path
+        .trim_start_matches("/api/")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match segs.as_slice() {
+        ["tokens"] if method == "POST" => ("token.create".to_string(), None),
+        ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
+        ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
+        ["agent", op] => (format!("admin_agent.{op}"), None),
+        ["logout"] => ("admin.logout".to_string(), None),
+        _ => (
+            format!("admin.{}", segs.join("."))
+                .trim_end_matches('.')
+                .to_string(),
+            None,
+        ),
+    }
+}
+
+/// Records a mutating admin request. Only whitelisted, non-secret body fields are kept.
+fn audit_admin_request(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    actor: AuditActor,
+    resp: &HttpResponse,
+) {
+    let (action, target) = admin_audit_action(&req.method, &req.path);
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let mut detail = serde_json::Map::new();
+    for key in [
+        "name",
+        "role",
+        "backend",
+        "model",
+        "reasoning",
+        "req_id",
+        "allow",
+        "ttl_secs",
+        "scope",
+        "admin_level",
+    ] {
+        if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
+            detail.insert(key.to_string(), v.clone());
+        }
+    }
+    if let Some(text) = body.get("text").and_then(Value::as_str) {
+        detail.insert("text".to_string(), Value::String(truncate_detail(text)));
+    }
+    // Response fields worth keeping (never the created token secret).
+    if let Ok(resp_body) = serde_json::from_slice::<Value>(&resp.body) {
+        for key in ["kicked", "disconnected", "resolved", "cancelled"] {
+            if let Some(v) = resp_body.get(key) {
+                detail.insert(key.to_string(), v.clone());
+            }
+        }
+        if action == "token.create"
+            && let Some(id) = resp_body.pointer("/token/id").and_then(Value::as_str)
+        {
+            detail.insert("token_id".to_string(), Value::String(id.to_string()));
+            if let Some(exp) = resp_body
+                .pointer("/token/expires_at")
+                .filter(|v| !v.is_null())
+            {
+                detail.insert("expires_at".to_string(), exp.clone());
+            }
+        }
+    }
+    detail.insert("status".to_string(), json!(resp.status));
+    let detail = Value::Object(detail);
+    let err_msg = || {
+        serde_json::from_slice::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| format!("HTTP {}", resp.status))
+    };
+    match resp.status {
+        200..=299 => app.core.audit.ok(&action, actor, target, detail),
+        401 | 403 | 429 => app
+            .core
+            .audit
+            .denied(&action, actor, target, detail, err_msg()),
+        _ => app
+            .core
+            .audit
+            .error(&action, actor, target, detail, err_msg()),
+    }
+}
+
+fn handle_audit_query(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
+    let mut q = AuditQuery {
+        limit: 200,
+        ..AuditQuery::default()
+    };
+    for pair in req.query.as_deref().unwrap_or("").split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = percent_decode(v);
+        match k {
+            "limit" => q.limit = v.parse().unwrap_or(200),
+            "action" if !v.is_empty() => q.action_prefix = Some(v),
+            "q" if !v.is_empty() => q.contains = Some(v),
+            "before" => q.before_seq = v.parse().ok(),
+            "outcome" => {
+                q.outcome = match v.as_str() {
+                    "ok" => Some(AuditOutcome::Ok),
+                    "error" => Some(AuditOutcome::Error),
+                    "denied" => Some(AuditOutcome::Denied),
+                    _ => None,
+                }
+            }
+            _ => {}
+        }
+    }
+    let records = app.core.audit.recent(&q);
+    HttpResponse::json(
+        200,
+        &json!({
+            "records": records,
+            "path": app.core.audit.path().map(|p| p.display().to_string()),
+            "write_errors": app.core.audit.write_errors(),
+        }),
+    )
+}
+
+/// Minimal `application/x-www-form-urlencoded` value decoder (`+` and `%XX`).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn dispatch_authenticated(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+) -> HttpResponse {
+    let auth_kind = &identity.kind;
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+
+    if method == "POST" && path == "/api/logout" {
+        if let AuthKind::Cookie { sid, .. } = auth_kind {
+            app.auth.logout(sid);
+        } else if let Some(sid) = extract_session_cookie(req) {
+            app.auth.logout(sid);
+        }
+        return HttpResponse::json(200, &json!({ "ok": true }))
+            .header("Set-Cookie", build_clear_cookie(app.tls_enabled));
+    }
+
+    match (method, path) {
+        ("GET", "/api/overview") => HttpResponse::json(200, &app.core.overview()),
+        ("GET", "/api/connections") => {
+            HttpResponse::json(200, &json!({ "connections": app.core.list_connections() }))
+        }
+        ("POST", p) if p.starts_with("/api/connections/") && p.ends_with("/disconnect") => {
+            let Some(id_str) = strip_segment(p, "/api/connections/", "/disconnect") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let Ok(conn_id) = id_str.parse::<u64>() else {
+                return HttpResponse::error_json(400, "invalid connection id");
+            };
+            let disconnected = app.core.disconnect_connection(conn_id);
+            HttpResponse::json(200, &json!({ "disconnected": disconnected }))
+        }
+        ("GET", "/api/tokens") => {
+            HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))
+        }
+        ("POST", "/api/tokens") => {
+            let body: CreateTokenBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            // Never mint an admin-panel credential above the caller's own level.
+            if body.role == Role::Admin
+                && let Some(requested) = body.admin_level
+                && requested > identity.principal.level
+            {
+                return HttpResponse::error_json(
+                    403,
+                    &format!(
+                        "cannot create an admin token with level {requested} above your own ({})",
+                        identity.principal.level
+                    ),
+                );
+            }
+            match app.core.create_token_with(
+                &body.name,
+                body.role,
+                CreateTokenOpts {
+                    ttl_secs: body.ttl_secs,
+                    scope: body.scope,
+                    admin_level: body.admin_level,
+                },
+            ) {
+                Ok(created) => HttpResponse::json(
+                    201,
+                    &json!({
+                        "token": created.view,
+                        "secret": created.secret,
+                    }),
+                ),
+                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/tokens/") && p.ends_with("/freeze") => {
+            let Some(id) = strip_segment(p, "/api/tokens/", "/freeze") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.freeze_token(id) {
+                Ok((view, kicked)) => {
+                    HttpResponse::json(200, &json!({ "token": view, "kicked": kicked }))
+                }
+                Err(err) => map_token_err(&err),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/tokens/") && p.ends_with("/unfreeze") => {
+            let Some(id) = strip_segment(p, "/api/tokens/", "/unfreeze") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.unfreeze_token(id) {
+                Ok(view) => HttpResponse::json(200, &json!({ "token": view })),
+                Err(err) => map_token_err(&err),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/tokens/") && p.ends_with("/revoke") => {
+            let Some(id) = strip_segment(p, "/api/tokens/", "/revoke") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.revoke_token(id) {
+                Ok((view, kicked)) => {
+                    HttpResponse::json(200, &json!({ "token": view, "kicked": kicked }))
+                }
+                Err(err) => map_token_err(&err),
+            }
+        }
+        ("GET", "/api/agent/config") => {
+            let status = app.agent.status();
+            HttpResponse::json(200, &build_agent_config_payload(&status))
+        }
+        ("POST", "/api/agent/prompt") => {
+            let body: PromptBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            if body.text.trim().is_empty() {
+                return HttpResponse::error_json(400, "prompt text must not be empty");
+            }
+            let model = body.model.and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            });
+            let reasoning = body.reasoning.and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            });
+            match app
+                .agent
+                .prompt(
+                    body.text,
+                    body.backend,
+                    model,
+                    reasoning,
+                    identity.principal.clone(),
+                )
+                .await
+            {
+                Ok(()) => HttpResponse::json(202, &json!({ "accepted": true })),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let status = if msg.to_ascii_lowercase().contains("busy")
+                        || msg.to_ascii_lowercase().contains("already running")
+                    {
+                        409
+                    } else {
+                        500
+                    };
+                    HttpResponse::error_json(status, &msg)
+                }
+            }
+        }
+        ("POST", "/api/agent/cancel") => match app.agent.cancel().await {
+            Ok(cancelled) => HttpResponse::json(200, &json!({ "cancelled": cancelled })),
+            Err(err) => HttpResponse::error_json(500, &format!("{err:#}")),
+        },
+        ("POST", "/api/agent/reset") => match app.agent.reset().await {
+            Ok(()) => HttpResponse::json(200, &json!({ "ok": true })),
+            Err(err) => HttpResponse::error_json(500, &format!("{err:#}")),
+        },
+        ("POST", "/api/agent/approve") => {
+            let body: ApproveBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app
+                .agent
+                .approve(&body.req_id, body.allow, &identity.principal)
+            {
+                ApproveOutcome::Resolved => HttpResponse::json(200, &json!({ "resolved": true })),
+                ApproveOutcome::Unknown => HttpResponse::json(200, &json!({ "resolved": false })),
+                ApproveOutcome::Forbidden { required } => HttpResponse::error_json(
+                    403,
+                    &format!("insufficient role: this approval requires {required}"),
+                ),
+            }
+        }
+        _ => HttpResponse::error_json(404, "not found"),
+    }
+}
+
+fn serve_admin_html() -> HttpResponse {
+    let nonce = match random_hex_secure(16) {
+        Ok(n) => n,
+        Err(err) => return HttpResponse::error_json(500, &format!("nonce error: {err:#}")),
+    };
+    let html = ADMIN_HTML.replace("__CSP_NONCE__", &nonce);
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    HttpResponse::html(200, html).header("Content-Security-Policy", csp)
+}
+
+fn handle_login(app: &AdminAppState, req: &HttpRequest, peer: SocketAddr) -> HttpResponse {
+    let host = req.header("host").unwrap_or("");
+    if !app
+        .auth
+        .check_origin(req.header("origin"), app.scheme, host)
+    {
+        return HttpResponse::error_json(403, "invalid Origin header");
+    }
+
+    let body: LoginBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+    };
+
+    let actor = AuditActor::new("admin_web").peer(peer);
+    match app.auth.login(peer, &body.token) {
+        Ok((sid, csrf, principal)) => {
+            app.core.audit.ok(
+                "admin.login",
+                principal_actor("admin_web", &principal, peer),
+                None,
+                json!({}),
+            );
+            let cookie = build_session_cookie(&sid, app.tls_enabled);
+            HttpResponse::json(
+                200,
+                &json!({ "ok": true, "csrf": csrf, "level": principal.level }),
+            )
+            .header("Set-Cookie", cookie)
+        }
+        Err(LoginError::RateLimited) => {
+            app.core.audit.denied_coalesced(
+                "admin.login",
+                actor,
+                peer.ip(),
+                json!({ "reason": "rate_limited" }),
+                "rate limited".to_string(),
+            );
+            HttpResponse::error_json(429, "too many failed login attempts; wait 60s")
+        }
+        Err(LoginError::InvalidToken) => {
+            app.core.audit.denied_coalesced(
+                "admin.login",
+                actor,
+                peer.ip(),
+                json!({ "reason": "invalid_token" }),
+                "invalid admin token".to_string(),
+            );
+            HttpResponse::error_json(401, "invalid admin token")
+        }
+    }
+}
+
+/// Authenticates an SSE request and enforces the RBAC table (streams need `viewer`).
+fn authorize_sse(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+) -> Result<AdminIdentity, HttpResponse> {
+    let identity = match app.auth.authenticate_request(req, app.scheme, peer) {
+        Ok(i) => i,
+        Err(AuthFailure::Unauthorized(m)) => return Err(HttpResponse::error_json(401, m)),
+        Err(AuthFailure::Forbidden(m)) => return Err(HttpResponse::error_json(403, m)),
+        Err(AuthFailure::RateLimited) => {
+            return Err(HttpResponse::error_json(429, "too many attempts"));
+        }
+    };
+    let needed = required_level(&req.method, &req.path);
+    if identity.principal.level < needed {
+        return Err(HttpResponse::error_json(
+            403,
+            &format!("insufficient role: requires {needed}"),
+        ));
+    }
+    Ok(identity)
+}
+
+async fn handle_fleet_sse<W: AsyncWrite + Unpin>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    writer: &mut W,
+) {
+    let identity = match authorize_sse(app, req, peer) {
+        Ok(i) => i,
+        Err(resp) => {
+            let _ = resp.write_to(writer).await;
+            return;
+        }
+    };
+
+    if write_sse_headers(writer).await.is_err() {
+        return;
+    }
+
+    let mut rx = app.core.subscribe_events();
+    let start = tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL;
+    let mut ping_tick = tokio::time::interval_at(start, SSE_KEEPALIVE_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut auth_tick = tokio::time::interval(SSE_REVALIDATE_INTERVAL);
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if matches!(ev, ConnEvent::TokenChanged { .. })
+                            && !app.auth.identity_still_valid(&identity)
+                        {
+                            break;
+                        }
+                        let event_name = match &ev {
+                            ConnEvent::Connected(_) | ConnEvent::Disconnected { .. } => "conn",
+                            ConnEvent::TokenChanged { .. } => "token",
+                        };
+                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                        let frame = format_sse_event(None, Some(event_name), &data);
+                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = auth_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+            }
+            _ = ping_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+                if writer.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_agent_sse<W: AsyncWrite + Unpin>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    writer: &mut W,
+) {
+    let identity = match authorize_sse(app, req, peer) {
+        Ok(i) => i,
+        Err(resp) => {
+            let _ = resp.write_to(writer).await;
+            return;
+        }
+    };
+
+    let last_event_id = req
+        .header("last-event-id")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let (backlog, mut rx) = app.agent.subscribe(last_event_id);
+
+    if write_sse_headers(writer).await.is_err() {
+        return;
+    }
+
+    for ev in &backlog {
+        if write_agent_sse_event(writer, ev).await.is_err() {
+            return;
+        }
+    }
+    if !backlog.is_empty() && writer.flush().await.is_err() {
+        return;
+    }
+
+    let start = tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL;
+    let mut ping_tick = tokio::time::interval_at(start, SSE_KEEPALIVE_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut auth_tick = tokio::time::interval(SSE_REVALIDATE_INTERVAL);
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fleet_rx = app.core.subscribe_events();
+
+    loop {
+        tokio::select! {
+            fleet_ev = fleet_rx.recv() => {
+                match fleet_ev {
+                    Ok(ConnEvent::TokenChanged { .. })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !app.auth.identity_still_valid(&identity) {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = auth_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+            }
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if write_agent_sse_event(writer, &ev).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+                if writer.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn write_agent_sse_event<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    ev: &AdminAgentEvent,
+) -> std::io::Result<()> {
+    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    let frame = format_sse_event(Some(ev.id), None, &data);
+    writer.write_all(frame.as_bytes()).await
+}
+
+fn build_session_cookie(sid: &str, tls_enabled: bool) -> String {
+    if tls_enabled {
+        format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Secure")
+    } else {
+        format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/")
+    }
+}
+
+fn build_clear_cookie(tls_enabled: bool) -> String {
+    if tls_enabled {
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure")
+    } else {
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    }
+}
+
+fn strip_segment<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let mid = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if mid.is_empty() || mid.contains('/') {
+        return None;
+    }
+    Some(mid)
+}
+
+fn map_token_err(err: &anyhow::Error) -> HttpResponse {
+    let msg = format!("{err:#}");
+    let status = if msg.to_ascii_lowercase().contains("not found") {
+        404
+    } else {
+        400
+    };
+    HttpResponse::error_json(status, &msg)
+}
+
+fn ensure_safe_bind_addr(
+    addr: SocketAddr,
+    has_tls: bool,
+    insecure_non_loopback: bool,
+) -> anyhow::Result<()> {
+    if !addr.ip().is_loopback() && !has_tls && !insecure_non_loopback {
+        bail!(
+            "refusing to bind admin server to non-loopback address `{addr}` without TLS (pass --tls-cert/--tls-key or --admin-insecure)"
+        );
+    }
+    Ok(())
+}
+
+fn is_loopback_host_str(listen: &str) -> bool {
+    let trimmed = listen.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+    {
+        return host == "::1";
+    }
+    let host = if trimmed.matches(':').count() == 1 {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn backend_matches_status(b: &dyn crate::backends::BackendProvider, status_backend: &str) -> bool {
+    if b.id().eq_ignore_ascii_case(status_backend) {
+        return true;
+    }
+    let status_preset = crate::backends::find_backend(status_backend).map(|p| p.preset());
+    matches!(
+        (b.preset(), status_preset),
+        (BackendPreset::Agy, Some(BackendPreset::Gemini))
+            | (BackendPreset::Claude, Some(BackendPreset::ClaudeAdapter))
+    )
+}
+
+fn build_agent_config_payload(status: &AdminAgentStatus) -> Value {
+    let backends: Vec<Value> = crate::backends::picker_backends()
+        .into_iter()
+        .map(|b| {
+            let is_active = backend_matches_status(b, &status.backend);
+            let models_list = if is_active && !status.available_models.is_empty() {
+                crate::backends::merge_models(status.available_models.clone(), b.preset())
+            } else {
+                crate::backends::catalog_models_for(b.preset())
+            };
+            let models: Vec<Value> = models_list
+                .into_iter()
+                .map(|m| {
+                    let model_reasoning: Vec<String> = if is_active
+                        && status.model.as_deref() == Some(m.id.as_str())
+                        && status.has_live_config
+                    {
+                        status
+                            .available_reasoning
+                            .iter()
+                            .map(|r| r.id.clone())
+                            .collect()
+                    } else {
+                        b.reasoning_levels_for_model(Some(&m.id))
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    };
+                    json!({
+                        "id": m.id,
+                        "name": m.name,
+                        "description": m.description,
+                        "reasoning_levels": model_reasoning,
+                    })
+                })
+                .collect();
+            json!({
+                "id": b.id(),
+                "display_name": b.display_name(),
+                "default_reasoning_levels": b.default_reasoning_levels(),
+                "models": models,
+            })
+        })
+        .collect();
+
+    let active_reasoning_levels: Vec<String> = if status.has_live_config {
+        status
+            .available_reasoning
+            .iter()
+            .map(|r| r.id.clone())
+            .collect()
+    } else if let Some(provider) = crate::backends::find_backend(&status.backend) {
+        provider
+            .reasoning_levels_for_model(status.model.as_deref())
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    json!({
+        "backends": backends,
+        "reasoning_levels": active_reasoning_levels,
+        "status": status,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::types::ModelInfo;
+
+    #[test]
+    fn admin_html_contains_csp_nonce_placeholders() {
+        let count = ADMIN_HTML.matches("__CSP_NONCE__").count();
+        assert!(
+            count >= 2,
+            "expected at least 2 __CSP_NONCE__ placeholders in embedded Vue SPA, found {count}"
+        );
+    }
+
+    #[test]
+    fn agent_config_payload_reports_per_model_reasoning_levels() {
+        let status = AdminAgentStatus {
+            busy: false,
+            backend: "agy".to_string(),
+            model: Some("gemini-3.8-flash".to_string()),
+            reasoning: Some("medium".to_string()),
+            available_models: Vec::new(),
+            available_reasoning: Vec::new(),
+            has_live_config: false,
+            pending_approvals: Vec::new(),
+            turn_started_at_ms: None,
+        };
+        let payload = build_agent_config_payload(&status);
+        assert_eq!(
+            payload["reasoning_levels"],
+            json!(["low", "medium", "high"])
+        );
+
+        let backends = payload["backends"].as_array().unwrap();
+        let agy = backends.iter().find(|b| b["id"] == "agy").unwrap();
+        let agy_models = agy["models"].as_array().unwrap();
+        let flash = agy_models
+            .iter()
+            .find(|m| m["id"] == "gemini-3.8-flash")
+            .unwrap();
+        assert_eq!(flash["reasoning_levels"], json!(["low", "medium", "high"]));
+        let flash_levels: Vec<&str> = flash["reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!flash_levels.contains(&"max"));
+        assert!(!flash_levels.contains(&"xhigh"));
+
+        let neon = agy_models
+            .iter()
+            .find(|m| m["id"] == "gemini-4-neon")
+            .unwrap();
+        assert_eq!(
+            neon["reasoning_levels"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+
+        let claude = backends.iter().find(|b| b["id"] == "claude").unwrap();
+        let opus = claude["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "opus")
+            .unwrap();
+        assert_eq!(
+            opus["reasoning_levels"],
+            json!(["default", "low", "medium", "high", "xhigh", "max"])
+        );
+
+        // Live ACP config overrides active model's reasoning levels (even if empty!).
+        let live_status = AdminAgentStatus {
+            busy: false,
+            backend: "agy".to_string(),
+            model: Some("gpt-oss-120b-medium".to_string()),
+            reasoning: None,
+            available_models: vec![ModelInfo {
+                id: "gpt-oss-120b-medium".to_string(),
+                name: "GPT OSS 120B Medium".to_string(),
+                description: None,
+            }],
+            available_reasoning: Vec::new(),
+            has_live_config: true,
+            pending_approvals: Vec::new(),
+            turn_started_at_ms: None,
+        };
+        let live_payload = build_agent_config_payload(&live_status);
+        assert_eq!(live_payload["reasoning_levels"], json!([]));
+        let live_agy = live_payload["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == "agy")
+            .unwrap();
+        let gpt_oss = live_agy["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "gpt-oss-120b-medium")
+            .unwrap();
+        assert_eq!(gpt_oss["reasoning_levels"], json!([]));
+    }
+}
+
+#[cfg(test)]
+mod audit_helper_tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_plus_hex_and_garbage() {
+        assert_eq!(percent_decode("a+b"), "a b");
+        assert_eq!(percent_decode("token.%2A"), "token.*");
+        assert_eq!(percent_decode("%C3%A7"), "\u{e7}");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz1"), "%zz1");
+        assert_eq!(percent_decode(""), "");
+    }
+
+    #[test]
+    fn admin_audit_action_maps_paths() {
+        assert_eq!(
+            admin_audit_action("POST", "/api/tokens"),
+            ("token.create".to_string(), None)
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/tokens/tok_1/revoke"),
+            ("token.revoke".to_string(), Some("tok_1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/connections/7/disconnect"),
+            ("conn.disconnect".to_string(), Some("conn:7".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/agent/prompt"),
+            ("admin_agent.prompt".to_string(), None)
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/logout"),
+            ("admin.logout".to_string(), None)
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/other/x").0,
+            "admin.other.x"
+        );
+    }
+}

@@ -1,0 +1,638 @@
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_DIR_ENV: &str = "MINI_HARNESS_CONFIG_DIR";
+pub const STATE_DIR_ENV: &str = "MINI_HARNESS_STATE_DIR";
+pub const DEFAULT_COMPACT_MAX_CHARS: usize = 60_000;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Persistent user configuration for `mini_harness`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessSettings {
+    #[serde(default)]
+    pub compact_backend: Option<String>,
+    #[serde(default)]
+    pub compact_model: Option<String>,
+    #[serde(default)]
+    pub compact_reasoning: Option<String>,
+    #[serde(default)]
+    pub default_backend: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning: Option<String>,
+    #[serde(default)]
+    pub advisor_backend: Option<String>,
+    #[serde(default)]
+    pub advisor_model: Option<String>,
+    #[serde(default)]
+    pub advisor_reasoning: Option<String>,
+}
+
+/// Returns the default path for `settings.json`.
+///
+/// Precedence: `MINI_HARNESS_CONFIG_DIR` -> `XDG_CONFIG_HOME/mini_harness` ->
+/// `$HOME/.config/mini_harness` -> `./.mini_harness`.
+pub fn default_settings_path() -> PathBuf {
+    resolve_settings_path(
+        std::env::var_os(CONFIG_DIR_ENV).as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Loads settings from `path`, returning `Default::default()` if missing or malformed.
+pub fn load_settings_from(path: &Path) -> HarnessSettings {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HarnessSettings::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Loads settings from [`default_settings_path`].
+pub fn load_settings() -> HarnessSettings {
+    load_settings_from(&default_settings_path())
+}
+
+/// Saves `settings` to `path` as pretty JSON, creating parent directories and writing atomically.
+pub fn save_settings_to(path: &Path, settings: &HarnessSettings) -> Result<()> {
+    let mut json =
+        serde_json::to_string_pretty(settings).context("failed to serialize harness settings")?;
+    json.push('\n');
+    write_string_atomically(path, &json)
+}
+
+/// Saves `settings` to [`default_settings_path`] and returns that path.
+pub fn save_settings(settings: &HarnessSettings) -> Result<PathBuf> {
+    let path = default_settings_path();
+    save_settings_to(&path, settings)?;
+    Ok(path)
+}
+
+/// Parses a model specification into `(backend, model)`.
+///
+/// - Empty or `"default"` / `"none"` / `"clear"` / `"reset"` (case-insensitive) -> `(None, None)`
+/// - `"<backend>/<model>"` (both sides non-empty) -> `(Some(backend), Some(model))`
+/// - `"<model>"` -> `(None, Some(model))`
+pub fn parse_model_spec(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "default" | "none" | "clear" | "reset"
+        )
+    {
+        return (None, None);
+    }
+
+    if let Some((backend, model)) = trimmed.split_once('/') {
+        let backend = backend.trim();
+        let model = model.trim();
+        if !backend.is_empty() && !model.is_empty() {
+            return (Some(backend.to_string()), Some(model.to_string()));
+        }
+    }
+
+    (None, Some(trimmed.to_string()))
+}
+
+fn format_model_setting(
+    backend: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    default_label: &str,
+) -> String {
+    let backend = non_empty_str(backend);
+    let model = non_empty_str(model);
+    let reasoning = non_empty_str(reasoning);
+
+    let base = match (backend, model) {
+        (Some(b), Some(m)) => format!("{b}/{m}"),
+        (None, Some(m)) => m.to_string(),
+        (Some(b), None) => format!("{b}/{default_label}"),
+        (None, None) => default_label.to_string(),
+    };
+
+    match reasoning {
+        Some(r) => format!("{base} (reasoning: {r})"),
+        None => base,
+    }
+}
+
+/// Formats the configured compaction model/backend/reasoning for display.
+pub fn format_compact_model_setting(settings: &HarnessSettings) -> String {
+    format_model_setting(
+        settings.compact_backend.as_deref(),
+        settings.compact_model.as_deref(),
+        settings.compact_reasoning.as_deref(),
+        "<active model> (default)",
+    )
+}
+
+/// Formats the configured advisor model/backend/reasoning for display.
+pub fn format_advisor_model_setting(settings: &HarnessSettings) -> String {
+    format_model_setting(
+        settings.advisor_backend.as_deref(),
+        settings.advisor_model.as_deref(),
+        settings.advisor_reasoning.as_deref(),
+        "<backend default> (opus / gemini-4-neon)",
+    )
+}
+
+/// Formats `(role, text)` conversation turns into a compact transcript within `max_chars`,
+/// keeping the most recent turns and truncating individual oversized turns on UTF-8 char boundaries.
+pub fn format_transcript_for_compact(turns: &[(String, String)], max_chars: usize) -> String {
+    if max_chars == 0 || turns.is_empty() {
+        return String::new();
+    }
+
+    let mut selected: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+
+    for (role, text) in turns.iter().rev() {
+        let trimmed_text = text.trim();
+        if trimmed_text.is_empty() {
+            continue;
+        }
+        let label = match role.trim() {
+            "" => "TURN".to_string(),
+            r => r.to_ascii_uppercase(),
+        };
+        let block = format!("{label}: {trimmed_text}");
+        let block_chars = block.chars().count();
+        let sep_chars = if selected.is_empty() { 0 } else { 2 };
+
+        if used_chars + sep_chars + block_chars <= max_chars {
+            selected.push(block);
+            used_chars += sep_chars + block_chars;
+        } else if selected.is_empty() {
+            selected.push(truncate_to_char_budget(&block, max_chars));
+            break;
+        } else {
+            break;
+        }
+    }
+
+    selected.reverse();
+    selected.join("\n\n")
+}
+
+/// Builds the prompt sent to the compaction agent (pure text summarization, no tools).
+pub fn build_compact_prompt(transcript: &str, focus: Option<&str>) -> String {
+    let mut prompt = String::from(
+        "Summarize the conversation transcript below so another session can resume work seamlessly.\n\
+         Do NOT call any tools, read or edit files, or run commands — respond with plain text only.\n\n\
+         Produce a crisp, structured context summary covering:\n\
+         1. User goals & requests\n\
+         2. Key decisions & constraints\n\
+         3. Files read/modified & architectural facts\n\
+         4. Errors encountered & fixes applied\n\
+         5. Current status & concrete next steps\n",
+    );
+
+    if let Some(focus_text) = non_empty_str(focus) {
+        prompt.push_str("\nFocus instructions: ");
+        prompt.push_str(focus_text);
+        prompt.push('\n');
+    }
+
+    prompt.push_str("\n--- TRANSCRIPT ---\n");
+    prompt.push_str(transcript.trim());
+    prompt.push_str("\n--- END TRANSCRIPT ---\n");
+    prompt
+}
+
+/// Wraps a compaction summary for replay into a fresh session context.
+pub fn format_compacted_replay_context(summary: &str) -> String {
+    let summary = summary.trim();
+    format!(
+        "[Compacted conversation summary from earlier turns]\n\
+         {summary}\n\n\
+         Continue seamlessly from this state.\n\n"
+    )
+}
+
+/// Returns the default path for persistent REPL input history.
+///
+/// Precedence: `MINI_HARNESS_STATE_DIR` -> `XDG_STATE_HOME/mini_harness` ->
+/// `$HOME/.local/state/mini_harness` -> `./.mini_harness`.
+pub fn default_repl_history_path() -> PathBuf {
+    resolve_repl_history_path(
+        std::env::var_os(STATE_DIR_ENV).as_deref(),
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Loads line-delimited REPL history from `path`, skipping empty lines, deduplicating
+/// consecutive entries, and keeping at most the last `max_entries`.
+pub fn load_repl_history_from(path: &Path, max_entries: usize) -> Vec<String> {
+    if max_entries == 0 {
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    normalize_history_entries(raw.lines(), max_entries, false)
+}
+
+/// Loads REPL history from [`default_repl_history_path`].
+pub fn load_repl_history(max_entries: usize) -> Vec<String> {
+    load_repl_history_from(&default_repl_history_path(), max_entries)
+}
+
+/// Saves REPL history `entries` to `path`, sanitizing embedded newlines, deduplicating
+/// consecutive entries, and keeping at most the last `max_entries`.
+pub fn save_repl_history_to(path: &Path, entries: &[String], max_entries: usize) -> Result<()> {
+    let normalized =
+        normalize_history_entries(entries.iter().map(String::as_str), max_entries, true);
+    let mut content = normalized.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    write_string_atomically(path, &content)
+}
+
+/// Saves REPL history to [`default_repl_history_path`].
+pub fn save_repl_history(entries: &[String], max_entries: usize) -> Result<()> {
+    save_repl_history_to(&default_repl_history_path(), entries, max_entries)
+}
+
+fn resolve_settings_path(
+    override_dir: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> PathBuf {
+    resolve_app_dir(override_dir, xdg_config_home, home, &[".config"]).join("settings.json")
+}
+
+fn resolve_repl_history_path(
+    override_dir: Option<&OsStr>,
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> PathBuf {
+    resolve_app_dir(override_dir, xdg_state_home, home, &[".local", "state"]).join("repl_history")
+}
+
+fn resolve_app_dir(
+    override_dir: Option<&OsStr>,
+    xdg_dir: Option<&OsStr>,
+    home: Option<&OsStr>,
+    home_subpath: &[&str],
+) -> PathBuf {
+    if let Some(dir) = non_empty_os_str(override_dir) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = non_empty_os_str(xdg_dir) {
+        return PathBuf::from(xdg).join("mini_harness");
+    }
+    if let Some(home_dir) = non_empty_os_str(home) {
+        let mut path = PathBuf::from(home_dir);
+        for segment in home_subpath {
+            path.push(segment);
+        }
+        return path.join("mini_harness");
+    }
+    PathBuf::from(".mini_harness")
+}
+
+fn non_empty_os_str(val: Option<&OsStr>) -> Option<&OsStr> {
+    val.filter(|s| !s.to_string_lossy().trim().is_empty())
+}
+
+fn non_empty_str(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn truncate_to_char_budget(text: &str, max_chars: usize) -> String {
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_string();
+    }
+    const SUFFIX: &str = "...";
+    let suffix_chars = SUFFIX.chars().count();
+    if max_chars <= suffix_chars {
+        return text.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - suffix_chars;
+    let end_byte = text
+        .char_indices()
+        .nth(keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    format!("{}{SUFFIX}", &text[..end_byte])
+}
+
+fn normalize_history_entries<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    max_entries: usize,
+    sanitize_newlines: bool,
+) -> Vec<String> {
+    if max_entries == 0 {
+        return Vec::new();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for raw in lines {
+        let entry = if sanitize_newlines {
+            raw.replace("\r\n", " ").replace(['\r', '\n'], " ")
+        } else {
+            raw.trim_end_matches('\r').to_string()
+        };
+        if entry.trim().is_empty() {
+            continue;
+        }
+        if out.last().is_some_and(|prev| prev == &entry) {
+            continue;
+        }
+        out.push(entry);
+    }
+
+    if out.len() > max_entries {
+        let drop_count = out.len() - max_entries;
+        out.drain(..drop_count);
+    }
+    out
+}
+
+fn write_string_atomically(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_tmp = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush temp file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if write_tmp.is_ok() {
+        if std::fs::rename(&tmp_path, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    std::fs::write(path, content.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn load_missing_and_malformed_returns_default() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert_eq!(load_settings_from(&missing), HarnessSettings::default());
+
+        let malformed = dir.path().join("bad.json");
+        std::fs::write(&malformed, "{not valid json").unwrap();
+        assert_eq!(load_settings_from(&malformed), HarnessSettings::default());
+    }
+
+    #[test]
+    fn save_and_reload_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("settings.json");
+        let settings = HarnessSettings {
+            compact_backend: Some("claude".to_string()),
+            compact_model: Some("haiku".to_string()),
+            compact_reasoning: Some("low".to_string()),
+            default_backend: Some("agy".to_string()),
+            default_model: Some("gemini-4-hydrogen".to_string()),
+            default_reasoning: Some("high".to_string()),
+            advisor_backend: Some("claude".to_string()),
+            advisor_model: Some("opus".to_string()),
+            advisor_reasoning: Some("high".to_string()),
+        };
+
+        save_settings_to(&path, &settings).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn path_precedence_for_settings_and_history() {
+        assert_eq!(
+            resolve_settings_path(
+                Some(OsStr::new("/custom/cfg")),
+                Some(OsStr::new("/xdg/cfg")),
+                Some(OsStr::new("/home/u")),
+            ),
+            PathBuf::from("/custom/cfg/settings.json")
+        );
+        assert_eq!(
+            resolve_settings_path(
+                None,
+                Some(OsStr::new("/xdg/cfg")),
+                Some(OsStr::new("/home/u")),
+            ),
+            PathBuf::from("/xdg/cfg/mini_harness/settings.json")
+        );
+        assert_eq!(
+            resolve_settings_path(None, Some(OsStr::new("  ")), Some(OsStr::new("/home/u"))),
+            PathBuf::from("/home/u/.config/mini_harness/settings.json")
+        );
+        assert_eq!(
+            resolve_settings_path(None, None, None),
+            PathBuf::from(".mini_harness/settings.json")
+        );
+
+        assert_eq!(
+            resolve_repl_history_path(
+                Some(OsStr::new("/custom/state")),
+                Some(OsStr::new("/xdg/state")),
+                Some(OsStr::new("/home/u")),
+            ),
+            PathBuf::from("/custom/state/repl_history")
+        );
+        assert_eq!(
+            resolve_repl_history_path(
+                None,
+                Some(OsStr::new("/xdg/state")),
+                Some(OsStr::new("/home/u")),
+            ),
+            PathBuf::from("/xdg/state/mini_harness/repl_history")
+        );
+        assert_eq!(
+            resolve_repl_history_path(None, None, Some(OsStr::new("/home/u"))),
+            PathBuf::from("/home/u/.local/state/mini_harness/repl_history")
+        );
+        assert_eq!(
+            resolve_repl_history_path(None, None, None),
+            PathBuf::from(".mini_harness/repl_history")
+        );
+    }
+
+    #[test]
+    fn parse_model_spec_variants() {
+        assert_eq!(parse_model_spec(""), (None, None));
+        assert_eq!(parse_model_spec("  default "), (None, None));
+        assert_eq!(parse_model_spec("NONE"), (None, None));
+        assert_eq!(parse_model_spec("Clear"), (None, None));
+        assert_eq!(parse_model_spec("reset"), (None, None));
+        assert_eq!(parse_model_spec("haiku"), (None, Some("haiku".to_string())));
+        assert_eq!(
+            parse_model_spec("claude/haiku"),
+            (Some("claude".to_string()), Some("haiku".to_string()))
+        );
+        assert_eq!(
+            parse_model_spec("agy/gemini-4-hydrogen"),
+            (
+                Some("agy".to_string()),
+                Some("gemini-4-hydrogen".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn format_compact_model_setting_variants() {
+        let unset = HarnessSettings::default();
+        assert_eq!(
+            format_compact_model_setting(&unset),
+            "<active model> (default)"
+        );
+
+        let model_only = HarnessSettings {
+            compact_model: Some("haiku".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(format_compact_model_setting(&model_only), "haiku");
+
+        let backend_model_reasoning = HarnessSettings {
+            compact_backend: Some("claude".to_string()),
+            compact_model: Some("haiku".to_string()),
+            compact_reasoning: Some("low".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_compact_model_setting(&backend_model_reasoning),
+            "claude/haiku (reasoning: low)"
+        );
+    }
+
+    #[test]
+    fn advisor_settings_roundtrip_and_formatting() {
+        let unset = HarnessSettings::default();
+        assert_eq!(
+            format_advisor_model_setting(&unset),
+            "<backend default> (opus / gemini-4-neon)"
+        );
+
+        let backend_only = HarnessSettings {
+            advisor_backend: Some("agy".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_advisor_model_setting(&backend_only),
+            "agy/<backend default> (opus / gemini-4-neon)"
+        );
+
+        let full = HarnessSettings {
+            advisor_backend: Some("claude".to_string()),
+            advisor_model: Some("opus".to_string()),
+            advisor_reasoning: Some("high".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_advisor_model_setting(&full),
+            "claude/opus (reasoning: high)"
+        );
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("advisor_settings.json");
+        save_settings_to(&path, &full).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded, full);
+    }
+
+    #[test]
+    fn format_transcript_respects_budget_and_utf8_boundaries() {
+        let turns = vec![
+            ("user".to_string(), "first question".to_string()),
+            ("assistant".to_string(), "first answer".to_string()),
+            ("user".to_string(), "latest question".to_string()),
+        ];
+        let out = format_transcript_for_compact(&turns, 45);
+        assert!(out.contains("USER: latest question"));
+        assert!(!out.contains("first question"));
+        assert!(out.chars().count() <= 45);
+
+        let huge_utf8 = vec![("user".to_string(), "🦀".repeat(50))];
+        let truncated = format_transcript_for_compact(&huge_utf8, 20);
+        assert!(truncated.starts_with("USER: "));
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.chars().count() <= 20);
+    }
+
+    #[test]
+    fn build_compact_prompt_and_replay_formatters() {
+        let prompt_no_focus = build_compact_prompt("USER: hi\n\nASSISTANT: hello", None);
+        assert!(prompt_no_focus.contains("User goals & requests"));
+        assert!(prompt_no_focus.contains("USER: hi"));
+        assert!(!prompt_no_focus.contains("Focus instructions:"));
+
+        let prompt_with_focus =
+            build_compact_prompt("USER: hi", Some("preserve failing test names"));
+        assert!(prompt_with_focus.contains("Focus instructions: preserve failing test names"));
+
+        let replay = format_compacted_replay_context("  Summary body.  ");
+        assert_eq!(
+            replay,
+            "[Compacted conversation summary from earlier turns]\nSummary body.\n\nContinue seamlessly from this state.\n\n"
+        );
+    }
+
+    #[test]
+    fn repl_history_roundtrip_dedup_and_cap() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state").join("repl_history");
+
+        let entries = vec![
+            "cmd1".to_string(),
+            "   ".to_string(),
+            "cmd1".to_string(),
+            "cmd2\r\narg".to_string(),
+            "cmd3\nline".to_string(),
+            "cmd4".to_string(),
+            "cmd4".to_string(),
+        ];
+
+        save_repl_history_to(&path, &entries, 3).unwrap();
+        let loaded = load_repl_history_from(&path, 10);
+        assert_eq!(loaded, vec!["cmd2 arg", "cmd3 line", "cmd4"]);
+
+        let capped = load_repl_history_from(&path, 2);
+        assert_eq!(capped, vec!["cmd3 line", "cmd4"]);
+    }
+}

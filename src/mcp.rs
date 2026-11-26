@@ -1,0 +1,620 @@
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+use crate::rpc::RpcClient;
+use crate::tools::{ToolResult, WorkspaceGuard, execute_tool, tool_schemas};
+
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+
+enum McpMode<'a> {
+    /// `restrict`: only tools present in the served schema list may be called.
+    Local(&'a WorkspaceGuard, bool),
+    Proxy(&'a RpcClient),
+}
+
+/// Handles a single incoming MCP JSON-RPC 2.0 request against a local `WorkspaceGuard`.
+///
+/// Returns `None` for notifications (messages without a non-null `"id"` or
+/// `"notifications/initialized"`).
+pub async fn handle_mcp_request(guard: &WorkspaceGuard, msg: &Value) -> Option<Value> {
+    let schemas = tool_schemas();
+    handle_mcp_request_with_schemas(guard, &schemas, false, msg).await
+}
+
+/// Validates a `--tools` allowlist against the built-in tools and returns the matching schemas
+/// (in the requested order, de-duplicated). Unknown names are an error listing the valid ones.
+pub fn select_tool_schemas(names: &[String]) -> anyhow::Result<Vec<Value>> {
+    let all = tool_schemas();
+    let valid: Vec<String> = all
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let mut selected: Vec<String> = Vec::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !valid.iter().any(|v| v == name) {
+            anyhow::bail!(
+                "unknown MCP tool `{name}`; valid tools: {}",
+                valid.join(", ")
+            );
+        }
+        if !selected.iter().any(|s| s == name) {
+            selected.push(name.to_string());
+        }
+    }
+    if selected.is_empty() {
+        anyhow::bail!("--tools list is empty; valid tools: {}", valid.join(", "));
+    }
+    Ok(selected
+        .iter()
+        .filter_map(|n| {
+            all.iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(n.as_str()))
+                .cloned()
+        })
+        .collect())
+}
+
+async fn handle_mcp_request_with_schemas(
+    guard: &WorkspaceGuard,
+    schemas: &[Value],
+    restrict: bool,
+    msg: &Value,
+) -> Option<Value> {
+    let (id, method, params) = extract_request_parts(msg)?;
+    if let Some(resp) = handle_common_method(id, method, params, schemas) {
+        return Some(resp);
+    }
+
+    if method == "tools/call" {
+        let (name, args) = match parse_tool_call_params(id, params) {
+            Ok(parsed) => parsed,
+            Err(err_resp) => return Some(err_resp),
+        };
+        if restrict
+            && !schemas
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some(name))
+        {
+            return Some(rpc_error(
+                id,
+                -32602,
+                &format!("Tool `{name}` is not enabled on this MCP server"),
+            ));
+        }
+        let result: ToolResult = execute_tool(guard, name, args).await;
+        return Some(call_tool_response(id, result.output, result.is_error));
+    }
+
+    Some(rpc_error(id, -32601, "Method not found"))
+}
+
+/// Runs the built-in MCP NDJSON stdio server until stdin reaches EOF.
+///
+/// Diagnostics are never written to stdout because stdout carries protocol frames.
+///
+/// `tools` restricts both `tools/list` and `tools/call` to the named built-in tools
+/// (`None` = all tools).
+pub async fn run_mcp_stdio_server(
+    guard: WorkspaceGuard,
+    tools: Option<Vec<String>>,
+) -> anyhow::Result<()> {
+    let (schemas, restrict) = match tools {
+        Some(names) => (select_tool_schemas(&names)?, true),
+        None => (tool_schemas(), false),
+    };
+    run_stdio_loop(McpMode::Local(&guard, restrict), &schemas).await
+}
+
+/// Runs an MCP NDJSON stdio proxy forwarding `tools/call` to a remote harness bridge.
+pub async fn run_mcp_proxy_stdio(bridge_addr: &str) -> anyhow::Result<()> {
+    run_mcp_proxy_stdio_with_schemas(bridge_addr, tool_schemas(), None).await
+}
+
+/// Runs an MCP NDJSON stdio proxy with a custom `tools/list` schema list and an
+/// optional initial authentication JSON line written immediately after connecting.
+pub async fn run_mcp_proxy_stdio_with_schemas(
+    connect_addr: &str,
+    schemas: Vec<Value>,
+    initial_auth_line: Option<String>,
+) -> anyhow::Result<()> {
+    run_mcp_proxy_io_with_schemas(
+        connect_addr,
+        schemas,
+        initial_auth_line,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+async fn run_mcp_proxy_io_with_schemas<R, W>(
+    connect_addr: &str,
+    schemas: Vec<Value>,
+    initial_auth_line: Option<String>,
+    stdin: R,
+    stdout: W,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let stream = tokio::net::TcpStream::connect(connect_addr).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    if let Some(mut auth_line) = initial_auth_line {
+        if !auth_line.ends_with('\n') {
+            auth_line.push('\n');
+        }
+        write_half.write_all(auth_line.as_bytes()).await?;
+        write_half.flush().await?;
+    }
+    let (bridge_rpc, _req_rx, _notif_rx) = RpcClient::spawn(read_half, write_half);
+    run_stdio_loop_with_io(McpMode::Proxy(&bridge_rpc), &schemas, stdin, stdout).await
+}
+
+async fn run_stdio_loop(mode: McpMode<'_>, schemas: &[Value]) -> anyhow::Result<()> {
+    run_stdio_loop_with_io(mode, schemas, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+async fn run_stdio_loop_with_io<R, W>(
+    mode: McpMode<'_>,
+    schemas: &[Value],
+    stdin: R,
+    mut stdout: W,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = BufReader::new(stdin).lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[mcp] ignoring invalid JSON line: {err}");
+                continue;
+            }
+        };
+        let response = match mode {
+            McpMode::Local(guard, restrict) => {
+                handle_mcp_request_with_schemas(guard, schemas, restrict, &msg).await
+            }
+            McpMode::Proxy(rpc) => handle_proxy_request(rpc, schemas, &msg).await,
+        };
+        if let Some(resp) = response {
+            let out = serde_json::to_string(&resp)?;
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_proxy_request(
+    bridge_rpc: &RpcClient,
+    schemas: &[Value],
+    msg: &Value,
+) -> Option<Value> {
+    let (id, method, params) = extract_request_parts(msg)?;
+    if let Some(resp) = handle_common_method(id, method, params, schemas) {
+        return Some(resp);
+    }
+
+    if method == "tools/call" {
+        let (name, args) = match parse_tool_call_params(id, params) {
+            Ok(parsed) => parsed,
+            Err(err_resp) => return Some(err_resp),
+        };
+        let (output, is_error) = match bridge_rpc
+            .request(
+                "harness/tool_call",
+                json!({ "name": name, "arguments": args }),
+            )
+            .await
+        {
+            Ok(val) => {
+                let output = val
+                    .get("output")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| val.to_string());
+                let is_error = val
+                    .get("isError")
+                    .or_else(|| val.get("is_error"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                (output, is_error)
+            }
+            Err(err) => (format!("Remote tool call failed: {err}"), true),
+        };
+        return Some(call_tool_response(id, output, is_error));
+    }
+
+    Some(rpc_error(id, -32601, "Method not found"))
+}
+
+fn extract_request_parts(msg: &Value) -> Option<(&Value, &str, &Value)> {
+    let id = msg.get("id").filter(|v| !v.is_null())?;
+    let method = msg.get("method").and_then(|v| v.as_str())?;
+    if method == "notifications/initialized" {
+        return None;
+    }
+    let params = msg.get("params").unwrap_or(&Value::Null);
+    Some((id, method, params))
+}
+
+fn handle_common_method(
+    id: &Value,
+    method: &str,
+    params: &Value,
+    schemas: &[Value],
+) -> Option<Value> {
+    match method {
+        "initialize" => {
+            let protocol_version = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": protocol_version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "mini-harness",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": schemas
+            }
+        })),
+        _ => None,
+    }
+}
+
+fn parse_tool_call_params<'a>(id: &Value, params: &'a Value) -> Result<(&'a str, Value), Value> {
+    let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+        return Err(rpc_error(id, -32602, "Invalid params: missing tool name"));
+    };
+    let args = match params.get("arguments") {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => json!({}),
+    };
+    Ok((name, args))
+}
+
+fn call_tool_response(id: &Value, output: String, is_error: bool) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": output }],
+            "isError": is_error,
+        }
+    })
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handle_initialize_ping_and_notifications() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        });
+        let resp = handle_mcp_request(&guard, &init_req).await.unwrap();
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(resp["result"]["serverInfo"]["name"], "mini-harness");
+        assert!(resp["result"]["capabilities"]["tools"].is_object());
+
+        let init_default = json!({
+            "jsonrpc": "2.0",
+            "id": "init-2",
+            "method": "initialize",
+            "params": {}
+        });
+        let resp_default = handle_mcp_request(&guard, &init_default).await.unwrap();
+        assert_eq!(resp_default["result"]["protocolVersion"], "2024-11-05");
+
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        assert!(handle_mcp_request(&guard, &notif).await.is_none());
+
+        let ping = json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" });
+        let ping_resp = handle_mcp_request(&guard, &ping).await.unwrap();
+        assert_eq!(ping_resp["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn handle_tools_list_and_calls() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/list"
+        });
+        let list_resp = handle_mcp_request(&guard, &list_req).await.unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert!(names.contains(&"ls"));
+        assert!(names.contains(&"read"));
+        assert!(names.contains(&"edit"));
+        assert!(names.contains(&"shell"));
+
+        let edit_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "edit",
+                "arguments": {
+                    "path": "note.txt",
+                    "old_text": "",
+                    "new_text": "hello mcp\n",
+                    "replace_all": false,
+                    "create_if_missing": true
+                }
+            }
+        });
+        let edit_resp = handle_mcp_request(&guard, &edit_req).await.unwrap();
+        assert_eq!(edit_resp["result"]["isError"], false);
+
+        let ls_req = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "ls",
+                "arguments": {
+                    "path": ".",
+                    "depth": 1,
+                    "show_hidden": false,
+                    "max_entries": 200
+                }
+            }
+        });
+        let ls_resp = handle_mcp_request(&guard, &ls_req).await.unwrap();
+        assert_eq!(ls_resp["result"]["isError"], false);
+        let ls_text = ls_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ls_text.contains("note.txt"), "ls output: {ls_text}");
+
+        let read_req = json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "read",
+                "arguments": {
+                    "path": "note.txt",
+                    "offset": 1,
+                    "limit": 200
+                }
+            }
+        });
+        let read_resp = handle_mcp_request(&guard, &read_req).await.unwrap();
+        assert_eq!(read_resp["result"]["isError"], false);
+        let read_text = read_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(read_text.contains("hello mcp"), "read output: {read_text}");
+
+        let shell_req = json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "shell",
+                "arguments": {
+                    "command": "echo mcp-shell-ok",
+                    "cwd": ".",
+                    "timeout_ms": 5000
+                }
+            }
+        });
+        let shell_resp = handle_mcp_request(&guard, &shell_req).await.unwrap();
+        assert_eq!(shell_resp["result"]["isError"], false);
+        let shell_text = shell_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            shell_text.contains("mcp-shell-ok"),
+            "shell output: {shell_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_unknown_method() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "nonexistent/method"
+        });
+        let resp = handle_mcp_request(&guard, &req).await.unwrap();
+        assert_eq!(resp["id"], 99);
+        assert_eq!(resp["error"]["code"], -32601);
+        assert_eq!(resp["error"]["message"], "Method not found");
+    }
+
+    #[tokio::test]
+    async fn proxy_writes_initial_auth_line_and_returns_custom_schemas() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+
+            let first = lines.next_line().await.unwrap().unwrap();
+            let auth_val: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(auth_val["type"], "admin_bridge_auth");
+            assert_eq!(auth_val["secret"], "sec-123");
+
+            let rpc_line = lines.next_line().await.unwrap().unwrap();
+            let rpc_req: Value = serde_json::from_str(&rpc_line).unwrap();
+            assert_eq!(rpc_req["method"], "harness/tool_call");
+            assert_eq!(rpc_req["params"]["name"], "custom_ping");
+
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": rpc_req["id"],
+                "result": { "output": "pong", "isError": false }
+            });
+            writer
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let custom_schemas = vec![json!({
+            "name": "custom_ping",
+            "description": "Custom test tool",
+            "inputSchema": { "type": "object", "properties": {} }
+        })];
+        let auth_line = json!({"type": "admin_bridge_auth", "secret": "sec-123"}).to_string();
+
+        let (mut stdin_writer, stdin_reader) = tokio::io::duplex(4096);
+        let (stdout_writer, stdout_reader) = tokio::io::duplex(4096);
+
+        let proxy_task = tokio::spawn(async move {
+            run_mcp_proxy_io_with_schemas(
+                &addr,
+                custom_schemas,
+                Some(auth_line),
+                stdin_reader,
+                stdout_writer,
+            )
+            .await
+            .unwrap();
+        });
+
+        let list_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "custom_ping", "arguments": {} }
+        });
+        stdin_writer
+            .write_all(format!("{list_req}\n{call_req}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin_writer.flush().await.unwrap();
+        drop(stdin_writer);
+
+        let mut out_lines = BufReader::new(stdout_reader).lines();
+        let list_resp: Value =
+            serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(list_resp["result"]["tools"][0]["name"], "custom_ping");
+
+        let call_resp: Value =
+            serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(call_resp["result"]["isError"], false);
+        assert_eq!(call_resp["result"]["content"][0]["text"], "pong");
+
+        proxy_task.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn select_tool_schemas_validates_names() {
+        let ok = select_tool_schemas(&["read".into(), " ls ".into(), "read".into()]).unwrap();
+        let names: Vec<&str> = ok.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["read", "ls"]);
+
+        let err = select_tool_schemas(&["read".into(), "nope".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown MCP tool `nope`"), "{err}");
+        assert!(err.contains("shell") && err.contains("edit"), "{err}");
+        assert!(select_tool_schemas(&[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn tool_filter_limits_list_and_calls() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let schemas = select_tool_schemas(&["read".into()]).unwrap();
+
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, &list)
+            .await
+            .unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "read");
+
+        let blocked = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "shell", "arguments": { "command": "echo hi" } }
+        });
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, &blocked)
+            .await
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+        assert!(resp.get("result").is_none());
+
+        let allowed = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "read", "arguments": { "path": "a.txt" } }
+        });
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, &allowed)
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+
+        // Default (unrestricted) behaviour is unchanged.
+        let resp = handle_mcp_request(&guard, &list).await.unwrap();
+        assert!(resp["result"]["tools"].as_array().unwrap().len() > 1);
+    }
+}

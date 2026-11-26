@@ -1,0 +1,280 @@
+export type AdminLevel = 'viewer' | 'operator' | 'admin';
+
+export interface SessionResponse {
+  authenticated: boolean;
+  csrf?: string;
+  level?: AdminLevel | null;
+  token_name?: string | null;
+}
+
+export interface LoginResponse {
+  ok: boolean;
+  csrf: string;
+  level?: AdminLevel | null;
+}
+
+export interface Overview {
+  workers: number;
+  clients: number;
+  controllers: number;
+  tokens_active: number;
+  tokens_frozen: number;
+  tokens_revoked: number;
+  acp: {
+    active: number;
+    max: number;
+  };
+}
+
+export interface ConnView {
+  conn_id: number;
+  kind: 'worker' | 'client' | 'ctl' | string;
+  label: string;
+  peer: string;
+  cwd: string | null;
+  backend: string | null;
+  worker_id: string | null;
+  task_id: string | null;
+  token_id: string;
+  token_name: string;
+  connected_secs: number;
+  status: string;
+  rtt_ms: number | null;
+  tags: string[];
+  os: string | null;
+  arch: string | null;
+  permission: string | null;
+  active_tasks: number;
+  inflight: number;
+}
+
+export type TokenRole = 'worker' | 'client' | 'ctl' | 'admin';
+export type TokenStatus = 'active' | 'frozen' | 'revoked';
+export type TokenSource = 'managed' | 'cli' | string;
+
+export interface TokenScope {
+  workers: string[];
+  actions: string[];
+  tools?: string[];
+}
+
+export interface CreateTokenOptions {
+  ttl_secs?: number;
+  scope?: TokenScope;
+  admin_level?: AdminLevel;
+}
+
+export interface TokenView {
+  id: string;
+  name: string;
+  role: TokenRole | string;
+  status: TokenStatus | string;
+  source: TokenSource;
+  created_at: number;
+  last_used_at: number | null;
+  last_used_peer: string | null;
+  active_connections: number;
+  connected_ids: string[];
+  expires_at?: number | null;
+  expired?: boolean;
+  scope?: TokenScope | null;
+  admin_level?: AdminLevel | null;
+}
+
+export interface CreateTokenResponse {
+  token: TokenView;
+  secret: string;
+}
+
+export interface TokenActionResponse {
+  token: TokenView;
+  kicked?: number;
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  description?: string | null;
+  reasoning_levels?: string[];
+}
+
+export interface BackendInfo {
+  id: string;
+  display_name: string;
+  default_reasoning_levels?: string[];
+  models: ModelInfo[];
+}
+
+export interface PendingApproval {
+  req_id: string;
+  tool: string;
+  summary: string;
+  args: unknown;
+  required_level?: AdminLevel;
+}
+
+export interface AgentStatus {
+  busy: boolean;
+  backend: string;
+  model: string | null;
+  reasoning: string | null;
+  has_live_config?: boolean;
+  available_models: ModelInfo[];
+  available_reasoning: ModelInfo[];
+  pending_approvals: PendingApproval[];
+  turn_started_at_ms?: number | null;
+}
+
+export interface AgentConfigResponse {
+  backends: BackendInfo[];
+  reasoning_levels?: string[];
+  status: AgentStatus;
+}
+
+export type AgentEventPayload =
+  | { kind: 'reset' }
+  | { kind: 'user'; text: string }
+  | { kind: 'turn_start'; backend?: string; prompt?: string }
+  | { kind: 'agent'; text: string }
+  | { kind: 'thought'; text: string }
+  | {
+      kind: 'tool_call';
+      id: string;
+      title: string;
+      status: string;
+    }
+  | {
+      kind: 'tool_update';
+      id: string;
+      title?: string | null;
+      status?: string | null;
+      output?: string | null;
+    }
+  | {
+      kind: 'tool';
+      name: string;
+      summary: string;
+      is_error?: boolean;
+    }
+  | {
+      kind: 'approval_request';
+      req_id: string;
+      tool: string;
+      summary: string;
+      args: unknown;
+      required_level?: AdminLevel;
+    }
+  | {
+      kind: 'approval_resolved';
+      req_id: string;
+      allowed: boolean;
+    }
+  | {
+      kind: 'token_secret';
+      id: string;
+      name: string;
+      role: string;
+      secret?: string;
+      redacted?: boolean;
+    }
+  | { kind: 'blocked'; title: string }
+  | { kind: 'status'; text: string }
+  | { kind: 'config_updated'; status: AgentStatus }
+  | { kind: 'error'; text?: string; message?: string; error?: string }
+  | { kind: 'turn_done'; ok?: boolean; stop_reason?: string; error?: string }
+  | { kind: string; [key: string]: unknown };
+
+export interface AgentStreamEnvelope {
+  id: number;
+  ts_ms?: number;
+  turn?: number;
+  payload: AgentEventPayload;
+}
+
+export type MessagePart =
+  | { kind: 'text'; text: string }
+  | { kind: 'thought'; text: string }
+  | {
+      kind: 'tool_call';
+      id: string;
+      title: string;
+      status: string;
+      output?: string | null;
+    }
+  | {
+      kind: 'tool';
+      name: string;
+      summary: string;
+      is_error: boolean;
+    }
+  | {
+      kind: 'approval_request';
+      req_id: string;
+      tool: string;
+      summary: string;
+      args: unknown;
+      required_level?: AdminLevel;
+      resolved?: boolean;
+      allowed?: boolean;
+    }
+  | {
+      kind: 'token_secret';
+      id: string;
+      name: string;
+      role: string;
+      secret?: string;
+      redacted: boolean;
+    }
+  | { kind: 'blocked'; title: string }
+  | { kind: 'status'; text: string }
+  | { kind: 'error'; text: string };
+
+export interface ChatMessage {
+  uid: string;
+  role: 'user' | 'assistant';
+  turn: number;
+  tsMs: number;
+  open: boolean;
+  parts: MessagePart[];
+}
+
+export interface SecretPayload {
+  id: string;
+  name: string;
+  role: string;
+  secret: string;
+}
+
+export type AuditOutcome = 'ok' | 'error' | 'denied';
+
+export interface AuditActor {
+  token_id?: string;
+  token_name?: string;
+  role?: string;
+  peer?: string;
+}
+
+export interface AuditRecord {
+  seq: number;
+  ts_ms: number;
+  action: string;
+  outcome: AuditOutcome;
+  actor: AuditActor;
+  target?: string;
+  detail?: unknown;
+  error?: string;
+}
+
+export interface AuditResponse {
+  records: AuditRecord[];
+  path: string | null;
+  write_errors: number;
+}
+
+export interface AuditQueryParams {
+  limit?: number;
+  action?: string;
+  q?: string;
+  outcome?: AuditOutcome | '';
+  before?: number;
+}

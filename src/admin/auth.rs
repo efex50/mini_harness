@@ -1,0 +1,659 @@
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::bail;
+use ring::digest::{SHA256, digest};
+
+use crate::admin::http::HttpRequest;
+use crate::fleet::proto::{constant_time_eq, random_hex_secure};
+use crate::fleet::tokens::{AdminLevel, Role, TokenStore};
+
+const SESSION_ABSOLUTE_TTL: Duration = Duration::from_secs(12 * 3600);
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(3600);
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const RATE_LIMIT_MAX_ATTEMPTS: u32 = 5;
+const MAX_ACTIVE_SESSIONS: usize = 1024;
+pub const SESSION_COOKIE_NAME: &str = "mh_admin";
+
+#[derive(Debug, Clone)]
+struct AdminSession {
+    csrf_token: String,
+    principal: AdminPrincipal,
+    created_at: Instant,
+    last_seen: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RateLimitEntry {
+    window_start: Instant,
+    failures: u32,
+}
+
+/// Synthetic token id of the `--admin-token` credential.
+pub const CLI_ADMIN_TOKEN_ID: &str = "cli:admin";
+
+/// Who is behind an authenticated admin request / session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminPrincipal {
+    pub level: AdminLevel,
+    pub token_id: String,
+    pub token_name: String,
+}
+
+/// An authenticated admin request: transport kind plus the caller's principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminIdentity {
+    pub kind: AuthKind,
+    pub principal: AdminPrincipal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthKind {
+    Bearer,
+    Cookie { sid: String, csrf_token: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFailure {
+    Unauthorized(&'static str),
+    Forbidden(&'static str),
+    RateLimited,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginError {
+    RateLimited,
+    InvalidToken,
+}
+
+pub struct AdminAuth {
+    token_hash: String,
+    /// Managed admin-panel tokens (`Role::Admin`); `None` = only `--admin-token`.
+    tokens: Option<Arc<TokenStore>>,
+    allowed_hosts: HashSet<String>,
+    sessions: Mutex<HashMap<String, AdminSession>>,
+    rate_limits: Mutex<HashMap<IpAddr, RateLimitEntry>>,
+}
+
+impl AdminAuth {
+    /// Creates `AdminAuth` with a SHA-256 hashed admin token and strict `Host` allowlist.
+    ///
+    /// When `provided_token` is `None`, generates a 24-byte random hex token and returns it once.
+    pub fn new(
+        bound_addr: SocketAddr,
+        configured_listen: &str,
+        provided_token: Option<&str>,
+        extra_hosts: &[String],
+    ) -> anyhow::Result<(Self, Option<String>)> {
+        let (raw_token, generated) = match provided_token {
+            Some(tok) => {
+                if tok.trim().is_empty() {
+                    bail!("--admin-token must not be empty");
+                }
+                (tok.to_string(), None)
+            }
+            None => {
+                let gen_tok = random_hex_secure(24)?;
+                (gen_tok.clone(), Some(gen_tok))
+            }
+        };
+
+        let allowed_hosts = build_allowed_hosts(bound_addr, configured_listen, extra_hosts);
+
+        Ok((
+            Self {
+                token_hash: sha256_hex(raw_token.as_bytes()),
+                tokens: None,
+                allowed_hosts,
+                sessions: Mutex::new(HashMap::new()),
+                rate_limits: Mutex::new(HashMap::new()),
+            },
+            generated,
+        ))
+    }
+
+    /// Enables managed admin-panel tokens (role `admin`, any [`AdminLevel`]) from `tokens`.
+    pub fn with_tokens(mut self, tokens: Arc<TokenStore>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    /// Verifies a presented admin credential: the CLI `--admin-token` (always level admin)
+    /// or a managed `Role::Admin` token. Managed tokens of any other role never match.
+    fn verify_credential(&self, raw: &str, peer: SocketAddr) -> Option<AdminPrincipal> {
+        let hash = sha256_hex(raw.as_bytes());
+        if constant_time_eq(self.token_hash.as_bytes(), hash.as_bytes()) {
+            return Some(AdminPrincipal {
+                level: AdminLevel::Admin,
+                token_id: CLI_ADMIN_TOKEN_ID.to_string(),
+                token_name: "CLI --admin-token".to_string(),
+            });
+        }
+        if raw.starts_with("mht_")
+            && let Some(tokens) = &self.tokens
+        {
+            let ident = tokens.authenticate(Role::Admin, Some(raw), peer).ok()?;
+            return Some(AdminPrincipal {
+                level: ident.admin_level?,
+                token_id: ident.token_id,
+                token_name: ident.token_name,
+            });
+        }
+        None
+    }
+
+    /// Strict `Host` header validation preventing DNS rebinding.
+    pub fn check_host(&self, host_header: Option<&str>) -> bool {
+        let Some(raw) = host_header else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('@')
+            || trimmed.contains('/')
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            return false;
+        }
+        self.allowed_hosts.contains(&trimmed.to_ascii_lowercase())
+    }
+
+    /// Validates `Origin` against `{expected_scheme}://{host}` when present.
+    pub fn check_origin(
+        &self,
+        origin_header: Option<&str>,
+        expected_scheme: &str,
+        host: &str,
+    ) -> bool {
+        let Some(origin) = origin_header else {
+            return true;
+        };
+        let expected = format!("{expected_scheme}://{host}");
+        origin.trim().eq_ignore_ascii_case(&expected)
+    }
+
+    /// Checks login attempt rate limit and verifies the presented admin token.
+    ///
+    /// On success, resets the per-IP failure counter and returns `(session_id, csrf_token)`.
+    pub fn login(
+        &self,
+        peer: SocketAddr,
+        candidate_token: &str,
+    ) -> Result<(String, String, AdminPrincipal), LoginError> {
+        let peer_ip: IpAddr = peer.ip();
+        let now = Instant::now();
+        {
+            let mut limits = self.rate_limits.lock().expect("rate limit lock poisoned");
+            if let Some(entry) = limits.get_mut(&peer_ip) {
+                if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW {
+                    entry.window_start = now;
+                    entry.failures = 0;
+                } else if entry.failures >= RATE_LIMIT_MAX_ATTEMPTS {
+                    return Err(LoginError::RateLimited);
+                }
+            }
+        }
+
+        let Some(principal) = self.verify_credential(candidate_token, peer) else {
+            let mut limits = self.rate_limits.lock().expect("rate limit lock poisoned");
+            let entry = limits.entry(peer_ip).or_insert(RateLimitEntry {
+                window_start: now,
+                failures: 0,
+            });
+            if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW {
+                entry.window_start = now;
+                entry.failures = 1;
+            } else {
+                entry.failures = entry.failures.saturating_add(1);
+            }
+            return Err(LoginError::InvalidToken);
+        };
+
+        {
+            let mut limits = self.rate_limits.lock().expect("rate limit lock poisoned");
+            limits.remove(&peer_ip);
+        }
+
+        let sid = random_hex_secure(32).map_err(|_| LoginError::InvalidToken)?;
+        let csrf_token = random_hex_secure(16).map_err(|_| LoginError::InvalidToken)?;
+
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        prune_expired_sessions(&mut sessions, now);
+        if sessions.len() >= MAX_ACTIVE_SESSIONS
+            && let Some(oldest_key) = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(k, _)| k.clone())
+        {
+            sessions.remove(&oldest_key);
+        }
+
+        sessions.insert(
+            sid.clone(),
+            AdminSession {
+                csrf_token: csrf_token.clone(),
+                principal: principal.clone(),
+                created_at: now,
+                last_seen: now,
+            },
+        );
+
+        Ok((sid, csrf_token, principal))
+    }
+
+    /// Removes an active session by ID.
+    pub fn logout(&self, sid: &str) {
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        sessions.remove(sid);
+    }
+
+    /// Returns the principal and CSRF token (cookie sessions only) for `/api/session` without
+    /// issuing 401.
+    pub fn session_status(
+        &self,
+        req: &HttpRequest,
+        peer: SocketAddr,
+    ) -> (Option<AdminPrincipal>, Option<String>) {
+        if let Some(bearer) = extract_bearer_token(req) {
+            return (self.verify_credential(bearer, peer), None);
+        }
+
+        if let Some(sid) = extract_session_cookie(req)
+            && let Some((csrf, principal)) = self.touch_session(sid)
+        {
+            return (Some(principal), Some(csrf));
+        }
+
+        (None, None)
+    }
+
+    /// Authenticates an `/api/*` request via `Authorization: Bearer` or `Cookie: mh_admin=...`.
+    ///
+    /// Cookie-authenticated mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) MUST also
+    /// supply a matching `Origin` header and valid `X-MH-CSRF` header.
+    pub fn authenticate_request(
+        &self,
+        req: &HttpRequest,
+        expected_scheme: &str,
+        peer: SocketAddr,
+    ) -> Result<AdminIdentity, AuthFailure> {
+        let host = req.header("host").unwrap_or("");
+        let is_mutating = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+
+        if let Some(bearer) = extract_bearer_token(req) {
+            if !self.check_origin(req.header("origin"), expected_scheme, host) {
+                return Err(AuthFailure::Forbidden("origin mismatch"));
+            }
+            return match self.verify_credential(bearer, peer) {
+                Some(principal) => Ok(AdminIdentity {
+                    kind: AuthKind::Bearer,
+                    principal,
+                }),
+                None => Err(AuthFailure::Unauthorized("invalid bearer token")),
+            };
+        }
+
+        let Some(sid) = extract_session_cookie(req) else {
+            return Err(AuthFailure::Unauthorized("authentication required"));
+        };
+        let Some((csrf_token, principal)) = self.touch_session(sid) else {
+            return Err(AuthFailure::Unauthorized("session expired or invalid"));
+        };
+
+        if is_mutating {
+            let Some(origin) = req.header("origin") else {
+                return Err(AuthFailure::Forbidden("missing Origin header"));
+            };
+            if !self.check_origin(Some(origin), expected_scheme, host) {
+                return Err(AuthFailure::Forbidden("invalid Origin header"));
+            }
+            let Some(presented_csrf) = req.header("x-mh-csrf") else {
+                return Err(AuthFailure::Forbidden("missing X-MH-CSRF header"));
+            };
+            if !constant_time_eq(csrf_token.as_bytes(), presented_csrf.trim().as_bytes()) {
+                return Err(AuthFailure::Forbidden("invalid X-MH-CSRF token"));
+            }
+        } else if !self.check_origin(req.header("origin"), expected_scheme, host) {
+            return Err(AuthFailure::Forbidden("invalid Origin header"));
+        }
+
+        Ok(AdminIdentity {
+            kind: AuthKind::Cookie {
+                sid: sid.to_string(),
+                csrf_token,
+            },
+            principal,
+        })
+    }
+
+    /// Re-checks that a previously authenticated identity is still valid: the cookie session
+    /// still exists (not logged out/expired) and any managed token behind it is still active.
+    /// Used by long-lived SSE streams to close once their credential dies.
+    pub fn identity_still_valid(&self, identity: &AdminIdentity) -> bool {
+        match &identity.kind {
+            AuthKind::Cookie { sid, .. } => self.touch_session(sid).is_some(),
+            AuthKind::Bearer => {
+                identity.principal.token_id == CLI_ADMIN_TOKEN_ID
+                    || self
+                        .tokens
+                        .as_ref()
+                        .is_some_and(|t| t.is_token_active(&identity.principal.token_id))
+            }
+        }
+    }
+
+    fn touch_session(&self, sid: &str) -> Option<(String, AdminPrincipal)> {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        let session = sessions.get_mut(sid)?;
+        // A session backed by a managed token dies with the token (frozen/revoked/expired).
+        let token_dead = session.principal.token_id != CLI_ADMIN_TOKEN_ID
+            && self
+                .tokens
+                .as_ref()
+                .is_none_or(|t| !t.is_token_active(&session.principal.token_id));
+        if is_session_expired(session, now) || token_dead {
+            sessions.remove(sid);
+            return None;
+        }
+        session.last_seen = now;
+        Some((session.csrf_token.clone(), session.principal.clone()))
+    }
+}
+
+pub fn extract_session_cookie(req: &HttpRequest) -> Option<&str> {
+    for cookie_hdr in req.headers_all("cookie") {
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix(SESSION_COOKIE_NAME)
+                && let Some(sid) = val.strip_prefix('=')
+            {
+                let sid_trimmed = sid.trim();
+                if !sid_trimmed.is_empty() {
+                    return Some(sid_trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
+    let auth = req.header("authorization")?.trim();
+    let (scheme, token) = auth.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let t = token.trim();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn is_session_expired(session: &AdminSession, now: Instant) -> bool {
+    now.duration_since(session.created_at) >= SESSION_ABSOLUTE_TTL
+        || now.duration_since(session.last_seen) >= SESSION_IDLE_TTL
+}
+
+fn prune_expired_sessions(sessions: &mut HashMap<String, AdminSession>, now: Instant) {
+    sessions.retain(|_, s| !is_session_expired(s, now));
+}
+
+fn build_allowed_hosts(
+    bound_addr: SocketAddr,
+    configured_listen: &str,
+    extra_hosts: &[String],
+) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let port = bound_addr.port();
+
+    set.insert(bound_addr.to_string().to_ascii_lowercase());
+    let cfg_trimmed = configured_listen.trim().to_ascii_lowercase();
+    if !cfg_trimmed.is_empty() && !cfg_trimmed.ends_with(":0") {
+        set.insert(cfg_trimmed);
+    }
+
+    if bound_addr.ip().is_loopback() {
+        set.insert(format!("127.0.0.1:{port}"));
+        set.insert(format!("localhost:{port}"));
+        set.insert(format!("[::1]:{port}"));
+    }
+
+    for raw in extra_hosts {
+        let h = raw.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            continue;
+        }
+        set.insert(h.clone());
+        let has_port = if h.starts_with('[') {
+            h.contains("]:")
+        } else {
+            h.contains(':')
+        };
+        if !has_port {
+            set.insert(format!("{h}:{port}"));
+        }
+    }
+
+    set
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let d = digest(&SHA256, data);
+    let mut out = String::with_capacity(64);
+    for b in d.as_ref() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 50000);
+
+    fn make_req(method: &str, path: &str, headers: Vec<(&str, &str)>) -> HttpRequest {
+        HttpRequest {
+            method: method.to_string(),
+            raw_target: path.to_string(),
+            path: path.to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn host_and_origin_allowlist_matrix() {
+        let bound: SocketAddr = "127.0.0.1:7879".parse().unwrap();
+        let (auth, gen_tok) = AdminAuth::new(
+            bound,
+            "127.0.0.1:7879",
+            None,
+            &["admin.internal".to_string(), "ops.example:8443".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gen_tok.unwrap().len(), 48);
+
+        assert!(auth.check_host(Some("127.0.0.1:7879")));
+        assert!(auth.check_host(Some("localhost:7879")));
+        assert!(auth.check_host(Some("LOCALHOST:7879")));
+        assert!(auth.check_host(Some("[::1]:7879")));
+        assert!(auth.check_host(Some("admin.internal")));
+        assert!(auth.check_host(Some("admin.internal:7879")));
+        assert!(auth.check_host(Some("ops.example:8443")));
+
+        assert!(!auth.check_host(None));
+        assert!(!auth.check_host(Some("")));
+        assert!(!auth.check_host(Some("evil.com:7879")));
+        assert!(!auth.check_host(Some("127.0.0.1:9999")));
+        assert!(!auth.check_host(Some("ops.example:7879")));
+        assert!(!auth.check_host(Some("user@127.0.0.1:7879")));
+
+        assert!(auth.check_origin(Some("http://127.0.0.1:7879"), "http", "127.0.0.1:7879"));
+        assert!(auth.check_origin(Some("HTTPS://LOCALHOST:7879"), "https", "localhost:7879"));
+        assert!(!auth.check_origin(Some("http://evil.com"), "http", "127.0.0.1:7879"));
+        assert!(!auth.check_origin(Some("https://127.0.0.1:7879"), "http", "127.0.0.1:7879"));
+        assert!(auth.check_origin(None, "http", "127.0.0.1:7879"));
+    }
+
+    #[test]
+    fn non_loopback_host_does_not_auto_allow_localhost() {
+        let bound: SocketAddr = "10.0.0.5:7879".parse().unwrap();
+        let (auth, _) = AdminAuth::new(bound, "10.0.0.5:7879", Some("secret"), &[]).unwrap();
+        assert!(auth.check_host(Some("10.0.0.5:7879")));
+        assert!(!auth.check_host(Some("localhost:7879")));
+        assert!(!auth.check_host(Some("127.0.0.1:7879")));
+    }
+
+    #[test]
+    fn cookie_csrf_and_bearer_auth_rules() {
+        let bound: SocketAddr = "127.0.0.1:7879".parse().unwrap();
+        let (auth, _) =
+            AdminAuth::new(bound, "127.0.0.1:7879", Some("top-secret-token"), &[]).unwrap();
+        let ip: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+
+        let (sid, csrf, _) = auth.login(ip, "top-secret-token").unwrap();
+        let cookie_val = format!("mh_admin={sid}");
+
+        // GET with cookie succeeds without CSRF.
+        let get_req = make_req(
+            "GET",
+            "/api/overview",
+            vec![("Host", "127.0.0.1:7879"), ("Cookie", &cookie_val)],
+        );
+        assert!(matches!(
+            auth.authenticate_request(&get_req, "http", PEER),
+            Ok(AdminIdentity {
+                kind: AuthKind::Cookie { .. },
+                ..
+            })
+        ));
+
+        // POST with cookie missing Origin -> 403.
+        let post_no_origin = make_req(
+            "POST",
+            "/api/tokens",
+            vec![
+                ("Host", "127.0.0.1:7879"),
+                ("Cookie", &cookie_val),
+                ("X-MH-CSRF", &csrf),
+            ],
+        );
+        assert_eq!(
+            auth.authenticate_request(&post_no_origin, "http", PEER)
+                .unwrap_err(),
+            AuthFailure::Forbidden("missing Origin header")
+        );
+
+        // POST with cookie missing CSRF -> 403.
+        let post_no_csrf = make_req(
+            "POST",
+            "/api/tokens",
+            vec![
+                ("Host", "127.0.0.1:7879"),
+                ("Cookie", &cookie_val),
+                ("Origin", "http://127.0.0.1:7879"),
+            ],
+        );
+        assert_eq!(
+            auth.authenticate_request(&post_no_csrf, "http", PEER)
+                .unwrap_err(),
+            AuthFailure::Forbidden("missing X-MH-CSRF header")
+        );
+
+        // POST with cookie + wrong CSRF -> 403.
+        let post_bad_csrf = make_req(
+            "POST",
+            "/api/tokens",
+            vec![
+                ("Host", "127.0.0.1:7879"),
+                ("Cookie", &cookie_val),
+                ("Origin", "http://127.0.0.1:7879"),
+                ("X-MH-CSRF", "wrong"),
+            ],
+        );
+        assert_eq!(
+            auth.authenticate_request(&post_bad_csrf, "http", PEER)
+                .unwrap_err(),
+            AuthFailure::Forbidden("invalid X-MH-CSRF token")
+        );
+
+        // POST with cookie + valid Origin + valid CSRF -> Ok.
+        let post_ok = make_req(
+            "POST",
+            "/api/tokens",
+            vec![
+                ("Host", "127.0.0.1:7879"),
+                ("Cookie", &cookie_val),
+                ("Origin", "http://127.0.0.1:7879"),
+                ("X-MH-CSRF", &csrf),
+            ],
+        );
+        assert!(matches!(
+            auth.authenticate_request(&post_ok, "http", PEER),
+            Ok(AdminIdentity {
+                kind: AuthKind::Cookie { .. },
+                ..
+            })
+        ));
+
+        // POST with Bearer -> CSRF exempt.
+        let post_bearer = make_req(
+            "POST",
+            "/api/tokens",
+            vec![
+                ("Host", "127.0.0.1:7879"),
+                ("Authorization", "Bearer top-secret-token"),
+            ],
+        );
+        let ident = auth
+            .authenticate_request(&post_bearer, "http", PEER)
+            .unwrap();
+        assert_eq!(ident.kind, AuthKind::Bearer);
+        assert_eq!(ident.principal.level, AdminLevel::Admin);
+        assert_eq!(ident.principal.token_id, CLI_ADMIN_TOKEN_ID);
+
+        // Logout invalidates cookie.
+        auth.logout(&sid);
+        assert!(matches!(
+            auth.authenticate_request(&get_req, "http", PEER)
+                .unwrap_err(),
+            AuthFailure::Unauthorized(_)
+        ));
+    }
+
+    #[test]
+    fn rate_limits_sixth_failed_login_attempt() {
+        let bound: SocketAddr = "127.0.0.1:7879".parse().unwrap();
+        let (auth, _) =
+            AdminAuth::new(bound, "127.0.0.1:7879", Some("correct-token"), &[]).unwrap();
+        let ip: SocketAddr = "192.0.2.42:50000".parse().unwrap();
+
+        for _ in 0..5 {
+            assert_eq!(
+                auth.login(ip, "wrong").unwrap_err(),
+                LoginError::InvalidToken
+            );
+        }
+        assert_eq!(
+            auth.login(ip, "wrong").unwrap_err(),
+            LoginError::RateLimited
+        );
+        assert_eq!(
+            auth.login(ip, "correct-token").unwrap_err(),
+            LoginError::RateLimited
+        );
+
+        // Different IP is unaffected.
+        let other_ip: SocketAddr = "192.0.2.43:50000".parse().unwrap();
+        assert!(auth.login(other_ip, "correct-token").is_ok());
+    }
+}

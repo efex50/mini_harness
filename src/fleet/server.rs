@@ -1,0 +1,2847 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use futures_util::task::AtomicWaker;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+
+use crate::fleet::audit::{AuditActor, AuditLog, truncate_detail};
+use crate::fleet::proto::{
+    AdvisorPolicy, CancelTaskParams, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
+    ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED,
+    FLEET_PROTO_VERSION, FleetServerConfig, RunTaskParams, Selector, ToolCallParams, Welcome,
+    WorkerHello, WorkerInfo, WorkerView, constant_time_eq, parse_shell_exit_code, random_hex,
+    validate_worker_id,
+};
+use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
+use crate::fleet::tokens::{
+    CreateTokenOpts, CreatedToken, Role, TokenScope, TokenStatus, TokenStore, TokenView,
+};
+use crate::rpc::{IncomingRequest, RpcClient};
+
+const RTT_UNSET: u32 = u32::MAX;
+const EVENT_CHANNEL_BOUND: usize = 512;
+
+/// Shared server-side registry for fleet workers, active prompt tasks, tokens, connections, and ACP capacity.
+pub struct FleetState {
+    pub cfg: FleetServerConfig,
+    pub tokens: Arc<TokenStore>,
+    pub registry: Arc<ConnRegistry>,
+    pub audit: Arc<AuditLog>,
+    workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
+    tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
+    acp_slots: Arc<Semaphore>,
+    conn_seq: AtomicU64,
+    task_seq: AtomicU64,
+}
+
+/// Unified administrative facade shared by the TCP fleet server and HTTP web admin panel.
+#[derive(Clone)]
+pub struct AdminCore {
+    pub fleet: Arc<FleetState>,
+    pub tokens: Arc<TokenStore>,
+    pub registry: Arc<ConnRegistry>,
+    pub audit: Arc<AuditLog>,
+}
+
+/// Live handle to a connected fleet worker.
+pub struct WorkerHandle {
+    pub info: WorkerInfo,
+    pub nonce: String,
+    pub conn_id: u64,
+    pub token_id: String,
+    pub token_name: String,
+    pub rpc: RpcClient,
+    pub inflight: Arc<Semaphore>,
+    pub active_tasks: AtomicUsize,
+    pub missed_pings: AtomicU32,
+    pub rtt_ms: AtomicU32,
+    pub connected_at: Instant,
+    pub kill: watch::Sender<bool>,
+}
+
+struct TaskEntry {
+    worker_id: String,
+    worker_conn_id: u64,
+    token_id: String,
+    token_name: String,
+    ticket: String,
+    ctl_conn_id: u64,
+    first_slot: Option<OwnedSemaphorePermit>,
+    acp_count: usize,
+    acp_kills: Vec<watch::Sender<bool>>,
+    events: mpsc::Sender<Value>,
+    done: Option<oneshot::Sender<Value>>,
+    dropped: Arc<AtomicU64>,
+}
+
+struct ActiveTaskGuard {
+    worker: Arc<WorkerHandle>,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        self.worker.active_tasks.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl FleetState {
+    /// Creates a new fleet registry, returning an error if loading `cfg.token_store_path` fails.
+    pub fn try_new(cfg: FleetServerConfig, fallback_token: Option<String>) -> Result<Self> {
+        let max_acp = cfg.max_acp.max(1);
+        let tokens = Arc::new(TokenStore::new(
+            cfg.token_store_path.clone(),
+            fallback_token,
+            cfg.worker_token.clone(),
+            cfg.ctl_token.clone(),
+        )?);
+        let audit = Arc::new(match cfg.audit_log_path.as_ref() {
+            Some(path) => AuditLog::open(path)?,
+            None => AuditLog::memory(),
+        });
+        let registry = Arc::new(ConnRegistry::with_audit(Arc::clone(&audit)));
+        Ok(Self {
+            cfg,
+            tokens,
+            registry,
+            audit,
+            workers: std::sync::Mutex::new(HashMap::new()),
+            tasks: std::sync::Mutex::new(HashMap::new()),
+            acp_slots: Arc::new(Semaphore::new(max_acp)),
+            conn_seq: AtomicU64::new(1),
+            task_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Creates a new fleet registry using `cfg` and optional legacy `fallback_token`.
+    pub fn new(cfg: FleetServerConfig, fallback_token: Option<String>) -> Self {
+        Self::try_new(cfg, fallback_token).expect("failed to initialize FleetState token store")
+    }
+
+    /// Returns an `AdminCore` facade backed by this `FleetState`.
+    pub fn admin_core(self: &Arc<Self>) -> AdminCore {
+        AdminCore {
+            fleet: Arc::clone(self),
+            tokens: Arc::clone(&self.tokens),
+            registry: Arc::clone(&self.registry),
+            audit: Arc::clone(&self.audit),
+        }
+    }
+
+    /// Allocates a unique monotonic connection ID.
+    pub fn next_conn_id(&self) -> u64 {
+        self.conn_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Authenticates a handshake token and records the failure in the audit log.
+    ///
+    /// Successful authentications are audited by the registry as `conn.open`.
+    pub fn authenticate_audited(
+        &self,
+        role: Role,
+        presented: Option<&str>,
+        peer: SocketAddr,
+    ) -> std::result::Result<crate::fleet::tokens::AuthIdentity, &'static str> {
+        let res = self.tokens.authenticate(role, presented, peer);
+        if let Err(code) = res {
+            self.audit.denied_coalesced(
+                &format!("auth.{role}"),
+                AuditActor::new(role.to_string()).peer(peer),
+                peer.ip(),
+                json!({ "token_presented": presented.is_some_and(|t| !t.is_empty()) }),
+                code,
+            );
+        }
+        res
+    }
+
+    /// Verifies a worker handshake token against the token store.
+    pub fn verify_worker_token(&self, provided: Option<&str>) -> bool {
+        let peer: SocketAddr = "0.0.0.0:0".parse().expect("valid addr");
+        self.tokens
+            .authenticate(Role::Worker, provided, peer)
+            .is_ok()
+    }
+
+    /// Verifies a controller handshake token against the token store.
+    pub fn verify_ctl_token(&self, provided: Option<&str>, peer: SocketAddr) -> bool {
+        self.tokens.authenticate(Role::Ctl, provided, peer).is_ok()
+    }
+
+    /// Verifies a legacy `hello` token against the token store.
+    pub fn verify_legacy_token(&self, provided: Option<&str>) -> bool {
+        let peer: SocketAddr = "0.0.0.0:0".parse().expect("valid addr");
+        self.tokens
+            .authenticate(Role::Client, provided, peer)
+            .is_ok()
+    }
+
+    /// Attempts a non-blocking acquisition of a global ACP slot.
+    pub fn try_acquire_acp_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.acp_slots.clone().try_acquire_owned().ok()
+    }
+
+    /// Validates a fleet task ticket and claims an ACP slot plus a kill-signal receiver and token attribution.
+    pub fn claim_fleet_ticket(
+        &self,
+        task_id: &str,
+        ticket: &str,
+    ) -> Result<
+        (
+            String,
+            OwnedSemaphorePermit,
+            watch::Receiver<bool>,
+            String,
+            String,
+        ),
+        &'static str,
+    > {
+        let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+        let Some(entry) = tasks.get_mut(task_id) else {
+            return Err("invalid ticket");
+        };
+        if !constant_time_eq(entry.ticket.as_bytes(), ticket.as_bytes()) {
+            return Err("invalid ticket");
+        }
+        if entry.acp_count >= self.cfg.max_acp_per_task {
+            return Err("busy");
+        }
+
+        let permit = if let Some(first) = entry.first_slot.take() {
+            first
+        } else {
+            match self.acp_slots.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => return Err("busy"),
+            }
+        };
+
+        entry.acp_count += 1;
+        let (kill_tx, kill_rx) = watch::channel(false);
+        entry.acp_kills.push(kill_tx);
+        Ok((
+            entry.worker_id.clone(),
+            permit,
+            kill_rx,
+            entry.token_id.clone(),
+            entry.token_name.clone(),
+        ))
+    }
+
+    /// Returns `(active, max)` global ACP slot counts.
+    pub fn acp_counts(&self) -> (usize, usize) {
+        let max = self.cfg.max_acp.max(1);
+        let active = max.saturating_sub(self.acp_slots.available_permits());
+        (active, max)
+    }
+
+    fn snapshot_workers(&self, selector: &Selector) -> Vec<Arc<WorkerHandle>> {
+        let workers = self.workers.lock().expect("workers lock poisoned");
+        workers
+            .values()
+            .filter(|w| selector.matches(&w.info))
+            .cloned()
+            .collect()
+    }
+
+    fn remove_task(&self, task_id: &str) -> Option<TaskEntry> {
+        let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
+        tasks.remove(task_id)
+    }
+}
+
+impl AdminCore {
+    /// Lists all managed and synthetic CLI tokens enriched with live connection counts and labels.
+    pub fn list_tokens(&self) -> Vec<TokenView> {
+        let conns = self.registry.list();
+        let mut by_token: HashMap<String, Vec<String>> = HashMap::new();
+        for conn in conns {
+            by_token
+                .entry(conn.token_id)
+                .or_default()
+                .push(conn.kind.token_connected_label());
+        }
+
+        let mut views = self.tokens.list();
+        for view in &mut views {
+            if let Some(ids) = by_token.remove(&view.id) {
+                view.active_connections = ids.len();
+                view.connected_ids = ids;
+            }
+        }
+        views
+    }
+
+    /// Creates a new managed token and notifies live event subscribers.
+    pub fn create_token(&self, name: &str, role: Role) -> Result<CreatedToken> {
+        self.create_token_with(name, role, CreateTokenOpts::default())
+    }
+
+    /// Creates a managed token with optional TTL / ctl scope.
+    pub fn create_token_with(
+        &self,
+        name: &str,
+        role: Role,
+        opts: CreateTokenOpts,
+    ) -> Result<CreatedToken> {
+        let created = self.tokens.create_with(name, role, opts)?;
+        self.registry
+            .notify_token_changed(&created.view.id, "active");
+        Ok(created)
+    }
+
+    /// Kicks live connections of managed tokens that expired at `now` (unix seconds) and audits
+    /// each as `token.expired`. Returns `(token_id, kicked)` for every token handled that is
+    /// either newly reported or still had live connections.
+    pub fn sweep_expired_tokens(&self, now: u64) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for id in self.tokens.expired_active_ids(now) {
+            let kicked = self.registry.kick_token(&id);
+            let first = self.tokens.mark_expiry_reported(&id);
+            if !first && kicked == 0 {
+                continue;
+            }
+            let (name, expires_at) = self.tokens.expiry_info(&id).unwrap_or_default();
+            self.audit.ok(
+                "token.expired",
+                AuditActor::system(),
+                Some(id.clone()),
+                json!({ "name": name, "expires_at": expires_at, "kicked": kicked }),
+            );
+            self.registry.notify_token_changed(&id, "expired");
+            out.push((id, kicked));
+        }
+        out
+    }
+
+    /// Spawns the periodic expiry sweep (runs until the returned handle is aborted).
+    pub fn spawn_expiry_sweep(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                core.sweep_expired_tokens(now_unix_secs());
+            }
+        })
+    }
+
+    /// Freezes a token, immediately kicks all live connections using it, and returns `(view, kicked)`.
+    pub fn freeze_token(&self, id: &str) -> Result<(TokenView, usize)> {
+        self.tokens.set_status(id, TokenStatus::Frozen)?;
+        let kicked = self.registry.kick_token(id);
+        self.registry.notify_token_changed(id, "frozen");
+        let view = self
+            .list_tokens()
+            .into_iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| anyhow::anyhow!("token `{id}` not found after freeze"))?;
+        Ok((view, kicked))
+    }
+
+    /// Unfreezes a token, allowing new connections to authenticate with it.
+    pub fn unfreeze_token(&self, id: &str) -> Result<TokenView> {
+        self.tokens.set_status(id, TokenStatus::Active)?;
+        self.registry.notify_token_changed(id, "active");
+        self.list_tokens()
+            .into_iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| anyhow::anyhow!("token `{id}` not found after unfreeze"))
+    }
+
+    /// Permanently revokes a managed token, kicks all live connections using it, and returns `(view, kicked)`.
+    pub fn revoke_token(&self, id: &str) -> Result<(TokenView, usize)> {
+        self.tokens.set_status(id, TokenStatus::Revoked)?;
+        let kicked = self.registry.kick_token(id);
+        self.registry.notify_token_changed(id, "revoked");
+        let view = self
+            .list_tokens()
+            .into_iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| anyhow::anyhow!("token `{id}` not found after revoke"))?;
+        Ok((view, kicked))
+    }
+
+    /// Lists all active connections, enriching worker entries with live `WorkerHandle` metrics.
+    pub fn list_connections(&self) -> Vec<ConnView> {
+        let conns = self.registry.list();
+        let worker_by_conn: HashMap<u64, Arc<WorkerHandle>> = {
+            let workers = self.fleet.workers.lock().expect("workers lock poisoned");
+            workers
+                .values()
+                .map(|w| (w.conn_id, Arc::clone(w)))
+                .collect()
+        };
+
+        conns
+            .into_iter()
+            .map(|snap| {
+                let mut view = snap.to_base_view();
+                if matches!(snap.kind, ConnKind::Worker { .. })
+                    && let Some(w) = worker_by_conn.get(&snap.conn_id)
+                {
+                    let (status, rtt_ms, active_tasks, inflight) = worker_metrics(w);
+                    view.status = status;
+                    view.rtt_ms = rtt_ms;
+                    view.active_tasks = active_tasks;
+                    view.inflight = inflight;
+                    view.tags = w.info.tags.clone();
+                    view.os = Some(w.info.os.clone());
+                    view.arch = Some(w.info.arch.clone());
+                    view.permission = Some(w.info.permission.clone());
+                    view.cwd = Some(w.info.cwd.clone());
+                }
+                view
+            })
+            .collect()
+    }
+
+    /// Immediately terminates a live connection by `conn_id`.
+    pub fn disconnect_connection(&self, conn_id: u64) -> bool {
+        self.registry.kick(conn_id)
+    }
+
+    /// Returns a summary JSON snapshot of active connections, tokens, and ACP capacity.
+    pub fn overview(&self) -> Value {
+        let conns = self.registry.list();
+        let mut workers = 0usize;
+        let mut clients = 0usize;
+        let mut controllers = 0usize;
+        for c in conns {
+            match c.kind {
+                ConnKind::Worker { .. } => workers += 1,
+                ConnKind::Client { .. } => clients += 1,
+                ConnKind::Ctl { .. } => controllers += 1,
+                ConnKind::FleetSidecar { .. } | ConnKind::AdminAgent => {}
+            }
+        }
+
+        let tokens = self.tokens.list();
+        let mut tokens_active = 0usize;
+        let mut tokens_frozen = 0usize;
+        let mut tokens_revoked = 0usize;
+        for tok in tokens {
+            match tok.status {
+                TokenStatus::Active => tokens_active += 1,
+                TokenStatus::Frozen => tokens_frozen += 1,
+                TokenStatus::Revoked => tokens_revoked += 1,
+            }
+        }
+
+        let (active_acp, max_acp) = self.fleet.acp_counts();
+        json!({
+            "workers": workers,
+            "clients": clients,
+            "controllers": controllers,
+            "tokens_active": tokens_active,
+            "tokens_frozen": tokens_frozen,
+            "tokens_revoked": tokens_revoked,
+            "acp": {
+                "active": active_acp,
+                "max": max_acp,
+            }
+        })
+    }
+
+    /// Subscribes to real-time connection and token lifecycle events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ConnEvent> {
+        self.registry.subscribe()
+    }
+}
+
+fn worker_metrics(w: &WorkerHandle) -> (String, Option<u64>, usize, usize) {
+    let rtt = w.rtt_ms.load(Ordering::Relaxed);
+    let rtt_ms = if rtt == RTT_UNSET {
+        None
+    } else {
+        Some(rtt as u64)
+    };
+    let missed = w.missed_pings.load(Ordering::Relaxed);
+    let active_tasks = w.active_tasks.load(Ordering::Relaxed);
+    let max_inf = w.info.caps.max_inflight.clamp(1, 16);
+    let inflight = max_inf.saturating_sub(w.inflight.available_permits());
+    let status = if missed > 0 {
+        "degraded".to_string()
+    } else if active_tasks > 0 {
+        "busy".to_string()
+    } else {
+        "online".to_string()
+    };
+    (status, rtt_ms, active_tasks, inflight)
+}
+
+struct AbortHandle {
+    aborted: AtomicBool,
+    read_waker: AtomicWaker,
+    write_waker: AtomicWaker,
+}
+
+impl AbortHandle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            aborted: AtomicBool::new(false),
+            read_waker: AtomicWaker::new(),
+            write_waker: AtomicWaker::new(),
+        })
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+        self.read_waker.wake();
+        self.write_waker.wake();
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+}
+
+struct KillableRead<R> {
+    inner: R,
+    abort: Arc<AbortHandle>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for KillableRead<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.abort.is_aborted() {
+            return Poll::Ready(Ok(()));
+        }
+        self.abort.read_waker.register(cx.waker());
+        if self.abort.is_aborted() {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+struct KillableWrite<W> {
+    inner: W,
+    abort: Arc<AbortHandle>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for KillableWrite<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.abort.is_aborted() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection kicked",
+            )));
+        }
+        self.abort.write_waker.register(cx.waker());
+        if self.abort.is_aborted() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection kicked",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.abort.is_aborted() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection kicked",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Handles a fleet worker connection after its `worker_hello` handshake line has been parsed.
+pub async fn handle_worker<R, W>(
+    reader: R,
+    mut writer: W,
+    peer: SocketAddr,
+    state: Arc<FleetState>,
+    hello: WorkerHello,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    if hello.proto != FLEET_PROTO_VERSION {
+        let _ = write_welcome(
+            &mut writer,
+            Welcome {
+                msg_type: "welcome".to_string(),
+                ok: false,
+                proto: Some(FLEET_PROTO_VERSION),
+                role: None,
+                worker_id: None,
+                heartbeat_secs: None,
+                server: None,
+                error: Some("proto_unsupported".to_string()),
+                message: Some(format!("unsupported protocol version {}", hello.proto)),
+            },
+        )
+        .await;
+        return Ok(());
+    }
+
+    let auth = match state.authenticate_audited(Role::Worker, hello.token.as_deref(), peer) {
+        Ok(auth) => auth,
+        Err(err_code) => {
+            let _ = write_welcome(
+                &mut writer,
+                Welcome {
+                    msg_type: "welcome".to_string(),
+                    ok: false,
+                    proto: Some(FLEET_PROTO_VERSION),
+                    role: None,
+                    worker_id: None,
+                    heartbeat_secs: None,
+                    server: None,
+                    error: Some(err_code.to_string()),
+                    message: Some(if err_code == "token_frozen" {
+                        "worker token is frozen".to_string()
+                    } else if err_code == "token_expired" {
+                        "worker token has expired".to_string()
+                    } else {
+                        "worker authentication failed".to_string()
+                    }),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    if let Err(err) = validate_worker_id(&hello.id) {
+        let _ = write_welcome(
+            &mut writer,
+            Welcome {
+                msg_type: "welcome".to_string(),
+                ok: false,
+                proto: Some(FLEET_PROTO_VERSION),
+                role: None,
+                worker_id: None,
+                heartbeat_secs: None,
+                server: None,
+                error: Some("invalid hello".to_string()),
+                message: Some(err.to_string()),
+            },
+        )
+        .await;
+        return Ok(());
+    }
+
+    // Conflict resolution: newest wins only with same nonce or proof old worker is unreachable.
+    let existing = {
+        let workers = state.workers.lock().expect("workers lock poisoned");
+        workers.get(&hello.id).cloned()
+    };
+
+    if let Some(old) = existing {
+        if old.nonce == hello.nonce {
+            let _ = old.kill.send(true);
+        } else {
+            let alive = tokio::time::timeout(
+                Duration::from_secs(3),
+                old.rpc.request("ping", json!({ "ts": now_ms() })),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+
+            if alive {
+                let _ = write_welcome(
+                    &mut writer,
+                    Welcome {
+                        msg_type: "welcome".to_string(),
+                        ok: false,
+                        proto: Some(FLEET_PROTO_VERSION),
+                        role: None,
+                        worker_id: None,
+                        heartbeat_secs: None,
+                        server: None,
+                        error: Some("id_conflict".to_string()),
+                        message: Some(format!(
+                            "worker id `{}` is already connected and responsive",
+                            hello.id
+                        )),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+            let _ = old.kill.send(true);
+        }
+
+        // Check if another connection raced in during the ping probe.
+        let raced = {
+            let workers = state.workers.lock().expect("workers lock poisoned");
+            workers
+                .get(&hello.id)
+                .filter(|cur| cur.conn_id != old.conn_id)
+                .cloned()
+        };
+        if let Some(other) = raced {
+            if other.nonce == hello.nonce {
+                let _ = other.kill.send(true);
+            } else {
+                let _ = write_welcome(
+                    &mut writer,
+                    Welcome {
+                        msg_type: "welcome".to_string(),
+                        ok: false,
+                        proto: Some(FLEET_PROTO_VERSION),
+                        role: None,
+                        worker_id: None,
+                        heartbeat_secs: None,
+                        server: None,
+                        error: Some("id_conflict".to_string()),
+                        message: Some(format!("worker id `{}` was claimed concurrently", hello.id)),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    }
+
+    write_welcome(
+        &mut writer,
+        Welcome {
+            msg_type: "welcome".to_string(),
+            ok: true,
+            proto: Some(FLEET_PROTO_VERSION),
+            role: Some("worker".to_string()),
+            worker_id: Some(hello.id.clone()),
+            heartbeat_secs: Some(state.cfg.heartbeat.as_secs()),
+            server: None,
+            error: None,
+            message: None,
+        },
+    )
+    .await?;
+
+    let conn_id = state.next_conn_id();
+    let (kill_tx, mut kill_rx) = watch::channel(false);
+    let (reg_kill_tx, mut reg_kill_rx) = watch::channel(false);
+    let _conn_guard = state.registry.register(ConnEntry {
+        conn_id,
+        kind: ConnKind::Worker {
+            worker_id: hello.id.clone(),
+        },
+        peer,
+        token_id: auth.token_id.clone(),
+        token_name: auth.token_name.clone(),
+        connected_at: Instant::now(),
+        kill: reg_kill_tx,
+    });
+
+    if !state.tokens.is_token_active(&auth.token_id) {
+        return Ok(());
+    }
+
+    let abort = AbortHandle::new();
+    let killable_reader = KillableRead {
+        inner: reader,
+        abort: Arc::clone(&abort),
+    };
+    let killable_writer = KillableWrite {
+        inner: writer,
+        abort: Arc::clone(&abort),
+    };
+    let (rpc, mut req_rx, mut notif_rx) =
+        RpcClient::spawn_with_limit(killable_reader, killable_writer, state.cfg.max_frame_bytes);
+    let max_inflight = hello.caps.max_inflight.clamp(1, 16);
+
+    let handle = Arc::new(WorkerHandle {
+        info: WorkerInfo::from_hello(&hello, peer.to_string()),
+        nonce: hello.nonce.clone(),
+        conn_id,
+        token_id: auth.token_id,
+        token_name: auth.token_name,
+        rpc: rpc.clone(),
+        inflight: Arc::new(Semaphore::new(max_inflight)),
+        active_tasks: AtomicUsize::new(0),
+        missed_pings: AtomicU32::new(0),
+        rtt_ms: AtomicU32::new(RTT_UNSET),
+        connected_at: Instant::now(),
+        kill: kill_tx.clone(),
+    });
+
+    {
+        let mut workers = state.workers.lock().expect("workers lock poisoned");
+        workers.insert(hello.id.clone(), Arc::clone(&handle));
+    }
+
+    // 1. Request guard: workers must never invoke server/controller RPC methods.
+    let req_guard_task = tokio::spawn(async move {
+        while let Some(req) = req_rx.recv().await {
+            let _ = req
+                .responder
+                .err(
+                    ERR_METHOD_NOT_FOUND,
+                    format!("workers cannot invoke method `{}`", req.method),
+                )
+                .await;
+        }
+    });
+
+    // 2. Notification handler: forwards task events, completions, and goodbye.
+    let notif_state = Arc::clone(&state);
+    let notif_worker_id = hello.id.clone();
+    let notif_kill = kill_tx.clone();
+    let notif_task = tokio::spawn(async move {
+        while let Some(notif) = notif_rx.recv().await {
+            match notif.method.as_str() {
+                "fleet/event" => {
+                    let Some(task_id) = notif.params.get("task_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let event = notif.params.get("event").cloned().unwrap_or(Value::Null);
+                    let tasks = notif_state.tasks.lock().expect("tasks lock poisoned");
+                    if let Some(entry) = tasks.get(task_id)
+                        && entry.worker_id == notif_worker_id
+                        && entry.worker_conn_id == conn_id
+                        && entry.events.try_send(event).is_err()
+                    {
+                        entry.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                "fleet/task_done" => {
+                    let Some(task_id) = notif.params.get("task_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let mut tasks = notif_state.tasks.lock().expect("tasks lock poisoned");
+                    if let Some(entry) = tasks.get_mut(task_id)
+                        && entry.worker_id == notif_worker_id
+                        && entry.worker_conn_id == conn_id
+                        && let Some(done_tx) = entry.done.take()
+                    {
+                        let _ = done_tx.send(notif.params);
+                    }
+                }
+                "worker/goodbye" => {
+                    let _ = notif_kill.send(true);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = notif_kill.send(true);
+    });
+
+    // 3. Heartbeat monitor.
+    let hb_interval = state.cfg.heartbeat.max(Duration::from_millis(10));
+    let ping_timeout = state.cfg.ping_timeout.max(Duration::from_millis(10));
+    let max_missed = state.cfg.max_missed.max(1);
+    let hb_handle = Arc::clone(&handle);
+    let hb_kill = kill_tx.clone();
+    let hb_task = tokio::spawn(async move {
+        let start = tokio::time::Instant::now() + hb_interval;
+        let mut ticker = tokio::time::interval_at(start, hb_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let sent_at = Instant::now();
+            let res = tokio::time::timeout(
+                ping_timeout,
+                hb_handle.rpc.request("ping", json!({ "ts": now_ms() })),
+            )
+            .await;
+
+            match res {
+                Ok(Ok(_)) => {
+                    hb_handle.missed_pings.store(0, Ordering::Relaxed);
+                    let rtt = sent_at.elapsed().as_millis().min((RTT_UNSET - 1) as u128) as u32;
+                    hb_handle.rtt_ms.store(rtt, Ordering::Relaxed);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    let missed = hb_handle.missed_pings.fetch_add(1, Ordering::Relaxed) + 1;
+                    if missed >= max_missed {
+                        let _ = hb_kill.send(true);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // Wait until goodbye, EOF, heartbeat failure, eviction, or registry kick sets kill = true.
+    let mut kicked_by_registry = false;
+    loop {
+        if *kill_rx.borrow() {
+            break;
+        }
+        if *reg_kill_rx.borrow() {
+            kicked_by_registry = true;
+            break;
+        }
+        tokio::select! {
+            res = kill_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+            }
+            res = reg_kill_rx.changed() => {
+                if res.is_err() || *reg_kill_rx.borrow() {
+                    kicked_by_registry = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    req_guard_task.abort();
+    notif_task.abort();
+    hb_task.abort();
+    if kicked_by_registry {
+        abort.abort();
+    }
+
+    // Conditional cleanup: only remove this worker ID if our conn_id is still current.
+    {
+        let mut workers = state.workers.lock().expect("workers lock poisoned");
+        if workers
+            .get(&hello.id)
+            .is_some_and(|cur| cur.conn_id == conn_id)
+        {
+            workers.remove(&hello.id);
+        }
+    }
+
+    // Fail any tasks bound to this disconnected worker connection.
+    {
+        let mut tasks = state.tasks.lock().expect("tasks lock poisoned");
+        for (task_id, entry) in tasks.iter_mut() {
+            if entry.worker_id == hello.id && entry.worker_conn_id == conn_id {
+                for kill_tx in &entry.acp_kills {
+                    let _ = kill_tx.send(true);
+                }
+                let _ = entry.first_slot.take();
+                if let Some(done_tx) = entry.done.take() {
+                    let _ = done_tx.send(json!({
+                        "task_id": task_id,
+                        "disconnected": true,
+                        "stop_reason": "error",
+                        "error": "worker disconnected",
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Handles a fleet controller connection after its `ctl_hello` handshake line has been parsed.
+pub async fn handle_ctl<R, W>(
+    reader: R,
+    mut writer: W,
+    peer: SocketAddr,
+    state: Arc<FleetState>,
+    hello: CtlHello,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    if hello.proto != FLEET_PROTO_VERSION {
+        let _ = write_welcome(
+            &mut writer,
+            Welcome {
+                msg_type: "welcome".to_string(),
+                ok: false,
+                proto: Some(FLEET_PROTO_VERSION),
+                role: None,
+                worker_id: None,
+                heartbeat_secs: None,
+                server: None,
+                error: Some("proto_unsupported".to_string()),
+                message: Some(format!("unsupported protocol version {}", hello.proto)),
+            },
+        )
+        .await;
+        return Ok(());
+    }
+
+    let auth = match state.authenticate_audited(Role::Ctl, hello.token.as_deref(), peer) {
+        Ok(auth) => auth,
+        Err(err_code) => {
+            let _ = write_welcome(
+                &mut writer,
+                Welcome {
+                    msg_type: "welcome".to_string(),
+                    ok: false,
+                    proto: Some(FLEET_PROTO_VERSION),
+                    role: None,
+                    worker_id: None,
+                    heartbeat_secs: None,
+                    server: None,
+                    error: Some(err_code.to_string()),
+                    message: Some(if err_code == "token_frozen" {
+                        "controller token is frozen".to_string()
+                    } else if err_code == "token_expired" {
+                        "controller token has expired".to_string()
+                    } else {
+                        "controller authentication failed".to_string()
+                    }),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    let worker_count = {
+        let workers = state.workers.lock().expect("workers lock poisoned");
+        workers.len()
+    };
+    let (active_acp, max_acp) = state.acp_counts();
+
+    write_welcome(
+        &mut writer,
+        Welcome {
+            msg_type: "welcome".to_string(),
+            ok: true,
+            proto: Some(FLEET_PROTO_VERSION),
+            role: Some("ctl".to_string()),
+            worker_id: None,
+            heartbeat_secs: None,
+            server: Some(json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "workers": worker_count,
+                "acp": {
+                    "active": active_acp,
+                    "max": max_acp,
+                }
+            })),
+            error: None,
+            message: None,
+        },
+    )
+    .await?;
+
+    let ctl_conn_id = state.next_conn_id();
+    let (kill_tx, mut kill_rx) = watch::channel(false);
+    let _conn_guard = state.registry.register(ConnEntry {
+        conn_id: ctl_conn_id,
+        kind: ConnKind::Ctl {
+            client: hello.client.clone(),
+        },
+        peer,
+        token_id: auth.token_id.clone(),
+        token_name: auth.token_name.clone(),
+        connected_at: Instant::now(),
+        kill: kill_tx,
+    });
+
+    if !state.tokens.is_token_active(&auth.token_id) {
+        return Ok(());
+    }
+
+    let abort = AbortHandle::new();
+    let killable_reader = KillableRead {
+        inner: reader,
+        abort: Arc::clone(&abort),
+    };
+    let killable_writer = KillableWrite {
+        inner: writer,
+        abort: Arc::clone(&abort),
+    };
+    let (ctl_rpc, mut req_rx, mut notif_rx) =
+        RpcClient::spawn_with_limit(killable_reader, killable_writer, state.cfg.max_frame_bytes);
+
+    let notif_drain = tokio::spawn(async move { while notif_rx.recv().await.is_some() {} });
+
+    let mut req_tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = wait_for_kill_signal(&mut kill_rx) => {
+                break;
+            }
+            maybe_req = req_rx.recv() => {
+                let Some(req) = maybe_req else {
+                    break;
+                };
+                let req_state = Arc::clone(&state);
+                let req_ctl_rpc = ctl_rpc.clone();
+                let req_scope = auth.scope.clone();
+                let req_actor = AuditActor::new("ctl")
+                    .token(auth.token_id.clone(), auth.token_name.clone())
+                    .peer(peer);
+                req_tasks.spawn(async move {
+                    handle_ctl_request(req, req_state, req_ctl_rpc, ctl_conn_id, req_actor, req_scope)
+                        .await;
+                });
+            }
+        }
+        while req_tasks.try_join_next().is_some() {}
+    }
+
+    req_tasks.abort_all();
+    notif_drain.abort();
+    abort.abort();
+
+    // Controller disconnected: cancel all active tasks owned by this controller connection.
+    let to_cancel: Vec<(String, String)> = {
+        let mut tasks = state.tasks.lock().expect("tasks lock poisoned");
+        let mut out = Vec::new();
+        for (task_id, entry) in tasks.iter_mut() {
+            if entry.ctl_conn_id == ctl_conn_id {
+                for kill_tx in &entry.acp_kills {
+                    let _ = kill_tx.send(true);
+                }
+                let _ = entry.first_slot.take();
+                if let Some(done_tx) = entry.done.take() {
+                    let _ = done_tx.send(json!({
+                        "task_id": task_id,
+                        "disconnected": true,
+                        "stop_reason": "cancelled",
+                        "error": "controller disconnected",
+                    }));
+                }
+                out.push((task_id.clone(), entry.worker_id.clone()));
+            }
+        }
+        out
+    };
+
+    for (task_id, worker_id) in to_cancel {
+        let worker = {
+            let workers = state.workers.lock().expect("workers lock poisoned");
+            workers.get(&worker_id).cloned()
+        };
+        if let Some(w) = worker {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    w.rpc.request("fleet/cancel", json!({ "task_id": task_id })),
+                )
+                .await;
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Builds the audit `detail` object for a ctl request (never includes secrets).
+fn ctl_audit_detail(method: &str, params: &Value) -> Value {
+    let text = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| Value::String(truncate_detail(s)))
+            .unwrap_or(Value::Null)
+    };
+    match method {
+        "fleet/exec" => json!({
+            "command": text("command"),
+            "cwd": text("cwd"),
+            "timeout_ms": params.get("timeout_ms").cloned().unwrap_or(Value::Null),
+        }),
+        "fleet/tool" => json!({
+            "tool": text("name"),
+            "arguments": params
+                .get("arguments")
+                .map(|a| Value::String(truncate_detail(&a.to_string())))
+                .unwrap_or(Value::Null),
+        }),
+        "fleet/prompt" => json!({
+            "prompt": text("prompt"),
+            "backend": text("backend"),
+            "model": text("model"),
+            "reasoning": text("reasoning"),
+        }),
+        "fleet/cancel" => json!({ "task_id": text("task_id") }),
+        _ => Value::Null,
+    }
+}
+
+async fn handle_ctl_request(
+    req: IncomingRequest,
+    state: Arc<FleetState>,
+    ctl_rpc: RpcClient,
+    ctl_conn_id: u64,
+    actor: AuditActor,
+    scope: Option<TokenScope>,
+) {
+    let action_denied = scope_check_action(scope.as_ref(), &req.method, &req.params);
+    let audited = matches!(
+        req.method.as_str(),
+        "fleet/exec" | "fleet/tool" | "fleet/prompt" | "fleet/cancel"
+    );
+    let action = req.method.replace('/', ".");
+    let target = req
+        .params
+        .get("selector")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let detail = if audited {
+        ctl_audit_detail(&req.method, &req.params)
+    } else {
+        Value::Null
+    };
+    let started = Instant::now();
+    let result = if let Some(denied) = action_denied {
+        Err(denied)
+    } else {
+        match req.method.as_str() {
+            "fleet/list" => handle_ctl_list(&req.params, &state, scope.as_ref()),
+            "fleet/exec" | "fleet/tool" => {
+                handle_ctl_tool_fanout(&req, Arc::clone(&state), ctl_rpc.clone(), scope.as_ref())
+                    .await
+            }
+            "fleet/prompt" => {
+                handle_ctl_prompt(
+                    &req.params,
+                    Arc::clone(&state),
+                    ctl_rpc.clone(),
+                    ctl_conn_id,
+                    scope.as_ref(),
+                    PromptStartAudit {
+                        actor: actor.clone(),
+                        target: target.clone(),
+                        detail: detail.clone(),
+                    },
+                )
+                .await
+            }
+            "fleet/cancel" => handle_ctl_cancel(&req.params, &state, scope.as_ref()),
+            other => Err((
+                ERR_METHOD_NOT_FOUND,
+                format!("unknown fleet method `{other}`"),
+            )),
+        }
+    };
+
+    if audited {
+        let mut detail = detail;
+        if let Some(obj) = detail.as_object_mut() {
+            obj.insert(
+                "duration_ms".to_string(),
+                json!(started.elapsed().as_millis() as u64),
+            );
+            if let Ok(val) = &result {
+                // The matched worker ids are hoisted to `detail.workers` so they are
+                // easy to query; the rest of the summary stays under `detail.result`.
+                let mut summary = val.clone();
+                if let Some(workers) = summary.as_object_mut().and_then(|o| o.remove("workers")) {
+                    obj.insert("workers".to_string(), workers);
+                }
+                obj.insert("result".to_string(), summary);
+            }
+        }
+        match &result {
+            Ok(_) => state.audit.ok(&action, actor, target, detail),
+            Err((code, msg)) if *code == ERR_DENIED => {
+                state
+                    .audit
+                    .denied(&action, actor, target, detail, msg.clone())
+            }
+            Err((_, msg)) => state
+                .audit
+                .error(&action, actor, target, detail, msg.clone()),
+        }
+    }
+
+    match result {
+        Ok(val) => {
+            let _ = req.responder.ok(val).await;
+        }
+        Err((code, msg)) => {
+            let _ = req.responder.err(code, msg).await;
+        }
+    }
+}
+
+/// Context for the `fleet.prompt.start` audit record, written once the target worker is
+/// known and in scope.
+struct PromptStartAudit {
+    actor: AuditActor,
+    target: Option<String>,
+    detail: Value,
+}
+
+/// Denies `method` when the token scope does not list its action. `fleet/tool` is also
+/// checked against the tool allowlist, and the `shell` tool additionally requires `exec`
+/// (otherwise `fleet/tool {name: "shell"}` would bypass the `exec` action).
+fn scope_check_action(
+    scope: Option<&TokenScope>,
+    method: &str,
+    params: &Value,
+) -> Option<(i64, String)> {
+    let scope = scope?;
+    let action = method.strip_prefix("fleet/")?;
+    if !scope.allows_action(action) {
+        return Some((
+            ERR_DENIED,
+            format!("token scope does not permit action `{action}`"),
+        ));
+    }
+    if method == "fleet/tool" {
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        if !scope.allows_tool(name) {
+            return Some((
+                ERR_DENIED,
+                format!("token scope does not permit tool `{}`", name.trim()),
+            ));
+        }
+        if name.trim().eq_ignore_ascii_case("shell") && !scope.allows_action("exec") {
+            return Some((
+                ERR_DENIED,
+                "token scope does not permit tool `shell` (requires action `exec`)".to_string(),
+            ));
+        }
+    }
+    None
+}
+
+/// Denies the request if any of `matched` is outside the token's worker scope.
+fn scope_check_workers(
+    scope: Option<&TokenScope>,
+    matched: &[Arc<WorkerHandle>],
+) -> std::result::Result<(), (i64, String)> {
+    let Some(scope) = scope else {
+        return Ok(());
+    };
+    let mut outside: Vec<&str> = matched
+        .iter()
+        .filter(|w| !scope.allows_worker(&w.info))
+        .map(|w| w.info.id.as_str())
+        .collect();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    outside.sort_unstable();
+    Err((
+        ERR_DENIED,
+        format!(
+            "token scope does not cover worker(s): {}",
+            outside.join(", ")
+        ),
+    ))
+}
+
+fn handle_ctl_list(
+    params: &Value,
+    state: &FleetState,
+    scope: Option<&TokenScope>,
+) -> std::result::Result<Value, (i64, String)> {
+    let raw_sel = params
+        .get("selector")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
+    let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+    let mut matched = state.snapshot_workers(&selector);
+    if let Some(scope) = scope {
+        matched.retain(|w| scope.allows_worker(&w.info));
+    }
+
+    let mut views: Vec<WorkerView> = matched
+        .into_iter()
+        .map(|w| {
+            let (status, rtt_ms, active_tasks, inflight) = worker_metrics(&w);
+            WorkerView {
+                id: w.info.id.clone(),
+                hostname: w.info.hostname.clone(),
+                os: w.info.os.clone(),
+                arch: w.info.arch.clone(),
+                version: w.info.version.clone(),
+                cwd: w.info.cwd.clone(),
+                tags: w.info.tags.clone(),
+                permission: w.info.permission.clone(),
+                allow_outside_workspace: w.info.allow_outside_workspace,
+                prompt: w.info.caps.prompt,
+                peer: w.info.peer.clone(),
+                connected_secs: w.connected_at.elapsed().as_secs(),
+                rtt_ms,
+                status,
+                active_tasks,
+                inflight,
+                token_id: Some(w.token_id.clone()),
+                token_name: Some(w.token_name.clone()),
+            }
+        })
+        .collect();
+    views.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let (active, max) = state.acp_counts();
+    Ok(json!({
+        "workers": views,
+        "acp": {
+            "active": active,
+            "max": max,
+        }
+    }))
+}
+
+async fn handle_ctl_tool_fanout(
+    req: &IncomingRequest,
+    state: Arc<FleetState>,
+    ctl_rpc: RpcClient,
+    scope: Option<&TokenScope>,
+) -> std::result::Result<Value, (i64, String)> {
+    let raw_sel = req
+        .params
+        .get("selector")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `selector`".to_string()))?;
+    let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+
+    let (tool_name, arguments, timeout_ms) = if req.method == "fleet/exec" {
+        let command = req
+            .params
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `command`".to_string()))?;
+        let timeout_ms = req
+            .params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(30_000);
+        let mut args = json!({
+            "command": command,
+            "timeout_ms": timeout_ms,
+        });
+        if let Some(cwd) = req.params.get("cwd").and_then(Value::as_str) {
+            args.as_object_mut()
+                .expect("object")
+                .insert("cwd".to_string(), json!(cwd));
+        }
+        ("shell".to_string(), args, timeout_ms)
+    } else {
+        let parsed: ToolCallParams = serde_json::from_value(req.params.clone())
+            .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid tool call params: {e}")))?;
+        let timeout_ms = req
+            .params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(30_000);
+        (parsed.name, parsed.arguments, timeout_ms)
+    };
+
+    let parallel = req
+        .params
+        .get("parallel")
+        .and_then(Value::as_u64)
+        .unwrap_or(state.cfg.max_parallel as u64)
+        .clamp(1, state.cfg.max_parallel.max(1) as u64) as usize;
+
+    let matched = state.snapshot_workers(&selector);
+    if matched.is_empty() {
+        return Err((
+            ERR_NO_WORKERS,
+            format!("no connected workers matched `{raw_sel}`"),
+        ));
+    }
+    scope_check_workers(scope, &matched)?;
+
+    let total = matched.len();
+    let mut worker_ids: Vec<String> = matched.iter().map(|w| w.info.id.clone()).collect();
+    worker_ids.sort();
+    let req_id_json = serde_json::to_value(&req.id).unwrap_or(Value::Null);
+    let fan_sem = Arc::new(Semaphore::new(parallel));
+    let mut join_set = JoinSet::new();
+
+    for worker in matched {
+        let fan_permit = fan_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| (-32000, "fanout semaphore closed".to_string()))?;
+        let ctl_rpc_clone = ctl_rpc.clone();
+        let req_id_clone = req_id_json.clone();
+        let tool_name_clone = tool_name.clone();
+        let args_clone = arguments.clone();
+
+        join_set.spawn(async move {
+            let _fan_permit = fan_permit;
+            let started = Instant::now();
+            let Ok(_inflight_permit) = worker.inflight.clone().try_acquire_owned() else {
+                let _ = ctl_rpc_clone
+                    .notify(
+                        "fleet/result",
+                        json!({
+                            "req": req_id_clone,
+                            "worker": worker.info.id,
+                            "status": "busy",
+                            "output": "worker busy (max_inflight reached)",
+                            "isError": true,
+                            "exitCode": Value::Null,
+                            "duration_ms": 0,
+                        }),
+                    )
+                    .await;
+                return "busy";
+            };
+
+            let call_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
+            let rpc_res = tokio::time::timeout(
+                call_timeout,
+                worker.rpc.request(
+                    "harness/tool_call",
+                    json!({
+                        "name": tool_name_clone,
+                        "arguments": args_clone,
+                    }),
+                ),
+            )
+            .await;
+
+            let (status, output, is_error, exit_code) = match rpc_res {
+                Ok(Ok(val)) => {
+                    let output = val
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| val.to_string());
+                    let mut is_error = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    let exit_code = if tool_name_clone == "shell" {
+                        val.get("exitCode")
+                            .and_then(Value::as_i64)
+                            .and_then(|c| i32::try_from(c).ok())
+                            .or_else(|| parse_shell_exit_code(&output))
+                    } else {
+                        None
+                    };
+                    if exit_code.is_some_and(|c| c != 0) {
+                        is_error = true;
+                    }
+                    let status = if !is_error {
+                        "ok"
+                    } else if exit_code.is_none() && is_denied_message(&output) {
+                        "denied"
+                    } else {
+                        "failed"
+                    };
+                    (status, output, is_error, exit_code)
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    let status = if msg.contains("EOF") || msg.contains("closed") {
+                        "offline"
+                    } else if is_denied_message(&msg) {
+                        "denied"
+                    } else {
+                        "failed"
+                    };
+                    (status, msg, true, None)
+                }
+                Err(_) => ("timeout", "tool call timed out".to_string(), true, None),
+            };
+
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let _ = ctl_rpc_clone
+                .notify(
+                    "fleet/result",
+                    json!({
+                        "req": req_id_clone,
+                        "worker": worker.info.id,
+                        "status": status,
+                        "output": output,
+                        "isError": is_error,
+                        "exitCode": exit_code,
+                        "duration_ms": duration_ms,
+                    }),
+                )
+                .await;
+
+            status
+        });
+    }
+
+    let mut ok_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut denied_count = 0usize;
+    let mut busy_count = 0usize;
+    let mut timeout_count = 0usize;
+    let mut offline_count = 0usize;
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok("ok") => ok_count += 1,
+            Ok("timeout") => timeout_count += 1,
+            Ok("offline") => offline_count += 1,
+            Ok("denied") => denied_count += 1,
+            Ok("busy") => busy_count += 1,
+            _ => failed_count += 1,
+        }
+    }
+
+    Ok(json!({
+        "workers": worker_ids,
+        "total": total,
+        "ok": ok_count,
+        "failed": failed_count,
+        "denied": denied_count,
+        "busy": busy_count,
+        "timeout": timeout_count,
+        "offline": offline_count,
+    }))
+}
+
+async fn handle_ctl_prompt(
+    params: &Value,
+    state: Arc<FleetState>,
+    ctl_rpc: RpcClient,
+    ctl_conn_id: u64,
+    scope: Option<&TokenScope>,
+    start_audit: PromptStartAudit,
+) -> std::result::Result<Value, (i64, String)> {
+    let raw_sel = params
+        .get("selector")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `selector`".to_string()))?;
+    let prompt = params
+        .get("prompt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `prompt`".to_string()))?
+        .to_string();
+    let backend = params
+        .get("backend")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let model = params
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let reasoning = params
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let timeout_secs = params
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(1800);
+    let queue_secs = params
+        .get("queue_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(30);
+    let show_thoughts = params
+        .get("show_thoughts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let advisor: Option<AdvisorPolicy> = match params.get("advisor") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value(val.clone())
+                .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid `advisor` policy: {e}")))?,
+        ),
+    };
+
+    let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+    let matched = state.snapshot_workers(&selector);
+    if matched.is_empty() {
+        return Err((
+            ERR_NO_WORKERS,
+            format!("no connected workers matched `{raw_sel}`"),
+        ));
+    }
+    scope_check_workers(scope, &matched)?;
+    if matched.len() > 1 {
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!(
+                "fleet/prompt requires a selector matching exactly 1 worker (matched {})",
+                matched.len()
+            ),
+        ));
+    }
+    let worker = matched.into_iter().next().expect("checked len == 1");
+
+    // Only now is the target known and in scope: record the start.
+    let mut start_detail = start_audit.detail;
+    if let Some(obj) = start_detail.as_object_mut() {
+        obj.insert("workers".to_string(), json!([worker.info.id.clone()]));
+    }
+    state.audit.ok(
+        "fleet.prompt.start",
+        start_audit.actor,
+        start_audit.target,
+        start_detail,
+    );
+
+    if !worker.info.caps.prompt {
+        return Err((
+            ERR_DENIED,
+            format!("worker `{}` does not allow remote prompts", worker.info.id),
+        ));
+    }
+
+    let max_tasks = worker.info.caps.max_tasks.max(1);
+    if worker
+        .active_tasks
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            if cur < max_tasks { Some(cur + 1) } else { None }
+        })
+        .is_err()
+    {
+        return Err((
+            ERR_WORKER_BUSY,
+            format!("worker `{}` is at max concurrent tasks", worker.info.id),
+        ));
+    }
+    let _active_guard = ActiveTaskGuard {
+        worker: Arc::clone(&worker),
+    };
+
+    let permit = tokio::time::timeout(
+        Duration::from_secs(queue_secs),
+        state.acp_slots.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        (
+            ERR_ACP_CAPACITY,
+            "server ACP capacity exhausted (queue timeout)".to_string(),
+        )
+    })?
+    .map_err(|_| (-32000, "ACP semaphore closed".to_string()))?;
+
+    let task_id = format!("t-{}", state.task_seq.fetch_add(1, Ordering::Relaxed));
+    let ticket = random_hex(16);
+    let (events_tx, mut events_rx) = mpsc::channel::<Value>(EVENT_CHANNEL_BOUND);
+    let (done_tx, done_rx) = oneshot::channel::<Value>();
+    let dropped = Arc::new(AtomicU64::new(0));
+
+    {
+        let mut tasks = state.tasks.lock().expect("tasks lock poisoned");
+        tasks.insert(
+            task_id.clone(),
+            TaskEntry {
+                worker_id: worker.info.id.clone(),
+                worker_conn_id: worker.conn_id,
+                token_id: worker.token_id.clone(),
+                token_name: worker.token_name.clone(),
+                ticket: ticket.clone(),
+                ctl_conn_id,
+                first_slot: Some(permit),
+                acp_count: 0,
+                acp_kills: Vec::new(),
+                events: events_tx,
+                done: Some(done_tx),
+                dropped: Arc::clone(&dropped),
+            },
+        );
+    }
+
+    let fwd_rpc = ctl_rpc.clone();
+    let fwd_task_id = task_id.clone();
+    let fwd_worker_id = worker.info.id.clone();
+    let mut fwd_handle = tokio::spawn(async move {
+        let mut seq: u64 = 1;
+        while let Some(ev) = events_rx.recv().await {
+            let _ = fwd_rpc
+                .notify(
+                    "fleet/event",
+                    json!({
+                        "task_id": fwd_task_id,
+                        "worker": fwd_worker_id,
+                        "seq": seq,
+                        "event": ev,
+                    }),
+                )
+                .await;
+            seq += 1;
+        }
+    });
+
+    let run_params = RunTaskParams {
+        task_id: task_id.clone(),
+        ticket,
+        prompt,
+        backend,
+        model,
+        reasoning,
+        timeout_secs: Some(timeout_secs),
+        show_thoughts,
+        advisor,
+    };
+    let run_payload = serde_json::to_value(&run_params)
+        .map_err(|e| (-32000, format!("failed to serialize run_task params: {e}")))?;
+
+    let ack_res = tokio::time::timeout(
+        Duration::from_secs(15),
+        worker.rpc.request("fleet/run_task", run_payload),
+    )
+    .await;
+
+    match ack_res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            if let Some(entry) = state.remove_task(&task_id) {
+                for kill_tx in &entry.acp_kills {
+                    let _ = kill_tx.send(true);
+                }
+            }
+            fwd_handle.abort();
+            return Err((
+                ERR_WORKER_DISCONNECTED,
+                format!("worker rejected or failed run_task: {err}"),
+            ));
+        }
+        Err(_) => {
+            if let Some(entry) = state.remove_task(&task_id) {
+                for kill_tx in &entry.acp_kills {
+                    let _ = kill_tx.send(true);
+                }
+            }
+            fwd_handle.abort();
+            return Err((
+                ERR_TIMEOUT,
+                "timed out waiting for worker run_task acknowledgement".to_string(),
+            ));
+        }
+    }
+
+    let deadline = Duration::from_secs(timeout_secs.saturating_add(15));
+    match tokio::time::timeout(deadline, done_rx).await {
+        Err(_) => {
+            if let Some(entry) = state.remove_task(&task_id) {
+                for kill_tx in &entry.acp_kills {
+                    let _ = kill_tx.send(true);
+                }
+            }
+            let cancel_worker = Arc::clone(&worker);
+            let cancel_tid = task_id.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    cancel_worker
+                        .rpc
+                        .request("fleet/cancel", json!({ "task_id": cancel_tid })),
+                )
+                .await;
+            });
+            if tokio::time::timeout(Duration::from_millis(200), &mut fwd_handle)
+                .await
+                .is_err()
+            {
+                fwd_handle.abort();
+            }
+            Err((ERR_TIMEOUT, format!("fleet task `{task_id}` timed out")))
+        }
+        Ok(Err(_)) => {
+            if let Some(entry) = state.remove_task(&task_id) {
+                for kill_tx in &entry.acp_kills {
+                    let _ = kill_tx.send(true);
+                }
+            }
+            if tokio::time::timeout(Duration::from_millis(200), &mut fwd_handle)
+                .await
+                .is_err()
+            {
+                fwd_handle.abort();
+            }
+            Err((
+                ERR_WORKER_DISCONNECTED,
+                "worker disconnected before task completion".to_string(),
+            ))
+        }
+        Ok(Ok(done_val)) => {
+            if let Some(entry) = state.remove_task(&task_id) {
+                for kill_tx in &entry.acp_kills {
+                    let _ = kill_tx.send(true);
+                }
+            }
+            if tokio::time::timeout(Duration::from_secs(2), &mut fwd_handle)
+                .await
+                .is_err()
+            {
+                fwd_handle.abort();
+            }
+
+            if done_val
+                .get("disconnected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let msg = done_val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("worker disconnected")
+                    .to_string();
+                return Err((ERR_WORKER_DISCONNECTED, msg));
+            }
+
+            let stop_reason = done_val.get("stop_reason").cloned().unwrap_or(Value::Null);
+            let error = done_val.get("error").cloned().unwrap_or(Value::Null);
+            let dropped_events = dropped.load(Ordering::Relaxed);
+
+            Ok(json!({
+                "task_id": task_id,
+                "worker": worker.info.id,
+                "workers": [worker.info.id],
+                "stop_reason": stop_reason,
+                "error": error,
+                "dropped_events": dropped_events,
+            }))
+        }
+    }
+}
+
+fn handle_ctl_cancel(
+    params: &Value,
+    state: &FleetState,
+    scope: Option<&TokenScope>,
+) -> std::result::Result<Value, (i64, String)> {
+    let parsed: CancelTaskParams = serde_json::from_value(params.clone())
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid cancel params: {e}")))?;
+
+    if let Some(scope) = scope.filter(|sc| !sc.workers.is_empty()) {
+        let task_worker = {
+            let tasks = state.tasks.lock().expect("tasks lock poisoned");
+            tasks.get(&parsed.task_id).map(|e| e.worker_id.clone())
+        };
+        if let Some(wid) = task_worker {
+            let in_scope = state
+                .workers
+                .lock()
+                .expect("workers lock poisoned")
+                .get(&wid)
+                .is_some_and(|w| scope.allows_worker(&w.info));
+            if !in_scope {
+                return Err((
+                    ERR_DENIED,
+                    format!("token scope does not cover worker(s): {wid}"),
+                ));
+            }
+        }
+    }
+
+    let worker_id = {
+        let tasks = state.tasks.lock().expect("tasks lock poisoned");
+        let Some(entry) = tasks.get(&parsed.task_id) else {
+            return Ok(json!({ "cancelled": false }));
+        };
+        for kill_tx in &entry.acp_kills {
+            let _ = kill_tx.send(true);
+        }
+        entry.worker_id.clone()
+    };
+
+    let worker = {
+        let workers = state.workers.lock().expect("workers lock poisoned");
+        workers.get(&worker_id).cloned()
+    };
+    if let Some(w) = worker {
+        let task_id = parsed.task_id;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                w.rpc.request("fleet/cancel", json!({ "task_id": task_id })),
+            )
+            .await;
+        });
+    }
+
+    Ok(json!({ "cancelled": true }))
+}
+
+async fn wait_for_kill_signal(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn is_denied_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("permission denied") || lower.contains("refused")
+}
+
+async fn write_welcome<W: AsyncWrite + Unpin>(writer: &mut W, welcome: Welcome) -> Result<()> {
+    write_json_line(writer, &welcome).await
+}
+
+async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> Result<()> {
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::WorkerCaps;
+    use tokio::io::{AsyncBufReadExt, BufReader, duplex};
+
+    fn test_worker_hello(id: &str, nonce: &str, token: Option<&str>) -> WorkerHello {
+        WorkerHello {
+            msg_type: "worker_hello".to_string(),
+            proto: FLEET_PROTO_VERSION,
+            token: token.map(ToString::to_string),
+            id: id.to_string(),
+            nonce: nonce.to_string(),
+            version: "0.1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            hostname: "node-a".to_string(),
+            cwd: "/work".to_string(),
+            tags: vec!["gpu".to_string()],
+            permission: "auto-read".to_string(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps {
+                tools: vec!["ls".into(), "read".into(), "shell".into()],
+                prompt: true,
+                max_tasks: 2,
+                max_inflight: 4,
+            },
+        }
+    }
+
+    #[test]
+    fn token_role_separation_and_loopback_rules() {
+        let loopback: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let remote: SocketAddr = "10.1.2.3:4000".parse().unwrap();
+
+        // Worker-only token configured, no ctl_token, no fallback_token:
+        // - worker auth requires worker_token
+        // - ctl auth NEVER accepts worker_token; only loopback allowed when no ctl/fallback
+        let worker_only = FleetState::new(
+            FleetServerConfig {
+                worker_token: Some("wk-secret".into()),
+                ctl_token: None,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(worker_only.verify_worker_token(Some("wk-secret")));
+        assert!(!worker_only.verify_worker_token(Some("wrong")));
+        assert!(!worker_only.verify_worker_token(None));
+        assert!(worker_only.verify_legacy_token(Some("wk-secret")));
+        assert!(!worker_only.verify_legacy_token(None));
+        assert!(!worker_only.verify_ctl_token(Some("wk-secret"), remote));
+        assert!(!worker_only.verify_ctl_token(None, remote));
+        assert!(worker_only.verify_ctl_token(None, loopback));
+
+        // Separate worker_token and ctl_token:
+        let split_tokens = FleetState::new(
+            FleetServerConfig {
+                worker_token: Some("wk-secret".into()),
+                ctl_token: Some("ctl-secret".into()),
+                ..Default::default()
+            },
+            Some("fallback-secret".into()),
+        );
+        assert!(split_tokens.verify_worker_token(Some("wk-secret")));
+        assert!(!split_tokens.verify_worker_token(Some("ctl-secret")));
+        assert!(!split_tokens.verify_ctl_token(Some("wk-secret"), loopback));
+        assert!(!split_tokens.verify_ctl_token(Some("wk-secret"), remote));
+        assert!(!split_tokens.verify_ctl_token(Some("fallback-secret"), loopback));
+        assert!(split_tokens.verify_ctl_token(Some("ctl-secret"), remote));
+
+        // Fallback token only:
+        let fb_only = FleetState::new(FleetServerConfig::default(), Some("shared".into()));
+        assert!(fb_only.verify_worker_token(Some("shared")));
+        assert!(fb_only.verify_ctl_token(Some("shared"), remote));
+        assert!(!fb_only.verify_ctl_token(None, loopback));
+        assert!(fb_only.verify_legacy_token(Some("shared")));
+        assert!(!fb_only.verify_legacy_token(None));
+    }
+
+    #[tokio::test]
+    async fn worker_same_nonce_replaces_old_and_stale_cleanup_preserves_new() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+
+        let (srv_a, cli_a) = duplex(8192);
+        let (ra, wa) = tokio::io::split(srv_a);
+        let (cli_ra, _cli_wa) = tokio::io::split(cli_a);
+        let mut lines_a = BufReader::new(cli_ra).lines();
+
+        let h1 = tokio::spawn(handle_worker(
+            ra,
+            wa,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w1", "nonce-1", None),
+        ));
+        let w1_welcome: Welcome =
+            serde_json::from_str(&lines_a.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(w1_welcome.ok);
+        let conn1 = state.workers.lock().unwrap().get("w1").unwrap().conn_id;
+
+        // Reconnect with same nonce -> replaces conn1 cleanly.
+        let (srv_b, cli_b) = duplex(8192);
+        let (rb, wb) = tokio::io::split(srv_b);
+        let (cli_rb, cli_wb) = tokio::io::split(cli_b);
+        let mut lines_b = BufReader::new(cli_rb).lines();
+
+        let h2 = tokio::spawn(handle_worker(
+            rb,
+            wb,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w1", "nonce-1", None),
+        ));
+        let w2_welcome: Welcome =
+            serde_json::from_str(&lines_b.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(w2_welcome.ok);
+
+        // Old connection exits; its stale conn_id cleanup must NOT remove conn2.
+        h1.await.unwrap().unwrap();
+        let cur_conn = state.workers.lock().unwrap().get("w1").unwrap().conn_id;
+        assert_ne!(cur_conn, conn1);
+
+        drop(cli_wb);
+        drop(lines_b);
+        h2.await.unwrap().unwrap();
+        assert!(!state.workers.lock().unwrap().contains_key("w1"));
+    }
+
+    #[tokio::test]
+    async fn worker_different_nonce_live_old_returns_id_conflict() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50002".parse().unwrap();
+
+        let (srv_a, cli_a) = duplex(8192);
+        let (ra, wa) = tokio::io::split(srv_a);
+        let (cli_ra, mut cli_wa) = tokio::io::split(cli_a);
+
+        let h1 = tokio::spawn(handle_worker(
+            ra,
+            wa,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w1", "nonce-old", None),
+        ));
+
+        // Responder task on client side: consume welcome, then answer ping.
+        let ping_responder = tokio::spawn(async move {
+            let mut lines = BufReader::new(cli_ra).lines();
+            let welcome: Welcome =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(welcome.ok);
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("ping") {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": { "ok": true }
+                    });
+                    let mut s = serde_json::to_string(&resp).unwrap();
+                    s.push('\n');
+                    let _ = cli_wa.write_all(s.as_bytes()).await;
+                    let _ = cli_wa.flush().await;
+                }
+            }
+        });
+
+        // Wait until w1 is registered.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let (srv_b, cli_b) = duplex(8192);
+        let (rb, wb) = tokio::io::split(srv_b);
+        let (cli_rb, _cli_wb) = tokio::io::split(cli_b);
+        let mut lines_b = BufReader::new(cli_rb).lines();
+
+        let h2 = tokio::spawn(handle_worker(
+            rb,
+            wb,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w1", "nonce-new", None),
+        ));
+        let w2_welcome: Welcome =
+            serde_json::from_str(&lines_b.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(!w2_welcome.ok);
+        assert_eq!(w2_welcome.error.as_deref(), Some("id_conflict"));
+        h2.await.unwrap().unwrap();
+
+        // Old worker must still be registered.
+        assert_eq!(
+            state.workers.lock().unwrap().get("w1").unwrap().nonce,
+            "nonce-old"
+        );
+
+        ping_responder.abort();
+        drop(h1);
+    }
+
+    #[tokio::test]
+    async fn worker_different_nonce_dead_old_replaces() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50003".parse().unwrap();
+
+        let (srv_a, cli_a) = duplex(8192);
+        let (ra, wa) = tokio::io::split(srv_a);
+        let (cli_ra, cli_wa) = tokio::io::split(cli_a);
+        let mut lines_a = BufReader::new(cli_ra).lines();
+
+        let h1 = tokio::spawn(handle_worker(
+            ra,
+            wa,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w1", "nonce-dead", None),
+        ));
+        let w1_welcome: Welcome =
+            serde_json::from_str(&lines_a.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(w1_welcome.ok);
+        let old_conn_id = state.workers.lock().unwrap().get("w1").unwrap().conn_id;
+
+        // Close client writer so old worker's ping fails immediately.
+        drop(cli_wa);
+        drop(lines_a);
+        h1.await.unwrap().unwrap();
+
+        // Also test live-but-unresponsive old worker: insert dummy dead RPC or keep open without replying?
+        // Above already tests EOF; let's test an open socket that immediately hits EOF on ping.
+        let (srv_b, cli_b) = duplex(8192);
+        let (rb, wb) = tokio::io::split(srv_b);
+        let (cli_rb, cli_wb) = tokio::io::split(cli_b);
+        let mut lines_b = BufReader::new(cli_rb).lines();
+
+        let h2 = tokio::spawn(handle_worker(
+            rb,
+            wb,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w1", "nonce-fresh", None),
+        ));
+        let w2_welcome: Welcome =
+            serde_json::from_str(&lines_b.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(w2_welcome.ok);
+        let cur = state.workers.lock().unwrap().get("w1").unwrap().clone();
+        assert_eq!(cur.nonce, "nonce-fresh");
+        assert_ne!(cur.conn_id, old_conn_id);
+
+        drop(cli_wb);
+        drop(lines_b);
+        h2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_sent_request_receives_method_not_found() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50004".parse().unwrap();
+
+        let (srv, cli) = duplex(8192);
+        let (r, w) = tokio::io::split(srv);
+        let (cli_r, mut cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r).lines();
+
+        let h = tokio::spawn(handle_worker(
+            r,
+            w,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w1", "n1", None),
+        ));
+        let welcome: Welcome =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome.ok);
+
+        let rogue_req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "fleet/list",
+            "params": {}
+        });
+        let mut line = serde_json::to_string(&rogue_req).unwrap();
+        line.push('\n');
+        cli_w.write_all(line.as_bytes()).await.unwrap();
+        cli_w.flush().await.unwrap();
+
+        let resp_line = lines.next_line().await.unwrap().unwrap();
+        let resp: Value = serde_json::from_str(&resp_line).unwrap();
+        assert_eq!(resp["id"], 99);
+        assert_eq!(resp["error"]["code"], ERR_METHOD_NOT_FOUND);
+
+        drop(cli_w);
+        drop(lines);
+        h.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn ticket_validation_limits_and_permit_release() {
+        let state = FleetState::new(
+            FleetServerConfig {
+                max_acp: 2,
+                max_acp_per_task: 2,
+                ..Default::default()
+            },
+            None,
+        );
+        let first_permit = state.try_acquire_acp_slot().unwrap();
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let (done_tx, _done_rx) = oneshot::channel();
+        state.tasks.lock().unwrap().insert(
+            "t-1".to_string(),
+            TaskEntry {
+                worker_id: "w-alpha".to_string(),
+                worker_conn_id: 1,
+                token_id: "open:worker".to_string(),
+                token_name: "Open (worker)".to_string(),
+                ticket: "secret-ticket".to_string(),
+                ctl_conn_id: 2,
+                first_slot: Some(first_permit),
+                acp_count: 0,
+                acp_kills: Vec::new(),
+                events: events_tx,
+                done: Some(done_tx),
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+        );
+
+        assert_eq!(
+            state
+                .claim_fleet_ticket("t-missing", "secret-ticket")
+                .unwrap_err(),
+            "invalid ticket"
+        );
+        assert_eq!(
+            state.claim_fleet_ticket("t-1", "wrong-ticket").unwrap_err(),
+            "invalid ticket"
+        );
+
+        let (scope1, p1, _k1, tid1, _tname1) =
+            state.claim_fleet_ticket("t-1", "secret-ticket").unwrap();
+        assert_eq!(scope1, "w-alpha");
+        assert_eq!(tid1, "open:worker");
+        assert_eq!(state.acp_counts(), (1, 2));
+
+        let (scope2, p2, _k2, _tid2, _tname2) =
+            state.claim_fleet_ticket("t-1", "secret-ticket").unwrap();
+        assert_eq!(scope2, "w-alpha");
+        assert_eq!(state.acp_counts(), (2, 2));
+
+        // Third claim exceeds max_acp_per_task even if slots were available.
+        assert_eq!(
+            state
+                .claim_fleet_ticket("t-1", "secret-ticket")
+                .unwrap_err(),
+            "busy"
+        );
+
+        drop(p2);
+        assert_eq!(state.acp_counts(), (1, 2));
+        drop(p1);
+        assert_eq!(state.acp_counts(), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn fleet_exec_audit_record_lists_matched_worker_ids() {
+        use crate::fleet::audit::AuditQuery;
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50010".parse().unwrap();
+
+        // Worker side: answers harness/tool_call.
+        let (srv_w, cli_w) = duplex(65536);
+        let (wr, ww) = tokio::io::split(srv_w);
+        let (cli_wr, mut cli_ww) = tokio::io::split(cli_w);
+        let hw = tokio::spawn(handle_worker(
+            wr,
+            ww,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-audit", "n-audit", None),
+        ));
+        let worker_side = tokio::spawn(async move {
+            let mut lines = BufReader::new(cli_wr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let result = match msg.get("method").and_then(Value::as_str) {
+                    Some("ping") => json!({ "ok": true }),
+                    Some("harness/tool_call") => {
+                        json!({ "output": "hi", "isError": false, "exitCode": 0 })
+                    }
+                    _ => continue,
+                };
+                let mut s = serde_json::to_string(
+                    &json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}),
+                )
+                .unwrap();
+                s.push('\n');
+                let _ = cli_ww.write_all(s.as_bytes()).await;
+                let _ = cli_ww.flush().await;
+            }
+        });
+        for _ in 0..100 {
+            if state.workers.lock().unwrap().contains_key("w-audit") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Ctl side.
+        let (srv_c, cli_c) = duplex(65536);
+        let (cr, cw) = tokio::io::split(srv_c);
+        let (cli_cr, mut cli_cw) = tokio::io::split(cli_c);
+        let hello = CtlHello {
+            msg_type: "ctl_hello".into(),
+            proto: FLEET_PROTO_VERSION,
+            token: None,
+            client: "test".into(),
+        };
+        let hc = tokio::spawn(handle_ctl(
+            cr,
+            cw,
+            "127.0.0.1:50011".parse().unwrap(),
+            Arc::clone(&state),
+            hello,
+        ));
+        let mut lines = BufReader::new(cli_cr).lines();
+        let welcome: Welcome =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome.ok);
+        let req = json!({
+            "jsonrpc": "2.0", "id": 7, "method": "fleet/exec",
+            "params": { "selector": "tag:gpu", "command": "echo hi" }
+        });
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        cli_cw.write_all(line.as_bytes()).await.unwrap();
+        cli_cw.flush().await.unwrap();
+        let resp = loop {
+            let v: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if v.get("id") == Some(&json!(7)) {
+                break v;
+            }
+        };
+        // Wire protocol still carries the summary counters.
+        assert_eq!(resp["result"]["total"], 1);
+        assert_eq!(resp["result"]["ok"], 1);
+
+        let recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some("fleet.exec".into()),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].target.as_deref(), Some("tag:gpu"));
+        assert_eq!(recs[0].detail["workers"], json!(["w-audit"]));
+        assert!(recs[0].detail["result"].get("workers").is_none());
+
+        drop(cli_cw);
+        drop(lines);
+        let _ = hc.await;
+        worker_side.abort();
+        hw.abort();
+    }
+
+    /// Spawns a worker task answering ping / tool_call; returns its join handles.
+    async fn spawn_test_worker(
+        state: &Arc<FleetState>,
+        id: &str,
+        tag: &str,
+        port: u16,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let peer: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let (srv_w, cli_w) = duplex(65536);
+        let (wr, ww) = tokio::io::split(srv_w);
+        let (cli_wr, mut cli_ww) = tokio::io::split(cli_w);
+        let mut hello = test_worker_hello(id, &format!("n-{id}"), None);
+        hello.tags = vec![tag.to_string()];
+        let hw = tokio::spawn(handle_worker(wr, ww, peer, Arc::clone(state), hello));
+        let side = tokio::spawn(async move {
+            let mut lines = BufReader::new(cli_wr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let result = match msg.get("method").and_then(Value::as_str) {
+                    Some("ping") => json!({ "ok": true }),
+                    Some("harness/tool_call") => {
+                        json!({ "output": "hi", "isError": false, "exitCode": 0 })
+                    }
+                    _ => continue,
+                };
+                let mut s = serde_json::to_string(
+                    &json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}),
+                )
+                .unwrap();
+                s.push('\n');
+                let _ = cli_ww.write_all(s.as_bytes()).await;
+                let _ = cli_ww.flush().await;
+            }
+        });
+        for _ in 0..100 {
+            if state.workers.lock().unwrap().contains_key(id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (hw, side)
+    }
+
+    struct TestCtl {
+        lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        handle: tokio::task::JoinHandle<Result<()>>,
+        next_id: u64,
+    }
+
+    impl TestCtl {
+        async fn connect(state: &Arc<FleetState>, token: &str, port: u16) -> Self {
+            let (srv_c, cli_c) = duplex(65536);
+            let (cr, cw) = tokio::io::split(srv_c);
+            let (cli_cr, cli_cw) = tokio::io::split(cli_c);
+            let hello = CtlHello {
+                msg_type: "ctl_hello".into(),
+                proto: FLEET_PROTO_VERSION,
+                token: Some(token.to_string()),
+                client: "test".into(),
+            };
+            let handle = tokio::spawn(handle_ctl(
+                cr,
+                cw,
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                Arc::clone(state),
+                hello,
+            ));
+            let mut lines = BufReader::new(cli_cr).lines();
+            let welcome: Welcome =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(welcome.ok, "{welcome:?}");
+            Self {
+                lines,
+                writer: cli_cw,
+                handle,
+                next_id: 1,
+            }
+        }
+
+        async fn call(&mut self, method: &str, params: Value) -> Value {
+            let id = self.next_id;
+            self.next_id += 1;
+            let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            let mut line = serde_json::to_string(&req).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+            loop {
+                let v: Value =
+                    serde_json::from_str(&self.lines.next_line().await.unwrap().unwrap()).unwrap();
+                if v.get("id") == Some(&json!(id)) {
+                    return v;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_ctl_token_is_limited_to_scope_workers_and_actions() {
+        use crate::fleet::audit::{AuditOutcome, AuditQuery};
+        use crate::fleet::tokens::{CreateTokenOpts, TokenScope};
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let (hw1, ws1) = spawn_test_worker(&state, "w-in", "web", 50101).await;
+        let (hw2, ws2) = spawn_test_worker(&state, "w-out", "db", 50102).await;
+
+        let scoped = state
+            .tokens
+            .create_with(
+                "scoped",
+                Role::Ctl,
+                CreateTokenOpts {
+                    ttl_secs: None,
+                    scope: Some(TokenScope {
+                        workers: vec!["tag:web".into()],
+                        actions: vec!["list".into(), "exec".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut ctl = TestCtl::connect(&state, &scoped.secret, 50103).await;
+
+        // In-scope worker: allowed.
+        let ok = ctl
+            .call(
+                "fleet/exec",
+                json!({ "selector": "w-in", "command": "echo hi" }),
+            )
+            .await;
+        assert_eq!(ok["result"]["ok"], 1, "{ok}");
+
+        // Out-of-scope worker: denied.
+        let denied = ctl
+            .call(
+                "fleet/exec",
+                json!({ "selector": "w-out", "command": "echo hi" }),
+            )
+            .await;
+        assert_eq!(denied["error"]["code"], ERR_DENIED, "{denied}");
+        // A broad selector that also matches an out-of-scope worker is denied as a whole.
+        let broad = ctl
+            .call(
+                "fleet/exec",
+                json!({ "selector": "all", "command": "echo hi" }),
+            )
+            .await;
+        assert_eq!(broad["error"]["code"], ERR_DENIED, "{broad}");
+
+        // Action not in scope.
+        let no_prompt = ctl
+            .call(
+                "fleet/prompt",
+                json!({ "selector": "w-in", "prompt": "hello" }),
+            )
+            .await;
+        assert_eq!(no_prompt["error"]["code"], ERR_DENIED, "{no_prompt}");
+
+        // list only shows in-scope workers.
+        let list = ctl.call("fleet/list", json!({ "selector": "all" })).await;
+        let ids: Vec<&str> = list["result"]["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["w-in"]);
+
+        let recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some("fleet.exec".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            recs.iter()
+                .filter(|r| r.outcome == AuditOutcome::Denied)
+                .count(),
+            2,
+            "{recs:?}"
+        );
+        assert_eq!(
+            recs.iter()
+                .filter(|r| r.outcome == AuditOutcome::Ok)
+                .count(),
+            1
+        );
+        let prompt_recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some("fleet.prompt".into()),
+            ..Default::default()
+        });
+        assert_eq!(prompt_recs.len(), 1, "no prompt.start for denied action");
+        assert_eq!(prompt_recs[0].outcome, AuditOutcome::Denied);
+
+        ctl.handle.abort();
+        for h in [hw1, hw2] {
+            h.abort();
+        }
+        ws1.abort();
+        ws2.abort();
+    }
+
+    #[tokio::test]
+    async fn fleet_tool_shell_requires_exec_and_tool_allowlist_is_enforced() {
+        use crate::fleet::audit::{AuditOutcome, AuditQuery};
+        use crate::fleet::tokens::{CreateTokenOpts, TokenScope};
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let (hw, ws) = spawn_test_worker(&state, "w-1", "web", 50301).await;
+        let mk = |name: &str, actions: &[&str], tools: &[&str]| {
+            state
+                .tokens
+                .create_with(
+                    name,
+                    Role::Ctl,
+                    CreateTokenOpts {
+                        scope: Some(TokenScope {
+                            actions: actions.iter().map(|s| s.to_string()).collect(),
+                            tools: tools.iter().map(|s| s.to_string()).collect(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let shell = json!({ "selector": "w-1", "name": "shell", "arguments": { "command": "id" } });
+        let read = json!({ "selector": "w-1", "name": "read", "arguments": { "path": "a" } });
+        let edit = json!({ "selector": "w-1", "name": "edit", "arguments": {} });
+
+        // actions [list, tool] without exec: shell is denied, read is allowed.
+        let no_exec = mk("no-exec", &["list", "tool"], &[]);
+        let mut ctl = TestCtl::connect(&state, &no_exec.secret, 50302).await;
+        let r = ctl.call("fleet/tool", shell.clone()).await;
+        assert_eq!(r["error"]["code"], ERR_DENIED, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("exec"));
+        let mixed_case = json!({ "selector": "w-1", "name": " Shell ", "arguments": {} });
+        let r = ctl.call("fleet/tool", mixed_case).await;
+        assert_eq!(r["error"]["code"], ERR_DENIED, "{r}");
+        let r = ctl.call("fleet/tool", read.clone()).await;
+        assert_eq!(r["result"]["ok"], 1, "{r}");
+        ctl.handle.abort();
+
+        // actions [tool, exec]: shell allowed.
+        let with_exec = mk("with-exec", &["tool", "exec"], &[]);
+        let mut ctl = TestCtl::connect(&state, &with_exec.secret, 50303).await;
+        let r = ctl.call("fleet/tool", shell.clone()).await;
+        assert_eq!(r["result"]["ok"], 1, "{r}");
+        ctl.handle.abort();
+
+        // tools allowlist [read, ls]: read ok; edit and shell denied even with exec.
+        let allow = mk("allow", &["tool", "exec"], &["read", "ls"]);
+        let mut ctl = TestCtl::connect(&state, &allow.secret, 50304).await;
+        let r = ctl.call("fleet/tool", read.clone()).await;
+        assert_eq!(r["result"]["ok"], 1, "{r}");
+        for denied in [edit.clone(), shell.clone()] {
+            let r = ctl.call("fleet/tool", denied).await;
+            assert_eq!(r["error"]["code"], ERR_DENIED, "{r}");
+            assert!(r["error"]["message"].as_str().unwrap().contains("tool"));
+        }
+        ctl.handle.abort();
+
+        let recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some("fleet.tool".into()),
+            outcome: Some(AuditOutcome::Denied),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 4, "{recs:?}");
+
+        // Unknown tool names are rejected when the scope is created.
+        let bad = TokenScope {
+            tools: vec!["rm".into()],
+            ..Default::default()
+        };
+        assert!(bad.normalized().is_err());
+        hw.abort();
+        ws.abort();
+    }
+
+    #[tokio::test]
+    async fn denied_prompt_records_no_start_but_allowed_one_does() {
+        use crate::fleet::audit::{AuditOutcome, AuditQuery};
+        use crate::fleet::tokens::{CreateTokenOpts, TokenScope};
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let (hw1, ws1) = spawn_test_worker(&state, "w-in", "web", 50311).await;
+        let (hw2, ws2) = spawn_test_worker(&state, "w-out", "db", 50312).await;
+        let scoped = state
+            .tokens
+            .create_with(
+                "prompter",
+                Role::Ctl,
+                CreateTokenOpts {
+                    scope: Some(TokenScope {
+                        workers: vec!["tag:web".into()],
+                        actions: vec!["prompt".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut ctl = TestCtl::connect(&state, &scoped.secret, 50313).await;
+        let r = ctl
+            .call(
+                "fleet/prompt",
+                json!({ "selector": "w-out", "prompt": "hello" }),
+            )
+            .await;
+        assert_eq!(r["error"]["code"], ERR_DENIED, "{r}");
+        let recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some("fleet.prompt".into()),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].action, "fleet.prompt");
+        assert_eq!(recs[0].outcome, AuditOutcome::Denied);
+
+        // In scope: the start record appears (the test worker then refuses prompts, which is
+        // fine -- the start record is written once the worker is selected and in scope).
+        let _ = ctl
+            .call(
+                "fleet/prompt",
+                json!({ "selector": "w-in", "prompt": "hello" }),
+            )
+            .await;
+        let starts = state.audit.recent(&AuditQuery {
+            action_prefix: Some("fleet.prompt.start".into()),
+            ..Default::default()
+        });
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert_eq!(starts[0].detail["workers"], json!(["w-in"]));
+        ctl.handle.abort();
+        for h in [hw1, hw2] {
+            h.abort();
+        }
+        ws1.abort();
+        ws2.abort();
+    }
+
+    #[tokio::test]
+    async fn sweep_kicks_expired_token_connections_and_audits_once() {
+        use crate::fleet::audit::AuditQuery;
+        use crate::fleet::tokens::CreateTokenOpts;
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+        let t0 = now_unix_secs();
+        let created = state
+            .tokens
+            .create_with_at(
+                "short",
+                Role::Ctl,
+                CreateTokenOpts {
+                    ttl_secs: Some(60),
+                    scope: None,
+                    ..Default::default()
+                },
+                t0,
+            )
+            .unwrap();
+        let ctl = TestCtl::connect(&state, &created.secret, 50201).await;
+        assert!(core.sweep_expired_tokens(t0 + 59).is_empty());
+        assert_eq!(state.registry.list().len(), 1);
+
+        let swept = core.sweep_expired_tokens(t0 + 61);
+        assert_eq!(swept, vec![(created.view.id.clone(), 1)]);
+        tokio::time::timeout(Duration::from_secs(5), ctl.handle)
+            .await
+            .expect("ctl connection should be kicked")
+            .unwrap()
+            .unwrap();
+        // Second sweep: already reported and nothing left to kick.
+        assert!(core.sweep_expired_tokens(t0 + 90).is_empty());
+        let recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some("token.expired".into()),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].target.as_deref(), Some(created.view.id.as_str()));
+        assert_eq!(recs[0].detail["kicked"], 1);
+        assert_eq!(recs[0].actor.role.as_deref(), Some("system"));
+    }
+}

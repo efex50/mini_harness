@@ -1,0 +1,832 @@
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::bail;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+
+use crate::acp::callbacks::HarnessEvent;
+
+pub const FLEET_PROTO_VERSION: u32 = 1;
+
+pub const ERR_INVALID_PARAMS: i64 = -32602;
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
+pub const ERR_NO_WORKERS: i64 = -32001;
+pub const ERR_WORKER_BUSY: i64 = -32003;
+pub const ERR_ACP_CAPACITY: i64 = -32004;
+pub const ERR_WORKER_DISCONNECTED: i64 = -32005;
+pub const ERR_DENIED: i64 = -32006;
+pub const ERR_TIMEOUT: i64 = -32008;
+
+#[derive(Debug, Clone)]
+pub struct FleetServerConfig {
+    pub worker_token: Option<String>,
+    pub ctl_token: Option<String>,
+    pub token_store_path: Option<std::path::PathBuf>,
+    /// Persistent audit log path (`audit.jsonl`); `None` keeps audit records in memory only.
+    pub audit_log_path: Option<std::path::PathBuf>,
+    pub max_acp: usize,
+    pub max_acp_per_task: usize,
+    pub heartbeat: Duration,
+    pub ping_timeout: Duration,
+    pub max_missed: u32,
+    pub max_frame_bytes: usize,
+    pub max_parallel: usize,
+    /// How often expired tokens are swept and their live connections kicked.
+    pub token_sweep_interval: Duration,
+}
+
+impl Default for FleetServerConfig {
+    fn default() -> Self {
+        Self {
+            worker_token: None,
+            ctl_token: None,
+            token_store_path: None,
+            audit_log_path: None,
+            max_acp: 8,
+            max_acp_per_task: 4,
+            heartbeat: Duration::from_secs(15),
+            ping_timeout: Duration::from_secs(10),
+            max_missed: 3,
+            max_frame_bytes: 4 * 1024 * 1024,
+            max_parallel: 128,
+            token_sweep_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FleetTicket {
+    pub task_id: String,
+    pub ticket: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirstLine {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerCaps {
+    pub tools: Vec<String>,
+    pub prompt: bool,
+    pub max_tasks: usize,
+    pub max_inflight: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerHello {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub proto: u32,
+    pub token: Option<String>,
+    pub id: String,
+    pub nonce: String,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub hostname: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub permission: String,
+    #[serde(default)]
+    pub allow_outside_workspace: bool,
+    pub caps: WorkerCaps,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtlHello {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub proto: u32,
+    pub token: Option<String>,
+    pub client: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Welcome {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heartbeat_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerInfo {
+    pub id: String,
+    pub nonce: String,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub hostname: String,
+    pub cwd: String,
+    pub tags: Vec<String>,
+    pub permission: String,
+    pub allow_outside_workspace: bool,
+    pub caps: WorkerCaps,
+    pub peer: String,
+}
+
+impl WorkerInfo {
+    /// Builds server-side worker metadata from a validated `WorkerHello` and peer address.
+    pub fn from_hello(hello: &WorkerHello, peer: impl Into<String>) -> Self {
+        Self {
+            id: hello.id.clone(),
+            nonce: hello.nonce.clone(),
+            version: hello.version.clone(),
+            os: hello.os.clone(),
+            arch: hello.arch.clone(),
+            hostname: hello.hostname.clone(),
+            cwd: hello.cwd.clone(),
+            tags: hello.tags.clone(),
+            permission: hello.permission.clone(),
+            allow_outside_workspace: hello.allow_outside_workspace,
+            caps: hello.caps.clone(),
+            peer: peer.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerView {
+    pub id: String,
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    pub cwd: String,
+    pub tags: Vec<String>,
+    pub permission: String,
+    pub allow_outside_workspace: bool,
+    pub prompt: bool,
+    pub peer: String,
+    pub connected_secs: u64,
+    pub rtt_ms: Option<u64>,
+    pub status: String,
+    pub active_tasks: usize,
+    pub inflight: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallParams {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdvisorPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub max_calls: usize,
+}
+
+impl AdvisorPolicy {
+    pub fn effective_max_calls(&self) -> usize {
+        if self.max_calls == 0 {
+            3
+        } else {
+            self.max_calls.clamp(1, 5)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunTaskParams {
+    pub task_id: String,
+    pub ticket: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub show_thoughts: bool,
+    #[serde(default)]
+    pub advisor: Option<AdvisorPolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelTaskParams {
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selector {
+    All,
+    Tag(String),
+    Id(String),
+    Any(Vec<Selector>),
+}
+
+impl Selector {
+    /// Parses a worker selector expression (`all`, `tag:<name>`, `<id>`, or comma-separated unions).
+    pub fn parse(raw: &str) -> anyhow::Result<Selector> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("worker selector cannot be empty");
+        }
+
+        let mut terms = Vec::new();
+        for seg in trimmed.split(',') {
+            let s = seg.trim();
+            if s.is_empty() {
+                bail!("worker selector `{raw}` contains an empty segment");
+            }
+            if s == "all" {
+                terms.push(Selector::All);
+            } else if let Some(tag) = s.strip_prefix("tag:") {
+                let tag = tag.trim();
+                if tag.is_empty() {
+                    bail!("tag selector in `{raw}` cannot have an empty tag name");
+                }
+                terms.push(Selector::Tag(tag.to_string()));
+            } else {
+                terms.push(Selector::Id(s.to_string()));
+            }
+        }
+
+        if terms.len() == 1 {
+            Ok(terms.into_iter().next().expect("checked len == 1"))
+        } else {
+            Ok(Selector::Any(terms))
+        }
+    }
+
+    /// Returns true if the given worker matches this selector.
+    pub fn matches(&self, info: &WorkerInfo) -> bool {
+        match self {
+            Selector::All => true,
+            Selector::Tag(tag) => info.tags.iter().any(|t| t == tag),
+            Selector::Id(id) => info.id == *id,
+            Selector::Any(items) => items.iter().any(|s| s.matches(info)),
+        }
+    }
+}
+
+/// Validates a fleet worker ID (`[A-Za-z0-9._-]{1,64}`, not `"all"`, not starting with `"tag:"`).
+pub fn validate_worker_id(id: &str) -> anyhow::Result<()> {
+    if id.is_empty() || id.len() > 64 {
+        bail!("worker id must be 1..=64 characters");
+    }
+    if id == "all" {
+        bail!("worker id cannot be `all`");
+    }
+    if id.starts_with("tag:") {
+        bail!("worker id cannot start with `tag:`");
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!("worker id `{id}` may only contain [A-Za-z0-9._-]");
+    }
+    Ok(())
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
+/// Converts a `HarnessEvent` into a JSON notification payload for fleet streaming.
+pub fn event_to_json(ev: &HarnessEvent) -> Option<Value> {
+    match ev {
+        HarnessEvent::AgentChunk(text) => Some(json!({
+            "type": "agent",
+            "text": text,
+        })),
+        HarnessEvent::ThoughtChunk(text) => Some(json!({
+            "type": "thought",
+            "text": text,
+        })),
+        HarnessEvent::ToolCall { id, title, status } => Some(json!({
+            "type": "tool_call",
+            "id": id,
+            "title": title,
+            "status": status,
+        })),
+        HarnessEvent::ToolUpdate {
+            id,
+            title,
+            status,
+            output,
+        } => {
+            let capped_output = output.as_deref().map(|s| truncate_utf8_bytes(s, 4096));
+            Some(json!({
+                "type": "tool_update",
+                "id": id,
+                "title": title,
+                "status": status,
+                "output": capped_output,
+            }))
+        }
+        HarnessEvent::BlockedBuiltinTool { title } => Some(json!({
+            "type": "blocked",
+            "title": title,
+        })),
+        HarnessEvent::HarnessToolExecuted {
+            name,
+            summary,
+            is_error,
+        } => Some(json!({
+            "type": "tool",
+            "name": name,
+            "summary": summary,
+            "is_error": is_error,
+        })),
+        HarnessEvent::Status(text) => Some(json!({
+            "type": "status",
+            "text": text,
+        })),
+        HarnessEvent::Error(text) => Some(json!({
+            "type": "error",
+            "text": text,
+        })),
+        HarnessEvent::PermissionPrompt(_) => None,
+    }
+}
+
+/// Parses `"exit: code N"` from the shell tool output header.
+pub fn parse_shell_exit_code(output: &str) -> Option<i32> {
+    let first_line = output.lines().next()?;
+    let rest = first_line.strip_prefix("exit: code ")?;
+    let token = rest.split(|c: char| c.is_whitespace() || c == '|').next()?;
+    token.parse::<i32>().ok()
+}
+
+/// Reads a single newline-delimited UTF-8 line without allocating past `max_bytes`.
+///
+/// Returns `Ok(None)` on clean EOF with no buffered bytes. Trailing `\n` and `\r\n`
+/// are stripped. Fails immediately if the line payload exceeds `max_bytes`.
+pub async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> anyhow::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let s = String::from_utf8(buf)?;
+            return Ok(Some(s));
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let remaining_cap = max_bytes.saturating_sub(buf.len());
+            if pos > remaining_cap {
+                bail!("line exceeds maximum frame size of {max_bytes} bytes");
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let s = String::from_utf8(buf)?;
+            return Ok(Some(s));
+        }
+
+        let remaining_cap = max_bytes.saturating_sub(buf.len());
+        if available.len() > remaining_cap {
+            bail!("line exceeds maximum frame size of {max_bytes} bytes");
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn fnv1a_64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn pseudo_random_u64(extra: u64) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id() as u64;
+    let seq = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+    let mut hash = 0xcbf29ce484222325u64;
+    hash = fnv1a_64(hash, &nanos.to_le_bytes());
+    hash = fnv1a_64(hash, &pid.to_le_bytes());
+    hash = fnv1a_64(hash, &seq.to_le_bytes());
+    hash = fnv1a_64(hash, &extra.to_le_bytes());
+    hash
+}
+
+/// Generates `num_bytes` random bytes encoded as lowercase hex (`num_bytes * 2` chars).
+pub fn random_hex(num_bytes: usize) -> String {
+    if num_bytes == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u8; num_bytes];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !ok {
+        let mut idx = 0usize;
+        while idx < buf.len() {
+            let chunk = pseudo_random_u64(idx as u64).to_le_bytes();
+            let take = (buf.len() - idx).min(8);
+            buf[idx..idx + take].copy_from_slice(&chunk[..take]);
+            idx += take;
+        }
+    }
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Generates `num_bytes` cryptographically secure random bytes encoded as lowercase hex.
+///
+/// Uses `ring::rand::SystemRandom` and returns an error if CSPRNG fill fails.
+pub fn random_hex_secure(num_bytes: usize) -> anyhow::Result<String> {
+    if num_bytes == 0 {
+        return Ok(String::new());
+    }
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut buf = vec![0u8; num_bytes];
+    rng.fill(&mut buf)
+        .map_err(|_| anyhow::anyhow!("CSPRNG random fill failed"))?;
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+/// Computes a full-jitter backoff delay in `[0, min(60s, 1s * 2^attempt)]`.
+pub fn backoff_delay(attempt: u32) -> Duration {
+    let exp = attempt.min(6);
+    let cap_ms = 1000u64.saturating_mul(1u64 << exp).min(60_000);
+    let r = pseudo_random_u64(attempt as u64);
+    let jitter_ms = r % (cap_ms + 1);
+    Duration::from_millis(jitter_ms)
+}
+
+/// Constant-time byte slice equality check.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::callbacks::{PendingPermission, PermissionDecision};
+    use tokio::io::BufReader;
+    use tokio::sync::oneshot;
+
+    fn sample_worker(id: &str, tags: Vec<&str>) -> WorkerInfo {
+        WorkerInfo {
+            id: id.to_string(),
+            nonce: "n1".to_string(),
+            version: "0.1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            hostname: "host-a".to_string(),
+            cwd: "/work".to_string(),
+            tags: tags.into_iter().map(ToString::to_string).collect(),
+            permission: "auto-read".to_string(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps::default(),
+            peer: "127.0.0.1:9000".to_string(),
+        }
+    }
+
+    #[test]
+    fn selector_parse_and_match() {
+        let w1 = sample_worker("gpu-1", vec!["gpu", "linux"]);
+        let w2 = sample_worker("cpu-2", vec!["cpu", "linux"]);
+
+        let sel_all = Selector::parse("all").unwrap();
+        assert!(sel_all.matches(&w1));
+        assert!(sel_all.matches(&w2));
+
+        let sel_tag = Selector::parse("tag:gpu").unwrap();
+        assert!(sel_tag.matches(&w1));
+        assert!(!sel_tag.matches(&w2));
+
+        let sel_id = Selector::parse("cpu-2").unwrap();
+        assert!(!sel_id.matches(&w1));
+        assert!(sel_id.matches(&w2));
+
+        let sel_union = Selector::parse("cpu-2, tag:gpu").unwrap();
+        assert!(sel_union.matches(&w1));
+        assert!(sel_union.matches(&w2));
+
+        let sel_other = Selector::parse("node-3,tag:arm").unwrap();
+        assert!(!sel_other.matches(&w1));
+        assert!(!sel_other.matches(&w2));
+
+        assert!(Selector::parse("").is_err());
+        assert!(Selector::parse("   ").is_err());
+        assert!(Selector::parse("a,,b").is_err());
+        assert!(Selector::parse("a,").is_err());
+        assert!(Selector::parse(",a").is_err());
+        assert!(Selector::parse("tag:").is_err());
+        assert!(Selector::parse("tag:  ").is_err());
+        assert!(Selector::parse("a,tag:").is_err());
+    }
+
+    #[test]
+    fn validate_worker_id_rules() {
+        assert!(validate_worker_id("worker-1.prod_01").is_ok());
+        assert!(validate_worker_id("a").is_ok());
+        assert!(validate_worker_id(&"x".repeat(64)).is_ok());
+
+        assert!(validate_worker_id("").is_err());
+        assert!(validate_worker_id(&"x".repeat(65)).is_err());
+        assert!(validate_worker_id("all").is_err());
+        assert!(validate_worker_id("tag:gpu").is_err());
+        assert!(validate_worker_id("bad id").is_err());
+        assert!(validate_worker_id("bad/id").is_err());
+    }
+
+    #[test]
+    fn backoff_delay_within_bounds() {
+        for attempt in [0u32, 1, 2, 5, 6, 10, 50, 100] {
+            let cap = if attempt >= 6 {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(1u64 << attempt).min(Duration::from_secs(60))
+            };
+            for _ in 0..20 {
+                let d = backoff_delay(attempt);
+                assert!(d <= cap, "attempt {attempt}: {d:?} exceeded cap {cap:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_line_capped_normal_eof_and_oversized() {
+        let data = b"hello\r\nworld\n";
+        let mut reader = BufReader::new(&data[..]);
+        assert_eq!(
+            read_line_capped(&mut reader, 64).await.unwrap(),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            read_line_capped(&mut reader, 64).await.unwrap(),
+            Some("world".to_string())
+        );
+        assert_eq!(read_line_capped(&mut reader, 64).await.unwrap(), None);
+
+        // Partial line at EOF
+        let partial = b"tail";
+        let mut reader_partial = BufReader::new(&partial[..]);
+        assert_eq!(
+            read_line_capped(&mut reader_partial, 4).await.unwrap(),
+            Some("tail".to_string())
+        );
+        assert_eq!(
+            read_line_capped(&mut reader_partial, 4).await.unwrap(),
+            None
+        );
+
+        // Oversized line with newline
+        let big = b"0123456789abcdef\n";
+        let mut reader_big = BufReader::new(&big[..]);
+        assert!(read_line_capped(&mut reader_big, 15).await.is_err());
+
+        // Oversized line without newline
+        let big_no_nl = b"0123456789abcdef";
+        let mut reader_no_nl = BufReader::new(&big_no_nl[..]);
+        assert!(read_line_capped(&mut reader_no_nl, 15).await.is_err());
+    }
+
+    #[test]
+    fn first_line_routes_legacy_hello_without_proto() {
+        let legacy = r#"{"type":"hello","token":"sec","backend":"agy","cwd":"/repo"}"#;
+        let first: FirstLine = serde_json::from_str(legacy).unwrap();
+        assert_eq!(first.msg_type, "hello");
+
+        let worker_hello = r#"{"type":"worker_hello","proto":1,"id":"w1"}"#;
+        let first_w: FirstLine = serde_json::from_str(worker_hello).unwrap();
+        assert_eq!(first_w.msg_type, "worker_hello");
+
+        let ctl_hello = r#"{"type":"ctl_hello","proto":1,"client":"cli"}"#;
+        let first_c: FirstLine = serde_json::from_str(ctl_hello).unwrap();
+        assert_eq!(first_c.msg_type, "ctl_hello");
+    }
+
+    #[test]
+    fn event_to_json_all_variants_and_truncation() {
+        assert_eq!(
+            event_to_json(&HarnessEvent::AgentChunk("hi".into())).unwrap(),
+            json!({ "type": "agent", "text": "hi" })
+        );
+        assert_eq!(
+            event_to_json(&HarnessEvent::ThoughtChunk("hmm".into())).unwrap(),
+            json!({ "type": "thought", "text": "hmm" })
+        );
+        assert_eq!(
+            event_to_json(&HarnessEvent::ToolCall {
+                id: "1".into(),
+                title: "read".into(),
+                status: "running".into(),
+            })
+            .unwrap(),
+            json!({ "type": "tool_call", "id": "1", "title": "read", "status": "running" })
+        );
+
+        // Multi-byte UTF-8 truncation at 4096 bytes boundary
+        // 'ğ' is 2 bytes in UTF-8; 2048 * 2 = 4096, plus an odd-byte prefix 'a' makes 4097 bytes
+        let mut long_out = String::from("a");
+        for _ in 0..2100 {
+            long_out.push('ğ');
+        }
+        let upd = event_to_json(&HarnessEvent::ToolUpdate {
+            id: "1".into(),
+            title: Some("read".into()),
+            status: Some("done".into()),
+            output: Some(long_out),
+        })
+        .unwrap();
+        assert_eq!(upd["type"], "tool_update");
+        let out_str = upd["output"].as_str().unwrap();
+        assert!(out_str.len() <= 4096);
+        assert_eq!(out_str.len(), 4095); // 'a' (1) + 2047 * 'ğ' (4094)
+
+        assert_eq!(
+            event_to_json(&HarnessEvent::BlockedBuiltinTool {
+                title: "Bash".into()
+            })
+            .unwrap(),
+            json!({ "type": "blocked", "title": "Bash" })
+        );
+        assert_eq!(
+            event_to_json(&HarnessEvent::HarnessToolExecuted {
+                name: "shell".into(),
+                summary: "ok".into(),
+                is_error: false,
+            })
+            .unwrap(),
+            json!({ "type": "tool", "name": "shell", "summary": "ok", "is_error": false })
+        );
+        assert_eq!(
+            event_to_json(&HarnessEvent::Status("connected".into())).unwrap(),
+            json!({ "type": "status", "text": "connected" })
+        );
+        assert_eq!(
+            event_to_json(&HarnessEvent::Error("boom".into())).unwrap(),
+            json!({ "type": "error", "text": "boom" })
+        );
+
+        let (tx, _rx) = oneshot::channel::<PermissionDecision>();
+        assert!(
+            event_to_json(&HarnessEvent::PermissionPrompt(PendingPermission {
+                title: "shell".into(),
+                kind: None,
+                summary: "ls".into(),
+                options: vec![],
+                reply: tx,
+            }))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_shell_exit_code_cases() {
+        assert_eq!(
+            parse_shell_exit_code("exit: code 0 | duration: 12 ms | sandbox=none\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_shell_exit_code("exit: code 127 | duration: 5 ms | sandbox=none"),
+            Some(127)
+        );
+        assert_eq!(parse_shell_exit_code("exit: code -1"), Some(-1));
+        assert_eq!(
+            parse_shell_exit_code("exit: signal 9 | duration: 3 ms | sandbox=none"),
+            None
+        );
+        assert_eq!(
+            parse_shell_exit_code("exit: unknown | duration: 3 ms"),
+            None
+        );
+        assert_eq!(parse_shell_exit_code("random output\nexit: code 0"), None);
+    }
+
+    #[test]
+    fn random_hex_lengths_and_chars() {
+        assert_eq!(random_hex(0), "");
+        let h16 = random_hex(16);
+        assert_eq!(h16.len(), 32);
+        assert!(h16.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        let h16_b = random_hex(16);
+        assert_ne!(h16, h16_b);
+    }
+
+    #[test]
+    fn random_hex_secure_lengths_and_chars() {
+        assert_eq!(random_hex_secure(0).unwrap(), "");
+        let h32 = random_hex_secure(32).unwrap();
+        assert_eq!(h32.len(), 64);
+        assert!(h32.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        let h32_b = random_hex_secure(32).unwrap();
+        assert_ne!(h32, h32_b);
+    }
+
+    #[test]
+    fn advisor_policy_effective_max_calls_and_serde() {
+        assert_eq!(AdvisorPolicy::default().effective_max_calls(), 3);
+        assert_eq!(
+            AdvisorPolicy {
+                max_calls: 1,
+                ..Default::default()
+            }
+            .effective_max_calls(),
+            1
+        );
+        assert_eq!(
+            AdvisorPolicy {
+                max_calls: 99,
+                ..Default::default()
+            }
+            .effective_max_calls(),
+            5
+        );
+
+        let parsed: RunTaskParams = serde_json::from_value(json!({
+            "task_id": "t-1",
+            "ticket": "k-1",
+            "prompt": "hello",
+            "advisor": {
+                "enabled": true,
+                "backend": "claude",
+                "model": "opus",
+                "reasoning": "high",
+                "max_calls": 2
+            }
+        }))
+        .unwrap();
+        let adv = parsed.advisor.unwrap();
+        assert!(adv.enabled);
+        assert_eq!(adv.backend.as_deref(), Some("claude"));
+        assert_eq!(adv.model.as_deref(), Some("opus"));
+        assert_eq!(adv.reasoning.as_deref(), Some("high"));
+        assert_eq!(adv.effective_max_calls(), 2);
+    }
+}

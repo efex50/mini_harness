@@ -1,0 +1,6 @@
+/target
+/web/node_modules
+/remotes.env
+/.env
+__pycache__/
+*.pyc

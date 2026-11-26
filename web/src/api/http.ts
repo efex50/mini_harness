@@ -1,0 +1,106 @@
+import type { AuditQueryParams, AuditResponse } from '@/types/api';
+
+export class ApiError extends Error {
+  status: number;
+  body: unknown;
+
+  constructor(status: number, message: string, body?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+let csrfToken = '';
+let onUnauthorized: (() => void) | null = null;
+
+export function setCsrfToken(token: string | undefined | null): void {
+  csrfToken = token ?? '';
+}
+
+export function getCsrfToken(): string {
+  return csrfToken;
+}
+
+export function registerUnauthorizedHandler(handler: () => void): void {
+  onUnauthorized = handler;
+}
+
+async function parseBody(resp: Response): Promise<unknown> {
+  const text = await resp.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
+}
+
+function extractErrorMessage(status: number, body: unknown): string {
+  if (body && typeof body === 'object') {
+    const rec = body as Record<string, unknown>;
+    if (typeof rec.error === 'string' && rec.error) return rec.error;
+    if (typeof rec.message === 'string' && rec.message) return rec.message;
+  }
+  if (typeof body === 'string' && body.trim()) return body.trim();
+  return `Request failed with status ${status}`;
+}
+
+export async function apiGet<T>(url: string): Promise<T> {
+  const resp = await fetch(url, {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: {
+      Accept: 'application/json',
+    },
+  });
+
+  if (resp.status === 401 && url !== '/api/session') {
+    onUnauthorized?.();
+  }
+
+  const body = await parseBody(resp);
+  if (!resp.ok) {
+    throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
+  }
+  return body as T;
+}
+
+export async function apiPost<T>(url: string, payload: unknown = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (csrfToken) {
+    headers['X-MH-CSRF'] = csrfToken;
+  }
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  if (resp.status === 401 && url !== '/api/login') {
+    onUnauthorized?.();
+  }
+
+  const body = await parseBody(resp);
+  if (!resp.ok) {
+    throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
+  }
+  return body as T;
+}
+
+export async function fetchAudit(params: AuditQueryParams = {}): Promise<AuditResponse> {
+  const qs = new URLSearchParams();
+  if (params.limit) qs.set('limit', String(params.limit));
+  if (params.action) qs.set('action', params.action);
+  if (params.q) qs.set('q', params.q);
+  if (params.outcome) qs.set('outcome', params.outcome);
+  if (params.before !== undefined) qs.set('before', String(params.before));
+  const suffix = qs.toString();
+  return apiGet<AuditResponse>(suffix ? `/api/audit?${suffix}` : '/api/audit');
+}

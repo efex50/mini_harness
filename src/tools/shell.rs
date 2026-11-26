@@ -1,0 +1,1110 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+
+use super::WorkspaceGuard;
+
+const DEFAULT_SHELL_OUTPUT_CAP: usize = 20_480;
+const MIN_SHELL_OUTPUT_CAP: usize = 1_024;
+const MAX_SHELL_OUTPUT_CAP: usize = 131_072;
+const DEFAULT_TERMINAL_OUTPUT_CAP: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BwrapCaps {
+    available: bool,
+    unshare_net: bool,
+}
+
+#[cfg(target_os = "linux")]
+static BWRAP_CAPS: std::sync::OnceLock<BwrapCaps> = std::sync::OnceLock::new();
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ShellArgs {
+    pub command: String,
+    pub cwd: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub max_output: Option<usize>,
+    pub sandbox: Option<bool>,
+}
+
+pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Result<String> {
+    if args.command.trim().is_empty() {
+        bail!("command cannot be empty");
+    }
+    if !guard.allow_outside() && args.sandbox == Some(false) {
+        bail!(
+            "sandbox=false is not allowed while workspace confinement is enabled (start mini_harness with --allow-outside-workspace to allow unsandboxed shell commands)"
+        );
+    }
+
+    let raw_cwd = args.cwd.as_deref().unwrap_or(".");
+    let cwd = guard.resolve_existing(raw_cwd)?;
+    if !cwd.is_dir() {
+        bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
+    }
+
+    let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+    let max_output = args
+        .max_output
+        .unwrap_or(DEFAULT_SHELL_OUTPUT_CAP)
+        .clamp(MIN_SHELL_OUTPUT_CAP, MAX_SHELL_OUTPUT_CAP);
+    let started = Instant::now();
+
+    let (mut cmd, sandbox_desc) =
+        build_shell_command(guard, &cwd, &args.command, args.sandbox).await;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to spawn shell command in {}", cwd.display()))?;
+
+    let stdout = child.stdout.take().context("missing piped stdout")?;
+    let stderr = child.stderr.take().context("missing piped stderr")?;
+
+    let stdout_buf = Arc::new(StdMutex::new(HeadTailBuffer::new(max_output)));
+    let stderr_buf = Arc::new(StdMutex::new(HeadTailBuffer::new(max_output)));
+
+    let mut stdout_task = tokio::spawn(drain_head_tail_stream(stdout, Arc::clone(&stdout_buf)));
+    let mut stderr_task = tokio::spawn(drain_head_tail_stream(stderr, Arc::clone(&stderr_buf)));
+
+    let wait_res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+
+    match wait_res {
+        Ok(res) => {
+            let status = res.context("failed waiting for shell command")?;
+            let _ = tokio::join!(stdout_task, stderr_task);
+            let elapsed_ms = started.elapsed().as_millis();
+
+            let (stdout_str, stdout_truncated) =
+                stdout_buf.lock().expect("stdout mutex poisoned").render();
+            let (stderr_str, stderr_truncated) =
+                stderr_buf.lock().expect("stderr mutex poisoned").render();
+
+            let exit_desc = exit_status_summary(&status);
+            let mut out =
+                format!("exit: {exit_desc} | duration: {elapsed_ms} ms | sandbox={sandbox_desc}");
+            let truncated_cap = (stdout_truncated || stderr_truncated).then_some(max_output);
+            append_stream_sections(&mut out, &stdout_str, &stderr_str, truncated_cap);
+            Ok(out)
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if tokio::time::timeout(Duration::from_millis(300), async {
+                let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+            })
+            .await
+            .is_err()
+            {
+                stdout_task.abort();
+                stderr_task.abort();
+            }
+
+            let elapsed_ms = started.elapsed().as_millis();
+            let (stdout_str, stdout_truncated) =
+                stdout_buf.lock().expect("stdout mutex poisoned").render();
+            let (stderr_str, stderr_truncated) =
+                stderr_buf.lock().expect("stderr mutex poisoned").render();
+
+            let mut msg = format!(
+                "command timed out after {timeout_ms} ms ({elapsed_ms} ms) | sandbox={sandbox_desc}"
+            );
+            let truncated_cap = (stdout_truncated || stderr_truncated).then_some(max_output);
+            append_stream_sections(&mut msg, &stdout_str, &stderr_str, truncated_cap);
+            bail!("{msg}");
+        }
+    }
+}
+
+fn append_stream_sections(
+    out: &mut String,
+    stdout_str: &str,
+    stderr_str: &str,
+    truncated_cap: Option<usize>,
+) {
+    if let Some(max_output) = truncated_cap {
+        out.push_str(&format!(" | output truncated (max_output={max_output}B)"));
+    }
+    if !stdout_str.is_empty() {
+        out.push_str("\n--- stdout ---\n");
+        out.push_str(stdout_str.trim_end_matches('\n'));
+    }
+    if !stderr_str.is_empty() {
+        out.push_str("\n--- stderr ---\n");
+        out.push_str(stderr_str.trim_end_matches('\n'));
+    }
+    if let Some(max_output) = truncated_cap {
+        out.push_str(&format!(
+            "\n[note: output was truncated (max_output={max_output}B) — omitted lines/bytes above; pass a larger max_output to see more]"
+        ));
+    }
+}
+
+async fn build_shell_command(
+    guard: &WorkspaceGuard,
+    cwd: &Path,
+    command: &str,
+    sandbox: Option<bool>,
+) -> (Command, &'static str) {
+    let confine = !guard.allow_outside() || sandbox == Some(true);
+    let caps = if confine {
+        bwrap_caps().await
+    } else {
+        BwrapCaps::default()
+    };
+
+    if confine && caps.available {
+        let mut c = Command::new("bwrap");
+        if caps.unshare_net {
+            c.arg("--unshare-net");
+        }
+        c.args([
+            "--unshare-pid",
+            "--die-with-parent",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind-try",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/sbin",
+            "/sbin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind-try",
+            "/etc/ssl",
+            "/etc/ssl",
+            "--ro-bind-try",
+            "/etc/ca-certificates",
+            "/etc/ca-certificates",
+            "--ro-bind-try",
+            "/etc/resolv.conf",
+            "/etc/resolv.conf",
+            "--ro-bind-try",
+            "/etc/hosts",
+            "/etc/hosts",
+            "--ro-bind-try",
+            "/etc/alternatives",
+            "/etc/alternatives",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--bind",
+        ])
+        .arg(guard.root())
+        .arg(guard.root());
+        for rel in [".git/hooks", ".git/config"] {
+            let protected = guard.root().join(rel);
+            if protected.exists() {
+                c.arg("--ro-bind").arg(&protected).arg(&protected);
+            }
+        }
+        c.arg("--chdir")
+            .arg(cwd)
+            .args(["--", "sh", "-c"])
+            .arg(command)
+            .current_dir(cwd)
+            .env("HOME", guard.root())
+            .env("LC_ALL", "C")
+            .env("LANG", "C");
+        let label = if caps.unshare_net {
+            "bwrap (net=off)"
+        } else {
+            "bwrap (net=shared)"
+        };
+        return (c, label);
+    }
+
+    #[cfg(windows)]
+    let mut c = {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(command);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(command);
+        cmd
+    };
+
+    c.current_dir(cwd).env("LC_ALL", "C").env("LANG", "C");
+
+    if confine {
+        c.env("HOME", guard.root());
+        (c, "env-only (HOME=workspace; host fs accessible)")
+    } else {
+        (c, "off")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap_with(extra_args: &[&str]) -> bool {
+    let mut child = match std::process::Command::new("bwrap")
+        .args(extra_args)
+        .args([
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap() -> BwrapCaps {
+    let available = probe_bwrap_with(&[]);
+    let unshare_net = available && probe_bwrap_with(&["--unshare-net"]);
+    BwrapCaps {
+        available,
+        unshare_net,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn bwrap_caps() -> BwrapCaps {
+    if let Some(&cached) = BWRAP_CAPS.get() {
+        return cached;
+    }
+    tokio::task::spawn_blocking(|| *BWRAP_CAPS.get_or_init(probe_bwrap))
+        .await
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn bwrap_caps() -> BwrapCaps {
+    BwrapCaps::default()
+}
+
+struct HeadTailBuffer {
+    budget: usize,
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total_bytes: usize,
+    total_lines: usize,
+    truncated: bool,
+}
+
+impl HeadTailBuffer {
+    fn new(budget: usize) -> Self {
+        let head_cap = (budget * 40) / 100;
+        let tail_cap = budget.saturating_sub(head_cap);
+        Self {
+            budget,
+            head_cap,
+            tail_cap,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total_bytes: 0,
+            total_lines: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.total_bytes += chunk.len();
+        self.total_lines += chunk.iter().filter(|&&b| b == b'\n').count();
+
+        let mut rest = chunk;
+        if self.head.len() < self.head_cap {
+            let take = (self.head_cap - self.head.len()).min(rest.len());
+            self.head.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+        }
+
+        if rest.is_empty() {
+            return;
+        }
+
+        if self.tail_cap == 0 {
+            self.truncated = true;
+            return;
+        }
+
+        if rest.len() >= self.tail_cap {
+            if !self.tail.is_empty() || rest.len() > self.tail_cap {
+                self.truncated = true;
+            }
+            self.tail.clear();
+            let start = rest.len() - self.tail_cap;
+            self.tail.extend(&rest[start..]);
+            return;
+        }
+
+        let needed = self.tail.len() + rest.len();
+        if needed > self.tail_cap {
+            let drop_count = needed - self.tail_cap;
+            self.tail.drain(..drop_count);
+            self.truncated = true;
+        }
+        self.tail.extend(rest);
+    }
+
+    fn render(&self) -> (String, bool) {
+        if !self.truncated {
+            let mut combined = Vec::with_capacity(self.head.len() + self.tail.len());
+            combined.extend_from_slice(&self.head);
+            let (front, back) = self.tail.as_slices();
+            combined.extend_from_slice(front);
+            combined.extend_from_slice(back);
+            return (String::from_utf8_lossy(&combined).into_owned(), false);
+        }
+
+        let (head_slice, head_cut_at_nl) = match self.head.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => (&self.head[..pos], true),
+            None => (trim_trailing_incomplete_utf8(&self.head), false),
+        };
+
+        let mut tail_raw = Vec::with_capacity(self.tail.len());
+        let (front, back) = self.tail.as_slices();
+        tail_raw.extend_from_slice(front);
+        tail_raw.extend_from_slice(back);
+
+        let mut skip = 0;
+        while skip < 3 && skip < tail_raw.len() && (tail_raw[skip] & 0b1100_0000) == 0b1000_0000 {
+            skip += 1;
+        }
+        let tail_utf8 = &tail_raw[skip..];
+
+        let tail_slice = match tail_utf8.iter().position(|&b| b == b'\n') {
+            Some(pos) if pos + 1 < tail_utf8.len() => &tail_utf8[pos + 1..],
+            _ => tail_utf8,
+        };
+
+        let shown_bytes = head_slice.len() + tail_slice.len();
+        let omitted_bytes = self.total_bytes.saturating_sub(shown_bytes);
+
+        let head_shown_lines =
+            head_slice.iter().filter(|&&b| b == b'\n').count() + usize::from(head_cut_at_nl);
+        let tail_shown_lines = tail_slice.iter().filter(|&&b| b == b'\n').count();
+        let omitted_lines = self
+            .total_lines
+            .saturating_sub(head_shown_lines + tail_shown_lines);
+
+        let head_str = String::from_utf8_lossy(head_slice);
+        let tail_str = String::from_utf8_lossy(tail_slice);
+        let lines_desc = if omitted_lines == 0 {
+            "within 1 long line".to_string()
+        } else {
+            format!("{omitted_lines} lines")
+        };
+        let banner = format!(
+            "\n... [TRUNCATED: omitted ~{omitted_bytes} bytes ({lines_desc}); showing head + tail within {}B limit — pass max_output to increase] ...\n",
+            self.budget
+        );
+
+        let mut out = String::with_capacity(head_str.len() + banner.len() + tail_str.len());
+        out.push_str(&head_str);
+        out.push_str(&banner);
+        out.push_str(&tail_str);
+        (out, true)
+    }
+}
+
+fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
+    if bytes.is_empty() || bytes[bytes.len() - 1] < 0x80 {
+        return bytes;
+    }
+    let min_pos = bytes.len().saturating_sub(4);
+    for i in (min_pos..bytes.len()).rev() {
+        let b = bytes[i];
+        if (b & 0b1100_0000) != 0b1000_0000 {
+            let expected = if b < 0x80 {
+                return bytes;
+            } else if b < 0xE0 {
+                2
+            } else if b < 0xF0 {
+                3
+            } else if b < 0xF8 {
+                4
+            } else {
+                return bytes;
+            };
+            if bytes.len() - i < expected {
+                return &bytes[..i];
+            }
+            return bytes;
+        }
+    }
+    bytes
+}
+
+async fn drain_head_tail_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    buffer: Arc<StdMutex<HeadTailBuffer>>,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buffer
+                    .lock()
+                    .expect("head-tail buffer mutex poisoned")
+                    .push(&buf[..n]);
+            }
+        }
+    }
+}
+
+fn exit_status_summary(status: &ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("code {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return format!("signal {sig}");
+        }
+    }
+    "unknown".to_string()
+}
+
+fn to_terminal_exit_status(status: &ExitStatus) -> TerminalExitStatus {
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(|s| s.to_string())
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+
+    TerminalExitStatus {
+        exit_code: status.code(),
+        signal,
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalExitStatus {
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutputData {
+    pub output: String,
+    pub truncated: bool,
+    pub exit_status: Option<TerminalExitStatus>,
+}
+
+struct OutputBuffer {
+    bytes: VecDeque<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl OutputBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.limit == 0 {
+            if !chunk.is_empty() {
+                self.truncated = true;
+            }
+            return;
+        }
+        if chunk.len() >= self.limit {
+            self.bytes.clear();
+            let start = chunk.len() - self.limit;
+            self.bytes.extend(&chunk[start..]);
+            self.truncated = true;
+            return;
+        }
+        let needed = self.bytes.len() + chunk.len();
+        if needed > self.limit {
+            let drop_count = needed - self.limit;
+            self.bytes.drain(..drop_count);
+            self.truncated = true;
+        }
+        self.bytes.extend(chunk);
+    }
+
+    fn snapshot(&self) -> (String, bool) {
+        let mut raw: Vec<u8> = Vec::with_capacity(self.bytes.len());
+        let (front, back) = self.bytes.as_slices();
+        raw.extend_from_slice(front);
+        raw.extend_from_slice(back);
+
+        let mut slice = raw.as_slice();
+        if self.truncated {
+            // Skip up to 3 leading UTF-8 continuation bytes left over after head-truncation.
+            let mut skip = 0;
+            while skip < 3 && skip < slice.len() && (slice[skip] & 0b1100_0000) == 0b1000_0000 {
+                skip += 1;
+            }
+            slice = &slice[skip..];
+        }
+
+        (String::from_utf8_lossy(slice).into_owned(), self.truncated)
+    }
+}
+
+struct TerminalEntry {
+    buffer: Arc<StdMutex<OutputBuffer>>,
+    exit_rx: watch::Receiver<Option<TerminalExitStatus>>,
+    kill_notify: Arc<Notify>,
+    task_handle: tokio::task::JoinHandle<()>,
+}
+
+pub struct TerminalManager {
+    guard: WorkspaceGuard,
+    next_id: AtomicU64,
+    terminals: AsyncMutex<HashMap<String, Arc<TerminalEntry>>>,
+}
+
+impl TerminalManager {
+    pub fn new(guard: WorkspaceGuard) -> Self {
+        Self {
+            guard,
+            next_id: AtomicU64::new(1),
+            terminals: AsyncMutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn create(
+        &self,
+        command: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        output_byte_limit: Option<usize>,
+    ) -> anyhow::Result<String> {
+        if command.trim().is_empty() {
+            bail!("terminal command cannot be empty");
+        }
+
+        let raw_cwd = cwd.as_deref().unwrap_or(".");
+        let cwd_path = self.guard.resolve_existing(raw_cwd)?;
+        if !cwd_path.is_dir() {
+            bail!(
+                "terminal cwd is not a directory: {}",
+                self.guard.display_rel(&cwd_path)
+            );
+        }
+
+        let mut cmd = Command::new(&command);
+        cmd.args(&args)
+            .current_dir(&cwd_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn command '{command}'"))?;
+
+        let stdout = child.stdout.take().context("missing piped stdout")?;
+        let stderr = child.stderr.take().context("missing piped stderr")?;
+
+        let limit = output_byte_limit.unwrap_or(DEFAULT_TERMINAL_OUTPUT_CAP);
+        let buffer = Arc::new(StdMutex::new(OutputBuffer::new(limit)));
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let kill_notify = Arc::new(Notify::new());
+
+        let stdout_task = tokio::spawn(stream_into_buffer(stdout, Arc::clone(&buffer)));
+        let stderr_task = tokio::spawn(stream_into_buffer(stderr, Arc::clone(&buffer)));
+
+        let kill_notify_bg = Arc::clone(&kill_notify);
+        let task_handle = tokio::spawn(async move {
+            let status_res = tokio::select! {
+                res = child.wait() => res,
+                _ = kill_notify_bg.notified() => {
+                    let _ = child.start_kill();
+                    child.wait().await
+                }
+            };
+
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                let _ = tokio::join!(stdout_task, stderr_task);
+            })
+            .await;
+
+            let exit_status = match status_res {
+                Ok(status) => to_terminal_exit_status(&status),
+                Err(_) => TerminalExitStatus {
+                    exit_code: None,
+                    signal: None,
+                },
+            };
+            let _ = exit_tx.send(Some(exit_status));
+        });
+
+        let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let terminal_id = format!("term_{id_num}");
+
+        let entry = Arc::new(TerminalEntry {
+            buffer,
+            exit_rx,
+            kill_notify,
+            task_handle,
+        });
+
+        self.terminals
+            .lock()
+            .await
+            .insert(terminal_id.clone(), entry);
+
+        Ok(terminal_id)
+    }
+
+    pub async fn output(&self, terminal_id: &str) -> anyhow::Result<TerminalOutputData> {
+        let entry = self.get_entry(terminal_id).await?;
+        let (output, truncated) = entry
+            .buffer
+            .lock()
+            .expect("terminal buffer mutex poisoned")
+            .snapshot();
+        let exit_status = entry.exit_rx.borrow().clone();
+        Ok(TerminalOutputData {
+            output,
+            truncated,
+            exit_status,
+        })
+    }
+
+    pub async fn wait_for_exit(&self, terminal_id: &str) -> anyhow::Result<TerminalExitStatus> {
+        let entry = self.get_entry(terminal_id).await?;
+        let mut rx = entry.exit_rx.clone();
+        loop {
+            if let Some(status) = rx.borrow().clone() {
+                return Ok(status);
+            }
+            if rx.changed().await.is_err() {
+                bail!("terminal '{terminal_id}' task terminated unexpectedly");
+            }
+        }
+    }
+
+    pub async fn kill(&self, terminal_id: &str) -> anyhow::Result<()> {
+        let entry = self.get_entry(terminal_id).await?;
+        if entry.exit_rx.borrow().is_none() {
+            entry.kill_notify.notify_one();
+            let mut rx = entry.exit_rx.clone();
+            while rx.borrow().is_none() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn release(&self, terminal_id: &str) -> anyhow::Result<()> {
+        let entry = {
+            let mut map = self.terminals.lock().await;
+            map.remove(terminal_id)
+        }
+        .with_context(|| format!("unknown terminal id: {terminal_id}"))?;
+
+        if entry.exit_rx.borrow().is_none() {
+            entry.kill_notify.notify_one();
+            let mut rx = entry.exit_rx.clone();
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while rx.borrow().is_none() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        entry.task_handle.abort();
+        Ok(())
+    }
+
+    async fn get_entry(&self, terminal_id: &str) -> anyhow::Result<Arc<TerminalEntry>> {
+        let map = self.terminals.lock().await;
+        map.get(terminal_id)
+            .cloned()
+            .with_context(|| format!("unknown terminal id: {terminal_id}"))
+    }
+}
+
+async fn stream_into_buffer<R: AsyncRead + Unpin>(
+    mut reader: R,
+    buffer: Arc<StdMutex<OutputBuffer>>,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buffer
+                    .lock()
+                    .expect("terminal buffer mutex poisoned")
+                    .push(&buf[..n]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_shell_captures_output_and_enforces_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let out = run_shell(
+            &guard,
+            ShellArgs {
+                command: "echo hello && echo warn >&2".into(),
+                cwd: None,
+                timeout_ms: Some(5_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("exit: code 0"));
+        assert!(out.contains("sandbox="));
+        assert!(out.contains("--- stdout ---\nhello"));
+        assert!(out.contains("--- stderr ---\nwarn"));
+
+        let timed_out = run_shell(
+            &guard,
+            ShellArgs {
+                command: "sleep 5".into(),
+                cwd: None,
+                timeout_ms: Some(150),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert!(timed_out.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn run_shell_forces_c_locale_for_english_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let out = run_shell(
+            &guard,
+            ShellArgs {
+                command: "printf '%s:%s' \"$LC_ALL\" \"$LANG\"; ls __mini_harness_missing_xyz__"
+                    .into(),
+                cwd: None,
+                timeout_ms: Some(5_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("--- stdout ---\nC:C"));
+        assert!(out.contains("No such file or directory"));
+    }
+
+    #[test]
+    fn head_tail_buffer_preserves_head_tail_line_boundaries_and_banner() {
+        let mut small = HeadTailBuffer::new(500);
+        small.push(b"alpha\nbeta\ngamma\n");
+        let (text, truncated) = small.render();
+        assert!(!truncated);
+        assert_eq!(text, "alpha\nbeta\ngamma\n");
+
+        let mut buf = HeadTailBuffer::new(250);
+        for i in 1..=100 {
+            let line = format!("line {i:03}\n");
+            buf.push(line.as_bytes());
+        }
+        let (rendered, truncated) = buf.render();
+        assert!(truncated);
+        assert!(rendered.starts_with("line 001\n"), "rendered:\n{rendered}");
+        assert!(rendered.ends_with("line 100\n"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("... [TRUNCATED: omitted ~"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("showing head + tail within 250B limit"),
+            "rendered:\n{rendered}"
+        );
+
+        let (head_part, rest) = rendered
+            .split_once("\n... [TRUNCATED:")
+            .expect("missing banner start");
+        for line in head_part.lines() {
+            assert_eq!(line.len(), 8, "mid-line cut in head: {line:?}");
+            assert!(line.starts_with("line "), "unexpected head line: {line:?}");
+        }
+
+        let (_, tail_part) = rest
+            .split_once("pass max_output to increase] ...\n")
+            .expect("missing banner end");
+        for line in tail_part.lines() {
+            assert_eq!(line.len(), 8, "mid-line cut in tail: {line:?}");
+            assert!(line.starts_with("line "), "unexpected tail line: {line:?}");
+        }
+    }
+
+    #[test]
+    fn head_tail_buffer_single_long_line_wording() {
+        let mut buf = HeadTailBuffer::new(1_024);
+        let line = "a".repeat(5_000);
+        buf.push(line.as_bytes());
+        let (rendered, truncated) = buf.render();
+        assert!(truncated);
+        assert!(
+            rendered.contains("(within 1 long line)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(!rendered.contains("(0 lines)"), "rendered:\n{rendered}");
+    }
+
+    #[tokio::test]
+    async fn run_shell_truncates_large_output_with_head_tail_and_banner() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let out = run_shell(
+            &guard,
+            ShellArgs {
+                command: "seq 1 5000".into(),
+                cwd: None,
+                timeout_ms: Some(5_000),
+                max_output: Some(1_024),
+                sandbox: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(out.contains("output truncated (max_output=1024B)"));
+        assert!(out.contains("... [TRUNCATED: omitted ~"));
+        assert!(out.contains("--- stdout ---\n1\n2\n"));
+        assert!(out.contains("\n5000\n[note: output was truncated (max_output=1024B)"));
+        assert!(out.ends_with(
+            "[note: output was truncated (max_output=1024B) — omitted lines/bytes above; pass a larger max_output to see more]"
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_shell_preserves_partial_output_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let err = run_shell(
+            &guard,
+            ShellArgs {
+                command: "printf 'before_timeout_out\\n' && printf 'before_timeout_err\\n' >&2 && sleep 5".into(),
+                cwd: None,
+                timeout_ms: Some(200),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("timed out after 200 ms"), "err:\n{err}");
+        assert!(err.contains("--- stdout ---"), "err:\n{err}");
+        assert!(err.contains("before_timeout_out"), "err:\n{err}");
+        assert!(err.contains("--- stderr ---"), "err:\n{err}");
+        assert!(err.contains("before_timeout_err"), "err:\n{err}");
+    }
+
+    #[tokio::test]
+    async fn run_shell_sandbox_home_and_off_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let confined_guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let root_str = confined_guard.root().display().to_string();
+
+        let confined = run_shell(
+            &confined_guard,
+            ShellArgs {
+                command: "printf '%s' \"$HOME\"".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            confined.contains("sandbox=bwrap (net=off)")
+                || confined.contains("sandbox=bwrap (net=shared)")
+                || confined.contains("sandbox=env-only"),
+            "confined:\n{confined}"
+        );
+        assert!(confined.contains(&root_str), "confined:\n{confined}");
+
+        let rejected = run_shell(
+            &confined_guard,
+            ShellArgs {
+                command: "true".into(),
+                sandbox: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            rejected.contains("sandbox=false is not allowed"),
+            "rejected:\n{rejected}"
+        );
+
+        let unconfined_guard = WorkspaceGuard::new(dir.path().to_path_buf(), true).unwrap();
+        let unconfined = run_shell(
+            &unconfined_guard,
+            ShellArgs {
+                command: "true".into(),
+                sandbox: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            unconfined.contains("sandbox=off"),
+            "unconfined:\n{unconfined}"
+        );
+
+        let unconfined_default = run_shell(
+            &unconfined_guard,
+            ShellArgs {
+                command: "true".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            unconfined_default.contains("sandbox=off"),
+            "unconfined_default:\n{unconfined_default}"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_manager_lifecycle_and_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let mgr = TerminalManager::new(guard);
+
+        let id = mgr
+            .create(
+                "sh".into(),
+                vec!["-c".into(), "printf 'abcdefghij'".into()],
+                None,
+                vec![("MINI_HARNESS_TEST".into(), "1".into())],
+                Some(4),
+            )
+            .await
+            .unwrap();
+        assert!(id.starts_with("term_"));
+
+        let exit = mgr.wait_for_exit(&id).await.unwrap();
+        assert_eq!(exit.exit_code, Some(0));
+
+        let data = mgr.output(&id).await.unwrap();
+        assert!(data.truncated);
+        assert_eq!(data.output, "ghij");
+        assert_eq!(data.exit_status.unwrap().exit_code, Some(0));
+
+        mgr.release(&id).await.unwrap();
+        assert!(mgr.output(&id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_manager_kill_stops_running_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let mgr = TerminalManager::new(guard);
+
+        let id = mgr
+            .create(
+                "sh".into(),
+                vec!["-c".into(), "sleep 10".into()],
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+
+        mgr.kill(&id).await.unwrap();
+        let data = mgr.output(&id).await.unwrap();
+        assert!(data.exit_status.is_some());
+
+        mgr.release(&id).await.unwrap();
+    }
+}

@@ -1,0 +1,96 @@
+# TODO & Tasarım Notları
+
+## TUI & REPL: `/model` ve `/reason` Birleştirme / Kaldırma
+
+- TUI ve REPL tarafında `/model` ve `/reason` komutları birleştirilecek **veya** TUI'deki `Ctrl+P` model + reasoning seçicisi (sağ/sol yön tuşlarıyla reasoning seçimi) tek standart akış haline getirilip `/model` ve `/reason` komutları kaldırılacak.
+- Etkilenecek yerler: `src/ui.rs`, `src/repl.rs` (yardım metinleri, slash komut listesi/autocomplete ve dokümantasyon dahil).
+
+---
+
+## Prompt Cache Analizi (koddan tahmin, 2026-11-26)
+
+> Harness LLM API'sini doğrudan çağırmıyor; cache'i `claude-agent-acp` / `agy acp` alt süreçleri yönetiyor.
+> Harness'ın etkisi **dolaylı**: hangi tool şemalarını verdiği, ne zaman yeni session/process açtığı,
+> prompt'a neyi hangi sırayla eklediği ve model/reasoning'i oturum ortasında değiştirip değiştirmediği.
+> Aşağıdaki oranlar **token ağırlıklı input cache-read oranı** tahminidir; ölçüm yok (bkz. C1).
+
+### Olumlu tasarım kararları (cache dostu)
+- `tool_schemas()` statik `json!` listesi; serde_json `BTreeMap` → key sırası deterministik. MCP tool listesi tüm session'larda byte-byte aynı (~4k token).
+- `STRICT_TOOLS_DIRECTIVE` ve `[Remote workspace notice]` sadece ilk user mesajına ekleniyor, sabit metin → system/tools prefix'ini bozmuyor.
+- Remote modda neutral cwd `ws_<hash(client_cwd)>` (fleet'te `fleet_<hash>/ws_<hash>`) → aynı workspace için system prompt'taki cwd stabil.
+- Native `session/load` destekleniyorsa replay yerine agent'ın kendi geçmişi yükleniyor → prefix korunuyor.
+
+### Senaryo bazlı tahmini hit oranları (Claude backend)
+| Senaryo | Tahmin | Neden |
+|---|---|---|
+| Ana session, ardışık turn'ler (TTL içinde, bol tool çağrısı) | **%85–95** | Agentic loop'ta her tool round-trip önceki prefix'i okur. |
+| Ana session, turn'ler arası >5 dk boşluk | **%60–80** | Her turn'ün ilk çağrısı tam miss (5 dk TTL), sonraki tool round'ları hit. |
+| Yeni session'ın ilk çağrısı (aynı cwd/model ile yakın zamanda başka session varsa) | **%50–70** | `tools` bloğu (built-in + mini-harness MCP) önde ve aynı → hit; system prompt'taki env/git status farklıysa oradan sonrası miss. |
+| `/model` veya Ctrl+P ile model değişimi sonrası ilk çağrı | **~%0** | Cache model başına; tüm geçmiş yeniden yazılır (1.25x maliyet). |
+| `/reason` (thinking budget) değişimi sonrası | **%20–40** | Anthropic'te thinking parametresi değişimi messages cache'ini düşürür, tools/system kalır. |
+| Subagent `run` (her çağrı yeni process + yeni session) | **%60–85** | Kısa görevlerde ilk çağrının miss'i baskın; farklı `cwd` verilirse system prompt farklı. |
+| Paralel `background=true` subagent fan-out (N adet aynı anda) | **ilk çağrıda ~%0–tools kadar** | Cache ancak ilk yanıt başladıktan sonra okunabilir; N eşzamanlı cache write. |
+| `advise` (her çağrı yeni ephemeral session, `disable_mcp: true`) | **%0–40** | Tool seti ana session'dan farklı (MCP yok) → tools prefix'i paylaşılmaz; tek atış. Varsayılan backend `agy`. |
+| `/compact` | **~%0** (summarizer) + yeni session ilk turn miss | Ephemeral summarizer'a 60k char'a kadar transcript; ardından yeni session + replay. |
+| JSONL replay ile resume (`session/load` yoksa) | ilk turn **miss**, sonra normal | 12k char replay ilk mesaja ekleniyor. |
+| agy / Gemini backend | **%40–75, değişken** | Implicit caching, garantisiz, min. prefix eşiği var; harness kontrol edemiyor. |
+
+**Genel tahmin:** Tipik interaktif kullanımda (Claude, birkaç subagent, ara sıra model değişimi) **~%70–85**.
+En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advisor session'ları ve paralel fan-out.
+
+### Cache / maliyet ile ilgili eksikler
+- [ ] **C1 — Usage/cache telemetrisi yok.** `session/prompt` yanıtındaki ve `session/update` içindeki usage alanları (ACP unstable usage / `_meta`) hiç parse edilmiyor. `input/cache_read/cache_write/output` token'ları toplanıp TUI status bar'ında, `/stats` komutunda ve admin panelde (session + subagent bazında) gösterilmeli. Bu yapılmadan yukarıdaki oranlar doğrulanamaz.
+- [ ] **C2 — Built-in tool'lar şemadan çıkarılmıyor, sadece permission'da reddediliyor.** `allow_agent_tools=false` iken Claude Code'un ~15 built-in tool şeması her istekte gidiyor (~10–15k token, cache-read olarak bile ücretli) ve model reddedilen çağrılarla ekstra round-trip harcıyor. `session/new` `_meta` üzerinden `disallowedTools`/tool listesi kısıtlama desteği araştırılmalı (`claude-agent-acp` seçenekleri).
+- [ ] **C3 — Strict mod `fs/read_text_file`'ı engellemiyor.** `handle_fs_read` / `handle_fs_write` `allow_agent_tools` kontrol etmiyor; permission istemeyen built-in okuma yolu strict modu deliyor (workspace guard'ı yine de var). Ya `clientCapabilities.fs` strict modda kapatılmalı ya da handler'larda kontrol edilmeli. (Kapatmak aynı zamanda tool/system prompt'unu da sadeleştirebilir.)
+- [ ] **C4 — Model değişiminde uyarı yok.** `/model` / Ctrl+P sonrası "cache sıfırlanacak, sonraki istek tam fiyat" bilgisi gösterilmeli; uzun bağlamlarda onay istenebilir. Reasoning değişimi için de benzer not.
+- [ ] **C5 — Advisor her çağrıda soğuk başlıyor.** Aynı subagent içindeki advisor çağrıları için session tekrar kullanılmalı (budget kadar tek session), ya da en azından ana session ile aynı tool setini (`disable_mcp`) kullanarak tools prefix'i paylaşılmalı.
+- [ ] **C6 — Subagent session'ları kısa ömürlü.** `resume_session` için process kapanıyor, devam ederken yeniden spawn + (load yoksa) replay. TTL içinde aynı subagent'a devam edilecekse process'i belirli süre (örn. 5 dk idle) havuzda tutmak değerlendirilmeli.
+- [ ] **C7 — Paralel fan-out cache'i ısıtmıyor.** Birden fazla `background=true` subagent aynı backend/model/cwd ile başlatılıyorsa ilkinin ilk yanıtı gelene kadar diğerlerini kısa süre (stagger) bekletme opsiyonu.
+- [ ] **C8 — Subagent `cwd` parametresi system prompt'u değiştiriyor.** Mümkünse subagent'ları workspace root'ta açıp alt dizini prompt içinde belirtmek (opsiyonel davranış) prefix paylaşımını artırır.
+- [ ] **C9 — `/compact` maliyeti.** Summarizer ayrı ephemeral session (soğuk) + 60k char transcript. Native destek varsa agent'ın kendi compact'ini (ör. Claude Code `/compact` komutu prompt olarak) kullanma opsiyonu; summarizer için ucuz model varsayılanı (`compact_model`) dokümante edilmeli. 120 s sabit timeout ayarlanabilir olmalı.
+- [ ] **C10 — Advisor prompt öneki dinamik.** `[Advisor enabled] ... {max_calls} ... ({backend}/{model})` user mesajının en başında; şu an zararsız (messages kısmında) ama ileride system prompt'a taşınırsa cache'i bölmemesi için sabit tutulmalı.
+
+### Diğer eksikler (cache dışı)
+- [ ] **D1 — Backend değişiminde bağlam kayboluyor.** `switch_repl_backend` / TUI backend switch yeni session açıyor ama eski konuşmayı replay etmiyor (`format_replay_context` kullanılmıyor). En azından opsiyonel replay veya otomatik compact-and-carry.
+- [ ] **D2 — Replay bütçeleri sabit.** `12_000` (resume) ve `REPLAY_MAX_CHARS` (subagent) settings'ten ayarlanabilir olmalı; char yerine yaklaşık token bazlı olmalı.
+- [ ] **D3 — Tool çıktısı boyut limitleri farklı.** read 64 KiB, shell 20 KiB/stream, search satır 200 char; tek bir context bütçesi/ayar dosyası altında toplanmalı ve dokümante edilmeli.
+
+---
+
+## Fleet Manager & Konsol Erişimi — Eksikler / Öneriler (2026-11-26)
+
+> `ADMIN_TUI_PLAN.md`'deki Faz 2a (worker prompt + streaming exec) ve Faz 2b (WS + PTY shell, `--allow-remote-shell`, ticket + Origin, kredi penceresi) **burada tekrar edilmedi**; aşağıdakiler bunların üzerine eklenmesi önerilenler.
+>
+> Mevcut durum (koddan): token rolleri `worker/client/ctl` + `active/frozen/revoked` + `last_used`; `Selector` (`all`, `tag:x`, `id`, virgülle birleşim); `fleet/{list,exec,tool,prompt,cancel}`; heartbeat + RTT; worker'da reconnect backoff ve sinyalle drain; admin login rate limit (5/60 sn). Bağlantı olayları (`ConnEvent`) yalnızca bellekte broadcast.
+
+### P0 — Uzaktan shell açılmadan önce şart
+- [ ] **F1 — Kalıcı audit log.** Kim (token id/adı, peer IP), hangi worker'da, ne yaptı (exec komutu, tool çağrısı, prompt, shell aç/kapa, token oluştur/dondur/iptal) → append-only JSONL (`~/.mini_harness/audit.jsonl`, rotate). Şu an `ConnEvent` sadece RAM'de ve sadece bağlan/kop/token değişimi var. Admin TUI/Web'de filtreli "Audit" sekmesi.
+- [ ] **F2 — Shell oturum kaydı.** PTY oturumlarını asciinema v2 (`.cast`) formatında, opsiyonel olarak kaydetmek (worker veya server tarafında; politika ile zorunlu yapılabilmeli). Web'de oynatıcı, TUI'de `admin replay <id>`.
+- [ ] **F3 — Admin rolleri (RBAC).** Şu an admin tek seviye. En az `viewer` (liste/izleme), `operator` (prompt/exec/tool), `admin` (shell, token yönetimi) ayrımı. Token'a ve web oturumuna rol bağlanmalı.
+- [ ] **F4 — Token kapsamı ve süresi.** `TokenRecord`'da `expires_at` yok; ayrıca token'ı belirli worker id/tag'lere ve yeteneklere (`exec`, `shell`, `prompt`) kısıtlama yok. Eklenmeli + süresi dolan token'lar için otomatik `revoked` ve UI uyarısı.
+- [ ] **F5 — Hassas işlemde yeniden doğrulama.** Shell açma, `--allow-outside-workspace` worker'da exec, token oluşturma gibi işlemlerde web'de parola/TOTP ile step-up onayı (opsiyonel 2FA).
+
+### P1 — Fleet yönetimi
+- [ ] **F6 — Worker envanteri (offline dahil).** Registry yalnızca bağlı worker'ları gösteriyor; kopan worker listeden kayboluyor. Sunucu tarafında kalıcı "bilinen worker" listesi: son görülme, son IP, sürüm, tag'ler, toplam bağlantı süresi; "offline X dk" durumu.
+- [ ] **F7 — Uzaktan yaşam döngüsü komutları.** Admin'den worker'a `drain` (yeni iş alma, mevcutları bitir), `undrain`, `restart`, `shutdown`. Drain şu an yalnızca worker'da yerel sinyalle tetikleniyor. Yeni RPC: `worker/control { action }` (worker tarafında opt-in).
+- [ ] **F8 — Sürüm takibi ve güncelleme.** `WorkerInfo.version` var ama sunucu/worker sürüm uyuşmazlığı UI'da işaretlenmiyor. Uyuşmazlık rozeti; sonraki adımda imzalı binary ile `self-update` (checksum + ed25519 imza doğrulaması, rollback).
+- [ ] **F9 — Worker sağlık metrikleri.** Heartbeat'e opsiyonel hafif istatistik: CPU load, RAM, disk boş alanı (workspace bölümü), uptime, aktif ACP process sayısı. Dashboard'da sparkline; eşik aşımında uyarı.
+- [ ] **F10 — Tag/etiket yönetimi admin'den.** Tag'ler şu an yalnızca worker'ın hello'sundan geliyor. Sunucu tarafında override/ek etiket + serbest not alanı (kalıcı, F6 envanterinde).
+- [ ] **F11 — Enrollment akışı.** Web/TUI'den "worker ekle": tek kullanımlık, süreli enrollment token üret + kopyalanabilir tek satır kurulum komutu (`mini_harness worker --server ... --token-file ...`). Opsiyonel "onay bekleyen worker" kuyruğu (ilk bağlantıda admin onayı).
+
+### P1 — Konsol / görev deneyimi
+- [ ] **F12 — Görev geçmişi kalıcılığı.** `fleet/prompt` ve `exec` sonuçları bitince kayboluyor. Task id, selector, worker, komut/prompt, exit code / stop reason, süre, çıktı özeti (+ tam çıktı dosyası) kalıcı saklanmalı; UI'de "Tasks" sekmesi, yeniden çalıştır butonu.
+- [ ] **F13 — Çoklu worker'a toplu exec görünümü.** Selector ile N worker'a exec: worker başına satır, canlı durum, exit code, çıktı diff/gruplama ("12 worker aynı çıktı, 2 farklı"). Kısmi hata yönetimi ve `--max-parallel`.
+- [ ] **F14 — Kayıtlı komutlar / runbook'lar.** Parametreli komut şablonları (örn. `git pull && cargo build`), tag'e göre hedefleme, rol bazlı çalıştırma izni. Sonradan zamanlanmış görevler (cron) bu altyapıya bağlanır.
+- [ ] **F15 — Dosya aktarımı ve dosya tarayıcı.** Admin ↔ worker workspace arası upload/download (parçalı, checksum'lı, kredi pencereli; workspace guard'ı ile sınırlı). Web'de mevcut `ls`/`read` tool'larını kullanan salt-okunur dosya tarayıcı + indirme; yazma ayrı yetki.
+- [ ] **F16 — Kalıcı/yeniden bağlanabilir shell.** WS kopunca PTY hemen ölmesin; idle timeout'a kadar worker'da yaşasın ve `reattach` edilebilsin (tmux benzeri, ring buffer ile son çıktı tekrar gönderilir). Aynı oturuma salt-okunur ikinci izleyici (shadow) opsiyonu.
+- [ ] **F17 — Worker'daki agent oturumlarını yönetme.** Worker üzerindeki ACP oturumlarını (plan'daki `caps.sessions` havuzu) listele, devam et, sonlandır; worker'ın history JSONL'ini görüntüle.
+- [ ] **F18 — Uzaktan izin (approval) yönlendirme.** Worker'da çalışan prompt görevinin `session/request_permission` istekleri şu an worker'ın sabit `PermissionMode`'una göre çözülüyor. `ask` modunda bu isteklerin admin TUI/Web'e (mevcut `ApprovalCard` bileşeni) iletilmesi, timeout'ta güvenli varsayılan (reddet).
+- [ ] **F19 — Worker process/log görünümü.** Worker daemon'unun kendi stderr logları (ring buffer) ve worker'ın başlattığı process'lerin (ACP, shell, exec) listesi + kill.
+
+### P2 — İleri seviye / opsiyonel
+- [ ] **F20 — Bildirimler.** Worker offline oldu, görev başarısız, token süresi doluyor, disk doluyor → webhook (Slack/Discord/ntfy uyumlu JSON) ve tarayıcı bildirimi.
+- [ ] **F21 — Port yönlendirme (tünel).** Worker'daki yerel bir porta (dev server, DB) admin üzerinden `-L` benzeri tünel. Yüksek riskli: ayrı opt-in bayrağı + audit + port allowlist.
+- [ ] **F22 — Kullanım/maliyet takibi.** Worker ve token bazında prompt token kullanımı (TODO **C1**'e bağlı), dashboard'da toplamlar.
+- [ ] **F23 — Komut paleti ve arama.** Admin TUI ve Web'de `Ctrl+K` palet: worker/tag/task/token arama, sık işlemlere hızlı erişim.
+- [ ] **F24 — Server state kalıcılığı / yeniden başlatma.** Sunucu restart olduğunda devam eden task'ların durumu kayboluyor; en azından "server restart nedeniyle iptal edildi" olarak görev geçmişine (F12) yazılmalı, worker'lar yeniden bağlanınca yarım kalan task'ları raporlamalı.

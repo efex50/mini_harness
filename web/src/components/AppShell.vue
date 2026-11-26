@@ -1,0 +1,179 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue';
+import { RouterLink, useRoute } from 'vue-router';
+import { useAgentStore } from '@/stores/agent';
+import { useFleetStore } from '@/stores/fleet';
+import { useSessionStore } from '@/stores/session';
+
+const route = useRoute();
+const session = useSessionStore();
+const fleet = useFleetStore();
+const agent = useAgentStore();
+
+const mobileMenuOpen = ref(false);
+
+const totalTokens = computed(
+  () => fleet.overview.tokens_active + fleet.overview.tokens_frozen
+);
+
+const pendingApprovalCount = computed(() => agent.pendingApprovals.length);
+
+function closeMobileMenu(): void {
+  mobileMenuOpen.value = false;
+}
+
+async function handleLogout(): Promise<void> {
+  fleet.reset();
+  agent.clearLocal();
+  await session.logout();
+}
+</script>
+
+<template>
+  <div class="app-layout">
+    <aside class="sidebar" :class="{ 'sidebar-open': mobileMenuOpen }">
+      <div class="sidebar-brand">
+        <div class="brand-logo" aria-hidden="true">MH</div>
+        <div class="brand-text">
+          <span class="brand-name">mini-harness</span>
+          <span class="brand-sub">
+            Fleet &amp; Agent Admin
+            <span
+              v-if="session.level"
+              class="badge-subtle role-badge"
+              :title="session.tokenName ? `Signed in as ${session.tokenName}` : 'Admin level'"
+              data-testid="admin-level"
+            >{{ session.level }}</span>
+          </span>
+        </div>
+        <button
+          type="button"
+          class="mobile-close-btn"
+          aria-label="Close navigation"
+          @click="closeMobileMenu"
+        >
+          &times;
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Primary navigation">
+        <RouterLink to="/" class="nav-item" active-class="nav-item-active" @click="closeMobileMenu">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="7" rx="1" />
+            <rect x="14" y="3" width="7" height="7" rx="1" />
+            <rect x="3" y="14" width="7" height="7" rx="1" />
+            <rect x="14" y="14" width="7" height="7" rx="1" />
+          </svg>
+          <span class="nav-label">Dashboard</span>
+        </RouterLink>
+
+        <RouterLink
+          to="/connections"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="6" cy="6" r="3" />
+            <circle cx="18" cy="6" r="3" />
+            <circle cx="12" cy="18" r="3" />
+            <path d="M8.5 7.5 11 15.5M15.5 7.5 13 15.5" />
+          </svg>
+          <span class="nav-label">Connections</span>
+          <span class="nav-badges">
+            <span class="nav-badge badge-emerald" title="Workers">{{ fleet.overview.workers }}W</span>
+            <span class="nav-badge badge-indigo" title="Clients">{{ fleet.overview.clients }}C</span>
+          </span>
+        </RouterLink>
+
+        <RouterLink
+          to="/tokens"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+          </svg>
+          <span class="nav-label">Tokens</span>
+          <span class="nav-badge">{{ totalTokens }}</span>
+        </RouterLink>
+
+        <RouterLink
+          to="/audit"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+            <path d="M14 3v6h6M8 13h8M8 17h8" />
+          </svg>
+          <span class="nav-label">Audit</span>
+        </RouterLink>
+
+        <RouterLink
+          to="/agent"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 3a7 7 0 0 0-7 7v4l-2 3h18l-2-3v-4a7 7 0 0 0-7-7z" />
+            <circle cx="9.5" cy="10.5" r="1" />
+            <circle cx="14.5" cy="10.5" r="1" />
+          </svg>
+          <span class="nav-label">Server Agent</span>
+          <span class="nav-badges">
+            <span
+              v-if="pendingApprovalCount > 0"
+              class="nav-badge badge-amber"
+              title="Pending approvals"
+            >
+              {{ pendingApprovalCount }}
+            </span>
+            <span v-if="agent.busy" class="pulse-dot" title="Agent is busy"></span>
+          </span>
+        </RouterLink>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="stream-status-list">
+          <div class="stream-status-row">
+            <span class="stream-dot" :class="fleet.sseConnected ? 'dot-live' : 'dot-off'"></span>
+            <span>Fleet stream</span>
+          </div>
+          <div class="stream-status-row">
+            <span class="stream-dot" :class="agent.sseConnected ? 'dot-live' : 'dot-off'"></span>
+            <span>Agent stream</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-full" @click="handleLogout">
+          Sign out
+        </button>
+      </div>
+    </aside>
+
+    <div v-if="mobileMenuOpen" class="mobile-backdrop" @click="closeMobileMenu"></div>
+
+    <div class="app-main">
+      <header class="mobile-topbar">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-label="Open navigation"
+          @click="mobileMenuOpen = true"
+        >
+          Menu
+        </button>
+        <span class="mobile-page-title">{{ route.meta.title ?? 'mini-harness' }}</span>
+        <span v-if="session.level" class="badge-subtle role-badge">{{ session.level }}</span>
+        <span v-if="agent.busy" class="pulse-dot" title="Agent running"></span>
+      </header>
+
+      <main class="main-content">
+        <slot />
+      </main>
+    </div>
+  </div>
+</template>

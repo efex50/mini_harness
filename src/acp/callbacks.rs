@@ -1,0 +1,1270 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::acp::types::{
+    PermissionOption, SessionModels, SessionUpdateEvent, is_harness_mcp_tool, parse_session_update,
+};
+use crate::config::PermissionMode;
+use crate::fleet::proto::AdvisorPolicy;
+use crate::history::HistoryStore;
+use crate::rpc::{IncomingNotification, IncomingRequest};
+use crate::tools::edit::write_atomic;
+use crate::tools::read::read_raw_slice;
+use crate::tools::shell::TerminalManager;
+use crate::tools::{
+    AdvisorRuntime, HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard, execute_tool_full,
+};
+
+#[derive(Debug, Clone)]
+pub enum PermissionDecision {
+    SelectOption(String),
+    AllowAlways(String),
+    Reject,
+}
+
+#[derive(Debug)]
+pub struct PendingPermission {
+    pub title: String,
+    pub kind: Option<String>,
+    pub summary: String,
+    pub options: Vec<PermissionOption>,
+    pub reply: oneshot::Sender<PermissionDecision>,
+}
+
+#[derive(Debug)]
+pub enum HarnessEvent {
+    AgentChunk(String),
+    ThoughtChunk(String),
+    ToolCall {
+        id: String,
+        title: String,
+        status: String,
+    },
+    ToolUpdate {
+        id: String,
+        title: Option<String>,
+        status: Option<String>,
+        output: Option<String>,
+    },
+    BlockedBuiltinTool {
+        title: String,
+    },
+    HarnessToolExecuted {
+        name: String,
+        summary: String,
+        is_error: bool,
+    },
+    PermissionPrompt(PendingPermission),
+    Status(String),
+    Error(String),
+}
+
+/// Error text returned to the agent when plan mode refuses a modifying/executing action.
+pub const PLAN_MODE_DENIAL: &str = "Plan mode: modifications and command execution are disabled. Finish the plan and ask the user to switch modes (/mode auto-read|ask|auto-all) to execute it.";
+
+pub struct CallbackHandler {
+    guard: WorkspaceGuard,
+    terminals: Arc<TerminalManager>,
+    permission_mode: Arc<RwLock<PermissionMode>>,
+    models: Arc<RwLock<SessionModels>>,
+    allow_agent_tools: bool,
+    always_allowed: Arc<Mutex<HashSet<String>>>,
+    events: mpsc::UnboundedSender<HarnessEvent>,
+    interactive: bool,
+    turn_assistant_buf: Arc<Mutex<String>>,
+    history_recorder: Option<(HistoryStore, Arc<RwLock<String>>)>,
+    subagent_depth: usize,
+    remote_target: Option<RemoteSubagentTarget>,
+    advisor_runtime: Option<Arc<AdvisorRuntime>>,
+    suppress_replay: Arc<AtomicBool>,
+}
+
+impl CallbackHandler {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        guard: WorkspaceGuard,
+        permission_mode: Arc<RwLock<PermissionMode>>,
+        models: Arc<RwLock<SessionModels>>,
+        allow_agent_tools: bool,
+        events: mpsc::UnboundedSender<HarnessEvent>,
+        interactive: bool,
+        turn_assistant_buf: Arc<Mutex<String>>,
+        history_recorder: Option<(HistoryStore, Arc<RwLock<String>>)>,
+        subagent_depth: usize,
+    ) -> Self {
+        let terminals = Arc::new(TerminalManager::new(guard.clone()));
+        Self {
+            guard,
+            terminals,
+            permission_mode,
+            models,
+            allow_agent_tools,
+            always_allowed: Arc::new(Mutex::new(HashSet::new())),
+            events,
+            interactive,
+            turn_assistant_buf,
+            history_recorder,
+            subagent_depth,
+            remote_target: None,
+            advisor_runtime: None,
+            suppress_replay: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_remote_target(mut self, target: Option<RemoteSubagentTarget>) -> Self {
+        self.remote_target = target;
+        self
+    }
+
+    pub fn with_advisor_policy(mut self, policy: Option<AdvisorPolicy>) -> Self {
+        self.advisor_runtime = policy
+            .filter(|p| p.enabled)
+            .map(|p| Arc::new(AdvisorRuntime::new(p)));
+        self
+    }
+
+    pub fn set_suppress_replay(&self, suppress: bool) {
+        self.suppress_replay.store(suppress, Ordering::SeqCst);
+    }
+
+    fn emit(&self, event: HarnessEvent) {
+        let _ = self.events.send(event);
+    }
+
+    async fn handle_notification(&self, notif: IncomingNotification) {
+        if notif.method != "session/update" {
+            return;
+        }
+        match parse_session_update(&notif.params) {
+            SessionUpdateEvent::AgentMessageChunk(text) => {
+                if !self.suppress_replay.load(Ordering::SeqCst) && !text.is_empty() {
+                    self.turn_assistant_buf.lock().await.push_str(&text);
+                    self.emit(HarnessEvent::AgentChunk(text));
+                }
+            }
+            SessionUpdateEvent::AgentThoughtChunk(text) => {
+                if !self.suppress_replay.load(Ordering::SeqCst) && !text.is_empty() {
+                    self.emit(HarnessEvent::ThoughtChunk(text));
+                }
+            }
+            SessionUpdateEvent::ToolCall {
+                id,
+                title,
+                kind: _,
+                status,
+            } => {
+                self.emit(HarnessEvent::ToolCall { id, title, status });
+            }
+            SessionUpdateEvent::ToolCallUpdate {
+                id,
+                title,
+                status,
+                output,
+            } => {
+                self.emit(HarnessEvent::ToolUpdate {
+                    id,
+                    title,
+                    status,
+                    output,
+                });
+            }
+            SessionUpdateEvent::Plan(plan) => {
+                if !plan.is_empty() {
+                    self.emit(HarnessEvent::Status(format!("Plan:\n{plan}")));
+                }
+            }
+            SessionUpdateEvent::ConfigOptionsUpdated(updated) => {
+                if updated.has_config_options
+                    || updated.config_id.is_some()
+                    || updated.current_model.is_some()
+                    || !updated.available.is_empty()
+                    || updated.reasoning_config_id.is_some()
+                    || updated.current_reasoning.is_some()
+                    || !updated.available_reasoning.is_empty()
+                {
+                    let (changed_model, changed_reasoning) = {
+                        let mut guard = self.models.write().await;
+                        let prev_model = guard.current_model.clone();
+                        let prev_reasoning = guard.current_reasoning.clone();
+                        guard.apply_update(updated, None);
+                        let cm = guard
+                            .current_model
+                            .clone()
+                            .filter(|m| prev_model.as_deref() != Some(m.as_str()));
+                        let cr = if guard.current_reasoning != prev_reasoning {
+                            Some(guard.current_reasoning.clone())
+                        } else {
+                            None
+                        };
+                        (cm, cr)
+                    };
+                    if let Some(model) = changed_model {
+                        self.emit(HarnessEvent::Status(format!("Model changed to {model}")));
+                    }
+                    if let Some(reasoning_opt) = changed_reasoning {
+                        match reasoning_opt {
+                            Some(reasoning) => {
+                                self.emit(HarnessEvent::Status(format!(
+                                    "Reasoning changed to {reasoning}"
+                                )));
+                            }
+                            None => {
+                                self.emit(HarnessEvent::Status("Reasoning cleared".to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            SessionUpdateEvent::Unknown(_) => {}
+        }
+    }
+
+    async fn handle_request(&self, req: IncomingRequest) {
+        let result = match req.method.as_str() {
+            "session/request_permission" => self.handle_request_permission(&req.params).await,
+            "fs/read_text_file" => self.handle_fs_read(&req.params).await,
+            "fs/write_text_file" => self.handle_fs_write(&req.params).await,
+            "terminal/create" => self.handle_terminal_create(&req.params).await,
+            "terminal/output" => self.handle_terminal_output(&req.params).await,
+            "terminal/wait_for_exit" => self.handle_terminal_wait(&req.params).await,
+            "terminal/kill" => self.handle_terminal_kill(&req.params).await,
+            "terminal/release" => self.handle_terminal_release(&req.params).await,
+            "harness/tool_call" => self.handle_harness_tool_call(&req.params).await,
+            other => Err((-32601, format!("method not found: {other}"))),
+        };
+
+        match result {
+            Ok(val) => {
+                if let Err(err) = req.responder.ok(val).await {
+                    self.emit(HarnessEvent::Error(format!("rpc respond error: {err}")));
+                }
+            }
+            Err((code, msg)) => {
+                if let Err(err) = req.responder.err(code, msg).await {
+                    self.emit(HarnessEvent::Error(format!(
+                        "rpc error response failed: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn handle_request_permission(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let title = tool_call
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("tool");
+        let kind = tool_call
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let raw_input = tool_call.get("rawInput").unwrap_or(&Value::Null);
+        let meta = tool_call.get("_meta").unwrap_or(&Value::Null);
+        let options: Vec<PermissionOption> = params
+            .get("options")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
+        let matched_harness = is_harness_mcp_tool(title, raw_input, meta);
+
+        // Strict built-in tool blocking when agent built-in tools are disabled.
+        if !self.allow_agent_tools && matched_harness.is_none() {
+            self.emit(HarnessEvent::BlockedBuiltinTool {
+                title: title.to_string(),
+            });
+            return Ok(reject_permission_response(&options));
+        }
+
+        let mode = *self.permission_mode.read().await;
+        if mode == PermissionMode::Plan {
+            // Plan mode never prompts and ignores "allow always" grants from other modes.
+            let allowed = match matched_harness {
+                Some(name) => is_plan_allowed_harness_call(name, raw_input),
+                None => kind.as_deref() == Some("read"),
+            };
+            return Ok(if allowed {
+                allow_permission_response(&options)
+            } else {
+                reject_permission_response(&options)
+            });
+        }
+
+        let tool_key = matched_harness.unwrap_or(title).to_string();
+        if self.always_allowed.lock().await.contains(&tool_key) {
+            return Ok(allow_permission_response(&options));
+        }
+
+        let auto_allow = match mode {
+            PermissionMode::Plan => unreachable!("plan handled above"),
+            PermissionMode::AutoAll => true,
+            PermissionMode::AutoRead => match matched_harness {
+                Some("ls" | "read" | "search") => true,
+                Some("subagent") => {
+                    is_subagent_advise_call(raw_input)
+                        || matches!(
+                            raw_input.get("permission").and_then(Value::as_str),
+                            None | Some("auto-read" | "plan")
+                        )
+                }
+                Some("fleet") => is_fleet_call_read_only(raw_input),
+                Some(_) => false,
+                None => kind.as_deref() == Some("read"),
+            },
+            PermissionMode::Ask => false,
+        };
+
+        if auto_allow {
+            return Ok(allow_permission_response(&options));
+        }
+
+        if !self.interactive {
+            return Ok(reject_permission_response(&options));
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let summary = summarize_json(raw_input);
+        let prompt = PendingPermission {
+            title: title.to_string(),
+            kind,
+            summary,
+            options: options.clone(),
+            reply: tx,
+        };
+        if self
+            .events
+            .send(HarnessEvent::PermissionPrompt(prompt))
+            .is_err()
+        {
+            return Ok(reject_permission_response(&options));
+        }
+
+        match rx.await {
+            Ok(PermissionDecision::AllowAlways(opt_id)) => {
+                self.always_allowed.lock().await.insert(tool_key);
+                Ok(selected_response(&opt_id))
+            }
+            Ok(PermissionDecision::SelectOption(opt_id)) => Ok(selected_response(&opt_id)),
+            Ok(PermissionDecision::Reject) | Err(_) => Ok(reject_permission_response(&options)),
+        }
+    }
+
+    async fn authorize_local_action(
+        &self,
+        tool_key: &str,
+        title: &str,
+        kind: Option<&str>,
+        summary: String,
+        is_read_only: bool,
+    ) -> Result<(), (i64, String)> {
+        let mode = *self.permission_mode.read().await;
+        if mode == PermissionMode::Plan {
+            return if is_read_only {
+                Ok(())
+            } else {
+                Err((-32000, PLAN_MODE_DENIAL.to_string()))
+            };
+        }
+        if self.always_allowed.lock().await.contains(tool_key) {
+            return Ok(());
+        }
+
+        let auto_allow = match mode {
+            PermissionMode::AutoAll => true,
+            PermissionMode::AutoRead => is_read_only,
+            PermissionMode::Plan | PermissionMode::Ask => false,
+        };
+        if auto_allow {
+            return Ok(());
+        }
+
+        if !self.interactive {
+            return Err((
+                -32000,
+                format!("permission denied for {tool_key} in non-interactive mode"),
+            ));
+        }
+
+        let options = synthetic_permission_options();
+        let (tx, rx) = oneshot::channel();
+        let prompt = PendingPermission {
+            title: title.to_string(),
+            kind: kind.map(ToString::to_string),
+            summary,
+            options,
+            reply: tx,
+        };
+        if self
+            .events
+            .send(HarnessEvent::PermissionPrompt(prompt))
+            .is_err()
+        {
+            return Err((-32000, "permission prompt channel closed".to_string()));
+        }
+
+        match rx.await {
+            Ok(PermissionDecision::AllowAlways(_)) => {
+                self.always_allowed
+                    .lock()
+                    .await
+                    .insert(tool_key.to_string());
+                Ok(())
+            }
+            Ok(PermissionDecision::SelectOption(opt_id)) if opt_id == "allow_always" => {
+                self.always_allowed
+                    .lock()
+                    .await
+                    .insert(tool_key.to_string());
+                Ok(())
+            }
+            Ok(PermissionDecision::SelectOption(opt_id)) if !opt_id.starts_with("reject") => Ok(()),
+            _ => Err((-32000, format!("permission rejected for {tool_key}"))),
+        }
+    }
+
+    async fn handle_fs_read(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let line = params
+            .get("line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+
+        let content =
+            read_raw_slice(&self.guard, path, line, limit).map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "content": content }))
+    }
+
+    async fn handle_fs_write(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'path' parameter".to_string()))?;
+        let content = params
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'content' parameter".to_string()))?;
+
+        self.authorize_local_action(
+            "edit",
+            &format!("fs/write_text_file: {path}"),
+            Some("edit"),
+            format!("Write {} bytes to {path}", content.len()),
+            false,
+        )
+        .await?;
+
+        write_atomic(&self.guard, path, content).map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({}))
+    }
+
+    async fn handle_terminal_create(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let command = params
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'command' parameter".to_string()))?;
+        let args: Vec<String> = params
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cwd = params.get("cwd").and_then(Value::as_str);
+        let env: Vec<(String, String)> = params
+            .get("env")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let name = item.get("name").and_then(Value::as_str)?;
+                        let value = item.get("value").and_then(Value::as_str)?;
+                        Some((name.to_string(), value.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let output_byte_limit = params
+            .get("outputByteLimit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+
+        let full_cmd = if args.is_empty() {
+            command.to_string()
+        } else {
+            format!("{command} {}", args.join(" "))
+        };
+        self.authorize_local_action(
+            "shell",
+            &format!("terminal/create: {full_cmd}"),
+            Some("execute"),
+            full_cmd,
+            false,
+        )
+        .await?;
+
+        let id = self
+            .terminals
+            .create(
+                command.to_string(),
+                args,
+                cwd.map(ToString::to_string),
+                env,
+                output_byte_limit,
+            )
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "terminalId": id }))
+    }
+
+    async fn handle_terminal_output(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let id = params
+            .get("terminalId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'terminalId' parameter".to_string()))?;
+        let out = self
+            .terminals
+            .output(id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        serde_json::to_value(out).map_err(|e| (-32000, e.to_string()))
+    }
+
+    async fn handle_terminal_wait(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let id = params
+            .get("terminalId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'terminalId' parameter".to_string()))?;
+        let status = self
+            .terminals
+            .wait_for_exit(id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        serde_json::to_value(status).map_err(|e| (-32000, e.to_string()))
+    }
+
+    async fn handle_terminal_kill(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let id = params
+            .get("terminalId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'terminalId' parameter".to_string()))?;
+        self.terminals
+            .kill(id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({}))
+    }
+
+    async fn handle_terminal_release(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let id = params
+            .get("terminalId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'terminalId' parameter".to_string()))?;
+        self.terminals
+            .release(id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({}))
+    }
+
+    pub async fn handle_harness_tool_call(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing 'name' parameter".to_string()))?
+            .to_string();
+        if !HARNESS_TOOL_NAMES.contains(&name.as_str()) {
+            return Err((-32602, format!("unknown harness tool: {name}")));
+        }
+        let mut arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let plan_mode = *self.permission_mode.read().await == PermissionMode::Plan;
+        if plan_mode
+            && name == "subagent"
+            && !is_subagent_advise_call(&arguments)
+            && let Some(obj) = arguments.as_object_mut()
+        {
+            // A child session can never hold more permission than plan.
+            obj.insert("permission".to_string(), json!("plan"));
+        }
+
+        let is_read_only = if plan_mode {
+            is_plan_allowed_harness_call(&name, &arguments)
+        } else {
+            match name.as_str() {
+                "ls" | "read" | "search" => true,
+                "subagent" => {
+                    is_subagent_advise_call(&arguments)
+                        || arguments
+                            .get("permission")
+                            .and_then(Value::as_str)
+                            .unwrap_or("auto-read")
+                            != "auto-all"
+                }
+                "fleet" => is_fleet_call_read_only(&arguments),
+                _ => false,
+            }
+        };
+        let summary = summarize_json(&arguments);
+        if let Err((_, denial)) = self
+            .authorize_local_action(
+                &name,
+                &format!("mini-harness/{name}"),
+                Some(if is_read_only { "read" } else { "edit" }),
+                summary.clone(),
+                is_read_only,
+            )
+            .await
+        {
+            self.emit(HarnessEvent::HarnessToolExecuted {
+                name,
+                summary: denial.clone(),
+                is_error: true,
+            });
+            return Ok(json!({
+                "output": denial,
+                "isError": true
+            }));
+        }
+
+        let res = Box::pin(execute_tool_full(
+            &self.guard,
+            &name,
+            arguments.clone(),
+            self.subagent_depth,
+            self.remote_target.clone(),
+            self.advisor_runtime.clone(),
+        ))
+        .await;
+        let exec_summary = if summary.is_empty() {
+            truncate_chars(&res.output, 120)
+        } else {
+            summary
+        };
+        if let Some((store, sid_lock)) = &self.history_recorder {
+            let sid = sid_lock.read().await.clone();
+            if !sid.is_empty() {
+                let _ = store.append_tool(&sid, &name, &exec_summary, res.is_error);
+                if name == "subagent" && !res.is_error {
+                    record_parent_subagent_metadata(store, &sid, &arguments, &res.output);
+                }
+            }
+        }
+        let exit_code = if name == "shell" && !res.is_error {
+            crate::fleet::proto::parse_shell_exit_code(&res.output)
+        } else {
+            None
+        };
+        self.emit(HarnessEvent::HarnessToolExecuted {
+            name,
+            summary: exec_summary,
+            is_error: res.is_error,
+        });
+
+        let mut payload = json!({
+            "output": res.output,
+            "isError": res.is_error
+        });
+        if let Some(code) = exit_code
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("exitCode".to_string(), json!(code));
+        }
+        Ok(payload)
+    }
+}
+
+pub fn spawn_dispatcher(
+    handler: Arc<CallbackHandler>,
+    mut req_rx: mpsc::UnboundedReceiver<IncomingRequest>,
+    mut notif_rx: mpsc::UnboundedReceiver<IncomingNotification>,
+) -> Vec<JoinHandle<()>> {
+    let notif_handler = Arc::clone(&handler);
+    let notif_task = tokio::spawn(async move {
+        while let Some(notif) = notif_rx.recv().await {
+            notif_handler.handle_notification(notif).await;
+        }
+    });
+
+    let req_task = tokio::spawn(async move {
+        while let Some(req) = req_rx.recv().await {
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                h.handle_request(req).await;
+            });
+        }
+    });
+
+    vec![notif_task, req_task]
+}
+
+/// Starts a local loopback TCP bridge for `mini_harness mcp-proxy --connect <addr>`,
+/// routing every local MCP tool call through `CallbackHandler` so permissions,
+/// `HarnessToolExecuted` events, subagent tool traces, and history persistence all work uniformly.
+pub type LocalBridgeFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = anyhow::Result<(String, JoinHandle<()>)>> + Send>,
+>;
+
+pub fn spawn_local_mcp_bridge(handler: Arc<CallbackHandler>) -> LocalBridgeFuture {
+    Box::pin(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+                    let writer_task = tokio::spawn(async move {
+                        while let Some(mut line) = out_rx.recv().await {
+                            if !line.ends_with('\n') {
+                                line.push('\n');
+                            }
+                            if writer.write_all(line.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if writer.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                            continue;
+                        };
+                        let Some(id) = val.get("id").cloned() else {
+                            continue;
+                        };
+                        let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                        let params = val.get("params").cloned().unwrap_or(Value::Null);
+                        let h_req = Arc::clone(&h);
+                        let tx = out_tx.clone();
+                        let method_owned = method.to_string();
+                        tokio::spawn(async move {
+                            let resp = if method_owned == "harness/tool_call" {
+                                match h_req.handle_harness_tool_call(&params).await {
+                                    Ok(result) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": result,
+                                    }),
+                                    Err((code, message)) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": code, "message": message },
+                                    }),
+                                }
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("unsupported local bridge method: {method_owned}")
+                                    }
+                                })
+                            };
+                            if let Ok(encoded) = serde_json::to_string(&resp) {
+                                let _ = tx.send(encoded);
+                            }
+                        });
+                    }
+
+                    writer_task.abort();
+                });
+            }
+        });
+
+        Ok((addr, task))
+    })
+}
+
+fn synthetic_permission_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption {
+            option_id: "allow_once".to_string(),
+            name: "Allow once".to_string(),
+            kind: "allow_once".to_string(),
+        },
+        PermissionOption {
+            option_id: "allow_always".to_string(),
+            name: "Allow always".to_string(),
+            kind: "allow_always".to_string(),
+        },
+        PermissionOption {
+            option_id: "reject_once".to_string(),
+            name: "Reject".to_string(),
+            kind: "reject_once".to_string(),
+        },
+    ]
+}
+
+fn selected_response(option_id: &str) -> Value {
+    json!({
+        "outcome": {
+            "outcome": "selected",
+            "optionId": option_id
+        }
+    })
+}
+
+fn allow_permission_response(options: &[PermissionOption]) -> Value {
+    if let Some(opt) = options
+        .iter()
+        .find(|o| o.kind == "allow_once" || o.kind == "allow_always")
+        .or_else(|| options.iter().find(|o| o.kind.starts_with("allow")))
+        .or_else(|| options.first())
+    {
+        selected_response(&opt.option_id)
+    } else {
+        json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}
+
+fn reject_permission_response(options: &[PermissionOption]) -> Value {
+    if let Some(opt) = options
+        .iter()
+        .find(|o| o.kind == "reject_always")
+        .or_else(|| options.iter().find(|o| o.kind == "reject_once"))
+        .or_else(|| options.iter().find(|o| o.kind.starts_with("reject")))
+    {
+        selected_response(&opt.option_id)
+    } else {
+        json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}
+
+fn is_subagent_advise_call(args: &Value) -> bool {
+    args.get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|a| a.eq_ignore_ascii_case("advise"))
+}
+
+fn extract_header_kv(header: &str, key: &str) -> Option<String> {
+    let trimmed = header.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .unwrap_or(trimmed)
+        .strip_suffix(']')
+        .unwrap_or(trimmed);
+    let needle = format!("{key}=");
+    let mut start = 0usize;
+    while let Some(rel_idx) = inner[start..].find(&needle) {
+        let abs_idx = start + rel_idx;
+        let at_boundary = abs_idx == 0
+            || inner[..abs_idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        if at_boundary {
+            let rest = &inner[abs_idx + needle.len()..];
+            let val = if let Some(quoted) = rest.strip_prefix('"') {
+                quoted.split('"').next().unwrap_or("")
+            } else {
+                rest.split_whitespace().next().unwrap_or("")
+            };
+            let val = val.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+        start = abs_idx + needle.len();
+    }
+    None
+}
+
+fn non_empty_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn record_parent_subagent_metadata(
+    store: &HistoryStore,
+    parent_sid: &str,
+    arguments: &Value,
+    output: &str,
+) {
+    let first_line = output.lines().next().unwrap_or("").trim();
+    if !(first_line.starts_with("[subagent ") || first_line.starts_with("[fleet ")) {
+        return;
+    }
+    let Some(sub_sid) = extract_header_kv(first_line, "session") else {
+        return;
+    };
+    let sub_backend = extract_header_kv(first_line, "backend")
+        .or_else(|| non_empty_arg(arguments, "backend"))
+        .unwrap_or_else(|| "agy".to_string());
+    let sub_model = extract_header_kv(first_line, "model")
+        .filter(|m| m != "default")
+        .or_else(|| non_empty_arg(arguments, "model"));
+    let worker =
+        extract_header_kv(first_line, "worker").or_else(|| non_empty_arg(arguments, "worker"));
+    let prompt_raw = arguments
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let task_summary = truncate_chars(prompt_raw, 160);
+    let _ = store.append_subagent(
+        parent_sid,
+        &sub_sid,
+        &sub_backend,
+        sub_model.as_deref(),
+        worker.as_deref(),
+        &task_summary,
+        "completed",
+    );
+}
+
+/// Plan mode allows only pure reads, `subagent` (child forced to plan) and `fleet list`.
+fn is_plan_allowed_harness_call(name: &str, args: &Value) -> bool {
+    match name {
+        "ls" | "read" | "search" | "subagent" => true,
+        "fleet" => is_fleet_list_call(args),
+        _ => false,
+    }
+}
+
+fn is_fleet_list_call(args: &Value) -> bool {
+    match args.get("action") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            t.is_empty() || t.eq_ignore_ascii_case("list")
+        }
+        Some(_) => false,
+    }
+}
+
+fn is_fleet_call_read_only(args: &Value) -> bool {
+    let action = match args.get("action") {
+        None | Some(Value::Null) => "list".to_string(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "list".to_string()
+            } else {
+                trimmed.to_ascii_lowercase()
+            }
+        }
+        Some(_) => return false,
+    };
+    match action.as_str() {
+        "list" => true,
+        "tool" => matches!(
+            args.get("tool_name").and_then(Value::as_str).map(str::trim),
+            Some("ls" | "read" | "search")
+        ),
+        _ => false,
+    }
+}
+
+fn summarize_json(val: &Value) -> String {
+    if val.is_null() {
+        return String::new();
+    }
+    let raw = val.to_string();
+    truncate_chars(&raw, 180)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn suppress_replay_drops_replayed_chunks_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let permission_mode = Arc::new(RwLock::new(PermissionMode::AutoRead));
+        let models = Arc::new(RwLock::new(SessionModels::default()));
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let turn_assistant_buf = Arc::new(Mutex::new(String::new()));
+
+        let handler = CallbackHandler::new(
+            guard,
+            permission_mode,
+            models,
+            false,
+            events_tx,
+            false,
+            Arc::clone(&turn_assistant_buf),
+            None,
+            0,
+        );
+
+        handler.set_suppress_replay(true);
+        handler
+            .handle_notification(IncomingNotification {
+                method: "session/update".to_string(),
+                params: json!({
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "12" }
+                    }
+                }),
+            })
+            .await;
+        handler
+            .handle_notification(IncomingNotification {
+                method: "session/update".to_string(),
+                params: json!({
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": "old thought" }
+                    }
+                }),
+            })
+            .await;
+
+        assert!(turn_assistant_buf.lock().await.is_empty());
+        assert!(events_rx.try_recv().is_err());
+
+        handler.set_suppress_replay(false);
+        handler
+            .handle_notification(IncomingNotification {
+                method: "session/update".to_string(),
+                params: json!({
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "42" }
+                    }
+                }),
+            })
+            .await;
+        handler
+            .handle_notification(IncomingNotification {
+                method: "session/update".to_string(),
+                params: json!({
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": "fresh thought" }
+                    }
+                }),
+            })
+            .await;
+
+        assert_eq!(turn_assistant_buf.lock().await.as_str(), "42");
+        assert!(matches!(
+            events_rx.try_recv().unwrap(),
+            HarnessEvent::AgentChunk(ref t) if t == "42"
+        ));
+        assert!(matches!(
+            events_rx.try_recv().unwrap(),
+            HarnessEvent::ThoughtChunk(ref t) if t == "fresh thought"
+        ));
+        assert!(events_rx.try_recv().is_err());
+    }
+
+    fn plan_handler(
+        dir: &std::path::Path,
+    ) -> (CallbackHandler, mpsc::UnboundedReceiver<HarnessEvent>) {
+        let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::Plan)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            true,
+            tx,
+            true, // interactive: a prompt would be emitted if plan mode asked
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        );
+        (handler, rx)
+    }
+
+    fn no_prompt(rx: &mut mpsc::UnboundedReceiver<HarnessEvent>) {
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, HarnessEvent::PermissionPrompt(_)),
+                "plan mode must never prompt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_mode_allows_reads_and_rejects_writes_without_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let (h, mut rx) = plan_handler(dir.path());
+
+        let ok = h
+            .handle_harness_tool_call(&json!({ "name": "read", "arguments": { "path": "a.txt" } }))
+            .await
+            .unwrap();
+        assert_eq!(ok["isError"], false);
+        let ls = h
+            .handle_harness_tool_call(&json!({ "name": "ls", "arguments": {} }))
+            .await
+            .unwrap();
+        assert_eq!(ls["isError"], false);
+
+        for (name, args) in [
+            ("edit", json!({ "path": "b.txt", "content": "x" })),
+            ("shell", json!({ "command": "echo hi" })),
+            ("shell", json!({ "command": "ls" })),
+            ("fleet", json!({ "action": "exec", "worker": "w" })),
+            ("fleet", json!({ "action": "prompt" })),
+            ("fleet", json!({ "action": "tool", "tool_name": "ls" })),
+        ] {
+            let res = h
+                .handle_harness_tool_call(&json!({ "name": name, "arguments": args }))
+                .await
+                .unwrap();
+            assert_eq!(res["isError"], true, "{name} should be rejected");
+            assert_eq!(res["output"], PLAN_MODE_DENIAL);
+        }
+        assert!(!dir.path().join("b.txt").exists());
+
+        // fs/write_text_file and terminal/create handlers.
+        let err = h
+            .handle_fs_write(&json!({ "path": "c.txt", "content": "x" }))
+            .await
+            .unwrap_err();
+        assert!(err.1.contains("Plan mode"));
+        assert!(!dir.path().join("c.txt").exists());
+        let err = h
+            .handle_terminal_create(&json!({ "command": "touch", "args": ["d.txt"] }))
+            .await
+            .unwrap_err();
+        assert!(err.1.contains("Plan mode"));
+        assert!(!dir.path().join("d.txt").exists());
+
+        no_prompt(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_request_permission_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, mut rx) = plan_handler(dir.path());
+        let options = json!([
+            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+        ]);
+        let ask = |title: &str, kind: &str| json!({ "toolCall": { "title": title, "kind": kind, "rawInput": {} }, "options": options });
+        // Pre-grant "allow always" for edit: plan mode must still reject it.
+        h.always_allowed.lock().await.insert("edit".to_string());
+
+        let read = h
+            .handle_request_permission(&ask("mini-harness/read", "read"))
+            .await
+            .unwrap();
+        assert_eq!(read["outcome"]["optionId"], "allow");
+        let edit = h
+            .handle_request_permission(&ask("mini-harness/edit", "edit"))
+            .await
+            .unwrap();
+        assert_eq!(edit["outcome"]["optionId"], "deny");
+        let shell = h
+            .handle_request_permission(&ask("mini-harness/shell", "execute"))
+            .await
+            .unwrap();
+        assert_eq!(shell["outcome"]["optionId"], "deny");
+        no_prompt(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_forces_subagent_child_to_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _rx) = plan_handler(dir.path());
+        let res = h
+            .handle_harness_tool_call(&json!({
+                "name": "subagent",
+                "arguments": {
+                    "backend": "claude",
+                    "permission": "auto-all",
+                    "dry_run": true,
+                    "prompt": "x"
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res["isError"], false, "{res}");
+        let out = res["output"].as_str().unwrap();
+        assert!(out.contains("permission=plan"), "{out}");
+        assert!(!out.contains("permission=auto-all"));
+    }
+
+    #[test]
+    fn plan_allowed_harness_calls() {
+        assert!(is_plan_allowed_harness_call("ls", &json!({})));
+        assert!(is_plan_allowed_harness_call("subagent", &json!({})));
+        assert!(is_plan_allowed_harness_call("fleet", &json!({})));
+        assert!(is_plan_allowed_harness_call(
+            "fleet",
+            &json!({ "action": "list" })
+        ));
+        assert!(!is_plan_allowed_harness_call(
+            "fleet",
+            &json!({ "action": "exec" })
+        ));
+        assert!(!is_plan_allowed_harness_call("edit", &json!({})));
+        assert!(!is_plan_allowed_harness_call("shell", &json!({})));
+    }
+
+    #[test]
+    fn fleet_read_only_classification() {
+        assert!(is_fleet_call_read_only(&json!({})));
+        assert!(is_fleet_call_read_only(&json!({ "action": "list" })));
+        assert!(is_fleet_call_read_only(&json!({ "action": "  " })));
+        assert!(is_fleet_call_read_only(
+            &json!({ "action": "tool", "tool_name": "ls" })
+        ));
+        assert!(is_fleet_call_read_only(
+            &json!({ "action": "tool", "tool_name": "read" })
+        ));
+        assert!(is_fleet_call_read_only(
+            &json!({ "action": "tool", "tool_name": "search" })
+        ));
+        assert!(!is_fleet_call_read_only(
+            &json!({ "action": "tool", "tool_name": "edit" })
+        ));
+        assert!(!is_fleet_call_read_only(
+            &json!({ "action": "tool", "tool_name": "shell" })
+        ));
+        assert!(!is_fleet_call_read_only(&json!({ "action": "exec" })));
+        assert!(!is_fleet_call_read_only(&json!({ "action": "prompt" })));
+    }
+}

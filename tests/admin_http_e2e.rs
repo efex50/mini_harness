@@ -1,0 +1,1030 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+use mini_harness::admin::agent::{AdminAgent, AdminAgentConfig};
+use mini_harness::admin::{AdminServerConfig, run_admin_server, serve_admin_with_listener};
+use mini_harness::config::BackendPreset;
+use mini_harness::fleet::AdminCore;
+use mini_harness::fleet::proto::{
+    CtlHello, FLEET_PROTO_VERSION, FleetServerConfig, Welcome, WorkerCaps, WorkerHello,
+};
+use mini_harness::fleet::server::FleetState;
+use mini_harness::remote::{ServerConfig, serve_with_listener};
+
+const ADMIN_TOKEN: &str = "e2e-admin-secret-token";
+
+struct HttpTestHarness {
+    admin_addr: SocketAddr,
+    fleet_addr: SocketAddr,
+    admin_task: JoinHandle<()>,
+    fleet_task: JoinHandle<()>,
+    _tempdir: TempDir,
+}
+
+impl Drop for HttpTestHarness {
+    fn drop(&mut self) {
+        self.admin_task.abort();
+        self.fleet_task.abort();
+    }
+}
+
+async fn spawn_harness() -> HttpTestHarness {
+    let tempdir = TempDir::new().unwrap();
+    let token_path = tempdir.path().join("tokens.json");
+
+    let fleet_cfg = FleetServerConfig {
+        token_store_path: Some(token_path),
+        heartbeat: Duration::from_secs(30),
+        ping_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state = Arc::new(FleetState::try_new(fleet_cfg.clone(), None).unwrap());
+    let core: AdminCore = state.admin_core();
+
+    let fleet_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fleet_addr = fleet_listener.local_addr().unwrap();
+    let srv_cfg = ServerConfig {
+        listen: fleet_addr.to_string(),
+        token: None,
+        default_backend: BackendPreset::Custom,
+        custom_cmd: Some("cat".to_string()),
+        allow_agent_tools: false,
+        fleet: fleet_cfg,
+        tls: None,
+    };
+    let fleet_task = tokio::spawn(async move {
+        let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;
+    });
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let admin_cfg = AdminServerConfig {
+        listen: admin_addr.to_string(),
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        extra_hosts: Vec::new(),
+        tls: None,
+        insecure_non_loopback: false,
+        agent_cfg: AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("cat".to_string()),
+            fleet_addr: fleet_addr.to_string(),
+            fleet_tls: None,
+            autoapprove: false,
+        },
+    };
+    let agent = AdminAgent::new(core.clone(), admin_cfg.agent_cfg.clone());
+    let admin_task = tokio::spawn(async move {
+        let _ = serve_admin_with_listener(admin_listener, admin_cfg, core, agent).await;
+    });
+
+    HttpTestHarness {
+        admin_addr,
+        fleet_addr,
+        admin_task,
+        fleet_task,
+        _tempdir: tempdir,
+    }
+}
+
+struct RawHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl RawHttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).expect("valid JSON response body")
+    }
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> RawHttpResponse {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let body_bytes = body.unwrap_or("").as_bytes();
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    let mut has_host = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_host {
+        req.push_str(&format!("Host: {addr}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let head = String::from_utf8(raw[..split_pos].to_vec()).unwrap();
+    let body_str = String::from_utf8(raw[split_pos + 4..].to_vec()).unwrap();
+
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let mut parsed_headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            parsed_headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+
+    RawHttpResponse {
+        status,
+        headers: parsed_headers,
+        body: body_str,
+    }
+}
+
+async fn connect_worker(
+    fleet_addr: SocketAddr,
+    id: &str,
+    token: &str,
+) -> (
+    Welcome,
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    let stream = TcpStream::connect(fleet_addr).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let hello = WorkerHello {
+        msg_type: "worker_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token: Some(token.to_string()),
+        id: id.to_string(),
+        nonce: format!("nonce-{id}"),
+        version: "0.1.0".to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        hostname: "worker-host".to_string(),
+        cwd: "/tmp".to_string(),
+        tags: vec!["gpu".to_string()],
+        permission: "auto-read".to_string(),
+        allow_outside_workspace: false,
+        caps: WorkerCaps {
+            tools: vec!["read".to_string()],
+            prompt: true,
+            max_tasks: 1,
+            max_inflight: 4,
+        },
+    };
+    let mut line = serde_json::to_string(&hello).unwrap();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+
+    let mut reader = BufReader::new(r);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await.unwrap();
+    let welcome: Welcome = serde_json::from_str(resp_line.trim()).unwrap();
+    (welcome, reader, w)
+}
+
+#[tokio::test]
+async fn serves_html_with_csp_nonce_and_blocks_wrong_host() {
+    let h = spawn_harness().await;
+
+    let resp = send_http(h.admin_addr, "GET", "/", &[], None).await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.contains("mini_harness"));
+    assert!(!resp.body.contains("__CSP_NONCE__"));
+    assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(resp.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(resp.header("cache-control"), Some("no-store"));
+
+    let csp = resp.header("content-security-policy").unwrap();
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("script-src 'nonce-"));
+    assert!(csp.contains("style-src 'nonce-"));
+    assert!(csp.contains("img-src 'self' data:"));
+    assert!(csp.contains("connect-src 'self'"));
+    assert!(csp.contains("base-uri 'none'"));
+    assert!(csp.contains("form-action 'none'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+
+    let nonce = csp
+        .split("script-src 'nonce-")
+        .nth(1)
+        .and_then(|s| s.split('\'').next())
+        .unwrap();
+    assert_eq!(nonce.len(), 32);
+    assert!(resp.body.contains(&format!("nonce=\"{nonce}\"")));
+
+    // Wrong Host header must be rejected (DNS rebinding defence).
+    let bad_host = send_http(
+        h.admin_addr,
+        "GET",
+        "/",
+        &[("Host", "evil.attacker:7879")],
+        None,
+    )
+    .await;
+    assert!(matches!(bad_host.status, 400 | 403));
+}
+
+#[tokio::test]
+async fn login_cookie_csrf_origin_and_logout_flow() {
+    let h = spawn_harness().await;
+
+    // Unauthenticated /api/session returns 200 with authenticated=false.
+    let sess_unauth = send_http(h.admin_addr, "GET", "/api/session", &[], None).await;
+    assert_eq!(sess_unauth.status, 200);
+    assert_eq!(sess_unauth.json()["authenticated"], false);
+
+    // Unauthenticated /api/overview returns 401.
+    let ov_unauth = send_http(h.admin_addr, "GET", "/api/overview", &[], None).await;
+    assert_eq!(ov_unauth.status, 401);
+
+    // Valid login sets HttpOnly; SameSite=Strict cookie + returns CSRF.
+    let login_payload = json!({ "token": ADMIN_TOKEN }).to_string();
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&login_payload),
+    )
+    .await;
+    assert_eq!(login.status, 200);
+    let login_json = login.json();
+    assert_eq!(login_json["ok"], true);
+    let csrf = login_json["csrf"].as_str().unwrap().to_string();
+
+    let set_cookie = login.header("set-cookie").unwrap();
+    assert!(set_cookie.contains("mh_admin="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_kv = set_cookie.split(';').next().unwrap().trim().to_string();
+
+    let origin = format!("http://{}", h.admin_addr);
+
+    // Missing X-MH-CSRF on cookie-authenticated POST -> 403.
+    let token_body = json!({ "name": "csrf-test", "role": "worker" }).to_string();
+    let missing_csrf = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Cookie", &cookie_kv), ("Origin", &origin)],
+        Some(&token_body),
+    )
+    .await;
+    assert_eq!(missing_csrf.status, 403);
+
+    // Wrong Origin on cookie-authenticated POST -> 403.
+    let wrong_origin = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Cookie", &cookie_kv),
+            ("Origin", "http://evil.example"),
+            ("X-MH-CSRF", &csrf),
+        ],
+        Some(&token_body),
+    )
+    .await;
+    assert_eq!(wrong_origin.status, 403);
+
+    // Valid cookie + CSRF + Origin succeeds.
+    let ok_post = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Cookie", &cookie_kv),
+            ("Origin", &origin),
+            ("X-MH-CSRF", &csrf),
+        ],
+        Some(&token_body),
+    )
+    .await;
+    assert_eq!(ok_post.status, 201);
+    assert!(
+        ok_post.json()["secret"]
+            .as_str()
+            .unwrap()
+            .starts_with("mht_")
+    );
+
+    // Logout clears session.
+    let logout = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/logout",
+        &[
+            ("Cookie", &cookie_kv),
+            ("Origin", &origin),
+            ("X-MH-CSRF", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(logout.status, 200);
+
+    let after_logout = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/overview",
+        &[("Cookie", &cookie_kv)],
+        None,
+    )
+    .await;
+    assert_eq!(after_logout.status, 401);
+}
+
+#[tokio::test]
+async fn login_rate_limits_sixth_failed_attempt() {
+    let h = spawn_harness().await;
+    let bad_login = json!({ "token": "wrong-token" }).to_string();
+
+    for _ in 0..5 {
+        let resp = send_http(
+            h.admin_addr,
+            "POST",
+            "/api/login",
+            &[("Content-Type", "application/json")],
+            Some(&bad_login),
+        )
+        .await;
+        assert_eq!(resp.status, 401);
+    }
+
+    let sixth = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&bad_login),
+    )
+    .await;
+    assert_eq!(sixth.status, 429);
+}
+
+#[tokio::test]
+async fn bearer_token_manages_worker_tokens_and_kicks_live_worker() {
+    let h = spawn_harness().await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+
+    // 1. Create worker token via Bearer auth (CSRF exempt).
+    let create_body = json!({ "name": "gpu-box", "role": "worker" }).to_string();
+    let created_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &bearer)],
+        Some(&create_body),
+    )
+    .await;
+    assert_eq!(created_resp.status, 201);
+    let created_json = created_resp.json();
+    let token_id = created_json["token"]["id"].as_str().unwrap().to_string();
+    let secret = created_json["secret"].as_str().unwrap().to_string();
+    assert!(secret.starts_with(&format!("mht_{token_id}_")));
+
+    // 2. GET /api/tokens lists token without leaking secret.
+    let list_resp = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/tokens",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status, 200);
+    assert!(!list_resp.body.contains(&secret));
+    let tokens = list_resp.json()["tokens"].as_array().unwrap().clone();
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t["id"] == token_id && t["status"] == "active")
+    );
+
+    // 3. Connect a worker using the managed token.
+    let (welcome, mut worker_reader, _worker_writer) =
+        connect_worker(h.fleet_addr, "w-e2e-1", &secret).await;
+    assert!(welcome.ok);
+
+    let conns_resp = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/connections",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(conns_resp.status, 200);
+    let conns = conns_resp.json()["connections"].as_array().unwrap().clone();
+    assert!(
+        conns
+            .iter()
+            .any(|c| c["label"] == "w-e2e-1" && c["token_id"] == token_id)
+    );
+
+    // 4. Freeze kicks the connected worker.
+    let freeze_resp = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tokens/{token_id}/freeze"),
+        &[("Authorization", &bearer)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(freeze_resp.status, 200);
+    assert_eq!(freeze_resp.json()["token"]["status"], "frozen");
+    assert_eq!(freeze_resp.json()["kicked"], 1);
+
+    // Worker TCP stream should terminate promptly.
+    let mut eof_line = String::new();
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        worker_reader.read_line(&mut eof_line),
+    )
+    .await
+    .expect("worker disconnect timeout")
+    .unwrap();
+    assert_eq!(read_res, 0);
+
+    // 5. Revoke permanently revokes the token.
+    let revoke_resp = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tokens/{token_id}/revoke"),
+        &[("Authorization", &bearer)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(revoke_resp.status, 200);
+    assert_eq!(revoke_resp.json()["token"]["status"], "revoked");
+
+    // 6. Agent config endpoint works via Bearer auth.
+    let agent_cfg = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/agent/config",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(agent_cfg.status, 200);
+    assert!(agent_cfg.json()["backends"].is_array());
+}
+
+#[tokio::test]
+async fn refuses_non_loopback_bind_without_tls_or_insecure() {
+    let fleet_cfg = FleetServerConfig::default();
+    let state = Arc::new(FleetState::try_new(fleet_cfg, None).unwrap());
+    let core = state.admin_core();
+    let cfg = AdminServerConfig {
+        listen: "0.0.0.0:7879".to_string(),
+        admin_token: Some("tok".to_string()),
+        extra_hosts: Vec::new(),
+        tls: None,
+        insecure_non_loopback: false,
+        agent_cfg: AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: None,
+            fleet_addr: "127.0.0.1:7878".to_string(),
+            fleet_tls: None,
+            autoapprove: false,
+        },
+    };
+    let err = run_admin_server(cfg, core).await.unwrap_err();
+    assert!(err.to_string().contains("non-loopback"));
+}
+
+#[tokio::test]
+async fn audit_endpoint_records_login_and_token_actions_without_secrets() {
+    let h = spawn_harness().await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+
+    // Failed login with a recognizable bogus token.
+    let bad_login = json!({ "token": "bogus-login-secret-xyz" }).to_string();
+    let resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&bad_login),
+    )
+    .await;
+    assert_eq!(resp.status, 401);
+
+    let created = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &bearer)],
+        Some(&json!({ "name": "audited-box", "role": "worker" }).to_string()),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let secret = created.json()["secret"].as_str().unwrap().to_string();
+
+    // Unauthenticated access is rejected.
+    let anon = send_http(h.admin_addr, "GET", "/api/audit", &[], None).await;
+    assert_eq!(anon.status, 401);
+
+    let all = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?limit=100",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(all.status, 200);
+    assert!(!all.body.contains(&secret), "token secret leaked in audit");
+    assert!(!all.body.contains("bogus-login-secret-xyz"));
+    let records = all.json()["records"].as_array().unwrap().clone();
+    assert!(
+        records
+            .iter()
+            .any(|r| r["action"] == "admin.login" && r["outcome"] == "denied")
+    );
+    assert!(records.iter().any(|r| r["action"] == "token.create"
+        && r["outcome"] == "ok"
+        && r["actor"]["role"] == "admin_bearer"
+        && r["detail"]["name"] == "audited-box"));
+
+    let filtered = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=token.",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    let frecs = filtered.json()["records"].as_array().unwrap().clone();
+    assert!(!frecs.is_empty());
+    assert!(
+        frecs
+            .iter()
+            .all(|r| r["action"].as_str().unwrap().starts_with("token."))
+    );
+
+    let denied = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?outcome=denied",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    let drecs = denied.json()["records"].as_array().unwrap().clone();
+    assert!(!drecs.is_empty());
+    assert!(drecs.iter().all(|r| r["outcome"] == "denied"));
+}
+
+/// Creates a managed token through the admin API (Bearer) and returns `(id, secret)`.
+async fn api_create(
+    addr: SocketAddr,
+    bearer: &str,
+    body: Value,
+) -> (RawHttpResponse, String, String) {
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", bearer)],
+        Some(&body.to_string()),
+    )
+    .await;
+    let (id, secret) = if resp.status == 201 {
+        let j = resp.json();
+        (
+            j["token"]["id"].as_str().unwrap().to_string(),
+            j["secret"].as_str().unwrap().to_string(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    (resp, id, secret)
+}
+
+#[tokio::test]
+async fn admin_roles_viewer_operator_admin_are_enforced() {
+    let h = spawn_harness().await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+
+    // The CLI --admin-token is admin and can mint lower-level admin-panel tokens.
+    let (r, viewer_id, viewer_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "watcher", "role": "admin", "admin_level": "viewer" }),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["token"]["admin_level"], "viewer");
+    let (r, _, operator_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "oncall", "role": "admin", "admin_level": "operator" }),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    // Admin-panel tokens must name a level.
+    let (r, _, _) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "nolevel", "role": "admin" }),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+
+    let viewer = format!("Bearer {viewer_secret}");
+    let operator = format!("Bearer {operator_secret}");
+
+    // Session reports the level.
+    let sess = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/session",
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(sess.json()["authenticated"], true);
+    assert_eq!(sess.json()["level"], "viewer");
+
+    // Viewer: every GET works.
+    for path in [
+        "/api/overview",
+        "/api/connections",
+        "/api/tokens",
+        "/api/audit",
+        "/api/agent/config",
+    ] {
+        let r = send_http(
+            h.admin_addr,
+            "GET",
+            path,
+            &[("Authorization", &viewer)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+    }
+    // Viewer: mutations are 403 with the documented message.
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &viewer)],
+        Some(&json!({ "name": "x", "role": "worker" }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["error"], "insufficient role: requires admin");
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/agent/prompt",
+        &[("Authorization", &viewer)],
+        Some(&json!({ "text": "hi" }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["error"], "insufficient role: requires operator");
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/connections/1/disconnect",
+        &[("Authorization", &viewer)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+
+    // Operator: may disconnect, may not manage tokens (incl. minting an admin-level one).
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/connections/999/disconnect",
+        &[("Authorization", &operator)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (r, _, _) = api_create(
+        h.admin_addr,
+        &operator,
+        json!({ "name": "w", "role": "worker" }),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let (r, _, _) = api_create(
+        h.admin_addr,
+        &operator,
+        json!({ "name": "escalate", "role": "admin", "admin_level": "admin" }),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["error"], "insufficient role: requires admin");
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tokens/{viewer_id}/revoke"),
+        &[("Authorization", &operator)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+
+    // An admin-level managed token can create a viewer token (and cannot exceed itself).
+    let (r, _, admin_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "boss", "role": "admin", "admin_level": "admin" }),
+    )
+    .await;
+    assert_eq!(r.status, 201);
+    let admin = format!("Bearer {admin_secret}");
+    let (r, _, _) = api_create(
+        h.admin_addr,
+        &admin,
+        json!({ "name": "viewer2", "role": "admin", "admin_level": "viewer" }),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+
+    // Denied attempts are audited with the actor's token id and level.
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?outcome=denied&limit=50",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    let denied_create = recs
+        .iter()
+        .find(|r| r["action"] == "token.create" && r["actor"]["admin_level"] == "operator")
+        .expect("operator token.create denied record");
+    assert_eq!(denied_create["outcome"], "denied");
+    assert_eq!(denied_create["actor"]["token_name"], "oncall");
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "admin_agent.prompt" && r["actor"]["admin_level"] == "viewer")
+    );
+    assert!(!audit.body.contains(&viewer_secret));
+
+    // Cookie login with a managed token remembers the level; revoking kills the session.
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&json!({ "token": viewer_secret }).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 200, "{}", login.body);
+    assert_eq!(login.json()["level"], "viewer");
+    let cookie = login
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let sess = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/session",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(sess.json()["level"], "viewer");
+    let origin = format!("http://{}", h.admin_addr);
+    let csrf = sess.json()["csrf"].as_str().unwrap().to_string();
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/agent/reset",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-MH-CSRF", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tokens/{viewer_id}/revoke"),
+        &[("Authorization", &root)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let r = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/overview",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401);
+    let r = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/overview",
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401);
+}
+
+#[tokio::test]
+async fn admin_panel_tokens_and_fleet_tokens_are_not_interchangeable() {
+    let h = spawn_harness().await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+    let (_, _, admin_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "panel", "role": "admin", "admin_level": "admin" }),
+    )
+    .await;
+    let (_, _, ctl_secret) =
+        api_create(h.admin_addr, &root, json!({ "name": "c", "role": "ctl" })).await;
+
+    // Admin-panel token on the fleet ctl handshake is rejected.
+    let stream = TcpStream::connect(h.fleet_addr).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let hello = CtlHello {
+        msg_type: "ctl_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token: Some(admin_secret.clone()),
+        client: "e2e".to_string(),
+    };
+    let mut line = serde_json::to_string(&hello).unwrap();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(r);
+    let mut resp = String::new();
+    reader.read_line(&mut resp).await.unwrap();
+    let welcome: Welcome = serde_json::from_str(resp.trim()).unwrap();
+    assert!(!welcome.ok, "admin-panel token must not open a ctl session");
+
+    // Admin-panel token on the worker handshake is rejected too.
+    let (welcome, _, _) = connect_worker(h.fleet_addr, "w-x", &admin_secret).await;
+    assert!(!welcome.ok);
+
+    // A ctl token is not an admin-panel credential (Bearer and login).
+    let r = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/overview",
+        &[("Authorization", &format!("Bearer {ctl_secret}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401);
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&json!({ "token": ctl_secret }).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 401);
+
+    // The admin-panel token itself works on the panel.
+    let r = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/overview",
+        &[("Authorization", &format!("Bearer {admin_secret}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+}
+
+/// Opens an SSE stream and returns the connected socket after the response headers arrived.
+async fn open_sse(addr: SocketAddr, path: &str, bearer: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {bearer}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 512];
+    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("sse headers timed out")
+            .unwrap();
+        assert!(n > 0, "sse closed before headers");
+        seen.extend_from_slice(&buf[..n]);
+    }
+    assert!(
+        String::from_utf8_lossy(&seen).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&seen)
+    );
+    stream
+}
+
+/// Reads until EOF (stream closed by the server) or fails after `limit`.
+async fn wait_sse_closed(stream: &mut TcpStream, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut buf = [0u8; 512];
+    loop {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+            Err(_) => return false,
+            Ok(Ok(0)) | Ok(Err(_)) => return true,
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn revoking_admin_token_closes_open_sse_streams() {
+    let h = spawn_harness().await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+    let (r, id, secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "watcher", "role": "admin", "admin_level": "viewer" }),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let bearer = format!("Bearer {secret}");
+
+    let mut events = open_sse(h.admin_addr, "/api/events", &bearer).await;
+    let mut agent_stream = open_sse(h.admin_addr, "/api/agent/stream", &bearer).await;
+    // A CLI-token stream must stay open (control).
+    let mut root_stream = open_sse(h.admin_addr, "/api/events", &root).await;
+
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tokens/{id}/revoke"),
+        &[("Authorization", &root)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    assert!(
+        wait_sse_closed(&mut events, Duration::from_secs(8)).await,
+        "/api/events stream stayed open after token revoke"
+    );
+    assert!(
+        wait_sse_closed(&mut agent_stream, Duration::from_secs(8)).await,
+        "/api/agent/stream stayed open after token revoke"
+    );
+    assert!(
+        !wait_sse_closed(&mut root_stream, Duration::from_millis(500)).await,
+        "unrelated CLI-token stream must stay open"
+    );
+}

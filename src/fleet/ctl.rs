@@ -1,0 +1,1581 @@
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::fleet::proto::{
+    AdvisorPolicy, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
+    ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED,
+    FLEET_PROTO_VERSION, Selector, Welcome, WorkerView, read_line_capped,
+};
+use crate::rpc::{IncomingNotification, RpcClient};
+use crate::tls::TlsClientOptions;
+
+#[derive(Debug, Clone)]
+pub struct FleetClientTarget {
+    pub server: String,
+    pub token: Option<String>,
+    pub tls: Option<TlsClientOptions>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FleetListSnapshot {
+    pub workers: Vec<WorkerView>,
+    pub acp_active: usize,
+    pub acp_max: usize,
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_bool(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Normalizes a fleet server address (`host[:port]` or `[ipv6][:port]`), defaulting to `127.0.0.1:7878` and port `7878`.
+pub fn normalize_fleet_server_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "127.0.0.1:7878".to_string();
+    }
+    if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            return trimmed.to_string();
+        }
+        return format!("{trimmed}:7878");
+    }
+    if trimmed.matches(':').count() > 1 {
+        return format!("[{trimmed}]:7878");
+    }
+    if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:7878")
+    }
+}
+
+/// Builds client TLS options from `MINI_HARNESS_TLS*` environment variables when enabled.
+pub fn tls_options_from_env() -> Option<TlsClientOptions> {
+    let opts = TlsClientOptions {
+        enabled: env_bool("MINI_HARNESS_TLS"),
+        ca_cert: env_nonempty("MINI_HARNESS_TLS_CA").map(std::path::PathBuf::from),
+        server_name: env_nonempty("MINI_HARNESS_TLS_SERVER_NAME"),
+        insecure_skip_verify: env_bool("MINI_HARNESS_TLS_INSECURE"),
+    };
+    if opts.is_enabled() { Some(opts) } else { None }
+}
+
+/// Resolves fleet connection target from explicit overrides, environment variables, and defaults.
+pub fn resolve_fleet_client_target(
+    explicit_server: Option<&str>,
+    explicit_token: Option<&str>,
+    explicit_tls: Option<TlsClientOptions>,
+) -> FleetClientTarget {
+    let raw_server = explicit_server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| env_nonempty("MINI_HARNESS_SERVER"))
+        .unwrap_or_else(|| "127.0.0.1:7878".to_string());
+
+    let token = explicit_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| env_nonempty("MINI_HARNESS_CTL_TOKEN"))
+        .or_else(|| env_nonempty("MINI_HARNESS_TOKEN"));
+
+    let tls = explicit_tls.or_else(tls_options_from_env);
+
+    FleetClientTarget {
+        server: normalize_fleet_server_addr(&raw_server),
+        token,
+        tls,
+    }
+}
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAILED: i32 = 1;
+pub const EXIT_CTL_ERR: i32 = 2;
+pub const EXIT_NO_TARGETS: i32 = 3;
+pub const EXIT_TIMEOUT: i32 = 124;
+pub const EXIT_INTERRUPTED: i32 = 130;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WELCOME_MAX_BYTES: usize = 64 * 1024;
+const RPC_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Block,
+    Prefix,
+    Json,
+}
+
+fn exit_severity(code: i32) -> u8 {
+    match code {
+        EXIT_CTL_ERR => 5,
+        EXIT_INTERRUPTED => 4,
+        EXIT_NO_TARGETS => 3,
+        EXIT_TIMEOUT => 2,
+        EXIT_FAILED => 1,
+        EXIT_OK => 0,
+        _ => 1,
+    }
+}
+
+/// Combines two fleet exit codes by keeping the higher-severity one
+/// (`2 > 130 > 3 > 124 > 1 > 0`).
+pub fn combine_exit_codes(a: i32, b: i32) -> i32 {
+    if exit_severity(b) > exit_severity(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Parses a duration argument like `"30s"`, `"5m"`, `"500ms"`, `"2h"`, or plain integer seconds `"30"`.
+pub fn parse_duration_arg(s: &str) -> Result<Duration> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        bail!("duration cannot be empty");
+    }
+
+    if let Some(raw) = trimmed.strip_suffix("ms") {
+        let ms: u64 = raw
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid millisecond duration `{s}`"))?;
+        return Ok(Duration::from_millis(ms));
+    }
+    if let Some(raw) = trimmed.strip_suffix('s') {
+        let secs: u64 = raw
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid second duration `{s}`"))?;
+        return Ok(Duration::from_secs(secs));
+    }
+    if let Some(raw) = trimmed.strip_suffix('m') {
+        let mins: u64 = raw
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid minute duration `{s}`"))?;
+        let secs = mins
+            .checked_mul(60)
+            .ok_or_else(|| anyhow::anyhow!("duration `{s}` overflows u64 seconds"))?;
+        return Ok(Duration::from_secs(secs));
+    }
+    if let Some(raw) = trimmed.strip_suffix('h') {
+        let hours: u64 = raw
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid hour duration `{s}`"))?;
+        let secs = hours
+            .checked_mul(3600)
+            .ok_or_else(|| anyhow::anyhow!("duration `{s}` overflows u64 seconds"))?;
+        return Ok(Duration::from_secs(secs));
+    }
+
+    let secs: u64 = trimmed.parse().with_context(|| {
+        format!("invalid duration `{s}` (expected e.g. 30s, 5m, 500ms, 2h, or 30)")
+    })?;
+    Ok(Duration::from_secs(secs))
+}
+
+/// Connects to a fleet server as a controller, performs the `CtlHello`/`Welcome` handshake,
+/// and spawns the bidirectional `RpcClient`.
+pub async fn connect_ctl(
+    server: &str,
+    token: Option<String>,
+    tls: Option<&crate::tls::TlsClientOptions>,
+) -> Result<(
+    RpcClient,
+    mpsc::UnboundedReceiver<IncomingNotification>,
+    Value,
+)> {
+    let transport =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, crate::tls::connect_stream(server, tls))
+            .await
+            .with_context(|| format!("timed out connecting to fleet server `{server}`"))?
+            .with_context(|| format!("failed to connect to fleet server `{server}`"))?;
+
+    let (read_half, mut write_half) = tokio::io::split(transport);
+
+    let hello = CtlHello {
+        msg_type: "ctl_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token,
+        client: format!("mini_harness/{}", env!("CARGO_PKG_VERSION")),
+    };
+    let mut line = serde_json::to_string(&hello)?;
+    line.push('\n');
+    write_half
+        .write_all(line.as_bytes())
+        .await
+        .context("failed to send ctl_hello")?;
+    write_half
+        .flush()
+        .await
+        .context("failed to flush ctl_hello")?;
+
+    let mut buf_reader = BufReader::new(read_half);
+    let welcome_line = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_line_capped(&mut buf_reader, WELCOME_MAX_BYTES),
+    )
+    .await
+    .context("timed out waiting for server welcome")??
+    .ok_or_else(|| anyhow::anyhow!("server closed connection before sending welcome"))?;
+
+    let welcome: Welcome =
+        serde_json::from_str(welcome_line.trim()).context("invalid welcome payload from server")?;
+
+    if !welcome.ok {
+        let code = welcome.error.as_deref().unwrap_or("rejected");
+        let msg = welcome
+            .message
+            .as_deref()
+            .unwrap_or("connection rejected by server");
+        bail!("fleet controller handshake failed ({code}): {msg}");
+    }
+
+    let server_info = welcome.server.unwrap_or(Value::Null);
+    let (rpc, _req_rx, notif_rx) =
+        RpcClient::spawn_with_limit(buf_reader, write_half, RPC_MAX_LINE_BYTES);
+
+    Ok((rpc, notif_rx, server_info))
+}
+
+fn extract_rpc_error_code(err: &anyhow::Error) -> Option<i64> {
+    let s = err.to_string();
+    let idx = s.find("RPC error ")?;
+    let rest = &s[idx + "RPC error ".len()..];
+    let code_str = rest.split(':').next()?.trim();
+    code_str.parse::<i64>().ok()
+}
+
+fn map_rpc_error_to_exit(err: &anyhow::Error) -> i32 {
+    match extract_rpc_error_code(err) {
+        Some(ERR_NO_WORKERS) => EXIT_NO_TARGETS,
+        Some(ERR_TIMEOUT) => EXIT_TIMEOUT,
+        Some(ERR_INVALID_PARAMS | ERR_METHOD_NOT_FOUND) => EXIT_CTL_ERR,
+        Some(ERR_WORKER_BUSY | ERR_ACP_CAPACITY | ERR_WORKER_DISCONNECTED | ERR_DENIED) => {
+            EXIT_FAILED
+        }
+        Some(_) => EXIT_FAILED,
+        None => EXIT_CTL_ERR,
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else if secs < 86_400 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3600)
+    }
+}
+
+fn extract_acp_capacity(res: &Value, server_info: &Value) -> Option<(u64, u64)> {
+    for src in [res, server_info] {
+        if let Some(acp) = src.get("acp")
+            && let (Some(active), Some(max)) = (
+                acp.get("active").and_then(Value::as_u64),
+                acp.get("max").and_then(Value::as_u64),
+            )
+        {
+            return Some((active, max));
+        }
+        if let (Some(active), Some(max)) = (
+            src.get("acp_active").and_then(Value::as_u64),
+            src.get("acp_max").and_then(Value::as_u64),
+        ) {
+            return Some((active, max));
+        }
+    }
+    None
+}
+
+pub async fn run_fleet_list(
+    server: &str,
+    token: Option<String>,
+    tls: Option<crate::tls::TlsClientOptions>,
+    selector: Option<String>,
+    json_out: bool,
+) -> i32 {
+    if let Some(ref sel) = selector
+        && let Err(err) = Selector::parse(sel)
+    {
+        eprintln!("invalid selector `{sel}`: {err}");
+        return EXIT_CTL_ERR;
+    }
+
+    let (rpc, _notif_rx, server_info) = match connect_ctl(server, token, tls.as_ref()).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return EXIT_CTL_ERR;
+        }
+    };
+
+    let sel_str = selector.unwrap_or_else(|| "all".to_string());
+    let res = match rpc
+        .request("fleet/list", json!({ "selector": sel_str }))
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("fleet/list failed: {err:#}");
+            return map_rpc_error_to_exit(&err);
+        }
+    };
+
+    if json_out {
+        match serde_json::to_string_pretty(&res) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("failed to format JSON output: {err}");
+                return EXIT_CTL_ERR;
+            }
+        }
+        return EXIT_OK;
+    }
+
+    let workers_val = if res.is_array() {
+        res.clone()
+    } else {
+        res.get("workers").cloned().unwrap_or_else(|| json!([]))
+    };
+    let workers: Vec<WorkerView> = match serde_json::from_value(workers_val) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("invalid fleet/list response: {err}");
+            return EXIT_CTL_ERR;
+        }
+    };
+
+    if workers.is_empty() {
+        println!("No workers matched.");
+    } else {
+        let headers = [
+            "ID", "OS/ARCH", "TAGS", "PERM", "CWD", "UP", "RTT", "STATUS", "TASKS",
+        ];
+        let rows: Vec<[String; 9]> = workers
+            .iter()
+            .map(|w| {
+                let tags = if w.tags.is_empty() {
+                    "-".to_string()
+                } else {
+                    w.tags.join(",")
+                };
+                let rtt = w
+                    .rtt_ms
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "-".to_string());
+                let tasks = format!("{}/{}", w.active_tasks, w.inflight);
+                [
+                    w.id.clone(),
+                    format!("{}/{}", w.os, w.arch),
+                    tags,
+                    w.permission.clone(),
+                    w.cwd.clone(),
+                    format_uptime(w.connected_secs),
+                    rtt,
+                    w.status.clone(),
+                    tasks,
+                ]
+            })
+            .collect();
+
+        let mut widths = [0usize; 9];
+        for (i, h) in headers.iter().enumerate() {
+            widths[i] = h.len();
+        }
+        for row in &rows {
+            for (i, cell) in row.iter().enumerate() {
+                widths[i] = widths[i].max(cell.len());
+            }
+        }
+
+        print_table_row(&headers, &widths);
+        for row in &rows {
+            let refs: [&str; 9] = std::array::from_fn(|i| row[i].as_str());
+            print_table_row(&refs, &widths);
+        }
+    }
+
+    if let Some((active, max)) = extract_acp_capacity(&res, &server_info) {
+        eprintln!("ACP: {active}/{max}");
+    }
+
+    EXIT_OK
+}
+
+fn print_table_row(cols: &[&str; 9], widths: &[usize; 9]) {
+    let mut line = String::new();
+    for (i, (col, width)) in cols.iter().zip(widths.iter()).enumerate() {
+        if i > 0 {
+            line.push_str("  ");
+        }
+        if i == cols.len() - 1 {
+            line.push_str(col);
+        } else {
+            line.push_str(&format!("{col:<width$}"));
+        }
+    }
+    println!("{line}");
+}
+
+#[derive(Default)]
+struct FanoutStats {
+    total: u64,
+    ok: u64,
+    failed: u64,
+    timeout: u64,
+    offline: u64,
+    denied: u64,
+    busy: u64,
+}
+
+impl FanoutStats {
+    fn record_result(&mut self, params: &Value) {
+        self.total += 1;
+        let status = params.get("status").and_then(Value::as_str);
+        let exit_code = params
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .or_else(|| params.get("exit_code").and_then(Value::as_i64));
+        let is_error = params.get("isError").and_then(Value::as_bool);
+        let ok = params
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                status == Some("ok")
+                    || (is_error != Some(true)
+                        && params.get("error").is_none_or(Value::is_null)
+                        && exit_code.unwrap_or(0) == 0)
+            });
+        if ok {
+            self.ok += 1;
+            return;
+        }
+        match status {
+            Some("timeout") => self.timeout += 1,
+            Some("offline") | Some("disconnected") => self.offline += 1,
+            Some("denied") => self.denied += 1,
+            Some("busy") => self.busy += 1,
+            _ => self.failed += 1,
+        }
+    }
+
+    fn resolve_counts(&self, res: &Value) -> FanoutCounts {
+        let summary_obj = res.get("summary").unwrap_or(res);
+        FanoutCounts {
+            total: summary_obj
+                .get("total")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.total),
+            ok: summary_obj
+                .get("ok")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.ok),
+            failed: summary_obj
+                .get("failed")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.failed),
+            timeout: summary_obj
+                .get("timeout")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.timeout),
+            offline: summary_obj
+                .get("offline")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.offline),
+            denied: summary_obj
+                .get("denied")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.denied),
+            busy: summary_obj
+                .get("busy")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.busy),
+        }
+    }
+}
+
+struct FanoutCounts {
+    total: u64,
+    ok: u64,
+    failed: u64,
+    timeout: u64,
+    offline: u64,
+    denied: u64,
+    busy: u64,
+}
+
+impl FanoutCounts {
+    fn any_failed(&self) -> bool {
+        self.total == 0
+            || self.timeout > 0
+            || self.failed > 0
+            || self.denied > 0
+            || self.busy > 0
+            || self.offline > 0
+            || self.ok < self.total
+    }
+
+    fn summary_line(&self) -> String {
+        let mut extra = String::new();
+        if self.denied > 0 {
+            extra.push_str(&format!(" · {} denied", self.denied));
+        }
+        if self.busy > 0 {
+            extra.push_str(&format!(" · {} busy", self.busy));
+        }
+        format!(
+            "{}/{} ok · {} failed · {} timeout · {} offline{extra}",
+            self.ok, self.total, self.failed, self.timeout, self.offline
+        )
+    }
+}
+
+fn format_fanout_block(params: &Value) -> String {
+    let worker_id = params
+        .get("worker")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("worker_id").and_then(Value::as_str))
+        .or_else(|| params.get("id").and_then(Value::as_str))
+        .unwrap_or("unknown");
+    let status = params.get("status").and_then(Value::as_str);
+    let exit_code = params
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .or_else(|| params.get("exit_code").and_then(Value::as_i64));
+    let duration_ms = params.get("duration_ms").and_then(Value::as_u64);
+    let error = params.get("error").and_then(Value::as_str);
+    let output = params.get("output").and_then(Value::as_str);
+    let is_error = params.get("isError").and_then(Value::as_bool);
+
+    let ok = params
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            is_error != Some(true)
+                && status == Some("ok")
+                && exit_code.unwrap_or(0) == 0
+                && error.is_none()
+        });
+
+    let status_label = if let Some(code) = exit_code {
+        format!("exit {code}")
+    } else if let Some(s) = status {
+        s.to_string()
+    } else if ok {
+        "ok".to_string()
+    } else {
+        "failed".to_string()
+    };
+
+    let icon = if ok { "✓" } else { "✗" };
+    let dur = duration_ms
+        .map(|ms| format!(" · {ms}ms"))
+        .unwrap_or_default();
+    let mut block = format!("── {worker_id} {icon} {status_label}{dur} ──\n");
+    if let Some(out) = output.filter(|s| !s.is_empty()) {
+        block.push_str(out);
+        if !out.ends_with('\n') {
+            block.push('\n');
+        }
+    } else if let Some(err) = error.filter(|s| !s.is_empty()) {
+        block.push_str(err);
+        if !err.ends_with('\n') {
+            block.push('\n');
+        }
+    }
+    block
+}
+
+fn render_fanout_result(params: &Value, format: OutputFormat) {
+    if format == OutputFormat::Json {
+        if let Ok(line) = serde_json::to_string(params) {
+            println!("{line}");
+            let _ = io::stdout().flush();
+        }
+        return;
+    }
+
+    let worker_id = params
+        .get("worker")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("worker_id").and_then(Value::as_str))
+        .or_else(|| params.get("id").and_then(Value::as_str))
+        .unwrap_or("unknown");
+    let status = params.get("status").and_then(Value::as_str);
+    let exit_code = params
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .or_else(|| params.get("exit_code").and_then(Value::as_i64));
+    let duration_ms = params.get("duration_ms").and_then(Value::as_u64);
+    let error = params.get("error").and_then(Value::as_str);
+    let output = params.get("output").and_then(Value::as_str);
+
+    let ok = params
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| status == Some("ok") && exit_code.unwrap_or(0) == 0 && error.is_none());
+
+    let status_label = if let Some(code) = exit_code {
+        format!("exit {code}")
+    } else if let Some(s) = status {
+        s.to_string()
+    } else if ok {
+        "ok".to_string()
+    } else {
+        "failed".to_string()
+    };
+
+    match format {
+        OutputFormat::Block => {
+            let _ = duration_ms;
+            print!("{}", format_fanout_block(params));
+            let _ = io::stdout().flush();
+        }
+        OutputFormat::Prefix => {
+            if let Some(out) = output.filter(|s| !s.is_empty()) {
+                for line in out.lines() {
+                    println!("{worker_id} | {line}");
+                }
+            } else if let Some(err) = error.filter(|s| !s.is_empty()) {
+                for line in err.lines() {
+                    println!("{worker_id} | {line}");
+                }
+            } else if !ok {
+                println!("{worker_id} | {status_label}");
+            }
+            let _ = io::stdout().flush();
+        }
+        OutputFormat::Json => unreachable!(),
+    }
+}
+
+async fn run_fleet_fanout(
+    server: &str,
+    token: Option<String>,
+    tls: Option<crate::tls::TlsClientOptions>,
+    selector: String,
+    method: &str,
+    params: Value,
+    format: OutputFormat,
+) -> i32 {
+    if let Err(err) = Selector::parse(&selector) {
+        eprintln!("invalid selector `{selector}`: {err}");
+        return EXIT_CTL_ERR;
+    }
+
+    let (rpc, mut notif_rx, _server_info) = match connect_ctl(server, token, tls.as_ref()).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return EXIT_CTL_ERR;
+        }
+    };
+
+    let (done_tx, mut done_rx) = oneshot::channel::<()>();
+    let printer_handle = tokio::spawn(async move {
+        let mut stats = FanoutStats::default();
+        loop {
+            tokio::select! {
+                biased;
+                maybe_notif = notif_rx.recv() => {
+                    match maybe_notif {
+                        Some(notif) => {
+                            if notif.method == "fleet/result" {
+                                stats.record_result(&notif.params);
+                                render_fanout_result(&notif.params, format);
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = &mut done_rx => {
+                    while let Ok(notif) = notif_rx.try_recv() {
+                        if notif.method == "fleet/result" {
+                            stats.record_result(&notif.params);
+                            render_fanout_result(&notif.params, format);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        stats
+    });
+
+    let rpc_res = rpc.request(method, params).await;
+    let _ = done_tx.send(());
+    let stats = printer_handle.await.unwrap_or_default();
+
+    let res = match rpc_res {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{method} failed: {err:#}");
+            return map_rpc_error_to_exit(&err);
+        }
+    };
+
+    let summary_obj = res.get("summary").unwrap_or(&res);
+    let total = summary_obj
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(stats.total);
+    let ok = summary_obj
+        .get("ok")
+        .and_then(Value::as_u64)
+        .unwrap_or(stats.ok);
+    let failed = summary_obj
+        .get("failed")
+        .and_then(Value::as_u64)
+        .unwrap_or(stats.failed);
+    let timeout = summary_obj
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(stats.timeout);
+    let offline = summary_obj
+        .get("offline")
+        .and_then(Value::as_u64)
+        .unwrap_or(stats.offline);
+    let denied = summary_obj
+        .get("denied")
+        .and_then(Value::as_u64)
+        .unwrap_or(stats.denied);
+    let busy = summary_obj
+        .get("busy")
+        .and_then(Value::as_u64)
+        .unwrap_or(stats.busy);
+
+    if format == OutputFormat::Json {
+        let json_summary = if summary_obj.is_object() && summary_obj.get("total").is_some() {
+            summary_obj.clone()
+        } else {
+            json!({
+                "total": total,
+                "ok": ok,
+                "failed": failed,
+                "timeout": timeout,
+                "offline": offline,
+                "denied": denied,
+                "busy": busy,
+            })
+        };
+        if let Ok(line) = serde_json::to_string(&json_summary) {
+            eprintln!("{line}");
+        }
+    } else {
+        let mut extra = String::new();
+        if denied > 0 {
+            extra.push_str(&format!(" · {denied} denied"));
+        }
+        if busy > 0 {
+            extra.push_str(&format!(" · {busy} busy"));
+        }
+        eprintln!(
+            "{ok}/{total} ok · {failed} failed · {timeout} timeout · {offline} offline{extra}"
+        );
+    }
+
+    if total == 0 {
+        return EXIT_NO_TARGETS;
+    }
+
+    let mut code = EXIT_OK;
+    if timeout > 0 {
+        code = combine_exit_codes(code, EXIT_TIMEOUT);
+    }
+    if failed > 0 || denied > 0 || busy > 0 || offline > 0 || ok < total {
+        code = combine_exit_codes(code, EXIT_FAILED);
+    }
+    code
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_fleet_exec(
+    server: &str,
+    token: Option<String>,
+    tls: Option<crate::tls::TlsClientOptions>,
+    selector: String,
+    command: String,
+    cwd: Option<String>,
+    timeout_ms: u64,
+    parallel: usize,
+    format: OutputFormat,
+) -> i32 {
+    let mut params = json!({
+        "selector": selector,
+        "command": command,
+        "timeout_ms": timeout_ms,
+        "parallel": parallel,
+    });
+    if let Some(dir) = cwd {
+        params["cwd"] = Value::String(dir);
+    }
+    run_fleet_fanout(server, token, tls, selector, "fleet/exec", params, format).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_fleet_tool(
+    server: &str,
+    token: Option<String>,
+    tls: Option<crate::tls::TlsClientOptions>,
+    selector: String,
+    name: String,
+    arguments: Value,
+    timeout_ms: u64,
+    parallel: usize,
+    format: OutputFormat,
+) -> i32 {
+    let params = json!({
+        "selector": selector,
+        "name": name,
+        "arguments": arguments,
+        "timeout_ms": timeout_ms,
+        "parallel": parallel,
+    });
+    run_fleet_fanout(server, token, tls, selector, "fleet/tool", params, format).await
+}
+
+struct PromptRenderState {
+    in_thought: bool,
+    saw_agent_text: bool,
+    last_ended_nl: bool,
+}
+
+impl Default for PromptRenderState {
+    fn default() -> Self {
+        Self {
+            in_thought: false,
+            saw_agent_text: false,
+            last_ended_nl: true,
+        }
+    }
+}
+
+impl PromptRenderState {
+    fn close_thought(&mut self) {
+        if self.in_thought {
+            eprintln!("\x1b[0m");
+            self.in_thought = false;
+        }
+    }
+
+    fn render_event(&mut self, params: &Value, show_thoughts: bool, json_out: bool) {
+        if json_out {
+            if let Ok(line) = serde_json::to_string(params) {
+                println!("{line}");
+                let _ = io::stdout().flush();
+            }
+            return;
+        }
+
+        let worker = params
+            .get("worker")
+            .and_then(Value::as_str)
+            .or_else(|| params.get("worker_id").and_then(Value::as_str))
+            .unwrap_or("worker");
+        let ev = params
+            .get("event")
+            .filter(|v| v.is_object())
+            .unwrap_or(params);
+        let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match ev_type {
+            "agent" => {
+                self.close_thought();
+                if let Some(text) = ev.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.saw_agent_text = true;
+                    self.last_ended_nl = text.ends_with('\n');
+                    print!("{text}");
+                    let _ = io::stdout().flush();
+                }
+            }
+            "thought" => {
+                if show_thoughts
+                    && let Some(text) = ev.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    if !self.in_thought {
+                        eprint!("\x1b[2m[{worker} thought] ");
+                        self.in_thought = true;
+                    }
+                    eprint!("{text}");
+                    let _ = io::stderr().flush();
+                }
+            }
+            "tool_call" => {
+                self.close_thought();
+                let title = ev.get("title").and_then(Value::as_str).unwrap_or("tool");
+                let status = ev.get("status").and_then(Value::as_str).unwrap_or("");
+                eprintln!("[{worker}] tool {title} ({status})");
+            }
+            "tool_update" => {
+                let status = ev.get("status").and_then(Value::as_str).unwrap_or("");
+                if matches!(status, "completed" | "failed" | "error" | "cancelled") {
+                    self.close_thought();
+                    let title = ev.get("title").and_then(Value::as_str).unwrap_or("tool");
+                    eprintln!("[{worker}] tool {title} ({status})");
+                }
+            }
+            "tool" => {
+                self.close_thought();
+                let name = ev.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let summary = ev.get("summary").and_then(Value::as_str).unwrap_or("");
+                let is_error = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                if is_error {
+                    eprintln!("[{worker}] [err] [harness:{name}] {summary}");
+                } else {
+                    eprintln!("[{worker}] [harness:{name}] {summary}");
+                }
+            }
+            "blocked" => {
+                self.close_thought();
+                let title = ev.get("title").and_then(Value::as_str).unwrap_or("tool");
+                eprintln!("[{worker}] blocked built-in tool: {title}");
+            }
+            "status" => {
+                self.close_thought();
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                eprintln!("[{worker}] {text}");
+            }
+            "error" => {
+                self.close_thought();
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                eprintln!("[{worker}] error: {text}");
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self, json_out: bool) {
+        if !json_out {
+            self.close_thought();
+            if self.saw_agent_text && !self.last_ended_nl {
+                println!();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_fleet_prompt(
+    server: &str,
+    token: Option<String>,
+    tls: Option<crate::tls::TlsClientOptions>,
+    selector: String,
+    prompt: String,
+    backend: Option<String>,
+    model: Option<String>,
+    reasoning: Option<String>,
+    timeout_secs: u64,
+    queue_secs: u64,
+    show_thoughts: bool,
+    json_out: bool,
+    advisor: Option<AdvisorPolicy>,
+) -> i32 {
+    if let Err(err) = Selector::parse(&selector) {
+        eprintln!("invalid selector `{selector}`: {err}");
+        return EXIT_CTL_ERR;
+    }
+
+    let (rpc, mut notif_rx, _server_info) = match connect_ctl(server, token, tls.as_ref()).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return EXIT_CTL_ERR;
+        }
+    };
+
+    let mut params = json!({
+        "selector": selector,
+        "prompt": prompt,
+        "timeout_secs": timeout_secs,
+        "queue_secs": queue_secs,
+        "show_thoughts": show_thoughts,
+    });
+    if let Some(b) = backend {
+        params["backend"] = Value::String(b);
+    }
+    if let Some(m) = model {
+        params["model"] = Value::String(m);
+    }
+    if let Some(r) = reasoning {
+        params["reasoning"] = Value::String(r);
+    }
+    if let Some(adv) = advisor {
+        params["advisor"] = json!(adv);
+    }
+
+    let active_task_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let active_task_clone = Arc::clone(&active_task_id);
+    let (done_tx, mut done_rx) = oneshot::channel::<()>();
+
+    let printer_handle = tokio::spawn(async move {
+        let mut state = PromptRenderState::default();
+        let mut record_and_render = |notif: IncomingNotification| {
+            if notif.method != "fleet/event" {
+                return;
+            }
+            if let Some(tid) = notif.params.get("task_id").and_then(Value::as_str)
+                && let Ok(mut guard) = active_task_clone.lock()
+                && guard.is_none()
+            {
+                *guard = Some(tid.to_string());
+            }
+            state.render_event(&notif.params, show_thoughts, json_out);
+        };
+
+        loop {
+            tokio::select! {
+                biased;
+                maybe_notif = notif_rx.recv() => {
+                    match maybe_notif {
+                        Some(notif) => record_and_render(notif),
+                        None => break,
+                    }
+                }
+                _ = &mut done_rx => {
+                    while let Ok(notif) = notif_rx.try_recv() {
+                        record_and_render(notif);
+                    }
+                    break;
+                }
+            }
+        }
+        state.finish(json_out);
+    });
+
+    let mut req_fut = Box::pin(rpc.request("fleet/prompt", params));
+    let mut interrupted = false;
+    let mut rpc_res: Option<Result<Value>> = None;
+
+    tokio::select! {
+        res = &mut req_fut => {
+            rpc_res = Some(res);
+        }
+        sig = tokio::signal::ctrl_c() => {
+            if sig.is_ok() {
+                interrupted = true;
+                let tid = active_task_id.lock().ok().and_then(|g| g.clone());
+                let tid_note = tid
+                    .as_deref()
+                    .map(|t| format!(" task {t}"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "\n[fleet] cancelling{tid_note} (press Ctrl+C again to exit immediately)..."
+                );
+                if let Some(task_id) = tid {
+                    let cancel_rpc = rpc.clone();
+                    tokio::spawn(async move {
+                        let _ = cancel_rpc
+                            .request("fleet/cancel", json!({ "task_id": task_id }))
+                            .await;
+                    });
+                }
+                let deadline = tokio::time::sleep(Duration::from_secs(5));
+                tokio::pin!(deadline);
+                tokio::select! {
+                    _ = &mut req_fut => {}
+                    _ = &mut deadline => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+        }
+    }
+
+    let _ = done_tx.send(());
+    let _ = printer_handle.await;
+
+    if interrupted {
+        return EXIT_INTERRUPTED;
+    }
+
+    let res = match rpc_res.expect("rpc_res set when not interrupted") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("fleet/prompt failed: {err:#}");
+            return map_rpc_error_to_exit(&err);
+        }
+    };
+
+    if let Some(err_val) = res.get("error").filter(|v| !v.is_null()) {
+        if let Some(msg) = err_val.as_str() {
+            eprintln!("fleet/prompt error: {msg}");
+        } else {
+            eprintln!("fleet/prompt error: {err_val}");
+        }
+        return EXIT_FAILED;
+    }
+
+    EXIT_OK
+}
+
+/// Fetches connected fleet workers matching `selector` (or all if `None`) and ACP slot capacity.
+pub async fn fetch_fleet_list(
+    target: &FleetClientTarget,
+    selector: Option<&str>,
+) -> Result<FleetListSnapshot> {
+    if let Some(sel) = selector {
+        Selector::parse(sel)?;
+    }
+
+    let (rpc, _notif_rx, server_info) =
+        connect_ctl(&target.server, target.token.clone(), target.tls.as_ref()).await?;
+    let sel_str = selector.unwrap_or("all");
+    let res = rpc
+        .request("fleet/list", json!({ "selector": sel_str }))
+        .await
+        .context("fleet/list failed")?;
+
+    let workers_val = if res.is_array() {
+        res.clone()
+    } else {
+        res.get("workers").cloned().unwrap_or_else(|| json!([]))
+    };
+    let workers: Vec<WorkerView> =
+        serde_json::from_value(workers_val).context("invalid fleet/list response")?;
+    let (acp_active, acp_max) = extract_acp_capacity(&res, &server_info)
+        .map(|(active, max)| (active as usize, max as usize))
+        .unwrap_or((0, 0));
+
+    Ok(FleetListSnapshot {
+        workers,
+        acp_active,
+        acp_max,
+    })
+}
+
+async fn call_fleet_fanout(
+    target: &FleetClientTarget,
+    selector: &str,
+    method: &str,
+    params: Value,
+) -> Result<(String, bool)> {
+    Selector::parse(selector)?;
+
+    let (rpc, mut notif_rx, _server_info) =
+        connect_ctl(&target.server, target.token.clone(), target.tls.as_ref()).await?;
+
+    let (done_tx, mut done_rx) = oneshot::channel::<()>();
+    let collector = tokio::spawn(async move {
+        let mut stats = FanoutStats::default();
+        let mut blocks: Vec<String> = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                maybe_notif = notif_rx.recv() => {
+                    match maybe_notif {
+                        Some(notif) => {
+                            if notif.method == "fleet/result" {
+                                stats.record_result(&notif.params);
+                                blocks.push(format_fanout_block(&notif.params));
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = &mut done_rx => {
+                    while let Ok(notif) = notif_rx.try_recv() {
+                        if notif.method == "fleet/result" {
+                            stats.record_result(&notif.params);
+                            blocks.push(format_fanout_block(&notif.params));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        (blocks, stats)
+    });
+
+    let rpc_res = rpc.request(method, params).await;
+    let _ = done_tx.send(());
+    let (blocks, stats) = collector.await.unwrap_or_default();
+
+    let res = rpc_res.with_context(|| format!("{method} failed"))?;
+    let counts = stats.resolve_counts(&res);
+    let any_failed = counts.any_failed();
+
+    let mut out = blocks.join("");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&counts.summary_line());
+
+    Ok((out, any_failed))
+}
+
+/// Executes a shell command across fleet workers matching `selector` and returns `(report, any_failed)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_fleet_exec(
+    target: &FleetClientTarget,
+    selector: &str,
+    command: &str,
+    cwd: Option<&str>,
+    timeout_ms: u64,
+    parallel: usize,
+) -> Result<(String, bool)> {
+    let mut params = json!({
+        "selector": selector,
+        "command": command,
+        "timeout_ms": timeout_ms,
+        "parallel": parallel,
+    });
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        params["cwd"] = Value::String(dir.to_string());
+    }
+    call_fleet_fanout(target, selector, "fleet/exec", params).await
+}
+
+/// Invokes a harness tool across fleet workers matching `selector` and returns `(report, any_failed)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_fleet_tool(
+    target: &FleetClientTarget,
+    selector: &str,
+    name: &str,
+    arguments: Value,
+    timeout_ms: u64,
+    parallel: usize,
+) -> Result<(String, bool)> {
+    let params = json!({
+        "selector": selector,
+        "name": name,
+        "arguments": arguments,
+        "timeout_ms": timeout_ms,
+        "parallel": parallel,
+    });
+    call_fleet_fanout(target, selector, "fleet/tool", params).await
+}
+
+#[derive(Default)]
+struct CollectedFleetPromptEvents {
+    worker: Option<String>,
+    agent_output: String,
+    tools: Vec<String>,
+    blocked: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl CollectedFleetPromptEvents {
+    fn record_notif(&mut self, notif: IncomingNotification) {
+        if notif.method != "fleet/event" {
+            return;
+        }
+        if self.worker.is_none()
+            && let Some(w) = notif
+                .params
+                .get("worker")
+                .and_then(Value::as_str)
+                .or_else(|| notif.params.get("worker_id").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+        {
+            self.worker = Some(w.to_string());
+        }
+        let ev = notif
+            .params
+            .get("event")
+            .filter(|v| v.is_object())
+            .unwrap_or(&notif.params);
+        let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "agent" => {
+                if let Some(text) = ev.get("text").and_then(Value::as_str) {
+                    self.agent_output.push_str(text);
+                }
+            }
+            "tool" => {
+                let name = ev.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let summary = ev.get("summary").and_then(Value::as_str).unwrap_or("");
+                let is_error = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                let tag = if is_error { "err" } else { "ok" };
+                let entry = if summary.is_empty() {
+                    format!("{name}[{tag}]")
+                } else {
+                    format!("{name}[{tag}]: {summary}")
+                };
+                self.tools.push(entry);
+            }
+            "blocked" => {
+                let title = ev.get("title").and_then(Value::as_str).unwrap_or("tool");
+                self.blocked.push(title.to_string());
+            }
+            "error" => {
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                if !text.is_empty() {
+                    self.errors.push(text.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs an agent prompt on a single matched fleet worker and returns the formatted output.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_fleet_prompt(
+    target: &FleetClientTarget,
+    selector: &str,
+    prompt: &str,
+    backend: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    timeout_secs: u64,
+    queue_secs: u64,
+    advisor: Option<AdvisorPolicy>,
+) -> Result<String> {
+    Selector::parse(selector)?;
+
+    let (rpc, mut notif_rx, _server_info) =
+        connect_ctl(&target.server, target.token.clone(), target.tls.as_ref()).await?;
+
+    let mut params = json!({
+        "selector": selector,
+        "prompt": prompt,
+        "timeout_secs": timeout_secs,
+        "queue_secs": queue_secs,
+        "show_thoughts": false,
+    });
+    if let Some(b) = backend.map(str::trim).filter(|s| !s.is_empty()) {
+        params["backend"] = Value::String(b.to_string());
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_string());
+    }
+    if let Some(r) = reasoning.map(str::trim).filter(|s| !s.is_empty()) {
+        params["reasoning"] = Value::String(r.to_string());
+    }
+    if let Some(adv) = advisor {
+        params["advisor"] = json!(adv);
+    }
+
+    let (done_tx, mut done_rx) = oneshot::channel::<()>();
+    let collector = tokio::spawn(async move {
+        let mut collected = CollectedFleetPromptEvents::default();
+        loop {
+            tokio::select! {
+                biased;
+                maybe_notif = notif_rx.recv() => {
+                    match maybe_notif {
+                        Some(notif) => collected.record_notif(notif),
+                        None => break,
+                    }
+                }
+                _ = &mut done_rx => {
+                    while let Ok(notif) = notif_rx.try_recv() {
+                        collected.record_notif(notif);
+                    }
+                    break;
+                }
+            }
+        }
+        collected
+    });
+
+    let rpc_res = rpc.request("fleet/prompt", params).await;
+    let _ = done_tx.send(());
+    let collected = collector.await.unwrap_or_default();
+
+    let res = rpc_res.context("fleet/prompt failed")?;
+    if let Some(err_val) = res.get("error").filter(|v| !v.is_null()) {
+        let msg = err_val
+            .as_str()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        let mut extra = String::new();
+        if !collected.errors.is_empty() {
+            extra.push_str(&format!("\n[errors: {}]", collected.errors.join("; ")));
+        }
+        let body = collected.agent_output.trim();
+        if !body.is_empty() {
+            extra.push_str(&format!("\n\n{body}"));
+        }
+        bail!("fleet/prompt error: {msg}{extra}");
+    }
+
+    let worker = res
+        .get("worker")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(collected.worker.as_deref())
+        .unwrap_or(selector);
+    let backend_label = backend
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let stop_reason = res
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("end_turn");
+
+    let mut out = format!("[fleet worker={worker} backend={backend_label} stop={stop_reason}]");
+    if !collected.tools.is_empty() {
+        out.push_str("\n[tools: ");
+        out.push_str(&collected.tools.join("; "));
+        out.push(']');
+    }
+    if !collected.blocked.is_empty() {
+        out.push_str("\n[blocked_builtins: ");
+        out.push_str(&collected.blocked.join(", "));
+        out.push(']');
+    }
+    if !collected.errors.is_empty() {
+        out.push_str("\n[errors: ");
+        out.push_str(&collected.errors.join("; "));
+        out.push(']');
+    }
+
+    let body = collected.agent_output.trim();
+    if !body.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(body);
+    } else {
+        out.push_str("\n\n(no output)");
+    }
+
+    Ok(out)
+}
+
+pub async fn run_fleet_cancel(
+    server: &str,
+    token: Option<String>,
+    tls: Option<crate::tls::TlsClientOptions>,
+    task_id: String,
+) -> i32 {
+    let (rpc, _notif_rx, _server_info) = match connect_ctl(server, token, tls.as_ref()).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return EXIT_CTL_ERR;
+        }
+    };
+
+    match rpc
+        .request("fleet/cancel", json!({ "task_id": task_id }))
+        .await
+    {
+        Ok(res) => {
+            let cancelled = res
+                .get("cancelled")
+                .and_then(Value::as_bool)
+                .or_else(|| res.get("ok").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if cancelled {
+                println!("Cancelled task {task_id}.");
+                EXIT_OK
+            } else {
+                eprintln!("Task {task_id} was not cancelled (not found or already finished).");
+                EXIT_FAILED
+            }
+        }
+        Err(err) => {
+            eprintln!("fleet/cancel failed: {err:#}");
+            map_rpc_error_to_exit(&err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_duration_arg_variants() {
+        assert_eq!(parse_duration_arg("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration_arg("5m").unwrap(), Duration::from_secs(300));
+        assert_eq!(
+            parse_duration_arg("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(parse_duration_arg("2h").unwrap(), Duration::from_secs(7200));
+        assert_eq!(parse_duration_arg("30").unwrap(), Duration::from_secs(30));
+        assert_eq!(
+            parse_duration_arg("  15s  ").unwrap(),
+            Duration::from_secs(15)
+        );
+
+        assert!(parse_duration_arg("").is_err());
+        assert!(parse_duration_arg("   ").is_err());
+        assert!(parse_duration_arg("-5s").is_err());
+        assert!(parse_duration_arg("10x").is_err());
+        assert!(parse_duration_arg("abc").is_err());
+    }
+
+    #[test]
+    fn exit_code_severity_ordering() {
+        let ordered = [
+            EXIT_CTL_ERR,     // 2
+            EXIT_INTERRUPTED, // 130
+            EXIT_NO_TARGETS,  // 3
+            EXIT_TIMEOUT,     // 124
+            EXIT_FAILED,      // 1
+            EXIT_OK,          // 0
+        ];
+
+        for (i, &high) in ordered.iter().enumerate() {
+            for &low in &ordered[i..] {
+                assert_eq!(combine_exit_codes(high, low), high);
+                assert_eq!(combine_exit_codes(low, high), high);
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_fleet_server_addr_variants() {
+        assert_eq!(normalize_fleet_server_addr(""), "127.0.0.1:7878");
+        assert_eq!(normalize_fleet_server_addr("   "), "127.0.0.1:7878");
+        assert_eq!(normalize_fleet_server_addr("localhost"), "localhost:7878");
+        assert_eq!(
+            normalize_fleet_server_addr("10.0.0.5:9000"),
+            "10.0.0.5:9000"
+        );
+        assert_eq!(normalize_fleet_server_addr("[::1]"), "[::1]:7878");
+        assert_eq!(normalize_fleet_server_addr("[::1]:9443"), "[::1]:9443");
+        assert_eq!(normalize_fleet_server_addr("::1"), "[::1]:7878");
+    }
+
+    #[test]
+    fn format_fanout_block_and_counts() {
+        let ok_params = json!({
+            "worker": "w1",
+            "status": "ok",
+            "exitCode": 0,
+            "duration_ms": 15,
+            "output": "hello"
+        });
+        let block = format_fanout_block(&ok_params);
+        assert_eq!(block, "── w1 ✓ exit 0 · 15ms ──\nhello\n");
+
+        let mut stats = FanoutStats::default();
+        stats.record_result(&ok_params);
+        let counts = stats.resolve_counts(&json!({}));
+        assert!(!counts.any_failed());
+        assert_eq!(
+            counts.summary_line(),
+            "1/1 ok · 0 failed · 0 timeout · 0 offline"
+        );
+    }
+}
