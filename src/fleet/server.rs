@@ -3112,6 +3112,82 @@ mod tests {
         assert_eq!(state.acp_counts(), (0, 2));
     }
 
+    #[test]
+    fn cancel_task_ownership_and_expected_worker_matrix() {
+        let state = FleetState::new(FleetServerConfig::default(), None);
+        let insert_task = |id: &str, worker: &str, owner: TaskOwner| {
+            let (events_tx, _events_rx) = mpsc::channel(4);
+            let (done_tx, _done_rx) = oneshot::channel();
+            let (kill_tx, kill_rx) = watch::channel(false);
+            state.tasks.lock().unwrap().insert(
+                id.to_string(),
+                TaskEntry {
+                    worker_id: worker.to_string(),
+                    worker_conn_id: 1,
+                    token_id: "tok".to_string(),
+                    token_name: "tok".to_string(),
+                    ticket: "t".to_string(),
+                    owner,
+                    first_slot: None,
+                    acp_count: 0,
+                    acp_kills: vec![kill_tx],
+                    events: events_tx,
+                    done: Some(done_tx),
+                    dropped: Arc::new(AtomicU64::new(0)),
+                },
+            );
+            kill_rx
+        };
+
+        let ctl_kill = insert_task("t-ctl", "w1", TaskOwner::Ctl(10));
+        let adm_kill = insert_task("t-adm", "w2", TaskOwner::Admin(20));
+
+        // Ctl authority cannot cancel an Admin task -> ERR_DENIED.
+        let err = state
+            .cancel_task("t-adm", CancelAuthority::Ctl, None, None)
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert!(!*adm_kill.borrow());
+
+        // AdminOperator cannot cancel a Ctl task -> ERR_DENIED.
+        let err = state
+            .cancel_task("t-ctl", CancelAuthority::AdminOperator, None, Some("w1"))
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert!(!*ctl_kill.borrow());
+
+        // expected_worker mismatch returns Ok(false) without cancelling.
+        assert!(
+            !state
+                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w1"))
+                .unwrap()
+        );
+        assert!(!*adm_kill.borrow());
+
+        // AdminOperator can cancel an Admin task when worker matches.
+        assert!(
+            state
+                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w2"))
+                .unwrap()
+        );
+        assert!(*adm_kill.borrow());
+
+        // AdminFull can cancel a Ctl task.
+        assert!(
+            state
+                .cancel_task("t-ctl", CancelAuthority::AdminFull, None, Some("w1"))
+                .unwrap()
+        );
+        assert!(*ctl_kill.borrow());
+
+        // Unknown task returns Ok(false).
+        assert!(
+            !state
+                .cancel_task("t-missing", CancelAuthority::AdminFull, None, None)
+                .unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn fleet_exec_audit_record_lists_matched_worker_ids() {
         use crate::fleet::audit::AuditQuery;

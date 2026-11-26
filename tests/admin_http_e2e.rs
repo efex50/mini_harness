@@ -1330,3 +1330,197 @@ async fn workers_inventory_patch_forget_and_control_guards() {
     .await;
     assert_eq!(r.json()["workers"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn worker_console_rbac_exec_stream_cancel_and_errors() {
+    let h = spawn_harness().await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+
+    let (_, _, wsecret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "w", "role": "worker" }),
+    )
+    .await;
+    let (_, _, viewer_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "v", "role": "admin", "admin_level": "viewer" }),
+    )
+    .await;
+    let (_, _, op_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "oncall-op", "role": "admin", "admin_level": "operator" }),
+    )
+    .await;
+    let viewer = format!("Bearer {viewer_secret}");
+    let operator = format!("Bearer {op_secret}");
+
+    // 1. Viewer is rejected (403) on POST /api/workers/:id/exec and GET /api/workers/:id/stream.
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w1/exec",
+        &[("Authorization", &viewer)],
+        Some(&json!({ "command": "echo hi" }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+
+    let r = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w1/stream",
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+
+    // 2. Unknown worker exec -> 404.
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/unknown-worker/exec",
+        &[("Authorization", &operator)],
+        Some(&json!({ "command": "echo hi" }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.body);
+
+    // 3. Cancel with both task_id and exec_id -> 400.
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w1/cancel",
+        &[("Authorization", &operator)],
+        Some(&json!({ "task_id": "t-1", "exec_id": "x-1" }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+
+    // 4. Connect a fake worker (without exec_stream cap) answering harness/tool_call.
+    let (welcome, reader, mut writer) = connect_worker(h.fleet_addr, "w-con", &wsecret).await;
+    assert!(welcome.ok);
+    let _online = poll_worker_status(h.admin_addr, &root, "w-con", "online")
+        .await
+        .expect("worker online");
+
+    let fake_worker = tokio::spawn(async move {
+        let mut lines = reader.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let result = match msg.get("method").and_then(Value::as_str) {
+                Some("ping") => json!({ "ok": true }),
+                Some("harness/tool_call") => {
+                    json!({ "output": "console-out\n", "isError": false, "exitCode": 0 })
+                }
+                _ => continue,
+            };
+            let mut s = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result,
+            }))
+            .unwrap();
+            s.push('\n');
+            if writer.write_all(s.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = writer.flush().await;
+        }
+    });
+
+    // Open worker SSE stream as operator before running exec.
+    let sse = open_sse(h.admin_addr, "/api/workers/w-con/stream", &operator).await;
+
+    let exec_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-con/exec",
+        &[("Authorization", &operator)],
+        Some(&json!({ "command": "echo console-out" }).to_string()),
+    )
+    .await;
+    assert_eq!(exec_resp.status, 202, "{}", exec_resp.body);
+    let exec_id = exec_resp.json()["exec_id"].as_str().unwrap().to_string();
+    assert!(exec_id.starts_with("x-"), "{exec_id}");
+
+    // Read SSE frames until exec_exit arrives.
+    let mut sse_lines = BufReader::new(sse).lines();
+    let mut seen_start = false;
+    let mut seen_out = false;
+    let mut seen_exit = false;
+    let mut last_id = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !seen_exit {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(2), sse_lines.next_line()).await
+        else {
+            break;
+        };
+        if let Some(id_val) = line.strip_prefix("id: ") {
+            last_id = Some(id_val.to_string());
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            let ev: Value = serde_json::from_str(data).unwrap();
+            let payload = &ev["payload"];
+            if payload["exec_id"] == exec_id {
+                match payload["kind"].as_str() {
+                    Some("exec_start") => {
+                        assert_eq!(payload["actor"], "oncall-op");
+                        assert_eq!(payload["command"], "echo console-out");
+                        seen_start = true;
+                    }
+                    Some("exec_out") => {
+                        assert_eq!(payload["stream"], "stdout");
+                        // "console-out\n" in base64 is "Y29uc29sZS1vdXQK"
+                        assert_eq!(payload["b64"], "Y29uc29sZS1vdXQK");
+                        seen_out = true;
+                    }
+                    Some("exec_exit") => {
+                        assert_eq!(payload["status"], "ok");
+                        assert_eq!(payload["exit_code"], 0);
+                        assert_eq!(payload["streamed"], false);
+                        seen_exit = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        seen_start && seen_out && seen_exit,
+        "start={seen_start} out={seen_out} exit={seen_exit}"
+    );
+    assert!(
+        last_id.as_deref().is_some_and(|id| id.contains(':')),
+        "expected <epoch>:<seq> id, got {last_id:?}"
+    );
+
+    // Audit includes worker.exec and worker.exec.done.
+    let au = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=worker.exec&limit=50",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(au.status, 200);
+    let recs = au.json()["records"].as_array().unwrap().clone();
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "worker.exec" && r["detail"]["exec_id"] == exec_id),
+        "{}",
+        au.body
+    );
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "worker.exec.done" && r["detail"]["exec_id"] == exec_id),
+        "{}",
+        au.body
+    );
+
+    fake_worker.abort();
+}

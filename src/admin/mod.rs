@@ -4,5 +4,6 @@ pub mod auth;
 pub mod http;
 pub mod rbac;
 pub mod tools;
+pub mod workers;
 
 pub use api::{AdminServerConfig, run_admin_server, serve_admin_with_listener};

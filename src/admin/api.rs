@@ -18,13 +18,17 @@ use crate::admin::auth::{
     SESSION_COOKIE_NAME, extract_session_cookie,
 };
 use crate::admin::http::{
-    HttpRequest, HttpResponse, ParseError, format_sse_event, read_http_request, write_sse_headers,
+    HttpRequest, HttpResponse, ParseError, format_sse_event, format_sse_event_str,
+    read_http_request, write_sse_headers,
 };
 use crate::admin::rbac::required_level;
+use crate::admin::workers::{
+    AdminWorkerHub, WorkerCancelBody, WorkerExecBody, WorkerPromptBody, WorkerStreamEvent,
+};
 use crate::config::BackendPreset;
 use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
-use crate::fleet::proto::{ControlAction, random_hex_secure};
+use crate::fleet::proto::{ControlAction, random_hex_secure, validate_worker_id};
 use crate::fleet::registry::ConnEvent;
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
@@ -135,6 +139,7 @@ fn validate_patch_body(body: &PatchWorkerBody) -> Result<(), String> {
 struct AdminAppState {
     core: AdminCore,
     agent: Arc<AdminAgent>,
+    workers: Arc<AdminWorkerHub>,
     auth: AdminAuth,
     tls_enabled: bool,
     scheme: &'static str,
@@ -198,9 +203,11 @@ pub async fn serve_admin_with_listener(
         eprintln!("mini_harness admin token (generated once): {tok}");
     }
 
+    let workers = AdminWorkerHub::new(core.clone());
     let app = Arc::new(AdminAppState {
         core,
         agent,
+        workers,
         auth,
         tls_enabled,
         scheme,
@@ -255,6 +262,12 @@ pub async fn serve_admin_with_listener(
             }
             if req.method == "GET" && req.path == "/api/agent/stream" {
                 handle_agent_sse(&app_clone, &req, peer, &mut writer_half).await;
+                return;
+            }
+            if req.method == "GET"
+                && let Some(worker_id) = strip_segment(&req.path, "/api/workers/", "/stream")
+            {
+                handle_worker_sse(&app_clone, &req, peer, worker_id, &mut writer_half).await;
                 return;
             }
 
@@ -327,7 +340,7 @@ async fn dispatch_request(
         return handle_audit_query(app, req);
     }
 
-    let resp = dispatch_authenticated(app, req, &identity).await;
+    let resp = dispatch_authenticated(app, req, &identity, &actor).await;
     if method != "GET" {
         audit_admin_request(app, req, actor, &resp);
     }
@@ -361,7 +374,11 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["tokens"] if method == "POST" => ("token.create".to_string(), None),
         ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
-        ["workers", id, "control"] => ("worker.control".to_string(), Some((*id).to_string())),
+        [
+            "workers",
+            id,
+            op @ ("control" | "prompt" | "exec" | "cancel"),
+        ] => (format!("worker.{op}"), Some((*id).to_string())),
         ["workers", id] if method == "PATCH" => {
             ("worker.update".to_string(), Some((*id).to_string()))
         }
@@ -403,20 +420,30 @@ fn audit_admin_request(
         "action",
         "extra_tags",
         "removed_tags",
+        "task_id",
+        "exec_id",
+        "timeout_ms",
+        "timeout_secs",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
         }
     }
-    if let Some(notes) = body.get("notes").and_then(Value::as_str) {
-        detail.insert("notes".to_string(), Value::String(truncate_detail(notes)));
-    }
-    if let Some(text) = body.get("text").and_then(Value::as_str) {
-        detail.insert("text".to_string(), Value::String(truncate_detail(text)));
+    for key in ["notes", "text", "command", "cwd"] {
+        if let Some(val) = body.get(key).and_then(Value::as_str) {
+            detail.insert(key.to_string(), Value::String(truncate_detail(val)));
+        }
     }
     // Response fields worth keeping (never the created token secret).
     if let Ok(resp_body) = serde_json::from_slice::<Value>(&resp.body) {
-        for key in ["kicked", "disconnected", "resolved", "cancelled"] {
+        for key in [
+            "kicked",
+            "disconnected",
+            "resolved",
+            "cancelled",
+            "task_id",
+            "exec_id",
+        ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());
             }
@@ -522,6 +549,7 @@ async fn dispatch_authenticated(
     app: &AdminAppState,
     req: &HttpRequest,
     identity: &AdminIdentity,
+    actor: &AuditActor,
 ) -> HttpResponse {
     let auth_kind = &identity.kind;
     let method = req.method.as_str();
@@ -602,6 +630,59 @@ async fn dispatch_authenticated(
             };
             match app.core.forget_worker(id) {
                 Ok(()) => HttpResponse::json(200, &json!({ "forgotten": true })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/prompt") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/prompt") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: WorkerPromptBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app
+                .workers
+                .start_prompt(
+                    id,
+                    body,
+                    actor.clone(),
+                    identity.principal.token_name.clone(),
+                )
+                .await
+            {
+                Ok(task_id) => HttpResponse::json(202, &json!({ "task_id": task_id })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/exec") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/exec") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: WorkerExecBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.workers.start_exec(
+                id,
+                body,
+                actor.clone(),
+                identity.principal.token_name.clone(),
+            ) {
+                Ok(exec_id) => HttpResponse::json(202, &json!({ "exec_id": exec_id })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/cancel") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/cancel") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: WorkerCancelBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.workers.cancel(id, body, identity.principal.level) {
+                Ok(cancelled) => HttpResponse::json(200, &json!({ "cancelled": cancelled })),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
         }
@@ -1042,6 +1123,116 @@ async fn write_agent_sse_event<W: AsyncWrite + Unpin>(
     writer.write_all(frame.as_bytes()).await
 }
 
+fn parse_worker_last_event_id(s: &str) -> Option<(u64, u64)> {
+    let (epoch, seq) = s.trim().split_once(':')?;
+    Some((epoch.parse::<u64>().ok()?, seq.parse::<u64>().ok()?))
+}
+
+async fn handle_worker_sse<W: AsyncWrite + Unpin>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    worker_id: &str,
+    writer: &mut W,
+) {
+    let identity = match authorize_sse(app, req, peer) {
+        Ok(i) => i,
+        Err(resp) => {
+            let _ = resp.write_to(writer).await;
+            return;
+        }
+    };
+
+    if let Err(err) = validate_worker_id(worker_id) {
+        let _ = HttpResponse::error_json(400, &format!("invalid worker id: {err}"))
+            .write_to(writer)
+            .await;
+        return;
+    }
+
+    let last_event = req
+        .header("last-event-id")
+        .and_then(parse_worker_last_event_id);
+    let (backlog, mut rx) = app.workers.subscribe(worker_id, last_event);
+
+    if write_sse_headers(writer).await.is_err() {
+        return;
+    }
+
+    for ev in &backlog {
+        if write_worker_sse_event(writer, ev).await.is_err() {
+            return;
+        }
+    }
+    if !backlog.is_empty() && writer.flush().await.is_err() {
+        return;
+    }
+
+    let start = tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL;
+    let mut ping_tick = tokio::time::interval_at(start, SSE_KEEPALIVE_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut auth_tick = tokio::time::interval(SSE_REVALIDATE_INTERVAL);
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fleet_rx = app.core.subscribe_events();
+
+    loop {
+        tokio::select! {
+            fleet_ev = fleet_rx.recv() => {
+                match fleet_ev {
+                    Ok(ConnEvent::TokenChanged { .. })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !app.auth.identity_still_valid(&identity) {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = auth_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+            }
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if write_worker_sse_event(writer, &ev).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+                if writer.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn write_worker_sse_event<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    ev: &WorkerStreamEvent,
+) -> std::io::Result<()> {
+    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    let id_str = (ev.seq > 0).then(|| format!("{}:{}", ev.epoch, ev.seq));
+    let frame = format_sse_event_str(id_str.as_deref(), None, &data);
+    writer.write_all(frame.as_bytes()).await
+}
+
 fn build_session_cookie(sid: &str, tls_enabled: bool) -> String {
     if tls_enabled {
         format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Secure")
@@ -1324,6 +1515,18 @@ mod audit_helper_tests {
         assert_eq!(
             admin_audit_action("POST", "/api/logout"),
             ("admin.logout".to_string(), None)
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/prompt"),
+            ("worker.prompt".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/exec"),
+            ("worker.exec".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/cancel"),
+            ("worker.cancel".to_string(), Some("w1".to_string()))
         );
         assert_eq!(
             admin_audit_action("POST", "/api/other/x").0,

@@ -4,9 +4,11 @@ use crate::fleet::tokens::AdminLevel;
 
 /// Minimum admin level required for `method` + `path`.
 ///
-/// Known read routes (and the SSE streams) need `viewer`; agent prompt/cancel/reset/approve and
-/// connection disconnect, worker tag/notes editing and worker lifecycle control need `operator`; everything else (token management and any unknown
-/// route, whatever the method) requires `admin` so a new route is never under-protected.
+/// Known read routes (and the fleet/agent SSE streams) need `viewer`; agent prompt/cancel/reset/approve,
+/// connection disconnect, worker tag/notes editing, worker lifecycle control, and the worker console
+/// (`GET /api/workers/:id/stream` and `POST /api/workers/:id/prompt|exec|cancel`) need `operator`;
+/// everything else (token management, worker forgetting, and any unknown route, whatever the method)
+/// requires `admin` so a new route is never under-protected.
 pub fn required_level(method: &str, path: &str) -> AdminLevel {
     let segs: Vec<&str> = path
         .trim_start_matches("/api/")
@@ -28,7 +30,10 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         // restart are additionally gated to admin in the handler (action is in the body).
         // Forgetting a worker is admin.
         ("PATCH", ["workers", _]) => AdminLevel::Operator,
-        ("POST", ["workers", _, "control"]) => AdminLevel::Operator,
+        ("GET" | "HEAD" | "OPTIONS", ["workers", _, "stream"]) if path.starts_with("/api/") => {
+            AdminLevel::Operator
+        }
+        ("POST", ["workers", _, "control" | "prompt" | "exec" | "cancel"]) => AdminLevel::Operator,
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke"]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
@@ -63,8 +68,12 @@ mod tests {
             ("POST", "/api/agent/approve", Operator),
             ("POST", "/api/connections/7/disconnect", Operator),
             ("GET", "/api/workers", Viewer),
+            ("GET", "/api/workers/w1/stream", Operator),
             ("PATCH", "/api/workers/w1", Operator),
             ("POST", "/api/workers/w1/control", Operator),
+            ("POST", "/api/workers/w1/prompt", Operator),
+            ("POST", "/api/workers/w1/exec", Operator),
+            ("POST", "/api/workers/w1/cancel", Operator),
             ("DELETE", "/api/workers/w1", Admin),
             ("PUT", "/api/workers/w1", Admin),
             ("GET", "/api/workers/w1", Admin),
