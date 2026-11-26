@@ -65,6 +65,14 @@ pub struct HistoryStore {
 
 impl HistoryStore {
     pub fn default_store() -> Self {
+        #[cfg(test)]
+        return Self::new(crate::settings::test_sandbox_dir().join("history"));
+        #[cfg(not(test))]
+        Self::default_store_from_env()
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn default_store_from_env() -> Self {
         let dir = resolve_default_history_dir(
             std::env::var_os(HISTORY_DIR_ENV).as_deref(),
             std::env::var_os("XDG_DATA_HOME").as_deref(),

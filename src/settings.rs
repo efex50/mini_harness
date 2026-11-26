@@ -285,11 +285,24 @@ pub fn format_subagent_settings(settings: &HarnessSettings) -> Vec<String> {
     lines
 }
 
+/// Per-process scratch directory that unit tests use in place of the user's real
+/// config/state/history directories, so tests are hermetic regardless of `HOME`, `XDG_*`
+/// or `MINI_HARNESS_*` env vars. Never contains a settings file unless a test writes one.
+#[cfg(test)]
+pub(crate) fn test_sandbox_dir() -> &'static Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().expect("test sandbox dir"))
+        .path()
+}
+
 /// Returns the default path for `settings.json`.
 ///
 /// Precedence: `MINI_HARNESS_CONFIG_DIR` -> `XDG_CONFIG_HOME/mini_harness` ->
 /// `$HOME/.config/mini_harness` -> `./.mini_harness`.
 pub fn default_settings_path() -> PathBuf {
+    #[cfg(test)]
+    return test_sandbox_dir().join("config").join("settings.json");
+    #[cfg(not(test))]
     resolve_settings_path(
         std::env::var_os(CONFIG_DIR_ENV).as_deref(),
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -473,6 +486,9 @@ pub fn format_compacted_replay_context(summary: &str) -> String {
 /// Precedence: `MINI_HARNESS_STATE_DIR` -> `XDG_STATE_HOME/mini_harness` ->
 /// `$HOME/.local/state/mini_harness` -> `./.mini_harness`.
 pub fn default_repl_history_path() -> PathBuf {
+    #[cfg(test)]
+    return test_sandbox_dir().join("state").join("repl_history");
+    #[cfg(not(test))]
     resolve_repl_history_path(
         std::env::var_os(STATE_DIR_ENV).as_deref(),
         std::env::var_os("XDG_STATE_HOME").as_deref(),
@@ -655,6 +671,17 @@ fn write_string_atomically(path: &Path, content: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_paths_are_sandboxed_in_tests() {
+        assert!(default_settings_path().starts_with(test_sandbox_dir()));
+        assert!(default_repl_history_path().starts_with(test_sandbox_dir()));
+        assert!(
+            crate::history::HistoryStore::default_store()
+                .dir()
+                .starts_with(test_sandbox_dir())
+        );
+    }
+
     use super::*;
     use tempfile::TempDir;
 

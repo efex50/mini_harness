@@ -130,6 +130,10 @@ impl CallbackHandler {
         self
     }
 
+    pub fn advisor_runtime(&self) -> Option<Arc<AdvisorRuntime>> {
+        self.advisor_runtime.clone()
+    }
+
     pub fn set_suppress_replay(&self, suppress: bool) {
         self.suppress_replay.store(suppress, Ordering::SeqCst);
     }

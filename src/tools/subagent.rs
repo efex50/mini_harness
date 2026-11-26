@@ -66,10 +66,13 @@ impl AdvisorRuntime {
 
     /// Closes the shared advisor session, if one was opened. Dropping the runtime also kills
     /// the advisor process (`kill_on_drop`), this is the explicit, awaited variant.
-    pub async fn shutdown(&self) {
-        if let Some(adv) = self.session.lock().await.take() {
-            adv.close().await;
-        }
+    pub fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        // Boxed: AcpSession::shutdown -> AdvisorRuntime::shutdown -> AcpSession::shutdown.
+        Box::pin(async move {
+            if let Some(adv) = self.session.lock().await.take() {
+                adv.close().await;
+            }
+        })
     }
 }
 
@@ -1165,6 +1168,7 @@ async fn execute_prepared_run(
 
             match events {
                 Some(events) if poolable && !session_id.is_empty() => {
+                    session.shutdown_advisor().await;
                     subagent_pool::session_pool()
                         .put(
                             key_for(&session_id),
