@@ -40,6 +40,9 @@ pub enum HistoryEntry {
         task_summary: String,
         status: String,
         ts_secs: u64,
+        /// Role label (`coder/claude`, ...) when the subagent was launched via a role.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
     },
 }
 
@@ -179,6 +182,30 @@ impl HistoryStore {
         task_summary: &str,
         status: &str,
     ) -> Result<()> {
+        self.append_subagent_with_role(
+            parent_session_id,
+            session_id,
+            backend,
+            model,
+            worker,
+            task_summary,
+            status,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_subagent_with_role(
+        &self,
+        parent_session_id: &str,
+        session_id: &str,
+        backend: &str,
+        model: Option<&str>,
+        worker: Option<&str>,
+        task_summary: &str,
+        status: &str,
+        role: Option<&str>,
+    ) -> Result<()> {
         let entry = HistoryEntry::Subagent {
             session_id: session_id.to_string(),
             backend: backend.to_string(),
@@ -187,6 +214,7 @@ impl HistoryStore {
             task_summary: task_summary.to_string(),
             status: status.to_string(),
             ts_secs: now_secs(),
+            role: role.map(ToString::to_string).filter(|r| !r.is_empty()),
         };
         self.append_entry(parent_session_id, &entry)
     }
@@ -397,6 +425,7 @@ impl HistoryStore {
             Option<&'a str>,
             &'a str,
             &'a str,
+            Option<&'a str>,
         );
         let mut subagents: Vec<SubagentRow<'_>> = Vec::new();
         for entry in entries {
@@ -407,6 +436,7 @@ impl HistoryStore {
                 worker,
                 task_summary,
                 status,
+                role,
                 ..
             } = entry
             {
@@ -418,6 +448,7 @@ impl HistoryStore {
                     worker.as_deref(),
                     task_summary.as_str(),
                     status.as_str(),
+                    role.as_deref(),
                 ));
             }
         }
@@ -432,18 +463,22 @@ impl HistoryStore {
             let mut block = String::from(
                 "[Previously spawned subagents (resumable via subagent resume_session=\"<id>\")]:\n",
             );
-            for (session_id, backend, model, worker, task_summary, status) in subagents {
+            for (session_id, backend, model, worker, task_summary, status, role) in subagents {
                 let model_str = model.filter(|s| !s.is_empty()).unwrap_or("default");
                 let worker_part = worker
                     .filter(|s| !s.is_empty())
                     .map(|w| format!(" worker={w}"))
+                    .unwrap_or_default();
+                let role_part = role
+                    .filter(|s| !s.is_empty())
+                    .map(|r| format!(" role={r}"))
                     .unwrap_or_default();
                 let clean_task = task_summary
                     .trim()
                     .replace(['\n', '\r'], " ")
                     .replace('"', "'");
                 block.push_str(&format!(
-                    "- session_id={session_id} backend={backend} model={model_str}{worker_part} status={status} task=\"{clean_task}\"\n"
+                    "- session_id={session_id}{role_part} backend={backend} model={model_str}{worker_part} status={status} task=\"{clean_task}\"\n"
                 ));
             }
             block.push('\n');

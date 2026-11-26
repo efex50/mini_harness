@@ -936,7 +936,8 @@ fn record_parent_subagent_metadata(
         .unwrap_or("")
         .trim();
     let task_summary = truncate_chars(prompt_raw, 160);
-    let _ = store.append_subagent(
+    let role = extract_header_kv(first_line, "role");
+    let _ = store.append_subagent_with_role(
         parent_sid,
         &sub_sid,
         &sub_backend,
@@ -944,6 +945,7 @@ fn record_parent_subagent_metadata(
         worker.as_deref(),
         &task_summary,
         "completed",
+        role.as_deref(),
     );
 }
 

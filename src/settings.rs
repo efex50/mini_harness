@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -34,6 +35,254 @@ pub struct HarnessSettings {
     pub advisor_model: Option<String>,
     #[serde(default)]
     pub advisor_reasoning: Option<String>,
+    /// Default backend (`agy` | `claude`) for role-based subagents when none is given.
+    #[serde(default)]
+    pub subagent_default_backend: Option<String>,
+    /// Role -> backend -> model/reasoning overrides (merged over built-in defaults).
+    #[serde(default)]
+    pub subagent_roles: BTreeMap<String, BTreeMap<String, RoleModel>>,
+    /// Idle TTL (seconds) of the subagent session pool. `0` disables pooling.
+    #[serde(default)]
+    pub subagent_session_ttl_secs: Option<u64>,
+    /// Stagger background subagents sharing backend/model/cwd (default on).
+    #[serde(default)]
+    pub subagent_stagger: Option<bool>,
+    /// Open subagents at the workspace root and pass the sub-directory in the prompt (default off).
+    #[serde(default)]
+    pub subagent_root_cwd: Option<bool>,
+    /// Upper bound for subagent `timeout_ms` (default 3_600_000).
+    #[serde(default)]
+    pub subagent_max_timeout_ms: Option<u64>,
+}
+
+/// Model + reasoning level a role resolves to on one backend.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleModel {
+    pub model: String,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+}
+
+/// Subagent roles understood by the `subagent` tool.
+pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "custom"];
+/// Backends that role tables are keyed by.
+pub const ROLE_BACKENDS: &[&str] = &["agy", "claude"];
+pub const DEFAULT_SUBAGENT_SESSION_TTL_SECS: u64 = 300;
+pub const DEFAULT_SUBAGENT_MAX_TIMEOUT_MS: u64 = 3_600_000;
+
+/// Built-in role defaults. `backend` must be `agy` or `claude`.
+pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
+    let (model, reasoning) = match (role, backend) {
+        ("coder", "agy") => ("gemini-4-hydrogen", "high"),
+        ("coder", "claude") => ("sonnet", "high"),
+        ("designer", "agy") => ("gemini-4-neon", "high"),
+        ("designer", "claude") => ("opus", "high"),
+        ("fast", "agy") => ("gemini-3.8-flash", "medium"),
+        ("fast", "claude") => ("haiku", "medium"),
+        _ => return None,
+    };
+    Some(RoleModel {
+        model: model.to_string(),
+        reasoning: Some(reasoning.to_string()),
+    })
+}
+
+impl HarnessSettings {
+    /// Resolves `role` on `backend` (`agy`|`claude`): settings override, then built-in default.
+    pub fn role_model(&self, role: &str, backend: &str) -> Option<RoleModel> {
+        self.subagent_roles
+            .get(role)
+            .and_then(|m| m.get(backend))
+            .cloned()
+            .or_else(|| default_role_model(role, backend))
+    }
+
+    pub fn session_ttl_secs(&self) -> u64 {
+        self.subagent_session_ttl_secs
+            .unwrap_or(DEFAULT_SUBAGENT_SESSION_TTL_SECS)
+    }
+
+    pub fn stagger_enabled(&self) -> bool {
+        self.subagent_stagger.unwrap_or(true)
+    }
+
+    pub fn root_cwd_enabled(&self) -> bool {
+        self.subagent_root_cwd.unwrap_or(false)
+    }
+
+    pub fn max_timeout_ms(&self) -> u64 {
+        self.subagent_max_timeout_ms
+            .unwrap_or(DEFAULT_SUBAGENT_MAX_TIMEOUT_MS)
+    }
+}
+
+/// Human-readable role table lines (effective values, overrides marked with `*`).
+pub fn format_roles_setting(settings: &HarnessSettings) -> Vec<String> {
+    let mut lines = Vec::new();
+    for role in SUBAGENT_ROLES.iter().filter(|r| **r != "custom") {
+        for backend in ROLE_BACKENDS {
+            let Some(rm) = settings.role_model(role, backend) else {
+                continue;
+            };
+            let overridden = settings
+                .subagent_roles
+                .get(*role)
+                .is_some_and(|m| m.contains_key(*backend));
+            lines.push(format!(
+                "{role}/{backend} = {}{}{}",
+                rm.model,
+                rm.reasoning
+                    .as_deref()
+                    .map(|r| format!(" reasoning={r}"))
+                    .unwrap_or_default(),
+                if overridden { " *" } else { "" }
+            ));
+        }
+    }
+    lines
+}
+
+fn parse_toggle(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        other => anyhow::bail!("expected on|off, got `{other}`"),
+    }
+}
+
+/// Applies `/role <role> <backend> <model> [reasoning]` (also `reset`/`default` as model).
+pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<String> {
+    const USAGE: &str =
+        "Usage: /role <coder|designer|fast> <agy|claude> <model|default> [reasoning]";
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if parts.len() < 3 || parts.len() > 4 {
+        anyhow::bail!(USAGE);
+    }
+    let role = parts[0].to_ascii_lowercase();
+    if !SUBAGENT_ROLES.contains(&role.as_str()) || role == "custom" {
+        anyhow::bail!("unknown or non-configurable role `{}`. {USAGE}", parts[0]);
+    }
+    let backend = match parts[1].to_ascii_lowercase().as_str() {
+        "agy" | "gemini" | "gemini-acp" => "agy",
+        "claude" | "claude-adapter" | "claude-agent-acp" => "claude",
+        other => anyhow::bail!("unknown backend `{other}` (expected agy|claude). {USAGE}"),
+    };
+    let model = parts[2];
+    if matches!(
+        model.to_ascii_lowercase().as_str(),
+        "default" | "reset" | "clear" | "none"
+    ) {
+        if let Some(m) = settings.subagent_roles.get_mut(&role) {
+            m.remove(backend);
+            if m.is_empty() {
+                settings.subagent_roles.remove(&role);
+            }
+        }
+        return Ok(format!("{role}/{backend} reset to built-in default"));
+    }
+    let reasoning = parts
+        .get(3)
+        .map(|s| s.to_string())
+        .or_else(|| default_role_model(&role, backend).and_then(|d| d.reasoning));
+    settings
+        .subagent_roles
+        .entry(role.clone())
+        .or_default()
+        .insert(
+            backend.to_string(),
+            RoleModel {
+                model: model.to_string(),
+                reasoning: reasoning.clone(),
+            },
+        );
+    Ok(format!(
+        "{role}/{backend} = {model}{}",
+        reasoning
+            .map(|r| format!(" reasoning={r}"))
+            .unwrap_or_default()
+    ))
+}
+
+/// Applies `/settings subagent <key> <value>`; keys: default-backend, session-ttl,
+/// stagger, root-cwd, max-timeout.
+pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Result<String> {
+    const USAGE: &str = "Usage: subagent <default-backend agy|claude|default | session-ttl <secs> | stagger on|off | root-cwd on|off | max-timeout <ms>>";
+    let mut it = args.split_whitespace();
+    let (Some(key), Some(val)) = (it.next(), it.next()) else {
+        anyhow::bail!(USAGE);
+    };
+    let is_default = matches!(
+        val.to_ascii_lowercase().as_str(),
+        "default" | "reset" | "clear"
+    );
+    match key.to_ascii_lowercase().as_str() {
+        "default-backend" => {
+            if is_default {
+                settings.subagent_default_backend = None;
+            } else {
+                let b = match val.to_ascii_lowercase().as_str() {
+                    "agy" | "gemini" | "gemini-acp" => "agy",
+                    "claude" | "claude-adapter" | "claude-agent-acp" => "claude",
+                    other => anyhow::bail!("unknown backend `{other}` (expected agy|claude)"),
+                };
+                settings.subagent_default_backend = Some(b.to_string());
+            }
+        }
+        "session-ttl" => {
+            settings.subagent_session_ttl_secs = if is_default {
+                None
+            } else {
+                Some(val.parse().context("session-ttl expects seconds")?)
+            };
+        }
+        "stagger" => {
+            settings.subagent_stagger = if is_default {
+                None
+            } else {
+                Some(parse_toggle(val)?)
+            };
+        }
+        "root-cwd" => {
+            settings.subagent_root_cwd = if is_default {
+                None
+            } else {
+                Some(parse_toggle(val)?)
+            };
+        }
+        "max-timeout" => {
+            settings.subagent_max_timeout_ms = if is_default {
+                None
+            } else {
+                Some(val.parse().context("max-timeout expects milliseconds")?)
+            };
+        }
+        _ => anyhow::bail!(USAGE),
+    }
+    Ok(format!("subagent {key} = {val}"))
+}
+
+/// Summary lines of subagent-related settings for `/settings` displays.
+pub fn format_subagent_settings(settings: &HarnessSettings) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "subagent_default_backend = {}",
+            settings
+                .subagent_default_backend
+                .as_deref()
+                .unwrap_or("agy (default)")
+        ),
+        format!(
+            "subagent_session_ttl_secs = {}",
+            settings.session_ttl_secs()
+        ),
+        format!("subagent_stagger = {}", settings.stagger_enabled()),
+        format!("subagent_root_cwd = {}", settings.root_cwd_enabled()),
+        format!("subagent_max_timeout_ms = {}", settings.max_timeout_ms()),
+    ];
+    for l in format_roles_setting(settings) {
+        lines.push(format!("role {l}"));
+    }
+    lines
 }
 
 /// Returns the default path for `settings.json`.
@@ -434,6 +683,21 @@ mod tests {
             advisor_backend: Some("claude".to_string()),
             advisor_model: Some("opus".to_string()),
             advisor_reasoning: Some("high".to_string()),
+            subagent_default_backend: Some("claude".to_string()),
+            subagent_session_ttl_secs: Some(60),
+            subagent_stagger: Some(false),
+            subagent_root_cwd: Some(true),
+            subagent_max_timeout_ms: Some(900_000),
+            subagent_roles: BTreeMap::from([(
+                "coder".to_string(),
+                BTreeMap::from([(
+                    "claude".to_string(),
+                    RoleModel {
+                        model: "opus".to_string(),
+                        reasoning: Some("max".to_string()),
+                    },
+                )]),
+            )]),
         };
 
         save_settings_to(&path, &settings).unwrap();
@@ -634,5 +898,52 @@ mod tests {
 
         let capped = load_repl_history_from(&path, 2);
         assert_eq!(capped, vec!["cmd3 line", "cmd4"]);
+    }
+
+    #[test]
+    fn subagent_setting_commands_and_defaults() {
+        let mut s = HarnessSettings::default();
+        assert_eq!(s.session_ttl_secs(), 300);
+        assert!(s.stagger_enabled());
+        assert!(!s.root_cwd_enabled());
+        assert_eq!(s.max_timeout_ms(), 3_600_000);
+        apply_subagent_setting(&mut s, "session-ttl 60").unwrap();
+        apply_subagent_setting(&mut s, "stagger off").unwrap();
+        apply_subagent_setting(&mut s, "root-cwd on").unwrap();
+        apply_subagent_setting(&mut s, "max-timeout 900000").unwrap();
+        apply_subagent_setting(&mut s, "default-backend claude").unwrap();
+        assert_eq!(s.session_ttl_secs(), 60);
+        assert!(!s.stagger_enabled());
+        assert!(s.root_cwd_enabled());
+        assert_eq!(s.max_timeout_ms(), 900_000);
+        assert_eq!(s.subagent_default_backend.as_deref(), Some("claude"));
+        assert!(apply_subagent_setting(&mut s, "stagger maybe").is_err());
+        assert!(apply_subagent_setting(&mut s, "bogus 1").is_err());
+        assert!(apply_subagent_setting(&mut s, "default-backend nope").is_err());
+        apply_subagent_setting(&mut s, "stagger default").unwrap();
+        assert!(s.stagger_enabled());
+    }
+
+    #[test]
+    fn role_command_validation_and_display() {
+        let mut s = HarnessSettings::default();
+        assert!(apply_role_command(&mut s, "coder agy").is_err());
+        assert!(apply_role_command(&mut s, "custom agy x").is_err());
+        assert!(apply_role_command(&mut s, "wizard agy x").is_err());
+        assert!(apply_role_command(&mut s, "coder vim x").is_err());
+        let msg = apply_role_command(&mut s, "fast gemini gemini-x").unwrap();
+        assert_eq!(msg, "fast/agy = gemini-x reasoning=medium");
+        let lines = format_roles_setting(&s);
+        assert_eq!(lines.len(), 6);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "fast/agy = gemini-x reasoning=medium *")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "coder/claude = sonnet reasoning=high")
+        );
     }
 }
