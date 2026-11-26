@@ -12,6 +12,13 @@ export function formatDuration(totalSecs: number): string {
   return `${days}d ${remHours}h`;
 }
 
+export function formatDurationMs(ms: number): string {
+  const safeMs = Math.max(0, ms);
+  if (safeMs < 1000) return `${Math.round(safeMs)}ms`;
+  if (safeMs < 60_000) return `${(safeMs / 1000).toFixed(1)}s`;
+  return formatDuration(safeMs / 1000);
+}
+
 export function formatElapsedClock(ms: number): string {
   const totalSecs = Math.max(0, Math.floor(ms / 1000));
   const mins = Math.floor(totalSecs / 60);

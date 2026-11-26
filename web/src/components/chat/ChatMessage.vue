@@ -8,6 +8,7 @@ import ToolPill from './ToolPill.vue';
 
 defineProps<{
   message: ChatMessage;
+  roleLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -19,7 +20,7 @@ const emit = defineEmits<{
   <article class="chat-msg" :class="`chat-msg-${message.role}`">
     <div class="chat-msg-meta">
       <span class="chat-role-label">
-        {{ message.role === 'user' ? 'Operator' : 'Server Agent' }}
+        {{ roleLabel ?? (message.role === 'user' ? 'Operator' : 'Server Agent') }}
       </span>
       <span class="chat-msg-time text-xs text-muted">{{ formatTimestamp(message.tsMs) }}</span>
     </div>

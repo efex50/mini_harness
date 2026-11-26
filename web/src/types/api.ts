@@ -317,6 +317,7 @@ export interface WorkerInventoryView {
   permission: string | null;
   cwd: string | null;
   token_name: string | null;
+  allow_outside_workspace?: boolean;
 }
 
 export interface WorkersResponse {
@@ -324,3 +325,162 @@ export interface WorkersResponse {
   persistent: boolean;
   workers: WorkerInventoryView[];
 }
+
+export type WorkerExecStreamKind = 'stdout' | 'stderr';
+
+export type WorkerPromptInnerEvent =
+  | { kind: 'agent'; text: string }
+  | { kind: 'thought'; text: string }
+  | { kind: 'tool_call'; id: string; title: string; status: string }
+  | {
+      kind: 'tool_update';
+      id: string;
+      title?: string | null;
+      status?: string | null;
+      output?: string | null;
+    }
+  | { kind: 'tool'; name: string; summary: string; is_error?: boolean }
+  | { kind: 'status'; text: string }
+  | { kind: 'error'; text?: string; message?: string; error?: string }
+  | { kind: 'blocked'; title: string }
+  | { kind: string; [key: string]: unknown };
+
+export type WorkerStreamPayload =
+  | {
+      kind: 'task_start';
+      task_id: string;
+      text: string;
+      actor?: string;
+      backend?: string | null;
+      model?: string | null;
+      reasoning?: string | null;
+    }
+  | {
+      kind: 'prompt';
+      task_id: string;
+      event: WorkerPromptInnerEvent;
+    }
+  | {
+      kind: 'task_done';
+      task_id: string;
+      stop_reason?: string | null;
+      error?: string | null;
+      duration_ms?: number;
+      dropped_events?: number;
+    }
+  | {
+      kind: 'exec_start';
+      exec_id: string;
+      command: string;
+      cwd?: string | null;
+      actor?: string;
+    }
+  | {
+      kind: 'exec_out';
+      exec_id: string;
+      stream: WorkerExecStreamKind;
+      b64: string;
+    }
+  | {
+      kind: 'gap';
+      exec_id?: string | null;
+      dropped: number;
+    }
+  | {
+      kind: 'exec_exit';
+      exec_id: string;
+      status: string;
+      exit_code?: number | null;
+      duration_ms?: number;
+      dropped_bytes?: number;
+      streamed?: boolean;
+      error?: string | null;
+    };
+
+export interface WorkerStreamEnvelope {
+  epoch: number;
+  seq: number;
+  ts_ms: number;
+  payload: WorkerStreamPayload;
+}
+
+export interface WorkerPromptRequest {
+  text: string;
+  backend?: string;
+  model?: string;
+  reasoning?: string;
+}
+
+export interface WorkerPromptResponse {
+  task_id: string;
+}
+
+export interface WorkerExecRequest {
+  command: string;
+  cwd?: string;
+  timeout_ms?: number;
+}
+
+export interface WorkerExecResponse {
+  exec_id: string;
+}
+
+export type WorkerCancelRequest = { task_id: string } | { exec_id: string };
+
+export interface WorkerCancelResponse {
+  cancelled: boolean;
+}
+
+export interface ExecOutputSegment {
+  stream: WorkerExecStreamKind | 'gap';
+  text: string;
+  bytes: number;
+}
+
+export interface ConsoleExecEntry {
+  kind: 'exec';
+  uid: string;
+  execId: string;
+  command: string;
+  cwd: string | null;
+  actor: string;
+  tsMs: number;
+  status: string;
+  running: boolean;
+  exitCode: number | null;
+  durationMs: number | null;
+  droppedBytes: number;
+  streamed: boolean;
+  error: string | null;
+  segments: ExecOutputSegment[];
+  retainedBytes: number;
+  truncated: boolean;
+}
+
+export interface ConsolePromptEntry {
+  kind: 'prompt';
+  uid: string;
+  taskId: string;
+  promptText: string;
+  actor: string;
+  backend: string | null;
+  model: string | null;
+  reasoning: string | null;
+  tsMs: number;
+  running: boolean;
+  stopReason: string | null;
+  error: string | null;
+  durationMs: number | null;
+  droppedEvents: number;
+  userMessage: ChatMessage;
+  assistantMessage: ChatMessage;
+}
+
+export interface ConsoleGapEntry {
+  kind: 'gap';
+  uid: string;
+  tsMs: number;
+  dropped: number;
+}
+
+export type ConsoleEntry = ConsoleExecEntry | ConsolePromptEntry | ConsoleGapEntry;

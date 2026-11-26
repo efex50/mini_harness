@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import { apiGet, apiPost } from '@/api/http';
+import { applyMessagePartEvent } from '@/lib/messageParts';
 import type {
   AdminLevel,
   AgentConfigResponse,
@@ -8,7 +9,6 @@ import type {
   AgentStreamEnvelope,
   BackendInfo,
   ChatMessage,
-  MessagePart,
   ModelInfo,
   PendingApproval,
 } from '@/types/api';
@@ -276,87 +276,20 @@ export const useAgentStore = defineStore('agent', () => {
         break;
       }
 
-      case 'agent': {
-        const text = typeof payload.text === 'string' ? payload.text : '';
-        if (!text) break;
-        const turn = currentTurnNumber(ev.turn);
-        const msg = ensureOpenAssistantMessage(turn, tsMs);
-        const lastPart = msg.parts[msg.parts.length - 1];
-        if (lastPart && lastPart.kind === 'text') {
-          lastPart.text += text;
-        } else {
-          msg.parts.push({ kind: 'text', text });
-        }
-        if (!activity.value || activity.value.startsWith('Starting ') || activity.value === 'Thinking...') {
-          activity.value = 'Writing response...';
-        }
-        break;
-      }
-
-      case 'thought': {
-        const text = typeof payload.text === 'string' ? payload.text : '';
-        if (!text) break;
-        const turn = currentTurnNumber(ev.turn);
-        const msg = ensureOpenAssistantMessage(turn, tsMs);
-        const lastPart = msg.parts[msg.parts.length - 1];
-        if (lastPart && lastPart.kind === 'thought') {
-          lastPart.text += text;
-        } else {
-          msg.parts.push({ kind: 'thought', text });
-        }
-        activity.value = 'Thinking...';
-        break;
-      }
-
+      case 'agent':
+      case 'thought':
       case 'tool_call':
-      case 'tool_update': {
-        const id = typeof payload.id === 'string' ? payload.id : '';
-        if (!id) break;
+      case 'tool_update':
+      case 'tool':
+      case 'blocked':
+      case 'status':
+      case 'error': {
         const turn = currentTurnNumber(ev.turn);
         const msg = ensureOpenAssistantMessage(turn, tsMs);
-        const title = typeof payload.title === 'string' && payload.title ? payload.title : undefined;
-        const status = typeof payload.status === 'string' && payload.status ? payload.status : undefined;
-        const output =
-          'output' in payload && typeof payload.output === 'string' ? payload.output : undefined;
-
-        const existing = msg.parts.find(
-          (p): p is Extract<MessagePart, { kind: 'tool_call' }> => p.kind === 'tool_call' && p.id === id
-        );
-        if (existing) {
-          if (title) existing.title = title;
-          if (status) existing.status = status;
-          if (output !== undefined) existing.output = output;
-        } else {
-          msg.parts.push({
-            kind: 'tool_call',
-            id,
-            title: title ?? 'Tool call',
-            status: status ?? 'running',
-            output: output ?? null,
-          });
+        const res = applyMessagePartEvent(msg.parts, payload, activity.value);
+        if (res.activity) {
+          activity.value = res.activity;
         }
-
-        const effectiveTitle = existing?.title ?? title ?? 'tool';
-        const effectiveStatus = (status ?? existing?.status ?? '').toLowerCase();
-        if (
-          effectiveStatus === 'pending' ||
-          effectiveStatus === 'in_progress' ||
-          effectiveStatus === 'running'
-        ) {
-          activity.value = `Running ${effectiveTitle}...`;
-        }
-        break;
-      }
-
-      case 'tool': {
-        const turn = currentTurnNumber(ev.turn);
-        const msg = ensureOpenAssistantMessage(turn, tsMs);
-        msg.parts.push({
-          kind: 'tool',
-          name: typeof payload.name === 'string' ? payload.name : 'tool',
-          summary: typeof payload.summary === 'string' ? payload.summary : '',
-          is_error: Boolean(payload.is_error),
-        });
         break;
       }
 
@@ -428,41 +361,10 @@ export const useAgentStore = defineStore('agent', () => {
         break;
       }
 
-      case 'blocked': {
-        const turn = currentTurnNumber(ev.turn);
-        const msg = ensureOpenAssistantMessage(turn, tsMs);
-        msg.parts.push({
-          kind: 'blocked',
-          title: typeof payload.title === 'string' ? payload.title : 'Blocked tool',
-        });
-        break;
-      }
-
-      case 'status': {
-        const text = typeof payload.text === 'string' ? payload.text : '';
-        if (!text) break;
-        const turn = currentTurnNumber(ev.turn);
-        const msg = ensureOpenAssistantMessage(turn, tsMs);
-        msg.parts.push({ kind: 'status', text });
-        break;
-      }
-
       case 'config_updated': {
         if ('status' in payload && payload.status && typeof payload.status === 'object') {
           applyStatusSnapshot(payload.status as AgentStatus, !configInitialized);
         }
-        break;
-      }
-
-      case 'error': {
-        const text =
-          (typeof payload.text === 'string' && payload.text) ||
-          (typeof payload.message === 'string' && payload.message) ||
-          (typeof payload.error === 'string' && payload.error) ||
-          'Agent error';
-        const turn = currentTurnNumber(ev.turn);
-        const msg = ensureOpenAssistantMessage(turn, tsMs);
-        msg.parts.push({ kind: 'error', text });
         break;
       }
 

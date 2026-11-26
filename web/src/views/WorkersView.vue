@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import StatusPill from '@/components/StatusPill.vue';
+import WorkerConsoleDrawer from '@/components/WorkerConsoleDrawer.vue';
 import { formatDuration, formatTimestamp } from '@/lib/format';
 import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
+import { useWorkerConsoleStore } from '@/stores/workerConsole';
 import type { WorkerControlAction, WorkerInventoryView } from '@/types/api';
 
 const fleet = useFleetStore();
 const session = useSessionStore();
+const consoleStore = useWorkerConsoleStore();
 
 const statusFilter = ref<'all' | 'online' | 'offline' | 'mismatch'>('all');
 const query = ref('');
@@ -29,7 +32,19 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (ticker !== null) window.clearInterval(ticker);
+  consoleStore.close();
 });
+
+const activeConsoleWorker = computed(() =>
+  consoleStore.workerId
+    ? fleet.workers.find((w) => w.id === consoleStore.workerId) ?? null
+    : null
+);
+
+function openConsole(w: WorkerInventoryView): void {
+  if (!w.online || !session.canOperate) return;
+  consoleStore.open(w.id);
+}
 
 const counts = computed(() => {
   const all = fleet.workers.length;
@@ -225,6 +240,12 @@ async function forget(w: WorkerInventoryView): Promise<void> {
                   <div v-if="w.draining" class="cell-sub">
                     <span class="badge-subtle badge-amber">draining</span>
                   </div>
+                  <div v-if="w.allow_outside_workspace" class="cell-sub">
+                    <span
+                      class="badge-subtle badge-amber"
+                      title="Worker allows file and command access outside its workspace"
+                    >outside-ws</span>
+                  </div>
                   <div v-if="!w.online" class="cell-sub">offline for {{ offlineFor(w) }}</div>
                   <div v-else class="cell-sub mono">
                     {{ w.rtt_ms !== null ? `${w.rtt_ms}ms` : '—' }} · tasks {{ w.active_tasks }}
@@ -266,6 +287,15 @@ async function forget(w: WorkerInventoryView): Promise<void> {
                 </td>
                 <td class="col-actions">
                   <div class="action-stack">
+                    <button
+                      v-if="w.online && session.canOperate"
+                      type="button"
+                      class="btn btn-primary btn-xs"
+                      :data-testid="`worker-console-${w.id}`"
+                      @click="openConsole(w)"
+                    >
+                      Console
+                    </button>
                     <button
                       v-if="session.canOperate"
                       type="button"
@@ -354,6 +384,12 @@ async function forget(w: WorkerInventoryView): Promise<void> {
         </table>
       </div>
     </section>
+
+    <WorkerConsoleDrawer
+      v-if="consoleStore.workerId"
+      :worker="activeConsoleWorker"
+      @close="consoleStore.close()"
+    />
   </div>
 </template>
 
