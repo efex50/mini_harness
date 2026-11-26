@@ -20,6 +20,10 @@ export interface Overview {
   tokens_active: number;
   tokens_frozen: number;
   tokens_revoked: number;
+  workers_known?: number;
+  workers_offline?: number;
+  workers_version_mismatch?: number;
+  server_version?: string;
   acp: {
     active: number;
     max: number;
@@ -277,4 +281,46 @@ export interface AuditQueryParams {
   q?: string;
   outcome?: AuditOutcome | '';
   before?: number;
+}
+
+export type WorkerControlAction = 'drain' | 'undrain' | 'shutdown' | 'restart';
+
+export interface WorkerInventoryView {
+  id: string;
+  /** online | busy | degraded | offline */
+  status: string;
+  online: boolean;
+  hostname: string;
+  os: string;
+  arch: string;
+  version: string;
+  version_mismatch: boolean;
+  /** Effective tags (hello tags minus removed, plus extra). */
+  tags: string[];
+  hello_tags: string[];
+  extra_tags: string[];
+  removed_tags: string[];
+  notes: string;
+  last_peer: string;
+  first_seen: number;
+  last_seen: number;
+  offline_secs: number | null;
+  total_connected_secs: number;
+  last_disconnect_reason: string | null;
+  connected_secs: number | null;
+  rtt_ms: number | null;
+  active_tasks: number;
+  inflight: number;
+  draining: boolean;
+  control: boolean;
+  prompt: boolean;
+  permission: string | null;
+  cwd: string | null;
+  token_name: string | null;
+}
+
+export interface WorkersResponse {
+  server_version: string;
+  persistent: boolean;
+  workers: WorkerInventoryView[];
 }

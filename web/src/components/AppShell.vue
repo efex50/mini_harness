@@ -87,6 +87,30 @@ async function handleLogout(): Promise<void> {
         </RouterLink>
 
         <RouterLink
+          to="/workers"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="18" height="6" rx="1" />
+            <rect x="3" y="14" width="18" height="6" rx="1" />
+            <path d="M7 7h.01M7 17h.01" />
+          </svg>
+          <span class="nav-label">Workers</span>
+          <span class="nav-badges">
+            <span
+              v-if="(fleet.overview.workers_version_mismatch ?? 0) > 0"
+              class="nav-badge badge-amber"
+              title="Workers with a version mismatch"
+            >
+              {{ fleet.overview.workers_version_mismatch }}
+            </span>
+            <span class="nav-badge" title="Known workers">{{ fleet.overview.workers_known ?? 0 }}</span>
+          </span>
+        </RouterLink>
+
+        <RouterLink
           to="/tokens"
           class="nav-item"
           active-class="nav-item-active"

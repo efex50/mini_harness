@@ -94,6 +94,37 @@ export async function apiPost<T>(url: string, payload: unknown = {}): Promise<T>
   return body as T;
 }
 
+async function apiMutate<T>(method: 'PATCH' | 'DELETE', url: string, payload?: unknown): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (payload !== undefined) headers['Content-Type'] = 'application/json';
+  if (csrfToken) headers['X-MH-CSRF'] = csrfToken;
+
+  const resp = await fetch(url, {
+    method,
+    credentials: 'same-origin',
+    headers,
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+  });
+
+  if (resp.status === 401) {
+    onUnauthorized?.();
+  }
+
+  const body = await parseBody(resp);
+  if (!resp.ok) {
+    throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
+  }
+  return body as T;
+}
+
+export function apiPatch<T>(url: string, payload: unknown): Promise<T> {
+  return apiMutate<T>('PATCH', url, payload);
+}
+
+export function apiDelete<T>(url: string): Promise<T> {
+  return apiMutate<T>('DELETE', url);
+}
+
 export async function fetchAudit(params: AuditQueryParams = {}): Promise<AuditResponse> {
   const qs = new URLSearchParams();
   if (params.limit) qs.set('limit', String(params.limit));

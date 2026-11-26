@@ -1,6 +1,7 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
 import DashboardView from '@/views/DashboardView.vue';
 import ConnectionsView from '@/views/ConnectionsView.vue';
+import WorkersView from '@/views/WorkersView.vue';
 import TokensView from '@/views/TokensView.vue';
 import AuditView from '@/views/AuditView.vue';
 import AgentView from '@/views/AgentView.vue';
@@ -19,6 +20,12 @@ export const router = createRouter({
       name: 'connections',
       component: ConnectionsView,
       meta: { title: 'Connections' },
+    },
+    {
+      path: '/workers',
+      name: 'workers',
+      component: WorkersView,
+      meta: { title: 'Workers' },
     },
     {
       path: '/tokens',

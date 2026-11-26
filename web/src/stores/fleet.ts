@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { apiGet, apiPost } from '@/api/http';
+import { apiDelete, apiGet, apiPatch, apiPost } from '@/api/http';
 import type {
   ConnView,
   CreateTokenOptions,
@@ -9,6 +9,9 @@ import type {
   TokenActionResponse,
   TokenRole,
   TokenView,
+  WorkerControlAction,
+  WorkerInventoryView,
+  WorkersResponse,
 } from '@/types/api';
 import { useToastsStore } from './toasts';
 
@@ -24,6 +27,9 @@ export const useFleetStore = defineStore('fleet', () => {
   });
   const connections = ref<ConnView[]>([]);
   const tokens = ref<TokenView[]>([]);
+  const workers = ref<WorkerInventoryView[]>([]);
+  const serverVersion = ref('');
+  const inventoryPersistent = ref(true);
   const loading = ref(false);
   const error = ref('');
   const sseConnected = ref(false);
@@ -46,11 +52,23 @@ export const useFleetStore = defineStore('fleet', () => {
     tokens.value = res.tokens ?? [];
   }
 
+  async function refreshWorkers(): Promise<void> {
+    const res = await apiGet<WorkersResponse>('/api/workers');
+    workers.value = res.workers ?? [];
+    serverVersion.value = res.server_version ?? '';
+    inventoryPersistent.value = res.persistent ?? true;
+  }
+
   async function refreshAll(): Promise<void> {
     loading.value = true;
     error.value = '';
     try {
-      await Promise.all([refreshOverview(), refreshConnections(), refreshTokens()]);
+      await Promise.all([
+        refreshOverview(),
+        refreshConnections(),
+        refreshTokens(),
+        refreshWorkers(),
+      ]);
       lastUpdatedAt.value = Date.now();
     } catch (err) {
       error.value = err instanceof Error ? err.message : 'Failed to refresh fleet data';
@@ -126,6 +144,51 @@ export const useFleetStore = defineStore('fleet', () => {
     }
   }
 
+  async function controlWorker(id: string, action: WorkerControlAction): Promise<void> {
+    const toasts = useToastsStore();
+    try {
+      await apiPost(`/api/workers/${encodeURIComponent(id)}/control`, { action });
+      toasts.pushToast('Worker control', `${action} sent to ${id}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `${action} failed`;
+      toasts.pushToast(`Worker ${action} failed`, msg, 'error');
+      throw err;
+    } finally {
+      await refreshAll();
+    }
+  }
+
+  async function patchWorker(
+    id: string,
+    patch: { extra_tags?: string[]; removed_tags?: string[]; notes?: string }
+  ): Promise<void> {
+    const toasts = useToastsStore();
+    try {
+      await apiPatch(`/api/workers/${encodeURIComponent(id)}`, patch);
+      toasts.pushToast('Worker updated', id, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Update failed';
+      toasts.pushToast('Worker update failed', msg, 'error');
+      throw err;
+    } finally {
+      await refreshAll();
+    }
+  }
+
+  async function forgetWorker(id: string): Promise<void> {
+    const toasts = useToastsStore();
+    try {
+      await apiDelete(`/api/workers/${encodeURIComponent(id)}`);
+      toasts.pushToast('Worker forgotten', id, 'info');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Forget failed';
+      toasts.pushToast('Forget worker failed', msg, 'error');
+      throw err;
+    } finally {
+      await refreshAll();
+    }
+  }
+
   async function createToken(
     name: string,
     role: TokenRole,
@@ -170,6 +233,7 @@ export const useFleetStore = defineStore('fleet', () => {
     disconnectSse();
     connections.value = [];
     tokens.value = [];
+    workers.value = [];
     error.value = '';
     lastUpdatedAt.value = null;
     overview.value = {
@@ -187,6 +251,9 @@ export const useFleetStore = defineStore('fleet', () => {
     overview,
     connections,
     tokens,
+    workers,
+    serverVersion,
+    inventoryPersistent,
     loading,
     error,
     sseConnected,
@@ -194,6 +261,10 @@ export const useFleetStore = defineStore('fleet', () => {
     refreshOverview,
     refreshConnections,
     refreshTokens,
+    refreshWorkers,
+    controlWorker,
+    patchWorker,
+    forgetWorker,
     refreshAll,
     connectSse,
     disconnectSse,
