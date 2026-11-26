@@ -206,7 +206,10 @@ impl AcpSession {
         let timeout_dur = startup_timeout(&program);
         let init_res = match tokio::time::timeout(
             timeout_dur,
-            rpc.request("initialize", types::initialize_params()),
+            rpc.request(
+                "initialize",
+                types::initialize_params_for(config.allow_agent_tools),
+            ),
         )
         .await
         {
@@ -517,7 +520,10 @@ impl AcpSession {
         let tasks = spawn_dispatcher(Arc::clone(&handler), req_rx, notif_rx);
 
         let init_res = rpc
-            .request("initialize", types::initialize_params())
+            .request(
+                "initialize",
+                types::initialize_params_for(config.allow_agent_tools),
+            )
             .await
             .context("remote ACP initialize failed")?;
         let agent_name = init_res

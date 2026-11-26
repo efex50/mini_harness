@@ -69,6 +69,16 @@ pub enum HarnessEvent {
 /// Error text returned to the agent when plan mode refuses a modifying/executing action.
 pub const PLAN_MODE_DENIAL: &str = "Plan mode: modifications and command execution are disabled. Finish the plan and ask the user to switch modes (/mode auto-read|ask|auto-all) to execute it.";
 
+const STRICT_BLOCKED_CLIENT_METHODS: &[&str] = &[
+    "fs/read_text_file",
+    "fs/write_text_file",
+    "terminal/create",
+    "terminal/output",
+    "terminal/wait_for_exit",
+    "terminal/kill",
+    "terminal/release",
+];
+
 pub struct CallbackHandler {
     guard: WorkspaceGuard,
     terminals: Arc<TerminalManager>,
@@ -226,19 +236,45 @@ impl CallbackHandler {
         }
     }
 
-    async fn handle_request(&self, req: IncomingRequest) {
-        let result = match req.method.as_str() {
-            "session/request_permission" => self.handle_request_permission(&req.params).await,
-            "fs/read_text_file" => self.handle_fs_read(&req.params).await,
-            "fs/write_text_file" => self.handle_fs_write(&req.params).await,
-            "terminal/create" => self.handle_terminal_create(&req.params).await,
-            "terminal/output" => self.handle_terminal_output(&req.params).await,
-            "terminal/wait_for_exit" => self.handle_terminal_wait(&req.params).await,
-            "terminal/kill" => self.handle_terminal_kill(&req.params).await,
-            "terminal/release" => self.handle_terminal_release(&req.params).await,
-            "harness/tool_call" => self.handle_harness_tool_call(&req.params).await,
+    fn strict_block_client_method(&self, method: &str) -> Option<(i64, String)> {
+        if !self.allow_agent_tools && STRICT_BLOCKED_CLIENT_METHODS.contains(&method) {
+            self.emit(HarnessEvent::BlockedBuiltinTool {
+                title: method.to_string(),
+            });
+            return Some((
+                -32000,
+                format!(
+                    "{method} is disabled: built-in agent tools are blocked in strict mode (allow_agent_tools=false); use the mini-harness MCP tools (read/edit/shell/...) instead"
+                ),
+            ));
+        }
+        None
+    }
+
+    async fn dispatch_client_request(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, (i64, String)> {
+        if let Some(err) = self.strict_block_client_method(method) {
+            return Err(err);
+        }
+        match method {
+            "session/request_permission" => self.handle_request_permission(params).await,
+            "fs/read_text_file" => self.handle_fs_read(params).await,
+            "fs/write_text_file" => self.handle_fs_write(params).await,
+            "terminal/create" => self.handle_terminal_create(params).await,
+            "terminal/output" => self.handle_terminal_output(params).await,
+            "terminal/wait_for_exit" => self.handle_terminal_wait(params).await,
+            "terminal/kill" => self.handle_terminal_kill(params).await,
+            "terminal/release" => self.handle_terminal_release(params).await,
+            "harness/tool_call" => self.handle_harness_tool_call(params).await,
             other => Err((-32601, format!("method not found: {other}"))),
-        };
+        }
+    }
+
+    async fn handle_request(&self, req: IncomingRequest) {
+        let result = self.dispatch_client_request(&req.method, &req.params).await;
 
         match result {
             Ok(val) => {
@@ -1266,5 +1302,100 @@ mod tests {
         ));
         assert!(!is_fleet_call_read_only(&json!({ "action": "exec" })));
         assert!(!is_fleet_call_read_only(&json!({ "action": "prompt" })));
+    }
+
+    fn test_handler_with_tools(
+        dir: &std::path::Path,
+        allow_agent_tools: bool,
+    ) -> (CallbackHandler, mpsc::UnboundedReceiver<HarnessEvent>) {
+        let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::AutoAll)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            allow_agent_tools,
+            tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        );
+        (handler, rx)
+    }
+
+    #[tokio::test]
+    async fn strict_mode_blocks_fs_and_terminal_client_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.txt");
+        std::fs::write(&file_path, "secret content\n").unwrap();
+        let (handler, mut rx) = test_handler_with_tools(dir.path(), false);
+
+        let err = handler
+            .dispatch_client_request(
+                "fs/read_text_file",
+                &json!({ "path": file_path.to_string_lossy() }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, -32000);
+        assert!(err.1.contains("strict mode"), "unexpected error: {}", err.1);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            HarnessEvent::BlockedBuiltinTool { ref title } if title == "fs/read_text_file"
+        ));
+
+        let err = handler
+            .dispatch_client_request(
+                "terminal/create",
+                &json!({ "command": "echo", "args": ["hi"] }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, -32000);
+        assert!(err.1.contains("strict mode"), "unexpected error: {}", err.1);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            HarnessEvent::BlockedBuiltinTool { ref title } if title == "terminal/create"
+        ));
+
+        for method in [
+            "fs/write_text_file",
+            "terminal/output",
+            "terminal/wait_for_exit",
+            "terminal/kill",
+            "terminal/release",
+        ] {
+            let err = handler
+                .dispatch_client_request(method, &json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, -32000);
+            assert!(err.1.contains("strict mode"), "unexpected error: {}", err.1);
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                HarnessEvent::BlockedBuiltinTool { ref title } if title == method
+            ));
+        }
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn permissive_mode_allows_fs_read_text_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.txt");
+        std::fs::write(&file_path, "hello world\n").unwrap();
+        let (handler, mut rx) = test_handler_with_tools(dir.path(), true);
+
+        let res = handler
+            .dispatch_client_request(
+                "fs/read_text_file",
+                &json!({ "path": file_path.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["content"], "hello world\n");
+        assert!(rx.try_recv().is_err());
     }
 }

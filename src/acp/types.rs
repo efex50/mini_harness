@@ -450,21 +450,25 @@ pub fn is_harness_mcp_tool(title: &str, raw_input: &Value, meta: &Value) -> Opti
     None
 }
 
-pub fn initialize_params() -> Value {
+pub fn initialize_params_for(allow_agent_tools: bool) -> Value {
     json!({
         "protocolVersion": 1,
         "clientCapabilities": {
             "fs": {
-                "readTextFile": true,
-                "writeTextFile": true
+                "readTextFile": allow_agent_tools,
+                "writeTextFile": allow_agent_tools
             },
-            "terminal": true
+            "terminal": allow_agent_tools
         },
         "clientInfo": {
             "name": "mini_harness",
             "version": env!("CARGO_PKG_VERSION")
         }
     })
+}
+
+pub fn initialize_params() -> Value {
+    initialize_params_for(true)
 }
 
 pub fn new_session_params(cwd: &str, mcp_servers: Vec<Value>) -> Value {
@@ -1094,5 +1098,23 @@ mod tests {
         assert_eq!(state.reasoning_config_id, None);
         assert_eq!(state.current_reasoning, None);
         assert!(state.available_reasoning.is_empty());
+    }
+
+    #[test]
+    fn initialize_params_reflects_allow_agent_tools() {
+        let strict = initialize_params_for(false);
+        assert_eq!(strict["clientCapabilities"]["fs"]["readTextFile"], false);
+        assert_eq!(strict["clientCapabilities"]["fs"]["writeTextFile"], false);
+        assert_eq!(strict["clientCapabilities"]["terminal"], false);
+
+        let permissive = initialize_params_for(true);
+        assert_eq!(permissive["clientCapabilities"]["fs"]["readTextFile"], true);
+        assert_eq!(
+            permissive["clientCapabilities"]["fs"]["writeTextFile"],
+            true
+        );
+        assert_eq!(permissive["clientCapabilities"]["terminal"], true);
+
+        assert_eq!(initialize_params(), permissive);
     }
 }

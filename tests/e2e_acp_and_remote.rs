@@ -134,10 +134,11 @@ while True:
         next_req_id += 1
         assert mcp_perm_resp["result"]["outcome"]["optionId"] == "allow_once", f"mcp read not allowed: {mcp_perm_resp}"
 
-        # 3. Call native ACP fs/read_text_file callback (and verify traversal is rejected)
-        fs_ok = call_client(next_req_id, "fs/read_text_file", {"sessionId": session_id, "path": "client_only.txt"})
+        # 3. Native ACP fs/read_text_file callback must be blocked in strict mode (C3),
+        #    and path traversal must fail as well.
+        fs_strict = call_client(next_req_id, "fs/read_text_file", {"sessionId": session_id, "path": "client_only.txt"})
         next_req_id += 1
-        assert "secret-client-data" in fs_ok["result"]["content"], f"bad fs read: {fs_ok}"
+        assert "error" in fs_strict and "strict mode" in fs_strict["error"]["message"], f"fs read not blocked in strict mode: {fs_strict}"
 
         fs_bad = call_client(next_req_id, "fs/read_text_file", {"sessionId": session_id, "path": "../../etc/passwd"})
         next_req_id += 1
