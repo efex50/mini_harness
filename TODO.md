@@ -1,5 +1,16 @@
 # TODO & Tasarım Notları
 
+## Durum (2026-11-27)
+
+Son TODO güncellemesinden beri tamamlanan, ancak TODO maddesi olmayan işler:
+
+- Plan izin modu (`/mode plan`, `--permission plan`, TUI'de Shift+Tab ile mod döngüsü).
+- `mcp-serve --tools` filtresi (MCP olarak `subagent,fleet` ile kurulu).
+- Ctl token kapsamında `fleet/tool` → `shell` için `exec` zorunluluğu ve tool allowlist.
+- Audit log: IPv6 /64 ve global bütçeli ret birleştirme.
+
+---
+
 ## TUI & REPL: `/model` ve `/reason` Birleştirme / Kaldırma
 
 - TUI ve REPL tarafında `/model` ve `/reason` komutları birleştirilecek **veya** TUI'deki `Ctrl+P` model + reasoning seçicisi (sağ/sol yön tuşlarıyla reasoning seçimi) tek standart akış haline getirilip `/model` ve `/reason` komutları kaldırılacak.
@@ -64,10 +75,10 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 > Mevcut durum (koddan): token rolleri `worker/client/ctl` + `active/frozen/revoked` + `last_used`; `Selector` (`all`, `tag:x`, `id`, virgülle birleşim); `fleet/{list,exec,tool,prompt,cancel}`; heartbeat + RTT; worker'da reconnect backoff ve sinyalle drain; admin login rate limit (5/60 sn). Bağlantı olayları (`ConnEvent`) yalnızca bellekte broadcast.
 
 ### P0 — Uzaktan shell açılmadan önce şart
-- [ ] **F1 — Kalıcı audit log.** Kim (token id/adı, peer IP), hangi worker'da, ne yaptı (exec komutu, tool çağrısı, prompt, shell aç/kapa, token oluştur/dondur/iptal) → append-only JSONL (`~/.mini_harness/audit.jsonl`, rotate). Şu an `ConnEvent` sadece RAM'de ve sadece bağlan/kop/token değişimi var. Admin TUI/Web'de filtreli "Audit" sekmesi.
+- [x] **F1 — Kalıcı audit log.** Kim (token id/adı, peer IP), hangi worker'da, ne yaptı (exec komutu, tool çağrısı, prompt, shell aç/kapa, token oluştur/dondur/iptal) → append-only JSONL (`~/.mini_harness/audit.jsonl`, rotate). Şu an `ConnEvent` sadece RAM'de ve sadece bağlan/kop/token değişimi var. Admin TUI/Web'de filtreli "Audit" sekmesi. — ✅ tamamlandı (2026-11-27)
 - [ ] **F2 — Shell oturum kaydı.** PTY oturumlarını asciinema v2 (`.cast`) formatında, opsiyonel olarak kaydetmek (worker veya server tarafında; politika ile zorunlu yapılabilmeli). Web'de oynatıcı, TUI'de `admin replay <id>`.
-- [ ] **F3 — Admin rolleri (RBAC).** Şu an admin tek seviye. En az `viewer` (liste/izleme), `operator` (prompt/exec/tool), `admin` (shell, token yönetimi) ayrımı. Token'a ve web oturumuna rol bağlanmalı.
-- [ ] **F4 — Token kapsamı ve süresi.** `TokenRecord`'da `expires_at` yok; ayrıca token'ı belirli worker id/tag'lere ve yeteneklere (`exec`, `shell`, `prompt`) kısıtlama yok. Eklenmeli + süresi dolan token'lar için otomatik `revoked` ve UI uyarısı.
+- [x] **F3 — Admin rolleri (RBAC).** Şu an admin tek seviye. En az `viewer` (liste/izleme), `operator` (prompt/exec/tool), `admin` (shell, token yönetimi) ayrımı. Token'a ve web oturumuna rol bağlanmalı. — ✅ tamamlandı (2026-11-27)
+- [x] **F4 — Token kapsamı ve süresi.** `TokenRecord`'da `expires_at` yok; ayrıca token'ı belirli worker id/tag'lere ve yeteneklere (`exec`, `shell`, `prompt`) kısıtlama yok. Eklenmeli + süresi dolan token'lar için otomatik `revoked` ve UI uyarısı. — ✅ tamamlandı (2026-11-27)
 - [ ] **F5 — Hassas işlemde yeniden doğrulama.** Shell açma, `--allow-outside-workspace` worker'da exec, token oluşturma gibi işlemlerde web'de parola/TOTP ile step-up onayı (opsiyonel 2FA).
 
 ### P1 — Fleet yönetimi
@@ -94,3 +105,25 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 - [ ] **F22 — Kullanım/maliyet takibi.** Worker ve token bazında prompt token kullanımı (TODO **C1**'e bağlı), dashboard'da toplamlar.
 - [ ] **F23 — Komut paleti ve arama.** Admin TUI ve Web'de `Ctrl+K` palet: worker/tag/task/token arama, sık işlemlere hızlı erişim.
 - [ ] **F24 — Server state kalıcılığı / yeniden başlatma.** Sunucu restart olduğunda devam eden task'ların durumu kayboluyor; en azından "server restart nedeniyle iptal edildi" olarak görev geçmişine (F12) yazılmalı, worker'lar yeniden bağlanınca yarım kalan task'ları raporlamalı.
+
+---
+
+## Yeni Subagent Mimarisi — Rol Tabanlı Ajanlar (2026-11-27)
+
+> Amaç: `subagent` tool'unda ham `backend` + `model` + `reasoning` seçmek yerine, ajanın görevin türüne göre **rol** seçmesi. Her rol, her backend için önceden tanımlı model + reasoning eşlemesine çözülür. Mevcut model id'leri: `src/backends/gemini.rs` (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-3.8-flash`, …) ve `src/backends/claude.rs` (`opus`, `sonnet`, `haiku`, …).
+
+- [ ] **S1 — Rol kataloğu.** Yeni `agent` (veya `role`) parametresi: `coder`, `designer`, `fast` (eski adıyla fast-task), `custom`. Varsayılan eşleme (settings ile override edilebilir):
+
+  | Rol | agy / gemini | claude |
+  |---|---|---|
+  | `coder` | `gemini-4-hydrogen` / `high` | `sonnet` (Sonnet 5.5) / `high` |
+  | `designer` | `gemini-4-neon` / `high` | `opus` / `high` |
+  | `fast` | `gemini-3.8-flash` / `high` (veya `medium`) | `haiku` / `high` (veya `medium`) |
+  | `custom` | ajan seçer | ajan seçer |
+
+- [ ] **S2 — Backend seçimi.** Rol + `backend` (`agy` | `claude`) birlikte verilir (`coder/claude`, `fast/agy` gibi kısa yazım da kabul edilsin). Backend verilmezse settings'teki varsayılan backend kullanılır; seçilen backend kurulu değilse diğerine düşülür ve sonuçta hangi backend/model'in kullanıldığı açıkça raporlanır.
+- [ ] **S3 — `custom` ajan.** Ajan herhangi bir uygun backend'den herhangi bir modeli ve reasoning seviyesini kendisi seçer (bugünkü serbest `backend`/`model`/`reasoning` davranışı). Geçersiz model/reasoning hata verir; seçim gerekçesi (kısa) sonuç kaydına yazılır.
+- [ ] **S4 — Ayarlar.** `settings` içinde rol → (backend → model, reasoning) tablosu; `/settings` ve TUI'den görüntüleme/düzenleme. Reasoning için `medium`/`high` gibi rol başına varsayılan seviye.
+- [ ] **S5 — Tool şeması ve dokümantasyon.** `subagent` tool açıklaması rolleri ve ne zaman hangisinin kullanılacağını anlatsın (coder: kod yazma/düzeltme; designer: mimari, UI/UX, tasarım kararları; fast: kısa arama, özetleme, mekanik işler; custom: özel ihtiyaç). Açıklama metni sabit kalsın (prompt cache dostu, bkz. C1/C2).
+- [ ] **S6 — Geriye uyumluluk.** Rol verilmeden `backend`/`model`/`reasoning` ile yapılan eski çağrılar `custom` gibi çalışmaya devam etsin. Fleet `prompt` ve advisor politikası da rol kabul etsin.
+- [ ] **S7 — Görünürlük ve test.** TUI/REPL'de subagent listesinde rol etiketi (`coder/claude:sonnet-high` gibi); history kaydında rol alanı; rol → model çözümleme ve fallback için birim testleri.
