@@ -702,8 +702,12 @@ enum ToolSubcommand {
     },
     /// Run a one-shot subagent
     Subagent {
-        #[arg(long, default_value = "gemini")]
-        backend: String,
+        /// Backend (default `gemini`, or the role's default backend when --role is given)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Role: coder | designer | fast | custom (also `role/backend`, e.g. coder/claude)
+        #[arg(long)]
+        role: Option<String>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long, alias = "effort")]
@@ -744,6 +748,13 @@ enum ToolSubcommand {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let result = real_main().await;
+    // Subagent ACP processes parked in the idle pool must not outlive the harness.
+    mini_harness::tools::subagent_pool::shutdown_session_pool().await;
+    result
+}
+
+async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -1022,6 +1033,7 @@ async fn main() -> anyhow::Result<()> {
             };
             let code = run_worker(cfg).await?;
             if code != 0 {
+                mini_harness::tools::subagent_pool::shutdown_session_pool().await;
                 std::process::exit(code);
             }
             Ok(())
@@ -1030,6 +1042,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Fleet(fleet_cli)) => {
             let code = run_fleet_command(fleet_cli).await;
             if code != 0 {
+                mini_harness::tools::subagent_pool::shutdown_session_pool().await;
                 std::process::exit(code);
             }
             Ok(())
@@ -1369,6 +1382,7 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
         }
         ToolSubcommand::Subagent {
             backend,
+            role,
             model,
             reasoning,
             permission,
@@ -1385,7 +1399,8 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
             run_subagent(
                 &guard,
                 SubagentArgs {
-                    backend: Some(backend),
+                    backend: backend.or_else(|| role.is_none().then(|| "gemini".to_string())),
+                    role,
                     prompt: prompt.join(" "),
                     model,
                     reasoning,
@@ -1403,6 +1418,7 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
                     advisor: advisor.then_some(true),
                     advisor_backend,
                     advisor_model,
+                    advisor_role: None,
                     advisor_max_calls: None,
                 },
             )
@@ -1675,6 +1691,9 @@ fn run_settings_command(action: Option<SettingsSubcommand>) -> anyhow::Result<()
                 "  advisor_model: {}",
                 format_advisor_model_setting(&settings)
             );
+            for line in mini_harness::settings::format_subagent_settings(&settings) {
+                println!("  {line}");
+            }
             if let Some(backend) = settings.default_backend.as_deref() {
                 println!("  default_backend: {backend}");
             }

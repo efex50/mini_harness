@@ -213,6 +213,7 @@ pub async fn compact_active_session(
         worker: Option<String>,
         task_summary: String,
         status: String,
+        role: Option<String>,
     }
 
     let mut turns: Vec<(String, String)> = Vec::new();
@@ -231,6 +232,7 @@ pub async fn compact_active_session(
                 worker,
                 task_summary,
                 status,
+                role,
                 ..
             } => {
                 if let Some(existing) = subagents.iter_mut().find(|s| s.session_id == session_id) {
@@ -239,6 +241,7 @@ pub async fn compact_active_session(
                     existing.worker = worker;
                     existing.task_summary = task_summary;
                     existing.status = status;
+                    existing.role = role;
                 } else {
                     subagents.push(CompactedSubagent {
                         session_id,
@@ -247,6 +250,7 @@ pub async fn compact_active_session(
                         worker,
                         task_summary,
                         status,
+                        role,
                     });
                 }
             }
@@ -394,7 +398,7 @@ pub async fn compact_active_session(
         ))
         .await;
     for sub in &subagents {
-        let _ = new_session.history_store().append_subagent(
+        let _ = new_session.history_store().append_subagent_with_role(
             new_session.session_id(),
             &sub.session_id,
             &sub.backend,
@@ -402,6 +406,7 @@ pub async fn compact_active_session(
             sub.worker.as_deref(),
             &sub.task_summary,
             &sub.status,
+            sub.role.as_deref(),
         );
     }
 

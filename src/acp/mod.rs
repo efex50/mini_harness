@@ -80,6 +80,7 @@ pub struct AcpSession {
     remote_workspace: Option<String>,
     events: mpsc::UnboundedSender<HarnessEvent>,
     was_plan: AtomicBool,
+    advisor_runtime: Option<Arc<crate::tools::AdvisorRuntime>>,
     modes: std::sync::Mutex<SessionModes>,
     mode_before_plan: std::sync::Mutex<Option<String>>,
 }
@@ -328,6 +329,7 @@ impl AcpSession {
             remote_workspace: None,
             events: events.clone(),
             was_plan: AtomicBool::new(false),
+            advisor_runtime: handler.advisor_runtime(),
             modes: std::sync::Mutex::new(types::parse_session_modes(&opened.sess_res)),
             mode_before_plan: std::sync::Mutex::new(None),
         };
@@ -578,6 +580,7 @@ impl AcpSession {
             remote_workspace: Some(client_cwd),
             events: events.clone(),
             was_plan: AtomicBool::new(false),
+            advisor_runtime: handler.advisor_runtime(),
             modes: std::sync::Mutex::new(types::parse_session_modes(&opened.sess_res)),
             mode_before_plan: std::sync::Mutex::new(None),
         };
@@ -916,7 +919,15 @@ impl AcpSession {
             .await
     }
 
+    /// Explicitly closes the advisor ACP session opened for this session's run, if any.
+    pub async fn shutdown_advisor(&self) {
+        if let Some(rt) = &self.advisor_runtime {
+            rt.shutdown().await;
+        }
+    }
+
     pub async fn shutdown(&mut self) {
+        self.shutdown_advisor().await;
         for task in self.tasks.drain(..) {
             task.abort();
         }

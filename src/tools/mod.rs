@@ -3,9 +3,11 @@ pub mod fleet;
 pub mod ignore;
 pub mod ls;
 pub mod read;
+pub mod roles;
 pub mod search;
 pub mod shell;
 pub mod subagent;
+pub mod subagent_pool;
 
 pub use subagent::{AdvisorRuntime, RemoteSubagentTarget};
 
@@ -441,7 +443,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "subagent",
-            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session.",
+            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -452,6 +454,10 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     "job_id": {
                         "type": "string",
                         "description": "Background subagent job ID for 'status', 'wait', or 'cancel' actions."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Subagent role, resolved to a backend-specific model and reasoning level from settings. 'coder': write or fix code. 'designer': architecture, UI/UX and design decisions. 'fast': quick searches, summaries, mechanical edits. 'custom' (default when role is omitted): special needs, you choose backend/model/reasoning freely. Short form 'role/backend' (e.g. 'coder/claude', 'fast/agy') is accepted. With a role, 'backend' is optional (settings default, falls back to the other backend if not installed; the result states the role, backend, model and reasoning actually used), and an explicit 'model' or 'reasoning' overrides that role's default. Unknown roles fail with an error."
                     },
                     "backend": {
                         "type": "string",
@@ -480,8 +486,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1000,
-                        "maximum": 600000,
-                        "description": "Timeout in milliseconds (1000..=600000, default 120000)."
+                        "description": "Timeout in milliseconds (minimum 1000). Default 120000 for foreground runs; background runs have no timeout unless this is set. The upper bound is configurable (settings subagent_max_timeout_ms, default 3600000)."
                     },
                     "allow_agent_tools": {
                         "type": "boolean",
@@ -518,6 +523,10 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     "advisor_model": {
                         "type": "string",
                         "description": "Optional model override for the subagent's advisor (e.g. 'opus', 'gemini-4-neon')."
+                    },
+                    "advisor_role": {
+                        "type": "string",
+                        "description": "Optional role ('coder', 'designer', 'fast') to pick the advisor's backend, model and reasoning from the role table."
                     },
                     "advisor_max_calls": {
                         "type": "integer",
@@ -601,6 +610,14 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     "advisor_model": {
                         "type": "string",
                         "description": "Optional model override for the remote prompt's advisor."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional role for action='prompt': 'coder', 'designer', 'fast' or 'custom' (also 'role/backend', e.g. 'coder/claude'). Resolved locally to backend/model/reasoning from settings; explicit model/reasoning override the role defaults."
+                    },
+                    "advisor_role": {
+                        "type": "string",
+                        "description": "Optional role ('coder', 'designer', 'fast') selecting the remote prompt's advisor backend/model/reasoning."
                     },
                     "advisor_max_calls": {
                         "type": "integer",
@@ -861,6 +878,21 @@ mod tests {
         let resume_desc = sub_props["resume_session"]["description"].as_str().unwrap();
         assert!(resume_desc.contains("unknown resume_session"));
         assert!(sub_props.contains_key("worker"));
+        let role_desc = sub_props["role"]["description"].as_str().unwrap();
+        for needle in [
+            "'coder'",
+            "'designer'",
+            "'fast'",
+            "'custom'",
+            "role/backend",
+            "overrides",
+        ] {
+            assert!(
+                role_desc.contains(needle),
+                "role description lacks {needle}"
+            );
+        }
+        assert!(sub_props["timeout_ms"].get("maximum").is_none());
 
         let fleet_props =
             schemas.iter().find(|s| s["name"] == "fleet").unwrap()["inputSchema"]["properties"]

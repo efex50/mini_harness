@@ -44,7 +44,7 @@ use crate::ui::THINKING_EMOJIS;
 
 const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const REPL_HISTORY_LIMIT: usize = 1000;
-const SUBAGENT_USAGE: &str = "Usage: /subagent <backend> [--model <id>|--model=<id>] <prompt...>";
+const SUBAGENT_USAGE: &str = "Usage: /subagent <backend|role[/backend]> [--model <id>|--model=<id>] <prompt...> (roles: coder, designer, fast, custom)";
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -722,6 +722,11 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
             ("/session", "List, start, or resume sessions", true),
             ("/compact", "Compact conversation into a new session", false),
             ("/settings", "Show or update harness settings", true),
+            (
+                "/role",
+                "Set subagent role model: /role <role> <backend> <model> [reasoning]",
+                true,
+            ),
             ("/subagent", "Run a one-shot subagent", true),
             ("/workers", "List connected fleet workers", true),
             (
@@ -2174,6 +2179,9 @@ async fn handle_slash_command(
         "/settings" | "/config" => {
             handle_settings_command(rest, out_pal, err_pal);
         }
+        "/role" => {
+            handle_settings_command(&format!("role {rest}"), out_pal, err_pal);
+        }
         "/mode" => match parse_permission_mode_arg(rest) {
             Some(new_mode) => {
                 *session.permission_mode().write().await = new_mode;
@@ -2679,6 +2687,10 @@ async fn handle_compact_command(
     }
 }
 
+fn mini_harness_settings_subagent_lines(settings: &HarnessSettings) -> Vec<String> {
+    crate::settings::format_subagent_settings(settings)
+}
+
 fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
     let trimmed = rest.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("show") {
@@ -2701,7 +2713,15 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
             "  advisor_model:     {}",
             format_advisor_model_setting(&settings)
         );
+        for line in mini_harness_settings_subagent_lines(&settings) {
+            println!("  {line}");
+        }
         println!("  file:              {}", path.display());
+        println!(
+            "{}Hint: /role <role> <backend> <model> [reasoning]  |  /settings subagent <key> <value>{}",
+            out_pal.dim(),
+            out_pal.reset()
+        );
         println!(
             "{}Hint: /settings compact-model <spec>  |  /settings compact-reasoning <level>  |  /settings advisor-model <spec>  |  /settings reset{}",
             out_pal.dim(),
@@ -2801,6 +2821,25 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
         return;
     }
 
+    if subcmd.eq_ignore_ascii_case("role") || subcmd.eq_ignore_ascii_case("subagent") {
+        let mut settings = load_settings();
+        let applied = if subcmd.eq_ignore_ascii_case("role") {
+            crate::settings::apply_role_command(&mut settings, arg)
+        } else {
+            crate::settings::apply_subagent_setting(&mut settings, arg)
+        };
+        match applied.and_then(|msg| save_settings(&settings).map(|p| (msg, p))) {
+            Ok((msg, path)) => println!(
+                "{}[settings] {msg} (saved to {}){}",
+                out_pal.green(),
+                path.display(),
+                out_pal.reset()
+            ),
+            Err(err) => eprintln!("{}✗ [settings] {err:#}{}", err_pal.red(), err_pal.reset()),
+        }
+        return;
+    }
+
     if subcmd.eq_ignore_ascii_case("reset") && arg.is_empty() {
         let settings = HarnessSettings::default();
         match save_settings(&settings) {
@@ -2820,7 +2859,7 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
     }
 
     println!(
-        "{}Usage: /settings [show | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | reset]{}",
+        "{}Usage: /settings [show | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | reset]{}",
         out_pal.yellow(),
         out_pal.reset()
     );
@@ -4647,5 +4686,25 @@ mod tests {
         assert!(ed.backspace());
         assert_eq!(ed.buf, "!");
         assert_eq!(ed.cursor, 0);
+    }
+
+    #[test]
+    fn parse_subagent_args_accepts_role_spec_in_backend_slot() {
+        let args = parse_subagent_args("coder/claude fix the bug").unwrap();
+        assert_eq!(args.backend.as_deref(), Some("coder/claude"));
+        let sel = crate::tools::roles::resolve_role(
+            args.role.as_deref(),
+            args.backend.as_deref(),
+            None,
+            None,
+            false,
+            &HarnessSettings::default(),
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(
+            (sel.role.as_str(), sel.model.as_deref()),
+            ("coder", Some("sonnet"))
+        );
     }
 }

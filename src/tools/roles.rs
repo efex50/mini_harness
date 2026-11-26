@@ -1,0 +1,387 @@
+//! Role-based subagent selection: `role` (+ optional backend) -> backend/model/reasoning.
+//!
+//! Roles: `coder`, `designer`, `fast` resolve through the role table in settings
+//! (built-in defaults in [`crate::settings::default_role_model`]); `custom` (and any call
+//! without a role) keeps the free `backend`/`model`/`reasoning` behaviour.
+
+use anyhow::{anyhow, bail};
+
+use crate::config::{BackendPreset, parse_backend_name, resolve_backend_command};
+use crate::settings::{HarnessSettings, ROLE_BACKENDS, SUBAGENT_ROLES};
+
+pub const ROLE_CUSTOM: &str = "custom";
+
+/// Outcome of role resolution; what the subagent will actually run with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSelection {
+    /// `coder` | `designer` | `fast` | `custom`.
+    pub role: String,
+    /// Backend name to launch (`agy` / `claude` for non-custom roles; the raw request for custom).
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    /// Human-readable remark (fallback / ignored override), reported in the result.
+    pub note: Option<String>,
+}
+
+fn is_role_name(s: &str) -> bool {
+    SUBAGENT_ROLES.contains(&s)
+}
+
+fn primary_backend_id(raw: &str) -> anyhow::Result<&'static str> {
+    match parse_backend_name(raw)? {
+        BackendPreset::Agy | BackendPreset::Gemini => Ok("agy"),
+        BackendPreset::Claude | BackendPreset::ClaudeAdapter => Ok("claude"),
+        BackendPreset::Custom => bail!(
+            "role-based subagents need backend 'agy' or 'claude' (use role=custom with cmd for custom commands)"
+        ),
+    }
+}
+
+/// True when the primary backend's launch command is available on this machine.
+pub fn backend_command_installed(id: &str) -> bool {
+    let Ok(preset) = parse_backend_name(id) else {
+        return false;
+    };
+    match resolve_backend_command(preset, None) {
+        Ok((prog, _)) => super::subagent::is_program_installed(&prog),
+        Err(_) => false,
+    }
+}
+
+/// Splits `role/backend` short form. A spec without `/` is returned as the role only.
+pub fn split_role_spec(spec: &str) -> (String, Option<String>) {
+    let t = spec.trim().to_ascii_lowercase();
+    match t.split_once('/') {
+        Some((r, b)) => (
+            r.trim().to_string(),
+            Some(b.trim().to_string()).filter(|b| !b.is_empty()),
+        ),
+        None => (t, None),
+    }
+}
+
+/// Resolves the effective role, backend, model and reasoning.
+///
+/// * `role` absent -> `custom` (backward compatible), unless `backend` holds a role spec such as
+///   `coder/claude` (convenient for `/subagent coder/claude ...`).
+/// * Explicit `model` / `reasoning` with a non-custom role override that role's defaults.
+/// * If the chosen backend is not installed (`installed` callback), the other primary backend
+///   is used and the result says so; an explicit model override is then dropped because model
+///   ids are backend-specific.
+pub fn resolve_role(
+    role: Option<&str>,
+    backend: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    has_cmd: bool,
+    settings: &HarnessSettings,
+    installed: &dyn Fn(&str) -> bool,
+) -> anyhow::Result<RoleSelection> {
+    let clean = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let mut backend = clean(backend);
+    let model = clean(model);
+    let reasoning = clean(reasoning);
+
+    let mut role_name = clean(role).map(|r| r.to_ascii_lowercase());
+    let mut spec_backend: Option<String> = None;
+    if let Some(r) = role_name.take() {
+        let (name, b) = split_role_spec(&r);
+        role_name = Some(name);
+        spec_backend = b;
+    } else if let Some(b) = backend.clone() {
+        // `backend: "coder/claude"` / `backend: "fast"` convenience form.
+        let (name, sb) = split_role_spec(&b);
+        if is_role_name(&name) && name != ROLE_CUSTOM {
+            role_name = Some(name);
+            spec_backend = sb;
+            backend = None;
+        }
+    }
+
+    let role_name = role_name.unwrap_or_else(|| ROLE_CUSTOM.to_string());
+    if !is_role_name(&role_name) {
+        bail!(
+            "unknown subagent role `{role_name}` (expected one of: {})",
+            SUBAGENT_ROLES.join(", ")
+        );
+    }
+
+    if let (Some(a), Some(b)) = (&spec_backend, &backend)
+        && a != b
+    {
+        bail!("conflicting backends: role spec says `{a}` but backend is `{b}`");
+    }
+    let requested_backend = spec_backend.or(backend);
+
+    if role_name == ROLE_CUSTOM {
+        return Ok(RoleSelection {
+            role: role_name,
+            backend: requested_backend,
+            model,
+            reasoning,
+            note: None,
+        });
+    }
+    if has_cmd {
+        bail!("`cmd` can only be used with role=custom (or no role)");
+    }
+
+    let chosen = match requested_backend.as_deref() {
+        Some(b) => primary_backend_id(b)?,
+        None => match settings.subagent_default_backend.as_deref() {
+            Some(b) if !b.trim().is_empty() => primary_backend_id(b)?,
+            _ => "agy",
+        },
+    };
+    let other = ROLE_BACKENDS
+        .iter()
+        .copied()
+        .find(|b| *b != chosen)
+        .ok_or_else(|| anyhow!("no alternate backend"))?;
+
+    let mut note = None;
+    let (final_backend, model_override, reasoning_override) =
+        if !installed(chosen) && installed(other) {
+            let mut n = format!("backend `{chosen}` is not installed; fell back to `{other}`");
+            if model.is_some() {
+                n.push_str(" (explicit model override ignored: model ids are backend-specific)");
+            }
+            note = Some(n);
+            (other, None, reasoning.clone())
+        } else {
+            (chosen, model.clone(), reasoning.clone())
+        };
+
+    let defaults = settings
+        .role_model(&role_name, final_backend)
+        .ok_or_else(|| {
+            anyhow!("no model configured for role `{role_name}` on `{final_backend}`")
+        })?;
+    Ok(RoleSelection {
+        role: role_name,
+        backend: Some(final_backend.to_string()),
+        model: model_override.or(Some(defaults.model)),
+        reasoning: reasoning_override.or(defaults.reasoning),
+        note,
+    })
+}
+
+/// Compact label such as `coder/claude:sonnet-high`.
+pub fn role_label(
+    role: &str,
+    backend: &str,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+) -> String {
+    let model = model
+        .filter(|m| !m.is_empty() && *m != "default")
+        .unwrap_or("default");
+    match reasoning.filter(|r| !r.is_empty() && *r != "default") {
+        Some(r) => format!("{role}/{backend}:{model}-{r}"),
+        None => format!("{role}/{backend}:{model}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(_: &str) -> bool {
+        true
+    }
+
+    fn res(
+        role: Option<&str>,
+        backend: Option<&str>,
+        model: Option<&str>,
+        inst: &dyn Fn(&str) -> bool,
+    ) -> anyhow::Result<RoleSelection> {
+        resolve_role(
+            role,
+            backend,
+            model,
+            None,
+            false,
+            &HarnessSettings::default(),
+            inst,
+        )
+    }
+
+    #[test]
+    fn default_table_resolution() {
+        let cases = [
+            ("coder", "agy", "gemini-4-hydrogen", "high"),
+            ("coder", "claude", "sonnet", "high"),
+            ("designer", "agy", "gemini-4-neon", "high"),
+            ("designer", "claude", "opus", "high"),
+            ("fast", "agy", "gemini-3.8-flash", "medium"),
+            ("fast", "claude", "haiku", "medium"),
+        ];
+        for (role, be, model, reasoning) in cases {
+            let s = res(Some(role), Some(be), None, &all).unwrap();
+            assert_eq!(s.backend.as_deref(), Some(be));
+            assert_eq!(s.model.as_deref(), Some(model));
+            assert_eq!(s.reasoning.as_deref(), Some(reasoning));
+            assert_eq!(s.note, None);
+        }
+    }
+
+    #[test]
+    fn default_backend_is_agy_and_settings_override() {
+        let s = res(Some("coder"), None, None, &all).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("agy"));
+        let settings = HarnessSettings {
+            subagent_default_backend: Some("claude".into()),
+            ..Default::default()
+        };
+        let s = resolve_role(Some("coder"), None, None, None, false, &settings, &all).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("claude"));
+        assert_eq!(s.model.as_deref(), Some("sonnet"));
+    }
+
+    #[test]
+    fn short_form_parsing() {
+        let s = res(Some("coder/claude"), None, None, &all).unwrap();
+        assert_eq!(
+            (s.role.as_str(), s.backend.as_deref()),
+            ("coder", Some("claude"))
+        );
+        let s = res(Some("Fast/AGY"), None, None, &all).unwrap();
+        assert_eq!(
+            (s.role.as_str(), s.backend.as_deref()),
+            ("fast", Some("agy"))
+        );
+        // via the backend field
+        let s = res(None, Some("designer/claude"), None, &all).unwrap();
+        assert_eq!(
+            (s.role.as_str(), s.model.as_deref()),
+            ("designer", Some("opus"))
+        );
+        // separate backend param
+        let s = res(Some("fast"), Some("gemini"), None, &all).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("agy"));
+        assert!(res(Some("coder/claude"), Some("agy"), None, &all).is_err());
+        assert_eq!(
+            split_role_spec("coder/claude"),
+            ("coder".into(), Some("claude".into()))
+        );
+    }
+
+    #[test]
+    fn explicit_model_overrides_role_defaults() {
+        let s = resolve_role(
+            Some("coder"),
+            Some("claude"),
+            Some("opus"),
+            Some("low"),
+            false,
+            &HarnessSettings::default(),
+            &all,
+        )
+        .unwrap();
+        assert_eq!(s.model.as_deref(), Some("opus"));
+        assert_eq!(s.reasoning.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn settings_table_overrides_defaults() {
+        let mut settings = HarnessSettings::default();
+        crate::settings::apply_role_command(&mut settings, "coder claude opus max").unwrap();
+        let s = resolve_role(
+            Some("coder"),
+            Some("claude"),
+            None,
+            None,
+            false,
+            &settings,
+            &all,
+        )
+        .unwrap();
+        assert_eq!(
+            (s.model.as_deref(), s.reasoning.as_deref()),
+            (Some("opus"), Some("max"))
+        );
+        crate::settings::apply_role_command(&mut settings, "coder claude default").unwrap();
+        assert_eq!(settings, HarnessSettings::default());
+    }
+
+    #[test]
+    fn fallback_when_backend_missing() {
+        let only_claude = |b: &str| b == "claude";
+        let s = res(Some("coder"), None, None, &only_claude).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("claude"));
+        assert_eq!(s.model.as_deref(), Some("sonnet"));
+        assert!(s.note.unwrap().contains("fell back to `claude`"));
+        // explicit model is dropped on fallback
+        let s = res(
+            Some("coder"),
+            Some("agy"),
+            Some("gemini-4-neon"),
+            &only_claude,
+        )
+        .unwrap();
+        assert_eq!(s.model.as_deref(), Some("sonnet"));
+        assert!(s.note.unwrap().contains("ignored"));
+        // neither installed -> keep the choice (launch will report the failure)
+        let none = |_: &str| false;
+        let s = res(Some("fast"), None, None, &none).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("agy"));
+        assert!(s.note.is_none());
+    }
+
+    #[test]
+    fn custom_and_backward_compat() {
+        let s = res(None, Some("claude"), Some("haiku"), &all).unwrap();
+        assert_eq!(s.role, "custom");
+        assert_eq!(s.backend.as_deref(), Some("claude"));
+        assert_eq!(s.model.as_deref(), Some("haiku"));
+        assert_eq!(s.reasoning, None);
+        let s = res(Some("custom"), None, None, &all).unwrap();
+        assert_eq!(
+            (s.role.as_str(), s.backend, s.model),
+            ("custom".to_string().as_str(), None, None)
+        );
+        // custom never falls back
+        let s = res(None, Some("agy"), None, &|_| false).unwrap();
+        assert!(s.note.is_none());
+        // cmd with a non-custom role is rejected
+        assert!(
+            resolve_role(
+                Some("coder"),
+                None,
+                None,
+                None,
+                true,
+                &HarnessSettings::default(),
+                &all
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unknown_role_errors_clearly() {
+        let err = res(Some("wizard"), None, None, &all)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown subagent role `wizard`"), "{err}");
+        assert!(err.contains("coder"));
+    }
+
+    #[test]
+    fn label_format() {
+        assert_eq!(
+            role_label("coder", "claude", Some("sonnet"), Some("high")),
+            "coder/claude:sonnet-high"
+        );
+        assert_eq!(
+            role_label("custom", "agy", None, None),
+            "custom/agy:default"
+        );
+    }
+}

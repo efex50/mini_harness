@@ -18,6 +18,9 @@ pub struct FleetToolArgs {
     pub tool_args: Option<Value>,
     pub prompt: Option<String>,
     pub backend: Option<String>,
+    /// Optional role (`coder`/`designer`/`fast`/`custom`, or `role/backend`) for action='prompt'.
+    #[serde(default)]
+    pub role: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub cwd: Option<String>,
@@ -30,6 +33,8 @@ pub struct FleetToolArgs {
     pub advisor_backend: Option<String>,
     #[serde(default)]
     pub advisor_model: Option<String>,
+    #[serde(default)]
+    pub advisor_role: Option<String>,
     #[serde(default)]
     pub advisor_max_calls: Option<usize>,
 }
@@ -216,20 +221,24 @@ pub async fn run_fleet_tool_mcp(
                 .timeout_ms
                 .map(|ms| ms.div_ceil(1000).max(1))
                 .unwrap_or(1800);
-            let advisor = super::subagent::build_advisor_policy_from_opts(
+            let (selection, advisor) = super::subagent::resolve_remote_prompt(
+                args.role.as_deref(),
+                args.backend.as_deref(),
+                args.model.as_deref(),
+                args.reasoning.as_deref(),
                 args.advisor,
+                args.advisor_role.as_deref(),
                 args.advisor_backend.as_deref(),
                 args.advisor_model.as_deref(),
                 args.advisor_max_calls,
-                args.backend.as_deref(),
-            );
+            )?;
             call_fleet_prompt(
                 &target,
                 selector,
                 prompt,
-                args.backend.as_deref(),
-                args.model.as_deref(),
-                args.reasoning.as_deref(),
+                selection.backend.as_deref(),
+                selection.model.as_deref(),
+                selection.reasoning.as_deref(),
                 timeout_secs,
                 30,
                 advisor,
