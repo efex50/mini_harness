@@ -471,19 +471,66 @@ pub fn initialize_params() -> Value {
     initialize_params_for(true)
 }
 
-pub fn new_session_params(cwd: &str, mcp_servers: Vec<Value>) -> Value {
+/// Session `_meta` sent to Claude Agent SDK via `@agentclientprotocol/claude-agent-acp` (0.112.0)
+/// in strict mode (`allow_agent_tools == false`).
+///
+/// `session/new` and `session/load` forward `_meta.claudeCode.options` to the Claude Agent SDK;
+/// setting `options.tools` replaces the default `claude_code` built-in tool preset while leaving
+/// MCP tools unaffected. Sending `tools: []` removes `ToolSearch` and causes all MCP tool schemas
+/// to be inlined into the prompt (measured ~190k first-turn tokens vs 29.5k default), whereas
+/// `tools: ["ToolSearch"]` keeps deferred MCP loading intact (~11.6k first-turn tokens).
+pub fn strict_session_meta() -> Value {
     json!({
-        "cwd": cwd,
-        "mcpServers": mcp_servers
+        "claudeCode": {
+            "options": {
+                "tools": ["ToolSearch"]
+            }
+        }
     })
 }
 
+pub fn new_session_params(cwd: &str, mcp_servers: Vec<Value>) -> Value {
+    new_session_params_with_meta(cwd, mcp_servers, None)
+}
+
+pub fn new_session_params_with_meta(
+    cwd: &str,
+    mcp_servers: Vec<Value>,
+    meta: Option<Value>,
+) -> Value {
+    let mut params = json!({
+        "cwd": cwd,
+        "mcpServers": mcp_servers
+    });
+    if let Some(meta_val) = meta
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("_meta".to_string(), meta_val);
+    }
+    params
+}
+
 pub fn load_session_params(session_id: &str, cwd: &str, mcp_servers: Vec<Value>) -> Value {
-    json!({
+    load_session_params_with_meta(session_id, cwd, mcp_servers, None)
+}
+
+pub fn load_session_params_with_meta(
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: Vec<Value>,
+    meta: Option<Value>,
+) -> Value {
+    let mut params = json!({
         "sessionId": session_id,
         "cwd": cwd,
         "mcpServers": mcp_servers
-    })
+    });
+    if let Some(meta_val) = meta
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("_meta".to_string(), meta_val);
+    }
+    params
 }
 
 pub fn agent_supports_load_session(init_result: &Value) -> bool {
@@ -590,6 +637,344 @@ pub fn set_model_params(session_id: &str, model_id: &str) -> Value {
         "sessionId": session_id,
         "modelId": model_id
     })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cached_read: u64,
+    pub cached_write: u64,
+    pub thought: u64,
+}
+
+impl TokenUsage {
+    pub fn add(&mut self, other: &TokenUsage) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cached_read = self.cached_read.saturating_add(other.cached_read);
+        self.cached_write = self.cached_write.saturating_add(other.cached_write);
+        self.thought = self.thought.saturating_add(other.thought);
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.input == 0
+            && self.output == 0
+            && self.cached_read == 0
+            && self.cached_write == 0
+            && self.thought == 0
+    }
+}
+
+fn parse_u64_tolerant(val: &Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    if let Some(i) = val.as_i64() {
+        return (i >= 0).then_some(i as u64);
+    }
+    if let Some(f) = val.as_f64() {
+        return (f.is_finite() && f >= 0.0).then_some(f as u64);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(n);
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            return (f.is_finite() && f >= 0.0).then_some(f as u64);
+        }
+    }
+    None
+}
+
+fn parse_f64_tolerant(val: &Value) -> Option<f64> {
+    if let Some(f) = val.as_f64() {
+        return (f.is_finite() && f >= 0.0).then_some(f);
+    }
+    if let Some(s) = val.as_str()
+        && let Ok(f) = s.trim().parse::<f64>()
+    {
+        return (f.is_finite() && f >= 0.0).then_some(f);
+    }
+    None
+}
+
+fn read_u64_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(parse_u64_tolerant))
+}
+
+pub fn parse_prompt_usage(result: &Value) -> Option<TokenUsage> {
+    let usage_obj = result
+        .get("usage")
+        .and_then(Value::as_object)
+        .or_else(|| {
+            result
+                .get("_meta")
+                .and_then(|m| m.get("usage"))
+                .and_then(Value::as_object)
+        })
+        .or_else(|| {
+            result
+                .get("_meta")
+                .and_then(|m| m.get("quota"))
+                .and_then(|q| q.get("token_count"))
+                .and_then(Value::as_object)
+        })?;
+
+    let input = read_u64_field(
+        usage_obj,
+        &[
+            "inputTokens",
+            "input_tokens",
+            "promptTokens",
+            "prompt_tokens",
+        ],
+    );
+    let output = read_u64_field(
+        usage_obj,
+        &[
+            "outputTokens",
+            "output_tokens",
+            "completionTokens",
+            "completion_tokens",
+        ],
+    );
+    let cached_read = read_u64_field(
+        usage_obj,
+        &[
+            "cachedReadTokens",
+            "cached_read_tokens",
+            "cachedInputTokens",
+            "cached_input_tokens",
+            "cacheReadInputTokens",
+            "cache_read_input_tokens",
+        ],
+    );
+    let cached_write = read_u64_field(
+        usage_obj,
+        &[
+            "cachedWriteTokens",
+            "cached_write_tokens",
+            "cacheCreationInputTokens",
+            "cache_creation_input_tokens",
+        ],
+    );
+    let thought = read_u64_field(
+        usage_obj,
+        &[
+            "thoughtTokens",
+            "thought_tokens",
+            "reasoningOutputTokens",
+            "reasoning_output_tokens",
+            "reasoningTokens",
+            "reasoning_tokens",
+        ],
+    );
+
+    if input.is_none()
+        && output.is_none()
+        && cached_read.is_none()
+        && cached_write.is_none()
+        && thought.is_none()
+    {
+        return None;
+    }
+
+    Some(TokenUsage {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+        cached_read: cached_read.unwrap_or(0),
+        cached_write: cached_write.unwrap_or(0),
+        thought: thought.unwrap_or(0),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UsageUpdate {
+    pub used: Option<u64>,
+    pub size: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+pub fn parse_usage_update(params: &Value) -> Option<UsageUpdate> {
+    let update = params.get("update").unwrap_or(params);
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("usage_update") {
+        return None;
+    }
+    let used = update.get("used").and_then(parse_u64_tolerant);
+    let size = update.get("size").and_then(parse_u64_tolerant);
+    let cost_usd = update.get("cost").and_then(|cost| {
+        let currency_ok = match cost.get("currency") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s == "USD",
+            _ => false,
+        };
+        if !currency_ok {
+            return None;
+        }
+        cost.get("amount").and_then(parse_f64_tolerant)
+    });
+    Some(UsageUpdate {
+        used,
+        size,
+        cost_usd,
+    })
+}
+
+pub fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{n}")
+    }
+}
+
+fn fmt_tokens_detail(n: u64) -> String {
+    if n >= 1_000 {
+        format!("{} ({n})", fmt_tokens(n))
+    } else {
+        format!("{n}")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageStats {
+    pub turns: u64,
+    pub total: TokenUsage,
+    pub last_turn: Option<TokenUsage>,
+    pub context_used: Option<u64>,
+    pub context_size: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+impl UsageStats {
+    pub fn record_turn(&mut self, u: TokenUsage) {
+        self.total.add(&u);
+        self.last_turn = Some(u);
+        self.turns += 1;
+    }
+
+    pub fn record_usage_update(
+        &mut self,
+        used: Option<u64>,
+        size: Option<u64>,
+        cost_usd: Option<f64>,
+    ) {
+        if let Some(u) = used {
+            self.context_used = Some(u);
+        }
+        if let Some(s) = size {
+            self.context_size = Some(s);
+        }
+        if let Some(c) = cost_usd {
+            self.cost_usd = Some(c);
+        }
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.turns > 0 || self.context_used.is_some()
+    }
+
+    pub fn cache_hit_pct(&self) -> Option<f64> {
+        let denom = self.total.input + self.total.cached_read + self.total.cached_write;
+        if denom == 0 {
+            None
+        } else {
+            Some((self.total.cached_read as f64) / (denom as f64) * 100.0)
+        }
+    }
+
+    pub fn status_fragment(&self) -> String {
+        if !self.has_data() {
+            return "usage: n/a".to_string();
+        }
+        let mut parts = Vec::new();
+        if self.turns > 0 {
+            parts.push(format!("tok in {}", fmt_tokens(self.total.input)));
+            if let Some(pct) = self.cache_hit_pct() {
+                parts.push(format!("cache {pct:.0}%"));
+            }
+            parts.push(format!("out {}", fmt_tokens(self.total.output)));
+        }
+        if let Some(used) = self.context_used {
+            let ctx = match self.context_size {
+                Some(size) if size > 0 => {
+                    format!("ctx {}/{}", fmt_tokens(used), fmt_tokens(size))
+                }
+                _ => format!("ctx {}", fmt_tokens(used)),
+            };
+            parts.push(ctx);
+        }
+        if parts.is_empty() {
+            "usage: n/a".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    pub fn report_lines(&self) -> Vec<String> {
+        if !self.has_data() {
+            return vec!["usage: n/a (agent did not report token usage)".to_string()];
+        }
+        let mut lines = Vec::new();
+        if self.turns > 0 {
+            lines.push(format!("turns with usage: {}", self.turns));
+            lines.push(format!("input: {}", fmt_tokens_detail(self.total.input)));
+            lines.push(format!(
+                "cached read: {}",
+                fmt_tokens_detail(self.total.cached_read)
+            ));
+            lines.push(format!(
+                "cached write: {}",
+                fmt_tokens_detail(self.total.cached_write)
+            ));
+            lines.push(format!("output: {}", fmt_tokens_detail(self.total.output)));
+            if self.total.thought > 0 {
+                lines.push(format!(
+                    "thought: {}",
+                    fmt_tokens_detail(self.total.thought)
+                ));
+            }
+            if let Some(pct) = self.cache_hit_pct() {
+                lines.push(format!("cache hit: {pct:.1}%"));
+            }
+            if let Some(last) = &self.last_turn {
+                let mut last_str = format!(
+                    "last turn: in {} · cached read {} · cached write {} · out {}",
+                    fmt_tokens(last.input),
+                    fmt_tokens(last.cached_read),
+                    fmt_tokens(last.cached_write),
+                    fmt_tokens(last.output),
+                );
+                if last.thought > 0 {
+                    last_str.push_str(&format!(" · thought {}", fmt_tokens(last.thought)));
+                }
+                lines.push(last_str);
+            }
+        }
+        match (self.context_used, self.context_size) {
+            (Some(used), Some(size)) if size > 0 => {
+                let pct = (used as f64) / (size as f64) * 100.0;
+                lines.push(format!(
+                    "context: {} / {} ({pct:.1}%)",
+                    fmt_tokens(used),
+                    fmt_tokens(size)
+                ));
+            }
+            (Some(used), _) => {
+                lines.push(format!("context: {}", fmt_tokens(used)));
+            }
+            _ => {}
+        }
+        if let Some(cost) = self.cost_usd {
+            lines.push(format!("cost (agent-reported): ${cost:.4}"));
+        }
+        lines
+    }
 }
 
 #[cfg(test)]
@@ -1116,5 +1501,239 @@ mod tests {
         assert_eq!(permissive["clientCapabilities"]["terminal"], true);
 
         assert_eq!(initialize_params(), permissive);
+    }
+
+    #[test]
+    fn parses_prompt_usage_fixtures_and_variants() {
+        // Fixture (a): agy session/prompt result
+        let agy = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 9939,
+                "outputTokens": 18,
+                "cachedReadTokens": 0,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 16,
+                "totalTokens": 9957
+            }
+        });
+        assert_eq!(
+            parse_prompt_usage(&agy),
+            Some(TokenUsage {
+                input: 9939,
+                output: 18,
+                cached_read: 0,
+                cached_write: 0,
+                thought: 16,
+            })
+        );
+
+        // Fixture (b): claude-agent-acp session/prompt result
+        let claude = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 2,
+                "outputTokens": 4,
+                "cachedReadTokens": 9335,
+                "cachedWriteTokens": 20208,
+                "totalTokens": 29549
+            },
+            "_meta": {
+                "quota": {
+                    "token_count": {
+                        "totalTokens": 29549,
+                        "inputTokens": 2,
+                        "cachedInputTokens": 9335,
+                        "cachedWriteTokens": 20208,
+                        "outputTokens": 4,
+                        "reasoningOutputTokens": 0
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_prompt_usage(&claude),
+            Some(TokenUsage {
+                input: 2,
+                output: 4,
+                cached_read: 9335,
+                cached_write: 20208,
+                thought: 0,
+            })
+        );
+
+        // Snake case variant
+        let snake = json!({
+            "usage": {
+                "input_tokens": 5,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 7,
+                "cache_creation_input_tokens": 1
+            }
+        });
+        assert_eq!(
+            parse_prompt_usage(&snake),
+            Some(TokenUsage {
+                input: 5,
+                output: 2,
+                cached_read: 7,
+                cached_write: 1,
+                thought: 0,
+            })
+        );
+
+        // _meta.quota.token_count only
+        let quota_only = json!({
+            "_meta": {
+                "quota": {
+                    "token_count": {
+                        "inputTokens": 12,
+                        "cachedInputTokens": 300,
+                        "cachedWriteTokens": 40,
+                        "outputTokens": 9,
+                        "reasoningOutputTokens": 3
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_prompt_usage(&quota_only),
+            Some(TokenUsage {
+                input: 12,
+                output: 9,
+                cached_read: 300,
+                cached_write: 40,
+                thought: 3,
+            })
+        );
+
+        // No usage -> None
+        assert_eq!(parse_prompt_usage(&json!({"stopReason": "end_turn"})), None);
+        assert_eq!(parse_prompt_usage(&json!({"usage": {}})), None);
+    }
+
+    #[test]
+    fn parses_usage_update_fixtures() {
+        let claude_update = json!({
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 29549,
+                "size": 1000000,
+                "cost": { "amount": 0.1637462, "currency": "USD" },
+                "_meta": { "_claude/model": "claude-opus-5-5" }
+            }
+        });
+        let u1 = parse_usage_update(&claude_update).unwrap();
+        assert_eq!(u1.used, Some(29549));
+        assert_eq!(u1.size, Some(1_000_000));
+        assert!((u1.cost_usd.unwrap() - 0.1637462).abs() < 1e-9);
+
+        let agy_update = json!({
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 9957,
+                "size": 1048576
+            }
+        });
+        let u2 = parse_usage_update(&agy_update).unwrap();
+        assert_eq!(u2.used, Some(9957));
+        assert_eq!(u2.size, Some(1_048_576));
+        assert_eq!(u2.cost_usd, None);
+
+        // Non-USD currency ignored; non-usage_update returns None
+        let eur_update = json!({
+            "sessionUpdate": "usage_update",
+            "used": 100,
+            "cost": { "amount": 0.5, "currency": "EUR" }
+        });
+        assert_eq!(parse_usage_update(&eur_update).unwrap().cost_usd, None);
+        assert_eq!(
+            parse_usage_update(&json!({"update": {"sessionUpdate": "agent_message_chunk"}})),
+            None
+        );
+    }
+
+    #[test]
+    fn usage_stats_accumulation_and_formatting() {
+        let mut stats = UsageStats::default();
+        assert!(!stats.has_data());
+        assert_eq!(stats.status_fragment(), "usage: n/a");
+        assert_eq!(
+            stats.report_lines(),
+            vec!["usage: n/a (agent did not report token usage)".to_string()]
+        );
+
+        stats.record_turn(TokenUsage {
+            input: 100,
+            output: 50,
+            cached_read: 900,
+            cached_write: 0,
+            thought: 10,
+        });
+        stats.record_turn(TokenUsage {
+            input: 200,
+            output: 150,
+            cached_read: 700,
+            cached_write: 100,
+            thought: 0,
+        });
+        assert!(stats.has_data());
+        assert_eq!(stats.turns, 2);
+        assert_eq!(
+            stats.total,
+            TokenUsage {
+                input: 300,
+                output: 200,
+                cached_read: 1600,
+                cached_write: 100,
+                thought: 10,
+            }
+        );
+        // 1600 / (300 + 1600 + 100) * 100 = 80.0%
+        let pct = stats.cache_hit_pct().unwrap();
+        assert!((pct - 80.0).abs() < 1e-9);
+
+        stats.record_usage_update(Some(29549), Some(1_000_000), Some(0.1637462));
+        stats.record_usage_update(Some(30_000), None, None);
+        assert_eq!(stats.context_used, Some(30_000));
+        assert_eq!(stats.context_size, Some(1_000_000));
+        assert!((stats.cost_usd.unwrap() - 0.1637462).abs() < 1e-9);
+
+        assert_eq!(
+            stats.status_fragment(),
+            "tok in 300 · cache 80% · out 200 · ctx 30.0k/1.0M"
+        );
+        let report = stats.report_lines().join("\n");
+        assert!(report.contains("turns with usage: 2"));
+        assert!(report.contains("80.0%"));
+        assert!(report.contains("$0.1637"));
+
+        assert_eq!(fmt_tokens(950), "950");
+        assert_eq!(fmt_tokens(12_300), "12.3k");
+        assert_eq!(fmt_tokens(1_000_000), "1.0M");
+    }
+
+    #[test]
+    fn session_params_with_meta_inserts_only_when_some() {
+        let plain = new_session_params("/tmp", vec![]);
+        assert!(plain.get("_meta").is_none());
+
+        let with_meta = new_session_params_with_meta("/tmp", vec![], Some(strict_session_meta()));
+        assert_eq!(
+            with_meta["_meta"]["claudeCode"]["options"]["tools"],
+            json!(["ToolSearch"])
+        );
+
+        let load_plain = load_session_params("s1", "/tmp", vec![]);
+        assert!(load_plain.get("_meta").is_none());
+
+        let load_meta =
+            load_session_params_with_meta("s1", "/tmp", vec![], Some(strict_session_meta()));
+        assert_eq!(
+            load_meta["_meta"]["claudeCode"]["options"]["tools"],
+            json!(["ToolSearch"])
+        );
     }
 }

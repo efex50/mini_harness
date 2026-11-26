@@ -1,6 +1,8 @@
 pub mod callbacks;
 pub mod types;
 
+pub use types::{TokenUsage, UsageStats};
+
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -82,6 +84,7 @@ pub struct AcpSession {
     was_plan: AtomicBool,
     modes: std::sync::Mutex<SessionModes>,
     mode_before_plan: std::sync::Mutex<Option<String>>,
+    usage: Arc<std::sync::Mutex<UsageStats>>,
 }
 
 impl AcpSession {
@@ -171,6 +174,7 @@ impl AcpSession {
         let history = HistoryStore::default_store();
         let turn_assistant_buf = Arc::new(Mutex::new(String::new()));
         let active_sid = Arc::new(RwLock::new(String::new()));
+        let usage = Arc::new(std::sync::Mutex::new(UsageStats::default()));
         let history_recorder = if config.persist_history {
             Some((history.clone(), Arc::clone(&active_sid)))
         } else {
@@ -198,7 +202,8 @@ impl AcpSession {
                 history_recorder,
                 subagent_depth,
             )
-            .with_advisor_policy(advisor),
+            .with_advisor_policy(advisor)
+            .with_usage_stats(Arc::clone(&usage)),
         );
         let mut tasks = spawn_dispatcher(Arc::clone(&handler), req_rx, notif_rx);
         tasks.push(stderr_task);
@@ -266,6 +271,7 @@ impl AcpSession {
         }
 
         let cwd_str = guard.root().to_string_lossy().into_owned();
+        let session_meta = session_meta_for(config.backend, config.allow_agent_tools);
         let opened = match tokio::time::timeout(
             timeout_dur,
             open_or_resume_session(
@@ -275,6 +281,7 @@ impl AcpSession {
                 &init_res,
                 &cwd_str,
                 mcp_servers,
+                session_meta,
             ),
         )
         .await
@@ -333,6 +340,7 @@ impl AcpSession {
             was_plan: AtomicBool::new(false),
             modes: std::sync::Mutex::new(types::parse_session_modes(&opened.sess_res)),
             mode_before_plan: std::sync::Mutex::new(None),
+            usage,
         };
 
         apply_requested_model(&mut session, config.model.as_deref(), &events).await;
@@ -497,6 +505,7 @@ impl AcpSession {
         let history = HistoryStore::default_store();
         let turn_assistant_buf = Arc::new(Mutex::new(String::new()));
         let active_sid = Arc::new(RwLock::new(String::new()));
+        let usage = Arc::new(std::sync::Mutex::new(UsageStats::default()));
         let history_recorder = if config.persist_history {
             Some((history.clone(), Arc::clone(&active_sid)))
         } else {
@@ -515,7 +524,8 @@ impl AcpSession {
                 subagent_depth,
             )
             .with_remote_target(Some(target.clone()))
-            .with_advisor_policy(target.advisor.clone()),
+            .with_advisor_policy(target.advisor.clone())
+            .with_usage_stats(Arc::clone(&usage)),
         );
         let tasks = spawn_dispatcher(Arc::clone(&handler), req_rx, notif_rx);
 
@@ -537,6 +547,8 @@ impl AcpSession {
             handler.set_suppress_replay(true);
         }
 
+        let backend = backend_override.unwrap_or(config.backend);
+        let session_meta = session_meta_for(backend, config.allow_agent_tools);
         let opened = open_or_resume_session(
             &rpc,
             &history,
@@ -544,6 +556,7 @@ impl AcpSession {
             &init_res,
             &client_cwd,
             Vec::new(),
+            session_meta,
         )
         .await
         .context("remote ACP session/new failed")?;
@@ -556,7 +569,6 @@ impl AcpSession {
             handler.set_suppress_replay(false);
         }
 
-        let backend = backend_override.unwrap_or(config.backend);
         *active_sid.write().await = opened.session_id.clone();
         let parsed_models =
             merge_backend_models(types::parse_session_models(&opened.sess_res), backend);
@@ -586,6 +598,7 @@ impl AcpSession {
             was_plan: AtomicBool::new(false),
             modes: std::sync::Mutex::new(types::parse_session_modes(&opened.sess_res)),
             mode_before_plan: std::sync::Mutex::new(None),
+            usage,
         };
 
         apply_requested_model(&mut session, config.model.as_deref(), &events).await;
@@ -657,6 +670,16 @@ impl AcpSession {
 
     pub fn history_store(&self) -> &HistoryStore {
         &self.history
+    }
+
+    pub fn usage_stats(&self) -> types::UsageStats {
+        self.usage.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// True once this session has sent at least one prompt or was resumed with prior history
+    /// (used to warn that model/reasoning switches invalidate the prompt cache).
+    pub fn has_prior_turns(&self) -> bool {
+        !self.first_turn.load(Ordering::SeqCst) || !self.restored_entries.is_empty()
     }
 
     pub async fn set_pending_replay_context(&self, replay: String) {
@@ -865,6 +888,12 @@ impl AcpSession {
         }
 
         let res = rpc_res?;
+        if let Some(u) = types::parse_prompt_usage(&res) {
+            self.usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_turn(u);
+        }
 
         Ok(res
             .get("stopReason")
@@ -1133,6 +1162,19 @@ struct OpenedSession {
     pending_replay: Option<String>,
 }
 
+fn session_meta_for(backend: BackendPreset, allow_agent_tools: bool) -> Option<Value> {
+    if !allow_agent_tools
+        && matches!(
+            backend,
+            BackendPreset::Claude | BackendPreset::ClaudeAdapter
+        )
+    {
+        Some(types::strict_session_meta())
+    } else {
+        None
+    }
+}
+
 async fn open_or_resume_session(
     rpc: &RpcClient,
     history: &HistoryStore,
@@ -1140,6 +1182,7 @@ async fn open_or_resume_session(
     init_res: &Value,
     cwd_str: &str,
     mcp_servers: Vec<Value>,
+    session_meta: Option<Value>,
 ) -> Result<OpenedSession> {
     if let Some(req_resume) = resume_req {
         let resolved_id = history
@@ -1151,7 +1194,12 @@ async fn open_or_resume_session(
             && let Ok(load_res) = rpc
                 .request(
                     "session/load",
-                    types::load_session_params(&resolved_id, cwd_str, mcp_servers.clone()),
+                    types::load_session_params_with_meta(
+                        &resolved_id,
+                        cwd_str,
+                        mcp_servers.clone(),
+                        session_meta.clone(),
+                    ),
                 )
                 .await
         {
@@ -1172,7 +1220,7 @@ async fn open_or_resume_session(
         let sess_res = rpc
             .request(
                 "session/new",
-                types::new_session_params(cwd_str, mcp_servers),
+                types::new_session_params_with_meta(cwd_str, mcp_servers, session_meta),
             )
             .await?;
         let session_id = sess_res
@@ -1193,7 +1241,7 @@ async fn open_or_resume_session(
     let sess_res = rpc
         .request(
             "session/new",
-            types::new_session_params(cwd_str, mcp_servers),
+            types::new_session_params_with_meta(cwd_str, mcp_servers, session_meta),
         )
         .await?;
     let session_id = sess_res
@@ -1287,5 +1335,21 @@ mod plan_tests {
         assert_eq!(native_mode_target(&only_plan, false, None), None);
         // Not currently in native plan: leaving is a no-op.
         assert_eq!(native_mode_target(&m, false, Some("default")), None);
+    }
+
+    #[test]
+    fn session_meta_for_only_targets_strict_claude() {
+        assert_eq!(session_meta_for(BackendPreset::Agy, false), None);
+        assert_eq!(session_meta_for(BackendPreset::Gemini, false), None);
+        assert_eq!(session_meta_for(BackendPreset::Custom, false), None);
+        assert_eq!(session_meta_for(BackendPreset::Claude, true), None);
+        assert_eq!(session_meta_for(BackendPreset::ClaudeAdapter, true), None);
+
+        let expected = Some(types::strict_session_meta());
+        assert_eq!(session_meta_for(BackendPreset::Claude, false), expected);
+        assert_eq!(
+            session_meta_for(BackendPreset::ClaudeAdapter, false),
+            expected
+        );
     }
 }

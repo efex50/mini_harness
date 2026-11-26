@@ -9,7 +9,8 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::acp::types::{
-    PermissionOption, SessionModels, SessionUpdateEvent, is_harness_mcp_tool, parse_session_update,
+    PermissionOption, SessionModels, SessionUpdateEvent, UsageStats, is_harness_mcp_tool,
+    parse_session_update, parse_usage_update,
 };
 use crate::config::PermissionMode;
 use crate::fleet::proto::AdvisorPolicy;
@@ -94,6 +95,7 @@ pub struct CallbackHandler {
     remote_target: Option<RemoteSubagentTarget>,
     advisor_runtime: Option<Arc<AdvisorRuntime>>,
     suppress_replay: Arc<AtomicBool>,
+    usage: Option<Arc<std::sync::Mutex<UsageStats>>>,
 }
 
 impl CallbackHandler {
@@ -125,7 +127,13 @@ impl CallbackHandler {
             remote_target: None,
             advisor_runtime: None,
             suppress_replay: Arc::new(AtomicBool::new(false)),
+            usage: None,
         }
+    }
+
+    pub fn with_usage_stats(mut self, usage: Arc<std::sync::Mutex<UsageStats>>) -> Self {
+        self.usage = Some(usage);
+        self
     }
 
     pub fn with_remote_target(mut self, target: Option<RemoteSubagentTarget>) -> Self {
@@ -150,6 +158,15 @@ impl CallbackHandler {
 
     async fn handle_notification(&self, notif: IncomingNotification) {
         if notif.method != "session/update" {
+            return;
+        }
+        if let Some(u) = parse_usage_update(&notif.params) {
+            if let Some(ref stats) = self.usage {
+                stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_usage_update(u.used, u.size, u.cost_usd);
+            }
             return;
         }
         match parse_session_update(&notif.params) {
@@ -1397,5 +1414,51 @@ mod tests {
             .unwrap();
         assert_eq!(res["content"], "hello world\n");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn usage_update_records_stats_without_emitting_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let permission_mode = Arc::new(RwLock::new(PermissionMode::AutoRead));
+        let models = Arc::new(RwLock::new(SessionModels::default()));
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let turn_assistant_buf = Arc::new(Mutex::new(String::new()));
+        let usage = Arc::new(std::sync::Mutex::new(UsageStats::default()));
+
+        let handler = CallbackHandler::new(
+            guard,
+            permission_mode,
+            models,
+            false,
+            events_tx,
+            false,
+            turn_assistant_buf,
+            None,
+            0,
+        )
+        .with_usage_stats(Arc::clone(&usage));
+
+        handler
+            .handle_notification(IncomingNotification {
+                method: "session/update".to_string(),
+                params: json!({
+                    "sessionId": "s",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 29549,
+                        "size": 1_000_000,
+                        "cost": { "amount": 0.1637462, "currency": "USD" },
+                        "_meta": { "_claude/model": "claude-opus-5-5" }
+                    }
+                }),
+            })
+            .await;
+
+        assert!(events_rx.try_recv().is_err());
+        let snapshot = usage.lock().unwrap().clone();
+        assert_eq!(snapshot.context_used, Some(29549));
+        assert_eq!(snapshot.context_size, Some(1_000_000));
+        assert!((snapshot.cost_usd.unwrap() - 0.1637462).abs() < 1e-9);
     }
 }
