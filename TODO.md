@@ -82,11 +82,11 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 - [ ] **F5 — Hassas işlemde yeniden doğrulama.** Shell açma, `--allow-outside-workspace` worker'da exec, token oluşturma gibi işlemlerde web'de parola/TOTP ile step-up onayı (opsiyonel 2FA).
 
 ### P1 — Fleet yönetimi
-- [ ] **F6 — Worker envanteri (offline dahil).** Registry yalnızca bağlı worker'ları gösteriyor; kopan worker listeden kayboluyor. Sunucu tarafında kalıcı "bilinen worker" listesi: son görülme, son IP, sürüm, tag'ler, toplam bağlantı süresi; "offline X dk" durumu.
-- [ ] **F7 — Uzaktan yaşam döngüsü komutları.** Admin'den worker'a `drain` (yeni iş alma, mevcutları bitir), `undrain`, `restart`, `shutdown`. Drain şu an yalnızca worker'da yerel sinyalle tetikleniyor. Yeni RPC: `worker/control { action }` (worker tarafında opt-in).
-- [ ] **F8 — Sürüm takibi ve güncelleme.** `WorkerInfo.version` var ama sunucu/worker sürüm uyuşmazlığı UI'da işaretlenmiyor. Uyuşmazlık rozeti; sonraki adımda imzalı binary ile `self-update` (checksum + ed25519 imza doğrulaması, rollback).
+- [x] **F6 — Worker envanteri (offline dahil).** Registry yalnızca bağlı worker'ları gösteriyor; kopan worker listeden kayboluyor. Sunucu tarafında kalıcı "bilinen worker" listesi: son görülme, son IP, sürüm, tag'ler, toplam bağlantı süresi; "offline X dk" durumu. — ✅ tamamlandı (2026-11-27)
+- [x] **F7 — Uzaktan yaşam döngüsü komutları.** Admin'den worker'a `drain` (yeni iş alma, mevcutları bitir), `undrain`, `restart`, `shutdown`. Drain şu an yalnızca worker'da yerel sinyalle tetikleniyor. Yeni RPC: `worker/control { action }` (worker tarafında opt-in). — ✅ tamamlandı (2026-11-27) `--allow-remote-control` ile opt-in; `restart` çıkış kodu 75 (systemd `Restart=on-failure`/`always` gerekir).
+- [~] **F8 — Sürüm takibi ve güncelleme.** `WorkerInfo.version` var ama sunucu/worker sürüm uyuşmazlığı UI'da işaretlenmiyor. Uyuşmazlık rozeti; sonraki adımda imzalı binary ile `self-update` (checksum + ed25519 imza doğrulaması, rollback). — sürüm uyuşmazlığı rozeti + overview sayacı tamamlandı (2026-11-27); `self-update` (imzalı binary) henüz yok.
 - [ ] **F9 — Worker sağlık metrikleri.** Heartbeat'e opsiyonel hafif istatistik: CPU load, RAM, disk boş alanı (workspace bölümü), uptime, aktif ACP process sayısı. Dashboard'da sparkline; eşik aşımında uyarı.
-- [ ] **F10 — Tag/etiket yönetimi admin'den.** Tag'ler şu an yalnızca worker'ın hello'sundan geliyor. Sunucu tarafında override/ek etiket + serbest not alanı (kalıcı, F6 envanterinde).
+- [x] **F10 — Tag/etiket yönetimi admin'den.** Tag'ler şu an yalnızca worker'ın hello'sundan geliyor. Sunucu tarafında override/ek etiket + serbest not alanı (kalıcı, F6 envanterinde). — ✅ tamamlandı (2026-11-27)
 - [ ] **F11 — Enrollment akışı.** Web/TUI'den "worker ekle": tek kullanımlık, süreli enrollment token üret + kopyalanabilir tek satır kurulum komutu (`mini_harness worker --server ... --token-file ...`). Opsiyonel "onay bekleyen worker" kuyruğu (ilk bağlantıda admin onayı).
 
 ### P1 — Konsol / görev deneyimi

@@ -194,7 +194,7 @@ async fn connect_worker(
         token: Some(token.to_string()),
         id: id.to_string(),
         nonce: format!("nonce-{id}"),
-        version: "0.1.0".to_string(),
+        version: "0.0.1-old".to_string(),
         os: "linux".to_string(),
         arch: "x86_64".to_string(),
         hostname: "worker-host".to_string(),
@@ -207,6 +207,7 @@ async fn connect_worker(
             prompt: true,
             max_tasks: 1,
             max_inflight: 4,
+            control: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();
@@ -1027,4 +1028,304 @@ async fn revoking_admin_token_closes_open_sse_streams() {
         !wait_sse_closed(&mut root_stream, Duration::from_millis(500)).await,
         "unrelated CLI-token stream must stay open"
     );
+}
+
+async fn poll_worker_status(addr: SocketAddr, bearer: &str, id: &str, want: &str) -> Option<Value> {
+    for _ in 0..60 {
+        let r = send_http(
+            addr,
+            "GET",
+            "/api/workers",
+            &[("Authorization", bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        if let Some(w) = r.json()["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == id && w["status"] == want)
+        {
+            return Some(w.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn workers_inventory_patch_forget_and_control_guards() {
+    let h = spawn_harness().await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+
+    let (_, _, wsecret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "w", "role": "worker" }),
+    )
+    .await;
+    let (_, _, viewer_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "v", "role": "admin", "admin_level": "viewer" }),
+    )
+    .await;
+    let (_, _, op_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "o", "role": "admin", "admin_level": "operator" }),
+    )
+    .await;
+    let viewer = format!("Bearer {viewer_secret}");
+    let operator = format!("Bearer {op_secret}");
+
+    // Empty inventory; viewers may read it.
+    let r = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers",
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["workers"].as_array().unwrap().len(), 0);
+
+    let (welcome, reader, writer) = connect_worker(h.fleet_addr, "w-inv", &wsecret).await;
+    assert!(welcome.ok);
+
+    let online = poll_worker_status(h.admin_addr, &root, "w-inv", "online")
+        .await
+        .expect("online");
+    assert_eq!(online["online"], true);
+    assert_eq!(online["hostname"], "worker-host");
+    assert_eq!(online["tags"], json!(["gpu"]));
+    assert_eq!(online["version_mismatch"], true); // worker claims 0.0.1-old
+    assert_eq!(online["control"], false);
+    assert_eq!(online["draining"], false);
+
+    let ov = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/overview",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(ov.json()["workers_version_mismatch"], 1);
+    assert_eq!(ov.json()["workers_known"], 1);
+
+    // Viewer cannot PATCH; operator may only edit notes; tags need admin.
+    let body =
+        json!({ "extra_tags": ["prod"], "removed_tags": ["gpu"], "notes": "rack 4" }).to_string();
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/w-inv",
+        &[("Authorization", &viewer)],
+        Some(&body),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/w-inv",
+        &[("Authorization", &operator)],
+        Some(&json!({ "notes": "op note" }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["worker"]["notes"], "op note");
+    assert_eq!(r.json()["worker"]["tags"], json!(["gpu"]));
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/w-inv",
+        &[("Authorization", &operator)],
+        Some(&body),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body.contains("changing worker tags requires admin"));
+    let au = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?outcome=denied&limit=50",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert!(
+        au.json()["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "worker.update" && r["outcome"] == "denied"),
+        "{}",
+        au.body
+    );
+    // Admin: effective tags = (hello - removed) U extra.
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/w-inv",
+        &[("Authorization", &root)],
+        Some(&body),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["worker"]["tags"], json!(["prod"]));
+    assert_eq!(r.json()["worker"]["notes"], "rack 4");
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/w-inv",
+        &[("Authorization", &root)],
+        Some(&json!({"extra_tags": ["bad tag"]}).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/w-inv",
+        &[("Authorization", &operator)],
+        Some(&json!({"notes": "x".repeat(2001)}).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/nope",
+        &[("Authorization", &root)],
+        Some(&body),
+    )
+    .await;
+    assert_eq!(r.status, 404);
+
+    // Overrides are visible to selectors (fleet/list over ctl is covered by unit tests).
+    // Control: worker did not advertise caps.control -> 409; terminal actions need admin.
+    let ctl = |a: &str| json!({ "action": a }).to_string();
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-inv/control",
+        &[("Authorization", &operator)],
+        Some(&ctl("drain")),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-inv/control",
+        &[("Authorization", &operator)],
+        Some(&ctl("shutdown")),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-inv/control",
+        &[("Authorization", &viewer)],
+        Some(&ctl("drain")),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let r = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-inv/control",
+        &[("Authorization", &root)],
+        Some(&ctl("explode")),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+
+    // Online workers cannot be forgotten.
+    let r = send_http(
+        h.admin_addr,
+        "DELETE",
+        "/api/workers/w-inv",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 409);
+    let r = send_http(
+        h.admin_addr,
+        "DELETE",
+        "/api/workers/w-inv",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+
+    // Disconnect: worker stays listed as offline with overrides and a reason.
+    drop(reader);
+    drop(writer);
+    let off = poll_worker_status(h.admin_addr, &root, "w-inv", "offline")
+        .await
+        .expect("offline");
+    assert_eq!(off["online"], false);
+    assert!(off["offline_secs"].is_u64());
+    assert_eq!(off["notes"], "rack 4");
+    assert_eq!(off["tags"], json!(["prod"]));
+    assert!(off["last_disconnect_reason"].is_string());
+    assert!(off["first_seen"].as_u64().unwrap() > 0);
+    let ov = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/overview",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(ov.json()["workers_offline"], 1);
+
+    // Mutations are audited.
+    let au = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?limit=200",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert!(au.body.contains("worker.update"), "{}", au.body);
+    assert!(au.body.contains("worker.control"));
+
+    // Forget the offline worker.
+    let r = send_http(
+        h.admin_addr,
+        "DELETE",
+        "/api/workers/w-inv",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = send_http(
+        h.admin_addr,
+        "DELETE",
+        "/api/workers/w-inv",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404);
+    let r = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["workers"].as_array().unwrap().len(), 0);
 }

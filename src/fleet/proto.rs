@@ -75,6 +75,9 @@ pub struct WorkerCaps {
     pub prompt: bool,
     pub max_tasks: usize,
     pub max_inflight: usize,
+    /// Worker accepts `worker/control` (drain/undrain/shutdown/restart). Old workers omit it.
+    #[serde(default)]
+    pub control: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +185,9 @@ pub struct WorkerView {
     pub status: String,
     pub active_tasks: usize,
     pub inflight: usize,
+    /// Worker is not accepting new tasks (set by local signal or `worker/control drain`).
+    #[serde(default)]
+    pub draining: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +243,41 @@ pub struct RunTaskParams {
     #[serde(default)]
     pub advisor: Option<AdvisorPolicy>,
 }
+
+/// Remote lifecycle action for `worker/control`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlAction {
+    Drain,
+    Undrain,
+    Shutdown,
+    Restart,
+}
+
+impl ControlAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Drain => "drain",
+            Self::Undrain => "undrain",
+            Self::Shutdown => "shutdown",
+            Self::Restart => "restart",
+        }
+    }
+
+    /// Actions that terminate the worker process (admin-only in the web API).
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Shutdown | Self::Restart)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlParams {
+    pub action: ControlAction,
+}
+
+/// Process exit code a worker uses for `restart`; a supervisor (e.g. systemd
+/// `Restart=on-failure` or `Restart=always`) is expected to start it again.
+pub const WORKER_RESTART_EXIT_CODE: i32 = 75;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelTaskParams {

@@ -1,0 +1,382 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import StatusPill from '@/components/StatusPill.vue';
+import { formatDuration, formatTimestamp } from '@/lib/format';
+import { useFleetStore } from '@/stores/fleet';
+import { useSessionStore } from '@/stores/session';
+import type { WorkerControlAction, WorkerInventoryView } from '@/types/api';
+
+const fleet = useFleetStore();
+const session = useSessionStore();
+
+const statusFilter = ref<'all' | 'online' | 'offline' | 'mismatch'>('all');
+const query = ref('');
+const busyIds = ref<Set<string>>(new Set());
+const nowSecs = ref(Math.floor(Date.now() / 1000));
+let ticker: number | null = null;
+
+const editingId = ref<string | null>(null);
+const editExtra = ref('');
+const editRemoved = ref('');
+const editNotes = ref('');
+
+onMounted(() => {
+  void fleet.refreshWorkers();
+  ticker = window.setInterval(() => {
+    nowSecs.value = Math.floor(Date.now() / 1000);
+  }, 1000);
+});
+
+onBeforeUnmount(() => {
+  if (ticker !== null) window.clearInterval(ticker);
+});
+
+const counts = computed(() => {
+  const all = fleet.workers.length;
+  const online = fleet.workers.filter((w) => w.online).length;
+  const mismatch = fleet.workers.filter((w) => w.version_mismatch).length;
+  return { all, online, offline: all - online, mismatch };
+});
+
+const filtered = computed(() => {
+  const q = query.value.trim().toLowerCase();
+  return fleet.workers.filter((w) => {
+    if (statusFilter.value === 'online' && !w.online) return false;
+    if (statusFilter.value === 'offline' && w.online) return false;
+    if (statusFilter.value === 'mismatch' && !w.version_mismatch) return false;
+    if (!q) return true;
+    return [w.id, w.hostname, w.os, w.arch, w.version, w.notes, w.last_peer, ...w.tags]
+      .join(' ')
+      .toLowerCase()
+      .includes(q);
+  });
+});
+
+function offlineFor(w: WorkerInventoryView): string {
+  return formatDuration(Math.max(0, nowSecs.value - w.last_seen));
+}
+
+function splitList(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+}
+
+function startEdit(w: WorkerInventoryView): void {
+  editingId.value = w.id;
+  editExtra.value = w.extra_tags.join(', ');
+  editRemoved.value = w.removed_tags.join(', ');
+  editNotes.value = w.notes;
+}
+
+function cancelEdit(): void {
+  editingId.value = null;
+}
+
+async function withBusy(id: string, fn: () => Promise<void>): Promise<void> {
+  if (busyIds.value.has(id)) return;
+  busyIds.value = new Set(busyIds.value).add(id);
+  try {
+    await fn();
+  } catch {
+    // Errors are surfaced as toasts by the store.
+  } finally {
+    const next = new Set(busyIds.value);
+    next.delete(id);
+    busyIds.value = next;
+  }
+}
+
+async function saveEdit(w: WorkerInventoryView): Promise<void> {
+  if (!session.canOperate) return;
+  await withBusy(w.id, async () => {
+    await fleet.patchWorker(
+      w.id,
+      session.isAdmin
+        ? {
+            extra_tags: splitList(editExtra.value),
+            removed_tags: splitList(editRemoved.value),
+            notes: editNotes.value,
+          }
+        : { notes: editNotes.value },
+    );
+    editingId.value = null;
+  });
+}
+
+async function control(w: WorkerInventoryView, action: WorkerControlAction): Promise<void> {
+  if (action === 'shutdown' || action === 'restart') {
+    if (!session.isAdmin) return;
+    if (!window.confirm(`${action} worker ${w.id}? Running tasks will be cancelled.`)) return;
+  } else if (!session.canOperate) {
+    return;
+  }
+  await withBusy(w.id, () => fleet.controlWorker(w.id, action));
+}
+
+async function forget(w: WorkerInventoryView): Promise<void> {
+  if (!session.isAdmin) return;
+  if (!window.confirm(`Forget offline worker ${w.id}? Its tags override and notes are deleted.`)) {
+    return;
+  }
+  await withBusy(w.id, () => fleet.forgetWorker(w.id));
+}
+</script>
+
+<template>
+  <div class="page-container">
+    <header class="page-header">
+      <div>
+        <h1 class="page-title">Workers</h1>
+        <p class="page-subtitle">
+          Every worker that ever connected, including offline ones.
+          <span v-if="fleet.serverVersion">
+            Server version <span class="mono">{{ fleet.serverVersion }}</span>.
+          </span>
+        </p>
+        <p v-if="!fleet.inventoryPersistent" class="perm-note">
+          Inventory is kept in memory only (no token store configured); it is lost on restart.
+        </p>
+        <p v-if="!session.canOperate" class="perm-note">
+          Read-only: editing notes and lifecycle actions require operator; editing tags requires admin.
+        </p>
+      </div>
+      <div class="page-actions">
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          :disabled="fleet.loading"
+          @click="fleet.refreshAll()"
+        >
+          {{ fleet.loading ? 'Refreshing...' : 'Refresh' }}
+        </button>
+      </div>
+    </header>
+
+    <div class="toolbar-row">
+      <div class="filter-tabs" role="tablist" aria-label="Filter workers by status">
+        <button
+          type="button"
+          class="tab-btn"
+          :class="{ 'tab-btn-active': statusFilter === 'all' }"
+          @click="statusFilter = 'all'"
+        >
+          All ({{ counts.all }})
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          :class="{ 'tab-btn-active': statusFilter === 'online' }"
+          @click="statusFilter = 'online'"
+        >
+          Online ({{ counts.online }})
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          :class="{ 'tab-btn-active': statusFilter === 'offline' }"
+          @click="statusFilter = 'offline'"
+        >
+          Offline ({{ counts.offline }})
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          :class="{ 'tab-btn-active': statusFilter === 'mismatch' }"
+          @click="statusFilter = 'mismatch'"
+        >
+          Version mismatch ({{ counts.mismatch }})
+        </button>
+      </div>
+      <input
+        v-model="query"
+        type="search"
+        class="input input-search"
+        placeholder="Filter by id, host, tag, version, notes..."
+      />
+    </div>
+
+    <section class="card">
+      <div v-if="filtered.length === 0" class="empty-state">No workers match the current filter.</div>
+      <div v-else class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Worker</th>
+              <th>Status</th>
+              <th>Version</th>
+              <th>Tags</th>
+              <th>Notes</th>
+              <th>History</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template v-for="w in filtered" :key="w.id">
+              <tr :data-testid="`worker-row-${w.id}`">
+                <td>
+                  <div class="cell-primary">{{ w.id }}</div>
+                  <div class="cell-sub">{{ w.hostname }}</div>
+                  <div class="cell-sub">{{ [w.os, w.arch].filter(Boolean).join('/') }}</div>
+                </td>
+                <td>
+                  <StatusPill :status="w.status" />
+                  <div v-if="w.draining" class="cell-sub">
+                    <span class="badge-subtle badge-amber">draining</span>
+                  </div>
+                  <div v-if="!w.online" class="cell-sub">offline for {{ offlineFor(w) }}</div>
+                  <div v-else class="cell-sub mono">
+                    {{ w.rtt_ms !== null ? `${w.rtt_ms}ms` : '—' }} · tasks {{ w.active_tasks }}
+                  </div>
+                </td>
+                <td>
+                  <div class="mono text-sm">{{ w.version || '—' }}</div>
+                  <div v-if="w.version_mismatch" class="cell-sub">
+                    <span
+                      class="badge-subtle badge-amber"
+                      :title="`Server is ${fleet.serverVersion}`"
+                      data-testid="version-mismatch"
+                    >version mismatch</span>
+                  </div>
+                </td>
+                <td>
+                  <div v-if="w.tags.length > 0" class="tag-list">
+                    <span
+                      v-for="tag in w.tags"
+                      :key="tag"
+                      class="tag-chip"
+                      :title="w.extra_tags.includes(tag) ? 'Added by admin' : 'From worker'"
+                    >{{ tag }}{{ w.extra_tags.includes(tag) ? ' +' : '' }}</span>
+                  </div>
+                  <span v-else class="text-muted text-xs">—</span>
+                </td>
+                <td class="text-sm notes-cell">
+                  <span v-if="w.notes">{{ w.notes }}</span>
+                  <span v-else class="text-muted text-xs">—</span>
+                </td>
+                <td class="text-xs">
+                  <div>first seen {{ formatTimestamp(w.first_seen) }}</div>
+                  <div>last seen {{ formatTimestamp(w.last_seen) }}</div>
+                  <div class="mono">peer {{ w.last_peer || '—' }}</div>
+                  <div>total up {{ formatDuration(w.total_connected_secs) }}</div>
+                  <div v-if="!w.online && w.last_disconnect_reason" class="text-muted">
+                    left: {{ w.last_disconnect_reason }}
+                  </div>
+                </td>
+                <td class="col-actions">
+                  <div class="action-stack">
+                    <button
+                      v-if="session.canOperate"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      :disabled="busyIds.has(w.id)"
+                      @click="editingId === w.id ? cancelEdit() : startEdit(w)"
+                    >
+                      {{ editingId === w.id ? 'Close' : 'Edit' }}
+                    </button>
+                    <template v-if="w.online && w.control && session.canOperate">
+                      <button
+                        v-if="!w.draining"
+                        type="button"
+                        class="btn btn-amber btn-xs"
+                        :disabled="busyIds.has(w.id)"
+                        @click="control(w, 'drain')"
+                      >Drain</button>
+                      <button
+                        v-else
+                        type="button"
+                        class="btn btn-emerald btn-xs"
+                        :disabled="busyIds.has(w.id)"
+                        @click="control(w, 'undrain')"
+                      >Undrain</button>
+                      <template v-if="session.isAdmin">
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-xs"
+                          :disabled="busyIds.has(w.id)"
+                          title="Exit; a supervisor must start the worker again"
+                          @click="control(w, 'restart')"
+                        >Restart</button>
+                        <button
+                          type="button"
+                          class="btn btn-rose btn-xs"
+                          :disabled="busyIds.has(w.id)"
+                          @click="control(w, 'shutdown')"
+                        >Shutdown</button>
+                      </template>
+                    </template>
+                    <span
+                      v-else-if="w.online && !w.control"
+                      class="text-xs text-muted"
+                      title="Worker is old or was not started with --allow-remote-control"
+                    >no remote control</span>
+                    <button
+                      v-if="!w.online && session.isAdmin"
+                      type="button"
+                      class="btn btn-rose btn-xs"
+                      :disabled="busyIds.has(w.id)"
+                      @click="forget(w)"
+                    >Forget</button>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="editingId === w.id" class="edit-row">
+                <td colspan="7">
+                  <form class="worker-edit-form" @submit.prevent="saveEdit(w)">
+                    <div v-if="session.isAdmin" class="field-group">
+                      <label class="field-label" :for="`extra-${w.id}`">Extra tags</label>
+                      <input :id="`extra-${w.id}`" v-model="editExtra" class="input" type="text" placeholder="prod, rack-4" />
+                    </div>
+                    <div v-if="session.isAdmin" class="field-group">
+                      <label class="field-label" :for="`removed-${w.id}`">Hidden worker tags</label>
+                      <input
+                        :id="`removed-${w.id}`"
+                        v-model="editRemoved"
+                        class="input"
+                        type="text"
+                        :placeholder="w.hello_tags.join(', ') || 'tags reported by the worker'"
+                      />
+                    </div>
+                    <div class="field-group field-grow">
+                      <label class="field-label" :for="`notes-${w.id}`">Notes</label>
+                      <textarea :id="`notes-${w.id}`" v-model="editNotes" class="input" rows="2" maxlength="2000"></textarea>
+                    </div>
+                    <div class="edit-actions">
+                      <button type="submit" class="btn btn-primary btn-sm" :disabled="busyIds.has(w.id)">Save</button>
+                      <button type="button" class="btn btn-ghost btn-sm" @click="cancelEdit()">Cancel</button>
+                    </div>
+                  </form>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.notes-cell {
+  max-width: 18rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.action-stack {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  justify-content: flex-end;
+}
+.worker-edit-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: flex-end;
+}
+.edit-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+</style>
