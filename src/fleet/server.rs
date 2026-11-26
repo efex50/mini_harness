@@ -15,12 +15,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, wat
 use tokio::task::JoinSet;
 
 use crate::fleet::audit::{AuditActor, AuditLog, truncate_detail};
+use crate::fleet::inventory::{WorkerInventory, WorkerInventoryView, default_inventory_path_for};
 use crate::fleet::proto::{
-    AdvisorPolicy, CancelTaskParams, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED,
-    FLEET_PROTO_VERSION, FleetServerConfig, RunTaskParams, Selector, ToolCallParams, Welcome,
-    WorkerHello, WorkerInfo, WorkerView, constant_time_eq, parse_shell_exit_code, random_hex,
-    validate_worker_id,
+    AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED,
+    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY,
+    ERR_WORKER_DISCONNECTED, FLEET_PROTO_VERSION, FleetServerConfig, RunTaskParams, Selector,
+    ToolCallParams, Welcome, WorkerHello, WorkerInfo, WorkerView, constant_time_eq,
+    parse_shell_exit_code, random_hex, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::tokens::{
@@ -37,6 +38,8 @@ pub struct FleetState {
     pub tokens: Arc<TokenStore>,
     pub registry: Arc<ConnRegistry>,
     pub audit: Arc<AuditLog>,
+    /// Persistent known-workers inventory (F6) incl. admin tag overrides and notes (F10).
+    pub inventory: Arc<WorkerInventory>,
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     acp_slots: Arc<Semaphore>,
@@ -51,6 +54,7 @@ pub struct AdminCore {
     pub tokens: Arc<TokenStore>,
     pub registry: Arc<ConnRegistry>,
     pub audit: Arc<AuditLog>,
+    pub inventory: Arc<WorkerInventory>,
 }
 
 /// Live handle to a connected fleet worker.
@@ -67,6 +71,40 @@ pub struct WorkerHandle {
     pub rtt_ms: AtomicU32,
     pub connected_at: Instant,
     pub kill: watch::Sender<bool>,
+    /// Effective tags: `(hello tags - removed) U extra`; updated on connect and on admin PATCH.
+    tags: std::sync::RwLock<Vec<String>>,
+    /// Worker reported (heartbeat / control reply) that it is draining.
+    draining: AtomicBool,
+    disc_reason: std::sync::Mutex<Option<String>>,
+}
+
+impl WorkerHandle {
+    /// Worker metadata with the *effective* tags; selectors and token scopes must match on this.
+    pub fn eff_info(&self) -> WorkerInfo {
+        let mut info = self.info.clone();
+        info.tags = self.tags.read().expect("tags lock poisoned").clone();
+        info
+    }
+
+    pub fn effective_tags(&self) -> Vec<String> {
+        self.tags.read().expect("tags lock poisoned").clone()
+    }
+
+    fn set_tags(&self, tags: Vec<String>) {
+        *self.tags.write().expect("tags lock poisoned") = tags;
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
+    /// Records why the connection ended (first writer wins).
+    fn note_disconnect(&self, reason: &str) {
+        let mut g = self.disc_reason.lock().expect("disc lock poisoned");
+        if g.is_none() {
+            *g = Some(reason.to_string());
+        }
+    }
 }
 
 struct TaskEntry {
@@ -109,11 +147,16 @@ impl FleetState {
             None => AuditLog::memory(),
         });
         let registry = Arc::new(ConnRegistry::with_audit(Arc::clone(&audit)));
+        let inventory = Arc::new(match cfg.token_store_path.as_deref() {
+            Some(p) => WorkerInventory::open(default_inventory_path_for(p))?,
+            None => WorkerInventory::memory(),
+        });
         Ok(Self {
             cfg,
             tokens,
             registry,
             audit,
+            inventory,
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
             acp_slots: Arc::new(Semaphore::new(max_acp)),
@@ -134,6 +177,7 @@ impl FleetState {
             tokens: Arc::clone(&self.tokens),
             registry: Arc::clone(&self.registry),
             audit: Arc::clone(&self.audit),
+            inventory: Arc::clone(&self.inventory),
         }
     }
 
@@ -248,7 +292,7 @@ impl FleetState {
         let workers = self.workers.lock().expect("workers lock poisoned");
         workers
             .values()
-            .filter(|w| selector.matches(&w.info))
+            .filter(|w| selector.matches(&w.eff_info()))
             .cloned()
             .collect()
     }
@@ -395,7 +439,7 @@ impl AdminCore {
                     view.rtt_ms = rtt_ms;
                     view.active_tasks = active_tasks;
                     view.inflight = inflight;
-                    view.tags = w.info.tags.clone();
+                    view.tags = w.effective_tags();
                     view.os = Some(w.info.os.clone());
                     view.arch = Some(w.info.arch.clone());
                     view.permission = Some(w.info.permission.clone());
@@ -439,8 +483,18 @@ impl AdminCore {
         }
 
         let (active_acp, max_acp) = self.fleet.acp_counts();
+        let known = self.list_workers();
+        let workers_known = known.len();
+        let workers_offline = known.iter().filter(|w| !w.online).count();
+        // TODO(F8 follow-up): self-update with signed binaries (checksum + ed25519 + rollback);
+        // for now a version mismatch is only reported, never fixed.
+        let workers_version_mismatch = known.iter().filter(|w| w.version_mismatch).count();
         json!({
             "workers": workers,
+            "workers_known": workers_known,
+            "workers_offline": workers_offline,
+            "workers_version_mismatch": workers_version_mismatch,
+            "server_version": env!("CARGO_PKG_VERSION"),
             "clients": clients,
             "controllers": controllers,
             "tokens_active": tokens_active,
@@ -453,10 +507,189 @@ impl AdminCore {
         })
     }
 
+    /// Known workers (online and offline) merged with live metrics.
+    pub fn list_workers(&self) -> Vec<WorkerInventoryView> {
+        let now = now_unix_secs();
+        let live: HashMap<String, Arc<WorkerHandle>> = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .clone();
+        self.fleet
+            .inventory
+            .list()
+            .into_iter()
+            .map(|rec| build_inventory_view(&rec, live.get(&rec.id), now))
+            .collect()
+    }
+
+    /// Updates admin tag overrides / notes and refreshes the live worker's effective tags.
+    /// Returns `Ok(None)` for an unknown worker id.
+    pub fn patch_worker(
+        &self,
+        id: &str,
+        extra_tags: Option<&[String]>,
+        removed_tags: Option<&[String]>,
+        notes: Option<&str>,
+    ) -> Result<Option<WorkerInventoryView>> {
+        let Some(rec) = self
+            .fleet
+            .inventory
+            .patch(id, extra_tags, removed_tags, notes)?
+        else {
+            return Ok(None);
+        };
+        let live = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned();
+        if let Some(h) = live.as_ref() {
+            h.set_tags(rec.effective_tags());
+        }
+        Ok(Some(build_inventory_view(
+            &rec,
+            live.as_ref(),
+            now_unix_secs(),
+        )))
+    }
+
+    /// Forgets an offline worker. `Err` carries `(http_status, message)`.
+    pub fn forget_worker(&self, id: &str) -> std::result::Result<(), (u16, String)> {
+        if self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .contains_key(id)
+        {
+            return Err((
+                409,
+                "worker is online; only offline workers can be forgotten".into(),
+            ));
+        }
+        if self.fleet.inventory.forget(id) {
+            Ok(())
+        } else {
+            Err((404, format!("worker `{id}` not found")))
+        }
+    }
+
+    /// Sends `worker/control` to a live worker. `Err` carries `(http_status, message)`.
+    pub async fn worker_control(
+        &self,
+        id: &str,
+        action: ControlAction,
+    ) -> std::result::Result<Value, (u16, String)> {
+        let handle = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| (404, format!("worker `{id}` is not online")))?;
+        if !handle.info.caps.control {
+            return Err((
+                409,
+                "worker does not accept remote control (old version, or started without --allow-remote-control)"
+                    .to_string(),
+            ));
+        }
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle
+                .rpc
+                .request("worker/control", json!({ "action": action.as_str() })),
+        )
+        .await
+        .map_err(|_| (504, "worker did not answer in time".to_string()))?;
+        match res {
+            Ok(v) => {
+                if let Some(d) = v.get("draining").and_then(Value::as_bool) {
+                    handle.draining.store(d, Ordering::Relaxed);
+                }
+                Ok(v)
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let status = if is_denied_message(&msg) || msg.contains("disabled") {
+                    403
+                } else {
+                    502
+                };
+                Err((status, msg))
+            }
+        }
+    }
+
     /// Subscribes to real-time connection and token lifecycle events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<ConnEvent> {
         self.registry.subscribe()
     }
+}
+
+fn build_inventory_view(
+    rec: &crate::fleet::inventory::WorkerRecord,
+    live: Option<&Arc<WorkerHandle>>,
+    now: u64,
+) -> WorkerInventoryView {
+    let server_version = env!("CARGO_PKG_VERSION");
+    let mut view = WorkerInventoryView {
+        id: rec.id.clone(),
+        status: "offline".to_string(),
+        online: false,
+        hostname: rec.hostname.clone(),
+        os: rec.os.clone(),
+        arch: rec.arch.clone(),
+        version: rec.version.clone(),
+        version_mismatch: !rec.version.is_empty() && rec.version != server_version,
+        tags: rec.effective_tags(),
+        hello_tags: rec.tags.clone(),
+        extra_tags: rec.extra_tags.clone(),
+        removed_tags: rec.removed_tags.clone(),
+        notes: rec.notes.clone(),
+        last_peer: rec.last_peer.clone(),
+        first_seen: rec.first_seen,
+        last_seen: rec.last_seen,
+        offline_secs: Some(now.saturating_sub(rec.last_seen)),
+        total_connected_secs: WorkerInventory::live_total_secs(rec, now),
+        last_disconnect_reason: rec.last_disconnect_reason.clone(),
+        connected_secs: None,
+        rtt_ms: None,
+        active_tasks: 0,
+        inflight: 0,
+        draining: false,
+        control: false,
+        prompt: false,
+        permission: None,
+        cwd: None,
+        token_name: None,
+    };
+    if let Some(w) = live {
+        let (status, rtt_ms, active_tasks, inflight) = worker_metrics(w);
+        view.status = status;
+        view.online = true;
+        view.version = w.info.version.clone();
+        view.version_mismatch = w.info.version != server_version;
+        view.tags = w.effective_tags();
+        view.offline_secs = None;
+        view.connected_secs = Some(w.connected_at.elapsed().as_secs());
+        view.rtt_ms = rtt_ms;
+        view.active_tasks = active_tasks;
+        view.inflight = inflight;
+        view.draining = w.is_draining();
+        view.control = w.info.caps.control;
+        view.prompt = w.info.caps.prompt;
+        view.permission = Some(w.info.permission.clone());
+        view.cwd = Some(w.info.cwd.clone());
+        view.token_name = Some(w.token_name.clone());
+        view.last_peer = w.info.peer.clone();
+    }
+    view
 }
 
 fn worker_metrics(w: &WorkerHandle) -> (String, Option<u64>, usize, usize) {
@@ -656,6 +889,7 @@ where
 
     if let Some(old) = existing {
         if old.nonce == hello.nonce {
+            old.note_disconnect("replaced by a new connection (same nonce)");
             let _ = old.kill.send(true);
         } else {
             let alive = tokio::time::timeout(
@@ -686,6 +920,7 @@ where
                 .await;
                 return Ok(());
             }
+            old.note_disconnect("replaced by a new connection (old one unresponsive)");
             let _ = old.kill.send(true);
         }
 
@@ -699,6 +934,7 @@ where
         };
         if let Some(other) = raced {
             if other.nonce == hello.nonce {
+                other.note_disconnect("replaced by a new connection (same nonce)");
                 let _ = other.kill.send(true);
             } else {
                 let _ = write_welcome(
@@ -769,8 +1005,12 @@ where
         RpcClient::spawn_with_limit(killable_reader, killable_writer, state.cfg.max_frame_bytes);
     let max_inflight = hello.caps.max_inflight.clamp(1, 16);
 
+    let worker_info = WorkerInfo::from_hello(&hello, peer.to_string());
+    let effective_tags = state
+        .inventory
+        .record_connect(&worker_info, now_unix_secs());
     let handle = Arc::new(WorkerHandle {
-        info: WorkerInfo::from_hello(&hello, peer.to_string()),
+        info: worker_info,
         nonce: hello.nonce.clone(),
         conn_id,
         token_id: auth.token_id,
@@ -782,6 +1022,9 @@ where
         rtt_ms: AtomicU32::new(RTT_UNSET),
         connected_at: Instant::now(),
         kill: kill_tx.clone(),
+        tags: std::sync::RwLock::new(effective_tags),
+        draining: AtomicBool::new(false),
+        disc_reason: std::sync::Mutex::new(None),
     });
 
     {
@@ -806,6 +1049,7 @@ where
     let notif_state = Arc::clone(&state);
     let notif_worker_id = hello.id.clone();
     let notif_kill = kill_tx.clone();
+    let notif_handle = Arc::clone(&handle);
     let notif_task = tokio::spawn(async move {
         while let Some(notif) = notif_rx.recv().await {
             match notif.method.as_str() {
@@ -837,12 +1081,19 @@ where
                     }
                 }
                 "worker/goodbye" => {
+                    let why = notif
+                        .params
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unspecified");
+                    notif_handle.note_disconnect(&format!("goodbye ({why})"));
                     let _ = notif_kill.send(true);
                     break;
                 }
                 _ => {}
             }
         }
+        notif_handle.note_disconnect("connection closed");
         let _ = notif_kill.send(true);
     });
 
@@ -852,6 +1103,8 @@ where
     let max_missed = state.cfg.max_missed.max(1);
     let hb_handle = Arc::clone(&handle);
     let hb_kill = kill_tx.clone();
+    let hb_inventory = Arc::clone(&state.inventory);
+    let hb_worker_id = hello.id.clone();
     let hb_task = tokio::spawn(async move {
         let start = tokio::time::Instant::now() + hb_interval;
         let mut ticker = tokio::time::interval_at(start, hb_interval);
@@ -866,14 +1119,19 @@ where
             .await;
 
             match res {
-                Ok(Ok(_)) => {
+                Ok(Ok(pong)) => {
                     hb_handle.missed_pings.store(0, Ordering::Relaxed);
+                    if let Some(d) = pong.get("draining").and_then(Value::as_bool) {
+                        hb_handle.draining.store(d, Ordering::Relaxed);
+                    }
+                    hb_inventory.touch(&hb_worker_id, now_unix_secs());
                     let rtt = sent_at.elapsed().as_millis().min((RTT_UNSET - 1) as u128) as u32;
                     hb_handle.rtt_ms.store(rtt, Ordering::Relaxed);
                 }
                 Ok(Err(_)) | Err(_) => {
                     let missed = hb_handle.missed_pings.fetch_add(1, Ordering::Relaxed) + 1;
                     if missed >= max_missed {
+                        hb_handle.note_disconnect("heartbeat timeout");
                         let _ = hb_kill.send(true);
                         break;
                     }
@@ -911,8 +1169,18 @@ where
     notif_task.abort();
     hb_task.abort();
     if kicked_by_registry {
+        handle.note_disconnect("kicked by admin");
         abort.abort();
     }
+    let disc_reason = handle
+        .disc_reason
+        .lock()
+        .expect("disc lock poisoned")
+        .clone()
+        .unwrap_or_else(|| "connection closed".to_string());
+    state
+        .inventory
+        .record_disconnect(&hello.id, &disc_reason, now_unix_secs());
 
     // Conditional cleanup: only remove this worker ID if our conn_id is still current.
     {
@@ -1323,7 +1591,7 @@ fn scope_check_workers(
     };
     let mut outside: Vec<&str> = matched
         .iter()
-        .filter(|w| !scope.allows_worker(&w.info))
+        .filter(|w| !scope.allows_worker(&w.eff_info()))
         .map(|w| w.info.id.as_str())
         .collect();
     if outside.is_empty() {
@@ -1351,7 +1619,7 @@ fn handle_ctl_list(
     let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
     let mut matched = state.snapshot_workers(&selector);
     if let Some(scope) = scope {
-        matched.retain(|w| scope.allows_worker(&w.info));
+        matched.retain(|w| scope.allows_worker(&w.eff_info()));
     }
 
     let mut views: Vec<WorkerView> = matched
@@ -1365,7 +1633,7 @@ fn handle_ctl_list(
                 arch: w.info.arch.clone(),
                 version: w.info.version.clone(),
                 cwd: w.info.cwd.clone(),
-                tags: w.info.tags.clone(),
+                tags: w.effective_tags(),
                 permission: w.info.permission.clone(),
                 allow_outside_workspace: w.info.allow_outside_workspace,
                 prompt: w.info.caps.prompt,
@@ -1375,6 +1643,7 @@ fn handle_ctl_list(
                 status,
                 active_tasks,
                 inflight,
+                draining: w.is_draining(),
                 token_id: Some(w.token_id.clone()),
                 token_name: Some(w.token_name.clone()),
             }
@@ -1916,7 +2185,7 @@ fn handle_ctl_cancel(
                 .lock()
                 .expect("workers lock poisoned")
                 .get(&wid)
-                .is_some_and(|w| scope.allows_worker(&w.info));
+                .is_some_and(|w| scope.allows_worker(&w.eff_info()));
             if !in_scope {
                 return Err((
                     ERR_DENIED,
@@ -2026,6 +2295,7 @@ mod tests {
                 prompt: true,
                 max_tasks: 2,
                 max_inflight: 4,
+                control: false,
             },
         }
     }
@@ -2561,6 +2831,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn effective_tags_drive_selectors_and_token_scope() {
+        use crate::fleet::tokens::{CreateTokenOpts, TokenScope};
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let (hw1, ws1) = spawn_test_worker(&state, "w-a", "web", 50201).await;
+        let (hw2, ws2) = spawn_test_worker(&state, "w-b", "db", 50202).await;
+        let core = state.admin_core();
+
+        let sel = Selector::parse("tag:prod").unwrap();
+        assert!(state.snapshot_workers(&sel).is_empty());
+
+        // Add `prod` to w-a and hide w-b's `db` tag; live handles update immediately.
+        let v = core
+            .patch_worker("w-a", Some(&["prod".to_string()]), None, Some("n"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.tags, vec!["prod".to_string(), "web".to_string()]);
+        core.patch_worker("w-b", None, Some(&["db".to_string()]), None)
+            .unwrap();
+        let ids = |s: &str| -> Vec<String> {
+            let mut v: Vec<String> = state
+                .snapshot_workers(&Selector::parse(s).unwrap())
+                .iter()
+                .map(|w| w.info.id.clone())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids("tag:prod"), vec!["w-a"]);
+        assert_eq!(ids("tag:web"), vec!["w-a"]);
+        assert!(ids("tag:db").is_empty());
+        assert_eq!(ids("all").len(), 2);
+
+        // A scoped ctl token sees workers through effective tags too.
+        let scoped = state
+            .tokens
+            .create_with(
+                "scoped",
+                Role::Ctl,
+                CreateTokenOpts {
+                    scope: Some(TokenScope {
+                        workers: vec!["tag:prod".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut ctl = TestCtl::connect(&state, &scoped.secret, 50203).await;
+        let r = ctl.call("fleet/list", json!({})).await;
+        let ws = r["result"]["workers"].as_array().unwrap();
+        assert_eq!(ws.len(), 1, "{r}");
+        assert_eq!(ws[0]["id"], "w-a");
+        assert_eq!(ws[0]["tags"], json!(["prod", "web"]));
+        // Overrides persist across a reconnect of the same worker id.
+        drop(ctl);
+        for h in [&hw1, &hw2] {
+            h.abort();
+        }
+        for h in [&ws1, &ws2] {
+            h.abort();
+        }
+        assert_eq!(
+            state.inventory.get("w-a").unwrap().effective_tags(),
+            vec!["prod".to_string(), "web".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_control_rpc_updates_draining_and_requires_caps() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+        // Worker without caps.control -> 409 without touching the wire.
+        let (hw0, ws0) = spawn_test_worker(&state, "w-old", "x", 50301).await;
+        let err = core
+            .worker_control("w-old", ControlAction::Drain)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 409);
+        assert_eq!(
+            core.worker_control("nope", ControlAction::Drain)
+                .await
+                .unwrap_err()
+                .0,
+            404
+        );
+        hw0.abort();
+        ws0.abort();
+
+        // Worker advertising control and answering worker/control.
+        let peer: SocketAddr = "127.0.0.1:50302".parse().unwrap();
+        let (srv_w, cli_w) = duplex(65536);
+        let (wr, ww) = tokio::io::split(srv_w);
+        let (cli_wr, mut cli_ww) = tokio::io::split(cli_w);
+        let mut hello = test_worker_hello("w-ctl", "n-ctl", None);
+        hello.caps.control = true;
+        let hw = tokio::spawn(handle_worker(wr, ww, peer, Arc::clone(&state), hello));
+        let side = tokio::spawn(async move {
+            let mut lines = BufReader::new(cli_wr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let result = match msg.get("method").and_then(Value::as_str) {
+                    Some("ping") => json!({ "pong": 1, "draining": false }),
+                    Some("worker/control") => {
+                        let a = msg["params"]["action"].as_str().unwrap().to_string();
+                        json!({ "ok": true, "action": a, "draining": a != "undrain" })
+                    }
+                    _ => continue,
+                };
+                let mut s = serde_json::to_string(
+                    &json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}),
+                )
+                .unwrap();
+                s.push('\n');
+                let _ = cli_ww.write_all(s.as_bytes()).await;
+                let _ = cli_ww.flush().await;
+            }
+        });
+        for _ in 0..100 {
+            if state.workers.lock().unwrap().contains_key("w-ctl") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let view = |c: &AdminCore| {
+            c.list_workers()
+                .into_iter()
+                .find(|w| w.id == "w-ctl")
+                .unwrap()
+        };
+        assert!(view(&core).control);
+        assert!(!view(&core).draining);
+        core.worker_control("w-ctl", ControlAction::Drain)
+            .await
+            .unwrap();
+        assert!(view(&core).draining);
+        core.worker_control("w-ctl", ControlAction::Undrain)
+            .await
+            .unwrap();
+        assert!(!view(&core).draining);
+        hw.abort();
+        side.abort();
     }
 
     #[tokio::test]

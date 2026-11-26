@@ -99,6 +99,7 @@ async fn send_worker_hello(
             prompt: true,
             max_tasks: 2,
             max_inflight: 4,
+            control: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();

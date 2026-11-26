@@ -511,6 +511,12 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_prompt: bool,
 
+        /// Let the fleet server drain/undrain/shutdown/restart this worker remotely
+        /// (`restart` exits with code 75; run under a supervisor such as systemd
+        /// `Restart=on-failure` or `Restart=always`)
+        #[arg(long = "allow-remote-control", default_value_t = false)]
+        allow_remote_control: bool,
+
         #[arg(long, default_value_t = 1)]
         max_tasks: usize,
 
@@ -978,6 +984,7 @@ async fn main() -> anyhow::Result<()> {
             allow_outside_workspace,
             allow_tools,
             no_prompt,
+            allow_remote_control,
             max_tasks,
             max_inflight,
             max_task_secs,
@@ -1011,6 +1018,7 @@ async fn main() -> anyhow::Result<()> {
                 max_inflight,
                 max_task_secs,
                 persist_history: !no_history,
+                allow_remote_control,
             };
             let code = run_worker(cfg).await?;
             if code != 0 {

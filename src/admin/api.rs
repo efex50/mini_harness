@@ -24,7 +24,7 @@ use crate::admin::rbac::required_level;
 use crate::config::BackendPreset;
 use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
-use crate::fleet::proto::random_hex_secure;
+use crate::fleet::proto::{ControlAction, random_hex_secure};
 use crate::fleet::registry::ConnEvent;
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
@@ -78,6 +78,21 @@ struct PromptBody {
 struct ApproveBody {
     req_id: String,
     allow: bool,
+}
+
+#[derive(Deserialize)]
+struct ControlBody {
+    action: ControlAction,
+}
+
+#[derive(Deserialize)]
+struct PatchWorkerBody {
+    #[serde(default)]
+    extra_tags: Option<Vec<String>>,
+    #[serde(default)]
+    removed_tags: Option<Vec<String>>,
+    #[serde(default)]
+    notes: Option<String>,
 }
 
 struct AdminAppState {
@@ -309,6 +324,13 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["tokens"] if method == "POST" => ("token.create".to_string(), None),
         ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
+        ["workers", id, "control"] => ("worker.control".to_string(), Some((*id).to_string())),
+        ["workers", id] if method == "PATCH" => {
+            ("worker.update".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id] if method == "DELETE" => {
+            ("worker.forget".to_string(), Some((*id).to_string()))
+        }
         ["agent", op] => (format!("admin_agent.{op}"), None),
         ["logout"] => ("admin.logout".to_string(), None),
         _ => (
@@ -341,10 +363,16 @@ fn audit_admin_request(
         "ttl_secs",
         "scope",
         "admin_level",
+        "action",
+        "extra_tags",
+        "removed_tags",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
         }
+    }
+    if let Some(notes) = body.get("notes").and_then(Value::as_str) {
+        detail.insert("notes".to_string(), Value::String(truncate_detail(notes)));
     }
     if let Some(text) = body.get("text").and_then(Value::as_str) {
         detail.insert("text".to_string(), Value::String(truncate_detail(text)));
@@ -486,6 +514,75 @@ async fn dispatch_authenticated(
             };
             let disconnected = app.core.disconnect_connection(conn_id);
             HttpResponse::json(200, &json!({ "disconnected": disconnected }))
+        }
+        ("GET", "/api/workers") => HttpResponse::json(
+            200,
+            &json!({
+                "server_version": env!("CARGO_PKG_VERSION"),
+                "persistent": app.core.fleet.inventory.is_persistent(),
+                "workers": app.core.list_workers(),
+            }),
+        ),
+        ("PATCH", p) if p.starts_with("/api/workers/") => {
+            let Some(id) = p
+                .strip_prefix("/api/workers/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: PatchWorkerBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.core.patch_worker(
+                id,
+                body.extra_tags.as_deref(),
+                body.removed_tags.as_deref(),
+                body.notes.as_deref(),
+            ) {
+                Ok(Some(view)) => HttpResponse::json(200, &json!({ "worker": view })),
+                Ok(None) => HttpResponse::error_json(404, "worker not found"),
+                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/workers/") => {
+            let Some(id) = p
+                .strip_prefix("/api/workers/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.forget_worker(id) {
+                Ok(()) => HttpResponse::json(200, &json!({ "forgotten": true })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/control") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/control") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: ControlBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => {
+                    return HttpResponse::error_json(
+                        400,
+                        "invalid JSON body (action: drain|undrain|shutdown|restart)",
+                    );
+                }
+            };
+            if body.action.is_terminal() && identity.principal.level < AdminLevel::Admin {
+                return HttpResponse::error_json(
+                    403,
+                    &format!(
+                        "insufficient role: `{}` requires admin",
+                        body.action.as_str()
+                    ),
+                );
+            }
+            match app.core.worker_control(id, body.action).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
         }
         ("GET", "/api/tokens") => {
             HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))

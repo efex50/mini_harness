@@ -14,9 +14,10 @@ use crate::acp::callbacks::{CallbackHandler, HarnessEvent};
 use crate::acp::types::SessionModels;
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
 use crate::fleet::proto::{
-    CancelTaskParams, ERR_DENIED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY,
-    FLEET_PROTO_VERSION, FleetTicket, RunTaskParams, ToolCallParams, Welcome, WorkerCaps,
-    WorkerHello, backoff_delay, event_to_json, random_hex, read_line_capped, validate_worker_id,
+    CancelTaskParams, ControlAction, ControlParams, ERR_DENIED, ERR_INVALID_PARAMS,
+    ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, FLEET_PROTO_VERSION, FleetTicket, RunTaskParams,
+    ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, backoff_delay,
+    event_to_json, random_hex, read_line_capped, validate_worker_id,
 };
 use crate::rpc::{IncomingRequest, RpcClient};
 use crate::tools::{HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard};
@@ -37,6 +38,8 @@ pub struct WorkerConfig {
     pub max_inflight: usize,
     pub max_task_secs: u64,
     pub persist_history: bool,
+    /// Accept `worker/control` (drain/undrain/shutdown/restart) from the fleet server.
+    pub allow_remote_control: bool,
 }
 
 fn read_hostname_raw() -> String {
@@ -104,6 +107,8 @@ struct WorkerRuntime {
     inflight_sem: Arc<Semaphore>,
     active_tasks: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     tasks_finished: Arc<Notify>,
+    /// `Some(code)` once a remote `shutdown`/`restart` asks the daemon to exit with `code`.
+    exit_tx: watch::Sender<Option<i32>>,
 }
 
 impl WorkerRuntime {
@@ -143,6 +148,7 @@ impl WorkerRuntime {
             inflight_sem: Arc::new(Semaphore::new(max_inflight)),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             tasks_finished: Arc::new(Notify::new()),
+            exit_tx: watch::channel(None).0,
         })
     }
 
@@ -151,7 +157,14 @@ impl WorkerRuntime {
             "ping" => {
                 *self.last_ping.lock().await = Instant::now();
                 let ts = req.params.get("ts").cloned().unwrap_or(Value::Null);
-                let _ = req.responder.ok(json!({ "pong": ts })).await;
+                let draining = self.draining.load(Ordering::SeqCst);
+                let _ = req
+                    .responder
+                    .ok(json!({ "pong": ts, "draining": draining }))
+                    .await;
+            }
+            "worker/control" => {
+                self.handle_control(req).await;
             }
             "harness/tool_call" => {
                 self.handle_tool_call(req).await;
@@ -168,6 +181,60 @@ impl WorkerRuntime {
                     .err(ERR_METHOD_NOT_FOUND, format!("method not found: {other}"))
                     .await;
             }
+        }
+    }
+
+    /// Remote lifecycle control (`worker/control`). Opt-in via `--allow-remote-control`.
+    ///
+    /// `restart` exits with [`WORKER_RESTART_EXIT_CODE`]; a supervisor (systemd
+    /// `Restart=on-failure` / `Restart=always`) is expected to start the worker again.
+    async fn handle_control(&self, req: IncomingRequest) {
+        if !self.cfg.allow_remote_control {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "remote control is disabled on this worker (start it with --allow-remote-control)",
+                )
+                .await;
+            return;
+        }
+        let params: ControlParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let exit_code = match params.action {
+            ControlAction::Drain => {
+                self.draining.store(true, Ordering::SeqCst);
+                None
+            }
+            ControlAction::Undrain => {
+                self.draining.store(false, Ordering::SeqCst);
+                None
+            }
+            ControlAction::Shutdown => Some(0),
+            ControlAction::Restart => Some(WORKER_RESTART_EXIT_CODE),
+        };
+        if exit_code.is_some() {
+            // Stop accepting new work immediately; the connection loop does the graceful drain.
+            self.draining.store(true, Ordering::SeqCst);
+        }
+        let _ = req
+            .responder
+            .ok(json!({
+                "ok": true,
+                "action": params.action.as_str(),
+                "draining": self.draining.load(Ordering::SeqCst),
+            }))
+            .await;
+        if let Some(code) = exit_code {
+            let _ = self.exit_tx.send(Some(code));
         }
     }
 
@@ -642,6 +709,7 @@ async fn run_worker_connection(
             prompt: cfg.allow_prompt,
             max_tasks: cfg.max_tasks,
             max_inflight: cfg.max_inflight,
+            control: cfg.allow_remote_control,
         },
     };
     let mut hello_line = serde_json::to_string(&hello)?;
@@ -697,6 +765,7 @@ async fn run_worker_connection(
     let (rpc, mut req_rx, mut notif_rx) =
         RpcClient::spawn_with_limit(buf_reader, writer, 4 * 1024 * 1024);
     let runtime = WorkerRuntime::new(cfg.clone(), guard.clone(), rpc.clone());
+    let mut exit_rx = runtime.exit_tx.subscribe();
 
     let disconnect_reason = loop {
         let elapsed = runtime.last_ping.lock().await.elapsed();
@@ -723,6 +792,20 @@ async fn run_worker_connection(
             _ = tokio::time::sleep(remaining) => {
                 if runtime.last_ping.lock().await.elapsed() >= watchdog_timeout {
                     break "heartbeat watchdog expired".to_string();
+                }
+            }
+            res = exit_rx.changed() => {
+                if res.is_ok() && let Some(code) = *exit_rx.borrow() {
+                    runtime.cancel_all_and_drain(Duration::from_secs(5)).await;
+                    let _ = rpc
+                        .notify("worker/goodbye", json!({ "reason": "remote_control" }))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    return Ok(if code == 0 {
+                        ConnectionExit::Shutdown
+                    } else {
+                        ConnectionExit::Fatal(code)
+                    });
                 }
             }
             _ = wait_shutdown_flag(shutdown_rx) => {
@@ -763,10 +846,18 @@ mod tests {
             max_inflight: 4,
             max_task_secs: 60,
             persist_history: false,
+            allow_remote_control: false,
         }
     }
 
     async fn spawn_test_runtime(cfg: WorkerConfig) -> (RpcClient, tokio::task::JoinHandle<()>) {
+        let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+        (peer, task)
+    }
+
+    async fn spawn_test_runtime_rt(
+        cfg: WorkerConfig,
+    ) -> (RpcClient, tokio::task::JoinHandle<()>, Arc<WorkerRuntime>) {
         let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
         let (worker_stream, peer_stream) = tokio::io::duplex(64 * 1024);
         let (w_read, w_write) = tokio::io::split(worker_stream);
@@ -778,6 +869,7 @@ mod tests {
             RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
 
         let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+        let rt_out = Arc::clone(&rt);
         let loop_task = tokio::spawn(async move {
             while let Some(req) = worker_req_rx.recv().await {
                 let r = Arc::clone(&rt);
@@ -786,7 +878,77 @@ mod tests {
                 });
             }
         });
-        (peer_rpc, loop_task)
+        (peer_rpc, loop_task, rt_out)
+    }
+
+    #[tokio::test]
+    async fn control_is_denied_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        assert!(!cfg.allow_remote_control);
+        let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+        for action in ["drain", "shutdown", "restart"] {
+            let err = peer
+                .request("worker/control", json!({ "action": action }))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("remote control is disabled"),
+                "{err:#}"
+            );
+        }
+        assert!(!rt.draining.load(Ordering::SeqCst));
+        assert!(rt.exit_tx.subscribe().borrow().is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn control_drain_undrain_and_exit_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.allow_remote_control = true;
+        let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+        let tool = json!({ "name": "ls", "arguments": {} });
+
+        let pong = peer.request("ping", json!({ "ts": 1 })).await.unwrap();
+        assert_eq!(pong["draining"], false);
+
+        let r = peer
+            .request("worker/control", json!({ "action": "drain" }))
+            .await
+            .unwrap();
+        assert_eq!(r["draining"], true);
+        let pong = peer.request("ping", json!({ "ts": 2 })).await.unwrap();
+        assert_eq!(pong["draining"], true);
+        let err = peer
+            .request("harness/tool_call", tool.clone())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("draining"));
+
+        let r = peer
+            .request("worker/control", json!({ "action": "undrain" }))
+            .await
+            .unwrap();
+        assert_eq!(r["draining"], false);
+        let ok = peer.request("harness/tool_call", tool).await.unwrap();
+        assert_eq!(ok["isError"], false);
+
+        assert!(
+            peer.request("worker/control", json!({ "action": "bogus" }))
+                .await
+                .is_err()
+        );
+        assert!(rt.exit_tx.subscribe().borrow().is_none());
+
+        let mut exit_rx = rt.exit_tx.subscribe();
+        peer.request("worker/control", json!({ "action": "restart" }))
+            .await
+            .unwrap();
+        exit_rx.changed().await.unwrap();
+        assert_eq!(*exit_rx.borrow(), Some(WORKER_RESTART_EXIT_CODE));
+        assert!(rt.draining.load(Ordering::SeqCst));
+        task.abort();
     }
 
     #[tokio::test]

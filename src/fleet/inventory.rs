@@ -1,0 +1,504 @@
+//! Persistent "known workers" inventory (F6) plus admin-managed tag overrides and notes (F10).
+//!
+//! Stored as `workers.json` next to the token store (memory-only when there is no token store).
+//! Online/offline status is *not* persisted: it is derived at listing time from the live registry.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::fleet::proto::WorkerInfo;
+
+const INVENTORY_FORMAT: u32 = 1;
+/// Minimum interval between throttled (periodic) disk flushes.
+const PERIODIC_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+pub const MAX_NOTES_LEN: usize = 2000;
+pub const MAX_TAGS: usize = 32;
+pub const MAX_TAG_LEN: usize = 64;
+
+/// Persisted record of one worker id that has ever connected.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerRecord {
+    pub id: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub version: String,
+    /// Tags from the worker's last hello (before admin overrides).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Admin-added tags.
+    #[serde(default)]
+    pub extra_tags: Vec<String>,
+    /// Hello tags hidden by an admin.
+    #[serde(default)]
+    pub removed_tags: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub last_peer: String,
+    #[serde(default)]
+    pub first_seen: u64,
+    #[serde(default)]
+    pub last_seen: u64,
+    #[serde(default)]
+    pub total_connected_secs: u64,
+    #[serde(default)]
+    pub last_disconnect_reason: Option<String>,
+    /// Unix seconds of the last accounting tick while connected (`None` while offline).
+    #[serde(skip)]
+    last_tick: Option<u64>,
+}
+
+impl WorkerRecord {
+    /// Effective tags: `(hello tags - removed) U extra`, sorted and de-duplicated.
+    pub fn effective_tags(&self) -> Vec<String> {
+        effective_tags(&self.tags, &self.extra_tags, &self.removed_tags)
+    }
+}
+
+/// `(hello - removed) U extra`, sorted and de-duplicated.
+pub fn effective_tags(hello: &[String], extra: &[String], removed: &[String]) -> Vec<String> {
+    let mut set: BTreeSet<String> = hello
+        .iter()
+        .filter(|t| !removed.contains(t))
+        .cloned()
+        .collect();
+    set.extend(extra.iter().cloned());
+    set.into_iter().collect()
+}
+
+/// Validates and normalizes an admin-supplied tag list.
+pub fn normalize_tags(raw: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut set = BTreeSet::new();
+    for t in raw {
+        let t = t.trim();
+        if t.is_empty() || t.len() > MAX_TAG_LEN {
+            bail!("tag must be 1..={MAX_TAG_LEN} characters");
+        }
+        if !t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/'))
+        {
+            bail!("tag `{t}` may only contain [A-Za-z0-9._:/-]");
+        }
+        set.insert(t.to_string());
+    }
+    if set.len() > MAX_TAGS {
+        bail!("at most {MAX_TAGS} tags are allowed");
+    }
+    Ok(set.into_iter().collect())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InventoryFile {
+    version: u32,
+    workers: Vec<WorkerRecord>,
+}
+
+struct Inner {
+    records: HashMap<String, WorkerRecord>,
+    dirty: bool,
+    last_saved: Instant,
+}
+
+/// Thread-safe inventory of known workers with optional JSON persistence.
+pub struct WorkerInventory {
+    path: Option<PathBuf>,
+    inner: Mutex<Inner>,
+}
+
+/// Default inventory path next to the token store: `<dir of tokens.json>/workers.json`.
+pub fn default_inventory_path_for(token_store: &Path) -> PathBuf {
+    token_store
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("workers.json"))
+        .unwrap_or_else(|| PathBuf::from("workers.json"))
+}
+
+impl WorkerInventory {
+    /// In-memory inventory (nothing is written to disk).
+    pub fn memory() -> Self {
+        Self::build(None, HashMap::new())
+    }
+
+    /// Opens (or creates lazily) the inventory at `path`, loading any existing records.
+    pub fn open(path: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let path = path.into();
+        let mut records = HashMap::new();
+        match std::fs::read(&path) {
+            Ok(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
+                let file: InventoryFile = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("failed to parse worker inventory {path:?}"))?;
+                for rec in file.workers {
+                    records.insert(rec.id.clone(), rec);
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read worker inventory {path:?}"));
+            }
+        }
+        Ok(Self::build(Some(path), records))
+    }
+
+    fn build(path: Option<PathBuf>, records: HashMap<String, WorkerRecord>) -> Self {
+        Self {
+            path,
+            inner: Mutex::new(Inner {
+                records,
+                dirty: false,
+                last_saved: Instant::now(),
+            }),
+        }
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.path.is_some()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().expect("inventory lock poisoned")
+    }
+
+    fn flush(&self, inner: &mut Inner) {
+        inner.dirty = true;
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let mut workers: Vec<WorkerRecord> = inner.records.values().cloned().collect();
+        workers.sort_by(|a, b| a.id.cmp(&b.id));
+        let file = InventoryFile {
+            version: INVENTORY_FORMAT,
+            workers,
+        };
+        let res = serde_json::to_vec_pretty(&file)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| write_atomic(path, &bytes));
+        match res {
+            Ok(()) => {
+                inner.dirty = false;
+                inner.last_saved = Instant::now();
+            }
+            Err(err) => eprintln!("[fleet] failed to persist worker inventory: {err:#}"),
+        }
+    }
+
+    /// Records a (re)connection and returns the effective tags for the live worker.
+    pub fn record_connect(&self, info: &WorkerInfo, now: u64) -> Vec<String> {
+        let mut inner = self.lock();
+        let rec = inner
+            .records
+            .entry(info.id.clone())
+            .or_insert_with(|| WorkerRecord {
+                id: info.id.clone(),
+                hostname: String::new(),
+                os: String::new(),
+                arch: String::new(),
+                version: String::new(),
+                tags: Vec::new(),
+                extra_tags: Vec::new(),
+                removed_tags: Vec::new(),
+                notes: String::new(),
+                last_peer: String::new(),
+                first_seen: now,
+                last_seen: now,
+                total_connected_secs: 0,
+                last_disconnect_reason: None,
+                last_tick: None,
+            });
+        // A replaced connection may not have been closed out yet: account what we know.
+        if let Some(prev) = rec.last_tick.take() {
+            rec.total_connected_secs += now.saturating_sub(prev);
+        }
+        rec.hostname = info.hostname.clone();
+        rec.os = info.os.clone();
+        rec.arch = info.arch.clone();
+        rec.version = info.version.clone();
+        rec.tags = info.tags.clone();
+        rec.last_peer = info.peer.clone();
+        rec.last_seen = now;
+        rec.last_tick = Some(now);
+        let eff = rec.effective_tags();
+        self.flush(&mut inner);
+        eff
+    }
+
+    /// Periodic accounting while a worker is online (disk flush is throttled).
+    pub fn touch(&self, id: &str, now: u64) {
+        let mut inner = self.lock();
+        let Some(rec) = inner.records.get_mut(id) else {
+            return;
+        };
+        if let Some(prev) = rec.last_tick {
+            rec.total_connected_secs += now.saturating_sub(prev);
+            rec.last_tick = Some(now);
+        }
+        rec.last_seen = now;
+        inner.dirty = true;
+        if inner.last_saved.elapsed() >= PERIODIC_SAVE_INTERVAL {
+            self.flush(&mut inner);
+        }
+    }
+
+    /// Records a disconnect with a human-readable reason.
+    pub fn record_disconnect(&self, id: &str, reason: &str, now: u64) {
+        let mut inner = self.lock();
+        let Some(rec) = inner.records.get_mut(id) else {
+            return;
+        };
+        if let Some(prev) = rec.last_tick.take() {
+            rec.total_connected_secs += now.saturating_sub(prev);
+        }
+        rec.last_seen = now;
+        rec.last_disconnect_reason = Some(reason.to_string());
+        self.flush(&mut inner);
+    }
+
+    pub fn get(&self, id: &str) -> Option<WorkerRecord> {
+        self.lock().records.get(id).cloned()
+    }
+
+    pub fn list(&self) -> Vec<WorkerRecord> {
+        let mut v: Vec<WorkerRecord> = self.lock().records.values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Updates admin-managed overrides. `None` leaves a field unchanged. Returns the new record.
+    pub fn patch(
+        &self,
+        id: &str,
+        extra_tags: Option<&[String]>,
+        removed_tags: Option<&[String]>,
+        notes: Option<&str>,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let extra = extra_tags.map(normalize_tags).transpose()?;
+        let removed = removed_tags.map(normalize_tags).transpose()?;
+        if let Some(n) = notes
+            && n.chars().count() > MAX_NOTES_LEN
+        {
+            bail!("notes are limited to {MAX_NOTES_LEN} characters");
+        }
+        let mut inner = self.lock();
+        let Some(rec) = inner.records.get_mut(id) else {
+            return Ok(None);
+        };
+        if let Some(e) = extra {
+            rec.extra_tags = e;
+        }
+        if let Some(r) = removed {
+            rec.removed_tags = r;
+        }
+        if let Some(n) = notes {
+            rec.notes = n.to_string();
+        }
+        let out = rec.clone();
+        self.flush(&mut inner);
+        Ok(Some(out))
+    }
+
+    /// Forgets a worker. Returns `true` if a record was removed.
+    pub fn forget(&self, id: &str) -> bool {
+        let mut inner = self.lock();
+        let removed = inner.records.remove(id).is_some();
+        if removed {
+            self.flush(&mut inner);
+        }
+        removed
+    }
+
+    /// Total seconds connected including the currently running session.
+    pub fn live_total_secs(rec: &WorkerRecord, now: u64) -> u64 {
+        rec.total_connected_secs
+            + rec
+                .last_tick
+                .map(|t| now.saturating_sub(t))
+                .unwrap_or_default()
+    }
+
+    /// Forces a flush of pending periodic updates.
+    pub fn save(&self) {
+        let mut inner = self.lock();
+        if inner.dirty {
+            self.flush(&mut inner);
+        }
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)
+                .with_context(|| format!("failed to create inventory directory {p:?}"))?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workers.json");
+    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
+/// Merged online/offline view of one known worker, as served by `GET /api/workers`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerInventoryView {
+    pub id: String,
+    /// `online` | `busy` | `degraded` | `offline`.
+    pub status: String,
+    pub online: bool,
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    pub version_mismatch: bool,
+    /// Effective tags (what selectors and token scopes see).
+    pub tags: Vec<String>,
+    pub hello_tags: Vec<String>,
+    pub extra_tags: Vec<String>,
+    pub removed_tags: Vec<String>,
+    pub notes: String,
+    pub last_peer: String,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    /// Seconds since the worker disconnected (`None` while online).
+    pub offline_secs: Option<u64>,
+    pub total_connected_secs: u64,
+    pub last_disconnect_reason: Option<String>,
+    pub connected_secs: Option<u64>,
+    pub rtt_ms: Option<u64>,
+    pub active_tasks: usize,
+    pub inflight: usize,
+    pub draining: bool,
+    /// Worker advertises (and has opted in to) remote lifecycle control.
+    pub control: bool,
+    pub prompt: bool,
+    pub permission: Option<String>,
+    pub cwd: Option<String>,
+    pub token_name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::WorkerCaps;
+
+    fn info(id: &str, tags: &[&str]) -> WorkerInfo {
+        WorkerInfo {
+            id: id.to_string(),
+            nonce: "n".to_string(),
+            version: "1.2.3".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            hostname: "host".to_string(),
+            cwd: "/w".to_string(),
+            tags: tags.iter().map(ToString::to_string).collect(),
+            permission: "auto-read".to_string(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps::default(),
+            peer: "10.0.0.1:5555".to_string(),
+        }
+    }
+
+    #[test]
+    fn effective_tag_math() {
+        let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            effective_tags(&s(&["a", "b"]), &s(&["c", "a"]), &s(&["b"])),
+            s(&["a", "c"])
+        );
+        assert!(normalize_tags(&s(&["bad tag"])).is_err());
+        assert!(normalize_tags(&s(&[""])).is_err());
+        assert_eq!(normalize_tags(&s(&[" x ", "x"])).unwrap(), s(&["x"]));
+    }
+
+    #[test]
+    fn persistence_round_trip_and_offline_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("workers.json");
+        {
+            let inv = WorkerInventory::open(&path).unwrap();
+            assert!(inv.is_empty());
+            let eff = inv.record_connect(&info("w1", &["gpu", "linux"]), 1000);
+            assert_eq!(eff, vec!["gpu".to_string(), "linux".to_string()]);
+            inv.touch("w1", 1030);
+            inv.patch(
+                "w1",
+                Some(&["prod".to_string()]),
+                Some(&["gpu".to_string()]),
+                Some("rack 4"),
+            )
+            .unwrap()
+            .unwrap();
+            inv.record_disconnect("w1", "heartbeat timeout", 1100);
+        }
+        let inv = WorkerInventory::open(&path).unwrap();
+        let rec = inv.get("w1").expect("persisted");
+        assert_eq!(rec.first_seen, 1000);
+        assert_eq!(rec.last_seen, 1100);
+        assert_eq!(rec.total_connected_secs, 100);
+        assert_eq!(
+            rec.last_disconnect_reason.as_deref(),
+            Some("heartbeat timeout")
+        );
+        assert_eq!(rec.notes, "rack 4");
+        assert_eq!(
+            rec.effective_tags(),
+            vec!["linux".to_string(), "prod".to_string()]
+        );
+        assert_eq!(WorkerInventory::live_total_secs(&rec, 9999), 100);
+
+        // Reconnect keeps overrides, refreshes hello data, keeps first_seen.
+        let eff = inv.record_connect(&info("w1", &["gpu", "arm"]), 2000);
+        assert_eq!(eff, vec!["arm".to_string(), "prod".to_string()]);
+        assert_eq!(inv.get("w1").unwrap().first_seen, 1000);
+        assert!(inv.forget("w1"));
+        assert!(!inv.forget("w1"));
+        assert!(WorkerInventory::open(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn patch_unknown_and_invalid() {
+        let inv = WorkerInventory::memory();
+        assert!(inv.patch("nope", None, None, Some("x")).unwrap().is_none());
+        inv.record_connect(&info("w", &[]), 1);
+        assert!(
+            inv.patch("w", Some(&["a b".to_string()]), None, None)
+                .is_err()
+        );
+        assert!(
+            inv.patch("w", None, None, Some(&"x".repeat(MAX_NOTES_LEN + 1)))
+                .is_err()
+        );
+    }
+}

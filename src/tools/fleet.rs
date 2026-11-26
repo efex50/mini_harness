@@ -265,6 +265,7 @@ mod tests {
                 status: "online".to_string(),
                 active_tasks: 0,
                 inflight: 0,
+                draining: false,
                 token_id: None,
                 token_name: None,
             }],
