@@ -1544,6 +1544,7 @@ async fn handle_key_event(
                             | "/resume"
                             | "/compact"
                             | "/settings"
+                            | "/role"
                             | "/config"
                             | "/settings compact-model"
                             | "/settings compact-reasoning"
@@ -2524,6 +2525,9 @@ async fn handle_slash_command(
         "/settings" | "/config" => {
             handle_settings_command(app, rest);
         }
+        "/role" => {
+            handle_settings_command(app, &format!("role {rest}"));
+        }
         "/export" => {
             let path_arg = if rest.is_empty() { None } else { Some(rest) };
             export_transcript(app, session.map(Arc::as_ref), guard, path_arg);
@@ -2993,6 +2997,10 @@ fn compute_slash_suggestions(
             ("/session", "List, start new, or switch saved sessions"),
             ("/compact", "Summarize conversation into a fresh session"),
             ("/settings", "View or update compact model & settings"),
+            (
+                "/role",
+                "Set subagent role model: /role <role> <backend> <model> [reasoning]",
+            ),
             ("/history", "List saved conversation sessions"),
             ("/export", "Export full transcript to a file (Ctrl+O)"),
             ("/pager", "Open full transcript in $PAGER"),
@@ -3593,7 +3601,7 @@ fn format_reasoning_desc(info: &ModelInfo, is_active: bool) -> String {
 }
 
 fn parse_subagent_command(rest: &str) -> Result<(String, Option<String>, String), &'static str> {
-    const USAGE: &str = "Usage: /subagent <backend> [--model <id>] <prompt...>";
+    const USAGE: &str = "Usage: /subagent <backend|role[/backend]> [--model <id>] <prompt...> (roles: coder, designer, fast, custom)";
     let trimmed = rest.trim();
     let Some((backend, after_backend)) = split_first_token(trimmed) else {
         return Err(USAGE);
@@ -3665,8 +3673,14 @@ fn replay_resumed_session(app: &mut TuiApp, session: &AcpSession) {
                 worker,
                 task_summary,
                 status,
+                role,
                 ..
             } => {
+                let role_note = role
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| format!("{r}:"))
+                    .unwrap_or_default();
                 let model_note = model
                     .as_deref()
                     .filter(|m| !m.is_empty())
@@ -3680,7 +3694,7 @@ fn replay_resumed_session(app: &mut TuiApp, session: &AcpSession) {
                 app.push_entry(
                     TranscriptKind::System,
                     format!(
-                        "[subagent {session_id}] ({backend}{model_note}{worker_note}, {status}): {task_summary}"
+                        "[subagent {session_id}] ({role_note}{backend}{model_note}{worker_note}, {status}): {task_summary}"
                     ),
                 );
             }
@@ -4042,6 +4056,11 @@ fn handle_settings_command(app: &mut TuiApp, rest: &str) {
                         "  advisor_model     = {}",
                         format_advisor_model_setting(&settings)
                     ),
+                    &crate::settings::format_subagent_settings(&settings)
+                        .iter()
+                        .map(|l| format!("  {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                     &format!("  settings_file     = {}", path.display()),
                     "Commands: /settings show | /settings compact-model <model|backend/model|default> | /settings compact-reasoning <level|default> | /settings advisor-model <model|backend/model|default> | /settings reset",
                 ]
@@ -4152,6 +4171,21 @@ fn handle_settings_command(app: &mut TuiApp, rest: &str) {
                 }
             }
         }
+        "role" | "subagent" => {
+            let mut settings = load_settings();
+            let applied = if sub.eq_ignore_ascii_case("role") {
+                crate::settings::apply_role_command(&mut settings, arg)
+            } else {
+                crate::settings::apply_subagent_setting(&mut settings, arg)
+            };
+            match applied.and_then(|msg| save_settings(&settings).map(|p| (msg, p))) {
+                Ok((msg, path)) => app.push_entry(
+                    TranscriptKind::System,
+                    format!("[settings] {msg} (saved to {})", path.display()),
+                ),
+                Err(err) => app.push_entry(TranscriptKind::Error, format!("[settings] {err}")),
+            }
+        }
         "reset" => {
             let settings = HarnessSettings::default();
             match save_settings(&settings) {
@@ -4175,7 +4209,7 @@ fn handle_settings_command(app: &mut TuiApp, rest: &str) {
         _ => {
             app.push_entry(
                 TranscriptKind::Error,
-                "Usage: /settings [show | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | reset]"
+                "Usage: /settings [show | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | reset]"
                     .to_string(),
             );
         }

@@ -14,14 +14,20 @@ use crate::config::{
 };
 
 use super::WorkspaceGuard;
+use super::roles::{self, RoleSelection};
+use super::subagent_pool::{self, GateGuard, PooledSession, StaggerGate, StaggerRole};
 
 pub const DEPTH_ENV: &str = "MINI_HARNESS_SUBAGENT_DEPTH";
 pub const MAX_DEPTH_ENV: &str = "MINI_HARNESS_MAX_SUBAGENT_DEPTH";
 pub const DEFAULT_MAX_DEPTH: usize = 2;
+/// Env override for the upper bound of `timeout_ms` (takes precedence over settings).
+pub const MAX_TIMEOUT_ENV: &str = "MINI_HARNESS_SUBAGENT_MAX_TIMEOUT_MS";
+
+/// Constant leading text of the advisor-enabled prompt (TODO C10); dynamic details trail the prompt.
+const ADVISOR_PROMPT_PREFIX: &str = "[Advisor enabled] You may call `subagent(action=\"advise\", prompt=\"...\")` to consult a senior technical advisor if you get stuck (limits and advisor model are listed in the trailing [Advisor limits] line).";
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MIN_TIMEOUT_MS: u64 = 1_000;
-const MAX_TIMEOUT_MS: u64 = 600_000;
 const REPLAY_MAX_CHARS: usize = 12_000;
 
 #[derive(Debug, Clone, Default)]
@@ -33,10 +39,20 @@ pub struct RemoteSubagentTarget {
     pub advisor: Option<crate::fleet::proto::AdvisorPolicy>,
 }
 
-#[derive(Debug)]
 pub struct AdvisorRuntime {
     pub policy: crate::fleet::proto::AdvisorPolicy,
     pub used_calls: AtomicUsize,
+    /// Lazily opened advisor session shared by all advise calls of one subagent run (C5).
+    session: Mutex<Option<AdvisorSession>>,
+}
+
+impl std::fmt::Debug for AdvisorRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdvisorRuntime")
+            .field("policy", &self.policy)
+            .field("used_calls", &self.used_calls)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AdvisorRuntime {
@@ -44,6 +60,15 @@ impl AdvisorRuntime {
         Self {
             policy,
             used_calls: AtomicUsize::new(0),
+            session: Mutex::new(None),
+        }
+    }
+
+    /// Closes the shared advisor session, if one was opened. Dropping the runtime also kills
+    /// the advisor process (`kill_on_drop`), this is the explicit, awaited variant.
+    pub async fn shutdown(&self) {
+        if let Some(adv) = self.session.lock().await.take() {
+            adv.close().await;
         }
     }
 }
@@ -52,6 +77,10 @@ impl AdvisorRuntime {
 pub struct SubagentArgs {
     pub action: Option<String>,
     pub backend: Option<String>,
+    /// Subagent role: `coder`, `designer`, `fast`, `custom` (also `role/backend`, e.g.
+    /// `coder/claude`). Absent means `custom` (free backend/model/reasoning).
+    #[serde(default)]
+    pub role: Option<String>,
     #[serde(default)]
     pub prompt: String,
     pub model: Option<String>,
@@ -74,6 +103,9 @@ pub struct SubagentArgs {
     pub advisor_backend: Option<String>,
     #[serde(default)]
     pub advisor_model: Option<String>,
+    /// Optional role (`coder`/`designer`/`fast`) used to pick the advisor's backend/model.
+    #[serde(default)]
+    pub advisor_role: Option<String>,
     #[serde(default)]
     pub advisor_max_calls: Option<usize>,
 }
@@ -116,6 +148,8 @@ impl JobStatus {
 struct BackgroundSubagentJob {
     id: String,
     backend: String,
+    role: String,
+    reasoning: Option<String>,
     model: std::sync::Mutex<String>,
     session_id: std::sync::Mutex<Option<String>>,
     started: Instant,
@@ -128,6 +162,17 @@ struct BackgroundSubagentJob {
 }
 
 impl BackgroundSubagentJob {
+    /// e.g. `coder/claude:sonnet-high`.
+    fn label(&self) -> String {
+        let model = self.model.lock().unwrap().clone();
+        roles::role_label(
+            &self.role,
+            &self.backend,
+            Some(&model),
+            self.reasoning.as_deref(),
+        )
+    }
+
     fn elapsed_ms(&self) -> u128 {
         let end = self.finished.lock().unwrap().unwrap_or_else(Instant::now);
         end.saturating_duration_since(self.started).as_millis()
@@ -149,11 +194,23 @@ struct PreparedRun {
     prompt: String,
     prior_turns: Option<SessionTurns>,
     has_resume: bool,
-    timeout_ms: u64,
+    /// `None` = no timeout (background job without explicit `timeout_ms`).
+    timeout_ms: Option<u64>,
     next_depth: usize,
     requested_model: Option<String>,
     remote: Option<RemoteSubagentTarget>,
     advisor: Option<crate::fleet::proto::AdvisorPolicy>,
+    selection: RoleSelection,
+    pool_ttl: Duration,
+    stagger_enabled: bool,
+    stagger_leader: Option<Arc<StaggerGate>>,
+}
+
+/// Role/reasoning facts reported in result headers.
+struct RunMeta {
+    role: String,
+    reasoning: Option<String>,
+    note: Option<String>,
 }
 
 fn non_empty_opt(val: Option<&str>) -> Option<String> {
@@ -203,14 +260,33 @@ pub fn build_advisor_policy(
     args: &SubagentArgs,
     parent_backend: BackendPreset,
 ) -> Option<crate::fleet::proto::AdvisorPolicy> {
+    let sel = resolve_advisor_role(args).ok().flatten();
+    build_advisor_policy_with(args, parent_backend, sel.as_ref())
+}
+
+/// Like [`build_advisor_policy`] with an already-resolved `advisor_role` selection, whose
+/// backend/model/reasoning take the place of the unset explicit advisor options.
+fn build_advisor_policy_with(
+    args: &SubagentArgs,
+    parent_backend: BackendPreset,
+    role_sel: Option<&RoleSelection>,
+) -> Option<crate::fleet::proto::AdvisorPolicy> {
     let fallback = parent_backend.to_string();
-    build_advisor_policy_from_opts(
+    let backend = non_empty_opt(args.advisor_backend.as_deref())
+        .or_else(|| role_sel.and_then(|s| s.backend.clone()));
+    let model = non_empty_opt(args.advisor_model.as_deref())
+        .or_else(|| role_sel.and_then(|s| s.model.clone()));
+    let mut policy = build_advisor_policy_from_opts(
         args.advisor,
-        args.advisor_backend.as_deref(),
-        args.advisor_model.as_deref(),
+        backend.as_deref(),
+        model.as_deref(),
         args.advisor_max_calls,
         Some(&fallback),
-    )
+    )?;
+    if let Some(r) = role_sel.and_then(|s| s.reasoning.clone()) {
+        policy.reasoning = Some(r);
+    }
+    Some(policy)
 }
 
 pub fn current_depth_from_env() -> usize {
@@ -273,12 +349,19 @@ pub async fn run_subagent_with_full_context(
                 if args.prompt.trim().is_empty() {
                     bail!("subagent prompt cannot be empty");
                 }
-                let parent_backend = args
-                    .backend
-                    .as_deref()
-                    .and_then(|b| parse_backend_name(b).ok())
-                    .unwrap_or(BackendPreset::Agy);
-                let child_advisor = build_advisor_policy(&args, parent_backend);
+                // Roles resolve locally; availability of backends on the worker is unknown, so
+                // none is assumed missing (no fallback).
+                let (selection, child_advisor) = resolve_remote_prompt(
+                    args.role.as_deref(),
+                    args.backend.as_deref(),
+                    args.model.as_deref(),
+                    args.reasoning.as_deref(),
+                    args.advisor,
+                    args.advisor_role.as_deref(),
+                    args.advisor_backend.as_deref(),
+                    args.advisor_model.as_deref(),
+                    args.advisor_max_calls,
+                )?;
                 let target = super::fleet::resolve_fleet_target(None, remote.as_ref());
                 let timeout_secs = args
                     .timeout_ms
@@ -288,9 +371,9 @@ pub async fn run_subagent_with_full_context(
                     &target,
                     worker_id,
                     &args.prompt,
-                    args.backend.as_deref(),
-                    args.model.as_deref(),
-                    args.reasoning.as_deref(),
+                    selection.backend.as_deref(),
+                    selection.model.as_deref(),
+                    selection.reasoning.as_deref(),
                     timeout_secs,
                     30,
                     child_advisor,
@@ -307,6 +390,123 @@ pub async fn run_subagent_with_full_context(
             "unknown subagent action `{other}` (expected 'run', 'advise', 'list', 'list_backends', 'status', 'wait', or 'cancel')"
         ),
     }
+}
+
+/// A live advisor ACP session kept for the duration of one subagent run (TODO C5).
+struct AdvisorSession {
+    session: AcpSession,
+    buf: Arc<Mutex<String>>,
+    collector: tokio::task::JoinHandle<()>,
+    label: String,
+    calls: usize,
+}
+
+impl AdvisorSession {
+    async fn close(mut self) {
+        self.collector.abort();
+        self.session.shutdown().await;
+    }
+}
+
+impl Drop for AdvisorSession {
+    fn drop(&mut self) {
+        self.collector.abort();
+    }
+}
+
+/// Opens the slot's value on first use and returns it afterwards (lazy, single open).
+async fn ensure_slot<T, F, Fut>(slot: &mut Option<T>, open: F) -> anyhow::Result<&mut T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    if slot.is_none() {
+        *slot = Some(open().await?);
+    }
+    Ok(slot.as_mut().expect("slot just filled"))
+}
+
+async fn open_advisor_session(
+    guard: &WorkspaceGuard,
+    policy: &crate::fleet::proto::AdvisorPolicy,
+    remote: Option<&RemoteSubagentTarget>,
+    current_depth: usize,
+) -> anyhow::Result<AdvisorSession> {
+    let adv_backend = if let Some(b) = non_empty_opt(policy.backend.as_deref()) {
+        parse_backend_name(&b)?
+    } else {
+        BackendPreset::Agy
+    };
+
+    let adv_cfg = HarnessConfig {
+        backend: adv_backend,
+        custom_cmd: None,
+        cwd: guard.root().to_path_buf(),
+        permission: PermissionMode::AutoRead,
+        allow_agent_tools: false,
+        allow_outside_workspace: guard.allow_outside(),
+        show_thoughts: false,
+        disable_mcp: true,
+        model: policy.model.clone(),
+        reasoning: policy.reasoning.clone(),
+        resume_session: None,
+        persist_history: false,
+    };
+
+    let sub_guard = guard.clone();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let session = if let Some(target) = remote {
+        let mut advisor_target = target.clone();
+        advisor_target.advisor = None;
+        Box::pin(AcpSession::connect_remote_target(
+            &advisor_target,
+            Some(adv_backend),
+            &adv_cfg,
+            sub_guard,
+            ev_tx,
+            false,
+            current_depth + 1,
+        ))
+        .await
+        .with_context(|| {
+            format!(
+                "failed to launch `{adv_backend}` advisor on remote server `{}`",
+                target.server_addr
+            )
+        })?
+    } else {
+        let extra_env = [(DEPTH_ENV.to_string(), (current_depth + 1).to_string())];
+        AcpSession::connect_local_with_env(&adv_cfg, sub_guard, ev_tx, false, &extra_env)
+            .await
+            .with_context(|| format!("failed to launch `{adv_backend}` advisor"))?
+    };
+
+    let active_model = session
+        .models()
+        .read()
+        .await
+        .current_model
+        .clone()
+        .or_else(|| policy.model.clone())
+        .unwrap_or_else(|| "default".to_string());
+
+    let buf = Arc::new(Mutex::new(String::new()));
+    let buf_clone = Arc::clone(&buf);
+    let collector = tokio::spawn(async move {
+        while let Some(event) = ev_rx.recv().await {
+            if let HarnessEvent::AgentChunk(text) = event {
+                buf_clone.lock().await.push_str(&text);
+            }
+        }
+    });
+
+    Ok(AdvisorSession {
+        session,
+        buf,
+        collector,
+        label: format!("{adv_backend}/{active_model}"),
+        calls: 0,
+    })
 }
 
 async fn handle_advise(
@@ -343,101 +543,160 @@ async fn handle_advise(
         })?;
     let call_num = prev + 1;
 
-    let adv_backend = if let Some(b) = non_empty_opt(rt.policy.backend.as_deref()) {
-        parse_backend_name(&b)?
+    // One advisor ACP session per subagent run: opened lazily here, reused by later
+    // advise calls, closed by `AdvisorRuntime::shutdown` / drop when the run ends.
+    let mut slot = rt.session.lock().await;
+    let adv = ensure_slot(&mut slot, || {
+        open_advisor_session(guard, &rt.policy, remote.as_ref(), current_depth)
+    })
+    .await?;
+
+    adv.buf.lock().await.clear();
+    let advisor_prompt = if adv.calls == 0 {
+        format!(
+            "You are acting as a concise senior technical advisor helping a subagent that got stuck. You have NO tools; give direct, concrete, actionable guidance based on the problem description below. Follow-up questions may arrive in this same conversation.\n\n{}",
+            args.prompt
+        )
     } else {
-        BackendPreset::Agy
+        format!(
+            "Follow-up question from the same subagent:\n\n{}",
+            args.prompt
+        )
     };
-
-    let adv_cfg = HarnessConfig {
-        backend: adv_backend,
-        custom_cmd: None,
-        cwd: guard.root().to_path_buf(),
-        permission: PermissionMode::AutoRead,
-        allow_agent_tools: false,
-        allow_outside_workspace: guard.allow_outside(),
-        show_thoughts: false,
-        disable_mcp: true,
-        model: rt.policy.model.clone(),
-        reasoning: rt.policy.reasoning.clone(),
-        resume_session: None,
-        persist_history: false,
-    };
-
-    let sub_guard = guard.clone();
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let session = if let Some(ref target) = remote {
-        let mut advisor_target = target.clone();
-        advisor_target.advisor = None;
-        Box::pin(AcpSession::connect_remote_target(
-            &advisor_target,
-            Some(adv_backend),
-            &adv_cfg,
-            sub_guard,
-            ev_tx,
-            false,
-            current_depth + 1,
-        ))
-        .await
-        .with_context(|| {
-            format!(
-                "failed to launch `{adv_backend}` advisor on remote server `{}`",
-                target.server_addr
-            )
-        })?
-    } else {
-        let extra_env = [(DEPTH_ENV.to_string(), (current_depth + 1).to_string())];
-        AcpSession::connect_local_with_env(&adv_cfg, sub_guard, ev_tx, false, &extra_env)
-            .await
-            .with_context(|| format!("failed to launch `{adv_backend}` advisor"))?
-    };
-
-    let active_model = session
-        .models()
-        .read()
-        .await
-        .current_model
-        .clone()
-        .or_else(|| rt.policy.model.clone())
-        .unwrap_or_else(|| "default".to_string());
-
-    let advice_buf = Arc::new(Mutex::new(String::new()));
-    let advice_buf_clone = Arc::clone(&advice_buf);
-    let collector_task = tokio::spawn(async move {
-        while let Some(event) = ev_rx.recv().await {
-            if let HarnessEvent::AgentChunk(text) = event {
-                advice_buf_clone.lock().await.push_str(&text);
-            }
-        }
-    });
-
-    let advisor_prompt = format!(
-        "You are acting as a concise senior technical advisor helping a subagent that got stuck. You have NO tools; give direct, concrete, actionable guidance based on the problem description below.\n\n{}",
-        args.prompt
-    );
+    adv.calls += 1;
+    let label = adv.label.clone();
 
     let prompt_result =
-        tokio::time::timeout(Duration::from_secs(90), session.prompt(&advisor_prompt)).await;
+        tokio::time::timeout(Duration::from_secs(90), adv.session.prompt(&advisor_prompt)).await;
 
     match prompt_result {
         Err(_) => {
-            let _ = session.cancel().await;
-            finish_subagent_session(session, collector_task).await;
+            let _ = adv.session.cancel().await;
+            if let Some(dead) = slot.take() {
+                dead.close().await;
+            }
             bail!("advisor timed out after 90s");
         }
         Ok(Err(err)) => {
-            finish_subagent_session(session, collector_task).await;
-            Err(err.context(format!("advisor `{adv_backend}` failed")))
+            if let Some(dead) = slot.take() {
+                dead.close().await;
+            }
+            Err(err.context(format!("advisor `{label}` failed")))
         }
         Ok(Ok(_stop_reason)) => {
-            finish_subagent_session(session, collector_task).await;
-            let advice = advice_buf.lock().await.clone();
+            // Let trailing chunk events reach the collector before reading the buffer.
+            let mut last_len = usize::MAX;
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let len = adv.buf.lock().await.len();
+                if len == last_len {
+                    break;
+                }
+                last_len = len;
+            }
+            let advice = adv.buf.lock().await.clone();
             Ok(format!(
-                "[advisor {adv_backend}/{active_model} (call {call_num}/{max})]\n\n{}",
+                "[advisor {label} (call {call_num}/{max})]\n\n{}",
                 advice.trim()
             ))
         }
     }
+}
+
+/// Role + advisor resolution for a remote (fleet) prompt. Backend availability on the worker
+/// is unknown, so no installed-fallback is applied.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_remote_prompt(
+    role: Option<&str>,
+    backend: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    advisor: Option<bool>,
+    advisor_role: Option<&str>,
+    advisor_backend: Option<&str>,
+    advisor_model: Option<&str>,
+    advisor_max_calls: Option<usize>,
+) -> anyhow::Result<(RoleSelection, Option<crate::fleet::proto::AdvisorPolicy>)> {
+    let args = SubagentArgs {
+        role: role.map(ToString::to_string),
+        backend: backend.map(ToString::to_string),
+        model: model.map(ToString::to_string),
+        reasoning: reasoning.map(ToString::to_string),
+        advisor,
+        advisor_role: advisor_role.map(ToString::to_string),
+        advisor_backend: advisor_backend.map(ToString::to_string),
+        advisor_model: advisor_model.map(ToString::to_string),
+        advisor_max_calls,
+        ..Default::default()
+    };
+    let selection = select_role(&args, true)?;
+    let parent = selection
+        .backend
+        .as_deref()
+        .and_then(|b| parse_backend_name(b).ok())
+        .unwrap_or(BackendPreset::Agy);
+    let advisor_sel = resolve_advisor_role(&args)?;
+    let policy = build_advisor_policy_with(&args, parent, advisor_sel.as_ref());
+    Ok((selection, policy))
+}
+
+/// Resolves `advisor_role` (if any) to advisor backend/model/reasoning.
+fn resolve_advisor_role(args: &SubagentArgs) -> anyhow::Result<Option<RoleSelection>> {
+    let Some(role) = non_empty_opt(args.advisor_role.as_deref()) else {
+        return Ok(None);
+    };
+    let settings = crate::settings::load_settings();
+    let sel = roles::resolve_role(
+        Some(&role),
+        args.advisor_backend.as_deref(),
+        args.advisor_model.as_deref(),
+        None,
+        false,
+        &settings,
+        &roles::backend_command_installed,
+    )?;
+    Ok((sel.role != roles::ROLE_CUSTOM).then_some(sel))
+}
+
+/// Effective upper bound for `timeout_ms`: env override, then settings, then the default.
+pub fn effective_max_timeout_ms() -> u64 {
+    let from_env = std::env::var(MAX_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0);
+    from_env
+        .unwrap_or_else(|| crate::settings::load_settings().max_timeout_ms())
+        .max(MIN_TIMEOUT_MS)
+}
+
+/// Foreground default: 120 s. Background jobs without an explicit `timeout_ms` run unbounded.
+fn resolve_timeout(requested: Option<u64>, background: bool, max_ms: u64) -> Option<u64> {
+    match requested {
+        Some(ms) => Some(ms.clamp(MIN_TIMEOUT_MS, max_ms.max(MIN_TIMEOUT_MS))),
+        None if background => None,
+        None => Some(DEFAULT_TIMEOUT_MS.min(max_ms.max(MIN_TIMEOUT_MS))),
+    }
+}
+
+/// Role resolution for the current call. Remote targets cannot be probed locally, so
+/// availability is assumed there.
+fn select_role(args: &SubagentArgs, remote_or_worker: bool) -> anyhow::Result<RoleSelection> {
+    let settings = crate::settings::load_settings();
+    let has_cmd = non_empty_opt(args.cmd.as_deref()).is_some();
+    let installed: &dyn Fn(&str) -> bool = if remote_or_worker {
+        &|_| true
+    } else {
+        &roles::backend_command_installed
+    };
+    roles::resolve_role(
+        args.role.as_deref(),
+        args.backend.as_deref(),
+        args.model.as_deref(),
+        args.reasoning.as_deref(),
+        has_cmd,
+        &settings,
+        installed,
+    )
 }
 
 fn prepare_run(
@@ -457,20 +716,37 @@ fn prepare_run(
         );
     }
 
+    let settings = crate::settings::load_settings();
     let raw_cwd = args.cwd.as_deref().unwrap_or(".");
-    let cwd = guard.resolve_existing(raw_cwd)?;
-    if !cwd.is_dir() {
-        bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
+    let requested_cwd = guard.resolve_existing(raw_cwd)?;
+    if !requested_cwd.is_dir() {
+        bail!(
+            "cwd is not a directory: {}",
+            guard.display_rel(&requested_cwd)
+        );
     }
+
+    // C8: optionally open the subagent at the workspace root and pass the sub-directory in the
+    // prompt. Trade-offs: the root cwd gives every subagent the same ACP cwd, so the agent's
+    // system prompt (which embeds the cwd) is byte-identical and the provider prompt cache can be
+    // shared; but the subagent is then sandboxed to the whole workspace rather than the
+    // sub-directory (the WorkspaceGuard is the root guard), relative-path resolution relies on
+    // the model following the prompt note, and project-level config files (e.g. CLAUDE.md) are
+    // picked from the root instead of the sub-directory. Hence default off.
+    let (cwd, cwd_note) = if settings.root_cwd_enabled() && requested_cwd != guard.root() {
+        let rel = guard.display_rel(&requested_cwd);
+        (guard.root().to_path_buf(), Some(rel))
+    } else {
+        (requested_cwd, None)
+    };
     let sub_guard = WorkspaceGuard::new(cwd.clone(), guard.allow_outside())?;
 
-    let (backend, custom_cmd) = resolve_backend_and_cmd(args)?;
+    let selection = select_role(args, remote.is_some())?;
+    let (backend, custom_cmd) = resolve_backend_and_cmd(args, &selection)?;
     let backend_label = backend.to_string();
     let permission = parse_permission_mode(args.permission.as_deref())?;
-    let timeout_ms = args
-        .timeout_ms
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+    let background = args.background == Some(true);
+    let timeout_ms = resolve_timeout(args.timeout_ms, background, effective_max_timeout_ms());
 
     let resume_req = args
         .resume_session
@@ -484,18 +760,26 @@ fn prepare_run(
         (None, None, false)
     };
 
-    let advisor = build_advisor_policy(args, backend);
-    let prompt = if let Some(ref adv) = advisor {
+    let advisor_sel = resolve_advisor_role(args)?;
+    let advisor = build_advisor_policy_with(args, backend, advisor_sel.as_ref());
+    // C10: the leading text is constant; the dynamic parts (limits, advisor backend/model)
+    // go to a trailing line so the prefix is byte-identical across runs.
+    let mut prompt = if let Some(ref adv) = advisor {
         let max_calls = adv.effective_max_calls();
         let adv_backend = adv.backend.as_deref().unwrap_or("default");
         let adv_model = adv.model.as_deref().unwrap_or("default");
         format!(
-            "[Advisor enabled] You may call `subagent(action=\"advise\", prompt=\"...\")` up to {max_calls} time(s) to consult a senior technical advisor ({adv_backend}/{adv_model}) if you get stuck.\n\n{}",
+            "{ADVISOR_PROMPT_PREFIX}\n\n{}\n\n[Advisor limits] up to {max_calls} advise call(s); advisor: {adv_backend}/{adv_model}.",
             args.prompt
         )
     } else {
         args.prompt.clone()
     };
+    if let Some(rel) = &cwd_note {
+        prompt.push_str(&format!(
+            "\n\n[Working directory] Do this task in `{rel}` (relative to the workspace root, which is your current directory); resolve relative paths against it."
+        ));
+    }
 
     let config = HarnessConfig {
         backend,
@@ -506,8 +790,8 @@ fn prepare_run(
         allow_outside_workspace: guard.allow_outside(),
         show_thoughts: false,
         disable_mcp: false,
-        model: args.model.clone(),
-        reasoning: args.reasoning.clone(),
+        model: selection.model.clone(),
+        reasoning: selection.reasoning.clone(),
         resume_session,
         persist_history: false,
     };
@@ -521,13 +805,20 @@ fn prepare_run(
         has_resume,
         timeout_ms,
         next_depth: current_depth + 1,
-        requested_model: args.model.clone(),
+        requested_model: selection.model.clone(),
         remote,
         advisor,
+        selection,
+        pool_ttl: Duration::from_secs(settings.session_ttl_secs()),
+        stagger_enabled: settings.stagger_enabled(),
+        stagger_leader: None,
     })
 }
 
-fn resolve_backend_and_cmd(args: &SubagentArgs) -> anyhow::Result<(BackendPreset, Option<String>)> {
+fn resolve_backend_and_cmd(
+    args: &SubagentArgs,
+    selection: &RoleSelection,
+) -> anyhow::Result<(BackendPreset, Option<String>)> {
     let custom_cmd = args
         .cmd
         .as_deref()
@@ -537,66 +828,198 @@ fn resolve_backend_and_cmd(args: &SubagentArgs) -> anyhow::Result<(BackendPreset
     let backend = if custom_cmd.is_some() {
         BackendPreset::Custom
     } else {
-        parse_backend_name(args.backend.as_deref().unwrap_or("agy"))?
+        parse_backend_name(selection.backend.as_deref().unwrap_or("agy"))?
     };
     Ok((backend, custom_cmd))
+}
+
+/// Collects subagent events until told to stop, then hands the channel back so a pooled
+/// session can keep using it.
+async fn collect_events(
+    mut rx: mpsc::UnboundedReceiver<HarnessEvent>,
+    collected: Arc<Mutex<CollectedSubagentEvents>>,
+    bg: Option<Arc<BackgroundSubagentJob>>,
+    gate: Option<Arc<StaggerGate>>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> mpsc::UnboundedReceiver<HarnessEvent> {
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Some(event) => handle_collected_event(event, &collected, bg.as_deref(), gate.as_deref()).await,
+                None => break,
+            },
+            _ = &mut stop => {
+                while let Ok(event) = rx.try_recv() {
+                    handle_collected_event(event, &collected, bg.as_deref(), gate.as_deref()).await;
+                }
+                break;
+            }
+        }
+    }
+    rx
+}
+
+async fn handle_collected_event(
+    event: HarnessEvent,
+    collected: &Mutex<CollectedSubagentEvents>,
+    bg: Option<&BackgroundSubagentJob>,
+    gate: Option<&StaggerGate>,
+) {
+    match event {
+        HarnessEvent::AgentChunk(text) => {
+            if let Some(g) = gate {
+                g.signal();
+            }
+            collected.lock().await.agent_output.push_str(&text);
+            if let Some(job) = bg {
+                job.live_output.lock().await.push_str(&text);
+            }
+        }
+        HarnessEvent::BlockedBuiltinTool { title } => {
+            collected.lock().await.blocked_tools.push(title);
+        }
+        HarnessEvent::HarnessToolExecuted {
+            name,
+            summary,
+            is_error,
+        } => {
+            let tag = if is_error { "err" } else { "ok" };
+            let entry = if summary.is_empty() {
+                format!("{name}[{tag}]")
+            } else {
+                format!("{name}[{tag}]: {summary}")
+            };
+            collected.lock().await.executed_tools.push(entry.clone());
+            if let Some(job) = bg {
+                job.live_tools.lock().await.push(entry);
+            }
+        }
+        HarnessEvent::Error(err) => {
+            collected.lock().await.errors.push(err);
+        }
+        HarnessEvent::ThoughtChunk(_)
+        | HarnessEvent::ToolCall { .. }
+        | HarnessEvent::ToolUpdate { .. }
+        | HarnessEvent::PermissionPrompt(_)
+        | HarnessEvent::Status(_) => {}
+    }
+}
+
+async fn finish_collector(
+    stop_tx: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<mpsc::UnboundedReceiver<HarnessEvent>>,
+) -> Option<mpsc::UnboundedReceiver<HarnessEvent>> {
+    let _ = stop_tx.send(());
+    let abort = task.abort_handle();
+    match tokio::time::timeout(Duration::from_millis(500), task).await {
+        Ok(Ok(rx)) => Some(rx),
+        _ => {
+            abort.abort();
+            None
+        }
+    }
 }
 
 async fn execute_prepared_run(
     prepared: PreparedRun,
     bg_job: Option<Arc<BackgroundSubagentJob>>,
 ) -> anyhow::Result<String> {
-    let (sub_events_tx, mut sub_events_rx) = mpsc::unbounded_channel();
-    let mut session = if let Some(mut target) = prepared.remote
+    // Releases followers of a stagger gate when this run produced output, ended or was aborted.
+    let stagger_gate = prepared.stagger_leader.clone();
+    let _gate_guard = stagger_gate.clone().map(GateGuard);
+
+    let meta = RunMeta {
+        role: prepared.selection.role.clone(),
+        reasoning: prepared.config.reasoning.clone(),
+        note: prepared.selection.note.clone(),
+    };
+    // C6: only local, preset-backend, advisor-less sessions are parked (a pooled advisor runtime
+    // would carry its used-call budget over to the next turn).
+    let poolable = prepared.remote.is_none()
         && prepared.config.custom_cmd.is_none()
-    {
-        target.advisor = prepared.advisor;
-        Box::pin(AcpSession::connect_remote_target(
-            &target,
-            Some(prepared.config.backend),
-            &prepared.config,
-            prepared.sub_guard,
-            sub_events_tx,
-            false,
-            prepared.next_depth,
-        ))
-        .await
-        .with_context(|| {
-            format!(
-                "failed to launch `{}` subagent on remote server `{}`",
-                prepared.backend_label, target.server_addr
-            )
-        })?
-    } else {
-        let extra_env = [(DEPTH_ENV.to_string(), prepared.next_depth.to_string())];
-        AcpSession::connect_local_with_advisor(
-            &prepared.config,
-            prepared.sub_guard,
-            sub_events_tx,
-            false,
-            &extra_env,
-            prepared.advisor,
+        && prepared.advisor.is_none()
+        && !prepared.pool_ttl.is_zero();
+    let key_for = |session_id: &str| {
+        subagent_pool::pool_key(
+            &prepared.backend_label,
+            prepared.config.model.as_deref(),
+            prepared.config.reasoning.as_deref(),
+            &prepared.config.cwd,
+            &prepared.config.permission.to_string(),
+            prepared.config.allow_agent_tools,
+            "",
+            session_id,
         )
-        .await
-        .with_context(|| format!("failed to launch `{}` subagent", prepared.backend_label))?
+    };
+    let pooled = if poolable && prepared.has_resume {
+        prepared
+            .config
+            .resume_session
+            .as_deref()
+            .and_then(|sid| subagent_pool::session_pool().take(&key_for(sid)))
+    } else {
+        None
+    };
+    let from_pool = pooled.is_some();
+
+    let (sub_events_tx, fresh_rx) = mpsc::unbounded_channel();
+    let (mut session, mut sub_events_rx) = if let Some(p) = pooled {
+        (p.session, p.events)
+    } else {
+        let session = if let Some(mut target) = prepared.remote.clone()
+            && prepared.config.custom_cmd.is_none()
+        {
+            target.advisor = prepared.advisor.clone();
+            Box::pin(AcpSession::connect_remote_target(
+                &target,
+                Some(prepared.config.backend),
+                &prepared.config,
+                prepared.sub_guard.clone(),
+                sub_events_tx,
+                false,
+                prepared.next_depth,
+            ))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to launch `{}` subagent on remote server `{}`",
+                    prepared.backend_label, target.server_addr
+                )
+            })?
+        } else {
+            let extra_env = [(DEPTH_ENV.to_string(), prepared.next_depth.to_string())];
+            AcpSession::connect_local_with_advisor(
+                &prepared.config,
+                prepared.sub_guard.clone(),
+                sub_events_tx,
+                false,
+                &extra_env,
+                prepared.advisor.clone(),
+            )
+            .await
+            .with_context(|| format!("failed to launch `{}` subagent", prepared.backend_label))?
+        };
+        (session, fresh_rx)
     };
 
-    if let Some(model_err) = session.model_selection_error().map(str::to_string) {
-        session.shutdown().await;
-        bail!(
-            "subagent `{}` failed to select requested model: {model_err}",
-            prepared.backend_label
-        );
-    }
-    if let Some(reasoning_err) = session.reasoning_selection_error().map(str::to_string) {
-        session.shutdown().await;
-        bail!(
-            "subagent `{}` failed to select requested reasoning: {reasoning_err}",
-            prepared.backend_label
-        );
+    if !from_pool {
+        if let Some(model_err) = session.model_selection_error().map(str::to_string) {
+            session.shutdown().await;
+            bail!(
+                "subagent `{}` failed to select requested model: {model_err}",
+                prepared.backend_label
+            );
+        }
+        if let Some(reasoning_err) = session.reasoning_selection_error().map(str::to_string) {
+            session.shutdown().await;
+            bail!(
+                "subagent `{}` failed to select requested reasoning: {reasoning_err}",
+                prepared.backend_label
+            );
+        }
     }
 
-    if prepared.has_resume {
+    if prepared.has_resume && !from_pool {
         let native_loaded = session.resumed_mode() == Some("native session/load")
             && prepared
                 .config
@@ -621,7 +1044,7 @@ async fn execute_prepared_run(
         .await
         .current_model
         .clone()
-        .or(prepared.requested_model)
+        .or(prepared.requested_model.clone())
         .unwrap_or_else(|| "default".to_string());
 
     if let Some(job) = &bg_job {
@@ -629,7 +1052,9 @@ async fn execute_prepared_run(
         *job.session_id.lock().unwrap() = Some(session_id.clone());
     }
 
+    // A pooled session still holds the conversation natively: no replay needed.
     let effective_prompt = if prepared.has_resume
+        && !from_pool
         && session.resumed_mode() != Some("native session/load")
         && let Some(turns) = &prepared.prior_turns
     {
@@ -648,64 +1073,31 @@ async fn execute_prepared_run(
     while sub_events_rx.try_recv().is_ok() {}
 
     let collected = Arc::new(Mutex::new(CollectedSubagentEvents::default()));
-    let collected_clone = Arc::clone(&collected);
-    let bg_clone = bg_job.clone();
-    let collector_task = tokio::spawn(async move {
-        while let Some(event) = sub_events_rx.recv().await {
-            match event {
-                HarnessEvent::AgentChunk(text) => {
-                    collected_clone.lock().await.agent_output.push_str(&text);
-                    if let Some(job) = &bg_clone {
-                        job.live_output.lock().await.push_str(&text);
-                    }
-                }
-                HarnessEvent::BlockedBuiltinTool { title } => {
-                    collected_clone.lock().await.blocked_tools.push(title);
-                }
-                HarnessEvent::HarnessToolExecuted {
-                    name,
-                    summary,
-                    is_error,
-                } => {
-                    let tag = if is_error { "err" } else { "ok" };
-                    let entry = if summary.is_empty() {
-                        format!("{name}[{tag}]")
-                    } else {
-                        format!("{name}[{tag}]: {summary}")
-                    };
-                    collected_clone
-                        .lock()
-                        .await
-                        .executed_tools
-                        .push(entry.clone());
-                    if let Some(job) = &bg_clone {
-                        job.live_tools.lock().await.push(entry);
-                    }
-                }
-                HarnessEvent::Error(err) => {
-                    collected_clone.lock().await.errors.push(err);
-                }
-                HarnessEvent::ThoughtChunk(_)
-                | HarnessEvent::ToolCall { .. }
-                | HarnessEvent::ToolUpdate { .. }
-                | HarnessEvent::PermissionPrompt(_)
-                | HarnessEvent::Status(_) => {}
-            }
-        }
-    });
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let collector_task = tokio::spawn(collect_events(
+        sub_events_rx,
+        Arc::clone(&collected),
+        bg_job.clone(),
+        stagger_gate,
+        stop_rx,
+    ));
 
     let started = Instant::now();
-    let prompt_result = tokio::time::timeout(
-        Duration::from_millis(prepared.timeout_ms),
-        session.prompt(&effective_prompt),
-    )
-    .await;
+    let prompt_fut = session.prompt(&effective_prompt);
+    let prompt_result = match prepared.timeout_ms {
+        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), prompt_fut).await,
+        None => Ok(prompt_fut.await),
+    };
 
     match prompt_result {
         Err(_) => {
             let _ = session.cancel().await;
-            finish_subagent_session(session, collector_task).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            session.shutdown().await;
+            drop(session);
+            let _ = finish_collector(stop_tx, collector_task).await;
 
+            let timeout_ms = prepared.timeout_ms.unwrap_or(0);
             let elapsed_ms = started.elapsed().as_millis();
             let snapshot = collected.lock().await;
             let formatted = format_subagent_output(
@@ -713,17 +1105,18 @@ async fn execute_prepared_run(
                 &agent_name,
                 &active_model,
                 &session_id,
-                &format!("timeout({}ms)", prepared.timeout_ms),
+                &format!("timeout({timeout_ms}ms)"),
                 elapsed_ms,
+                &meta,
                 &snapshot,
             );
-            bail!(
-                "subagent timed out after {} ms\n{formatted}",
-                prepared.timeout_ms
-            );
+            bail!("subagent timed out after {timeout_ms} ms\n{formatted}");
         }
         Ok(Err(err)) => {
-            finish_subagent_session(session, collector_task).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            session.shutdown().await;
+            drop(session);
+            let _ = finish_collector(stop_tx, collector_task).await;
 
             let elapsed_ms = started.elapsed().as_millis();
             let snapshot = collected.lock().await;
@@ -737,6 +1130,7 @@ async fn execute_prepared_run(
                 &session_id,
                 "error",
                 elapsed_ms,
+                &meta,
                 &snapshot,
             );
             bail!(
@@ -745,30 +1139,51 @@ async fn execute_prepared_run(
             );
         }
         Ok(Ok(stop_reason)) => {
-            finish_subagent_session(session, collector_task).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let events = finish_collector(stop_tx, collector_task).await;
 
             let elapsed_ms = started.elapsed().as_millis();
-            let snapshot = collected.lock().await;
-            record_subagent_turn(
-                &session_id,
-                prepared.prior_turns,
-                &prepared.prompt,
-                snapshot.agent_output.trim(),
-            );
-            Ok(format_subagent_output(
-                &prepared.backend_label,
-                &agent_name,
-                &active_model,
-                &session_id,
-                &stop_reason,
-                elapsed_ms,
-                &snapshot,
-            ))
+            let output = {
+                let snapshot = collected.lock().await;
+                record_subagent_turn(
+                    &session_id,
+                    prepared.prior_turns.clone(),
+                    &prepared.prompt,
+                    snapshot.agent_output.trim(),
+                );
+                format_subagent_output(
+                    &prepared.backend_label,
+                    &agent_name,
+                    &active_model,
+                    &session_id,
+                    &stop_reason,
+                    elapsed_ms,
+                    &meta,
+                    &snapshot,
+                )
+            };
+
+            match events {
+                Some(events) if poolable && !session_id.is_empty() => {
+                    subagent_pool::session_pool()
+                        .put(
+                            key_for(&session_id),
+                            PooledSession { session, events },
+                            prepared.pool_ttl,
+                        )
+                        .await;
+                }
+                _ => {
+                    session.shutdown().await;
+                    drop(session);
+                }
+            }
+            Ok(output)
         }
     }
 }
 
-async fn spawn_background_run(prepared: PreparedRun) -> anyhow::Result<String> {
+async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::Result<String> {
     let job_num = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     let job_id = format!("sub_{job_num}");
     let backend_label = prepared.backend_label.clone();
@@ -778,9 +1193,30 @@ async fn spawn_background_run(prepared: PreparedRun) -> anyhow::Result<String> {
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "default".to_string());
 
+    // C7: same backend/model/cwd launched close together -> only the first one starts right
+    // away; the others wait for its first output chunk (or STAGGER_TIMEOUT) so that they hit a
+    // warm provider prompt cache instead of all writing it concurrently.
+    let mut follower_gate: Option<Arc<StaggerGate>> = None;
+    if prepared.stagger_enabled && prepared.remote.is_none() {
+        let key = format!(
+            "{}|{}|{}|{}",
+            prepared.backend_label,
+            prepared.config.model.as_deref().unwrap_or(""),
+            prepared.config.reasoning.as_deref().unwrap_or(""),
+            prepared.config.cwd.display()
+        );
+        match subagent_pool::stagger_registry().register(&key) {
+            StaggerRole::Leader(g) => prepared.stagger_leader = Some(g),
+            StaggerRole::Follower(g) => follower_gate = Some(g),
+            StaggerRole::Immediate => {}
+        }
+    }
+
     let job = Arc::new(BackgroundSubagentJob {
         id: job_id.clone(),
         backend: backend_label.clone(),
+        role: prepared.selection.role.clone(),
+        reasoning: prepared.config.reasoning.clone(),
         model: std::sync::Mutex::new(initial_model),
         session_id: std::sync::Mutex::new(None),
         started: Instant::now(),
@@ -791,6 +1227,8 @@ async fn spawn_background_run(prepared: PreparedRun) -> anyhow::Result<String> {
         live_tools: Mutex::new(Vec::new()),
         live_output: Mutex::new(String::new()),
     });
+    let label = job.label();
+    let note = prepared.selection.note.clone();
 
     subagent_jobs()
         .lock()
@@ -799,6 +1237,9 @@ async fn spawn_background_run(prepared: PreparedRun) -> anyhow::Result<String> {
 
     let job_for_task = Arc::clone(&job);
     let handle = tokio::spawn(async move {
+        if let Some(gate) = follower_gate {
+            gate.wait(subagent_pool::STAGGER_TIMEOUT).await;
+        }
         let result = execute_prepared_run(prepared, Some(Arc::clone(&job_for_task))).await;
         {
             let mut status = job_for_task.status.write().await;
@@ -815,8 +1256,12 @@ async fn spawn_background_run(prepared: PreparedRun) -> anyhow::Result<String> {
 
     *job.abort_handle.lock().unwrap() = Some(handle.abort_handle());
 
+    let note_line = note.map(|n| format!("\nnote: {n}")).unwrap_or_default();
+    let reasoning = job.reasoning.as_deref().unwrap_or("default");
+    let model = job.model.lock().unwrap().clone();
     Ok(format!(
-        "[subagent background job_id={job_id} backend={backend_label} status=running]\nUse subagent with action=\"status\" or action=\"wait\" and job_id=\"{job_id}\"."
+        "[subagent background job_id={job_id} backend={backend_label} role={} model={model} reasoning={reasoning} label={label} status=running]{note_line}\nUse subagent with action=\"status\" or action=\"wait\" and job_id=\"{job_id}\".",
+        job.role
     ))
 }
 
@@ -848,12 +1293,13 @@ async fn handle_background_list_jobs() -> anyhow::Result<String> {
     let mut lines = vec!["[subagent jobs]".to_string()];
     for job in jobs {
         let model = job.model.lock().unwrap().clone();
+        let label = job.label();
         let status_label = job.status.read().await.label();
         let tools_count = job.live_tools.lock().await.len();
         let elapsed_ms = job.elapsed_ms();
         lines.push(format!(
-            "- job_id={} backend={} model={} status={} elapsed={}ms tools={}",
-            job.id, job.backend, model, status_label, elapsed_ms, tools_count
+            "- job_id={} role={} backend={} model={} label={} status={} elapsed={}ms tools={}",
+            job.id, job.role, job.backend, model, label, status_label, elapsed_ms, tools_count
         ));
     }
     Ok(lines.join("\n"))
@@ -868,7 +1314,7 @@ async fn subagent_wait(job_id: Option<&str>, timeout_ms: Option<u64>) -> anyhow:
 
     let wait_ms = timeout_ms
         .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+        .clamp(MIN_TIMEOUT_MS, effective_max_timeout_ms());
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
 
     loop {
@@ -942,10 +1388,13 @@ async fn format_single_job_status(job: &BackgroundSubagentJob) -> String {
         .as_deref()
         .map(|s| format!(" session={s}"))
         .unwrap_or_default();
+    let label = job.label();
+    let reasoning = job.reasoning.as_deref().unwrap_or("default");
     let mut out = format!(
-        "[subagent job_id={} backend={} model={} status={} elapsed={}ms{session_part}]",
+        "[subagent job_id={} backend={} role={} model={} reasoning={reasoning} label={label} status={} elapsed={}ms{session_part}]",
         job.id,
         job.backend,
+        job.role,
         model,
         status.label(),
         elapsed_ms
@@ -1092,23 +1541,37 @@ fn format_backend_catalog(
         lines.push(format!("Aliases: {}", alias_notes.join(", ")));
     }
 
-    if args.dry_run == Some(true) && (args.backend.is_some() || args.cmd.is_some()) {
-        let (backend, custom_cmd) = resolve_backend_and_cmd(args)?;
+    if args.dry_run == Some(true)
+        && (args.backend.is_some() || args.cmd.is_some() || args.role.is_some())
+    {
+        let selection = select_role(args, remote.is_some())?;
+        let (backend, custom_cmd) = resolve_backend_and_cmd(args, &selection)?;
         let raw_cwd = args.cwd.as_deref().unwrap_or(".");
         let cwd = guard.resolve_existing(raw_cwd)?;
         if !cwd.is_dir() {
             bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
         }
         let permission = parse_permission_mode(args.permission.as_deref())?;
-        let model_label = args
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
+        let model_label = selection.model.as_deref().unwrap_or("default").to_string();
+        let model_label = model_label.as_str();
 
         lines.push(String::new());
         lines.push("[subagent dry_run]".to_string());
+        lines.push(format!(
+            "role={} resolved: {}{}",
+            selection.role,
+            roles::role_label(
+                &selection.role,
+                &backend.to_string(),
+                selection.model.as_deref(),
+                selection.reasoning.as_deref()
+            ),
+            selection
+                .note
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default()
+        ));
         if let Some(target) = remote
             && custom_cmd.is_none()
         {
@@ -1143,7 +1606,7 @@ fn format_command_line(prog: &str, args: &[String]) -> String {
     }
 }
 
-fn is_program_installed(program: &str) -> bool {
+pub(crate) fn is_program_installed(program: &str) -> bool {
     let trimmed = program.trim();
     if trimmed.is_empty() {
         return false;
@@ -1285,17 +1748,6 @@ fn format_subagent_replay(turns: &[(String, String)], max_chars: usize) -> Strin
     out
 }
 
-async fn finish_subagent_session(
-    mut session: AcpSession,
-    mut collector_task: tokio::task::JoinHandle<()>,
-) {
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    session.shutdown().await;
-    drop(session);
-    let _ = tokio::time::timeout(Duration::from_millis(250), &mut collector_task).await;
-    collector_task.abort();
-}
-
 fn parse_env_usize(name: &str) -> Option<usize> {
     std::env::var(name)
         .ok()
@@ -1313,6 +1765,7 @@ fn parse_permission_mode(raw: Option<&str>) -> anyhow::Result<PermissionMode> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_subagent_output(
     backend: &str,
     agent_name: &str,
@@ -1320,17 +1773,24 @@ fn format_subagent_output(
     session_id: &str,
     stop_reason: &str,
     elapsed_ms: u128,
+    meta: &RunMeta,
     collected: &CollectedSubagentEvents,
 ) -> String {
+    let role = &meta.role;
+    let reasoning = meta.reasoning.as_deref().unwrap_or("default");
     let mut out = if session_id.trim().is_empty() {
         format!(
-            "[subagent backend={backend} agent=\"{agent_name}\" model={model} stop={stop_reason} elapsed={elapsed_ms}ms]"
+            "[subagent backend={backend} role={role} agent=\"{agent_name}\" model={model} reasoning={reasoning} stop={stop_reason} elapsed={elapsed_ms}ms]"
         )
     } else {
         format!(
-            "[subagent backend={backend} agent=\"{agent_name}\" model={model} stop={stop_reason} elapsed={elapsed_ms}ms session={session_id}]"
+            "[subagent backend={backend} role={role} agent=\"{agent_name}\" model={model} reasoning={reasoning} stop={stop_reason} elapsed={elapsed_ms}ms session={session_id}]"
         )
     };
+    if let Some(note) = &meta.note {
+        out.push_str("\nnote: ");
+        out.push_str(note);
+    }
 
     if !collected.executed_tools.is_empty() {
         out.push_str("\ntools: ");
@@ -1398,6 +1858,11 @@ mod tests {
             executed_tools: vec!["read[ok]: src/lib.rs".to_string()],
             errors: Vec::new(),
         };
+        let meta = RunMeta {
+            role: "coder".to_string(),
+            reasoning: Some("high".to_string()),
+            note: Some("backend `agy` is not installed; fell back to `claude`".to_string()),
+        };
         let text = format_subagent_output(
             "claude",
             "claude-code",
@@ -1405,10 +1870,11 @@ mod tests {
             "sess-123",
             "end_turn",
             420,
+            &meta,
             &collected,
         );
         assert!(text.starts_with(
-            "[subagent backend=claude agent=\"claude-code\" model=sonnet stop=end_turn elapsed=420ms session=sess-123]"
+            "[subagent backend=claude role=coder agent=\"claude-code\" model=sonnet reasoning=high stop=end_turn elapsed=420ms session=sess-123]\nnote: backend `agy` is not installed"
         ));
         assert!(text.contains("tools: read[ok]: src/lib.rs"));
         assert!(text.contains("blocked_builtins: Bash"));
@@ -1555,6 +2021,8 @@ mod tests {
         let job = BackgroundSubagentJob {
             id: "sub_test_freeze".to_string(),
             backend: "agy".to_string(),
+            role: "custom".to_string(),
+            reasoning: None,
             model: std::sync::Mutex::new("default".to_string()),
             session_id: std::sync::Mutex::new(None),
             started: Instant::now() - Duration::from_millis(50),
@@ -1676,6 +2144,7 @@ mod tests {
                 max_calls: 2,
             },
             used_calls: AtomicUsize::new(2),
+            session: Mutex::new(None),
         });
 
         let err = run_subagent_with_full_context(
@@ -1757,5 +2226,186 @@ mod tests {
             default_advisor_model_for(Some("agy")).as_deref(),
             Some("gemini-4-neon")
         );
+    }
+
+    #[test]
+    fn timeout_resolution_defaults_and_caps() {
+        let max = 3_600_000;
+        assert_eq!(resolve_timeout(None, false, max), Some(120_000));
+        assert_eq!(
+            resolve_timeout(None, true, max),
+            None,
+            "background: unbounded"
+        );
+        assert_eq!(resolve_timeout(Some(10), false, max), Some(1_000));
+        assert_eq!(resolve_timeout(Some(1_800_000), true, max), Some(1_800_000));
+        assert_eq!(resolve_timeout(Some(9_999_999), false, max), Some(max));
+        assert_eq!(resolve_timeout(None, false, 60_000), Some(60_000));
+    }
+
+    #[test]
+    fn max_timeout_env_overrides_settings_default() {
+        // Single test touching this env var.
+        unsafe { std::env::set_var(MAX_TIMEOUT_ENV, "7200000") };
+        assert_eq!(effective_max_timeout_ms(), 7_200_000);
+        unsafe { std::env::set_var(MAX_TIMEOUT_ENV, "garbage") };
+        assert!(effective_max_timeout_ms() >= MIN_TIMEOUT_MS);
+        unsafe { std::env::remove_var(MAX_TIMEOUT_ENV) };
+    }
+
+    #[test]
+    fn advisor_prompt_prefix_is_constant_and_dynamic_parts_trail() {
+        let a = SubagentArgs {
+            advisor: Some(true),
+            advisor_max_calls: Some(2),
+            advisor_backend: Some("claude".into()),
+            advisor_model: Some("opus".into()),
+            prompt: "task A".into(),
+            ..Default::default()
+        };
+        let b = SubagentArgs {
+            advisor_max_calls: Some(5),
+            advisor_backend: Some("agy".into()),
+            advisor_model: Some("gemini-4-neon".into()),
+            prompt: "task B".into(),
+            ..a.clone()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let pa = prepare_run(&guard, &a, 0, None).unwrap().prompt;
+        let pb = prepare_run(&guard, &b, 0, None).unwrap().prompt;
+        assert!(pa.starts_with(ADVISOR_PROMPT_PREFIX));
+        assert!(pb.starts_with(ADVISOR_PROMPT_PREFIX));
+        assert!(!ADVISOR_PROMPT_PREFIX.contains('{'));
+        assert!(pa.ends_with("up to 2 advise call(s); advisor: claude/opus."));
+        assert!(pb.ends_with("up to 5 advise call(s); advisor: agy/gemini-4-neon."));
+    }
+
+    #[test]
+    fn prepare_run_resolves_roles_and_reports_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let p = prepare_run(
+            &guard,
+            &SubagentArgs {
+                role: Some("designer/claude".into()),
+                prompt: "x".into(),
+                reasoning: Some("max".into()),
+                ..Default::default()
+            },
+            0,
+            // remote -> availability assumed, deterministic regardless of PATH
+            Some(RemoteSubagentTarget::default()),
+        )
+        .unwrap();
+        assert_eq!(p.selection.role, "designer");
+        assert_eq!(p.config.model.as_deref(), Some("opus"));
+        assert_eq!(
+            p.config.reasoning.as_deref(),
+            Some("max"),
+            "explicit override"
+        );
+        assert_eq!(p.backend_label, "claude");
+
+        let err = prepare_run(
+            &guard,
+            &SubagentArgs {
+                role: Some("wizard".into()),
+                prompt: "x".into(),
+                ..Default::default()
+            },
+            0,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("unknown subagent role"));
+
+        // legacy call: custom
+        let p = prepare_run(
+            &guard,
+            &SubagentArgs {
+                backend: Some("claude".into()),
+                model: Some("haiku".into()),
+                prompt: "x".into(),
+                ..Default::default()
+            },
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.selection.role, "custom");
+        assert_eq!(p.config.model.as_deref(), Some("haiku"));
+        assert_eq!(p.config.reasoning, None);
+        // background without explicit timeout is unbounded; foreground is 120 s
+        assert_eq!(p.timeout_ms, Some(120_000));
+        let p = prepare_run(
+            &guard,
+            &SubagentArgs {
+                backend: Some("claude".into()),
+                prompt: "x".into(),
+                background: Some(true),
+                ..Default::default()
+            },
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.timeout_ms, None);
+    }
+
+    #[tokio::test]
+    async fn dry_run_shows_role_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let out = run_subagent_with_context(
+            &guard,
+            SubagentArgs {
+                role: Some("fast/claude".into()),
+                dry_run: Some(true),
+                ..Default::default()
+            },
+            0,
+            Some(RemoteSubagentTarget::default()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("role=fast resolved: fast/claude:haiku-medium"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn advisor_slot_opens_once_and_is_reused() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let mut slot: Option<usize> = None;
+        for _ in 0..3 {
+            let o = Arc::clone(&opens);
+            let v = ensure_slot(&mut slot, || async move {
+                Ok(o.fetch_add(1, Ordering::SeqCst) + 100)
+            })
+            .await
+            .unwrap();
+            assert_eq!(*v, 100);
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        // a failed open leaves the slot empty so the next call retries
+        let mut empty: Option<usize> = None;
+        let err = ensure_slot(&mut empty, || async { Err(anyhow::anyhow!("boom")) }).await;
+        assert!(err.is_err());
+        assert!(empty.is_none());
+    }
+
+    #[tokio::test]
+    async fn advisor_runtime_shutdown_without_session_is_noop() {
+        let rt = AdvisorRuntime::new(crate::fleet::proto::AdvisorPolicy {
+            enabled: true,
+            backend: None,
+            model: None,
+            reasoning: None,
+            max_calls: 3,
+        });
+        rt.shutdown().await;
     }
 }
