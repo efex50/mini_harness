@@ -26,9 +26,10 @@ use crate::fleet::ctl::{
 };
 use crate::history::{HistoryEntry, SessionSummary};
 use crate::session::{
-    CompactResult, SessionSwitcher, backends_equivalent, compact_active_session,
-    compact_reasoning_levels, parse_backend_switch_args, reasoning_levels_for_session,
-    resolve_model_target_by_name, resolve_session_target,
+    CompactResult, SessionSwitcher, backends_equivalent, cache_change_notice,
+    compact_active_session, compact_reasoning_levels, parse_backend_switch_args,
+    reasoning_levels_for_session, resolve_model_target_by_name, resolve_session_target,
+    setting_value_changed,
 };
 use crate::settings::{
     DEFAULT_COMPACT_TIMEOUT_SECS, HarnessSettings, default_settings_path,
@@ -735,6 +736,7 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
             ("/thoughts", "Toggle thought display", false),
             ("/history", "List saved conversation sessions", false),
             ("/status", "Show session & policy status", false),
+            ("/stats", "Show token usage & prompt-cache hit rate", false),
             ("/clear", "Clear terminal screen", false),
             ("/exit", "Exit REPL", false),
             ("/quit", "Exit REPL", false),
@@ -2293,6 +2295,9 @@ async fn handle_slash_command(
             )
             .await;
         }
+        "/stats" | "/usage" => {
+            print_stats(session, out_pal);
+        }
         other => {
             println!(
                 "{}Unknown command: {other} (type /help for commands){}",
@@ -2401,6 +2406,11 @@ fn print_help(pal: Palette) {
     );
     println!(
         "  {}/status{}                              Show session & policy status",
+        pal.cyan(),
+        pal.reset()
+    );
+    println!(
+        "  {}/stats{}                               Show token usage & prompt-cache hit rate",
         pal.cyan(),
         pal.reset()
     );
@@ -3110,6 +3120,13 @@ async fn handle_model_command(
 }
 
 async fn set_repl_model(session: &AcpSession, target_id: &str, out_pal: Palette, err_pal: Palette) {
+    let cur_model = {
+        let models_lock = session.models();
+        let guard = models_lock.read().await;
+        guard.current_model.clone()
+    };
+    let model_changed = setting_value_changed(cur_model.as_deref(), target_id);
+    let has_turns = session.has_prior_turns();
     match session.set_model(target_id).await {
         Ok(active) => {
             let shown = if active.is_empty() {
@@ -3123,6 +3140,15 @@ async fn set_repl_model(session: &AcpSession, target_id: &str, out_pal: Palette,
                 shown,
                 out_pal.reset()
             );
+            if let Some(notice) = cache_change_notice(has_turns, model_changed, false) {
+                println!(
+                    "{}{}{}{}",
+                    out_pal.dim(),
+                    out_pal.yellow(),
+                    notice,
+                    out_pal.reset()
+                );
+            }
         }
         Err(err) => {
             eprintln!("{}✗ [model] {err:#}{}", err_pal.red(), err_pal.reset());
@@ -3204,6 +3230,13 @@ async fn handle_reason_command(
         return;
     }
 
+    let cur_reasoning = {
+        let models_lock = session.models();
+        let guard = models_lock.read().await;
+        guard.current_reasoning.clone()
+    };
+    let reasoning_changed = setting_value_changed(cur_reasoning.as_deref(), rest);
+    let has_turns = session.has_prior_turns();
     match session.set_reasoning(rest).await {
         Ok(resolved) => {
             let shown = if resolved.is_empty() {
@@ -3217,6 +3250,15 @@ async fn handle_reason_command(
                 shown,
                 out_pal.reset()
             );
+            if let Some(notice) = cache_change_notice(has_turns, false, reasoning_changed) {
+                println!(
+                    "{}{}{}{}",
+                    out_pal.dim(),
+                    out_pal.yellow(),
+                    notice,
+                    out_pal.reset()
+                );
+            }
         }
         Err(err) => {
             eprintln!(
@@ -3558,6 +3600,14 @@ async fn print_status(
         "  thoughts:       {}",
         if show_thoughts { "ON" } else { "OFF" }
     );
+}
+
+fn print_stats(session: &AcpSession, pal: Palette) {
+    let stats = session.usage_stats();
+    println!("{}Token usage (this session):{}", pal.bold(), pal.reset());
+    for line in stats.report_lines() {
+        println!("  {line}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4390,6 +4440,13 @@ mod tests {
             .map(|s| s.fill)
             .collect();
         assert_eq!(top_co, vec!["/compact"]);
+
+        // Top-level /st -> /status, /stats
+        let top_st: Vec<String> = compute_repl_suggestions("/st", &ctx)
+            .into_iter()
+            .map(|s| s.fill)
+            .collect();
+        assert_eq!(top_st, vec!["/status", "/stats"]);
 
         // /backend
         let backends: Vec<String> = compute_repl_suggestions("/backend ", &ctx)
