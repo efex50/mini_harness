@@ -350,10 +350,14 @@ pub async fn compact_active_session(
             ));
         }
     }
+    // TODO(C9): when the active backend is Claude and the agent exposes a native `/compact`
+    // slash command, sending that as the prompt would reuse the warm prompt cache instead of a
+    // cold summarizer session. Not implemented yet.
     let compact_prompt = build_compact_prompt(&transcript, focus);
 
+    let compact_timeout = crate::settings::compact_timeout(&settings);
     let prompt_res =
-        tokio::time::timeout(Duration::from_secs(120), summarizer.prompt(&compact_prompt)).await;
+        tokio::time::timeout(compact_timeout, summarizer.prompt(&compact_prompt)).await;
     if prompt_res.is_err() {
         let _ = summarizer.cancel().await;
     }
@@ -363,7 +367,10 @@ pub async fn compact_active_session(
 
     let summary = collector.await.unwrap_or_default().trim().to_string();
     match prompt_res {
-        Err(_) => anyhow::bail!("Compaction timed out after 120s."),
+        Err(_) => anyhow::bail!(
+            "Compaction timed out after {}s (set `compact_timeout_secs` in settings.json to raise it).",
+            compact_timeout.as_secs()
+        ),
         Ok(Err(err)) => return Err(err).context("Compaction prompt failed"),
         Ok(Ok(_)) => {}
     }

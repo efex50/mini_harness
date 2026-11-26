@@ -31,9 +31,9 @@ use crate::session::{
     resolve_model_target_by_name, resolve_session_target,
 };
 use crate::settings::{
-    HarnessSettings, default_settings_path, format_advisor_model_setting,
-    format_compact_model_setting, load_repl_history, load_settings, parse_model_spec,
-    save_repl_history, save_settings,
+    DEFAULT_COMPACT_TIMEOUT_SECS, HarnessSettings, default_settings_path,
+    format_advisor_model_setting, format_compact_model_setting, load_repl_history, load_settings,
+    parse_model_spec, save_repl_history, save_settings,
 };
 use crate::tools::WorkspaceGuard;
 use crate::tools::ls::{LsArgs, run_ls};
@@ -2353,6 +2353,11 @@ fn print_help(pal: Palette) {
         pal.reset()
     );
     println!(
+        "                                         {}(summarizer: settings compact_model/compact_backend/compact_reasoning, e.g. `/settings compact-model claude/haiku` for a cheap model; timeout: compact_timeout_secs, default {DEFAULT_COMPACT_TIMEOUT_SECS}){}",
+        pal.dim(),
+        pal.reset()
+    );
+    println!(
         "  {}/settings [show|compact-model|...]{}   Show or update harness settings (/config)",
         pal.cyan(),
         pal.reset()
@@ -2696,6 +2701,13 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default")
+        );
+        println!(
+            "  compact_timeout_secs: {}",
+            settings
+                .compact_timeout_secs
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("default ({DEFAULT_COMPACT_TIMEOUT_SECS})"))
         );
         println!(
             "  advisor_model:     {}",

@@ -36,8 +36,9 @@ use crate::fleet::ctl::{
 use crate::history::{HistoryEntry, HistoryStore};
 pub use crate::session::*;
 use crate::settings::{
-    HarnessSettings, default_settings_path, format_advisor_model_setting,
-    format_compact_model_setting, load_settings, parse_model_spec, save_settings,
+    DEFAULT_COMPACT_TIMEOUT_SECS, HarnessSettings, default_settings_path,
+    format_advisor_model_setting, format_compact_model_setting, load_settings, parse_model_spec,
+    save_settings,
 };
 use crate::tools::WorkspaceGuard;
 use crate::tools::ls::{LsArgs, run_ls};
@@ -2198,6 +2199,7 @@ async fn handle_slash_command(
                     "  /mode <auto-read|plan|ask|auto-all> Change permission mode live",
                     "  /session [new|list|<#|id>]    List, start new, or switch saved sessions",
                     "  /compact [focus...]           Summarize conversation into a fresh session",
+                    "                                (summarizer: settings compact_model/compact_backend/compact_reasoning, e.g. `/settings compact-model claude/haiku` for a cheap model; timeout: compact_timeout_secs, default 120)",
                     "  /settings [show|compact-model|compact-reasoning|reset] View/edit settings",
                     "  /thoughts                     Toggle thought output",
                     "  /history [limit]              List saved conversation sessions",
@@ -4028,21 +4030,26 @@ fn handle_settings_command(app: &mut TuiApp, rest: &str) {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("<active reasoning> (default)");
+            let compact_timeout_secs = settings
+                .compact_timeout_secs
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("default ({DEFAULT_COMPACT_TIMEOUT_SECS})"));
             app.push_entry(
                 TranscriptKind::System,
                 [
                     "Settings:",
                     &format!(
-                        "  compact_model     = {}",
+                        "  compact_model        = {}",
                         format_compact_model_setting(&settings)
                     ),
-                    &format!("  compact_backend   = {compact_backend}"),
-                    &format!("  compact_reasoning = {compact_reasoning}"),
+                    &format!("  compact_backend      = {compact_backend}"),
+                    &format!("  compact_reasoning    = {compact_reasoning}"),
+                    &format!("  compact_timeout_secs = {compact_timeout_secs}"),
                     &format!(
-                        "  advisor_model     = {}",
+                        "  advisor_model        = {}",
                         format_advisor_model_setting(&settings)
                     ),
-                    &format!("  settings_file     = {}", path.display()),
+                    &format!("  settings_file        = {}", path.display()),
                     "Commands: /settings show | /settings compact-model <model|backend/model|default> | /settings compact-reasoning <level|default> | /settings advisor-model <model|backend/model|default> | /settings reset",
                 ]
                 .join("\n"),
