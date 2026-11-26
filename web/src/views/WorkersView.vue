@@ -91,11 +91,16 @@ async function withBusy(id: string, fn: () => Promise<void>): Promise<void> {
 async function saveEdit(w: WorkerInventoryView): Promise<void> {
   if (!session.canOperate) return;
   await withBusy(w.id, async () => {
-    await fleet.patchWorker(w.id, {
-      extra_tags: splitList(editExtra.value),
-      removed_tags: splitList(editRemoved.value),
-      notes: editNotes.value,
-    });
+    await fleet.patchWorker(
+      w.id,
+      session.isAdmin
+        ? {
+            extra_tags: splitList(editExtra.value),
+            removed_tags: splitList(editRemoved.value),
+            notes: editNotes.value,
+          }
+        : { notes: editNotes.value },
+    );
     editingId.value = null;
   });
 }
@@ -134,7 +139,7 @@ async function forget(w: WorkerInventoryView): Promise<void> {
           Inventory is kept in memory only (no token store configured); it is lost on restart.
         </p>
         <p v-if="!session.canOperate" class="perm-note">
-          Read-only: editing tags/notes and lifecycle actions require operator.
+          Read-only: editing notes and lifecycle actions require operator; editing tags requires admin.
         </p>
       </div>
       <div class="page-actions">
@@ -319,11 +324,11 @@ async function forget(w: WorkerInventoryView): Promise<void> {
               <tr v-if="editingId === w.id" class="edit-row">
                 <td colspan="7">
                   <form class="worker-edit-form" @submit.prevent="saveEdit(w)">
-                    <div class="field-group">
+                    <div v-if="session.isAdmin" class="field-group">
                       <label class="field-label" :for="`extra-${w.id}`">Extra tags</label>
                       <input :id="`extra-${w.id}`" v-model="editExtra" class="input" type="text" placeholder="prod, rack-4" />
                     </div>
-                    <div class="field-group">
+                    <div v-if="session.isAdmin" class="field-group">
                       <label class="field-label" :for="`removed-${w.id}`">Hidden worker tags</label>
                       <input
                         :id="`removed-${w.id}`"

@@ -95,6 +95,43 @@ struct PatchWorkerBody {
     notes: Option<String>,
 }
 
+const MAX_TAGS: usize = 32;
+const MAX_TAG_LEN: usize = 64;
+const MAX_NOTES_LEN: usize = 2000;
+
+fn validate_patch_body(body: &PatchWorkerBody) -> Result<(), String> {
+    for (label, list) in [
+        ("extra_tags", &body.extra_tags),
+        ("removed_tags", &body.removed_tags),
+    ] {
+        let Some(list) = list else { continue };
+        if list.len() > MAX_TAGS {
+            return Err(format!("{label}: at most {MAX_TAGS} tags"));
+        }
+        for tag in list {
+            let t = tag.trim();
+            if t.is_empty()
+                || t.chars().count() > MAX_TAG_LEN
+                || !t
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+            {
+                return Err(format!(
+                    "{label}: invalid tag `{tag}` (1-{MAX_TAG_LEN} chars of [A-Za-z0-9._:-])"
+                ));
+            }
+        }
+    }
+    if body
+        .notes
+        .as_deref()
+        .is_some_and(|n| n.chars().count() > MAX_NOTES_LEN)
+    {
+        return Err(format!("notes: at most {MAX_NOTES_LEN} characters"));
+    }
+    Ok(())
+}
+
 struct AdminAppState {
     core: AdminCore,
     agent: Arc<AdminAgent>,
@@ -534,6 +571,17 @@ async fn dispatch_authenticated(
                 Ok(b) => b,
                 Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
             };
+            if (body.extra_tags.is_some() || body.removed_tags.is_some())
+                && identity.principal.level < AdminLevel::Admin
+            {
+                return HttpResponse::error_json(
+                    403,
+                    "insufficient role: changing worker tags requires admin",
+                );
+            }
+            if let Err(msg) = validate_patch_body(&body) {
+                return HttpResponse::error_json(400, &msg);
+            }
             match app.core.patch_worker(
                 id,
                 body.extra_tags.as_deref(),

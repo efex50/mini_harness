@@ -1116,7 +1116,7 @@ async fn workers_inventory_patch_forget_and_control_guards() {
     assert_eq!(ov.json()["workers_version_mismatch"], 1);
     assert_eq!(ov.json()["workers_known"], 1);
 
-    // Viewer cannot PATCH; operator can; effective tags = (hello - removed) U extra.
+    // Viewer cannot PATCH; operator may only edit notes; tags need admin.
     let body =
         json!({ "extra_tags": ["prod"], "removed_tags": ["gpu"], "notes": "rack 4" }).to_string();
     let r = send_http(
@@ -1133,6 +1133,45 @@ async fn workers_inventory_patch_forget_and_control_guards() {
         "PATCH",
         "/api/workers/w-inv",
         &[("Authorization", &operator)],
+        Some(&json!({ "notes": "op note" }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["worker"]["notes"], "op note");
+    assert_eq!(r.json()["worker"]["tags"], json!(["gpu"]));
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/w-inv",
+        &[("Authorization", &operator)],
+        Some(&body),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body.contains("changing worker tags requires admin"));
+    let au = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?outcome=denied&limit=50",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert!(
+        au.json()["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "worker.update" && r["outcome"] == "denied"),
+        "{}",
+        au.body
+    );
+    // Admin: effective tags = (hello - removed) U extra.
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/w-inv",
+        &[("Authorization", &root)],
         Some(&body),
     )
     .await;
@@ -1143,7 +1182,7 @@ async fn workers_inventory_patch_forget_and_control_guards() {
         h.admin_addr,
         "PATCH",
         "/api/workers/w-inv",
-        &[("Authorization", &operator)],
+        &[("Authorization", &root)],
         Some(&json!({"extra_tags": ["bad tag"]}).to_string()),
     )
     .await;
@@ -1151,8 +1190,17 @@ async fn workers_inventory_patch_forget_and_control_guards() {
     let r = send_http(
         h.admin_addr,
         "PATCH",
-        "/api/workers/nope",
+        "/api/workers/w-inv",
         &[("Authorization", &operator)],
+        Some(&json!({"notes": "x".repeat(2001)}).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/workers/nope",
+        &[("Authorization", &root)],
         Some(&body),
     )
     .await;
