@@ -9,6 +9,8 @@ pub mod registry;
 #[cfg(feature = "server")]
 pub mod server;
 #[cfg(feature = "server")]
+pub mod task_history;
+#[cfg(feature = "server")]
 pub mod tokens;
 #[cfg(feature = "worker")]
 pub mod worker;

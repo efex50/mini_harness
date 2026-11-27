@@ -30,6 +30,7 @@ use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
 use crate::fleet::proto::{ControlAction, random_hex_secure, validate_worker_id};
 use crate::fleet::registry::ConnEvent;
+use crate::fleet::task_history::{TaskKind, TaskQuery};
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
 
@@ -385,6 +386,7 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["workers", id] if method == "DELETE" => {
             ("worker.forget".to_string(), Some((*id).to_string()))
         }
+        ["tasks", id, "rerun"] => ("task.rerun".to_string(), Some((*id).to_string())),
         ["agent", op] => (format!("admin_agent.{op}"), None),
         ["logout"] => ("admin.logout".to_string(), None),
         _ => (
@@ -545,6 +547,128 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn handle_tasks_query(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
+    let mut q = TaskQuery {
+        limit: 100,
+        ..TaskQuery::default()
+    };
+    for pair in req.query.as_deref().unwrap_or("").split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = percent_decode(v);
+        match k {
+            "limit" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    q.limit = n;
+                }
+            }
+            "kind" if !v.is_empty() => {
+                q.kind = match v.as_str() {
+                    "prompt" => Some(TaskKind::Prompt),
+                    "exec" => Some(TaskKind::Exec),
+                    "tool" => Some(TaskKind::Tool),
+                    _ => return HttpResponse::error_json(400, &format!("invalid task kind `{v}`")),
+                };
+            }
+            "status" if !v.is_empty() => q.status = Some(v),
+            "worker" if !v.is_empty() => q.worker = Some(v),
+            "q" if !v.is_empty() => q.contains = Some(v),
+            "before" if !v.is_empty() => q.before_ms = v.parse().ok(),
+            _ => {}
+        }
+    }
+    let tasks = app.core.history.query(&q);
+    HttpResponse::json(200, &json!({ "tasks": tasks }))
+}
+
+async fn handle_task_rerun(
+    app: &AdminAppState,
+    id: &str,
+    identity: &AdminIdentity,
+    actor: &AuditActor,
+) -> HttpResponse {
+    let Some(orig) = app.core.history.get(id) else {
+        return HttpResponse::error_json(404, &format!("task `{id}` not found"));
+    };
+    const BULK_UNSUPPORTED: &str =
+        "rerun not supported for this task (bulk exec rerun comes with the bulk exec view)";
+    match orig.kind {
+        TaskKind::Prompt => {
+            if orig.workers.len() != 1 {
+                return HttpResponse::error_json(400, BULK_UNSUPPORTED);
+            }
+            let worker_id = &orig.workers[0];
+            let body = WorkerPromptBody {
+                text: orig.text,
+                backend: orig
+                    .params
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                model: orig
+                    .params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                reasoning: orig
+                    .params
+                    .get("reasoning")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                timeout_secs: orig.params.get("timeout_secs").and_then(Value::as_u64),
+                show_thoughts: orig
+                    .params
+                    .get("show_thoughts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            match app
+                .workers
+                .start_prompt(
+                    worker_id,
+                    body,
+                    actor.clone(),
+                    identity.principal.token_name.clone(),
+                    Some(orig.id),
+                )
+                .await
+            {
+                Ok(task_id) => {
+                    HttpResponse::json(202, &json!({ "task_id": task_id, "kind": "prompt" }))
+                }
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        TaskKind::Exec => {
+            if orig.workers.len() != 1 {
+                return HttpResponse::error_json(400, BULK_UNSUPPORTED);
+            }
+            let worker_id = &orig.workers[0];
+            let body = WorkerExecBody {
+                command: orig.text,
+                cwd: orig
+                    .params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                timeout_ms: orig.params.get("timeout_ms").and_then(Value::as_u64),
+            };
+            match app.workers.start_exec(
+                worker_id,
+                body,
+                actor.clone(),
+                identity.principal.token_name.clone(),
+                Some(orig.id),
+            ) {
+                Ok(exec_id) => {
+                    HttpResponse::json(202, &json!({ "exec_id": exec_id, "kind": "exec" }))
+                }
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        TaskKind::Tool => HttpResponse::error_json(400, BULK_UNSUPPORTED),
+    }
+}
+
 async fn dispatch_authenticated(
     app: &AdminAppState,
     req: &HttpRequest,
@@ -648,6 +772,7 @@ async fn dispatch_authenticated(
                     body,
                     actor.clone(),
                     identity.principal.token_name.clone(),
+                    None,
                 )
                 .await
             {
@@ -668,6 +793,7 @@ async fn dispatch_authenticated(
                 body,
                 actor.clone(),
                 identity.principal.token_name.clone(),
+                None,
             ) {
                 Ok(exec_id) => HttpResponse::json(202, &json!({ "exec_id": exec_id })),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
@@ -712,6 +838,37 @@ async fn dispatch_authenticated(
                 Ok(v) => HttpResponse::json(200, &v),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
+        }
+        ("GET", "/api/tasks") => handle_tasks_query(app, req),
+        ("GET", p) if p.starts_with("/api/tasks/") && p.ends_with("/output") => {
+            let Some(id) = strip_segment(p, "/api/tasks/", "/output") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.history.read_output(id) {
+                Some(bytes) => HttpResponse::new(200)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(bytes),
+                None => HttpResponse::error_json(404, &format!("no stored output for task `{id}`")),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/tasks/") => {
+            let Some(id) = p
+                .strip_prefix("/api/tasks/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.history.get(id) {
+                Some(task) => HttpResponse::json(200, &json!({ "task": task })),
+                None => HttpResponse::error_json(404, &format!("task `{id}` not found")),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/tasks/") && p.ends_with("/rerun") => {
+            let Some(id) = strip_segment(p, "/api/tasks/", "/rerun") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            handle_task_rerun(app, id, identity, actor).await
         }
         ("GET", "/api/tokens") => {
             HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))
@@ -1527,6 +1684,10 @@ mod audit_helper_tests {
         assert_eq!(
             admin_audit_action("POST", "/api/workers/w1/cancel"),
             ("worker.cancel".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/tasks/t-1/rerun"),
+            ("task.rerun".to_string(), Some("t-1".to_string()))
         );
         assert_eq!(
             admin_audit_action("POST", "/api/other/x").0,

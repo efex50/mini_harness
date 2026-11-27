@@ -24,6 +24,11 @@ use crate::fleet::proto::{
     parse_shell_exit_code, random_hex, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
+use crate::fleet::task_history::{
+    TASK_SUMMARY_MAX_CHARS, TaskActor, TaskHistory, TaskKind, TaskRecord, WorkerTaskResult,
+    default_task_history_path_for, extract_agent_text, prompt_params_json, prompt_task_status,
+    push_tail_chars, summarize_output,
+};
 use crate::fleet::tokens::{
     CreateTokenOpts, CreatedToken, Role, TokenScope, TokenStatus, TokenStore, TokenView,
 };
@@ -40,6 +45,8 @@ pub struct FleetState {
     pub audit: Arc<AuditLog>,
     /// Persistent known-workers inventory (F6) incl. admin tag overrides and notes (F10).
     pub inventory: Arc<WorkerInventory>,
+    /// Persistent fleet task history (F12).
+    pub history: Arc<TaskHistory>,
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
@@ -56,6 +63,7 @@ pub struct AdminCore {
     pub registry: Arc<ConnRegistry>,
     pub audit: Arc<AuditLog>,
     pub inventory: Arc<WorkerInventory>,
+    pub history: Arc<TaskHistory>,
 }
 
 /// Live handle to a connected fleet worker.
@@ -152,18 +160,32 @@ impl FleetState {
             Some(p) => WorkerInventory::open(default_inventory_path_for(p))?,
             None => WorkerInventory::memory(),
         });
+        let history = Arc::new(match cfg.token_store_path.as_deref() {
+            Some(p) => TaskHistory::open(default_task_history_path_for(p))?,
+            None => TaskHistory::memory(),
+        });
+        let aborted = history.aborted_on_open();
+        if aborted > 0 {
+            audit.ok(
+                "task.aborted_on_restart",
+                AuditActor::system(),
+                None,
+                json!({ "count": aborted }),
+            );
+        }
         Ok(Self {
             cfg,
             tokens,
             registry,
             audit,
             inventory,
+            history,
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
             execs: std::sync::Mutex::new(HashMap::new()),
             acp_slots: Arc::new(Semaphore::new(max_acp)),
             conn_seq: AtomicU64::new(1),
-            task_seq: AtomicU64::new(1),
+            task_seq: AtomicU64::new(now_ms().max(1)),
         })
     }
 
@@ -180,6 +202,7 @@ impl FleetState {
             registry: Arc::clone(&self.registry),
             audit: Arc::clone(&self.audit),
             inventory: Arc::clone(&self.inventory),
+            history: Arc::clone(&self.history),
         }
     }
 
@@ -1478,8 +1501,14 @@ async fn handle_ctl_request(
         match req.method.as_str() {
             "fleet/list" => handle_ctl_list(&req.params, &state, scope.as_ref()),
             "fleet/exec" | "fleet/tool" => {
-                handle_ctl_tool_fanout(&req, Arc::clone(&state), ctl_rpc.clone(), scope.as_ref())
-                    .await
+                handle_ctl_tool_fanout(
+                    &req,
+                    Arc::clone(&state),
+                    ctl_rpc.clone(),
+                    scope.as_ref(),
+                    &actor,
+                )
+                .await
             }
             "fleet/prompt" => {
                 handle_ctl_prompt(
@@ -1666,11 +1695,20 @@ fn handle_ctl_list(
     }))
 }
 
+struct FanoutWorkerOutcome {
+    worker: String,
+    status: &'static str,
+    output: String,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+}
+
 async fn handle_ctl_tool_fanout(
     req: &IncomingRequest,
     state: Arc<FleetState>,
     ctl_rpc: RpcClient,
     scope: Option<&TokenScope>,
+    actor: &AuditActor,
 ) -> std::result::Result<Value, (i64, String)> {
     let raw_sel = req
         .params
@@ -1679,7 +1717,8 @@ async fn handle_ctl_tool_fanout(
         .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `selector`".to_string()))?;
     let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
 
-    let (tool_name, arguments, timeout_ms) = if req.method == "fleet/exec" {
+    let is_exec = req.method == "fleet/exec";
+    let (tool_name, arguments, timeout_ms, kind, task_text) = if is_exec {
         let command = req
             .params
             .get("command")
@@ -1699,7 +1738,13 @@ async fn handle_ctl_tool_fanout(
                 .expect("object")
                 .insert("cwd".to_string(), json!(cwd));
         }
-        ("shell".to_string(), args, timeout_ms)
+        (
+            "shell".to_string(),
+            args,
+            timeout_ms,
+            TaskKind::Exec,
+            command.to_string(),
+        )
     } else {
         let parsed: ToolCallParams = serde_json::from_value(req.params.clone())
             .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid tool call params: {e}")))?;
@@ -1708,7 +1753,14 @@ async fn handle_ctl_tool_fanout(
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .unwrap_or(30_000);
-        (parsed.name, parsed.arguments, timeout_ms)
+        let text = format!("{} {}", parsed.name, parsed.arguments);
+        (
+            parsed.name,
+            parsed.arguments,
+            timeout_ms,
+            TaskKind::Tool,
+            text,
+        )
     };
 
     let parallel = req
@@ -1730,6 +1782,31 @@ async fn handle_ctl_tool_fanout(
     let total = matched.len();
     let mut worker_ids: Vec<String> = matched.iter().map(|w| w.info.id.clone()).collect();
     worker_ids.sort();
+
+    let fan_id = format!("f-{}", state.task_seq.fetch_add(1, Ordering::Relaxed));
+    let task_params = if is_exec {
+        json!({
+            "cwd": req.params.get("cwd").and_then(Value::as_str),
+            "timeout_ms": timeout_ms,
+            "parallel": parallel,
+        })
+    } else {
+        json!({
+            "name": tool_name,
+            "arguments": arguments,
+        })
+    };
+    let mut rec = TaskRecord::start(
+        fan_id.clone(),
+        kind,
+        TaskActor::from_audit("ctl", actor),
+        raw_sel,
+        &task_text,
+        task_params,
+    );
+    rec.workers = worker_ids.clone();
+    state.history.insert(rec);
+
     let req_id_json = serde_json::to_value(&req.id).unwrap_or(Value::Null);
     let fan_sem = Arc::new(Semaphore::new(parallel));
     let mut join_set = JoinSet::new();
@@ -1749,6 +1826,7 @@ async fn handle_ctl_tool_fanout(
             let _fan_permit = fan_permit;
             let started = Instant::now();
             let Ok(_inflight_permit) = worker.inflight.clone().try_acquire_owned() else {
+                let msg = "worker busy (max_inflight reached)".to_string();
                 let _ = ctl_rpc_clone
                     .notify(
                         "fleet/result",
@@ -1756,14 +1834,20 @@ async fn handle_ctl_tool_fanout(
                             "req": req_id_clone,
                             "worker": worker.info.id,
                             "status": "busy",
-                            "output": "worker busy (max_inflight reached)",
+                            "output": msg,
                             "isError": true,
                             "exitCode": Value::Null,
                             "duration_ms": 0,
                         }),
                     )
                     .await;
-                return "busy";
+                return FanoutWorkerOutcome {
+                    worker: worker.info.id.clone(),
+                    status: "busy",
+                    output: msg,
+                    exit_code: None,
+                    duration_ms: 0,
+                };
             };
 
             let call_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
@@ -1837,7 +1921,13 @@ async fn handle_ctl_tool_fanout(
                 )
                 .await;
 
-            status
+            FanoutWorkerOutcome {
+                worker: worker.info.id.clone(),
+                status,
+                output,
+                exit_code,
+                duration_ms,
+            }
         });
     }
 
@@ -1847,17 +1937,68 @@ async fn handle_ctl_tool_fanout(
     let mut busy_count = 0usize;
     let mut timeout_count = 0usize;
     let mut offline_count = 0usize;
+    let mut worker_results: Vec<WorkerTaskResult> = Vec::with_capacity(total);
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok("ok") => ok_count += 1,
-            Ok("timeout") => timeout_count += 1,
-            Ok("offline") => offline_count += 1,
-            Ok("denied") => denied_count += 1,
-            Ok("busy") => busy_count += 1,
-            _ => failed_count += 1,
+            Ok(outcome) => {
+                match outcome.status {
+                    "ok" => ok_count += 1,
+                    "timeout" => timeout_count += 1,
+                    "offline" => offline_count += 1,
+                    "denied" => denied_count += 1,
+                    "busy" => busy_count += 1,
+                    _ => failed_count += 1,
+                }
+                let code_str = outcome
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let formatted = format!(
+                    "=== {} ({}, exit {}) ===\n{}\n",
+                    outcome.worker, outcome.status, code_str, outcome.output
+                );
+                state.history.append_output(&fan_id, formatted.as_bytes());
+                worker_results.push(WorkerTaskResult {
+                    worker: outcome.worker,
+                    status: outcome.status.to_string(),
+                    exit_code: outcome.exit_code,
+                    duration_ms: outcome.duration_ms,
+                    summary: summarize_output(&outcome.output),
+                });
+            }
+            Err(_) => failed_count += 1,
         }
     }
+
+    worker_results.sort_by(|a, b| a.worker.cmp(&b.worker));
+    let final_status = if ok_count == total {
+        "ok"
+    } else if ok_count == 0 {
+        "failed"
+    } else {
+        "partial"
+    };
+    let shared_exit_code = worker_results.first().and_then(|first| {
+        first.exit_code.filter(|code| {
+            worker_results.len() == total
+                && worker_results.iter().all(|r| r.exit_code == Some(*code))
+        })
+    });
+    let overall_summary = if worker_results.len() == 1 {
+        worker_results[0].summary.clone()
+    } else {
+        worker_results
+            .iter()
+            .map(|r| format!("[{}: {}] {}", r.worker, r.status, r.summary))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    state.history.finish(&fan_id, final_status, |rec| {
+        rec.exit_code = shared_exit_code;
+        rec.summary = overall_summary;
+        rec.results = worker_results;
+    });
 
     Ok(json!({
         "workers": worker_ids,
@@ -2656,16 +2797,43 @@ async fn handle_ctl_prompt(
     scope: Option<&TokenScope>,
     start_audit: PromptStartAudit,
 ) -> std::result::Result<Value, (i64, String)> {
+    let actor = start_audit.actor.clone();
     let req = PromptRequest::from_params(params)?;
     let mut handle = state
         .start_prompt(&req, TaskOwner::Ctl(ctl_conn_id), scope, Some(start_audit))
         .await?;
+    let task_id = handle.task_id.clone();
+    let mut rec = TaskRecord::start(
+        &task_id,
+        TaskKind::Prompt,
+        TaskActor::from_audit("ctl", &actor),
+        &req.selector,
+        &req.prompt,
+        prompt_params_json(
+            req.backend.as_deref(),
+            req.model.as_deref(),
+            req.reasoning.as_deref(),
+            req.timeout_secs,
+            req.show_thoughts,
+        ),
+    );
+    rec.workers = vec![handle.worker_id.clone()];
+    state.history.insert(rec);
+
     let mut events_rx = handle.take_events();
-    let fwd_task_id = handle.task_id.clone();
+    let fwd_task_id = task_id.clone();
     let fwd_worker_id = handle.worker_id.clone();
+    let fwd_history = Arc::clone(&state.history);
+    let agent_tail = Arc::new(std::sync::Mutex::new(String::new()));
+    let fwd_tail = Arc::clone(&agent_tail);
     let mut fwd_handle = tokio::spawn(async move {
         let mut seq: u64 = 1;
         while let Some(ev) = events_rx.recv().await {
+            if let Some(text) = extract_agent_text(&ev) {
+                fwd_history.append_output(&fwd_task_id, text.as_bytes());
+                let mut g = fwd_tail.lock().expect("agent tail lock poisoned");
+                push_tail_chars(&mut g, text, TASK_SUMMARY_MAX_CHARS);
+            }
             let _ = ctl_rpc
                 .notify(
                     "fleet/event",
@@ -2689,6 +2857,33 @@ async fn handle_ctl_prompt(
     if tokio::time::timeout(grace, &mut fwd_handle).await.is_err() {
         fwd_handle.abort();
     }
+    let summary = agent_tail.lock().expect("agent tail lock poisoned").clone();
+    let (status, stop_reason, error) = match &res {
+        Ok(val) => {
+            let sr = val
+                .get("stop_reason")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            (prompt_task_status(sr.as_deref(), err.as_deref()), sr, err)
+        }
+        Err((code, msg)) => {
+            if *code == ERR_TIMEOUT {
+                ("timeout", Some("timeout".to_string()), Some(msg.clone()))
+            } else {
+                ("error", Some("error".to_string()), Some(msg.clone()))
+            }
+        }
+    };
+    state.history.finish(&task_id, status, |rec| {
+        rec.stop_reason = stop_reason;
+        rec.error = error;
+        rec.summary = summary;
+    });
     res
 }
 
@@ -3812,6 +4007,104 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].target.as_deref(), Some(created.view.id.as_str()));
         assert_eq!(recs[0].detail["kicked"], 1);
+        assert_eq!(recs[0].actor.role.as_deref(), Some("system"));
+    }
+
+    #[tokio::test]
+    async fn ctl_exec_fanout_records_one_task_with_per_worker_results() {
+        use crate::fleet::task_history::{TaskKind, TaskQuery};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = FleetServerConfig {
+            token_store_path: Some(dir.path().join("tokens.json")),
+            ..Default::default()
+        };
+        let state = Arc::new(FleetState::try_new(cfg, None).unwrap());
+        let (hw1, ws1) = spawn_test_worker(&state, "w-a", "web", 50401).await;
+        let (hw2, ws2) = spawn_test_worker(&state, "w-b", "web", 50402).await;
+
+        let created = state.tokens.create("ops-ctl", Role::Ctl).unwrap();
+        let mut ctl = TestCtl::connect(&state, &created.secret, 50403).await;
+        let res = ctl
+            .call(
+                "fleet/exec",
+                json!({ "selector": "tag:web", "command": "echo hi", "cwd": "/tmp" }),
+            )
+            .await;
+        assert_eq!(res["result"]["total"], 2, "{res}");
+        assert_eq!(res["result"]["ok"], 2, "{res}");
+
+        let recs = state.history.query(&TaskQuery {
+            kind: Some(TaskKind::Exec),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        let rec = &recs[0];
+        assert!(rec.id.starts_with("f-"), "{}", rec.id);
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.exit_code, Some(0));
+        assert_eq!(rec.selector, "tag:web");
+        assert_eq!(rec.text, "echo hi");
+        assert_eq!(rec.params["cwd"], "/tmp");
+        assert_eq!(rec.workers, vec!["w-a", "w-b"]);
+        assert_eq!(rec.actor.channel, "ctl");
+        assert_eq!(rec.actor.token_name.as_deref(), Some("ops-ctl"));
+        assert_eq!(rec.results.len(), 2);
+        assert_eq!(rec.results[0].worker, "w-a");
+        assert_eq!(rec.results[0].status, "ok");
+        assert_eq!(rec.results[0].exit_code, Some(0));
+        assert_eq!(rec.results[1].worker, "w-b");
+
+        let out = String::from_utf8(state.history.read_output(&rec.id).unwrap()).unwrap();
+        assert!(out.contains("=== w-a (ok, exit 0) ===\nhi\n"), "{out}");
+        assert!(out.contains("=== w-b (ok, exit 0) ===\nhi\n"), "{out}");
+
+        ctl.handle.abort();
+        hw1.abort();
+        hw2.abort();
+        ws1.abort();
+        ws2.abort();
+    }
+
+    #[test]
+    fn reopen_aborts_running_tasks_and_writes_audit_record() {
+        use crate::fleet::audit::AuditQuery;
+        use crate::fleet::task_history::{TaskKind, default_task_history_path_for};
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("tokens.json");
+        let audit_path = dir.path().join("audit.jsonl");
+
+        {
+            let h = TaskHistory::open(default_task_history_path_for(&token_path)).unwrap();
+            h.insert(TaskRecord::start(
+                "t-stale",
+                TaskKind::Prompt,
+                TaskActor {
+                    channel: "admin".to_string(),
+                    ..Default::default()
+                },
+                "w1",
+                "still running",
+                json!({}),
+            ));
+        }
+
+        let state = FleetState::try_new(
+            FleetServerConfig {
+                token_store_path: Some(token_path),
+                audit_log_path: Some(audit_path),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let t = state.history.get("t-stale").unwrap();
+        assert_eq!(t.status, "aborted");
+        let recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some("task.aborted_on_restart".into()),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].detail["count"], 1);
         assert_eq!(recs[0].actor.role.as_deref(), Some("system"));
     }
 }

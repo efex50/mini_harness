@@ -1524,3 +1524,249 @@ async fn worker_console_rbac_exec_stream_cancel_and_errors() {
 
     fake_worker.abort();
 }
+
+#[tokio::test]
+async fn task_history_exec_output_rbac_filter_and_rerun() {
+    let h = spawn_harness().await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+
+    let (_, _, wsecret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "w", "role": "worker" }),
+    )
+    .await;
+    let (_, _, viewer_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "v", "role": "admin", "admin_level": "viewer" }),
+    )
+    .await;
+    let (_, _, op_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "oncall-op", "role": "admin", "admin_level": "operator" }),
+    )
+    .await;
+    let viewer = format!("Bearer {viewer_secret}");
+    let operator = format!("Bearer {op_secret}");
+
+    let (welcome, reader, mut writer) = connect_worker(h.fleet_addr, "w-hist", &wsecret).await;
+    assert!(welcome.ok);
+    let _online = poll_worker_status(h.admin_addr, &root, "w-hist", "online")
+        .await
+        .expect("worker online");
+
+    let fake_worker = tokio::spawn(async move {
+        let mut lines = reader.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let result = match msg.get("method").and_then(Value::as_str) {
+                Some("ping") => json!({ "ok": true }),
+                Some("harness/tool_call") => {
+                    json!({ "output": "hist-output-line\n", "isError": false, "exitCode": 0 })
+                }
+                _ => continue,
+            };
+            let mut s = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result,
+            }))
+            .unwrap();
+            s.push('\n');
+            if writer.write_all(s.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = writer.flush().await;
+        }
+    });
+
+    // Run an admin exec on the fake worker.
+    let exec_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-hist/exec",
+        &[("Authorization", &operator)],
+        Some(&json!({ "command": "echo hist-output-line", "cwd": "/work" }).to_string()),
+    )
+    .await;
+    assert_eq!(exec_resp.status, 202, "{}", exec_resp.body);
+    let exec_id = exec_resp.json()["exec_id"].as_str().unwrap().to_string();
+
+    // Poll GET /api/tasks until the record is finished.
+    let mut finished_rec = Value::Null;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let list = send_http(
+            h.admin_addr,
+            "GET",
+            "/api/tasks?kind=exec",
+            &[("Authorization", &viewer)],
+            None,
+        )
+        .await;
+        assert_eq!(list.status, 200, "{}", list.body);
+        if let Some(rec) = list.json()["tasks"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| r["id"] == exec_id).cloned())
+            && rec["status"] != "running"
+        {
+            finished_rec = rec;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(finished_rec["status"], "ok", "{finished_rec}");
+    assert_eq!(finished_rec["exit_code"], 0, "{finished_rec}");
+    assert_eq!(
+        finished_rec["summary"], "hist-output-line\n",
+        "{finished_rec}"
+    );
+    assert_eq!(finished_rec["workers"], json!(["w-hist"]), "{finished_rec}");
+    assert_eq!(finished_rec["actor"]["channel"], "admin");
+    assert_eq!(finished_rec["actor"]["token_name"], "oncall-op");
+
+    // GET /api/tasks/:id works as viewer; non-existent returns 404.
+    let get_one = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{exec_id}"),
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(get_one.status, 200);
+    assert_eq!(get_one.json()["task"]["id"], exec_id);
+
+    let missing = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/tasks/does-not-exist",
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+
+    // Filter out with ?kind=prompt returns empty.
+    let prompts = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/tasks?kind=prompt",
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(prompts.status, 200);
+    assert!(prompts.json()["tasks"].as_array().unwrap().is_empty());
+
+    // Output endpoint: viewer -> 403, operator -> 200 text/plain + nosniff.
+    let out_viewer = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{exec_id}/output"),
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(out_viewer.status, 403, "{}", out_viewer.body);
+
+    let out_op = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{exec_id}/output"),
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(out_op.status, 200, "{}", out_op.body);
+    assert_eq!(out_op.body, "hist-output-line\n");
+    assert_eq!(
+        out_op.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(out_op.header("x-content-type-options"), Some("nosniff"));
+
+    // Unknown task sub-route stays admin-only (403 for operator).
+    let unknown_sub = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{exec_id}/unknown"),
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(unknown_sub.status, 403);
+
+    // Rerun: viewer -> 403, operator -> 202 with new exec_id + kind and rerun_of set.
+    let rerun_viewer = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tasks/{exec_id}/rerun"),
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(rerun_viewer.status, 403);
+
+    let rerun_op = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tasks/{exec_id}/rerun"),
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(rerun_op.status, 202, "{}", rerun_op.body);
+    let rerun_json = rerun_op.json();
+    assert_eq!(rerun_json["kind"], "exec");
+    let rerun_id = rerun_json["exec_id"].as_str().unwrap().to_string();
+    assert_ne!(rerun_id, exec_id);
+
+    let mut rerun_rec = Value::Null;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let r = send_http(
+            h.admin_addr,
+            "GET",
+            &format!("/api/tasks/{rerun_id}"),
+            &[("Authorization", &viewer)],
+            None,
+        )
+        .await;
+        if r.status == 200 {
+            let rec = r.json()["task"].clone();
+            if rec["status"] != "running" {
+                rerun_rec = rec;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(rerun_rec["status"], "ok", "{rerun_rec}");
+    assert_eq!(rerun_rec["rerun_of"], exec_id, "{rerun_rec}");
+    assert_eq!(rerun_rec["text"], "echo hist-output-line", "{rerun_rec}");
+    assert_eq!(rerun_rec["params"]["cwd"], "/work", "{rerun_rec}");
+
+    // Audit recorded task.rerun with target = old exec_id.
+    let au = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=task.rerun&limit=10",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(au.status, 200);
+    let au_recs = au.json()["records"].as_array().unwrap().clone();
+    assert!(
+        au_recs
+            .iter()
+            .any(|r| r["action"] == "task.rerun" && r["target"] == exec_id),
+        "{}",
+        au.body
+    );
+
+    fake_worker.abort();
+}

@@ -20,7 +20,11 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("GET" | "HEAD" | "OPTIONS", _) if path == "/" => AdminLevel::Viewer,
         (
             "GET" | "HEAD" | "OPTIONS",
-            ["session" | "overview" | "connections" | "tokens" | "audit" | "events" | "workers"]
+            [
+                "session" | "overview" | "connections" | "tokens" | "audit" | "events" | "workers"
+                | "tasks",
+            ]
+            | ["tasks", _]
             | ["agent", "config" | "stream"],
         ) if path.starts_with("/api/") => AdminLevel::Viewer,
         ("POST", ["logout"]) => AdminLevel::Viewer,
@@ -30,10 +34,13 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         // restart are additionally gated to admin in the handler (action is in the body).
         // Forgetting a worker is admin.
         ("PATCH", ["workers", _]) => AdminLevel::Operator,
-        ("GET" | "HEAD" | "OPTIONS", ["workers", _, "stream"]) if path.starts_with("/api/") => {
+        ("GET" | "HEAD" | "OPTIONS", ["workers", _, "stream"] | ["tasks", _, "output"])
+            if path.starts_with("/api/") =>
+        {
             AdminLevel::Operator
         }
         ("POST", ["workers", _, "control" | "prompt" | "exec" | "cancel"]) => AdminLevel::Operator,
+        ("POST", ["tasks", _, "rerun"]) => AdminLevel::Operator,
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke"]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
@@ -74,6 +81,15 @@ mod tests {
             ("POST", "/api/workers/w1/prompt", Operator),
             ("POST", "/api/workers/w1/exec", Operator),
             ("POST", "/api/workers/w1/cancel", Operator),
+            ("GET", "/api/tasks", Viewer),
+            ("GET", "/api/tasks/t-1", Viewer),
+            ("GET", "/api/tasks/t-1/output", Operator),
+            ("POST", "/api/tasks/t-1/rerun", Operator),
+            ("GET", "/api/tasks/t-1/unknown", Admin),
+            ("GET", "/api/tasks/t-1/output/extra", Admin),
+            ("POST", "/api/tasks", Admin),
+            ("POST", "/api/tasks/t-1/other", Admin),
+            ("DELETE", "/api/tasks/t-1", Admin),
             ("DELETE", "/api/workers/w1", Admin),
             ("PUT", "/api/workers/w1", Admin),
             ("GET", "/api/workers/w1", Admin),

@@ -15,6 +15,10 @@ use crate::fleet::proto::{
 use crate::fleet::server::{
     CancelAuthority, ExecEvent, ExecRequest, ExecResult, PromptRequest, PromptStartAudit, TaskOwner,
 };
+use crate::fleet::task_history::{
+    HeadTailBuffer, TASK_SUMMARY_MAX_CHARS, TaskActor, TaskKind, TaskRecord, WorkerTaskResult,
+    extract_agent_text, prompt_params_json, prompt_task_status, push_tail_chars,
+};
 use crate::fleet::tokens::AdminLevel;
 
 pub const WORKER_RING_MAX_EVENTS: usize = 2000;
@@ -263,6 +267,7 @@ impl AdminWorkerHub {
         body: WorkerPromptBody,
         actor: AuditActor,
         actor_name: String,
+        rerun_of: Option<String>,
     ) -> Result<String, (u16, String)> {
         if let Err(err) = validate_worker_id(worker_id) {
             return Err((400, format!("invalid worker id: {err}")));
@@ -311,6 +316,24 @@ impl AdminWorkerHub {
             .map_err(|(code, msg)| (map_fleet_error(code), msg))?;
 
         let task_id = handle.task_id.clone();
+        let mut rec = TaskRecord::start(
+            &task_id,
+            TaskKind::Prompt,
+            TaskActor::from_audit("admin", &actor),
+            worker_id,
+            &body.text,
+            prompt_params_json(
+                req.backend.as_deref(),
+                req.model.as_deref(),
+                req.reasoning.as_deref(),
+                req.timeout_secs,
+                req.show_thoughts,
+            ),
+        );
+        rec.workers = vec![worker_id.to_string()];
+        rec.rerun_of = rerun_of;
+        self.core.history.insert(rec);
+
         emit_to(
             &self.store,
             worker_id,
@@ -332,8 +355,14 @@ impl AdminWorkerHub {
         tokio::spawn(async move {
             let started = Instant::now();
             let mut events_rx = handle.take_events();
+            let mut agent_tail = String::new();
+            let history = Arc::clone(&core.history);
             let pump = async {
                 while let Some(ev) = events_rx.recv().await {
+                    if let Some(text) = extract_agent_text(&ev) {
+                        history.append_output(&tid, text.as_bytes());
+                        push_tail_chars(&mut agent_tail, text, TASK_SUMMARY_MAX_CHARS);
+                    }
                     emit_to(
                         &store,
                         &worker,
@@ -347,24 +376,54 @@ impl AdminWorkerHub {
             };
             let (_, wait_res) = tokio::join!(pump, handle.wait());
 
-            let (stop_reason, error, duration_ms, dropped_events) = match wait_res {
-                Ok(val) => (
-                    val.get("stop_reason").cloned().unwrap_or(Value::Null),
-                    val.get("error").cloned().unwrap_or(Value::Null),
-                    val.get("duration_ms")
-                        .cloned()
-                        .unwrap_or_else(|| json!(started.elapsed().as_millis() as u64)),
-                    val.get("dropped_events")
-                        .cloned()
-                        .unwrap_or_else(|| json!(0)),
-                ),
-                Err((_code, msg)) => (
-                    json!("error"),
-                    json!(msg),
-                    json!(started.elapsed().as_millis() as u64),
-                    json!(0),
-                ),
-            };
+            let (hist_status, sr_opt, err_opt, stop_reason, error, duration_ms, dropped_events) =
+                match wait_res {
+                    Ok(val) => {
+                        let sr_val = val.get("stop_reason").cloned().unwrap_or(Value::Null);
+                        let err_val = val.get("error").cloned().unwrap_or(Value::Null);
+                        let sr_opt = sr_val.as_str().map(ToString::to_string);
+                        let err_opt = err_val
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let st = prompt_task_status(sr_opt.as_deref(), err_opt.as_deref());
+                        (
+                            st,
+                            sr_opt,
+                            err_opt,
+                            sr_val,
+                            err_val,
+                            val.get("duration_ms")
+                                .cloned()
+                                .unwrap_or_else(|| json!(started.elapsed().as_millis() as u64)),
+                            val.get("dropped_events")
+                                .cloned()
+                                .unwrap_or_else(|| json!(0)),
+                        )
+                    }
+                    Err((code, msg)) => {
+                        let (st, sr_opt) = if code == ERR_TIMEOUT {
+                            ("timeout", Some("timeout".to_string()))
+                        } else {
+                            ("error", Some("error".to_string()))
+                        };
+                        (
+                            st,
+                            sr_opt,
+                            Some(msg.clone()),
+                            json!("error"),
+                            json!(msg),
+                            json!(started.elapsed().as_millis() as u64),
+                            json!(0),
+                        )
+                    }
+                };
+
+            core.history.finish(&tid, hist_status, |rec| {
+                rec.stop_reason = sr_opt;
+                rec.error = err_opt;
+                rec.summary = agent_tail;
+            });
 
             emit_to(
                 &store,
@@ -409,6 +468,7 @@ impl AdminWorkerHub {
         body: WorkerExecBody,
         actor: AuditActor,
         actor_name: String,
+        rerun_of: Option<String>,
     ) -> Result<String, (u16, String)> {
         if let Err(err) = validate_worker_id(worker_id) {
             return Err((400, format!("invalid worker id: {err}")));
@@ -430,14 +490,30 @@ impl AdminWorkerHub {
         }
 
         let cwd = trim_non_empty(body.cwd);
+        let timeout_ms = body.timeout_ms.unwrap_or(60_000).clamp(100, 3_600_000);
         let req = ExecRequest {
             command: body.command.clone(),
             cwd: cwd.clone(),
-            timeout_ms: body.timeout_ms.unwrap_or(60_000).clamp(100, 3_600_000),
+            timeout_ms,
             max_bytes: EXEC_DEFAULT_MAX_BYTES,
         };
         let handle = self.core.fleet.start_exec(&worker, req);
         let exec_id = handle.exec_id.clone();
+
+        let mut rec = TaskRecord::start(
+            &exec_id,
+            TaskKind::Exec,
+            TaskActor::from_audit("admin", &actor),
+            worker_id,
+            &body.command,
+            json!({
+                "cwd": cwd,
+                "timeout_ms": timeout_ms,
+            }),
+        );
+        rec.workers = vec![worker_id.to_string()];
+        rec.rerun_of = rerun_of;
+        self.core.history.insert(rec);
 
         emit_to(
             &self.store,
@@ -460,6 +536,7 @@ impl AdminWorkerHub {
 
         tokio::spawn(async move {
             let mut pending: Option<ExecEvent> = None;
+            let mut out_buf = HeadTailBuffer::new(64 * 1024);
             loop {
                 let first = match pending.take() {
                     Some(ev) => ev,
@@ -499,6 +576,8 @@ impl AdminWorkerHub {
                                 Err(_) => break,
                             }
                         }
+                        core.history.append_output(&eid, &data);
+                        out_buf.push(&data);
                         emit_to(
                             &store,
                             &worker_name,
@@ -526,6 +605,26 @@ impl AdminWorkerHub {
                     streamed: false,
                 },
             };
+
+            let final_status = match res.status.as_str() {
+                "ok" => "ok",
+                "cancelled" => "cancelled",
+                "timeout" => "timeout",
+                _ => "failed",
+            };
+            let summary = out_buf.to_summary();
+            core.history.finish(&eid, final_status, |rec| {
+                rec.exit_code = res.exit_code;
+                rec.error = res.error.clone();
+                rec.summary = summary.clone();
+                rec.results = vec![WorkerTaskResult {
+                    worker: worker_name.clone(),
+                    status: res.status.clone(),
+                    exit_code: res.exit_code,
+                    duration_ms: res.duration_ms,
+                    summary,
+                }];
+            });
 
             emit_to(
                 &store,
