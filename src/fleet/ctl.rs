@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -939,7 +939,14 @@ impl PromptRenderState {
         }
     }
 
-    fn render_event(&mut self, params: &Value, show_thoughts: bool, json_out: bool) {
+    fn render_event(
+        &mut self,
+        params: &Value,
+        show_thoughts: bool,
+        json_out: bool,
+        rpc: &RpcClient,
+        stdin_lock: &Arc<tokio::sync::Mutex<()>>,
+    ) {
         if json_out {
             if let Ok(line) = serde_json::to_string(params) {
                 println!("{line}");
@@ -1024,6 +1031,62 @@ impl PromptRenderState {
                 let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
                 eprintln!("[{worker}] error: {text}");
             }
+            "permission_request" => {
+                self.close_thought();
+                let title = ev.get("title").and_then(Value::as_str).unwrap_or("tool");
+                let kind = ev.get("tool_kind").and_then(Value::as_str).unwrap_or("-");
+                let approval_id = ev.get("approval_id").and_then(Value::as_str).unwrap_or("");
+                let timeout_secs = ev
+                    .get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(120);
+                let summary = ev.get("summary").and_then(Value::as_str).unwrap_or("");
+                eprintln!(
+                    "[approval] {title} ({kind}) id={approval_id} expires in {timeout_secs}s"
+                );
+                if !summary.is_empty() {
+                    let mut lines = summary.lines();
+                    for line in lines.by_ref().take(20) {
+                        eprintln!("  {line}");
+                    }
+                    if lines.next().is_some() {
+                        eprintln!("  ...");
+                    }
+                }
+                if io::stdin().is_terminal() && !approval_id.is_empty() {
+                    let approve_rpc = rpc.clone();
+                    let id = approval_id.to_string();
+                    let lock = Arc::clone(stdin_lock);
+                    tokio::spawn(async move {
+                        let _guard = lock.lock().await;
+                        eprint!("Allow? [y/N] ");
+                        let _ = io::stderr().flush();
+                        let line_res = tokio::task::spawn_blocking(|| {
+                            let mut line = String::new();
+                            io::stdin().read_line(&mut line).map(|_| line)
+                        })
+                        .await;
+                        let allow = matches!(
+                            line_res,
+                            Ok(Ok(ref s)) if matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                        );
+                        let _ = approve_rpc
+                            .request(
+                                "fleet/approve",
+                                json!({ "approval_id": id, "allow": allow }),
+                            )
+                            .await;
+                    });
+                } else {
+                    eprintln!("(no TTY: request will be denied on timeout)");
+                }
+            }
+            "permission_resolved" => {
+                self.close_thought();
+                let approval_id = ev.get("approval_id").and_then(Value::as_str).unwrap_or("");
+                let decision = ev.get("decision").and_then(Value::as_str).unwrap_or("deny");
+                eprintln!("[approval] {approval_id} -> {decision}");
+            }
             _ => {}
         }
     }
@@ -1053,6 +1116,7 @@ pub async fn run_fleet_prompt(
     show_thoughts: bool,
     json_out: bool,
     advisor: Option<AdvisorPolicy>,
+    resume_session: Option<String>,
 ) -> i32 {
     if let Err(err) = Selector::parse(&selector) {
         eprintln!("invalid selector `{selector}`: {err}");
@@ -1086,10 +1150,18 @@ pub async fn run_fleet_prompt(
     if let Some(adv) = advisor {
         params["advisor"] = json!(adv);
     }
+    if let Some(sid) = resume_session
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        params["resume_session"] = Value::String(sid);
+    }
 
     let active_task_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let active_task_clone = Arc::clone(&active_task_id);
     let (done_tx, mut done_rx) = oneshot::channel::<()>();
+    let printer_rpc = rpc.clone();
+    let stdin_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     let printer_handle = tokio::spawn(async move {
         let mut state = PromptRenderState::default();
@@ -1103,7 +1175,13 @@ pub async fn run_fleet_prompt(
             {
                 *guard = Some(tid.to_string());
             }
-            state.render_event(&notif.params, show_thoughts, json_out);
+            state.render_event(
+                &notif.params,
+                show_thoughts,
+                json_out,
+                &printer_rpc,
+                &stdin_lock,
+            );
         };
 
         loop {

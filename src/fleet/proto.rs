@@ -88,9 +88,24 @@ pub struct WorkerCaps {
     /// Worker supports interactive PTY shells (`shell/open`, `shell/input`, ...).
     #[serde(default)]
     pub shell_pty: bool,
+    /// Worker supports persistent / reattachable PTY shells (`shell/detach`, `shell/attach`).
+    #[serde(default)]
+    pub shell_reattach: bool,
     /// Worker supports process/log introspection (`worker/logs`, `worker/processes`, `worker/kill`).
     #[serde(default)]
     pub introspect: bool,
+    /// Worker forwards permission requests of prompt tasks to the server (`fleet/permission_request`).
+    #[serde(default)]
+    pub remote_approval: bool,
+    /// Worker supports `sessions/list`, `sessions/history`, and `RunTaskParams.resume_session`.
+    #[serde(default)]
+    pub sessions: bool,
+    /// Worker supports `files/list`, `files/stat`, `files/read`.
+    #[serde(default)]
+    pub files: bool,
+    /// Worker accepts `files/write` (opt-in via `--allow-remote-upload`).
+    #[serde(default)]
+    pub upload: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +272,8 @@ pub struct RunTaskParams {
     pub show_thoughts: bool,
     #[serde(default)]
     pub advisor: Option<AdvisorPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session: Option<String>,
 }
 
 /// Server -> worker `fleet/exec_stream` request: run `command` in the shell sandbox and stream
@@ -288,6 +305,8 @@ pub const EXEC_HARD_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Unacked byte window per remote shell before the worker pauses PTY reads (256 KiB).
 pub const SHELL_CREDIT_WINDOW: u64 = 256 * 1024;
+/// Maximum PTY output bytes retained in the worker's replay ring buffer (64 KiB).
+pub const SHELL_REPLAY_MAX_BYTES: usize = 64 * 1024;
 /// Maximum decoded payload bytes accepted per `shell/input` notification (64 KiB).
 pub const SHELL_INPUT_MAX_BYTES: usize = 64 * 1024;
 
@@ -297,6 +316,20 @@ pub struct ShellOpenParams {
     pub shell_id: String,
     pub cols: u16,
     pub rows: u16,
+}
+
+/// Server -> worker `shell/attach`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellAttachParams {
+    pub shell_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Server -> worker `shell/detach`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellDetachParams {
+    pub shell_id: String,
 }
 
 /// Server -> worker `shell/close`.
@@ -360,6 +393,101 @@ pub struct WorkerLogsParams {
 pub struct WorkerKillParams {
     pub kind: String,
     pub id: String,
+}
+
+pub const APPROVAL_DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub const APPROVAL_MIN_TIMEOUT_SECS: u64 = 5;
+pub const APPROVAL_MAX_TIMEOUT_SECS: u64 = 600;
+pub const APPROVAL_MAX_PENDING: usize = 64;
+pub const APPROVAL_MAX_PENDING_PER_TASK: usize = 4;
+pub const APPROVAL_TITLE_MAX_CHARS: usize = 256;
+pub const APPROVAL_SUMMARY_MAX_CHARS: usize = 4000;
+
+pub const SESSIONS_LIST_MAX: usize = 200;
+pub const SESSION_HISTORY_MAX_BYTES: usize = 256 * 1024;
+pub const SESSION_HISTORY_ENTRY_MAX_CHARS: usize = 4000;
+pub const SESSION_HISTORY_FILE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+pub const FILE_CHUNK_BYTES: usize = 128 * 1024;
+pub const FILE_DOWNLOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+pub const FILE_UPLOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+pub const FILE_LIST_MAX_ENTRIES: usize = 2000;
+pub const FILE_UPLOADS_MAX_CONCURRENT: usize = 4;
+pub const FILE_UPLOAD_IDLE_SECS: u64 = 120;
+
+/// Server -> worker `files/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileListParams {
+    #[serde(default)]
+    pub path: String,
+}
+
+/// Server -> worker `files/stat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStatParams {
+    pub path: String,
+}
+
+/// Server -> worker `files/read`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileReadParams {
+    pub path: String,
+    pub offset: u64,
+    pub len: usize,
+}
+
+/// Server -> worker `files/write`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileWriteParams {
+    pub upload_id: String,
+    pub path: String,
+    pub offset: u64,
+    pub b64: String,
+    #[serde(default)]
+    pub final_chunk: bool,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub total_size: Option<u64>,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Validates a file upload ID (`[A-Za-z0-9_-]{1,64}`).
+pub fn validate_upload_id(id: &str) -> anyhow::Result<()> {
+    if id.is_empty() || id.len() > 64 {
+        bail!("upload_id must be 1..=64 characters");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        bail!("upload_id may only contain [A-Za-z0-9_-]");
+    }
+    Ok(())
+}
+
+/// Encodes a `ring::digest::Digest` as lowercase hexadecimal.
+pub fn digest_hex(digest: &ring::digest::Digest) -> String {
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Worker -> server `fleet/permission_request`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionRequestParams {
+    pub task_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -532,6 +660,26 @@ pub fn validate_worker_id(id: &str) -> anyhow::Result<()> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         bail!("worker id `{id}` may only contain [A-Za-z0-9._-]");
+    }
+    Ok(())
+}
+
+/// Validates an ACP session ID (1..=128 bytes, `[A-Za-z0-9._:-]`, not starting with `.`, no `..`).
+pub fn validate_session_id(id: &str) -> anyhow::Result<()> {
+    if id.is_empty() || id.len() > 128 {
+        bail!("session id must be 1..=128 bytes");
+    }
+    if id.starts_with('.') {
+        bail!("session id cannot start with `.`");
+    }
+    if id.contains("..") {
+        bail!("session id cannot contain `..`");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        bail!("session id `{id}` may only contain [A-Za-z0-9._:-]");
     }
     Ok(())
 }
@@ -1073,6 +1221,64 @@ mod tests {
             "tools": [], "prompt": true, "max_tasks": 1, "max_inflight": 1
         }))
         .unwrap();
-        assert!(!caps.exec_stream && !caps.control && !caps.shell_pty && !caps.introspect);
+        assert!(
+            !caps.exec_stream
+                && !caps.control
+                && !caps.shell_pty
+                && !caps.shell_reattach
+                && !caps.introspect
+                && !caps.remote_approval
+                && !caps.files
+                && !caps.upload
+        );
+    }
+
+    #[test]
+    fn worker_caps_without_remote_approval_defaults_false() {
+        let caps: WorkerCaps = serde_json::from_value(serde_json::json!({
+            "tools": ["ls"],
+            "prompt": true,
+            "max_tasks": 2,
+            "max_inflight": 4,
+            "control": true,
+            "exec_stream": true,
+            "shell_pty": true,
+            "introspect": true
+        }))
+        .unwrap();
+        assert!(!caps.remote_approval);
+        assert!(!caps.shell_reattach);
+        assert!(!caps.sessions);
+        assert!(!caps.files);
+        assert!(!caps.upload);
+    }
+
+    #[test]
+    fn validate_upload_id_rules() {
+        assert!(validate_upload_id("up_1-abcXYZ").is_ok());
+        assert!(validate_upload_id("a").is_ok());
+        assert!(validate_upload_id(&"x".repeat(64)).is_ok());
+
+        assert!(validate_upload_id("").is_err());
+        assert!(validate_upload_id(&"x".repeat(65)).is_err());
+        assert!(validate_upload_id("a.b").is_err());
+        assert!(validate_upload_id("a/b").is_err());
+        assert!(validate_upload_id("a b").is_err());
+    }
+
+    #[test]
+    fn validate_session_id_rules() {
+        assert!(validate_session_id("abc-123_XYZ:0.1").is_ok());
+        assert!(validate_session_id("a").is_ok());
+        assert!(validate_session_id(&"x".repeat(128)).is_ok());
+
+        assert!(validate_session_id("").is_err());
+        assert!(validate_session_id(&"x".repeat(129)).is_err());
+        assert!(validate_session_id(".hidden").is_err());
+        assert!(validate_session_id("..").is_err());
+        assert!(validate_session_id("a..b").is_err());
+        assert!(validate_session_id("a/b").is_err());
+        assert!(validate_session_id("a\\b").is_err());
+        assert!(validate_session_id("a b").is_err());
     }
 }

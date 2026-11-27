@@ -1,20 +1,28 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { ApiError, fetchApprovals, resolveApproval } from '@/api/http';
 import EnrollWorkerModal from '@/components/EnrollWorkerModal.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import WorkerConsoleDrawer from '@/components/WorkerConsoleDrawer.vue';
+import WorkerFilesDrawer from '@/components/WorkerFilesDrawer.vue';
 import WorkerProcessLogDrawer from '@/components/WorkerProcessLogDrawer.vue';
+import WorkerSessionsDrawer from '@/components/WorkerSessionsDrawer.vue';
 import WorkerShellDrawer from '@/components/WorkerShellDrawer.vue';
 import { formatDuration, formatRelativeTime, formatTimestamp } from '@/lib/format';
 import { evaluateWorkerHealth, type EvaluatedWorkerHealth } from '@/lib/workerHealth';
 import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
+import { useToastsStore } from '@/stores/toasts';
 import { useWorkerConsoleStore } from '@/stores/workerConsole';
-import type { WorkerControlAction, WorkerInventoryView } from '@/types/api';
+import type { FleetApproval, WorkerControlAction, WorkerInventoryView } from '@/types/api';
 
 const fleet = useFleetStore();
 const session = useSessionStore();
+const toasts = useToastsStore();
 const consoleStore = useWorkerConsoleStore();
+
+const pendingApprovals = ref<FleetApproval[]>([]);
+const resolvingApprovalIds = ref<Set<string>>(new Set());
 
 const statusFilter = ref<'all' | 'online' | 'offline' | 'mismatch'>('all');
 const query = ref('');
@@ -29,9 +37,14 @@ const editNotes = ref('');
 const enrollModalOpen = ref(false);
 const shellWorkerId = ref<string | null>(null);
 const processesWorkerId = ref<string | null>(null);
+const sessionsWorkerId = ref<string | null>(null);
+const filesWorkerId = ref<string | null>(null);
 
 onMounted(() => {
   void fleet.refreshWorkers();
+  if (session.canOperate) {
+    void refreshApprovals();
+  }
   ticker = window.setInterval(() => {
     nowSecs.value = Math.floor(Date.now() / 1000);
   }, 1000);
@@ -42,6 +55,8 @@ onBeforeUnmount(() => {
   consoleStore.close();
   closeShell();
   closeProcesses();
+  closeSessions();
+  closeFiles();
 });
 
 const activeConsoleWorker = computed(() =>
@@ -62,17 +77,33 @@ const activeProcessesWorker = computed(() =>
     : null
 );
 
-function openConsole(w: WorkerInventoryView): void {
+const activeSessionsWorker = computed(() =>
+  sessionsWorkerId.value
+    ? fleet.workers.find((w) => w.id === sessionsWorkerId.value) ?? null
+    : null
+);
+
+const activeFilesWorker = computed(() =>
+  filesWorkerId.value
+    ? fleet.workers.find((w) => w.id === filesWorkerId.value) ?? null
+    : null
+);
+
+function openConsole(w: WorkerInventoryView, tab: 'exec' | 'prompt' = 'exec'): void {
   if (!w.online || !session.canOperate) return;
   closeShell();
   closeProcesses();
-  consoleStore.open(w.id);
+  closeSessions();
+  closeFiles();
+  consoleStore.open(w.id, tab);
 }
 
 function openShell(w: WorkerInventoryView): void {
   if (!w.online || w.shell_pty !== true || !session.isAdmin) return;
   consoleStore.close();
   closeProcesses();
+  closeSessions();
+  closeFiles();
   shellWorkerId.value = w.id;
 }
 
@@ -84,11 +115,39 @@ function openProcesses(w: WorkerInventoryView): void {
   if (!w.online || w.introspect !== true || !session.canOperate) return;
   consoleStore.close();
   closeShell();
+  closeSessions();
+  closeFiles();
   processesWorkerId.value = w.id;
 }
 
 function closeProcesses(): void {
   processesWorkerId.value = null;
+}
+
+function openSessions(w: WorkerInventoryView): void {
+  if (!w.online || w.sessions === false || !session.canOperate) return;
+  consoleStore.close();
+  closeShell();
+  closeProcesses();
+  closeFiles();
+  sessionsWorkerId.value = w.id;
+}
+
+function closeSessions(): void {
+  sessionsWorkerId.value = null;
+}
+
+function openFiles(w: WorkerInventoryView): void {
+  if (!w.online || w.files === false || !session.canOperate) return;
+  consoleStore.close();
+  closeShell();
+  closeProcesses();
+  closeSessions();
+  filesWorkerId.value = w.id;
+}
+
+function closeFiles(): void {
+  filesWorkerId.value = null;
 }
 
 const pendingWorkers = computed(() =>
@@ -204,6 +263,67 @@ async function approve(w: WorkerInventoryView): Promise<void> {
   await withBusy(w.id, () => fleet.approveWorker(w.id));
 }
 
+async function refreshApprovals(): Promise<void> {
+  if (!session.canOperate) {
+    pendingApprovals.value = [];
+    return;
+  }
+  try {
+    const res = await fetchApprovals();
+    pendingApprovals.value = res.approvals ?? [];
+  } catch {
+    // Keep existing list on transient errors.
+  }
+}
+
+async function refreshView(): Promise<void> {
+  await Promise.all([fleet.refreshAll(), refreshApprovals()]);
+}
+
+function canResolveFleetApproval(approval: FleetApproval): boolean {
+  if (!session.canOperate) return false;
+  if (approval.owner.kind === 'ctl') return session.isAdmin;
+  return true;
+}
+
+async function handleFleetApproval(approval: FleetApproval, allow: boolean): Promise<void> {
+  if (!canResolveFleetApproval(approval)) return;
+  const next = new Set(resolvingApprovalIds.value);
+  next.add(approval.approval_id);
+  resolvingApprovalIds.value = next;
+  try {
+    await resolveApproval(approval.approval_id, allow);
+    pendingApprovals.value = pendingApprovals.value.filter(
+      (a) => a.approval_id !== approval.approval_id
+    );
+    toasts.pushToast(
+      allow ? 'Approval granted' : 'Approval denied',
+      `${approval.title} on ${approval.worker_id}`,
+      allow ? 'success' : 'info'
+    );
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      pendingApprovals.value = pendingApprovals.value.filter(
+        (a) => a.approval_id !== approval.approval_id
+      );
+      toasts.pushToast('Approval unavailable', 'approval expired or already resolved', 'warning');
+    } else {
+      const msg = err instanceof Error ? err.message : 'Could not submit decision';
+      toasts.pushToast('Approval failed', msg, 'error');
+      await refreshApprovals();
+    }
+  } finally {
+    const after = new Set(resolvingApprovalIds.value);
+    after.delete(approval.approval_id);
+    resolvingApprovalIds.value = after;
+  }
+}
+
+function openWorkerConsoleById(workerId: string, tab: 'exec' | 'prompt' = 'exec'): void {
+  const w = fleet.workers.find((item) => item.id === workerId);
+  if (w) openConsole(w, tab);
+}
+
 async function reject(w: WorkerInventoryView): Promise<void> {
   if (!session.isAdmin) return;
   if (!window.confirm(`Reject pending worker ${w.id}? It will be disconnected and removed.`)) {
@@ -245,7 +365,7 @@ async function reject(w: WorkerInventoryView): Promise<void> {
           type="button"
           class="btn btn-secondary btn-sm"
           :disabled="fleet.loading"
-          @click="fleet.refreshAll()"
+          @click="refreshView()"
         >
           {{ fleet.loading ? 'Refreshing...' : 'Refresh' }}
         </button>
@@ -302,6 +422,68 @@ async function reject(w: WorkerInventoryView): Promise<void> {
               @click="reject(pw)"
             >
               Reject
+            </button>
+          </div>
+          <span v-else class="text-xs text-muted">Admin only</span>
+        </div>
+      </div>
+    </section>
+
+    <section
+      v-if="session.canOperate && pendingApprovals.length > 0"
+      class="card pending-approval-card"
+      data-testid="pending-tool-approvals-section"
+    >
+      <div class="card-head">
+        <div class="pending-head-title">
+          <h2 class="card-title">Pending tool approvals</h2>
+          <span class="badge-amber">{{ pendingApprovals.length }}</span>
+        </div>
+        <span class="text-xs text-muted">Remote worker tool permissions awaiting decision.</span>
+      </div>
+      <div class="pending-list">
+        <div
+          v-for="ap in pendingApprovals"
+          :key="ap.approval_id"
+          class="pending-row"
+          :data-testid="`pending-approval-${ap.approval_id}`"
+        >
+          <div class="pending-info">
+            <div class="pending-id-line">
+              <strong class="mono">{{ ap.title }}</strong>
+              <span v-if="ap.kind" class="badge-subtle">{{ ap.kind }}</span>
+              <span class="badge-subtle mono">{{ ap.worker_id }}</span>
+              <span v-if="ap.owner.kind === 'ctl'" class="badge-subtle badge-amber">ctl</span>
+            </div>
+            <div v-if="ap.summary" class="text-xs text-muted">{{ ap.summary }}</div>
+            <div class="text-xs text-muted">
+              <span class="mono">task {{ ap.task_id }} · </span>
+              <span>requested {{ formatRelativeTime(ap.created_ms) }}</span>
+            </div>
+          </div>
+          <div v-if="canResolveFleetApproval(ap)" class="action-row">
+            <button
+              type="button"
+              class="btn btn-emerald btn-xs"
+              :disabled="resolvingApprovalIds.has(ap.approval_id)"
+              @click="handleFleetApproval(ap, true)"
+            >
+              Approve
+            </button>
+            <button
+              type="button"
+              class="btn btn-rose btn-xs"
+              :disabled="resolvingApprovalIds.has(ap.approval_id)"
+              @click="handleFleetApproval(ap, false)"
+            >
+              Deny
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              @click="openWorkerConsoleById(ap.worker_id)"
+            >
+              Console
             </button>
           </div>
           <span v-else class="text-xs text-muted">Admin only</span>
@@ -511,6 +693,24 @@ async function reject(w: WorkerInventoryView): Promise<void> {
                       Processes &amp; logs
                     </button>
                     <button
+                      v-if="w.online && w.sessions !== false && session.canOperate"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      :data-testid="`worker-sessions-${w.id}`"
+                      @click="openSessions(w)"
+                    >
+                      Sessions
+                    </button>
+                    <button
+                      v-if="w.online && w.files !== false && session.canOperate"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      :data-testid="`worker-files-${w.id}`"
+                      @click="openFiles(w)"
+                    >
+                      Files
+                    </button>
+                    <button
                       v-if="session.canOperate"
                       type="button"
                       class="btn btn-secondary btn-xs"
@@ -602,7 +802,7 @@ async function reject(w: WorkerInventoryView): Promise<void> {
     <WorkerConsoleDrawer
       v-if="consoleStore.workerId"
       :worker="activeConsoleWorker"
-      @close="consoleStore.close()"
+      @close="consoleStore.close(); refreshApprovals()"
     />
 
     <WorkerShellDrawer
@@ -619,6 +819,23 @@ async function reject(w: WorkerInventoryView): Promise<void> {
       :worker-id="processesWorkerId"
       :worker="activeProcessesWorker"
       @close="closeProcesses()"
+    />
+
+    <WorkerSessionsDrawer
+      v-if="sessionsWorkerId"
+      :key="sessionsWorkerId"
+      :worker-id="sessionsWorkerId"
+      :worker="activeSessionsWorker"
+      @close="closeSessions()"
+      @open-console="openWorkerConsoleById($event, 'prompt')"
+    />
+
+    <WorkerFilesDrawer
+      v-if="filesWorkerId"
+      :key="filesWorkerId"
+      :worker-id="filesWorkerId"
+      :worker="activeFilesWorker"
+      @close="closeFiles()"
     />
 
     <EnrollWorkerModal

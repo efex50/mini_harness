@@ -98,6 +98,78 @@ export function applyMessagePartEvent(
       return { handled: true };
     }
 
+    case 'permission_request': {
+      const reqId = typeof payload.approval_id === 'string' ? payload.approval_id : '';
+      if (!reqId) return { handled: true };
+      const tool =
+        typeof payload.title === 'string' && payload.title ? payload.title : 'Permission request';
+      const summary = typeof payload.summary === 'string' ? payload.summary : '';
+      const toolKind = typeof payload.tool_kind === 'string' ? payload.tool_kind : null;
+      const expiresInSecs =
+        typeof payload.timeout_secs === 'number' && Number.isFinite(payload.timeout_secs)
+          ? payload.timeout_secs
+          : undefined;
+      const args = {
+        tool_kind: toolKind,
+        expires_in_secs: expiresInSecs,
+      };
+
+      const existing = parts.find(
+        (p): p is Extract<MessagePart, { kind: 'approval_request' }> =>
+          p.kind === 'approval_request' && p.req_id === reqId
+      );
+      if (existing) {
+        existing.tool = tool;
+        existing.summary = summary;
+        existing.args = args;
+        existing.required_level = 'operator';
+        if (!existing.resolved) {
+          existing.resolved = false;
+        }
+      } else {
+        parts.push({
+          kind: 'approval_request',
+          req_id: reqId,
+          tool,
+          summary,
+          args,
+          required_level: 'operator',
+          resolved: false,
+        });
+      }
+      return { handled: true, activity: 'Awaiting approval…' };
+    }
+
+    case 'permission_resolved': {
+      const reqId = typeof payload.approval_id === 'string' ? payload.approval_id : '';
+      if (!reqId) return { handled: true };
+      const allowed = payload.decision === 'allow';
+      const by = typeof payload.by === 'string' && payload.by ? payload.by : null;
+      const reason = typeof payload.reason === 'string' && payload.reason ? payload.reason : null;
+      const verb = allowed ? 'approved' : 'denied';
+      let note: string | undefined;
+      if (by && reason) {
+        note = `${verb} by ${by} (${reason})`;
+      } else if (by) {
+        note = `${verb} by ${by}`;
+      } else if (reason) {
+        note = `${verb} (${reason})`;
+      }
+
+      const existing = parts.find(
+        (p): p is Extract<MessagePart, { kind: 'approval_request' }> =>
+          p.kind === 'approval_request' && p.req_id === reqId
+      );
+      if (existing) {
+        existing.resolved = true;
+        existing.allowed = allowed;
+        if (note) {
+          existing.note = note;
+        }
+      }
+      return { handled: true };
+    }
+
     case 'status': {
       const text = typeof payload.text === 'string' ? payload.text : '';
       if (!text) return { handled: true };

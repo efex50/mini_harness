@@ -7,6 +7,7 @@ pub mod inventory;
 pub mod proto;
 #[cfg(all(unix, feature = "shell-pty"))]
 pub mod pty;
+pub mod redact;
 #[cfg(feature = "server")]
 pub mod registry;
 #[cfg(feature = "server")]

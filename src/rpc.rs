@@ -259,6 +259,20 @@ impl RpcClient {
         self.send_raw(payload).await
     }
 
+    /// Synchronously queues a JSON-RPC 2.0 notification (without an `id`).
+    pub fn notify_sync(&self, method: &str, params: Value) -> anyhow::Result<()> {
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let line = serde_json::to_string(&payload)?;
+        self.writer_tx
+            .send(line)
+            .map_err(|_| anyhow::anyhow!("RPC writer channel closed"))?;
+        Ok(())
+    }
+
     /// Serializes a JSON value as a single line and queues it for writing.
     pub async fn send_raw(&self, value: Value) -> anyhow::Result<()> {
         let line = serde_json::to_string(&value)?;

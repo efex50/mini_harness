@@ -558,6 +558,11 @@ enum Commands {
         #[arg(long = "allow-remote-shell", default_value_t = false)]
         allow_remote_shell: bool,
 
+        /// Allow the fleet admin to upload files into this worker's workspace
+        /// (separate from --allow-remote-shell; paths are limited by the workspace guard)
+        #[arg(long = "allow-remote-upload", default_value_t = false)]
+        allow_remote_upload: bool,
+
         /// Maximum concurrent interactive PTY shells on this worker
         #[arg(long = "max-shells", default_value_t = 2)]
         max_shells: usize,
@@ -578,6 +583,10 @@ enum Commands {
 
         #[arg(long, default_value_t = 1800)]
         max_task_secs: u64,
+
+        /// In --permission ask mode, how long a forwarded permission request waits for an operator decision before it is denied
+        #[arg(long = "approval-timeout-secs", default_value_t = 120)]
+        approval_timeout_secs: u64,
 
         #[arg(long = "no-history", default_value_t = false)]
         no_history: bool,
@@ -706,6 +715,8 @@ enum FleetSubcommand {
         advisor_model: Option<String>,
         #[arg(long, value_name = "N", default_value_t = 3)]
         advisor_max_calls: usize,
+        #[arg(long, value_name = "SESSION_ID")]
+        resume_session: Option<String>,
     },
     /// Cancel an active fleet prompt task
     Cancel { task_id: String },
@@ -1061,12 +1072,14 @@ async fn real_main() -> anyhow::Result<()> {
             no_prompt,
             allow_remote_control,
             allow_remote_shell,
+            allow_remote_upload,
             max_shells,
             shell_idle_secs,
             shell_max_secs,
             max_tasks,
             max_inflight,
             max_task_secs,
+            approval_timeout_secs,
             no_history,
         }) => {
             let raw_server = server_pos.or(server_flag).ok_or_else(|| {
@@ -1096,9 +1109,11 @@ async fn real_main() -> anyhow::Result<()> {
                 max_tasks,
                 max_inflight,
                 max_task_secs,
+                approval_timeout_secs,
                 persist_history: !no_history,
                 allow_remote_control,
                 allow_remote_shell,
+                allow_remote_upload,
                 max_shells,
                 shell_idle_secs,
                 shell_max_secs,
@@ -1631,6 +1646,7 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
             advisor,
             advisor_model,
             advisor_max_calls,
+            resume_session,
         } => {
             let prompt_text = match prompt {
                 Some(p) => p,
@@ -1698,6 +1714,7 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
                 show_thoughts,
                 json,
                 advisor_opt,
+                resume_session,
             )
             .await
         }

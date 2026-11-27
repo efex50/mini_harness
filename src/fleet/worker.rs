@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -7,28 +8,38 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, anyhow};
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
+#[cfg(all(unix, feature = "shell-pty"))]
+use tokio::sync::oneshot;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 
 use crate::acp::AcpSession;
-use crate::acp::callbacks::{CallbackHandler, HarnessEvent};
-use crate::acp::types::SessionModels;
+use crate::acp::callbacks::{CallbackHandler, HarnessEvent, PendingPermission, PermissionDecision};
+use crate::acp::types::{PermissionOption, SessionModels};
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
 use crate::fleet::health::{self, WorkerHealth};
 use crate::fleet::proto::{
-    CancelTaskParams, ControlAction, ControlParams, ERR_DENIED, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES,
-    EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams, FLEET_PROTO_VERSION, FleetTicket,
-    LogLine, RunTaskParams, ShellCloseParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome,
-    WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_encode,
-    backoff_delay, event_to_json, random_hex, read_line_capped, validate_worker_id,
+    APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
+    APPROVAL_TITLE_MAX_CHARS, CancelTaskParams, ControlAction, ControlParams, ERR_DENIED,
+    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
+    EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
+    FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS,
+    FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams,
+    FileReadParams, FileStatParams, FileWriteParams, FleetTicket, LogLine, PermissionRequestParams,
+    RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES,
+    SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, ShellCloseParams, ToolCallParams,
+    WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams,
+    WorkerProcess, b64_decode, b64_encode, backoff_delay, digest_hex, event_to_json, random_hex,
+    read_line_capped, validate_session_id, validate_upload_id, validate_worker_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::proto::{
-    SHELL_CREDIT_WINDOW, SHELL_INPUT_MAX_BYTES, ShellAckParams, ShellInputParams, ShellOpenParams,
-    ShellResizeParams, b64_decode,
+    SHELL_CREDIT_WINDOW, SHELL_INPUT_MAX_BYTES, SHELL_REPLAY_MAX_BYTES, ShellAckParams,
+    ShellAttachParams, ShellDetachParams, ShellInputParams, ShellOpenParams, ShellResizeParams,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::pty::PtyProcess;
+use crate::fleet::redact::redact_secrets;
+use crate::history::{HistoryEntry, HistoryStore, cwd_matches};
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 use crate::tools::shell::{ShellArgs, ShellChunk, run_shell_streaming};
 use crate::tools::{HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard};
@@ -48,11 +59,14 @@ pub struct WorkerConfig {
     pub max_tasks: usize,
     pub max_inflight: usize,
     pub max_task_secs: u64,
+    pub approval_timeout_secs: u64,
     pub persist_history: bool,
     /// Accept `worker/control` (drain/undrain/shutdown/restart) from the fleet server.
     pub allow_remote_control: bool,
     /// Accept interactive PTY shells (`shell/open`, ...) from the fleet server.
     pub allow_remote_shell: bool,
+    /// Allow the fleet admin to upload files into this worker's workspace (`files/write`).
+    pub allow_remote_upload: bool,
     pub max_shells: usize,
     pub shell_idle_secs: u64,
     pub shell_max_secs: u64,
@@ -275,6 +289,9 @@ struct ActiveTaskEntry {
     cancel_tx: watch::Sender<bool>,
     started_ms: u64,
     summary: String,
+    backend: String,
+    model: Option<String>,
+    session_id: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -303,8 +320,25 @@ struct WorkerRuntime {
     #[cfg(all(unix, feature = "shell-pty"))]
     shells_finished: Arc<Notify>,
     tasks_finished: Arc<Notify>,
+    active_uploads: Arc<Mutex<HashMap<String, UploadSlot>>>,
     /// `Some(code)` once a remote `shutdown`/`restart` asks the daemon to exit with `code`.
     exit_tx: watch::Sender<Option<i32>>,
+}
+
+struct ActiveUpload {
+    target: PathBuf,
+    temp_path: PathBuf,
+    file: std::fs::File,
+    next_offset: u64,
+    bytes: u64,
+    hasher: ring::digest::Context,
+    overwrite: bool,
+    last_activity: Instant,
+}
+
+enum UploadSlot {
+    Busy,
+    Ready(Box<ActiveUpload>),
 }
 
 #[cfg(all(unix, feature = "shell-pty"))]
@@ -346,6 +380,25 @@ impl ShellCredit {
         };
         let _ = self.acked_tx.send(new_acked);
     }
+
+    fn reset(&self) {
+        {
+            let mut st = self.state.lock().expect("credit lock poisoned");
+            st.sent = 0;
+            st.acked = 0;
+        }
+        let _ = self.acked_tx.send(0);
+    }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+enum ShellAttachCmd {
+    Detach,
+    Attach {
+        cols: u16,
+        rows: u16,
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 #[cfg(all(unix, feature = "shell-pty"))]
@@ -354,6 +407,7 @@ struct ShellControl {
     input_tx: mpsc::Sender<Vec<u8>>,
     resize_tx: watch::Sender<(u16, u16)>,
     close_tx: watch::Sender<Option<&'static str>>,
+    attach_tx: mpsc::Sender<ShellAttachCmd>,
     credit: Arc<ShellCredit>,
     done_tx: watch::Sender<bool>,
     started_ms: u64,
@@ -430,6 +484,7 @@ impl WorkerRuntime {
             #[cfg(all(unix, feature = "shell-pty"))]
             shells_finished: Arc::new(Notify::new()),
             tasks_finished: Arc::new(Notify::new()),
+            active_uploads: Arc::new(Mutex::new(HashMap::new())),
             exit_tx: watch::channel(None).0,
         })
     }
@@ -478,6 +533,24 @@ impl WorkerRuntime {
             "worker/kill" => {
                 self.handle_kill(req).await;
             }
+            "sessions/list" => {
+                self.handle_sessions_list(req).await;
+            }
+            "sessions/history" => {
+                self.handle_sessions_history(req).await;
+            }
+            "files/list" => {
+                self.handle_files_list(req).await;
+            }
+            "files/stat" => {
+                self.handle_files_stat(req).await;
+            }
+            "files/read" => {
+                self.handle_files_read(req).await;
+            }
+            "files/write" => {
+                self.handle_files_write(req).await;
+            }
             "harness/tool_call" => {
                 self.handle_tool_call(req).await;
             }
@@ -495,6 +568,9 @@ impl WorkerRuntime {
             }
             "shell/open" => {
                 self.handle_shell_open(req).await;
+            }
+            "shell/attach" => {
+                self.handle_shell_attach(req).await;
             }
             "shell/close" => {
                 self.handle_shell_close(req).await;
@@ -730,6 +806,426 @@ impl WorkerRuntime {
             );
         }
         let _ = req.responder.ok(json!({ "killed": killed })).await;
+    }
+
+    async fn running_session_snapshots(&self) -> Vec<RunningSessionInfo> {
+        let tasks = self.active_tasks.lock().await;
+        let mut out = Vec::new();
+        for (task_id, entry) in tasks.iter() {
+            let sid = entry.session_id.lock().ok().and_then(|g| g.clone());
+            if let Some(session_id) = sid {
+                out.push(RunningSessionInfo {
+                    task_id: task_id.clone(),
+                    session_id,
+                    started_ms: entry.started_ms,
+                    summary: entry.summary.clone(),
+                    backend: entry.backend.clone(),
+                    model: entry.model.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    async fn handle_sessions_list(&self, req: IncomingRequest) {
+        let limit = if req.params.is_null() {
+            SESSIONS_LIST_MAX
+        } else {
+            let params: SessionsListParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                        .await;
+                    return;
+                }
+            };
+            params
+                .limit
+                .unwrap_or(SESSIONS_LIST_MAX)
+                .clamp(1, SESSIONS_LIST_MAX)
+        };
+        let running = self.running_session_snapshots().await;
+        let cwd = self.guard.root().to_path_buf();
+        let res = tokio::task::spawn_blocking(move || {
+            let store = HistoryStore::default_store();
+            list_worker_sessions(&store, &cwd, &running, limit)
+        })
+        .await;
+        match res {
+            Ok(Ok(val)) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err(err)) => {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("failed to list sessions: {err:#}"),
+                    )
+                    .await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("sessions/list task failed: {err}"),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_sessions_history(&self, req: IncomingRequest) {
+        let params: SessionHistoryParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if let Err(err) = validate_session_id(&params.session_id) {
+            let _ = req
+                .responder
+                .err(ERR_INVALID_PARAMS, format!("invalid session_id: {err}"))
+                .await;
+            return;
+        }
+        let max_bytes = params
+            .max_bytes
+            .unwrap_or(SESSION_HISTORY_MAX_BYTES)
+            .min(SESSION_HISTORY_MAX_BYTES);
+        let cwd = self.guard.root().to_path_buf();
+        let sid = params.session_id;
+        let res = tokio::task::spawn_blocking(move || {
+            let store = HistoryStore::default_store();
+            get_worker_session_history(&store, &cwd, &sid, max_bytes)
+        })
+        .await;
+        match res {
+            Ok(Ok(val)) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err((code, msg))) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("sessions/history task failed: {err}"),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    fn check_tool_allowed(&self, tool: &str) -> Result<(), (i64, String)> {
+        if let Some(ref allowed) = self.cfg.allow_tools
+            && !allowed.iter().any(|a| a == tool)
+        {
+            return Err((
+                ERR_DENIED,
+                format!("tool '{tool}' is disabled on this worker"),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn handle_files_list(&self, req: IncomingRequest) {
+        if let Err((code, msg)) = self.check_tool_allowed("ls") {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+        let params: FileListParams = if req.params.is_null() {
+            FileListParams::default()
+        } else {
+            match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                        .await;
+                    return;
+                }
+            }
+        };
+        let guard = self.guard.clone();
+        let res =
+            tokio::task::spawn_blocking(move || files_list_blocking(&guard, &params.path)).await;
+        match res {
+            Ok(Ok(val)) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err((code, msg))) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("files/list task failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_files_stat(&self, req: IncomingRequest) {
+        if let Err((code, msg)) = self.check_tool_allowed("read") {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+        let params: FileStatParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let guard = self.guard.clone();
+        let res =
+            tokio::task::spawn_blocking(move || files_stat_blocking(&guard, &params.path)).await;
+        match res {
+            Ok(Ok((val, log_info))) => {
+                if let Some((path, size)) = log_info {
+                    wlog!(self, "file stat path={} size={}", path, size);
+                }
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err((code, msg))) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("files/stat task failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_files_read(&self, req: IncomingRequest) {
+        if let Err((code, msg)) = self.check_tool_allowed("read") {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+        let params: FileReadParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let guard = self.guard.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            files_read_blocking(&guard, &params.path, params.offset, params.len)
+        })
+        .await;
+        match res {
+            Ok(Ok(val)) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err((code, msg))) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("files/read task failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_files_write(&self, req: IncomingRequest) {
+        if !self.cfg.allow_remote_upload {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "remote upload is disabled on this worker (start it with --allow-remote-upload)",
+                )
+                .await;
+            return;
+        }
+        if let Err((code, msg)) = self.check_tool_allowed("edit") {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+        if self.cfg.permission == PermissionMode::Plan {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "permission denied: remote upload is disabled in plan mode",
+                )
+                .await;
+            return;
+        }
+        let params: FileWriteParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if let Err(err) = validate_upload_id(&params.upload_id) {
+            let _ = req
+                .responder
+                .err(ERR_INVALID_PARAMS, format!("invalid upload_id: {err}"))
+                .await;
+            return;
+        }
+
+        let upload_id = params.upload_id.clone();
+        let mut stale_temps = Vec::new();
+        let existing: Option<Box<ActiveUpload>> = {
+            let mut uploads = self.active_uploads.lock().await;
+            let stale_ids: Vec<String> = uploads
+                .iter()
+                .filter_map(|(id, slot)| match slot {
+                    UploadSlot::Ready(u)
+                        if u.last_activity.elapsed()
+                            > Duration::from_secs(FILE_UPLOAD_IDLE_SECS) =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for id in stale_ids {
+                if let Some(UploadSlot::Ready(u)) = uploads.remove(&id) {
+                    drop(u.file);
+                    stale_temps.push(u.temp_path);
+                }
+            }
+
+            match uploads.get(&upload_id) {
+                Some(UploadSlot::Busy) => {
+                    drop(uploads);
+                    if !stale_temps.is_empty() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for p in stale_temps {
+                                let _ = std::fs::remove_file(p);
+                            }
+                        })
+                        .await;
+                    }
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, "upload chunk already in progress")
+                        .await;
+                    return;
+                }
+                Some(UploadSlot::Ready(_)) => {
+                    let Some(UploadSlot::Ready(u)) = uploads.remove(&upload_id) else {
+                        unreachable!();
+                    };
+                    uploads.insert(upload_id.clone(), UploadSlot::Busy);
+                    Some(u)
+                }
+                None => {
+                    if params.offset != 0 {
+                        drop(uploads);
+                        if !stale_temps.is_empty() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for p in stale_temps {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                            })
+                            .await;
+                        }
+                        let _ = req
+                            .responder
+                            .err(ERR_INVALID_PARAMS, "unexpected offset")
+                            .await;
+                        return;
+                    }
+                    if uploads.len() >= FILE_UPLOADS_MAX_CONCURRENT {
+                        drop(uploads);
+                        if !stale_temps.is_empty() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for p in stale_temps {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                            })
+                            .await;
+                        }
+                        let _ = req
+                            .responder
+                            .err(ERR_WORKER_BUSY, "too many concurrent uploads")
+                            .await;
+                        return;
+                    }
+                    uploads.insert(upload_id.clone(), UploadSlot::Busy);
+                    None
+                }
+            }
+        };
+
+        let guard = self.guard.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            for p in stale_temps {
+                let _ = std::fs::remove_file(p);
+            }
+            files_write_blocking(&guard, existing, params)
+        })
+        .await;
+
+        let mut uploads = self.active_uploads.lock().await;
+        uploads.remove(&upload_id);
+        match res {
+            Ok(Ok(WriteOutcome::Continue(u))) => {
+                let next_offset = u.next_offset;
+                uploads.insert(upload_id, UploadSlot::Ready(u));
+                drop(uploads);
+                let _ = req
+                    .responder
+                    .ok(json!({ "ok": true, "offset": next_offset }))
+                    .await;
+            }
+            Ok(Ok(WriteOutcome::Finished { path, size, sha256 })) => {
+                drop(uploads);
+                wlog!(self, "file upload path={} size={}", path, size);
+                let _ = req
+                    .responder
+                    .ok(json!({
+                        "path": path,
+                        "size": size,
+                        "sha256": sha256,
+                    }))
+                    .await;
+            }
+            Ok(Err((code, msg))) => {
+                drop(uploads);
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                drop(uploads);
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("files/write task failed: {err}"),
+                    )
+                    .await;
+            }
+        }
     }
 
     async fn handle_tool_call(&self, req: IncomingRequest) {
@@ -1045,6 +1541,20 @@ impl WorkerRuntime {
                     ctrl.credit.add_ack(params.bytes);
                 }
             }
+            "shell/detach" => {
+                let Ok(params) = serde_json::from_value::<ShellDetachParams>(notif.params) else {
+                    return;
+                };
+                if let Some(ctrl) = self
+                    .active_shells
+                    .lock()
+                    .await
+                    .get(&params.shell_id)
+                    .cloned()
+                {
+                    let _ = ctrl.attach_tx.try_send(ShellAttachCmd::Detach);
+                }
+            }
             _ => {}
         }
         #[cfg(not(all(unix, feature = "shell-pty")))]
@@ -1102,6 +1612,7 @@ impl WorkerRuntime {
             let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(64);
             let (resize_tx, resize_rx) = watch::channel((params.cols, params.rows));
             let (close_tx, close_rx) = watch::channel(None);
+            let (attach_tx, attach_rx) = mpsc::channel::<ShellAttachCmd>(16);
             let (done_tx, _done_rx) = watch::channel(false);
             let credit = Arc::new(ShellCredit::new());
 
@@ -1130,6 +1641,7 @@ impl WorkerRuntime {
                         input_tx,
                         resize_tx,
                         close_tx,
+                        attach_tx,
                         credit: Arc::clone(&credit),
                         done_tx: done_tx.clone(),
                         started_ms: now_ms(),
@@ -1199,11 +1711,95 @@ impl WorkerRuntime {
                     input_rx,
                     resize_rx,
                     close_rx,
+                    attach_rx,
                     credit,
                     done_tx,
                 )
                 .await;
             });
+        }
+    }
+
+    async fn handle_shell_attach(&self, req: IncomingRequest) {
+        #[cfg(not(all(unix, feature = "shell-pty")))]
+        {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "remote shell is disabled on this worker (start it with --allow-remote-shell)",
+                )
+                .await;
+        }
+        #[cfg(all(unix, feature = "shell-pty"))]
+        {
+            if !self.cfg.allow_remote_shell {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_DENIED,
+                        "remote shell is disabled on this worker (start it with --allow-remote-shell)",
+                    )
+                    .await;
+                return;
+            }
+            let params: ShellAttachParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                        .await;
+                    return;
+                }
+            };
+            let ctrl = self
+                .active_shells
+                .lock()
+                .await
+                .get(&params.shell_id)
+                .cloned();
+            let Some(ctrl) = ctrl else {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, "unknown shell_id")
+                    .await;
+                return;
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if ctrl
+                .attach_tx
+                .send(ShellAttachCmd::Attach {
+                    cols: params.cols,
+                    rows: params.rows,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, "unknown shell_id")
+                    .await;
+                return;
+            }
+            match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+                Ok(Ok(replay_bytes)) => {
+                    let _ = req
+                        .responder
+                        .ok(json!({ "replay_bytes": replay_bytes }))
+                        .await;
+                }
+                Ok(Err(_)) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, "unknown shell_id")
+                        .await;
+                }
+                Err(_) => {
+                    let _ = req.responder.err(-32000, "shell/attach timed out").await;
+                }
+            }
         }
     }
 
@@ -1275,6 +1871,15 @@ impl WorkerRuntime {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let task_summary = truncate_chars(&params.prompt, PROCESS_SUMMARY_MAX_CHARS);
+        let task_backend = params
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agy")
+            .to_string();
+        let task_model = params.model.clone();
+        let active_session_id = Arc::new(std::sync::Mutex::new(None));
         {
             let mut tasks = self.active_tasks.lock().await;
             if tasks.len() >= self.cfg.max_tasks {
@@ -1300,6 +1905,9 @@ impl WorkerRuntime {
                     cancel_tx,
                     started_ms: now_ms(),
                     summary: task_summary,
+                    backend: task_backend,
+                    model: task_model,
+                    session_id: Arc::clone(&active_session_id),
                 },
             );
         }
@@ -1313,7 +1921,7 @@ impl WorkerRuntime {
 
         let rt = Arc::clone(self);
         tokio::spawn(async move {
-            run_fleet_task(rt, params, cancel_rx).await;
+            run_fleet_task(rt, params, cancel_rx, active_session_id).await;
         });
     }
 
@@ -1359,6 +1967,15 @@ impl WorkerRuntime {
             };
             for ctrl in shells {
                 ctrl.request_close("drain");
+            }
+        }
+        {
+            let mut uploads = self.active_uploads.lock().await;
+            for (_, slot) in uploads.drain() {
+                if let UploadSlot::Ready(u) = slot {
+                    drop(u.file);
+                    let _ = std::fs::remove_file(u.temp_path);
+                }
             }
         }
 
@@ -1417,6 +2034,20 @@ async fn sleep_opt(deadline: Option<tokio::time::Instant>) {
 }
 
 #[cfg(all(unix, feature = "shell-pty"))]
+fn push_replay_ring(ring: &mut VecDeque<u8>, data: &[u8]) {
+    if data.len() >= SHELL_REPLAY_MAX_BYTES {
+        ring.clear();
+        ring.extend(&data[data.len() - SHELL_REPLAY_MAX_BYTES..]);
+        return;
+    }
+    let overflow = (ring.len() + data.len()).saturating_sub(SHELL_REPLAY_MAX_BYTES);
+    if overflow > 0 {
+        ring.drain(..overflow);
+    }
+    ring.extend(data);
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
 #[allow(clippy::too_many_arguments)]
 async fn run_pty_shell(
     rt: Arc<WorkerRuntime>,
@@ -1425,6 +2056,7 @@ async fn run_pty_shell(
     mut input_rx: mpsc::Receiver<Vec<u8>>,
     mut resize_rx: watch::Receiver<(u16, u16)>,
     mut close_rx: watch::Receiver<Option<&'static str>>,
+    mut attach_rx: mpsc::Receiver<ShellAttachCmd>,
     credit: Arc<ShellCredit>,
     done_tx: watch::Sender<bool>,
 ) {
@@ -1432,6 +2064,8 @@ async fn run_pty_shell(
     let pid = pty.pid();
     let mut acked_rx = credit.acked_tx.subscribe();
     let mut read_buf = [0u8; EXEC_CHUNK_BYTES];
+    let mut ring: VecDeque<u8> = VecDeque::new();
+    let mut attached = true;
     let mut idle_deadline = (rt.cfg.shell_idle_secs > 0)
         .then(|| tokio::time::Instant::now() + Duration::from_secs(rt.cfg.shell_idle_secs));
     let max_deadline = (rt.cfg.shell_max_secs > 0)
@@ -1444,22 +2078,58 @@ async fn run_pty_shell(
         loop {
             tokio::select! {
                 read_res = async {
-                    wait_for_credit(&credit, &mut acked_rx).await;
+                    if attached {
+                        wait_for_credit(&credit, &mut acked_rx).await;
+                    }
                     pty.read(&mut read_buf).await
                 } => {
                     match read_res {
                         Ok(0) => break ("exited".to_string(), true),
                         Ok(n) => {
-                            credit.add_sent(n as u64);
-                            let payload = json!({
-                                "shell_id": shell_id,
-                                "b64": b64_encode(&read_buf[..n]),
-                            });
-                            if rt.rpc.notify("shell/output", payload).await.is_err() {
-                                break ("error: rpc closed".to_string(), false);
+                            push_replay_ring(&mut ring, &read_buf[..n]);
+                            if attached {
+                                credit.add_sent(n as u64);
+                                let payload = json!({
+                                    "shell_id": shell_id,
+                                    "b64": b64_encode(&read_buf[..n]),
+                                });
+                                if rt.rpc.notify("shell/output", payload).await.is_err() {
+                                    break ("error: rpc closed".to_string(), false);
+                                }
                             }
                         }
                         Err(err) => break (format!("error: {err}"), false),
+                    }
+                }
+                maybe_cmd = attach_rx.recv() => {
+                    match maybe_cmd {
+                        Some(ShellAttachCmd::Detach) => {
+                            attached = false;
+                        }
+                        Some(ShellAttachCmd::Attach { cols, rows, reply }) => {
+                            credit.reset();
+                            let _ = pty.resize(cols, rows);
+                            attached = true;
+                            let replay: Vec<u8> = ring.iter().copied().collect();
+                            let len = replay.len();
+                            let mut send_err = false;
+                            for chunk in replay.chunks(EXEC_CHUNK_BYTES) {
+                                credit.add_sent(chunk.len() as u64);
+                                let payload = json!({
+                                    "shell_id": shell_id,
+                                    "b64": b64_encode(chunk),
+                                });
+                                if rt.rpc.notify("shell/output", payload).await.is_err() {
+                                    send_err = true;
+                                    break;
+                                }
+                            }
+                            if send_err {
+                                break ("error: rpc closed".to_string(), false);
+                            }
+                            let _ = reply.send(len);
+                        }
+                        None => break ("closed".to_string(), false),
                     }
                 }
                 maybe_input = input_rx.recv() => {
@@ -1544,14 +2214,270 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RunningSessionInfo {
+    task_id: String,
+    session_id: String,
+    started_ms: u64,
+    summary: String,
+    backend: String,
+    model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct SessionsListParams {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SessionHistoryParams {
+    session_id: String,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+fn sanitize_session_text(s: &str, max_chars: usize) -> String {
+    truncate_chars(&redact_secrets(s), max_chars)
+}
+
+fn session_in_worker_cwd(
+    store: &HistoryStore,
+    cwd: &Path,
+    session_id: &str,
+) -> anyhow::Result<bool> {
+    let sessions = store.list_sessions(Some(cwd), usize::MAX)?;
+    Ok(sessions.iter().any(|s| s.session_id == session_id))
+}
+
+fn file_meta_matches_cwd(path: &Path, cwd: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let canonical_filter = std::fs::canonicalize(cwd).ok();
+    let reader = StdBufReader::new(file.take(64 * 1024));
+    for line in reader.lines().take(16) {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(HistoryEntry::Meta {
+            cwd: stored_cwd, ..
+        }) = serde_json::from_str::<HistoryEntry>(trimmed)
+        {
+            return cwd_matches(&stored_cwd, cwd, canonical_filter.as_deref());
+        }
+    }
+    false
+}
+
+fn list_worker_sessions(
+    store: &HistoryStore,
+    cwd: &Path,
+    running: &[RunningSessionInfo],
+    limit: usize,
+) -> anyhow::Result<Value> {
+    let limit = limit.clamp(1, SESSIONS_LIST_MAX);
+    let mut active_by_sid: HashMap<&str, &RunningSessionInfo> = HashMap::new();
+    for r in running {
+        active_by_sid.entry(r.session_id.as_str()).or_insert(r);
+    }
+
+    let mut seen_sids: HashSet<String> = HashSet::new();
+    let mut items: Vec<(u64, Value)> = Vec::new();
+    for s in store.list_sessions(Some(cwd), usize::MAX)? {
+        let active_task_id = active_by_sid
+            .get(s.session_id.as_str())
+            .map(|r| r.task_id.clone());
+        let preview = sanitize_session_text(&s.preview, 200);
+        let updated_at_secs = s.updated_at_secs;
+        seen_sids.insert(s.session_id.clone());
+        items.push((
+            updated_at_secs,
+            json!({
+                "session_id": s.session_id,
+                "backend": s.backend,
+                "agent_name": s.agent_name,
+                "model": s.model,
+                "updated_at_secs": updated_at_secs,
+                "turn_count": s.turn_count,
+                "preview": preview,
+                "active_task_id": active_task_id,
+            }),
+        ));
+    }
+
+    for r in running {
+        if seen_sids.contains(&r.session_id) {
+            continue;
+        }
+        let updated_at_secs = r.started_ms / 1000;
+        let preview = sanitize_session_text(&r.summary, 200);
+        items.push((
+            updated_at_secs,
+            json!({
+                "session_id": r.session_id,
+                "backend": r.backend,
+                "agent_name": r.backend,
+                "model": r.model,
+                "updated_at_secs": updated_at_secs,
+                "turn_count": 0usize,
+                "preview": preview,
+                "active_task_id": r.task_id,
+            }),
+        ));
+    }
+
+    items.sort_by(|(a_ts, a_val), (b_ts, b_val)| {
+        b_ts.cmp(a_ts).then_with(|| {
+            a_val["session_id"]
+                .as_str()
+                .cmp(&b_val["session_id"].as_str())
+        })
+    });
+    items.truncate(limit);
+    let sessions: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+    Ok(json!({ "sessions": sessions }))
+}
+
+fn get_worker_session_history(
+    store: &HistoryStore,
+    cwd: &Path,
+    session_id: &str,
+    max_bytes: usize,
+) -> std::result::Result<Value, (i64, String)> {
+    validate_session_id(session_id)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid session_id: {e}")))?;
+    let budget = max_bytes.min(SESSION_HISTORY_MAX_BYTES);
+
+    let path = store.session_path(session_id);
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > SESSION_HISTORY_FILE_MAX_BYTES
+    {
+        if file_meta_matches_cwd(&path, cwd) {
+            return Err((ERR_INVALID_PARAMS, "history too large".to_string()));
+        }
+        return Err((
+            ERR_DENIED,
+            "session not in this worker's workspace".to_string(),
+        ));
+    }
+
+    let in_cwd = session_in_worker_cwd(store, cwd, session_id).map_err(|e| {
+        (
+            ERR_INVALID_PARAMS,
+            format!("failed to list sessions: {e:#}"),
+        )
+    })?;
+    if !in_cwd {
+        return Err((
+            ERR_DENIED,
+            "session not in this worker's workspace".to_string(),
+        ));
+    }
+
+    let entries = store
+        .load_entries(session_id)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to load history: {e:#}")))?;
+
+    let sanitized: Vec<Value> = entries
+        .into_iter()
+        .map(|entry| match entry {
+            HistoryEntry::Meta {
+                backend,
+                agent_name,
+                model,
+                created_at_secs,
+                ..
+            } => json!({
+                "kind": "meta",
+                "backend": sanitize_session_text(&backend, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "agent_name": sanitize_session_text(&agent_name, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "model": model
+                    .as_deref()
+                    .map(|m| sanitize_session_text(m, SESSION_HISTORY_ENTRY_MAX_CHARS)),
+                "created_at_secs": created_at_secs,
+            }),
+            HistoryEntry::Turn {
+                role,
+                text,
+                ts_secs,
+                ..
+            } => json!({
+                "kind": "turn",
+                "role": sanitize_session_text(&role, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "text": sanitize_session_text(&text, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "ts_secs": ts_secs,
+            }),
+            HistoryEntry::Tool {
+                name,
+                summary,
+                is_error,
+                ts_secs,
+            } => json!({
+                "kind": "tool",
+                "name": sanitize_session_text(&name, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "summary": sanitize_session_text(&summary, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "is_error": is_error,
+                "ts_secs": ts_secs,
+            }),
+            HistoryEntry::Subagent {
+                session_id,
+                backend,
+                model,
+                task_summary,
+                status,
+                ts_secs,
+                ..
+            } => json!({
+                "kind": "subagent",
+                "session_id": sanitize_session_text(&session_id, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "backend": sanitize_session_text(&backend, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "model": model
+                    .as_deref()
+                    .map(|m| sanitize_session_text(m, SESSION_HISTORY_ENTRY_MAX_CHARS)),
+                "task_summary": sanitize_session_text(&task_summary, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "status": sanitize_session_text(&status, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "ts_secs": ts_secs,
+            }),
+        })
+        .collect();
+
+    let total_entries = sanitized.len();
+    let mut kept_rev = Vec::new();
+    let mut used_bytes = 2usize; // JSON array `[]`
+    for item in sanitized.into_iter().rev() {
+        let item_bytes = serde_json::to_vec(&item).map(|b| b.len()).unwrap_or(0);
+        let sep = if kept_rev.is_empty() { 0 } else { 1 };
+        if used_bytes + sep + item_bytes > budget {
+            break;
+        }
+        used_bytes += sep + item_bytes;
+        kept_rev.push(item);
+    }
+    kept_rev.reverse();
+    let truncated = kept_rev.len() < total_entries;
+
+    Ok(json!({
+        "session_id": session_id,
+        "entries": kept_rev,
+        "truncated": truncated,
+        "total_entries": total_entries,
+    }))
+}
+
 async fn run_fleet_task(
     rt: Arc<WorkerRuntime>,
     params: RunTaskParams,
     cancel_rx: watch::Receiver<bool>,
+    active_session_id: Arc<std::sync::Mutex<Option<String>>>,
 ) {
     let started = Instant::now();
     let task_id = params.task_id.clone();
-    let (stop_reason, error) = execute_fleet_task(&rt, params, cancel_rx).await;
+    let (stop_reason, error) = execute_fleet_task(&rt, params, cancel_rx, active_session_id).await;
     let duration_ms = started.elapsed().as_millis() as u64;
     if let Some(ref err) = error {
         wlog!(
@@ -1593,6 +2519,7 @@ async fn execute_fleet_task(
     rt: &WorkerRuntime,
     params: RunTaskParams,
     mut cancel_rx: watch::Receiver<bool>,
+    active_session_id: Arc<std::sync::Mutex<Option<String>>>,
 ) -> (Option<String>, Option<String>) {
     if *cancel_rx.borrow() {
         return (
@@ -1600,6 +2527,47 @@ async fn execute_fleet_task(
             Some("task cancelled".to_string()),
         );
     }
+
+    let resume_session = if let Some(ref sid) = params.resume_session {
+        if let Err(err) = validate_session_id(sid) {
+            return (None, Some(format!("invalid resume_session id: {err}")));
+        }
+        if !rt.cfg.persist_history {
+            return (
+                None,
+                Some(
+                    "session resume requires --history (persist_history) on the worker".to_string(),
+                ),
+            );
+        }
+        let cwd = rt.guard.root().to_path_buf();
+        let sid_owned = sid.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            let store = HistoryStore::default_store();
+            session_in_worker_cwd(&store, &cwd, &sid_owned)
+        })
+        .await;
+        match check {
+            Ok(Ok(true)) => Some(sid.clone()),
+            Ok(Ok(false)) => {
+                return (
+                    None,
+                    Some(format!(
+                        "session `{sid}` not found in this worker's workspace"
+                    )),
+                );
+            }
+            Ok(Err(err)) => {
+                return (
+                    None,
+                    Some(format!("failed to check session history: {err:#}")),
+                );
+            }
+            Err(err) => return (None, Some(format!("session check task failed: {err}"))),
+        }
+    } else {
+        None
+    };
 
     let backend = match params
         .backend
@@ -1625,13 +2593,18 @@ async fn execute_fleet_task(
         disable_mcp: false,
         model: params.model.clone(),
         reasoning: params.reasoning.clone(),
-        resume_session: None,
+        resume_session,
         persist_history: rt.cfg.persist_history,
     };
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let pump_rpc = rt.rpc.clone();
     let pump_task_id = params.task_id.clone();
+    let pump_log = rt.log.clone();
+    let approval_timeout_secs = rt
+        .cfg
+        .approval_timeout_secs
+        .clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
     let show_thoughts = params.show_thoughts;
     let pump_task = tokio::spawn(async move {
         let mut seq: u64 = 0;
@@ -1639,18 +2612,37 @@ async fn execute_fleet_task(
             if matches!(ev, HarnessEvent::ThoughtChunk(_)) && !show_thoughts {
                 continue;
             }
-            if let Some(ev_json) = event_to_json(&ev) {
-                seq += 1;
-                let _ = pump_rpc
-                    .notify(
-                        "fleet/event",
-                        json!({
-                            "task_id": pump_task_id,
-                            "seq": seq,
-                            "event": ev_json,
-                        }),
-                    )
-                    .await;
+            match ev {
+                HarnessEvent::PermissionPrompt(pending) => {
+                    let rpc = pump_rpc.clone();
+                    let task_id = pump_task_id.clone();
+                    let log = pump_log.clone();
+                    tokio::spawn(async move {
+                        handle_remote_permission_prompt(
+                            rpc,
+                            log,
+                            task_id,
+                            pending,
+                            approval_timeout_secs,
+                        )
+                        .await;
+                    });
+                }
+                other => {
+                    if let Some(ev_json) = event_to_json(&other) {
+                        seq += 1;
+                        let _ = pump_rpc
+                            .notify(
+                                "fleet/event",
+                                json!({
+                                    "task_id": pump_task_id,
+                                    "seq": seq,
+                                    "event": ev_json,
+                                }),
+                            )
+                            .await;
+                    }
+                }
             }
         }
     });
@@ -1667,13 +2659,14 @@ async fn execute_fleet_task(
         advisor: advisor.clone(),
     };
 
+    let interactive = rt.cfg.permission == PermissionMode::Ask;
     let connect_fut = AcpSession::connect_remote_target(
         &target,
         Some(backend),
         &hcfg,
         rt.guard.clone(),
         ev_tx,
-        false,
+        interactive,
         0,
     );
     tokio::pin!(connect_fut);
@@ -1690,6 +2683,9 @@ async fn execute_fleet_task(
             return (Some("cancelled".to_string()), Some("task cancelled".to_string()));
         }
     };
+    if let Ok(mut guard) = active_session_id.lock() {
+        *guard = Some(session.session_id().to_string());
+    }
 
     let effective_prompt = if let Some(ref pol) = advisor {
         format!(
@@ -1737,6 +2733,532 @@ async fn execute_fleet_task(
     session.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_millis(250), pump_task).await;
     result
+}
+
+/// Maps a server `allow`/`deny` decision to a worker-local `PermissionDecision`.
+///
+/// Always selects from the worker's own `options` (never trusting server-supplied option IDs)
+/// and never produces `AllowAlways` for remote approvals.
+fn select_remote_permission_decision(
+    allow: bool,
+    options: &[PermissionOption],
+) -> PermissionDecision {
+    if !allow {
+        return PermissionDecision::Reject;
+    }
+    if let Some(opt) = options.iter().find(|o| o.kind == "allow_once").or_else(|| {
+        options
+            .iter()
+            .find(|o| o.kind.starts_with("allow") && o.kind != "allow_always")
+    }) {
+        PermissionDecision::SelectOption(opt.option_id.clone())
+    } else {
+        PermissionDecision::Reject
+    }
+}
+
+async fn handle_remote_permission_prompt(
+    rpc: RpcClient,
+    log: WorkerLog,
+    task_id: String,
+    pending: PendingPermission,
+    timeout_secs: u64,
+) {
+    let title = truncate_chars(&pending.title, APPROVAL_TITLE_MAX_CHARS);
+    let summary = truncate_chars(&pending.summary, APPROVAL_SUMMARY_MAX_CHARS);
+    let req_params = PermissionRequestParams {
+        task_id: task_id.clone(),
+        title: title.clone(),
+        kind: pending.kind.clone(),
+        summary,
+        timeout_secs: Some(timeout_secs),
+    };
+    let allow = match serde_json::to_value(&req_params) {
+        Ok(payload) => {
+            let rpc_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
+            let res = tokio::time::timeout(
+                rpc_timeout,
+                rpc.request("fleet/permission_request", payload),
+            )
+            .await;
+            matches!(
+                res,
+                Ok(Ok(ref val)) if val.get("decision").and_then(Value::as_str) == Some("allow")
+            )
+        }
+        Err(_) => false,
+    };
+    let decision = select_remote_permission_decision(allow, &pending.options);
+    let decision_label = match &decision {
+        PermissionDecision::SelectOption(_) => "allow",
+        PermissionDecision::AllowAlways(_) | PermissionDecision::Reject => "deny",
+    };
+    wlog!(
+        log,
+        "permission_request task={} title={} decision={}",
+        task_id,
+        title,
+        decision_label
+    );
+    let _ = pending.reply.send(decision);
+}
+
+fn format_guard_path(guard: &WorkspaceGuard, abs: &Path) -> String {
+    match abs.strip_prefix(guard.root()) {
+        Ok(rel) if rel.as_os_str().is_empty() => String::new(),
+        Ok(rel) => rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => abs.to_string_lossy().into_owned(),
+    }
+}
+
+fn mtime_secs_from_meta(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn files_list_blocking(guard: &WorkspaceGuard, raw_path: &str) -> Result<Value, (i64, String)> {
+    let raw = if raw_path.trim().is_empty() {
+        "."
+    } else {
+        raw_path
+    };
+    let dir_path = guard
+        .resolve_existing(raw)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    let dir_meta = std::fs::symlink_metadata(&dir_path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to stat directory: {e}")))?;
+    if !dir_meta.is_dir() {
+        return Err((ERR_INVALID_PARAMS, format!("not a directory: {raw}")));
+    }
+    let rd = std::fs::read_dir(&dir_path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to read directory: {e}")))?;
+
+    #[derive(serde::Serialize)]
+    struct Entry {
+        name: String,
+        kind: &'static str,
+        size: u64,
+        mtime_secs: u64,
+    }
+
+    let mut entries = Vec::new();
+    for item in rd {
+        let Ok(item) = item else {
+            continue;
+        };
+        let name = item.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::symlink_metadata(item.path()) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        let kind = if ft.is_symlink() {
+            "symlink"
+        } else if ft.is_dir() {
+            "dir"
+        } else if ft.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        let size = if ft.is_file() { meta.len() } else { 0 };
+        entries.push(Entry {
+            name,
+            kind,
+            size,
+            mtime_secs: mtime_secs_from_meta(&meta),
+        });
+    }
+    entries.sort_by(|a, b| {
+        (a.kind != "dir")
+            .cmp(&(b.kind != "dir"))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let truncated = entries.len() > FILE_LIST_MAX_ENTRIES;
+    if truncated {
+        entries.truncate(FILE_LIST_MAX_ENTRIES);
+    }
+    Ok(json!({
+        "path": format_guard_path(guard, &dir_path),
+        "entries": entries,
+        "truncated": truncated,
+    }))
+}
+
+#[allow(clippy::type_complexity)]
+fn files_stat_blocking(
+    guard: &WorkspaceGuard,
+    raw_path: &str,
+) -> Result<(Value, Option<(String, u64)>), (i64, String)> {
+    let resolved = guard
+        .resolve_existing(raw_path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to stat path: {e}")))?;
+    let rel_path = format_guard_path(guard, &resolved);
+    if meta.is_dir() {
+        return Ok((json!({ "path": rel_path, "kind": "dir" }), None));
+    }
+    if !meta.is_file() {
+        return Err((ERR_INVALID_PARAMS, "not a regular file".to_string()));
+    }
+    let size = meta.len();
+    if size > FILE_DOWNLOAD_MAX_BYTES {
+        return Err((ERR_INVALID_PARAMS, "file too large".to_string()));
+    }
+    let mtime_secs = mtime_secs_from_meta(&meta);
+
+    let mut file = std::fs::File::open(&resolved)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to open file: {e}")))?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hashed_bytes: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hashed_bytes = hashed_bytes.saturating_add(n as u64);
+                if hashed_bytes > FILE_DOWNLOAD_MAX_BYTES {
+                    return Err((ERR_INVALID_PARAMS, "file too large".to_string()));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err((ERR_INVALID_PARAMS, format!("failed to read file: {e}"))),
+        }
+    }
+    let sha256 = digest_hex(&hasher.finish());
+    Ok((
+        json!({
+            "path": rel_path,
+            "kind": "file",
+            "size": hashed_bytes,
+            "mtime_secs": mtime_secs,
+            "sha256": sha256,
+        }),
+        Some((rel_path, hashed_bytes)),
+    ))
+}
+
+fn files_read_blocking(
+    guard: &WorkspaceGuard,
+    raw_path: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Value, (i64, String)> {
+    let len = len.clamp(1, FILE_CHUNK_BYTES);
+    let resolved = guard
+        .resolve_existing(raw_path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to stat file: {e}")))?;
+    if !meta.is_file() {
+        return Err((ERR_INVALID_PARAMS, "not a regular file".to_string()));
+    }
+    let size = meta.len();
+    if size > FILE_DOWNLOAD_MAX_BYTES {
+        return Err((ERR_INVALID_PARAMS, "file too large".to_string()));
+    }
+    let mut buf = Vec::new();
+    if offset < size {
+        let mut file = std::fs::File::open(&resolved)
+            .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to open file: {e}")))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to seek file: {e}")))?;
+        buf.resize(len, 0);
+        let mut filled = 0;
+        while filled < len {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err((ERR_INVALID_PARAMS, format!("failed to read file: {e}"))),
+            }
+        }
+        buf.truncate(filled);
+    }
+    let eof = offset.saturating_add(buf.len() as u64) >= size;
+    Ok(json!({
+        "b64": b64_encode(&buf),
+        "offset": offset,
+        "len": buf.len(),
+        "eof": eof,
+        "size": size,
+    }))
+}
+
+enum WriteOutcome {
+    Continue(Box<ActiveUpload>),
+    Finished {
+        path: String,
+        size: u64,
+        sha256: String,
+    },
+}
+
+fn files_write_blocking(
+    guard: &WorkspaceGuard,
+    existing: Option<Box<ActiveUpload>>,
+    params: FileWriteParams,
+) -> Result<WriteOutcome, (i64, String)> {
+    let mut temp_to_delete: Option<PathBuf> = existing.as_ref().map(|u| u.temp_path.clone());
+    let mut existing_holder = existing;
+    let res = files_write_inner(guard, &mut existing_holder, &mut temp_to_delete, params);
+    if res.is_err() {
+        drop(existing_holder);
+        if let Some(tmp) = temp_to_delete {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+    res
+}
+
+fn files_write_inner(
+    guard: &WorkspaceGuard,
+    existing_holder: &mut Option<Box<ActiveUpload>>,
+    temp_to_delete: &mut Option<PathBuf>,
+    params: FileWriteParams,
+) -> Result<WriteOutcome, (i64, String)> {
+    let chunk = b64_decode(&params.b64)
+        .ok_or_else(|| (ERR_INVALID_PARAMS, "invalid base64 payload".to_string()))?;
+    if chunk.len() > FILE_CHUNK_BYTES {
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("chunk exceeds maximum size of {FILE_CHUNK_BYTES} bytes"),
+        ));
+    }
+    if let Some(ts) = params.total_size
+        && ts > FILE_UPLOAD_MAX_BYTES
+    {
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("file exceeds maximum upload size of {FILE_UPLOAD_MAX_BYTES} bytes"),
+        ));
+    }
+    if params.path.ends_with('/') || params.path.ends_with('\\') {
+        return Err((ERR_INVALID_PARAMS, "target is a directory".to_string()));
+    }
+
+    let raw_path = if Path::new(&params.path).is_absolute() {
+        PathBuf::from(&params.path)
+    } else {
+        guard.root().join(&params.path)
+    };
+    if let Ok(m) = std::fs::symlink_metadata(&raw_path) {
+        if m.file_type().is_symlink() {
+            return Err((ERR_INVALID_PARAMS, "target is a symlink".to_string()));
+        }
+        if m.is_dir() {
+            return Err((ERR_INVALID_PARAMS, "target is a directory".to_string()));
+        }
+    }
+
+    let target = guard
+        .resolve_for_write(&params.path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    let Some(parent) = target.parent() else {
+        return Err((
+            ERR_INVALID_PARAMS,
+            "target has no parent directory".to_string(),
+        ));
+    };
+    let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else {
+        return Err((ERR_INVALID_PARAMS, "invalid target file name".to_string()));
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "parent path is not a directory".to_string(),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "parent directory does not exist".to_string(),
+            ));
+        }
+    }
+
+    let effective_overwrite = existing_holder
+        .as_ref()
+        .map_or(params.overwrite, |u| u.overwrite);
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err((ERR_INVALID_PARAMS, "target is a symlink".to_string()));
+            }
+            if m.is_dir() {
+                return Err((ERR_INVALID_PARAMS, "target is a directory".to_string()));
+            }
+            if !m.is_file() {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    "target is not a regular file".to_string(),
+                ));
+            }
+            if !effective_overwrite {
+                return Err((ERR_INVALID_PARAMS, "target exists".to_string()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((ERR_INVALID_PARAMS, format!("failed to inspect target: {e}")));
+        }
+    }
+
+    let mut upload = match existing_holder.take() {
+        Some(u) => {
+            if u.target != target {
+                *existing_holder = Some(u);
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    "upload path does not match initial chunk".to_string(),
+                ));
+            }
+            if params.offset != u.next_offset {
+                *existing_holder = Some(u);
+                return Err((ERR_INVALID_PARAMS, "unexpected offset".to_string()));
+            }
+            u
+        }
+        None => {
+            if params.offset != 0 {
+                return Err((ERR_INVALID_PARAMS, "unexpected offset".to_string()));
+            }
+            let temp_name = format!(".{file_name}.mh-upload-{}", params.upload_id);
+            let temp_path = parent.join(temp_name);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&temp_path).map_err(|e| {
+                (
+                    ERR_INVALID_PARAMS,
+                    format!("failed to create upload temp file: {e}"),
+                )
+            })?;
+            *temp_to_delete = Some(temp_path.clone());
+            Box::new(ActiveUpload {
+                target: target.clone(),
+                temp_path,
+                file,
+                next_offset: 0,
+                bytes: 0,
+                hasher: ring::digest::Context::new(&ring::digest::SHA256),
+                overwrite: params.overwrite,
+                last_activity: Instant::now(),
+            })
+        }
+    };
+
+    let Some(new_bytes) = upload.bytes.checked_add(chunk.len() as u64) else {
+        *existing_holder = Some(upload);
+        return Err((
+            ERR_INVALID_PARAMS,
+            "file exceeds maximum upload size".to_string(),
+        ));
+    };
+    if new_bytes > FILE_UPLOAD_MAX_BYTES {
+        *existing_holder = Some(upload);
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("file exceeds maximum upload size of {FILE_UPLOAD_MAX_BYTES} bytes"),
+        ));
+    }
+
+    if let Err(e) = upload.file.write_all(&chunk) {
+        *existing_holder = Some(upload);
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("failed to write upload chunk: {e}"),
+        ));
+    }
+    upload.hasher.update(&chunk);
+    upload.bytes = new_bytes;
+    upload.next_offset = new_bytes;
+    upload.last_activity = Instant::now();
+
+    if !params.final_chunk {
+        return Ok(WriteOutcome::Continue(upload));
+    }
+
+    if let Some(ts) = params.total_size
+        && ts != upload.bytes
+    {
+        *existing_holder = Some(upload);
+        return Err((ERR_INVALID_PARAMS, "size mismatch".to_string()));
+    }
+
+    let Some(ref expected_sha) = params.sha256 else {
+        *existing_holder = Some(upload);
+        return Err((ERR_INVALID_PARAMS, "checksum mismatch".to_string()));
+    };
+    let total_bytes = upload.bytes;
+    let overwrite = upload.overwrite;
+    let temp_path = upload.temp_path.clone();
+    let actual_sha = digest_hex(&upload.hasher.finish());
+    if expected_sha != &actual_sha {
+        drop(upload.file);
+        return Err((ERR_INVALID_PARAMS, "checksum mismatch".to_string()));
+    }
+
+    if let Err(e) = upload.file.sync_all() {
+        drop(upload.file);
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("failed to sync upload file: {e}"),
+        ));
+    }
+    drop(upload.file);
+
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) => {
+            if !overwrite {
+                return Err((ERR_INVALID_PARAMS, "target exists".to_string()));
+            }
+            if m.file_type().is_symlink() {
+                return Err((ERR_INVALID_PARAMS, "target is a symlink".to_string()));
+            }
+            if m.is_dir() {
+                return Err((ERR_INVALID_PARAMS, "target is a directory".to_string()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!("failed to inspect target before rename: {e}"),
+            ));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&temp_path, &target) {
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("failed to finalize uploaded file: {e}"),
+        ));
+    }
+    *temp_to_delete = None;
+
+    Ok(WriteOutcome::Finished {
+        path: format_guard_path(guard, &target),
+        size: total_bytes,
+        sha256: actual_sha,
+    })
 }
 
 enum ConnectionExit {
@@ -1866,7 +3388,12 @@ async fn run_worker_connection(
             control: cfg.allow_remote_control,
             exec_stream: true,
             shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
+            shell_reattach: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
             introspect: true,
+            remote_approval: cfg.permission == PermissionMode::Ask && cfg.allow_prompt,
+            sessions: cfg.persist_history,
+            files: true,
+            upload: cfg.allow_remote_upload,
         },
     };
     let mut hello_line = serde_json::to_string(&hello)?;
@@ -2018,9 +3545,11 @@ mod tests {
             max_tasks: 2,
             max_inflight: 4,
             max_task_secs: 60,
+            approval_timeout_secs: crate::fleet::proto::APPROVAL_DEFAULT_TIMEOUT_SECS,
             persist_history: false,
             allow_remote_control: false,
             allow_remote_shell: false,
+            allow_remote_upload: false,
             max_shells: 2,
             shell_idle_secs: 900,
             shell_max_secs: 0,
@@ -2728,6 +4257,149 @@ mod tests {
         task2.abort();
     }
 
+    #[cfg(all(unix, feature = "shell-pty"))]
+    #[tokio::test]
+    async fn remote_shell_detach_ring_buffer_and_reattach() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.allow_outside_workspace = true;
+        cfg.allow_remote_shell = true;
+
+        let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+        let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+        let (w_read, w_write) = tokio::io::split(worker_stream);
+        let (p_read, p_write) = tokio::io::split(peer_stream);
+        let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+            RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+        let (peer, _peer_req_rx, mut notifs) =
+            RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+        let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+        let rt_clone = Arc::clone(&rt);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_req = worker_req_rx.recv() => {
+                        let Some(req) = maybe_req else { break; };
+                        let r = Arc::clone(&rt_clone);
+                        tokio::spawn(async move { r.handle_request(req).await; });
+                    }
+                    maybe_notif = worker_notif_rx.recv() => {
+                        let Some(notif) = maybe_notif else { break; };
+                        rt_clone.handle_notification(notif).await;
+                    }
+                }
+            }
+        });
+
+        peer.request(
+            "shell/open",
+            json!({ "shell_id": "s-ring", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap();
+
+        peer.notify(
+            "shell/input",
+            json!({ "shell_id": "s-ring", "b64": b64_encode(b"echo hello-ring\n") }),
+        )
+        .await
+        .unwrap();
+
+        let mut initial_out = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !String::from_utf8_lossy(&initial_out).contains("hello-ring") {
+            let n = tokio::time::timeout_at(deadline, notifs.recv())
+                .await
+                .expect("timed out waiting for hello-ring output")
+                .expect("notif channel closed");
+            if n.method == "shell/output" && n.params["shell_id"] == "s-ring" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                initial_out.extend_from_slice(&raw);
+            }
+        }
+        // Drain any remaining prompt output before detaching.
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(80), notifs.recv()).await
+        {
+        }
+
+        // Detach: new output must NOT be sent while detached.
+        peer.notify("shell/detach", json!({ "shell_id": "s-ring" }))
+            .await
+            .unwrap();
+        // Give the shell loop a brief moment to process Detach before sending input.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        peer.notify(
+            "shell/input",
+            json!({ "shell_id": "s-ring", "b64": b64_encode(b"echo while-detached\n") }),
+        )
+        .await
+        .unwrap();
+
+        let detached_window = tokio::time::Instant::now() + Duration::from_millis(300);
+        while let Ok(Some(n)) = tokio::time::timeout_at(detached_window, notifs.recv()).await {
+            if n.method == "shell/output" && n.params["shell_id"] == "s-ring" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                panic!(
+                    "unexpected shell/output while detached: {:?}",
+                    String::from_utf8_lossy(&raw)
+                );
+            }
+        }
+
+        // Attach: replay must contain both hello-ring and while-detached.
+        let attach_res = peer
+            .request(
+                "shell/attach",
+                json!({ "shell_id": "s-ring", "cols": 100, "rows": 30 }),
+            )
+            .await
+            .unwrap();
+        let replay_bytes = attach_res["replay_bytes"].as_u64().unwrap() as usize;
+        assert!(replay_bytes > 0, "expected non-empty replay_bytes");
+
+        let mut replay_out = Vec::new();
+        let replay_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while replay_out.len() < replay_bytes {
+            let n = tokio::time::timeout_at(replay_deadline, notifs.recv())
+                .await
+                .expect("timed out waiting for replay output")
+                .expect("notif channel closed");
+            if n.method == "shell/output" && n.params["shell_id"] == "s-ring" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                replay_out.extend_from_slice(&raw);
+            }
+        }
+        let replay_text = String::from_utf8_lossy(&replay_out);
+        assert!(
+            replay_text.contains("hello-ring"),
+            "replay missing hello-ring: {replay_text}"
+        );
+        assert!(
+            replay_text.contains("while-detached"),
+            "replay missing while-detached: {replay_text}"
+        );
+
+        // Attach to unknown shell_id -> error.
+        let err = peer
+            .request(
+                "shell/attach",
+                json!({ "shell_id": "s-missing", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("unknown shell_id"),
+            "unexpected attach error: {err:#}"
+        );
+
+        peer.request("shell/close", json!({ "shell_id": "s-ring" }))
+            .await
+            .unwrap();
+        task.abort();
+    }
+
     #[test]
     fn worker_log_ring_caps_lines_bytes_and_queries() {
         let log = WorkerLog::new();
@@ -2936,6 +4608,615 @@ mod tests {
 
         let after = peer.request("worker/processes", json!({})).await.unwrap();
         assert_eq!(after["processes"].as_array().unwrap().len(), 0);
+        task.abort();
+    }
+
+    #[test]
+    fn select_remote_permission_decision_prefers_allow_once_and_never_allow_always() {
+        let opt = |id: &str, kind: &str| PermissionOption {
+            option_id: id.to_string(),
+            name: id.to_string(),
+            kind: kind.to_string(),
+        };
+
+        // allow -> allow_once preferred even if allow_always or another allow* comes first.
+        let opts = vec![
+            opt("opt-always", "allow_always"),
+            opt("opt-session", "allow_session"),
+            opt("opt-once", "allow_once"),
+            opt("opt-reject", "reject_once"),
+        ];
+        match select_remote_permission_decision(true, &opts) {
+            PermissionDecision::SelectOption(id) => assert_eq!(id, "opt-once"),
+            other => panic!("expected SelectOption(opt-once), got {other:?}"),
+        }
+
+        // allow -> fallback to first allow* that is not allow_always.
+        let no_once = vec![
+            opt("opt-always", "allow_always"),
+            opt("opt-session", "allow_session"),
+            opt("opt-reject", "reject_once"),
+        ];
+        match select_remote_permission_decision(true, &no_once) {
+            PermissionDecision::SelectOption(id) => assert_eq!(id, "opt-session"),
+            other => panic!("expected SelectOption(opt-session), got {other:?}"),
+        }
+
+        // allow with only allow_always (and reject) -> Reject (never AllowAlways).
+        let only_always = vec![
+            opt("opt-always", "allow_always"),
+            opt("opt-reject", "reject_once"),
+        ];
+        assert!(matches!(
+            select_remote_permission_decision(true, &only_always),
+            PermissionDecision::Reject
+        ));
+
+        // deny -> Reject even when allow_once is available.
+        assert!(matches!(
+            select_remote_permission_decision(false, &opts),
+            PermissionDecision::Reject
+        ));
+    }
+
+    #[test]
+    fn worker_sessions_list_filters_cwd_redacts_and_includes_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(dir.path().join("hist"));
+        let ws1 = dir.path().join("ws1");
+        let ws2 = dir.path().join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        store
+            .init_session("sess-ws1", "agy", "Agy", &ws1, Some("gemini-4"))
+            .unwrap();
+        store
+            .append_turn(
+                "sess-ws1",
+                "user",
+                "debug token=sk-0123456789abcdef please",
+                Some("gemini-4"),
+            )
+            .unwrap();
+        store
+            .init_session("sess-ws2", "claude", "Claude", &ws2, None)
+            .unwrap();
+        store
+            .append_turn("sess-ws2", "user", "other workspace", None)
+            .unwrap();
+
+        let running = vec![
+            RunningSessionInfo {
+                task_id: "t-1".to_string(),
+                session_id: "sess-ws1".to_string(),
+                started_ms: 1_700_000_000_000,
+                summary: "running".to_string(),
+                backend: "agy".to_string(),
+                model: Some("gemini-4".to_string()),
+            },
+            RunningSessionInfo {
+                task_id: "t-2".to_string(),
+                session_id: "sess-live-only".to_string(),
+                started_ms: 1_700_000_100_000,
+                summary: "live prompt with mht_0123456789abcdef secret".to_string(),
+                backend: "claude".to_string(),
+                model: None,
+            },
+        ];
+
+        let listed = list_worker_sessions(&store, &ws1, &running, 50).unwrap();
+        let sessions = listed["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(
+            sessions
+                .iter()
+                .all(|s| s["session_id"].as_str() != Some("sess-ws2")),
+            "other cwd session should be excluded: {sessions:?}"
+        );
+
+        let live_only = sessions
+            .iter()
+            .find(|s| s["session_id"] == "sess-live-only")
+            .unwrap();
+        assert_eq!(live_only["active_task_id"], "t-2");
+        let live_preview = live_only["preview"].as_str().unwrap();
+        assert!(!live_preview.contains("mht_0123456789abcdef"));
+        assert!(live_preview.contains("[REDACTED]"));
+
+        let hist_row = sessions
+            .iter()
+            .find(|s| s["session_id"] == "sess-ws1")
+            .unwrap();
+        assert_eq!(hist_row["active_task_id"], "t-1");
+        assert_eq!(hist_row["turn_count"], 1);
+        let hist_preview = hist_row["preview"].as_str().unwrap();
+        assert!(!hist_preview.contains("sk-0123456789abcdef"));
+        assert!(hist_preview.contains("[REDACTED]"));
+
+        // Limit = 1 returns at most 1 item.
+        let one = list_worker_sessions(&store, &ws1, &running, 1).unwrap();
+        assert_eq!(one["sessions"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn worker_session_history_sanitizes_redacts_budgets_and_enforces_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(dir.path().join("hist"));
+        let ws1 = dir.path().join("ws1");
+        let ws2 = dir.path().join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        // Session in ws2 is denied when queried for ws1.
+        store
+            .init_session("sess-other", "agy", "Agy", &ws2, None)
+            .unwrap();
+        let err = get_worker_session_history(&store, &ws1, "sess-other", SESSION_HISTORY_MAX_BYTES)
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+
+        // Invalid session ids are rejected.
+        for bad in ["", ".dot", "a..b", "a/b", &"x".repeat(129)] {
+            let err = get_worker_session_history(&store, &ws1, bad, SESSION_HISTORY_MAX_BYTES)
+                .unwrap_err();
+            assert_eq!(err.0, ERR_INVALID_PARAMS, "bad id `{bad}`");
+        }
+
+        // Session in ws1 with secrets and long text.
+        store
+            .init_session("sess-ok", "agy", "Agy", &ws1, Some("m1"))
+            .unwrap();
+        store
+            .append_entry(
+                "sess-ok",
+                &HistoryEntry::Turn {
+                    role: "user".to_string(),
+                    text: format!(
+                        "Authorization: Bearer secret_tok_999 {}",
+                        "z".repeat(SESSION_HISTORY_ENTRY_MAX_CHARS + 200)
+                    ),
+                    model: None,
+                    ts_secs: 10,
+                },
+            )
+            .unwrap();
+        store
+            .append_entry(
+                "sess-ok",
+                &HistoryEntry::Tool {
+                    name: "shell".to_string(),
+                    summary: "DB_PASSWORD=hunter2 ok".to_string(),
+                    is_error: false,
+                    ts_secs: 11,
+                },
+            )
+            .unwrap();
+        store
+            .append_entry(
+                "sess-ok",
+                &HistoryEntry::Subagent {
+                    session_id: "sub-1".to_string(),
+                    backend: "claude".to_string(),
+                    model: Some("sonnet".to_string()),
+                    worker: Some("w1".to_string()),
+                    task_summary: "check ghp_0123456789abcdef".to_string(),
+                    status: "done".to_string(),
+                    ts_secs: 12,
+                    role: Some("coder".to_string()),
+                },
+            )
+            .unwrap();
+
+        let full =
+            get_worker_session_history(&store, &ws1, "sess-ok", SESSION_HISTORY_MAX_BYTES).unwrap();
+        assert_eq!(full["truncated"], false);
+        assert_eq!(full["total_entries"], 4);
+        let entries = full["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["kind"], "meta");
+        assert!(entries[0].get("cwd").is_none());
+        assert_eq!(entries[1]["kind"], "turn");
+        let turn_text = entries[1]["text"].as_str().unwrap();
+        assert!(!turn_text.contains("secret_tok_999"));
+        assert!(turn_text.contains("Bearer [REDACTED]"));
+        assert_eq!(turn_text.chars().count(), SESSION_HISTORY_ENTRY_MAX_CHARS);
+        assert_eq!(entries[2]["kind"], "tool");
+        assert_eq!(entries[2]["summary"], "DB_PASSWORD=[REDACTED] ok");
+        assert_eq!(entries[3]["kind"], "subagent");
+        assert_eq!(entries[3]["task_summary"], "check [REDACTED]");
+        assert!(entries[3].get("worker").is_none());
+
+        // Budget truncation keeps newest entries that fit.
+        let one_entry_budget = serde_json::to_vec(&entries[3]).unwrap().len() + 20;
+        let budgeted =
+            get_worker_session_history(&store, &ws1, "sess-ok", one_entry_budget).unwrap();
+        assert_eq!(budgeted["truncated"], true);
+        assert_eq!(budgeted["total_entries"], 4);
+        let kept = budgeted["entries"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["kind"], "subagent");
+
+        // Oversized history file in worker cwd is refused.
+        store
+            .init_session("sess-huge", "agy", "Agy", &ws1, None)
+            .unwrap();
+        let huge_path = store.session_path("sess-huge");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&huge_path)
+            .unwrap();
+        f.set_len(SESSION_HISTORY_FILE_MAX_BYTES + 1).unwrap();
+        let err = get_worker_session_history(&store, &ws1, "sess-huge", SESSION_HISTORY_MAX_BYTES)
+            .unwrap_err();
+        assert_eq!(err.0, ERR_INVALID_PARAMS);
+        assert!(err.1.contains("history too large"));
+    }
+
+    #[tokio::test]
+    async fn worker_rpc_sessions_and_execute_resume_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.persist_history = false;
+        let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+
+        // Invalid session_id rejected by sessions/history RPC.
+        let err = peer
+            .request("sessions/history", json!({ "session_id": "../bad" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("-32602"));
+
+        // Unknown session returns denied.
+        let err = peer
+            .request(
+                "sessions/history",
+                json!({ "session_id": "nonexistent-sess-123" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("-32006"));
+
+        // Running task with an active session_id appears in sessions/list.
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        rt.active_tasks.lock().await.insert(
+            "t-live".to_string(),
+            ActiveTaskEntry {
+                cancel_tx,
+                started_ms: 1_700_000_500_000,
+                summary: "inspect token=mht_0123456789abcdef".to_string(),
+                backend: "agy".to_string(),
+                model: None,
+                session_id: Arc::new(std::sync::Mutex::new(Some("live-sess-1".to_string()))),
+            },
+        );
+        let listed = peer
+            .request("sessions/list", json!({ "limit": 10 }))
+            .await
+            .unwrap();
+        let arr = listed["sessions"].as_array().unwrap();
+        let row = arr
+            .iter()
+            .find(|s| s["session_id"] == "live-sess-1")
+            .expect("live session listed");
+        assert_eq!(row["active_task_id"], "t-live");
+        assert!(
+            !row["preview"]
+                .as_str()
+                .unwrap()
+                .contains("mht_0123456789abcdef")
+        );
+
+        // execute_fleet_task rejects invalid resume_session and missing persist_history.
+        let (_ctx, crx) = watch::channel(false);
+        let sid_slot = Arc::new(std::sync::Mutex::new(None));
+        let bad_params = RunTaskParams {
+            task_id: "t-bad".to_string(),
+            ticket: "tk".to_string(),
+            prompt: "hi".to_string(),
+            backend: None,
+            model: None,
+            reasoning: None,
+            timeout_secs: Some(5),
+            show_thoughts: false,
+            advisor: None,
+            resume_session: Some("..".to_string()),
+        };
+        let (sr, err_msg) = execute_fleet_task(&rt, bad_params, crx, Arc::clone(&sid_slot)).await;
+        assert!(sr.is_none());
+        assert!(err_msg.unwrap().contains("invalid resume_session id"));
+
+        let (_ctx2, crx2) = watch::channel(false);
+        let no_hist_params = RunTaskParams {
+            task_id: "t-nohist".to_string(),
+            ticket: "tk".to_string(),
+            prompt: "hi".to_string(),
+            backend: None,
+            model: None,
+            reasoning: None,
+            timeout_secs: Some(5),
+            show_thoughts: false,
+            advisor: None,
+            resume_session: Some("valid-sess-1".to_string()),
+        };
+        let (sr, err_msg) = execute_fleet_task(&rt, no_hist_params, crx2, sid_slot).await;
+        assert!(sr.is_none());
+        assert!(err_msg.unwrap().contains("persist_history"));
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn files_list_stat_read_and_security_gates() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("a.txt"), "alpha").unwrap();
+        std::fs::write(ws.join("sub/b.bin"), vec![42u8; 300_000]).unwrap();
+        std::fs::write(outside.join("secret.txt"), "topsecret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_link")).unwrap();
+
+        let cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+        let (peer, task) = spawn_test_runtime(cfg).await;
+
+        // List root: dirs first, then files/symlinks by name.
+        let root_list = peer
+            .request("files/list", json!({ "path": "" }))
+            .await
+            .unwrap();
+        assert_eq!(root_list["path"], "");
+        assert_eq!(root_list["truncated"], false);
+        let entries = root_list["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["name"], "sub");
+        assert_eq!(entries[0]["kind"], "dir");
+        assert_eq!(entries[1]["name"], "a.txt");
+        assert_eq!(entries[1]["kind"], "file");
+        assert_eq!(entries[1]["size"], 5);
+        #[cfg(unix)]
+        {
+            assert_eq!(entries[2]["name"], "escape_link");
+            assert_eq!(entries[2]["kind"], "symlink");
+        }
+
+        // List subdir.
+        let sub_list = peer
+            .request("files/list", json!({ "path": "sub" }))
+            .await
+            .unwrap();
+        assert_eq!(sub_list["path"], "sub");
+        assert_eq!(sub_list["entries"][0]["name"], "b.bin");
+
+        // `..` escape denied.
+        let err = peer
+            .request("files/list", json!({ "path": "../outside" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("escapes workspace root"));
+
+        // Symlink pointing outside denied for stat and read.
+        #[cfg(unix)]
+        {
+            let err = peer
+                .request(
+                    "files/read",
+                    json!({ "path": "escape_link", "offset": 0, "len": 64 }),
+                )
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("escapes workspace root"));
+        }
+
+        // Stat file sha256 matches, and dir stat has no sha256.
+        let st = peer
+            .request("files/stat", json!({ "path": "sub/b.bin" }))
+            .await
+            .unwrap();
+        assert_eq!(st["kind"], "file");
+        assert_eq!(st["size"], 300_000);
+        let expected_sha = digest_hex(&ring::digest::digest(
+            &ring::digest::SHA256,
+            &vec![42u8; 300_000],
+        ));
+        assert_eq!(st["sha256"], expected_sha);
+
+        let dir_st = peer
+            .request("files/stat", json!({ "path": "sub" }))
+            .await
+            .unwrap();
+        assert_eq!(dir_st["kind"], "dir");
+        assert!(dir_st.get("sha256").is_none());
+
+        // Chunked read reassembles original bytes and reports eof.
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let chunk = peer
+                .request(
+                    "files/read",
+                    json!({ "path": "sub/b.bin", "offset": offset, "len": FILE_CHUNK_BYTES }),
+                )
+                .await
+                .unwrap();
+            let data = b64_decode(chunk["b64"].as_str().unwrap()).unwrap();
+            assembled.extend_from_slice(&data);
+            offset += data.len() as u64;
+            if chunk["eof"].as_bool().unwrap() {
+                break;
+            }
+        }
+        assert_eq!(assembled, vec![42u8; 300_000]);
+
+        task.abort();
+
+        // allow_tools without `read` denies files/read and files/stat.
+        let mut no_read_cfg = test_worker_config(ws, PermissionMode::AutoRead);
+        no_read_cfg.allow_tools = Some(vec!["ls".to_string()]);
+        let (peer2, task2) = spawn_test_runtime(no_read_cfg).await;
+        assert!(
+            peer2
+                .request("files/list", json!({ "path": "" }))
+                .await
+                .is_ok()
+        );
+        let err = peer2
+            .request(
+                "files/read",
+                json!({ "path": "a.txt", "offset": 0, "len": 16 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("disabled"));
+        let err_stat = peer2
+            .request("files/stat", json!({ "path": "a.txt" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{err_stat:#}").contains("disabled"));
+        task2.abort();
+    }
+
+    #[tokio::test]
+    async fn files_write_opt_in_checksum_overwrite_and_offset_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+
+        // Disabled by default.
+        let (peer_dis, task_dis) =
+            spawn_test_runtime(test_worker_config(ws.clone(), PermissionMode::AutoAll)).await;
+        let err = peer_dis
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "u1",
+                    "path": "x.txt",
+                    "offset": 0,
+                    "b64": b64_encode(b"hi"),
+                    "final_chunk": true,
+                    "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hi")),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("--allow-remote-upload"));
+        task_dis.abort();
+
+        // Enabled worker.
+        let mut cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+        cfg.allow_remote_upload = true;
+        let (peer, task) = spawn_test_runtime(cfg).await;
+
+        // Happy path: multi-chunk upload with checksum.
+        let part1 = b"hello ";
+        let part2 = b"world!";
+        let full = b"hello world!";
+        let sha = digest_hex(&ring::digest::digest(&ring::digest::SHA256, full));
+        let r1 = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_ok",
+                    "path": "greeting.txt",
+                    "offset": 0,
+                    "b64": b64_encode(part1),
+                    "final_chunk": false,
+                    "overwrite": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1["ok"], true);
+        let r2 = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_ok",
+                    "path": "greeting.txt",
+                    "offset": part1.len() as u64,
+                    "b64": b64_encode(part2),
+                    "final_chunk": true,
+                    "sha256": sha,
+                    "total_size": full.len() as u64,
+                    "overwrite": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2["path"], "greeting.txt");
+        assert_eq!(r2["size"], full.len() as u64);
+        assert_eq!(r2["sha256"], sha);
+        assert_eq!(std::fs::read(ws.join("greeting.txt")).unwrap(), full);
+
+        // overwrite=false refuses existing target.
+        let err = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_exists",
+                    "path": "greeting.txt",
+                    "offset": 0,
+                    "b64": b64_encode(b"new"),
+                    "final_chunk": true,
+                    "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"new")),
+                    "overwrite": false,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("target exists"));
+
+        // Checksum mismatch deletes temp file and creates no target file.
+        let err = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_badsha",
+                    "path": "bad.txt",
+                    "offset": 0,
+                    "b64": b64_encode(b"payload"),
+                    "final_chunk": true,
+                    "sha256": "0".repeat(64),
+                    "overwrite": false,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("checksum mismatch"));
+        assert!(!ws.join("bad.txt").exists());
+        assert!(!ws.join(".bad.txt.mh-upload-up_badsha").exists());
+
+        // Wrong offset rejected and aborts upload.
+        peer.request(
+            "files/write",
+            json!({
+                "upload_id": "up_off",
+                "path": "off.txt",
+                "offset": 0,
+                "b64": b64_encode(b"abc"),
+                "final_chunk": false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(ws.join(".off.txt.mh-upload-up_off").exists());
+        let err = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_off",
+                    "path": "off.txt",
+                    "offset": 99,
+                    "b64": b64_encode(b"def"),
+                    "final_chunk": true,
+                    "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"abcdef")),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("unexpected offset"));
+        assert!(!ws.join("off.txt").exists());
+        assert!(!ws.join(".off.txt.mh-upload-up_off").exists());
+
         task.abort();
     }
 }

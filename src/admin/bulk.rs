@@ -1274,7 +1274,12 @@ mod tests {
                     control: false,
                     exec_stream: false,
                     shell_pty: false,
+                    shell_reattach: false,
                     introspect: false,
+                    remote_approval: false,
+                    sessions: false,
+                    files: false,
+                    upload: false,
                 },
             };
             let mut s = serde_json::to_string(&hello).unwrap();

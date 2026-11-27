@@ -25,6 +25,7 @@ let entrySeq = 0;
 
 export const useWorkerConsoleStore = defineStore('workerConsole', () => {
   const workerId = ref<string | null>(null);
+  const activeTab = ref<'exec' | 'prompt'>('exec');
   const sseConnected = ref(false);
   const entries = ref<ConsoleEntry[]>([]);
   const submittingExec = ref(false);
@@ -381,13 +382,15 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
     }
     sseConnected.value = false;
     workerId.value = null;
+    activeTab.value = 'exec';
     lastEpoch = null;
     clearConsoleState();
   }
 
-  function open(id: string): void {
+  function open(id: string, tab: 'exec' | 'prompt' = 'exec'): void {
     close();
     if (typeof window === 'undefined') return;
+    activeTab.value = tab;
     workerId.value = id;
     const url = `/api/workers/${encodeURIComponent(id)}/stream`;
     const es = new EventSource(url, { withCredentials: true });
@@ -497,8 +500,29 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
     }
   }
 
+  function markApprovalResolved(reqId: string, allowed: boolean, note?: string): void {
+    let changed = false;
+    for (const entry of entries.value) {
+      if (entry.kind !== 'prompt') continue;
+      for (const part of entry.assistantMessage.parts) {
+        if (part.kind === 'approval_request' && part.req_id === reqId) {
+          part.resolved = true;
+          part.allowed = allowed;
+          if (note !== undefined) {
+            part.note = note;
+          }
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      revision.value += 1;
+    }
+  }
+
   return {
     workerId,
+    activeTab,
     sseConnected,
     entries,
     execEntries,
@@ -515,5 +539,6 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
     runExec,
     sendPrompt,
     cancel,
+    markApprovalResolved,
   };
 });

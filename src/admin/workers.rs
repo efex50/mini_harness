@@ -268,10 +268,23 @@ impl AdminWorkerHub {
         actor: AuditActor,
         actor_name: String,
         rerun_of: Option<String>,
+        resume_session: Option<String>,
     ) -> Result<String, (u16, String)> {
         if let Err(err) = validate_worker_id(worker_id) {
             return Err((400, format!("invalid worker id: {err}")));
         }
+        let resume_session = match resume_session
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => {
+                if let Err(err) = crate::fleet::proto::validate_session_id(&sid) {
+                    return Err((400, format!("invalid session id: {err}")));
+                }
+                Some(sid)
+            }
+            None => None,
+        };
         if body.text.trim().is_empty() {
             return Err((400, "prompt text must not be empty".to_string()));
         }
@@ -295,17 +308,24 @@ impl AdminWorkerHub {
             queue_secs: 10,
             show_thoughts: body.show_thoughts,
             advisor: None,
+            resume_session: resume_session.clone(),
         };
         let owner = TaskOwner::Admin(self.core.fleet.next_conn_id());
+        let mut start_detail = json!({
+            "prompt": truncate_detail(&body.text),
+            "backend": req.backend,
+            "model": req.model,
+            "reasoning": req.reasoning,
+        });
+        if let Some(ref sid) = resume_session
+            && let Some(obj) = start_detail.as_object_mut()
+        {
+            obj.insert("resume_session".to_string(), json!(sid));
+        }
         let start_audit = PromptStartAudit {
             actor: actor.clone(),
             target: Some(worker_id.to_string()),
-            detail: json!({
-                "prompt": truncate_detail(&body.text),
-                "backend": req.backend,
-                "model": req.model,
-                "reasoning": req.reasoning,
-            }),
+            detail: start_detail,
         };
 
         let mut handle = self
@@ -328,6 +348,7 @@ impl AdminWorkerHub {
                 req.reasoning.as_deref(),
                 req.timeout_secs,
                 req.show_thoughts,
+                resume_session.as_deref(),
             ),
         );
         rec.workers = vec![worker_id.to_string()];

@@ -5,6 +5,7 @@ use crate::fleet::tokens::AdminLevel;
 /// Minimum admin level required for `method` + `path`.
 ///
 /// Known read routes (and the fleet/agent SSE streams) need `viewer`; agent prompt/cancel/reset/approve,
+/// remote task approval listing/resolution (`GET /api/approvals`, `POST /api/approvals/:id`),
 /// connection disconnect, worker tag/notes editing, worker lifecycle control, and the worker console
 /// (`GET /api/workers/:id/stream` and `POST /api/workers/:id/prompt|exec|cancel`) need `operator`;
 /// everything else (token management, worker forgetting, and any unknown route, whatever the method)
@@ -37,7 +38,14 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("PATCH", ["workers", _]) => AdminLevel::Operator,
         (
             "GET" | "HEAD" | "OPTIONS",
-            ["workers", _, "stream" | "logs" | "processes"] | ["tasks", _, "output"],
+            [
+                "workers",
+                _,
+                "stream" | "logs" | "processes" | "sessions" | "files",
+            ]
+            | ["workers", _, "files", "download"]
+            | ["workers", _, "sessions", _]
+            | ["tasks", _, "output"],
         ) if path.starts_with("/api/") => AdminLevel::Operator,
         ("GET" | "HEAD" | "OPTIONS", ["exec"] | ["exec", _] | ["exec", _, "stream"])
             if path.starts_with("/api/") =>
@@ -45,15 +53,22 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             AdminLevel::Operator
         }
         ("POST", ["workers", _, "control" | "prompt" | "exec" | "cancel"]) => AdminLevel::Operator,
+        ("POST", ["workers", _, "sessions", _, "resume" | "terminate"]) => AdminLevel::Operator,
         ("POST", ["workers", _, "processes", "kill"]) => AdminLevel::Operator,
         ("POST", ["exec"] | ["exec", _, "cancel"]) => AdminLevel::Operator,
         ("POST", ["tasks", _, "rerun"]) => AdminLevel::Operator,
         ("POST", ["runbooks", _, "run"]) => AdminLevel::Operator,
+        ("GET" | "HEAD" | "OPTIONS", ["approvals"]) if path.starts_with("/api/") => {
+            AdminLevel::Operator
+        }
+        ("POST", ["approvals", _]) => AdminLevel::Operator,
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["enroll"]) => AdminLevel::Admin,
         ("POST", ["workers", _, "approve" | "reject"]) => AdminLevel::Admin,
         ("POST", ["workers", _, "shell", "ticket"]) => AdminLevel::Admin,
+        ("POST", ["workers", _, "files", "upload"]) => AdminLevel::Admin,
         ("GET", ["workers", _, "shell"]) => AdminLevel::Admin,
+        ("GET" | "HEAD" | "OPTIONS", ["workers", _, "shells"]) => AdminLevel::Admin,
         ("GET" | "HEAD" | "OPTIONS", ["recordings"] | ["recordings", _]) => AdminLevel::Admin,
         ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke"]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
@@ -93,6 +108,21 @@ mod tests {
             ("GET", "/api/workers/w1/logs", Operator),
             ("GET", "/api/workers/w1/processes", Operator),
             ("POST", "/api/workers/w1/processes/kill", Operator),
+            ("GET", "/api/workers/w1/sessions", Operator),
+            ("GET", "/api/workers/w1/sessions/abc", Operator),
+            ("POST", "/api/workers/w1/sessions/abc/resume", Operator),
+            ("POST", "/api/workers/w1/sessions/abc/terminate", Operator),
+            ("GET", "/api/workers/w1/files", Operator),
+            ("GET", "/api/workers/w1/files/download", Operator),
+            ("POST", "/api/workers/w1/files/upload", Admin),
+            ("POST", "/api/workers/w1/files", Admin),
+            ("DELETE", "/api/workers/w1/files", Admin),
+            ("GET", "/api/workers/w1/files/upload", Admin),
+            ("GET", "/api/workers/w1/files/other", Admin),
+            ("POST", "/api/workers/w1/sessions", Admin),
+            ("DELETE", "/api/workers/w1/sessions/abc", Admin),
+            ("GET", "/api/workers/w1/sessions/abc/resume", Admin),
+            ("POST", "/api/workers/w1/sessions/abc/other", Admin),
             ("POST", "/api/workers/w1/logs", Admin),
             ("POST", "/api/workers/w1/processes", Admin),
             ("GET", "/api/workers/w1/processes/kill", Admin),
@@ -124,6 +154,8 @@ mod tests {
             ("POST", "/api/workers/w1/reject", Admin),
             ("POST", "/api/workers/w1/shell/ticket", Admin),
             ("GET", "/api/workers/w1/shell", Admin),
+            ("GET", "/api/workers/w1/shells", Admin),
+            ("POST", "/api/workers/w1/shells", Admin),
             ("GET", "/api/recordings", Admin),
             ("GET", "/api/recordings/s-1-1700000000000", Admin),
             ("POST", "/api/recordings", Admin),
@@ -147,6 +179,12 @@ mod tests {
             ("POST", "/api/runbooks/rb_1/run/extra", Admin),
             ("DELETE", "/api/runbooks", Admin),
             ("PUT", "/api/runbooks", Admin),
+            ("GET", "/api/approvals", Operator),
+            ("POST", "/api/approvals/ap-1", Operator),
+            ("GET", "/api/approvals/ap-1", Admin),
+            ("POST", "/api/approvals", Admin),
+            ("DELETE", "/api/approvals/ap-1", Admin),
+            ("POST", "/api/approvals/ap-1/x", Admin),
             // Unknown mutating routes fail closed to admin.
             ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),

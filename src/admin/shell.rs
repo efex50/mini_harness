@@ -28,6 +28,22 @@ pub fn clamp_shell_dim_u64(val: u64) -> u16 {
     u16::try_from(val.clamp(1, u64::from(MAX_SHELL_DIM))).unwrap_or(MAX_SHELL_DIM)
 }
 
+/// Validates a remote shell identifier (`s-` followed by ASCII digits, max 32 bytes).
+pub fn is_valid_shell_id(id: &str) -> bool {
+    id.len() <= 32
+        && id
+            .strip_prefix("s-")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Operation requested by a single-use WebSocket shell ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellTicketMode {
+    Open,
+    Reattach(String),
+    Shadow(String),
+}
+
 /// Authorization grant returned when redeeming a single-use WebSocket shell ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketGrant {
@@ -40,6 +56,7 @@ pub struct TicketGrant {
     pub cols: u16,
     pub rows: u16,
     pub record: bool,
+    pub mode: ShellTicketMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +124,7 @@ impl ShellTicketStore {
         cols: u16,
         rows: u16,
         record: bool,
+        mode: ShellTicketMode,
     ) -> Result<String, TicketIssueError> {
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("shell tickets lock poisoned");
@@ -131,6 +149,7 @@ impl ShellTicketStore {
                 cols: clamp_shell_dim(cols),
                 rows: clamp_shell_dim(rows),
                 record,
+                mode,
             },
         });
         Ok(secret)
@@ -241,7 +260,16 @@ mod tests {
         let p = admin_principal();
 
         let ticket = store
-            .issue("w1", &p, Some("sid-1".to_string()), ip, 120, 40, true)
+            .issue(
+                "w1",
+                &p,
+                Some("sid-1".to_string()),
+                ip,
+                120,
+                40,
+                true,
+                ShellTicketMode::Open,
+            )
             .unwrap();
         assert_eq!(ticket.len(), TICKET_SECRET_BYTES * 2);
 
@@ -252,9 +280,37 @@ mod tests {
         assert_eq!(grant.cols, 120);
         assert_eq!(grant.rows, 40);
         assert!(grant.record);
+        assert_eq!(grant.mode, ShellTicketMode::Open);
 
         // Replay must fail.
         assert!(store.redeem(&ticket, "w1").is_none());
+    }
+
+    #[test]
+    fn ticket_mode_roundtrip_and_shell_id_validation() {
+        let store = ShellTicketStore::new();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let p = admin_principal();
+
+        for mode in [
+            ShellTicketMode::Open,
+            ShellTicketMode::Reattach("s-12".to_string()),
+            ShellTicketMode::Shadow("s-999".to_string()),
+        ] {
+            let t = store
+                .issue("w1", &p, None, ip, 80, 24, false, mode.clone())
+                .unwrap();
+            let grant = store.redeem(&t, "w1").unwrap();
+            assert_eq!(grant.mode, mode);
+        }
+
+        assert!(is_valid_shell_id("s-1"));
+        assert!(is_valid_shell_id("s-1234567890"));
+        assert!(!is_valid_shell_id("s-"));
+        assert!(!is_valid_shell_id("123"));
+        assert!(!is_valid_shell_id("s-12a"));
+        assert!(!is_valid_shell_id(&format!("s-{}", "1".repeat(31))));
+        assert!(is_valid_shell_id(&format!("s-{}", "1".repeat(30))));
     }
 
     #[test]
@@ -264,7 +320,16 @@ mod tests {
         let p = admin_principal();
 
         let ticket = store
-            .issue("worker-a", &p, None, ip, 80, 24, false)
+            .issue(
+                "worker-a",
+                &p,
+                None,
+                ip,
+                80,
+                24,
+                false,
+                ShellTicketMode::Open,
+            )
             .unwrap();
         // Wrong worker -> rejected AND consumed.
         assert!(store.redeem(&ticket, "worker-b").is_none());
@@ -278,11 +343,15 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let p = admin_principal();
 
-        let t1 = store.issue("w1", &p, None, ip, 80, 24, true).unwrap();
-        let t2 = store.issue("w2", &p, None, ip, 80, 24, true).unwrap();
+        let t1 = store
+            .issue("w1", &p, None, ip, 80, 24, true, ShellTicketMode::Open)
+            .unwrap();
+        let t2 = store
+            .issue("w2", &p, None, ip, 80, 24, true, ShellTicketMode::Open)
+            .unwrap();
         // Store is full while neither has expired.
         assert_eq!(
-            store.issue("w3", &p, None, ip, 80, 24, true),
+            store.issue("w3", &p, None, ip, 80, 24, true, ShellTicketMode::Open),
             Err(TicketIssueError::CapacityReached)
         );
 
@@ -290,7 +359,9 @@ mod tests {
         // Expired tickets cannot be redeemed.
         assert!(store.redeem(&t1, "w1").is_none());
         // Issuing after expiry evicts remaining expired entries and succeeds.
-        let t3 = store.issue("w3", &p, None, ip, 0, 5000, false).unwrap();
+        let t3 = store
+            .issue("w3", &p, None, ip, 0, 5000, false, ShellTicketMode::Open)
+            .unwrap();
         let grant = store.redeem(&t3, "w3").unwrap();
         assert_eq!(grant.cols, 1);
         assert_eq!(grant.rows, 1000);
