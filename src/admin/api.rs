@@ -122,6 +122,12 @@ struct ControlBody {
     action: ControlAction,
 }
 
+#[derive(Deserialize)]
+struct KillProcessBody {
+    kind: String,
+    id: String,
+}
+
 #[derive(Default, Deserialize)]
 struct RunRunbookBody {
     #[serde(default)]
@@ -603,6 +609,9 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["workers", id, "shell", "ticket"] if method == "POST" => {
             ("shell.ticket".to_string(), Some((*id).to_string()))
         }
+        ["workers", id, "processes", "kill"] if method == "POST" => {
+            ("worker.process.kill".to_string(), Some((*id).to_string()))
+        }
         ["recordings"] if method == "GET" => ("recording.list".to_string(), None),
         ["recordings", id] if method == "GET" => {
             ("recording.download".to_string(), Some((*id).to_string()))
@@ -698,6 +707,14 @@ fn record_admin_audit(
             }
         }
     }
+    if action == "worker.process.kill" {
+        if let Some(kind) = body.get("kind").and_then(Value::as_str) {
+            detail.insert("kind".to_string(), Value::String(truncate_detail(kind)));
+        }
+        if let Some(id) = body.get("id").and_then(Value::as_str) {
+            detail.insert("id".to_string(), Value::String(truncate_detail(id)));
+        }
+    }
     if action == "runbook.run"
         && let Some(params_obj) = body.get("params").and_then(Value::as_object)
     {
@@ -720,6 +737,7 @@ fn record_admin_audit(
             "exec_id",
             "bulk_id",
             "rejected",
+            "killed",
         ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());
@@ -1170,6 +1188,70 @@ async fn dispatch_authenticated(
                 );
             }
             match app.core.worker_control(id, body.action).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/logs") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/logs") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let since = match query_param(req.query.as_deref(), "since").filter(|s| !s.is_empty()) {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return HttpResponse::error_json(400, "invalid `since` query parameter");
+                    }
+                },
+                None => None,
+            };
+            let limit = match query_param(req.query.as_deref(), "limit").filter(|s| !s.is_empty()) {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) => Some(v.min(1000)),
+                    Err(_) => {
+                        return HttpResponse::error_json(400, "invalid `limit` query parameter");
+                    }
+                },
+                None => None,
+            };
+            match app.core.worker_logs(id, since, limit).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/processes") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/processes") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.worker_processes(id).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/processes/kill") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/processes/kill") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: KillProcessBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            if !matches!(body.kind.as_str(), "prompt" | "exec" | "shell") {
+                return HttpResponse::error_json(
+                    400,
+                    "invalid process kind (expected prompt|exec|shell)",
+                );
+            }
+            if body.id.trim().is_empty() {
+                return HttpResponse::error_json(400, "process id must be non-empty");
+            }
+            if body.kind == "shell" && identity.principal.level < AdminLevel::Admin {
+                return HttpResponse::error_json(
+                    403,
+                    "insufficient role: killing a shell requires admin",
+                );
+            }
+            match app.core.worker_kill_process(id, &body.kind, &body.id).await {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }

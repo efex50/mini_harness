@@ -22,6 +22,10 @@ import type {
   TasksQueryParams,
   TasksResponse,
   WorkerApproveResponse,
+  WorkerKillProcessRequest,
+  WorkerKillProcessResponse,
+  WorkerLogsResponse,
+  WorkerProcessesResponse,
   WorkerRejectResponse,
   WorkerShellTicketRequest,
   WorkerShellTicketResponse,
@@ -320,6 +324,35 @@ export async function requestWorkerShellTicket(
   return apiPost<WorkerShellTicketResponse>(
     `/api/workers/${encodeURIComponent(id)}/shell/ticket`,
     payload
+  );
+}
+
+export async function fetchWorkerProcesses(id: string): Promise<WorkerProcessesResponse> {
+  return apiGet<WorkerProcessesResponse>(`/api/workers/${encodeURIComponent(id)}/processes`);
+}
+
+export async function killWorkerProcess(
+  id: string,
+  payload: WorkerKillProcessRequest
+): Promise<WorkerKillProcessResponse> {
+  return apiPost<WorkerKillProcessResponse>(
+    `/api/workers/${encodeURIComponent(id)}/processes/kill`,
+    payload
+  );
+}
+
+export async function fetchWorkerLogs(
+  id: string,
+  params: { since?: number; limit?: number } = {}
+): Promise<WorkerLogsResponse> {
+  const qs = new URLSearchParams();
+  if (params.since !== undefined) qs.set('since', String(params.since));
+  if (params.limit !== undefined) qs.set('limit', String(params.limit));
+  const suffix = qs.toString();
+  return apiGet<WorkerLogsResponse>(
+    suffix
+      ? `/api/workers/${encodeURIComponent(id)}/logs?${suffix}`
+      : `/api/workers/${encodeURIComponent(id)}/logs`
   );
 }
 

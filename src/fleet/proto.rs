@@ -88,6 +88,9 @@ pub struct WorkerCaps {
     /// Worker supports interactive PTY shells (`shell/open`, `shell/input`, ...).
     #[serde(default)]
     pub shell_pty: bool,
+    /// Worker supports process/log introspection (`worker/logs`, `worker/processes`, `worker/kill`).
+    #[serde(default)]
+    pub introspect: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +325,41 @@ pub struct ShellResizeParams {
 pub struct ShellAckParams {
     pub shell_id: String,
     pub bytes: u64,
+}
+
+/// One log line stored in a worker's in-memory ring buffer (`worker/logs`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LogLine {
+    pub ts_ms: u64,
+    pub level: String,
+    pub msg: String,
+}
+
+/// One active task/exec/shell entry returned by `worker/processes`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerProcess {
+    pub kind: String,
+    pub id: String,
+    pub started_ms: u64,
+    #[serde(default)]
+    pub pid: Option<i64>,
+    pub summary: String,
+}
+
+/// Server -> worker `worker/logs`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerLogsParams {
+    #[serde(default)]
+    pub since_ts_ms: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Server -> worker `worker/kill`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerKillParams {
+    pub kind: String,
+    pub id: String,
 }
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1035,6 +1073,6 @@ mod tests {
             "tools": [], "prompt": true, "max_tasks": 1, "max_inflight": 1
         }))
         .unwrap();
-        assert!(!caps.exec_stream && !caps.control && !caps.shell_pty);
+        assert!(!caps.exec_stream && !caps.control && !caps.shell_pty && !caps.introspect);
     }
 }

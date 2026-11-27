@@ -755,6 +755,88 @@ impl AdminCore {
         }
     }
 
+    async fn worker_introspect_rpc(
+        &self,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, (u16, String)> {
+        let handle = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| (404, format!("worker `{id}` is not online")))?;
+        if !handle.info.caps.introspect {
+            return Err((
+                409,
+                "worker does not support process/log introspection (old worker version)"
+                    .to_string(),
+            ));
+        }
+        let res = tokio::time::timeout(Duration::from_secs(10), handle.rpc.request(method, params))
+            .await
+            .map_err(|_| (504, "worker did not answer in time".to_string()))?;
+        match res {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let status = if is_denied_message(&msg) || msg.contains("disabled") {
+                    403
+                } else if msg.contains("RPC error -32602:") {
+                    400
+                } else {
+                    502
+                };
+                Err((status, msg))
+            }
+        }
+    }
+
+    /// Queries a live worker's log ring buffer (`worker/logs`) with a 10 s timeout.
+    pub async fn worker_logs(
+        &self,
+        id: &str,
+        since_ts_ms: Option<u64>,
+        limit: Option<usize>,
+    ) -> std::result::Result<Value, (u16, String)> {
+        self.worker_introspect_rpc(
+            id,
+            "worker/logs",
+            json!({
+                "since_ts_ms": since_ts_ms,
+                "limit": limit,
+            }),
+        )
+        .await
+    }
+
+    /// Lists active tasks, streamed execs, and shells on a live worker (`worker/processes`).
+    pub async fn worker_processes(&self, id: &str) -> std::result::Result<Value, (u16, String)> {
+        self.worker_introspect_rpc(id, "worker/processes", json!({}))
+            .await
+    }
+
+    /// Kills/cancels an active prompt task, exec, or shell on a live worker (`worker/kill`).
+    pub async fn worker_kill_process(
+        &self,
+        id: &str,
+        kind: &str,
+        proc_id: &str,
+    ) -> std::result::Result<Value, (u16, String)> {
+        self.worker_introspect_rpc(
+            id,
+            "worker/kill",
+            json!({
+                "kind": kind,
+                "id": proc_id,
+            }),
+        )
+        .await
+    }
+
     /// Subscribes to real-time connection and token lifecycle events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<ConnEvent> {
         self.registry.subscribe()
@@ -803,6 +885,7 @@ fn build_inventory_view(
         control: false,
         prompt: false,
         shell_pty: false,
+        introspect: false,
         permission: None,
         cwd: None,
         token_name: None,
@@ -828,6 +911,7 @@ fn build_inventory_view(
         view.control = w.info.caps.control;
         view.prompt = w.info.caps.prompt;
         view.shell_pty = w.info.caps.shell_pty;
+        view.introspect = w.info.caps.introspect;
         view.permission = Some(w.info.permission.clone());
         view.cwd = Some(w.info.cwd.clone());
         view.token_name = Some(w.token_name.clone());
@@ -3558,6 +3642,7 @@ mod tests {
                 control: false,
                 exec_stream: false,
                 shell_pty: false,
+                introspect: false,
             },
         }
     }

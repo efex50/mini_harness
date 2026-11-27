@@ -346,6 +346,7 @@ export interface WorkerInventoryView {
   token_name: string | null;
   allow_outside_workspace?: boolean;
   shell_pty?: boolean;
+  introspect?: boolean;
   health?: WorkerHealth | null;
   health_level?: WorkerHealthLevel | null;
   health_age_secs?: number | null;
@@ -409,6 +410,39 @@ export type WorkerShellServerMessage =
       type: 'error';
       error: string;
     };
+
+export type WorkerProcessKind = 'prompt' | 'exec' | 'shell' | string;
+
+export interface WorkerProcess {
+  kind: WorkerProcessKind;
+  id: string;
+  started_ms: number;
+  pid: number | null;
+  summary: string;
+}
+
+export interface WorkerProcessesResponse {
+  processes: WorkerProcess[];
+}
+
+export interface WorkerKillProcessRequest {
+  kind: WorkerProcessKind;
+  id: string;
+}
+
+export interface WorkerKillProcessResponse {
+  killed: boolean;
+}
+
+export interface WorkerLogLine {
+  ts_ms: number;
+  level: string;
+  msg: string;
+}
+
+export interface WorkerLogsResponse {
+  lines: WorkerLogLine[];
+}
 
 export type WorkerExecStreamKind = 'stdout' | 'stderr';
 

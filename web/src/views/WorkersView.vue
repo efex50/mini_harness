@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import EnrollWorkerModal from '@/components/EnrollWorkerModal.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import WorkerConsoleDrawer from '@/components/WorkerConsoleDrawer.vue';
+import WorkerProcessLogDrawer from '@/components/WorkerProcessLogDrawer.vue';
 import WorkerShellDrawer from '@/components/WorkerShellDrawer.vue';
 import { formatDuration, formatRelativeTime, formatTimestamp } from '@/lib/format';
 import { evaluateWorkerHealth, type EvaluatedWorkerHealth } from '@/lib/workerHealth';
@@ -27,6 +28,7 @@ const editRemoved = ref('');
 const editNotes = ref('');
 const enrollModalOpen = ref(false);
 const shellWorkerId = ref<string | null>(null);
+const processesWorkerId = ref<string | null>(null);
 
 onMounted(() => {
   void fleet.refreshWorkers();
@@ -39,6 +41,7 @@ onBeforeUnmount(() => {
   if (ticker !== null) window.clearInterval(ticker);
   consoleStore.close();
   closeShell();
+  closeProcesses();
 });
 
 const activeConsoleWorker = computed(() =>
@@ -53,19 +56,39 @@ const activeShellWorker = computed(() =>
     : null
 );
 
+const activeProcessesWorker = computed(() =>
+  processesWorkerId.value
+    ? fleet.workers.find((w) => w.id === processesWorkerId.value) ?? null
+    : null
+);
+
 function openConsole(w: WorkerInventoryView): void {
   if (!w.online || !session.canOperate) return;
+  closeShell();
+  closeProcesses();
   consoleStore.open(w.id);
 }
 
 function openShell(w: WorkerInventoryView): void {
   if (!w.online || w.shell_pty !== true || !session.isAdmin) return;
   consoleStore.close();
+  closeProcesses();
   shellWorkerId.value = w.id;
 }
 
 function closeShell(): void {
   shellWorkerId.value = null;
+}
+
+function openProcesses(w: WorkerInventoryView): void {
+  if (!w.online || w.introspect !== true || !session.canOperate) return;
+  consoleStore.close();
+  closeShell();
+  processesWorkerId.value = w.id;
+}
+
+function closeProcesses(): void {
+  processesWorkerId.value = null;
 }
 
 const pendingWorkers = computed(() =>
@@ -479,6 +502,15 @@ async function reject(w: WorkerInventoryView): Promise<void> {
                       Shell
                     </button>
                     <button
+                      v-if="w.online && w.introspect === true && session.canOperate"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      :data-testid="`worker-processes-${w.id}`"
+                      @click="openProcesses(w)"
+                    >
+                      Processes &amp; logs
+                    </button>
+                    <button
                       v-if="session.canOperate"
                       type="button"
                       class="btn btn-secondary btn-xs"
@@ -579,6 +611,14 @@ async function reject(w: WorkerInventoryView): Promise<void> {
       :worker-id="shellWorkerId"
       :worker="activeShellWorker"
       @close="closeShell()"
+    />
+
+    <WorkerProcessLogDrawer
+      v-if="processesWorkerId"
+      :key="processesWorkerId"
+      :worker-id="processesWorkerId"
+      :worker="activeProcessesWorker"
+      @close="closeProcesses()"
     />
 
     <EnrollWorkerModal

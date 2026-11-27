@@ -3230,3 +3230,67 @@ pre,
     align-items: flex-start;
   }
 }
+
+/* Worker Process & Log Drawer */
+.process-log-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.proc-summary-cell {
+  max-width: 240px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.worker-log-list {
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.worker-log-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 8px;
+  align-items: baseline;
+  overflow-wrap: anywhere;
+}
+
+.worker-log-ts {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.worker-log-lvl {
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.worker-log-msg {
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+
+.log-level-info {
+  color: var(--indigo-400);
+}
+
+.log-level-warn {
+  color: var(--amber-400);
+}
+
+.log-level-error {
+  color: var(--rose-400);
+}

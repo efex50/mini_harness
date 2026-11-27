@@ -217,6 +217,20 @@ async fn connect_worker_with_shell(
     BufReader<tokio::net::tcp::OwnedReadHalf>,
     tokio::net::tcp::OwnedWriteHalf,
 ) {
+    connect_worker_with_caps(fleet_addr, id, token, shell_pty, false).await
+}
+
+async fn connect_worker_with_caps(
+    fleet_addr: SocketAddr,
+    id: &str,
+    token: &str,
+    shell_pty: bool,
+    introspect: bool,
+) -> (
+    Welcome,
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
     let stream = TcpStream::connect(fleet_addr).await.unwrap();
     let (r, mut w) = stream.into_split();
     let hello = WorkerHello {
@@ -241,6 +255,7 @@ async fn connect_worker_with_shell(
             control: false,
             exec_stream: false,
             shell_pty,
+            introspect,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();
@@ -3889,5 +3904,334 @@ async fn shell_recording_required_refuses_when_dir_unwritable() {
     }));
 
     worker_task.abort();
+    drop(h);
+}
+
+#[tokio::test]
+async fn worker_introspect_logs_processes_and_kill_rbac_and_audit() {
+    use std::sync::Mutex;
+
+    let h = spawn_harness().await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+    let viewer_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(
+            &json!({ "name": "viewer-intro", "role": "admin", "admin_level": "viewer" })
+                .to_string(),
+        ),
+    )
+    .await;
+    let viewer = format!("Bearer {}", viewer_tok.json()["secret"].as_str().unwrap());
+    let op_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(
+            &json!({ "name": "op-intro", "role": "admin", "admin_level": "operator" }).to_string(),
+        ),
+    )
+    .await;
+    let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
+
+    let wk_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+    )
+    .await;
+    let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
+
+    // w-intro advertises introspect=true; w-old advertises introspect=false.
+    let (w_intro, reader_intro, mut writer_intro) =
+        connect_worker_with_caps(h.fleet_addr, "w-intro", &wk_secret, true, true).await;
+    assert!(w_intro.ok);
+    let (w_old, reader_old, mut writer_old) =
+        connect_worker_with_caps(h.fleet_addr, "w-old", &wk_secret, false, false).await;
+    assert!(w_old.ok);
+
+    let kill_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let kill_calls_c = Arc::clone(&kill_calls);
+    let intro_task = tokio::spawn(async move {
+        let mut lines = reader_intro.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let method = msg.get("method").and_then(Value::as_str);
+            let id = msg.get("id").cloned();
+            let Some(id) = id else { continue };
+            let result = match method {
+                Some("ping") => json!({ "ok": true }),
+                Some("worker/logs") => {
+                    let since = msg.pointer("/params/since_ts_ms").and_then(Value::as_u64);
+                    let mut all = vec![
+                        json!({ "ts_ms": 100, "level": "info", "msg": "connected" }),
+                        json!({ "ts_ms": 200, "level": "warn", "msg": "slow ping" }),
+                    ];
+                    if let Some(s) = since {
+                        all.retain(|l| l["ts_ms"].as_u64().unwrap() > s);
+                    }
+                    json!({ "lines": all })
+                }
+                Some("worker/processes") => json!({
+                    "processes": [
+                        {
+                            "kind": "exec",
+                            "id": "e-1",
+                            "started_ms": 1000,
+                            "pid": null,
+                            "summary": "sleep 30"
+                        },
+                        {
+                            "kind": "shell",
+                            "id": "s-1",
+                            "started_ms": 2000,
+                            "pid": 4321,
+                            "summary": "bwrap"
+                        }
+                    ]
+                }),
+                Some("worker/kill") => {
+                    let kind = msg["params"]["kind"].as_str().unwrap_or("").to_string();
+                    let pid = msg["params"]["id"].as_str().unwrap_or("").to_string();
+                    kill_calls_c.lock().unwrap().push((kind, pid));
+                    json!({ "killed": true })
+                }
+                _ => continue,
+            };
+            let mut s = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            }))
+            .unwrap();
+            s.push('\n');
+            if writer_intro.write_all(s.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = writer_intro.flush().await;
+        }
+    });
+
+    let old_task = tokio::spawn(async move {
+        let mut lines = reader_old.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("ping")
+                && let Some(id) = msg.get("id").cloned()
+            {
+                let mut s = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "ok": true },
+                }))
+                .unwrap();
+                s.push('\n');
+                if writer_old.write_all(s.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = writer_old.flush().await;
+            }
+        }
+    });
+
+    poll_worker_status(h.admin_addr, &admin, "w-intro", "online")
+        .await
+        .unwrap();
+    poll_worker_status(h.admin_addr, &admin, "w-old", "online")
+        .await
+        .unwrap();
+
+    // Inventory exposes introspect accurately.
+    let inv = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(inv.status, 200);
+    let workers_arr = inv.json()["workers"].as_array().unwrap().clone();
+    assert_eq!(
+        workers_arr.iter().find(|w| w["id"] == "w-intro").unwrap()["introspect"],
+        true
+    );
+    assert_eq!(
+        workers_arr.iter().find(|w| w["id"] == "w-old").unwrap()["introspect"],
+        false
+    );
+
+    // Offline worker -> 404.
+    for (method, path, body) in [
+        ("GET", "/api/workers/w-offline/logs", None),
+        ("GET", "/api/workers/w-offline/processes", None),
+        (
+            "POST",
+            "/api/workers/w-offline/processes/kill",
+            Some(r#"{"kind":"exec","id":"e-1"}"#),
+        ),
+    ] {
+        let r = send_http(
+            h.admin_addr,
+            method,
+            path,
+            &[("Authorization", &admin)],
+            body,
+        )
+        .await;
+        assert_eq!(r.status, 404, "{method} {path}: {}", r.body);
+    }
+
+    // Old worker lacking caps.introspect -> 409.
+    for (method, path, body) in [
+        ("GET", "/api/workers/w-old/logs", None),
+        ("GET", "/api/workers/w-old/processes", None),
+        (
+            "POST",
+            "/api/workers/w-old/processes/kill",
+            Some(r#"{"kind":"exec","id":"e-1"}"#),
+        ),
+    ] {
+        let r = send_http(
+            h.admin_addr,
+            method,
+            path,
+            &[("Authorization", &admin)],
+            body,
+        )
+        .await;
+        assert_eq!(r.status, 409, "{method} {path}: {}", r.body);
+    }
+
+    // Viewer -> 403 for all three endpoints.
+    for (method, path, body) in [
+        ("GET", "/api/workers/w-intro/logs", None),
+        ("GET", "/api/workers/w-intro/processes", None),
+        (
+            "POST",
+            "/api/workers/w-intro/processes/kill",
+            Some(r#"{"kind":"exec","id":"e-1"}"#),
+        ),
+    ] {
+        let r = send_http(
+            h.admin_addr,
+            method,
+            path,
+            &[("Authorization", &viewer)],
+            body,
+        )
+        .await;
+        assert_eq!(r.status, 403, "{method} {path}: {}", r.body);
+    }
+
+    // Operator can read logs (with since/limit), list processes, and kill exec.
+    let logs = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-intro/logs?since=100&limit=50",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(logs.status, 200, "{}", logs.body);
+    let lines = logs.json()["lines"].as_array().unwrap().clone();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["msg"], "slow ping");
+
+    let procs = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-intro/processes",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(procs.status, 200, "{}", procs.body);
+    assert_eq!(procs.json()["processes"].as_array().unwrap().len(), 2);
+
+    let op_kill_exec = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-intro/processes/kill",
+        &[("Authorization", &operator)],
+        Some(r#"{"kind":"exec","id":"e-1"}"#),
+    )
+    .await;
+    assert_eq!(op_kill_exec.status, 200, "{}", op_kill_exec.body);
+    assert_eq!(op_kill_exec.json()["killed"], true);
+
+    // Operator killing a shell -> 403 (worker never called).
+    let op_kill_shell = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-intro/processes/kill",
+        &[("Authorization", &operator)],
+        Some(r#"{"kind":"shell","id":"s-1"}"#),
+    )
+    .await;
+    assert_eq!(op_kill_shell.status, 403, "{}", op_kill_shell.body);
+
+    // Admin killing a shell -> 200.
+    let admin_kill_shell = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-intro/processes/kill",
+        &[("Authorization", &admin)],
+        Some(r#"{"kind":"shell","id":"s-1"}"#),
+    )
+    .await;
+    assert_eq!(admin_kill_shell.status, 200, "{}", admin_kill_shell.body);
+    assert_eq!(admin_kill_shell.json()["killed"], true);
+
+    assert_eq!(
+        *kill_calls.lock().unwrap(),
+        vec![
+            ("exec".to_string(), "e-1".to_string()),
+            ("shell".to_string(), "s-1".to_string()),
+        ]
+    );
+
+    // Audit recorded worker.process.kill with kind and id.
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=worker.process.kill&limit=20",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, 200);
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    assert!(recs.iter().any(|r| {
+        r["action"] == "worker.process.kill"
+            && r["target"] == "w-intro"
+            && r["outcome"] == "ok"
+            && r["detail"]["kind"] == "exec"
+            && r["detail"]["id"] == "e-1"
+            && r["detail"]["killed"] == true
+    }));
+    assert!(recs.iter().any(|r| {
+        r["action"] == "worker.process.kill"
+            && r["target"] == "w-intro"
+            && r["outcome"] == "denied"
+            && r["detail"]["kind"] == "shell"
+            && r["detail"]["id"] == "s-1"
+    }));
+    assert!(recs.iter().any(|r| {
+        r["action"] == "worker.process.kill"
+            && r["target"] == "w-intro"
+            && r["outcome"] == "ok"
+            && r["detail"]["kind"] == "shell"
+            && r["detail"]["id"] == "s-1"
+            && r["detail"]["killed"] == true
+    }));
+
+    intro_task.abort();
+    old_task.abort();
     drop(h);
 }

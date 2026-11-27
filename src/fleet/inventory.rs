@@ -479,6 +479,8 @@ pub struct WorkerInventoryView {
     pub prompt: bool,
     #[serde(default)]
     pub shell_pty: bool,
+    #[serde(default)]
+    pub introspect: bool,
     pub permission: Option<String>,
     pub cwd: Option<String>,
     pub token_name: Option<String>,

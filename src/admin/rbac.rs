@@ -35,17 +35,17 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         // restart are additionally gated to admin in the handler (action is in the body).
         // Forgetting a worker is admin.
         ("PATCH", ["workers", _]) => AdminLevel::Operator,
-        ("GET" | "HEAD" | "OPTIONS", ["workers", _, "stream"] | ["tasks", _, "output"])
-            if path.starts_with("/api/") =>
-        {
-            AdminLevel::Operator
-        }
+        (
+            "GET" | "HEAD" | "OPTIONS",
+            ["workers", _, "stream" | "logs" | "processes"] | ["tasks", _, "output"],
+        ) if path.starts_with("/api/") => AdminLevel::Operator,
         ("GET" | "HEAD" | "OPTIONS", ["exec"] | ["exec", _] | ["exec", _, "stream"])
             if path.starts_with("/api/") =>
         {
             AdminLevel::Operator
         }
         ("POST", ["workers", _, "control" | "prompt" | "exec" | "cancel"]) => AdminLevel::Operator,
+        ("POST", ["workers", _, "processes", "kill"]) => AdminLevel::Operator,
         ("POST", ["exec"] | ["exec", _, "cancel"]) => AdminLevel::Operator,
         ("POST", ["tasks", _, "rerun"]) => AdminLevel::Operator,
         ("POST", ["runbooks", _, "run"]) => AdminLevel::Operator,
@@ -90,6 +90,12 @@ mod tests {
             ("POST", "/api/connections/7/disconnect", Operator),
             ("GET", "/api/workers", Viewer),
             ("GET", "/api/workers/w1/stream", Operator),
+            ("GET", "/api/workers/w1/logs", Operator),
+            ("GET", "/api/workers/w1/processes", Operator),
+            ("POST", "/api/workers/w1/processes/kill", Operator),
+            ("POST", "/api/workers/w1/logs", Admin),
+            ("POST", "/api/workers/w1/processes", Admin),
+            ("GET", "/api/workers/w1/processes/kill", Admin),
             ("PATCH", "/api/workers/w1", Operator),
             ("POST", "/api/workers/w1/control", Operator),
             ("POST", "/api/workers/w1/prompt", Operator),
