@@ -32,6 +32,32 @@ Sırlar hash'li ve log'a yazılmaz; admin paneli varsayılan loopback; loopback 
 
 ---
 
+## Uzak Masaüstü & Şirket İçi PC Yönetimi (RMM yönü, 2026-11-28)
+
+Hedef: fleet'in şirket laptop/masaüstüleri için uzaktan yönetim aracı (RMM) olarak da kullanılabilmesi. Temel ilke: kullanılabilir varsayılanlar (bkz. U1 profilleri), çalışanın ekranına erişimde şeffaflık.
+
+### Uzak erişim
+- [ ] **R1 — `fleet forward` (TCP port yönlendirme).** `mini_harness fleet forward <worker> <uzak_port> [--local <port>]` → fleet bağlantısı içinden tünel; RDP (3389), VNC (5900), SSH, worker'daki web arayüzleri. Worker'da `--allow-port-forward <port listesi>` (profil ile varsayılan), her tünel audit'li, panelden listele/kapat. Panelde worker sayfasında "Port aç" düğmesi + hazır bağlantı komutu.
+- [ ] **R2 — Panelde tarayıcı içi VNC (noVNC).** VNC'yi WebSocket üzerinden R1 tüneline bağla; shell gibi ticket'lı, kayıt opsiyonel.
+- [ ] **R3 — Tarayıcı içi RDP (opsiyonel, ağır).** Guacamole `guacd` benzeri ara katman ya da harici guacd entegrasyonu.
+- [ ] **R4 — Kullanıcı oturumuna ekran erişimi + onay.** Worker servis olarak çalışırken aktif masaüstü oturumuna bağlanma (Windows: oturum yardımcısı süreç; Linux: X11/Wayland). Profile bağlı: çalışana "IT destek bağlanmak istiyor — izin ver/reddet" penceresi, bağlıyken ekranda görünür gösterge, oturum sonunda bildirim. Gözetimsiz erişim yalnızca açıkça etkinleştirilmiş cihazlarda.
+
+### Platform
+- [ ] **R5 — Windows worker.** Derleme + test; Windows servisi olarak kurulum (U4'ün Windows karşılığı), PowerShell exec, Windows yolları/izinleri için workspace guard, sandbox yerine kısıtlı kullanıcı.
+- [ ] **R6 — macOS worker.** launchd kurulumu; ekran erişimi için Screen Recording/Accessibility izin akışı.
+
+### Yönetim özellikleri
+- [ ] **R7 — Envanter.** Donanım (CPU/RAM/disk/seri no), işletim sistemi sürümü, kurulu yazılımlar, son açılış, oturum açan kullanıcı; panelde filtrelenebilir tablo + dışa aktarma.
+- [ ] **R8 — Yazılım dağıtımı / betik kütüphanesi.** Runbook'ların (F-serisi) üzerine: paket kur/kaldır (winget/apt/brew), zamanlanmış görevler, offline cihaza kuyruk (bağlanınca çalışsın).
+- [ ] **R9 — Güncelleme durumu.** OS güncelleme eksikleri, worker'ın kendini güncellemesi (imzalı binary).
+- [ ] **R10 — Gruplar ve yetki devri.** Departman/lokasyon grupları (tag üzerine), ekip başına kısıtlı panel rolü (ör. destek ekibi sadece kendi grubuna ekran erişimi).
+- [ ] **R11 — Şirket kimliği (SSO).** Panel girişi için OIDC/Azure AD/Google Workspace; çalışan cihazı ↔ kullanıcı eşleşmesi.
+
+### Hukuki / şeffaflık (KVKK)
+- [ ] **R12 — Çalışan bilgilendirmesi.** Ekran erişimi ve kayıt için aydınlatma metni gösterimi, erişim/oturum kayıtlarının saklama süresi ayarı, çalışanın kendi cihazına yapılan erişimleri görebileceği yerel log. Varsayılan: ekran erişimi onaylı, kayıt kapalı.
+
+---
+
 ## TUI & REPL: `/model` ve `/reason` Birleştirme / Kaldırma
 
 - TUI ve REPL tarafında `/model` ve `/reason` komutları birleştirilecek **veya** TUI'deki `Ctrl+P` model + reasoning seçicisi (sağ/sol yön tuşlarıyla reasoning seçimi) tek standart akış haline getirilip `/model` ve `/reason` komutları kaldırılacak.
