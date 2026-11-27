@@ -36,8 +36,9 @@ use crate::fleet::ctl::{
 use crate::history::{HistoryEntry, HistoryStore};
 pub use crate::session::*;
 use crate::settings::{
-    HarnessSettings, default_settings_path, format_advisor_model_setting,
-    format_compact_model_setting, load_settings, parse_model_spec, save_settings,
+    DEFAULT_COMPACT_TIMEOUT_SECS, HarnessSettings, default_settings_path,
+    format_advisor_model_setting, format_compact_model_setting, load_settings, parse_model_spec,
+    save_settings,
 };
 use crate::tools::WorkspaceGuard;
 use crate::tools::ls::{LsArgs, run_ls};
@@ -738,6 +739,13 @@ impl TuiApp {
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if let Some(sess) = session {
+            spans.push(Span::raw(" | "));
+            spans.push(Span::styled(
+                sess.usage_stats().status_fragment(),
+                Style::default().fg(Color::DarkGray),
             ));
         }
         if self.busy {
@@ -1703,16 +1711,20 @@ fn spawn_set_model_and_reasoning(
         );
     }
     tokio::spawn(async move {
+        let has_turns = s.has_prior_turns();
         let cur_model = {
             let models_lock = s.models();
             let guard = models_lock.read().await;
             guard.current_model.clone()
         };
         let mut changed = false;
+        let mut model_changed = false;
+        let mut reasoning_changed = false;
 
         if let Some(model_id) = target_model.as_deref()
             && cur_model.as_deref() != Some(model_id)
         {
+            let is_model_change = setting_value_changed(cur_model.as_deref(), model_id);
             match s.set_model(model_id).await {
                 Ok(active) => {
                     let shown = if active.is_empty() {
@@ -1725,6 +1737,7 @@ fn spawn_set_model_and_reasoning(
                         format!("[model] switched to {shown}"),
                     ));
                     changed = true;
+                    model_changed = is_model_change;
                 }
                 Err(err) => {
                     let _ = tx.send((TranscriptKind::Error, format!("[model] {err}")));
@@ -1753,6 +1766,7 @@ fn spawn_set_model_and_reasoning(
                         .to_string(),
                 ));
             } else {
+                let is_reasoning_change = setting_value_changed(cur_reasoning.as_deref(), lvl);
                 match s.set_reasoning(lvl).await {
                     Ok(resolved) => {
                         let shown = if resolved.is_empty() {
@@ -1765,14 +1779,22 @@ fn spawn_set_model_and_reasoning(
                             format!("[reasoning] set to {shown}"),
                         ));
                         changed = true;
+                        reasoning_changed = is_reasoning_change;
                     }
                     Err(err) => {
                         let _ =
                             tx.send((TranscriptKind::Error, format!("[reasoning] failed: {err}")));
+                        if let Some(notice) = cache_change_notice(has_turns, model_changed, false) {
+                            let _ = tx.send((TranscriptKind::System, notice.to_string()));
+                        }
                         return;
                     }
                 }
             }
+        }
+
+        if let Some(notice) = cache_change_notice(has_turns, model_changed, reasoning_changed) {
+            let _ = tx.send((TranscriptKind::System, notice.to_string()));
         }
 
         if !changed {
@@ -1804,6 +1826,13 @@ fn spawn_set_model(
         format!("[model] switching to {target_id}..."),
     );
     tokio::spawn(async move {
+        let cur_model = {
+            let models_lock = s.models();
+            let guard = models_lock.read().await;
+            guard.current_model.clone()
+        };
+        let model_changed = setting_value_changed(cur_model.as_deref(), &target_id);
+        let has_turns = s.has_prior_turns();
         match s.set_model(&target_id).await {
             Ok(active) => {
                 let shown = if active.is_empty() { target_id } else { active };
@@ -1811,6 +1840,9 @@ fn spawn_set_model(
                     TranscriptKind::System,
                     format!("[model] switched to {shown}"),
                 ));
+                if let Some(notice) = cache_change_notice(has_turns, model_changed, false) {
+                    let _ = tx.send((TranscriptKind::System, notice.to_string()));
+                }
             }
             Err(err) => {
                 let _ = tx.send((TranscriptKind::Error, format!("[model] {err}")));
@@ -1828,6 +1860,13 @@ fn spawn_set_reasoning(
     let s = Arc::clone(session);
     let tx = local_tx.clone();
     tokio::spawn(async move {
+        let cur_reasoning = {
+            let models_lock = s.models();
+            let guard = models_lock.read().await;
+            guard.current_reasoning.clone()
+        };
+        let reasoning_changed = setting_value_changed(cur_reasoning.as_deref(), &target_level);
+        let has_turns = s.has_prior_turns();
         match s.set_reasoning(&target_level).await {
             Ok(resolved) => {
                 let shown = if resolved.is_empty() {
@@ -1839,6 +1878,9 @@ fn spawn_set_reasoning(
                     TranscriptKind::System,
                     format!("[reasoning] set to {shown}"),
                 ));
+                if let Some(notice) = cache_change_notice(has_turns, false, reasoning_changed) {
+                    let _ = tx.send((TranscriptKind::System, notice.to_string()));
+                }
             }
             Err(err) => {
                 let _ = tx.send((TranscriptKind::Error, format!("[reasoning] failed: {err}")));
@@ -2199,6 +2241,7 @@ async fn handle_slash_command(
                     "  /mode <auto-read|plan|ask|auto-all> Change permission mode live",
                     "  /session [new|list|<#|id>]    List, start new, or switch saved sessions",
                     "  /compact [focus...]           Summarize conversation into a fresh session",
+                    "                                (summarizer: settings compact_model/compact_backend/compact_reasoning, e.g. `/settings compact-model claude/haiku` for a cheap model; timeout: compact_timeout_secs, default 120)",
                     "  /settings [show|compact-model|compact-reasoning|reset] View/edit settings",
                     "  /thoughts                     Toggle thought output",
                     "  /history [limit]              List saved conversation sessions",
@@ -2206,6 +2249,7 @@ async fn handle_slash_command(
                     "  /pager                        View full transcript in $PAGER (less -R)",
                     "  /mouse                        Toggle mouse capture (wheel scroll vs drag-select)",
                     "  /status                       Show session & workspace status",
+                    "  /stats, /usage                Show token usage & prompt-cache hit rate",
                     "  /clear                        Clear transcript",
                     "  /exit, /quit                  Exit TUI",
                     "Keys: Enter send | Ctrl+P picker | Ctrl+O export | PgUp/PgDn/Ctrl+↑↓/Wheel scroll | End bottom | Ctrl+C cancel/quit",
@@ -2604,6 +2648,19 @@ async fn handle_slash_command(
                     if app.show_thoughts { "on" } else { "off" },
                 ),
             );
+        }
+        "/stats" | "/usage" => {
+            let Some(sess) = session else {
+                app.push_entry(TranscriptKind::System, "No active session.".to_string());
+                return;
+            };
+            let report = sess.usage_stats().report_lines();
+            let mut lines = Vec::with_capacity(1 + report.len());
+            lines.push("Token usage (this session):".to_string());
+            for line in report {
+                lines.push(format!("  {line}"));
+            }
+            app.push_entry(TranscriptKind::System, lines.join("\n"));
         }
         "/workers" | "/fleet" => match rest.to_ascii_lowercase().as_str() {
             "" => {
@@ -3010,6 +3067,7 @@ fn compute_slash_suggestions(
             ("/shell", "Run a local shell command"),
             ("/thoughts", "Toggle thought output"),
             ("/status", "Show session, model & workspace status"),
+            ("/stats", "Show token usage & prompt-cache hit rate"),
             ("/clear", "Clear transcript"),
             ("/help", "Show help"),
             ("/exit", "Exit TUI"),
@@ -4042,18 +4100,23 @@ fn handle_settings_command(app: &mut TuiApp, rest: &str) {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("<active reasoning> (default)");
+            let compact_timeout_secs = settings
+                .compact_timeout_secs
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("default ({DEFAULT_COMPACT_TIMEOUT_SECS})"));
             app.push_entry(
                 TranscriptKind::System,
                 [
                     "Settings:",
                     &format!(
-                        "  compact_model     = {}",
+                        "  compact_model        = {}",
                         format_compact_model_setting(&settings)
                     ),
-                    &format!("  compact_backend   = {compact_backend}"),
-                    &format!("  compact_reasoning = {compact_reasoning}"),
+                    &format!("  compact_backend      = {compact_backend}"),
+                    &format!("  compact_reasoning    = {compact_reasoning}"),
+                    &format!("  compact_timeout_secs = {compact_timeout_secs}"),
                     &format!(
-                        "  advisor_model     = {}",
+                        "  advisor_model        = {}",
                         format_advisor_model_setting(&settings)
                     ),
                     &crate::settings::format_subagent_settings(&settings)
@@ -4061,7 +4124,7 @@ fn handle_settings_command(app: &mut TuiApp, rest: &str) {
                         .map(|l| format!("  {l}"))
                         .collect::<Vec<_>>()
                         .join("\n"),
-                    &format!("  settings_file     = {}", path.display()),
+                    &format!("  settings_file        = {}", path.display()),
                     "Commands: /settings show | /settings compact-model <model|backend/model|default> | /settings compact-reasoning <level|default> | /settings advisor-model <model|backend/model|default> | /settings reset",
                 ]
                 .join("\n"),

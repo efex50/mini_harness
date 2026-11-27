@@ -9,7 +9,8 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::acp::types::{
-    PermissionOption, SessionModels, SessionUpdateEvent, is_harness_mcp_tool, parse_session_update,
+    PermissionOption, SessionModels, SessionUpdateEvent, UsageStats, is_harness_mcp_tool,
+    parse_session_update, parse_usage_update,
 };
 use crate::config::PermissionMode;
 use crate::fleet::proto::AdvisorPolicy;
@@ -69,6 +70,16 @@ pub enum HarnessEvent {
 /// Error text returned to the agent when plan mode refuses a modifying/executing action.
 pub const PLAN_MODE_DENIAL: &str = "Plan mode: modifications and command execution are disabled. Finish the plan and ask the user to switch modes (/mode auto-read|ask|auto-all) to execute it.";
 
+const STRICT_BLOCKED_CLIENT_METHODS: &[&str] = &[
+    "fs/read_text_file",
+    "fs/write_text_file",
+    "terminal/create",
+    "terminal/output",
+    "terminal/wait_for_exit",
+    "terminal/kill",
+    "terminal/release",
+];
+
 pub struct CallbackHandler {
     guard: WorkspaceGuard,
     terminals: Arc<TerminalManager>,
@@ -84,6 +95,7 @@ pub struct CallbackHandler {
     remote_target: Option<RemoteSubagentTarget>,
     advisor_runtime: Option<Arc<AdvisorRuntime>>,
     suppress_replay: Arc<AtomicBool>,
+    usage: Option<Arc<std::sync::Mutex<UsageStats>>>,
 }
 
 impl CallbackHandler {
@@ -115,7 +127,13 @@ impl CallbackHandler {
             remote_target: None,
             advisor_runtime: None,
             suppress_replay: Arc::new(AtomicBool::new(false)),
+            usage: None,
         }
+    }
+
+    pub fn with_usage_stats(mut self, usage: Arc<std::sync::Mutex<UsageStats>>) -> Self {
+        self.usage = Some(usage);
+        self
     }
 
     pub fn with_remote_target(mut self, target: Option<RemoteSubagentTarget>) -> Self {
@@ -144,6 +162,15 @@ impl CallbackHandler {
 
     async fn handle_notification(&self, notif: IncomingNotification) {
         if notif.method != "session/update" {
+            return;
+        }
+        if let Some(u) = parse_usage_update(&notif.params) {
+            if let Some(ref stats) = self.usage {
+                stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_usage_update(u.used, u.size, u.cost_usd);
+            }
             return;
         }
         match parse_session_update(&notif.params) {
@@ -230,19 +257,45 @@ impl CallbackHandler {
         }
     }
 
-    async fn handle_request(&self, req: IncomingRequest) {
-        let result = match req.method.as_str() {
-            "session/request_permission" => self.handle_request_permission(&req.params).await,
-            "fs/read_text_file" => self.handle_fs_read(&req.params).await,
-            "fs/write_text_file" => self.handle_fs_write(&req.params).await,
-            "terminal/create" => self.handle_terminal_create(&req.params).await,
-            "terminal/output" => self.handle_terminal_output(&req.params).await,
-            "terminal/wait_for_exit" => self.handle_terminal_wait(&req.params).await,
-            "terminal/kill" => self.handle_terminal_kill(&req.params).await,
-            "terminal/release" => self.handle_terminal_release(&req.params).await,
-            "harness/tool_call" => self.handle_harness_tool_call(&req.params).await,
+    fn strict_block_client_method(&self, method: &str) -> Option<(i64, String)> {
+        if !self.allow_agent_tools && STRICT_BLOCKED_CLIENT_METHODS.contains(&method) {
+            self.emit(HarnessEvent::BlockedBuiltinTool {
+                title: method.to_string(),
+            });
+            return Some((
+                -32000,
+                format!(
+                    "{method} is disabled: built-in agent tools are blocked in strict mode (allow_agent_tools=false); use the mini-harness MCP tools (read/edit/shell/...) instead"
+                ),
+            ));
+        }
+        None
+    }
+
+    async fn dispatch_client_request(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, (i64, String)> {
+        if let Some(err) = self.strict_block_client_method(method) {
+            return Err(err);
+        }
+        match method {
+            "session/request_permission" => self.handle_request_permission(params).await,
+            "fs/read_text_file" => self.handle_fs_read(params).await,
+            "fs/write_text_file" => self.handle_fs_write(params).await,
+            "terminal/create" => self.handle_terminal_create(params).await,
+            "terminal/output" => self.handle_terminal_output(params).await,
+            "terminal/wait_for_exit" => self.handle_terminal_wait(params).await,
+            "terminal/kill" => self.handle_terminal_kill(params).await,
+            "terminal/release" => self.handle_terminal_release(params).await,
+            "harness/tool_call" => self.handle_harness_tool_call(params).await,
             other => Err((-32601, format!("method not found: {other}"))),
-        };
+        }
+    }
+
+    async fn handle_request(&self, req: IncomingRequest) {
+        let result = self.dispatch_client_request(&req.method, &req.params).await;
 
         match result {
             Ok(val) => {
@@ -1272,5 +1325,146 @@ mod tests {
         ));
         assert!(!is_fleet_call_read_only(&json!({ "action": "exec" })));
         assert!(!is_fleet_call_read_only(&json!({ "action": "prompt" })));
+    }
+
+    fn test_handler_with_tools(
+        dir: &std::path::Path,
+        allow_agent_tools: bool,
+    ) -> (CallbackHandler, mpsc::UnboundedReceiver<HarnessEvent>) {
+        let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::AutoAll)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            allow_agent_tools,
+            tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        );
+        (handler, rx)
+    }
+
+    #[tokio::test]
+    async fn strict_mode_blocks_fs_and_terminal_client_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.txt");
+        std::fs::write(&file_path, "secret content\n").unwrap();
+        let (handler, mut rx) = test_handler_with_tools(dir.path(), false);
+
+        let err = handler
+            .dispatch_client_request(
+                "fs/read_text_file",
+                &json!({ "path": file_path.to_string_lossy() }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, -32000);
+        assert!(err.1.contains("strict mode"), "unexpected error: {}", err.1);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            HarnessEvent::BlockedBuiltinTool { ref title } if title == "fs/read_text_file"
+        ));
+
+        let err = handler
+            .dispatch_client_request(
+                "terminal/create",
+                &json!({ "command": "echo", "args": ["hi"] }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, -32000);
+        assert!(err.1.contains("strict mode"), "unexpected error: {}", err.1);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            HarnessEvent::BlockedBuiltinTool { ref title } if title == "terminal/create"
+        ));
+
+        for method in [
+            "fs/write_text_file",
+            "terminal/output",
+            "terminal/wait_for_exit",
+            "terminal/kill",
+            "terminal/release",
+        ] {
+            let err = handler
+                .dispatch_client_request(method, &json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, -32000);
+            assert!(err.1.contains("strict mode"), "unexpected error: {}", err.1);
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                HarnessEvent::BlockedBuiltinTool { ref title } if title == method
+            ));
+        }
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn permissive_mode_allows_fs_read_text_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.txt");
+        std::fs::write(&file_path, "hello world\n").unwrap();
+        let (handler, mut rx) = test_handler_with_tools(dir.path(), true);
+
+        let res = handler
+            .dispatch_client_request(
+                "fs/read_text_file",
+                &json!({ "path": file_path.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["content"], "hello world\n");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn usage_update_records_stats_without_emitting_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let permission_mode = Arc::new(RwLock::new(PermissionMode::AutoRead));
+        let models = Arc::new(RwLock::new(SessionModels::default()));
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let turn_assistant_buf = Arc::new(Mutex::new(String::new()));
+        let usage = Arc::new(std::sync::Mutex::new(UsageStats::default()));
+
+        let handler = CallbackHandler::new(
+            guard,
+            permission_mode,
+            models,
+            false,
+            events_tx,
+            false,
+            turn_assistant_buf,
+            None,
+            0,
+        )
+        .with_usage_stats(Arc::clone(&usage));
+
+        handler
+            .handle_notification(IncomingNotification {
+                method: "session/update".to_string(),
+                params: json!({
+                    "sessionId": "s",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 29549,
+                        "size": 1_000_000,
+                        "cost": { "amount": 0.1637462, "currency": "USD" },
+                        "_meta": { "_claude/model": "claude-opus-5-5" }
+                    }
+                }),
+            })
+            .await;
+
+        assert!(events_rx.try_recv().is_err());
+        let snapshot = usage.lock().unwrap().clone();
+        assert_eq!(snapshot.context_used, Some(29549));
+        assert_eq!(snapshot.context_size, Some(1_000_000));
+        assert!((snapshot.cost_usd.unwrap() - 0.1637462).abs() < 1e-9);
     }
 }

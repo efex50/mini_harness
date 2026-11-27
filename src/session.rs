@@ -354,10 +354,14 @@ pub async fn compact_active_session(
             ));
         }
     }
+    // TODO(C9): when the active backend is Claude and the agent exposes a native `/compact`
+    // slash command, sending that as the prompt would reuse the warm prompt cache instead of a
+    // cold summarizer session. Not implemented yet.
     let compact_prompt = build_compact_prompt(&transcript, focus);
 
+    let compact_timeout = crate::settings::compact_timeout(&settings);
     let prompt_res =
-        tokio::time::timeout(Duration::from_secs(120), summarizer.prompt(&compact_prompt)).await;
+        tokio::time::timeout(compact_timeout, summarizer.prompt(&compact_prompt)).await;
     if prompt_res.is_err() {
         let _ = summarizer.cancel().await;
     }
@@ -367,7 +371,10 @@ pub async fn compact_active_session(
 
     let summary = collector.await.unwrap_or_default().trim().to_string();
     match prompt_res {
-        Err(_) => anyhow::bail!("Compaction timed out after 120s."),
+        Err(_) => anyhow::bail!(
+            "Compaction timed out after {}s (set `compact_timeout_secs` in settings.json to raise it).",
+            compact_timeout.as_secs()
+        ),
         Ok(Err(err)) => return Err(err).context("Compaction prompt failed"),
         Ok(Ok(_)) => {}
     }
@@ -733,4 +740,86 @@ pub fn compact_preview(s: &str, max_chars: usize) -> String {
     let mut out: String = collapsed.chars().take(keep).collect();
     out.push_str("...");
     out
+}
+
+pub const MODEL_CHANGE_CACHE_NOTICE: &str =
+    "Note: prompt cache will be rebuilt on the next request (full input price).";
+pub const REASONING_CHANGE_CACHE_NOTICE: &str =
+    "Note: thinking change may invalidate part of the cache.";
+
+/// Returns the notice to show when switching model and/or reasoning mid-session, or None.
+/// `has_turns`: session already has turns; `*_changed`: requested value differs from the current one.
+pub fn cache_change_notice(
+    has_turns: bool,
+    model_changed: bool,
+    reasoning_changed: bool,
+) -> Option<&'static str> {
+    if !has_turns {
+        return None;
+    }
+    if model_changed {
+        Some(MODEL_CHANGE_CACHE_NOTICE)
+    } else if reasoning_changed {
+        Some(REASONING_CHANGE_CACHE_NOTICE)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `requested` differs from `current` (case-insensitive, trimmed).
+/// A missing (`None`) or empty `current` value counts as changed.
+pub fn setting_value_changed(current: Option<&str>, requested: &str) -> bool {
+    let req = requested.trim();
+    match current.map(str::trim) {
+        Some(cur) if !cur.is_empty() => !cur.eq_ignore_ascii_case(req),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod cache_notice_tests {
+    use super::*;
+
+    #[test]
+    fn no_notice_without_prior_turns() {
+        assert_eq!(cache_change_notice(false, false, false), None);
+        assert_eq!(cache_change_notice(false, true, false), None);
+        assert_eq!(cache_change_notice(false, false, true), None);
+        assert_eq!(cache_change_notice(false, true, true), None);
+    }
+
+    #[test]
+    fn no_notice_when_nothing_changed() {
+        assert_eq!(cache_change_notice(true, false, false), None);
+    }
+
+    #[test]
+    fn model_change_notice_subsumes_reasoning() {
+        assert_eq!(
+            cache_change_notice(true, true, false),
+            Some(MODEL_CHANGE_CACHE_NOTICE)
+        );
+        assert_eq!(
+            cache_change_notice(true, true, true),
+            Some(MODEL_CHANGE_CACHE_NOTICE)
+        );
+    }
+
+    #[test]
+    fn reasoning_change_notice_when_only_reasoning_changed() {
+        assert_eq!(
+            cache_change_notice(true, false, true),
+            Some(REASONING_CHANGE_CACHE_NOTICE)
+        );
+    }
+
+    #[test]
+    fn setting_value_changed_compares_case_insensitively_and_trimmed() {
+        assert!(setting_value_changed(None, "opus"));
+        assert!(setting_value_changed(Some(""), "opus"));
+        assert!(setting_value_changed(Some("   "), "opus"));
+        assert!(!setting_value_changed(Some("opus"), "opus"));
+        assert!(!setting_value_changed(Some("  Opus "), "opus "));
+        assert!(setting_value_changed(Some("opus"), "sonnet"));
+    }
 }

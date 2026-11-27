@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_DIR_ENV: &str = "MINI_HARNESS_CONFIG_DIR";
 pub const STATE_DIR_ENV: &str = "MINI_HARNESS_STATE_DIR";
 pub const DEFAULT_COMPACT_MAX_CHARS: usize = 60_000;
+pub const DEFAULT_COMPACT_TIMEOUT_SECS: u64 = 120;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -23,6 +24,8 @@ pub struct HarnessSettings {
     pub compact_model: Option<String>,
     #[serde(default)]
     pub compact_reasoning: Option<String>,
+    #[serde(default)]
+    pub compact_timeout_secs: Option<u64>,
     #[serde(default)]
     pub default_backend: Option<String>,
     #[serde(default)]
@@ -408,6 +411,16 @@ pub fn format_advisor_model_setting(settings: &HarnessSettings) -> String {
     )
 }
 
+/// Returns the `/compact` summarizer timeout clamped to `10..=3600` seconds
+/// (`None` or `Some(0)` falls back to [`DEFAULT_COMPACT_TIMEOUT_SECS`]).
+pub fn compact_timeout(settings: &HarnessSettings) -> std::time::Duration {
+    let secs = match settings.compact_timeout_secs {
+        None | Some(0) => DEFAULT_COMPACT_TIMEOUT_SECS,
+        Some(s) => s.clamp(10, 3600),
+    };
+    std::time::Duration::from_secs(secs)
+}
+
 /// Formats `(role, text)` conversation turns into a compact transcript within `max_chars`,
 /// keeping the most recent turns and truncating individual oversized turns on UTF-8 char boundaries.
 pub fn format_transcript_for_compact(turns: &[(String, String)], max_chars: usize) -> String {
@@ -725,6 +738,7 @@ mod tests {
                     },
                 )]),
             )]),
+            ..Default::default()
         };
 
         save_settings_to(&path, &settings).unwrap();
@@ -972,5 +986,41 @@ mod tests {
                 .iter()
                 .any(|l| l == "coder/claude = sonnet reasoning=high")
         );
+    }
+
+    #[test]
+    fn compact_timeout_clamps_and_defaults() {
+        let cases = [
+            (None, 120),
+            (Some(0), 120),
+            (Some(5), 10),
+            (Some(300), 300),
+            (Some(99999), 3600),
+        ];
+        for (input, expected_secs) in cases {
+            let settings = HarnessSettings {
+                compact_timeout_secs: input,
+                ..Default::default()
+            };
+            assert_eq!(
+                compact_timeout(&settings),
+                std::time::Duration::from_secs(expected_secs),
+                "compact_timeout_secs={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_timeout_secs_serde_and_backward_compat() {
+        let with_timeout: HarnessSettings =
+            serde_json::from_str(r#"{"compact_timeout_secs": 300}"#).unwrap();
+        assert_eq!(with_timeout.compact_timeout_secs, Some(300));
+
+        let legacy: HarnessSettings =
+            serde_json::from_str(r#"{"compact_backend": "claude", "compact_model": "haiku"}"#)
+                .unwrap();
+        assert_eq!(legacy.compact_backend.as_deref(), Some("claude"));
+        assert_eq!(legacy.compact_model.as_deref(), Some("haiku"));
+        assert_eq!(legacy.compact_timeout_secs, None);
     }
 }
