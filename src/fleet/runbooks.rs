@@ -184,9 +184,41 @@ fn validate_placeholders(command: &str, declared: &HashSet<&str>) -> Result<(), 
         if !declared.contains(name) {
             return Err(format!("unknown placeholder `{{{{{name}}}}}` in command"));
         }
+        let offset = command.len() - rest.len() + start;
+        if !is_unquoted_context(&command[..offset]) {
+            return Err(format!(
+                "placeholder `{{{{{name}}}}}` must not be inside quotes, backticks or after a backslash (values are shell-quoted automatically)"
+            ));
+        }
         rest = &after_open[end + 2..];
     }
     Ok(())
+}
+
+/// Whether the shell would read the text right after `prefix` outside any quoting.
+///
+/// Substituted values are wrapped in single quotes, which only neutralizes them in an unquoted
+/// context: inside `"..."` or backticks the quotes become literal and `$(...)` in a value would
+/// run. So placeholders are only allowed where this returns true.
+fn is_unquoted_context(prefix: &str) -> bool {
+    let mut single = false;
+    let mut double = false;
+    let mut backtick = false;
+    let mut escaped = false;
+    for ch in prefix.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !single => escaped = true,
+            '\'' if !double && !backtick => single = !single,
+            '"' if !single => double = !double,
+            '`' if !single => backtick = !backtick,
+            _ => {}
+        }
+    }
+    !single && !double && !backtick && !escaped
 }
 
 struct ValidatedInput {
@@ -718,5 +750,23 @@ mod tests {
         assert!(reopened.delete(&created_id).unwrap());
         assert!(!reopened.delete(&created_id).unwrap());
         assert!(RunbookStore::open(&path).unwrap().list().is_empty());
+    }
+
+    #[test]
+    fn placeholders_inside_quotes_are_rejected() {
+        let declared: HashSet<&str> = ["x"].into_iter().collect();
+        assert!(validate_placeholders("echo {{x}} done", &declared).is_ok());
+        assert!(validate_placeholders("echo 'a' {{x}} \"b\"", &declared).is_ok());
+        for bad in [
+            "echo \"{{x}}\"",
+            "echo '{{x}}'",
+            "echo `{{x}}`",
+            "echo \"a $( {{x}} )\"",
+            "echo \\{{x}}",
+        ] {
+            assert!(validate_placeholders(bad, &declared).is_err(), "{bad}");
+        }
+        // Escaped quote does not open a string.
+        assert!(validate_placeholders("echo \\\" {{x}}", &declared).is_ok());
     }
 }
