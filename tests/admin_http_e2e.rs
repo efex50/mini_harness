@@ -36,6 +36,10 @@ impl Drop for HttpTestHarness {
 }
 
 async fn spawn_harness() -> HttpTestHarness {
+    spawn_harness_with(None).await
+}
+
+async fn spawn_harness_with(step_up_window: Option<Duration>) -> HttpTestHarness {
     let tempdir = TempDir::new().unwrap();
     let token_path = tempdir.path().join("tokens.json");
 
@@ -71,6 +75,7 @@ async fn spawn_harness() -> HttpTestHarness {
         extra_hosts: Vec::new(),
         tls: None,
         insecure_non_loopback: false,
+        step_up_window,
         agent_cfg: AdminAgentConfig {
             default_backend: BackendPreset::Custom,
             custom_cmd: Some("cat".to_string()),
@@ -523,6 +528,7 @@ async fn refuses_non_loopback_bind_without_tls_or_insecure() {
         extra_hosts: Vec::new(),
         tls: None,
         insecure_non_loopback: false,
+        step_up_window: None,
         agent_cfg: AdminAgentConfig {
             default_backend: BackendPreset::Custom,
             custom_cmd: None,
@@ -2507,4 +2513,149 @@ async fn runbooks_crud_rbac_quoting_and_bulk_execution() {
     for t in fake_workers {
         t.abort();
     }
+}
+
+#[tokio::test]
+async fn step_up_reauth_gates_sensitive_actions_for_cookie_sessions() {
+    let h = spawn_harness_with(Some(Duration::from_millis(400))).await;
+    let login_payload = json!({ "token": ADMIN_TOKEN }).to_string();
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&login_payload),
+    )
+    .await;
+    assert_eq!(login.status, 200);
+    let csrf = login.json()["csrf"].as_str().unwrap().to_string();
+    let cookie_kv = login
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let origin = format!("http://{}", h.admin_addr);
+    let hdrs = [
+        ("Cookie", cookie_kv.as_str()),
+        ("Origin", origin.as_str()),
+        ("X-MH-CSRF", csrf.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let token_body = json!({ "name": "stepup", "role": "worker" }).to_string();
+
+    // Fresh right after login.
+    let sess = send_http(h.admin_addr, "GET", "/api/session", &hdrs[..1], None).await;
+    assert!(sess.json()["step_up_remaining_secs"].as_u64().unwrap() > 0);
+    let ok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &hdrs,
+        Some(&token_body),
+    )
+    .await;
+    assert_eq!(ok.status, 201, "{}", ok.body);
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let stale = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &hdrs,
+        Some(&token_body),
+    )
+    .await;
+    assert_eq!(stale.status, 403);
+    assert_eq!(stale.json()["step_up_required"], true);
+    // Non-sensitive mutations still work.
+    let ctl = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/nope/control",
+        &hdrs,
+        Some(&json!({ "action": "drain" }).to_string()),
+    )
+    .await;
+    assert_ne!(ctl.json()["step_up_required"], true);
+    // Shutdown is sensitive even for an unknown worker.
+    let shut = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/nope/control",
+        &hdrs,
+        Some(&json!({ "action": "shutdown" }).to_string()),
+    )
+    .await;
+    assert_eq!(shut.json()["step_up_required"], true);
+
+    // Wrong token: 401, still stale.
+    let bad = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/reauth",
+        &hdrs,
+        Some(&json!({ "token": "wrong" }).to_string()),
+    )
+    .await;
+    assert_eq!(bad.status, 401);
+    // Reauth requires CSRF like every cookie POST.
+    let no_csrf = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/reauth",
+        &hdrs[..2],
+        Some(&json!({ "token": ADMIN_TOKEN }).to_string()),
+    )
+    .await;
+    assert_eq!(no_csrf.status, 403);
+    let good = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/reauth",
+        &hdrs,
+        Some(&json!({ "token": ADMIN_TOKEN }).to_string()),
+    )
+    .await;
+    assert_eq!(good.status, 200, "{}", good.body);
+    let ok2 = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &hdrs,
+        Some(&token_body),
+    )
+    .await;
+    assert_eq!(ok2.status, 201);
+
+    // Bearer callers are never asked for step-up.
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let bearer = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&token_body),
+    )
+    .await;
+    assert_eq!(bearer.status, 201);
+
+    // The reauth audit record never contains the token.
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=admin.reauth",
+        &[("Authorization", auth.as_str())],
+        None,
+    )
+    .await;
+    assert!(audit.body.contains("admin.reauth"));
+    assert!(!audit.body.contains(ADMIN_TOKEN));
+    assert!(!audit.body.contains("\"wrong\""));
 }

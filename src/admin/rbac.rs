@@ -28,7 +28,7 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             | ["runbooks", _]
             | ["agent", "config" | "stream"],
         ) if path.starts_with("/api/") => AdminLevel::Viewer,
-        ("POST", ["logout"]) => AdminLevel::Viewer,
+        ("POST", ["logout"] | ["reauth"]) => AdminLevel::Viewer,
         ("POST", ["agent", "prompt" | "cancel" | "reset" | "approve"]) => AdminLevel::Operator,
         ("POST", ["connections", _, "disconnect"]) => AdminLevel::Operator,
         // Worker inventory: tag/notes editing and lifecycle actions are operator; shutdown and
@@ -77,6 +77,7 @@ mod tests {
             ("GET", "/api/tokens/extra", Admin),
             ("GET", "/api/agent/secret", Admin),
             ("POST", "/api/logout", Viewer),
+            ("POST", "/api/reauth", Viewer),
             ("POST", "/api/agent/prompt", Operator),
             ("POST", "/api/agent/cancel", Operator),
             ("POST", "/api/agent/reset", Operator),

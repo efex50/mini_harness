@@ -839,6 +839,7 @@ async fn main() -> anyhow::Result<()> {
                         extra_hosts: admin_host,
                         tls: cfg.tls.clone(),
                         insecure_non_loopback: admin_insecure,
+                        step_up_window: None,
                         agent_cfg: AdminAgentConfig {
                             default_backend: cfg.default_backend,
                             custom_cmd: cfg.custom_cmd.clone(),

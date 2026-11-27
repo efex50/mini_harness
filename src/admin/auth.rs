@@ -90,6 +90,7 @@ pub struct AdminAuth {
     allowed_hosts: HashSet<String>,
     sessions: Mutex<HashMap<String, AdminSession>>,
     rate_limits: Mutex<HashMap<IpAddr, RateLimitEntry>>,
+    step_up_window: Duration,
 }
 
 impl AdminAuth {
@@ -124,9 +125,16 @@ impl AdminAuth {
                 allowed_hosts,
                 sessions: Mutex::new(HashMap::new()),
                 rate_limits: Mutex::new(HashMap::new()),
+                step_up_window: STEP_UP_WINDOW,
             },
             generated,
         ))
+    }
+
+    /// Overrides the step-up window (default [`STEP_UP_WINDOW`]; tests use a tiny one).
+    pub fn with_step_up_window(mut self, window: Duration) -> Self {
+        self.step_up_window = window;
+        self
     }
 
     /// Enables managed admin-panel tokens (role `admin`, any [`AdminLevel`]) from `tokens`.
@@ -301,15 +309,15 @@ impl AdminAuth {
     /// or [`Self::reauthenticate`]. `0` = step-up required.
     pub fn step_up_remaining(&self, identity: &AdminIdentity) -> u64 {
         match &identity.kind {
-            AuthKind::Bearer => STEP_UP_WINDOW.as_secs(),
+            AuthKind::Bearer => self.step_up_window.as_secs().max(1),
             AuthKind::Cookie { sid, .. } => {
                 let sessions = self.sessions.lock().expect("sessions lock poisoned");
                 sessions
                     .get(sid.as_str())
                     .map(|s| {
-                        STEP_UP_WINDOW
-                            .saturating_sub(s.reauth_at.elapsed())
-                            .as_secs()
+                        let left = self.step_up_window.saturating_sub(s.reauth_at.elapsed());
+                        // Round up so a still-fresh session never reports 0 seconds left.
+                        left.as_secs() + u64::from(left.subsec_nanos() > 0)
                     })
                     .unwrap_or(0)
             }

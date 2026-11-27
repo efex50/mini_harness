@@ -15,7 +15,7 @@ use crate::admin::agent::{
     AdminAgent, AdminAgentConfig, AdminAgentEvent, AdminAgentStatus, ApproveOutcome,
 };
 use crate::admin::auth::{
-    AdminAuth, AdminIdentity, AdminPrincipal, AuthFailure, AuthKind, LoginError,
+    AdminAuth, AdminIdentity, AdminPrincipal, AuthFailure, AuthKind, LoginError, ReauthError,
     SESSION_COOKIE_NAME, extract_session_cookie,
 };
 use crate::admin::bulk::{BulkExecBody, BulkExecManager, BulkStreamEvent};
@@ -50,6 +50,8 @@ pub struct AdminServerConfig {
     pub extra_hosts: Vec<String>,
     pub tls: Option<TlsServerOptions>,
     pub insecure_non_loopback: bool,
+    /// Step-up re-auth window for sensitive actions (`None` = 5 minutes).
+    pub step_up_window: Option<Duration>,
     pub agent_cfg: AdminAgentConfig,
 }
 
@@ -204,7 +206,10 @@ pub async fn serve_admin_with_listener(
         cfg.admin_token.as_deref(),
         &cfg.extra_hosts,
     )?;
-    let auth = auth.with_tokens(Arc::clone(&core.tokens));
+    let mut auth = auth.with_tokens(Arc::clone(&core.tokens));
+    if let Some(window) = cfg.step_up_window {
+        auth = auth.with_step_up_window(window);
+    }
 
     let tls_enabled = acceptor.is_some();
     let scheme = if tls_enabled { "https" } else { "http" };
@@ -312,10 +317,19 @@ async fn dispatch_request(
     }
     if method == "GET" && path == "/api/session" {
         let (principal, csrf) = app.auth.session_status(req, peer);
+        let step_up_remaining_secs = if principal.is_some() {
+            app.auth
+                .authenticate_request(req, app.scheme, peer)
+                .map(|ident| app.auth.step_up_remaining(&ident))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         return HttpResponse::json(
             200,
             &json!({
                 "authenticated": principal.is_some(),
+                "step_up_remaining_secs": step_up_remaining_secs,
                 "csrf": csrf,
                 "level": principal.as_ref().map(|p| p.level),
                 "token_name": principal.as_ref().map(|p| p.token_name.clone()),
@@ -361,11 +375,126 @@ async fn dispatch_request(
         return handle_audit_query(app, req);
     }
 
+    if method == "POST" && path == "/api/reauth" {
+        let resp = handle_reauth(app, req, &identity, peer);
+        audit_admin_request(app, req, actor, &resp);
+        return resp;
+    }
+
+    // Step-up (F5): sensitive actions need a re-authentication within the last 5 minutes.
+    if let Some(reason) = step_up_reason(app, req)
+        && !app.auth.is_step_up_fresh(&identity)
+    {
+        let resp = HttpResponse::json(
+            403,
+            &json!({
+                "error": format!("step-up re-authentication required ({reason})"),
+                "step_up_required": true,
+            }),
+        );
+        audit_admin_request(app, req, actor, &resp);
+        return resp;
+    }
+
     let resp = dispatch_authenticated(app, req, &identity, &actor).await;
     if method != "GET" {
         audit_admin_request(app, req, actor, &resp);
     }
     resp
+}
+
+/// `POST /api/reauth {token}`: refreshes the cookie session's step-up window.
+fn handle_reauth(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+    peer: SocketAddr,
+) -> HttpResponse {
+    let Ok(body) = serde_json::from_slice::<LoginBody>(&req.body) else {
+        return HttpResponse::error_json(400, "invalid JSON body");
+    };
+    match app.auth.reauthenticate(identity, peer, body.token.trim()) {
+        Ok(()) => HttpResponse::json(
+            200,
+            &json!({
+                "ok": true,
+                "step_up_remaining_secs": app.auth.step_up_remaining(identity),
+            }),
+        ),
+        Err(ReauthError::InvalidToken) => HttpResponse::error_json(401, "invalid token"),
+        Err(ReauthError::RateLimited) => HttpResponse::error_json(429, "too many attempts"),
+        Err(ReauthError::NotASession) => HttpResponse::error_json(
+            400,
+            "step-up applies to browser sessions only (bearer requests are always fresh)",
+        ),
+        Err(ReauthError::SessionGone) => HttpResponse::error_json(401, "session expired"),
+    }
+}
+
+/// Why `req` needs a fresh step-up re-authentication, or `None` if it does not.
+///
+/// Sensitive: token creation, worker enrollment, worker shutdown/restart, remote shell
+/// tickets, and any exec / prompt / bulk exec / runbook run / re-run that reaches a worker
+/// started with `--allow-outside-workspace`. Unknown targets are not treated as sensitive here
+/// (the handler rejects them anyway).
+fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str> {
+    if req.method != "POST" {
+        return None;
+    }
+    let segs: Vec<&str> = req
+        .path
+        .trim_start_matches("/api/")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let fleet = &app.core.fleet;
+    let worker_outside = |id: &str| {
+        fleet
+            .worker(id)
+            .is_some_and(|w| w.info.allow_outside_workspace)
+    };
+    let selector_outside = |raw: &str| {
+        crate::fleet::proto::Selector::parse(raw).is_ok_and(|sel| {
+            fleet
+                .matching_workers(&sel)
+                .iter()
+                .any(|w| w.info.allow_outside_workspace)
+        })
+    };
+    match segs.as_slice() {
+        ["tokens"] => Some("token create"),
+        ["enroll"] => Some("worker enrollment"),
+        ["workers", _, "shell", "ticket"] => Some("remote shell"),
+        ["workers", _, "control"] => matches!(
+            body.get("action").and_then(Value::as_str),
+            Some("shutdown" | "restart")
+        )
+        .then_some("worker shutdown/restart"),
+        ["workers", id, "exec" | "prompt"] => {
+            worker_outside(id).then_some("worker allows access outside its workspace")
+        }
+        ["exec"] => body
+            .get("selector")
+            .and_then(Value::as_str)
+            .is_some_and(selector_outside)
+            .then_some("target worker allows access outside its workspace"),
+        ["runbooks", id, "run"] => {
+            let rb = app.core.runbooks.get(id)?;
+            let sel = body
+                .get("selector")
+                .and_then(Value::as_str)
+                .unwrap_or(&rb.selector);
+            (selector_outside(sel) || selector_outside(&rb.selector))
+                .then_some("target worker allows access outside its workspace")
+        }
+        ["tasks", id, "rerun"] => {
+            let rec = app.core.history.get(id)?;
+            (rec.workers.iter().any(|w| worker_outside(w)) || selector_outside(&rec.selector))
+                .then_some("target worker allows access outside its workspace")
+        }
+        _ => None,
+    }
 }
 
 /// Audit actor for an authenticated admin request: channel, token id/name and admin level.
@@ -421,6 +550,7 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["exec", id, "cancel"] => ("bulk.cancel".to_string(), Some((*id).to_string())),
         ["agent", op] => (format!("admin_agent.{op}"), None),
         ["logout"] => ("admin.logout".to_string(), None),
+        ["reauth"] => ("admin.reauth".to_string(), None),
         _ => (
             format!("admin.{}", segs.join("."))
                 .trim_end_matches('.')
