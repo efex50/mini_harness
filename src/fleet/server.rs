@@ -2798,6 +2798,9 @@ struct ExecEntry {
     tx: mpsc::Sender<ExecEvent>,
     /// Bytes dropped on the server (consumer too slow) not yet reported as a gap.
     pending_gap: Arc<AtomicU64>,
+    /// `fleet/exec_out` notifications routed to this entry (delivered or turned into a gap).
+    /// The exec task compares it with the worker's `chunks` count before finalizing.
+    received: Arc<AtomicU64>,
 }
 
 /// Incremental output of a streamed exec.
@@ -2869,6 +2872,7 @@ impl FleetState {
         let (tx, events) = mpsc::channel(EXEC_EVENT_BOUND);
         let (done_tx, done) = oneshot::channel();
         let pending_gap = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
         let streamed = worker.info.caps.exec_stream;
         if streamed {
             self.execs.lock().expect("execs lock poisoned").insert(
@@ -2878,6 +2882,7 @@ impl FleetState {
                     worker_conn_id: worker.conn_id,
                     tx: tx.clone(),
                     pending_gap: Arc::clone(&pending_gap),
+                    received: Arc::clone(&received),
                 },
             );
         }
@@ -2933,6 +2938,14 @@ impl FleetState {
                                 .get("dropped_bytes")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0);
+                            // The response is resolved by the RPC reader directly while
+                            // `fleet/exec_out` goes through the notification task, so output
+                            // sent before the response may still be queued. Wait for it.
+                            wait_exec_out_drained(
+                                &received,
+                                val.get("chunks").and_then(Value::as_u64),
+                            )
+                            .await;
                         }
                         Ok(Err(err)) => {
                             let msg = err.to_string();
@@ -3093,6 +3106,9 @@ impl FleetState {
         if entry.worker_id != worker_id || entry.worker_conn_id != conn_id {
             return;
         }
+        // Count every notification that belongs to this exec, even if it is malformed or
+        // becomes a gap below, so the exec task's drain wait always terminates.
+        let _guard = ReceivedGuard(&entry.received);
         let ev = if let Some(gap) = params.get("gap").and_then(Value::as_u64) {
             ExecEvent::Gap { bytes: gap }
         } else {
@@ -3130,6 +3146,55 @@ impl FleetState {
         }
         if entry.tx.try_send(ev).is_err() {
             entry.pending_gap.fetch_add(size, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Increments the received counter on drop, i.e. after the event was handed to the consumer
+/// (or turned into a gap), so a waiter that sees the count also sees the event.
+struct ReceivedGuard<'a>(&'a AtomicU64);
+
+impl Drop for ReceivedGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Upper bound for waiting on in-flight `fleet/exec_out` notifications after the response.
+const EXEC_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
+/// Grace cap for workers that do not report `chunks` (older builds).
+const EXEC_DRAIN_LEGACY_CAP: Duration = Duration::from_millis(200);
+
+/// Waits until every `fleet/exec_out` the worker sent before its response has been routed.
+///
+/// With `expected` (the worker's `chunks` count) this is exact: poll until `received >=
+/// expected`, bounded by [`EXEC_DRAIN_DEADLINE`] so a lost notification cannot hang the exec.
+/// Older workers omit `chunks`; then we can only approximate: wait until the counter has been
+/// stable for two consecutive 10 ms polls (capped at [`EXEC_DRAIN_LEGACY_CAP`]). That is a
+/// heuristic (a notification queued behind a >20 ms stall could still be lost) but is strictly
+/// better than the previous behavior and costs ~20 ms per exec.
+async fn wait_exec_out_drained(received: &AtomicU64, expected: Option<u64>) {
+    let poll = Duration::from_millis(10);
+    let start = Instant::now();
+    match expected {
+        Some(n) => {
+            while received.load(Ordering::Acquire) < n && start.elapsed() < EXEC_DRAIN_DEADLINE {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        None => {
+            let mut last = received.load(Ordering::Acquire);
+            let mut stable = 0;
+            while stable < 2 && start.elapsed() < EXEC_DRAIN_LEGACY_CAP {
+                tokio::time::sleep(poll).await;
+                let now = received.load(Ordering::Acquire);
+                if now == last {
+                    stable += 1;
+                } else {
+                    stable = 0;
+                    last = now;
+                }
+            }
         }
     }
 }
@@ -3695,6 +3760,100 @@ mod tests {
         assert!(!fb_only.verify_ctl_token(None, loopback));
         assert!(fb_only.verify_legacy_token(Some("shared")));
         assert!(!fb_only.verify_legacy_token(None));
+    }
+
+    /// Regression: a worker writes `fleet/exec_out` notifications immediately followed by the
+    /// exec_stream response. The response used to win the race against the notification task,
+    /// the exec entry was removed, and the already-received output was silently dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exec_stream_delivers_all_output_before_finalizing() {
+        for with_chunks in [true, false] {
+            let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+            let peer: SocketAddr = "127.0.0.1:50009".parse().unwrap();
+            let (srv, cli) = duplex(1 << 20);
+            let (r, w) = tokio::io::split(srv);
+            let (cli_r, mut cli_w) = tokio::io::split(cli);
+            let mut hello = test_worker_hello("wx", "nonce-x", None);
+            hello.caps.exec_stream = true;
+            hello.caps.max_inflight = 16;
+            let h = tokio::spawn(handle_worker(r, w, peer, Arc::clone(&state), hello));
+
+            const CHUNKS: u64 = 5;
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(cli_r).lines();
+                let _welcome = lines.next_line().await.unwrap().unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let mut out = String::new();
+                    if method == "ping" {
+                        out = json!({"jsonrpc":"2.0","id":msg["id"],"result":{"ok":true}})
+                            .to_string();
+                        out.push('\n');
+                    } else if method == "fleet/exec_stream" {
+                        let exec_id = msg["params"]["exec_id"].as_str().unwrap().to_string();
+                        for i in 0..CHUNKS {
+                            out.push_str(
+                                &json!({"jsonrpc":"2.0","method":"fleet/exec_out","params":{
+                                    "exec_id": exec_id, "stream": "stdout",
+                                    "b64": crate::fleet::proto::b64_encode(format!("c{i};").as_bytes()),
+                                }})
+                                .to_string(),
+                            );
+                            out.push('\n');
+                        }
+                        let mut result = json!({"exec_id": exec_id, "status": "ok", "exitCode": 0});
+                        if with_chunks {
+                            result["chunks"] = json!(CHUNKS);
+                        }
+                        out.push_str(
+                            &json!({"jsonrpc":"2.0","id":msg["id"],"result":result}).to_string(),
+                        );
+                        out.push('\n');
+                    }
+                    if !out.is_empty() {
+                        // One write: notifications and response arrive back-to-back.
+                        cli_w.write_all(out.as_bytes()).await.unwrap();
+                        cli_w.flush().await.unwrap();
+                    }
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let worker = state.worker("wx").expect("worker registered");
+            for _round in 0..10 {
+                let mut tasks = Vec::new();
+                for _ in 0..16 {
+                    let handle = state.start_exec(
+                        &worker,
+                        ExecRequest {
+                            command: "x".into(),
+                            cwd: None,
+                            timeout_ms: 5_000,
+                            max_bytes: 1 << 20,
+                        },
+                    );
+                    tasks.push(tokio::spawn(async move {
+                        let mut handle = handle;
+                        let mut got = Vec::new();
+                        while let Some(ev) = handle.events.recv().await {
+                            if let ExecEvent::Out { data, .. } = ev {
+                                got.extend(data);
+                            }
+                        }
+                        let res = handle.done.await.unwrap();
+                        (res, String::from_utf8(got).unwrap())
+                    }));
+                }
+                let expected: String = (0..CHUNKS).map(|i| format!("c{i};")).collect();
+                for t in tasks {
+                    let (res, out) = t.await.unwrap();
+                    assert_eq!(res.status, "ok");
+                    assert_eq!(out, expected, "with_chunks={with_chunks}");
+                }
+            }
+            h.abort();
+        }
     }
 
     #[tokio::test]

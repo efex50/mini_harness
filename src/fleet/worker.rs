@@ -875,6 +875,7 @@ impl WorkerRuntime {
         let fwd_rpc = self.rpc.clone();
         let fwd_id = params.exec_id.clone();
         let forwarder = tokio::spawn(async move {
+            let mut sent: u64 = 0;
             while let Some(chunk) = chunk_rx.recv().await {
                 let payload = match chunk {
                     ShellChunk::Data(stream, data) => json!({
@@ -887,7 +888,9 @@ impl WorkerRuntime {
                 if fwd_rpc.notify("fleet/exec_out", payload).await.is_err() {
                     break;
                 }
+                sent += 1;
             }
+            sent
         });
 
         let max_bytes = params
@@ -911,7 +914,13 @@ impl WorkerRuntime {
         )
         .await;
         // All output notifications are written before the reply.
-        let _ = tokio::time::timeout(Duration::from_secs(10), forwarder).await;
+        // `chunks` lets the server wait until it has routed every notification (the response
+        // is not ordered with the notification queue on the server). Omitted if the forwarder
+        // did not finish, which makes the server fall back to its grace wait.
+        let chunks = match tokio::time::timeout(Duration::from_secs(10), forwarder).await {
+            Ok(Ok(n)) => Some(n),
+            _ => None,
+        };
         self.active_execs.lock().await.remove(&params.exec_id);
 
         match res {
@@ -932,19 +941,20 @@ impl WorkerRuntime {
                     status,
                     exit.duration_ms
                 );
-                let _ = req
-                    .responder
-                    .ok(json!({
-                        "exec_id": params.exec_id,
-                        "status": status,
-                        "exitCode": exit.exit_code,
-                        "summary": exit.summary,
-                        "duration_ms": exit.duration_ms,
-                        "sandbox": exit.sandbox,
-                        "total_bytes": exit.total_bytes,
-                        "dropped_bytes": exit.dropped_bytes,
-                    }))
-                    .await;
+                let mut reply = json!({
+                    "exec_id": params.exec_id,
+                    "status": status,
+                    "exitCode": exit.exit_code,
+                    "summary": exit.summary,
+                    "duration_ms": exit.duration_ms,
+                    "sandbox": exit.sandbox,
+                    "total_bytes": exit.total_bytes,
+                    "dropped_bytes": exit.dropped_bytes,
+                });
+                if let Some(n) = chunks {
+                    reply["chunks"] = json!(n);
+                }
+                let _ = req.responder.ok(reply).await;
             }
             Err(err) => {
                 wlog!(self, error: "exec error id={}: {err:#}", params.exec_id);
