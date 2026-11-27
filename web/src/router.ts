@@ -3,6 +3,7 @@ import DashboardView from '@/views/DashboardView.vue';
 import ConnectionsView from '@/views/ConnectionsView.vue';
 import WorkersView from '@/views/WorkersView.vue';
 import TasksView from '@/views/TasksView.vue';
+import BulkExecView from '@/views/BulkExecView.vue';
 import TokensView from '@/views/TokensView.vue';
 import AuditView from '@/views/AuditView.vue';
 import AgentView from '@/views/AgentView.vue';
@@ -33,6 +34,12 @@ export const router = createRouter({
       name: 'tasks',
       component: TasksView,
       meta: { title: 'Tasks' },
+    },
+    {
+      path: '/bulk',
+      name: 'bulk',
+      component: BulkExecView,
+      meta: { title: 'Bulk exec' },
     },
     {
       path: '/tokens',

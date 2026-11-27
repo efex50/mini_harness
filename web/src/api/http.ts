@@ -1,6 +1,11 @@
 import type {
   AuditQueryParams,
   AuditResponse,
+  BulkCancelResponse,
+  BulkExecRequest,
+  BulkExecResponse,
+  BulkListResponse,
+  BulkSnapshotResponse,
   TaskDetailResponse,
   TaskRerunResponse,
   TasksQueryParams,
@@ -177,4 +182,20 @@ export async function fetchTaskOutput(id: string): Promise<string> {
 
 export async function rerunTask(id: string): Promise<TaskRerunResponse> {
   return apiPost<TaskRerunResponse>(`/api/tasks/${encodeURIComponent(id)}/rerun`, {});
+}
+
+export async function startBulkExec(payload: BulkExecRequest): Promise<BulkExecResponse> {
+  return apiPost<BulkExecResponse>('/api/exec', payload);
+}
+
+export async function fetchBulkExecs(): Promise<BulkListResponse> {
+  return apiGet<BulkListResponse>('/api/exec');
+}
+
+export async function fetchBulkExec(id: string): Promise<BulkSnapshotResponse> {
+  return apiGet<BulkSnapshotResponse>(`/api/exec/${encodeURIComponent(id)}`);
+}
+
+export async function cancelBulkExec(id: string): Promise<BulkCancelResponse> {
+  return apiPost<BulkCancelResponse>(`/api/exec/${encodeURIComponent(id)}/cancel`, {});
 }

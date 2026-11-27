@@ -556,3 +556,141 @@ export interface TaskRerunResponse {
   task_id?: string;
   exec_id?: string;
 }
+
+export type BulkRowStatus =
+  | 'queued'
+  | 'running'
+  | 'ok'
+  | 'failed'
+  | 'timeout'
+  | 'cancelled'
+  | 'denied'
+  | 'busy'
+  | 'offline'
+  | string;
+
+export interface BulkCounts {
+  ok: number;
+  failed: number;
+  timeout: number;
+  cancelled: number;
+  denied: number;
+  busy: number;
+  offline: number;
+}
+
+export interface BulkExecRequest {
+  selector: string;
+  command: string;
+  cwd?: string;
+  timeout_ms?: number;
+  max_parallel?: number;
+}
+
+export interface BulkExecResponse {
+  bulk_id: string;
+  workers: string[];
+}
+
+export interface BulkSummary {
+  bulk_id: string;
+  command: string;
+  selector: string;
+  started_ms: number;
+  done: boolean;
+  counts: BulkCounts;
+}
+
+export interface BulkListResponse {
+  bulks: BulkSummary[];
+}
+
+export interface BulkRowSnapshot {
+  worker: string;
+  exec_id: string | null;
+  status: BulkRowStatus;
+  exit_code: number | null;
+  duration_ms: number | null;
+  bytes: number;
+  dropped_bytes: number;
+}
+
+export interface BulkGroup {
+  key: string;
+  exit_code: number | null;
+  status: BulkRowStatus;
+  workers: string[];
+  sample: string;
+  bytes: number;
+}
+
+export interface BulkSnapshotResponse {
+  bulk_id: string;
+  command: string;
+  cwd?: string | null;
+  selector: string;
+  max_parallel: number;
+  started_ms: number;
+  done: boolean;
+  rows: BulkRowSnapshot[];
+  counts: BulkCounts;
+  groups?: BulkGroup[];
+  duration_ms?: number | null;
+}
+
+export interface BulkCancelResponse {
+  cancelled: boolean;
+}
+
+export type BulkStreamPayload =
+  | {
+      kind: 'bulk_start';
+      bulk_id: string;
+      command: string;
+      cwd?: string | null;
+      selector: string;
+      workers: string[];
+      max_parallel: number;
+      actor?: string;
+    }
+  | {
+      kind: 'row';
+      worker: string;
+      exec_id?: string | null;
+      status: BulkRowStatus;
+    }
+  | {
+      kind: 'out';
+      worker: string;
+      exec_id?: string | null;
+      stream: WorkerExecStreamKind;
+      b64: string;
+    }
+  | {
+      kind: 'gap';
+      worker: string;
+      exec_id?: string | null;
+      dropped: number;
+    }
+  | {
+      kind: 'exit';
+      worker: string;
+      exec_id?: string | null;
+      status: BulkRowStatus;
+      exit_code: number | null;
+      duration_ms: number | null;
+      dropped_bytes?: number;
+    }
+  | {
+      kind: 'bulk_done';
+      bulk_id: string;
+      counts: BulkCounts;
+      groups: BulkGroup[];
+      duration_ms: number;
+    };
+
+export interface BulkStreamEnvelope {
+  seq: number;
+  ts_ms: number;
+  payload: BulkStreamPayload;
+}

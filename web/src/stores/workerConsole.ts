@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { apiPost } from '@/api/http';
+import { appendExecOutputSegment, ExecDecoderPool } from '@/lib/execStream';
 import { applyMessagePartEvent } from '@/lib/messageParts';
 import type {
   ConsoleEntry,
@@ -20,12 +21,7 @@ import { useToastsStore } from './toasts';
 const MAX_EXEC_BYTES = 1024 * 1024; // 1 MiB per exec entry
 const MAX_CONSOLE_ENTRIES = 200;
 
-const utf8Encoder = new TextEncoder();
 let entrySeq = 0;
-
-function utf8ByteLength(text: string): number {
-  return utf8Encoder.encode(text).length;
-}
 
 export const useWorkerConsoleStore = defineStore('workerConsole', () => {
   const workerId = ref<string | null>(null);
@@ -39,7 +35,7 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
   let eventSource: EventSource | null = null;
   let lastEpoch: number | null = null;
   let lastSeq = -1;
-  const decoders = new Map<string, TextDecoder>();
+  const decoders = new ExecDecoderPool();
 
   const execEntries = computed(() =>
     entries.value.filter((e) => e.kind === 'exec' || e.kind === 'gap')
@@ -177,44 +173,7 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
     text: string,
     byteCount?: number
   ): void {
-    if (!text) return;
-    const bytes = byteCount ?? utf8ByteLength(text);
-    const last = entry.segments[entry.segments.length - 1];
-    if (last && last.stream === stream && stream !== 'gap') {
-      last.text += text;
-      last.bytes += bytes;
-    } else {
-      entry.segments.push({ stream, text, bytes });
-    }
-    entry.retainedBytes += bytes;
-
-    while (entry.retainedBytes > MAX_EXEC_BYTES && entry.segments.length > 0) {
-      const first = entry.segments[0];
-      if (!first) break;
-      const excess = entry.retainedBytes - MAX_EXEC_BYTES;
-      if (first.bytes <= excess) {
-        entry.segments.shift();
-        entry.retainedBytes -= first.bytes;
-        entry.truncated = true;
-      } else {
-        const ratio = excess / first.bytes;
-        let cutChars = Math.max(1, Math.ceil(first.text.length * ratio));
-        if (cutChars < first.text.length) {
-          const code = first.text.charCodeAt(cutChars - 1);
-          if (code >= 0xd800 && code <= 0xdbff) {
-            cutChars += 1;
-          }
-        }
-        first.text = first.text.slice(cutChars);
-        const remainingBytes = utf8ByteLength(first.text);
-        entry.retainedBytes -= first.bytes - remainingBytes;
-        first.bytes = remainingBytes;
-        entry.truncated = true;
-        if (first.text.length === 0) {
-          entry.segments.shift();
-        }
-      }
-    }
+    appendExecOutputSegment(entry, stream, text, MAX_EXEC_BYTES, byteCount);
   }
 
   function decodeExecChunk(
@@ -222,32 +181,11 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
     stream: WorkerExecStreamKind,
     b64: string
   ): { text: string; byteLength: number } {
-    if (!b64) return { text: '', byteLength: 0 };
-    const key = `${execId}:${stream}`;
-    let decoder = decoders.get(key);
-    if (!decoder) {
-      decoder = new TextDecoder('utf-8');
-      decoders.set(key, decoder);
-    }
-    try {
-      const binary = atob(b64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      const text = decoder.decode(bytes, { stream: true });
-      return { text, byteLength: utf8ByteLength(text) };
-    } catch {
-      return { text: '', byteLength: 0 };
-    }
+    return decoders.decode(`${execId}:${stream}`, b64);
   }
 
   function flushExecDecoder(entry: ConsoleExecEntry, stream: WorkerExecStreamKind): void {
-    const key = `${entry.execId}:${stream}`;
-    const decoder = decoders.get(key);
-    if (!decoder) return;
-    const tail = decoder.decode(new Uint8Array(0), { stream: false });
-    decoders.delete(key);
+    const tail = decoders.flush(`${entry.execId}:${stream}`);
     if (tail) {
       appendExecSegment(entry, stream, tail);
     }

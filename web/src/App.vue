@@ -4,6 +4,7 @@ import { RouterView } from 'vue-router';
 import AppShell from '@/components/AppShell.vue';
 import ToastStack from '@/components/ToastStack.vue';
 import { useAgentStore } from '@/stores/agent';
+import { useBulkExecStore } from '@/stores/bulkExec';
 import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
 import LoginView from '@/views/LoginView.vue';
@@ -11,6 +12,7 @@ import LoginView from '@/views/LoginView.vue';
 const session = useSessionStore();
 const fleet = useFleetStore();
 const agent = useAgentStore();
+const bulkExec = useBulkExecStore();
 
 function startLiveSync(): void {
   void fleet.refreshAll();
@@ -22,6 +24,7 @@ function startLiveSync(): void {
 function stopLiveSync(): void {
   fleet.reset();
   agent.clearLocal();
+  bulkExec.reset();
 }
 
 watch(

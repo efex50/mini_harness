@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { useAgentStore } from '@/stores/agent';
+import { useBulkExecStore } from '@/stores/bulkExec';
 import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
 
@@ -9,6 +10,7 @@ const route = useRoute();
 const session = useSessionStore();
 const fleet = useFleetStore();
 const agent = useAgentStore();
+const bulkExec = useBulkExecStore();
 
 const mobileMenuOpen = ref(false);
 
@@ -25,6 +27,7 @@ function closeMobileMenu(): void {
 async function handleLogout(): Promise<void> {
   fleet.reset();
   agent.clearLocal();
+  bulkExec.reset();
   await session.logout();
 }
 </script>
@@ -121,6 +124,20 @@ async function handleLogout(): Promise<void> {
             <path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2" />
           </svg>
           <span class="nav-label">Tasks</span>
+        </RouterLink>
+
+        <RouterLink
+          v-if="session.canOperate"
+          to="/bulk"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="4 17 10 11 4 5" />
+            <line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+          <span class="nav-label">Bulk exec</span>
         </RouterLink>
 
         <RouterLink
