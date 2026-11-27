@@ -1,4 +1,11 @@
-import type { AuditQueryParams, AuditResponse } from '@/types/api';
+import type {
+  AuditQueryParams,
+  AuditResponse,
+  TaskDetailResponse,
+  TaskRerunResponse,
+  TasksQueryParams,
+  TasksResponse,
+} from '@/types/api';
 
 export class ApiError extends Error {
   status: number;
@@ -134,4 +141,40 @@ export async function fetchAudit(params: AuditQueryParams = {}): Promise<AuditRe
   if (params.before !== undefined) qs.set('before', String(params.before));
   const suffix = qs.toString();
   return apiGet<AuditResponse>(suffix ? `/api/audit?${suffix}` : '/api/audit');
+}
+
+export async function fetchTasks(params: TasksQueryParams = {}): Promise<TasksResponse> {
+  const qs = new URLSearchParams();
+  if (params.kind) qs.set('kind', params.kind);
+  if (params.status) qs.set('status', params.status);
+  if (params.worker) qs.set('worker', params.worker);
+  if (params.q) qs.set('q', params.q);
+  if (params.before !== undefined) qs.set('before', String(params.before));
+  if (params.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString();
+  return apiGet<TasksResponse>(suffix ? `/api/tasks?${suffix}` : '/api/tasks');
+}
+
+export async function fetchTask(id: string): Promise<TaskDetailResponse> {
+  return apiGet<TaskDetailResponse>(`/api/tasks/${encodeURIComponent(id)}`);
+}
+
+export async function fetchTaskOutput(id: string): Promise<string> {
+  const url = `/api/tasks/${encodeURIComponent(id)}/output`;
+  const resp = await fetch(url, { credentials: 'same-origin' });
+
+  if (resp.status === 401) {
+    onUnauthorized?.();
+  }
+
+  if (!resp.ok) {
+    const body = await parseBody(resp);
+    throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
+  }
+
+  return resp.text();
+}
+
+export async function rerunTask(id: string): Promise<TaskRerunResponse> {
+  return apiPost<TaskRerunResponse>(`/api/tasks/${encodeURIComponent(id)}/rerun`, {});
 }

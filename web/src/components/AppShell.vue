@@ -111,6 +111,19 @@ async function handleLogout(): Promise<void> {
         </RouterLink>
 
         <RouterLink
+          to="/tasks"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 6h11M9 12h11M9 18h11" />
+            <path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2" />
+          </svg>
+          <span class="nav-label">Tasks</span>
+        </RouterLink>
+
+        <RouterLink
           to="/tokens"
           class="nav-item"
           active-class="nav-item-active"

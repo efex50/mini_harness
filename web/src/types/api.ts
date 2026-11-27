@@ -484,3 +484,75 @@ export interface ConsoleGapEntry {
 }
 
 export type ConsoleEntry = ConsoleExecEntry | ConsolePromptEntry | ConsoleGapEntry;
+
+export type TaskKind = 'prompt' | 'exec' | 'tool';
+
+export type TaskStatus =
+  | 'running'
+  | 'ok'
+  | 'failed'
+  | 'partial'
+  | 'cancelled'
+  | 'timeout'
+  | 'error'
+  | 'aborted';
+
+export interface TaskActor {
+  channel: 'ctl' | 'admin' | string;
+  token_id?: string;
+  token_name?: string;
+  peer?: string;
+}
+
+export interface TaskWorkerResult {
+  worker: string;
+  status: string;
+  exit_code: number | null;
+  duration_ms: number | null;
+  summary: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  kind: TaskKind;
+  actor: TaskActor;
+  selector: string;
+  workers: string[];
+  text: string;
+  params: Record<string, unknown>;
+  status: TaskStatus;
+  exit_code: number | null;
+  stop_reason: string | null;
+  error: string | null;
+  started_ms: number;
+  finished_ms: number | null;
+  duration_ms: number | null;
+  summary: string;
+  results: TaskWorkerResult[];
+  output_bytes: number;
+  output_truncated: boolean;
+  rerun_of?: string;
+}
+
+export interface TasksQueryParams {
+  kind?: TaskKind | '';
+  status?: TaskStatus | '';
+  worker?: string;
+  q?: string;
+  before?: number;
+  limit?: number;
+}
+
+export interface TasksResponse {
+  tasks: TaskRecord[];
+}
+
+export interface TaskDetailResponse {
+  task: TaskRecord;
+}
+
+export interface TaskRerunResponse {
+  kind: TaskKind | string;
+  task_id?: string;
+  exec_id?: string;
+}

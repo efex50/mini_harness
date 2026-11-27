@@ -11,7 +11,10 @@ const tone = computed(() => {
   if (['active', 'online', 'ready', 'idle', 'connected', 'completed', 'approved', 'ok'].includes(s)) {
     return 'emerald';
   }
-  if (['busy', 'running', 'in_progress', 'pending', 'starting', 'frozen', 'waiting'].includes(s)) {
+  if (s === 'running') {
+    return 'blue';
+  }
+  if (['busy', 'in_progress', 'pending', 'starting', 'frozen', 'waiting', 'partial', 'timeout'].includes(s)) {
     return 'amber';
   }
   if (['revoked', 'error', 'failed', 'denied', 'disconnected', 'offline'].includes(s)) {
@@ -19,10 +22,12 @@ const tone = computed(() => {
   }
   return 'slate';
 });
+
+const isPulsing = computed(() => props.status.toLowerCase() === 'running');
 </script>
 
 <template>
-  <span class="status-pill" :class="`tone-${tone}`">
+  <span class="status-pill" :class="[`tone-${tone}`, { 'is-pulsing': isPulsing }]">
     <span class="status-dot" aria-hidden="true"></span>
     <span>{{ label ?? status }}</span>
   </span>
