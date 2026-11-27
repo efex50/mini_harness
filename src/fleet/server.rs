@@ -3072,7 +3072,10 @@ pub struct ShellHandle {
 }
 
 const MAX_SERVER_SHELLS: usize = 32;
-const SHELL_EVENT_BOUND: usize = 64;
+/// Output chunks buffered per shell. Bytes are bounded by the worker credit window
+/// (SHELL_CREDIT_WINDOW), so this only needs to be large enough for many tiny chunks
+/// (interactive echo) never to overflow while the WebSocket lags.
+const SHELL_EVENT_BOUND: usize = 8192;
 const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const SHELL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
