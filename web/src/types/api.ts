@@ -694,3 +694,62 @@ export interface BulkStreamEnvelope {
   ts_ms: number;
   payload: BulkStreamPayload;
 }
+
+export interface RunbookParam {
+  name: string;
+  label?: string | null;
+  default?: string | null;
+  required: boolean;
+  choices?: string[] | null;
+}
+
+export interface Runbook {
+  id: string;
+  name: string;
+  description: string;
+  command: string;
+  params: RunbookParam[];
+  selector: string;
+  allow_selector_override: boolean;
+  timeout_ms: number | null;
+  max_parallel: number | null;
+  created_by: string;
+  created_ms: number;
+  updated_ms: number;
+  last_run_ms: number | null;
+  last_bulk_id: string | null;
+}
+
+export interface RunbookPayload {
+  name: string;
+  description: string;
+  command: string;
+  params: RunbookParam[];
+  selector: string;
+  allow_selector_override: boolean;
+  timeout_ms?: number | null;
+  max_parallel?: number | null;
+}
+
+export interface RunbooksResponse {
+  runbooks: Runbook[];
+}
+
+export interface RunbookResponse {
+  runbook: Runbook;
+}
+
+export interface RunbookDeleteResponse {
+  deleted: boolean;
+}
+
+export interface RunbookRunRequest {
+  params: Record<string, string>;
+  selector?: string;
+}
+
+export interface RunbookRunResponse {
+  bulk_id: string;
+  workers: string[];
+  command: string;
+}

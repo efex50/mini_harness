@@ -6,6 +6,12 @@ import type {
   BulkExecResponse,
   BulkListResponse,
   BulkSnapshotResponse,
+  RunbookDeleteResponse,
+  RunbookPayload,
+  RunbookResponse,
+  RunbookRunRequest,
+  RunbookRunResponse,
+  RunbooksResponse,
   TaskDetailResponse,
   TaskRerunResponse,
   TasksQueryParams,
@@ -106,7 +112,11 @@ export async function apiPost<T>(url: string, payload: unknown = {}): Promise<T>
   return body as T;
 }
 
-async function apiMutate<T>(method: 'PATCH' | 'DELETE', url: string, payload?: unknown): Promise<T> {
+async function apiMutate<T>(
+  method: 'PUT' | 'PATCH' | 'DELETE',
+  url: string,
+  payload?: unknown
+): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (payload !== undefined) headers['Content-Type'] = 'application/json';
   if (csrfToken) headers['X-MH-CSRF'] = csrfToken;
@@ -127,6 +137,10 @@ async function apiMutate<T>(method: 'PATCH' | 'DELETE', url: string, payload?: u
     throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
   }
   return body as T;
+}
+
+export function apiPut<T>(url: string, payload: unknown): Promise<T> {
+  return apiMutate<T>('PUT', url, payload);
 }
 
 export function apiPatch<T>(url: string, payload: unknown): Promise<T> {
@@ -198,4 +212,27 @@ export async function fetchBulkExec(id: string): Promise<BulkSnapshotResponse> {
 
 export async function cancelBulkExec(id: string): Promise<BulkCancelResponse> {
   return apiPost<BulkCancelResponse>(`/api/exec/${encodeURIComponent(id)}/cancel`, {});
+}
+
+export async function fetchRunbooks(): Promise<RunbooksResponse> {
+  return apiGet<RunbooksResponse>('/api/runbooks');
+}
+
+export async function createRunbook(payload: RunbookPayload): Promise<RunbookResponse> {
+  return apiPost<RunbookResponse>('/api/runbooks', payload);
+}
+
+export async function updateRunbook(id: string, payload: RunbookPayload): Promise<RunbookResponse> {
+  return apiPut<RunbookResponse>(`/api/runbooks/${encodeURIComponent(id)}`, payload);
+}
+
+export async function deleteRunbook(id: string): Promise<RunbookDeleteResponse> {
+  return apiDelete<RunbookDeleteResponse>(`/api/runbooks/${encodeURIComponent(id)}`);
+}
+
+export async function runRunbook(
+  id: string,
+  payload: RunbookRunRequest
+): Promise<RunbookRunResponse> {
+  return apiPost<RunbookRunResponse>(`/api/runbooks/${encodeURIComponent(id)}/run`, payload);
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import BulkWorkerOutput from '@/components/BulkWorkerOutput.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import { formatBytes, formatDurationMs, formatRelativeTime, formatTimestamp } from '@/lib/format';
@@ -14,6 +15,8 @@ import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
 import type { BulkCounts, BulkExecRequest, BulkSummary } from '@/types/api';
 
+const route = useRoute();
+const router = useRouter();
 const session = useSessionStore();
 const fleet = useFleetStore();
 const bulkStore = useBulkExecStore();
@@ -129,7 +132,22 @@ onMounted(() => {
   if (!session.canOperate) return;
   void fleet.refreshWorkers();
   void bulkStore.loadRecent();
+  const runId = typeof route.query.run === 'string' ? route.query.run.trim() : '';
+  if (runId) {
+    void bulkStore.openRun(runId);
+  }
 });
+
+watch(
+  () => route.query.run,
+  (nextRun) => {
+    if (!session.canOperate) return;
+    const runId = typeof nextRun === 'string' ? nextRun.trim() : '';
+    if (runId && bulkStore.activeRun?.bulkId !== runId) {
+      void bulkStore.openRun(runId);
+    }
+  }
+);
 
 onBeforeUnmount(() => {
   bulkStore.closeStream();
@@ -227,6 +245,9 @@ async function handleSubmit(): Promise<void> {
 async function openHistoryRun(bulkId: string): Promise<void> {
   if (!session.canOperate) return;
   await bulkStore.openRun(bulkId);
+  if (bulkStore.activeRun?.bulkId === bulkId && route.query.run !== bulkId) {
+    void router.replace({ query: { ...route.query, run: bulkId } });
+  }
 }
 </script>
 

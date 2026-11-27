@@ -4,6 +4,7 @@ import ConnectionsView from '@/views/ConnectionsView.vue';
 import WorkersView from '@/views/WorkersView.vue';
 import TasksView from '@/views/TasksView.vue';
 import BulkExecView from '@/views/BulkExecView.vue';
+import RunbooksView from '@/views/RunbooksView.vue';
 import TokensView from '@/views/TokensView.vue';
 import AuditView from '@/views/AuditView.vue';
 import AgentView from '@/views/AgentView.vue';
@@ -40,6 +41,12 @@ export const router = createRouter({
       name: 'bulk',
       component: BulkExecView,
       meta: { title: 'Bulk exec' },
+    },
+    {
+      path: '/runbooks',
+      name: 'runbooks',
+      component: RunbooksView,
+      meta: { title: 'Runbooks' },
     },
     {
       path: '/tokens',
