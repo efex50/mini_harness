@@ -220,6 +220,56 @@ async fn connect_worker_with_shell(
     connect_worker_with_caps(fleet_addr, id, token, shell_pty, false).await
 }
 
+async fn connect_worker_with_shell_reattach(
+    fleet_addr: SocketAddr,
+    id: &str,
+    token: &str,
+) -> (
+    Welcome,
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    let stream = TcpStream::connect(fleet_addr).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let hello = WorkerHello {
+        msg_type: "worker_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token: Some(token.to_string()),
+        id: id.to_string(),
+        nonce: format!("nonce-{id}"),
+        version: "0.0.1".to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        hostname: "worker-host".to_string(),
+        cwd: "/tmp".to_string(),
+        tags: vec!["gpu".to_string()],
+        permission: "auto-read".to_string(),
+        allow_outside_workspace: false,
+        caps: WorkerCaps {
+            tools: vec!["read".to_string()],
+            prompt: true,
+            max_tasks: 1,
+            max_inflight: 4,
+            control: false,
+            exec_stream: false,
+            shell_pty: true,
+            shell_reattach: true,
+            introspect: false,
+            remote_approval: false,
+        },
+    };
+    let mut line = serde_json::to_string(&hello).unwrap();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+
+    let mut reader = BufReader::new(r);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await.unwrap();
+    let welcome: Welcome = serde_json::from_str(resp_line.trim()).unwrap();
+    (welcome, reader, w)
+}
+
 async fn connect_worker_with_caps(
     fleet_addr: SocketAddr,
     id: &str,
@@ -255,6 +305,7 @@ async fn connect_worker_with_caps(
             control: false,
             exec_stream: false,
             shell_pty,
+            shell_reattach: false,
             introspect,
             remote_approval: false,
         },
@@ -4233,6 +4284,427 @@ async fn worker_introspect_logs_processes_and_kill_rbac_and_audit() {
     }));
 
     intro_task.abort();
+    old_task.abort();
+    drop(h);
+}
+
+#[tokio::test]
+async fn shell_reattach_shadow_and_shells_listing_e2e() {
+    use futures_util::{SinkExt, StreamExt};
+    use mini_harness::fleet::proto::b64_encode;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::client_async;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let h = spawn_harness().await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+
+    let op_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+    )
+    .await;
+    let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
+
+    let wk_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+    )
+    .await;
+    let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
+
+    let (w_re, reader_re, mut writer_re) =
+        connect_worker_with_shell_reattach(h.fleet_addr, "w-re-1", &wk_secret).await;
+    assert!(w_re.ok);
+    let (w_old, reader_old, writer_old) =
+        connect_worker_with_shell(h.fleet_addr, "w-old-1", &wk_secret, true).await;
+    assert!(w_old.ok);
+    let old_task = spawn_echo_shell_worker(reader_old, writer_old);
+
+    let detach_count = Arc::new(AtomicUsize::new(0));
+    let close_count = Arc::new(AtomicUsize::new(0));
+    let inputs_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let detach_c = Arc::clone(&detach_count);
+    let close_c = Arc::clone(&close_count);
+    let inputs_c = Arc::clone(&inputs_seen);
+
+    let re_task = tokio::spawn(async move {
+        let mut lines = reader_re.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let method = msg.get("method").and_then(Value::as_str);
+            let id = msg.get("id").cloned();
+            match method {
+                Some("ping") if id.is_some() => {
+                    let mut s = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "ok": true },
+                    }))
+                    .unwrap();
+                    s.push('\n');
+                    if writer_re.write_all(s.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer_re.flush().await;
+                }
+                Some("shell/open") => {
+                    let mut s = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sandbox": "bwrap", "pid": 5678 },
+                    }))
+                    .unwrap();
+                    s.push('\n');
+                    if writer_re.write_all(s.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer_re.flush().await;
+                }
+                Some("shell/detach") => {
+                    detach_c.fetch_add(1, Ordering::SeqCst);
+                }
+                Some("shell/attach") => {
+                    let sid = msg["params"]["shell_id"].as_str().unwrap().to_string();
+                    let replay = b64_encode(b"replayed-banner\n");
+                    let mut out = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "shell/output",
+                        "params": { "shell_id": sid, "b64": replay },
+                    }))
+                    .unwrap();
+                    out.push('\n');
+                    let mut resp = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "replay_bytes": 16 },
+                    }))
+                    .unwrap();
+                    resp.push('\n');
+                    if writer_re.write_all(out.as_bytes()).await.is_err()
+                        || writer_re.write_all(resp.as_bytes()).await.is_err()
+                    {
+                        break;
+                    }
+                    let _ = writer_re.flush().await;
+                }
+                Some("shell/close") => {
+                    close_c.fetch_add(1, Ordering::SeqCst);
+                    let mut s = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "closed": true },
+                    }))
+                    .unwrap();
+                    s.push('\n');
+                    if writer_re.write_all(s.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer_re.flush().await;
+                }
+                Some("shell/input") => {
+                    let sid = msg["params"]["shell_id"].as_str().unwrap();
+                    let b64 = msg["params"]["b64"].as_str().unwrap();
+                    inputs_c.lock().unwrap().push(b64.to_string());
+                    let mut out = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "shell/output",
+                        "params": { "shell_id": sid, "b64": b64 },
+                    }))
+                    .unwrap();
+                    out.push('\n');
+                    if writer_re.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer_re.flush().await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let _ = poll_worker_status(h.admin_addr, &admin, "w-re-1", "online")
+        .await
+        .unwrap();
+    let _ = poll_worker_status(h.admin_addr, &admin, "w-old-1", "online")
+        .await
+        .unwrap();
+
+    // GET /api/workers/:id/shells RBAC + initial empty state.
+    let op_shells = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-re-1/shells",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(op_shells.status, 403);
+    let adm_shells = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-re-1/shells",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(adm_shells.status, 200);
+    assert_eq!(adm_shells.json()["shells"], json!([]));
+
+    // Ticket validation errors.
+    let both = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-re-1/shell/ticket",
+        &[("Authorization", &admin)],
+        Some(&json!({ "reattach": "s-1", "shadow": "s-1" }).to_string()),
+    )
+    .await;
+    assert_eq!(both.status, 400);
+
+    let bad_id = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-re-1/shell/ticket",
+        &[("Authorization", &admin)],
+        Some(&json!({ "reattach": "bad-id" }).to_string()),
+    )
+    .await;
+    assert_eq!(bad_id.status, 400);
+
+    let no_cap = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-old-1/shell/ticket",
+        &[("Authorization", &admin)],
+        Some(&json!({ "reattach": "s-1" }).to_string()),
+    )
+    .await;
+    assert_eq!(no_cap.status, 409);
+
+    let missing_sh = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-re-1/shell/ticket",
+        &[("Authorization", &admin)],
+        Some(&json!({ "reattach": "s-999" }).to_string()),
+    )
+    .await;
+    assert_eq!(missing_sh.status, 404);
+
+    // Open shell via bearer WS.
+    let open_url = format!(
+        "ws://{}/api/workers/w-re-1/shell?cols=80&rows=24",
+        h.admin_addr
+    );
+    let mut open_req = open_url.into_client_request().unwrap();
+    open_req
+        .headers_mut()
+        .insert("Authorization", admin.parse().unwrap());
+    let (mut ws1, _) = client_async(open_req, TcpStream::connect(h.admin_addr).await.unwrap())
+        .await
+        .unwrap();
+    let hello1: Value = match ws1.next().await.unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected hello, got {other:?}"),
+    };
+    assert_eq!(hello1["type"], "hello");
+    assert!(hello1.get("reattached").is_none());
+    let shell_id = hello1["shell_id"].as_str().unwrap().to_string();
+
+    // Listed as attached=true.
+    let list1 = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-re-1/shells",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(list1.status, 200);
+    let arr1 = list1.json()["shells"].as_array().unwrap().clone();
+    assert_eq!(arr1.len(), 1);
+    assert_eq!(arr1[0]["shell_id"], shell_id);
+    assert_eq!(arr1[0]["attached"], true);
+    assert_eq!(arr1[0]["viewers"], 0);
+
+    // Open shadow viewer via ticket.
+    let shadow_t = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-re-1/shell/ticket",
+        &[("Authorization", &admin)],
+        Some(&json!({ "shadow": shell_id }).to_string()),
+    )
+    .await;
+    assert_eq!(shadow_t.status, 200, "{}", shadow_t.body);
+    assert_eq!(shadow_t.json()["mode"], "shadow");
+    let shadow_ws_path = shadow_t.json()["ws_path"].as_str().unwrap().to_string();
+    let origin = format!("http://{}", h.admin_addr);
+    let mut sh_req = format!("ws://{}{shadow_ws_path}", h.admin_addr)
+        .into_client_request()
+        .unwrap();
+    sh_req
+        .headers_mut()
+        .insert("Origin", origin.parse().unwrap());
+    let (mut ws_sh, _) = client_async(sh_req, TcpStream::connect(h.admin_addr).await.unwrap())
+        .await
+        .unwrap();
+    let sh_hello: Value = match ws_sh.next().await.unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected shadow hello, got {other:?}"),
+    };
+    assert_eq!(sh_hello["shadow"], true);
+    assert_eq!(sh_hello["read_only"], true);
+    assert_eq!(sh_hello["shell_id"], shell_id);
+
+    // Shadow input is ignored; primary input reaches both primary and shadow.
+    ws_sh
+        .send(Message::Binary(b"ignored-shadow-input".to_vec().into()))
+        .await
+        .unwrap();
+    ws1.send(Message::Binary(b"ping1".to_vec().into()))
+        .await
+        .unwrap();
+    let p_echo = tokio::time::timeout(Duration::from_secs(3), ws1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_echo, Message::Binary(b"ping1".to_vec().into()));
+    let sh_echo = tokio::time::timeout(Duration::from_secs(3), ws_sh.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(sh_echo, Message::Binary(b"ping1".to_vec().into()));
+    assert_eq!(inputs_seen.lock().unwrap().len(), 1);
+
+    // Closing shadow viewer does not touch the primary shell.
+    ws_sh
+        .send(Message::Text(json!({ "type": "close" }).to_string().into()))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_sh.next()).await;
+    assert_eq!(close_count.load(Ordering::SeqCst), 0);
+
+    // Detach primary WS via Close frame -> shell stays alive (detached).
+    ws1.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while detach_count.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(close_count.load(Ordering::SeqCst), 0);
+
+    let list2 = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-re-1/shells",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let arr2 = list2.json()["shells"].as_array().unwrap().clone();
+    assert_eq!(arr2.len(), 1);
+    assert_eq!(arr2[0]["attached"], false);
+    assert!(arr2[0]["detached_since_ms"].as_u64().is_some());
+
+    // Reattach via ticket -> hello has reattached:true and receives replay.
+    let re_t = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-re-1/shell/ticket",
+        &[("Authorization", &admin)],
+        Some(&json!({ "reattach": shell_id, "cols": 110, "rows": 40 }).to_string()),
+    )
+    .await;
+    assert_eq!(re_t.status, 200, "{}", re_t.body);
+    assert_eq!(re_t.json()["mode"], "reattach");
+    let re_ws_path = re_t.json()["ws_path"].as_str().unwrap().to_string();
+    let mut re_req = format!("ws://{}{re_ws_path}", h.admin_addr)
+        .into_client_request()
+        .unwrap();
+    re_req
+        .headers_mut()
+        .insert("Origin", origin.parse().unwrap());
+    let (mut ws2, _) = client_async(re_req, TcpStream::connect(h.admin_addr).await.unwrap())
+        .await
+        .unwrap();
+    let hello2: Value = match ws2.next().await.unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected reattach hello, got {other:?}"),
+    };
+    assert_eq!(hello2["reattached"], true);
+    assert_eq!(hello2["shell_id"], shell_id);
+
+    let replay_frame = tokio::time::timeout(Duration::from_secs(3), ws2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        replay_frame,
+        Message::Binary(b"replayed-banner\n".to_vec().into())
+    );
+
+    // Explicit {"type":"close"} kills the shell.
+    ws2.send(Message::Text(json!({ "type": "close" }).to_string().into()))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws2.next()).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while close_count.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let list3 = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-re-1/shells",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(list3.json()["shells"], json!([]));
+
+    // Audit records include shell.detach, shell.reattach, shell.shadow.open, shell.shadow.close.
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?limit=100",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    for act in [
+        "shell.detach",
+        "shell.reattach",
+        "shell.shadow.open",
+        "shell.shadow.close",
+    ] {
+        assert!(
+            recs.iter()
+                .any(|r| r["action"] == act && r["outcome"] == "ok"),
+            "missing audit action {act}"
+        );
+    }
+
+    re_task.abort();
     old_task.abort();
     drop(h);
 }

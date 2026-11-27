@@ -102,6 +102,7 @@ async fn send_worker_hello(
             control: false,
             exec_stream: false,
             shell_pty: false,
+            shell_reattach: false,
             introspect: false,
             remote_approval: false,
         },

@@ -29,6 +29,7 @@ import type {
   WorkerLogsResponse,
   WorkerProcessesResponse,
   WorkerRejectResponse,
+  WorkerShellsResponse,
   WorkerShellTicketRequest,
   WorkerShellTicketResponse,
 } from '@/types/api';
@@ -328,6 +329,10 @@ export async function resolveApproval(
   allow: boolean
 ): Promise<ApprovalResolveResponse> {
   return apiPost<ApprovalResolveResponse>(`/api/approvals/${encodeURIComponent(id)}`, { allow });
+}
+
+export async function fetchWorkerShells(id: string): Promise<WorkerShellsResponse> {
+  return apiGet<WorkerShellsResponse>(`/api/workers/${encodeURIComponent(id)}/shells`);
 }
 
 export async function requestWorkerShellTicket(

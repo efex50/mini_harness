@@ -347,6 +347,7 @@ export interface WorkerInventoryView {
   token_name: string | null;
   allow_outside_workspace?: boolean;
   shell_pty?: boolean;
+  shell_reattach?: boolean;
   introspect?: boolean;
   health?: WorkerHealth | null;
   health_level?: WorkerHealthLevel | null;
@@ -382,25 +383,48 @@ export interface WorkerRejectResponse {
   rejected: boolean;
 }
 
+export type WorkerShellMode = 'open' | 'reattach' | 'shadow';
+
+export interface WorkerShellView {
+  shell_id: string;
+  worker_id: string;
+  owner_name: string;
+  attached: boolean;
+  detached_since_ms: number | null;
+  started_ms: number;
+  sandbox: string;
+  viewers: number;
+}
+
+export interface WorkerShellsResponse {
+  shells: WorkerShellView[];
+}
+
 export interface WorkerShellTicketRequest {
   cols: number;
   rows: number;
   record?: boolean;
+  reattach?: string;
+  shadow?: string;
 }
 
 export interface WorkerShellTicketResponse {
   ticket: string;
   expires_in: number;
   ws_path: string;
+  mode?: WorkerShellMode;
 }
 
 export type WorkerShellServerMessage =
   | {
       type: 'hello';
       shell_id: string;
-      sandbox: string;
+      sandbox?: string;
       worker: string;
       recording?: boolean;
+      reattached?: boolean;
+      shadow?: boolean;
+      read_only?: boolean;
     }
   | {
       type: 'exit';

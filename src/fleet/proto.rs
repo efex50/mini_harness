@@ -88,6 +88,9 @@ pub struct WorkerCaps {
     /// Worker supports interactive PTY shells (`shell/open`, `shell/input`, ...).
     #[serde(default)]
     pub shell_pty: bool,
+    /// Worker supports persistent / reattachable PTY shells (`shell/detach`, `shell/attach`).
+    #[serde(default)]
+    pub shell_reattach: bool,
     /// Worker supports process/log introspection (`worker/logs`, `worker/processes`, `worker/kill`).
     #[serde(default)]
     pub introspect: bool,
@@ -291,6 +294,8 @@ pub const EXEC_HARD_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Unacked byte window per remote shell before the worker pauses PTY reads (256 KiB).
 pub const SHELL_CREDIT_WINDOW: u64 = 256 * 1024;
+/// Maximum PTY output bytes retained in the worker's replay ring buffer (64 KiB).
+pub const SHELL_REPLAY_MAX_BYTES: usize = 64 * 1024;
 /// Maximum decoded payload bytes accepted per `shell/input` notification (64 KiB).
 pub const SHELL_INPUT_MAX_BYTES: usize = 64 * 1024;
 
@@ -300,6 +305,20 @@ pub struct ShellOpenParams {
     pub shell_id: String,
     pub cols: u16,
     pub rows: u16,
+}
+
+/// Server -> worker `shell/attach`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellAttachParams {
+    pub shell_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Server -> worker `shell/detach`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellDetachParams {
+    pub shell_id: String,
 }
 
 /// Server -> worker `shell/close`.
@@ -1101,6 +1120,7 @@ mod tests {
             !caps.exec_stream
                 && !caps.control
                 && !caps.shell_pty
+                && !caps.shell_reattach
                 && !caps.introspect
                 && !caps.remote_approval
         );
@@ -1120,5 +1140,6 @@ mod tests {
         }))
         .unwrap();
         assert!(!caps.remote_approval);
+        assert!(!caps.shell_reattach);
     }
 }

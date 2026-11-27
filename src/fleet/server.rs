@@ -937,6 +937,8 @@ fn build_inventory_view(
         prompt: false,
         shell_pty: false,
         introspect: false,
+        shell_reattach: false,
+        remote_approval: false,
         permission: None,
         cwd: None,
         token_name: None,
@@ -963,6 +965,8 @@ fn build_inventory_view(
         view.prompt = w.info.caps.prompt;
         view.shell_pty = w.info.caps.shell_pty;
         view.introspect = w.info.caps.introspect;
+        view.shell_reattach = w.info.caps.shell_reattach;
+        view.remote_approval = w.info.caps.remote_approval;
         view.permission = Some(w.info.permission.clone());
         view.cwd = Some(w.info.cwd.clone());
         view.token_name = Some(w.token_name.clone());
@@ -1647,10 +1651,16 @@ where
             .collect()
     };
     for entry in dead_shells {
-        let _ = entry.tx.try_send(ShellEvent::Exit {
+        let ev = ShellEvent::Exit {
             code: None,
             reason: "worker disconnected".to_string(),
-        });
+        };
+        if let Some(tx) = entry.tx {
+            let _ = tx.try_send(ev.clone());
+        }
+        for (_, vtx) in entry.viewers {
+            let _ = vtx.try_send(ev.clone());
+        }
     }
 
     Ok(())
@@ -3599,11 +3609,33 @@ async fn wait_exec_out_drained(received: &AtomicU64, expected: Option<u64>) {
     }
 }
 
-/// Server-side routing entry for an open interactive PTY shell.
+/// Server-side routing entry for an open or detached interactive PTY shell.
 struct ShellEntry {
     worker_id: String,
     worker_conn_id: u64,
-    tx: mpsc::Sender<ShellEvent>,
+    /// `None` when detached; `Some` while a primary admin WebSocket is attached.
+    tx: Option<mpsc::Sender<ShellEvent>>,
+    owner_token_id: String,
+    owner_name: String,
+    sandbox: String,
+    pid: Option<i64>,
+    started_ms: u64,
+    detached_since_ms: Option<u64>,
+    generation: u64,
+    viewers: Vec<(u64, mpsc::Sender<ShellEvent>)>,
+}
+
+/// Public view of an active (attached or detached) interactive PTY shell on a worker.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShellView {
+    pub shell_id: String,
+    pub worker_id: String,
+    pub owner_name: String,
+    pub attached: bool,
+    pub detached_since_ms: Option<u64>,
+    pub started_ms: u64,
+    pub sandbox: String,
+    pub viewers: usize,
 }
 
 /// Events streamed from a remote PTY shell on a worker.
@@ -3623,6 +3655,9 @@ pub struct ShellHandle {
 }
 
 const MAX_SERVER_SHELLS: usize = 32;
+const MAX_SHELL_VIEWERS: usize = 4;
+const SHELL_VIEWER_BOUND: usize = 1024;
+const SHELL_DETACHED_TTL: Duration = Duration::from_secs(3600);
 /// Output chunks buffered per shell. Bytes are bounded by the worker credit window
 /// (SHELL_CREDIT_WINDOW), so this only needs to be large enough for many tiny chunks
 /// (interactive echo) never to overflow while the WebSocket lags.
@@ -3665,6 +3700,8 @@ impl FleetState {
         worker: &Arc<WorkerHandle>,
         cols: u16,
         rows: u16,
+        owner_token_id: &str,
+        owner_name: &str,
     ) -> Result<ShellHandle, (i64, String)> {
         if !worker.info.caps.shell_pty {
             return Err((
@@ -3688,7 +3725,15 @@ impl FleetState {
                 ShellEntry {
                     worker_id: worker.info.id.clone(),
                     worker_conn_id: worker.conn_id,
-                    tx,
+                    tx: Some(tx),
+                    owner_token_id: owner_token_id.to_string(),
+                    owner_name: owner_name.to_string(),
+                    sandbox: String::new(),
+                    pid: None,
+                    started_ms: now_ms(),
+                    detached_since_ms: None,
+                    generation: 1,
+                    viewers: Vec::new(),
                 },
             );
         }
@@ -3714,6 +3759,13 @@ impl FleetState {
                     .unwrap_or("unknown")
                     .to_string();
                 let pid = val.get("pid").and_then(Value::as_i64);
+                {
+                    let mut shells = self.shells.lock().expect("shells lock poisoned");
+                    if let Some(entry) = shells.get_mut(&shell_id) {
+                        entry.sandbox = sandbox.clone();
+                        entry.pid = pid;
+                    }
+                }
                 Ok(ShellHandle {
                     shell_id,
                     worker_id: worker.info.id.clone(),
@@ -3862,28 +3914,48 @@ impl FleetState {
         else {
             return;
         };
-        let overflow_tx = {
+        let overflow_entry = {
             let mut shells = self.shells.lock().expect("shells lock poisoned");
-            let Some(entry) = shells.get(shell_id) else {
+            let Some(entry) = shells.get_mut(shell_id) else {
                 return;
             };
             if entry.worker_id != worker_id || entry.worker_conn_id != conn_id {
                 return;
             }
-            match entry.tx.try_send(ShellEvent::Output(data)) {
-                Ok(()) => return,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    let _ = shells.remove(shell_id);
-                    None
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => shells.remove(shell_id).map(|e| e.tx),
+            entry
+                .viewers
+                .retain(|(_, vtx)| vtx.try_send(ShellEvent::Output(data.clone())).is_ok());
+            match entry.tx.as_ref() {
+                None => return,
+                Some(tx) => match tx.try_send(ShellEvent::Output(data)) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        let removed = shells.remove(shell_id);
+                        (removed, false)
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let removed = shells.remove(shell_id);
+                        (removed, true)
+                    }
+                },
             }
         };
-        if let Some(tx) = overflow_tx {
-            let _ = tx.try_send(ShellEvent::Exit {
+        if let (Some(entry), overflow) = overflow_entry {
+            let reason = if overflow {
+                "server buffer overflow"
+            } else {
+                "client closed"
+            };
+            let ev = ShellEvent::Exit {
                 code: None,
-                reason: "server buffer overflow".to_string(),
-            });
+                reason: reason.to_string(),
+            };
+            if overflow && let Some(tx) = entry.tx {
+                let _ = tx.try_send(ev.clone());
+            }
+            for (_, vtx) in entry.viewers {
+                let _ = vtx.try_send(ev.clone());
+            }
         }
         let state = Arc::clone(self);
         let sid = shell_id.to_string();
@@ -3920,7 +3992,218 @@ impl FleetState {
             .and_then(Value::as_str)
             .unwrap_or("exited")
             .to_string();
-        let _ = entry.tx.try_send(ShellEvent::Exit { code, reason });
+        let ev = ShellEvent::Exit { code, reason };
+        if let Some(tx) = entry.tx {
+            let _ = tx.try_send(ev.clone());
+        }
+        for (_, vtx) in entry.viewers {
+            let _ = vtx.try_send(ev.clone());
+        }
+    }
+
+    fn spawn_detached_ttl(self: &Arc<Self>, shell_id: String, conn_id: u64, generation: u64) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(SHELL_DETACHED_TTL).await;
+            let should_close = {
+                let shells = state.shells.lock().expect("shells lock poisoned");
+                shells.get(&shell_id).is_some_and(|e| {
+                    e.tx.is_none() && e.generation == generation && e.worker_conn_id == conn_id
+                })
+            };
+            if should_close {
+                state.close_shell(&shell_id).await;
+            }
+        });
+    }
+
+    /// Detaches an open shell instead of killing it if the worker supports `shell_reattach`.
+    ///
+    /// Returns `false` if reattach is unsupported or the shell is unknown (caller should close).
+    pub fn detach_shell(self: &Arc<Self>, shell_id: &str) -> bool {
+        let Some((worker, conn_id)) = self.shell_worker(shell_id) else {
+            return false;
+        };
+        if !worker.info.caps.shell_reattach {
+            return false;
+        }
+        let generation = {
+            let mut shells = self.shells.lock().expect("shells lock poisoned");
+            let Some(entry) = shells.get_mut(shell_id) else {
+                return false;
+            };
+            if entry.worker_id != worker.info.id || entry.worker_conn_id != conn_id {
+                return false;
+            }
+            entry.tx = None;
+            entry.detached_since_ms = Some(now_ms());
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.generation
+        };
+        if worker
+            .rpc
+            .notify_sync("shell/detach", json!({ "shell_id": shell_id }))
+            .is_err()
+        {
+            return false;
+        }
+        self.spawn_detached_ttl(shell_id.to_string(), conn_id, generation);
+        true
+    }
+
+    /// Reattaches the owning admin to a detached shell on `worker` and requests replay from the ring.
+    pub async fn attach_shell(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        shell_id: &str,
+        token_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<ShellHandle, (i64, String)> {
+        let (tx, events) = mpsc::channel(SHELL_EVENT_BOUND);
+        let (prev_detached_since, attach_gen, sandbox, pid) = {
+            let mut shells = self.shells.lock().expect("shells lock poisoned");
+            let Some(entry) = shells.get_mut(shell_id) else {
+                return Err((ERR_INVALID_PARAMS, "unknown shell".to_string()));
+            };
+            if entry.worker_id != worker.info.id || entry.worker_conn_id != worker.conn_id {
+                return Err((ERR_INVALID_PARAMS, "unknown shell".to_string()));
+            }
+            if entry.tx.is_some() {
+                return Err((ERR_WORKER_BUSY, "shell is attached elsewhere".to_string()));
+            }
+            if entry.owner_token_id != token_id {
+                return Err((ERR_DENIED, "shell belongs to another admin".to_string()));
+            }
+            let prev = entry.detached_since_ms;
+            entry.tx = Some(tx);
+            entry.detached_since_ms = None;
+            entry.generation = entry.generation.wrapping_add(1);
+            (prev, entry.generation, entry.sandbox.clone(), entry.pid)
+        };
+
+        let res = tokio::time::timeout(
+            SHELL_OPEN_TIMEOUT,
+            worker.rpc.request(
+                "shell/attach",
+                json!({
+                    "shell_id": shell_id,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            ),
+        )
+        .await;
+
+        match res {
+            Ok(Ok(_val)) => Ok(ShellHandle {
+                shell_id: shell_id.to_string(),
+                worker_id: worker.info.id.clone(),
+                sandbox,
+                pid,
+                events,
+            }),
+            Ok(Err(err)) => {
+                let reverted_gen = {
+                    let mut shells = self.shells.lock().expect("shells lock poisoned");
+                    if let Some(entry) = shells.get_mut(shell_id)
+                        && entry.worker_id == worker.info.id
+                        && entry.worker_conn_id == worker.conn_id
+                        && entry.generation == attach_gen
+                    {
+                        entry.tx = None;
+                        entry.detached_since_ms = prev_detached_since.or_else(|| Some(now_ms()));
+                        entry.generation = entry.generation.wrapping_add(1);
+                        Some(entry.generation)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(generation) = reverted_gen {
+                    self.spawn_detached_ttl(shell_id.to_string(), worker.conn_id, generation);
+                }
+                Err(parse_rpc_error(&err))
+            }
+            Err(_) => {
+                let reverted_gen = {
+                    let mut shells = self.shells.lock().expect("shells lock poisoned");
+                    if let Some(entry) = shells.get_mut(shell_id)
+                        && entry.worker_id == worker.info.id
+                        && entry.worker_conn_id == worker.conn_id
+                        && entry.generation == attach_gen
+                    {
+                        entry.tx = None;
+                        entry.detached_since_ms = prev_detached_since.or_else(|| Some(now_ms()));
+                        entry.generation = entry.generation.wrapping_add(1);
+                        Some(entry.generation)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(generation) = reverted_gen {
+                    self.spawn_detached_ttl(shell_id.to_string(), worker.conn_id, generation);
+                }
+                Err((ERR_TIMEOUT, "shell/attach timed out".to_string()))
+            }
+        }
+    }
+
+    /// Registers a read-only shadow viewer on an existing shell on `worker_id`.
+    pub fn shadow_shell(
+        &self,
+        worker_id: &str,
+        shell_id: &str,
+    ) -> Result<(u64, mpsc::Receiver<ShellEvent>), (i64, String)> {
+        let mut shells = self.shells.lock().expect("shells lock poisoned");
+        let Some(entry) = shells.get_mut(shell_id) else {
+            return Err((ERR_INVALID_PARAMS, "unknown shell".to_string()));
+        };
+        if entry.worker_id != worker_id {
+            return Err((ERR_INVALID_PARAMS, "unknown shell".to_string()));
+        }
+        if entry.viewers.len() >= MAX_SHELL_VIEWERS {
+            return Err((
+                ERR_WORKER_BUSY,
+                format!("max shadow viewers ({MAX_SHELL_VIEWERS}) reached"),
+            ));
+        }
+        let viewer_id = self.task_seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(SHELL_VIEWER_BOUND);
+        entry.viewers.push((viewer_id, tx));
+        Ok((viewer_id, rx))
+    }
+
+    /// Unregisters a shadow viewer from `shell_id`.
+    pub fn remove_shell_viewer(&self, shell_id: &str, viewer_id: u64) {
+        let mut shells = self.shells.lock().expect("shells lock poisoned");
+        if let Some(entry) = shells.get_mut(shell_id) {
+            entry.viewers.retain(|(id, _)| *id != viewer_id);
+        }
+    }
+
+    /// Lists active (attached and detached) shells currently tracked for `worker_id`.
+    pub fn list_shells(&self, worker_id: &str) -> Vec<ShellView> {
+        let shells = self.shells.lock().expect("shells lock poisoned");
+        let mut out: Vec<ShellView> = shells
+            .iter()
+            .filter(|(_, e)| e.worker_id == worker_id)
+            .map(|(id, e)| ShellView {
+                shell_id: id.clone(),
+                worker_id: e.worker_id.clone(),
+                owner_name: e.owner_name.clone(),
+                attached: e.tx.is_some(),
+                detached_since_ms: e.detached_since_ms,
+                started_ms: e.started_ms,
+                sandbox: e.sandbox.clone(),
+                viewers: e.viewers.len(),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.started_ms
+                .cmp(&b.started_ms)
+                .then_with(|| a.shell_id.cmp(&b.shell_id))
+        });
+        out
     }
 }
 
@@ -4133,6 +4416,7 @@ mod tests {
                 control: false,
                 exec_stream: false,
                 shell_pty: false,
+                shell_reattach: false,
                 introspect: false,
                 remote_approval: false,
             },
@@ -5666,7 +5950,11 @@ mod tests {
             serde_json::from_str(&lines_no.next_line().await.unwrap().unwrap()).unwrap();
         assert!(w_no_welcome.ok);
         let no_handle = state.worker("w-noshell").unwrap();
-        let err = state.open_shell(&no_handle, 80, 24).await.err().unwrap();
+        let err = state
+            .open_shell(&no_handle, 80, 24, "tok-a", "admin-a")
+            .await
+            .err()
+            .unwrap();
         assert_eq!(err.0, ERR_DENIED);
         drop(cli_w_no);
         drop(lines_no);
@@ -5714,7 +6002,11 @@ mod tests {
         });
 
         let w1_handle = state.worker("w-shell-1").unwrap();
-        let mut shell = state.open_shell(&w1_handle, 80, 24).await.ok().unwrap();
+        let mut shell = state
+            .open_shell(&w1_handle, 80, 24, "tok-a", "admin-a")
+            .await
+            .ok()
+            .unwrap();
         assert_eq!(shell.sandbox, "off");
         assert_eq!(shell.pid, Some(4242));
         let (lines1, mut cli_w1) = responder1.await.unwrap();
@@ -5774,6 +6066,198 @@ mod tests {
         drop(cli_w2);
         drop(lines2);
         h2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shell_detach_reattach_ownership_and_shadow_viewers() {
+        use crate::fleet::proto::b64_encode;
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50501".parse().unwrap();
+
+        let mut hello = test_worker_hello("w-reattach", "n-reattach", None);
+        hello.caps.shell_pty = true;
+        hello.caps.shell_reattach = true;
+        let (srv, cli) = duplex(32 * 1024);
+        let (r, w) = tokio::io::split(srv);
+        let (cli_r, mut cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r).lines();
+        let wh = tokio::spawn(handle_worker(r, w, peer, Arc::clone(&state), hello));
+        let welcome: Welcome =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome.ok);
+
+        let closed_seen = Arc::new(AtomicBool::new(false));
+        let detach_seen = Arc::new(AtomicBool::new(false));
+        let closed_c = Arc::clone(&closed_seen);
+        let detach_c = Arc::clone(&detach_seen);
+        let (attach_seen_tx, mut attach_seen_rx) = mpsc::channel::<String>(4);
+
+        let worker_task = tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("shell/open") => {
+                        let sid = msg["params"]["shell_id"].as_str().unwrap().to_string();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "shell_id": sid, "sandbox": "bwrap", "pid": 777 }
+                        });
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        cli_w.write_all(out.as_bytes()).await.unwrap();
+                        cli_w.flush().await.unwrap();
+                    }
+                    Some("shell/detach") => {
+                        detach_c.store(true, Ordering::SeqCst);
+                    }
+                    Some("shell/attach") => {
+                        let sid = msg["params"]["shell_id"].as_str().unwrap().to_string();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "replay_bytes": 0 }
+                        });
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        cli_w.write_all(out.as_bytes()).await.unwrap();
+                        cli_w.flush().await.unwrap();
+                        let _ = attach_seen_tx.send(sid).await;
+                    }
+                    Some("shell/close") => {
+                        closed_c.store(true, Ordering::SeqCst);
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "closed": true }
+                        });
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        cli_w.write_all(out.as_bytes()).await.unwrap();
+                        cli_w.flush().await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            cli_w
+        });
+
+        let w_handle = state.worker("w-reattach").unwrap();
+        let shell = state
+            .open_shell(&w_handle, 80, 24, "tok-owner", "owner-admin")
+            .await
+            .unwrap();
+        let sid = shell.shell_id.clone();
+
+        // Register two shadow viewers; fill the second one to verify slow viewers are dropped without closing the shell.
+        let (v1_id, mut v1_rx) = state.shadow_shell("w-reattach", &sid).unwrap();
+        let (v2_id, v2_rx) = state.shadow_shell("w-reattach", &sid).unwrap();
+        let listed = state.list_shells("w-reattach");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].attached);
+        assert_eq!(listed[0].viewers, 2);
+
+        // Detach the shell; worker receives shell/detach, never shell/close.
+        assert!(state.detach_shell(&sid));
+        drop(shell);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !detach_seen.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!closed_seen.load(Ordering::SeqCst));
+        let listed_det = state.list_shells("w-reattach");
+        assert_eq!(listed_det.len(), 1);
+        assert!(!listed_det[0].attached);
+        assert!(listed_det[0].detached_since_ms.is_some());
+
+        // Output arriving while detached is dropped silently for primary (shell stays alive),
+        // while healthy shadow viewer still receives it.
+        state.route_shell_output(
+            "w-reattach",
+            w_handle.conn_id,
+            &json!({ "shell_id": sid, "b64": b64_encode(b"while-detached") }),
+        );
+        let v1_ev = tokio::time::timeout(Duration::from_secs(1), v1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v1_ev, ShellEvent::Output(b"while-detached".to_vec()));
+        assert!(!closed_seen.load(Ordering::SeqCst));
+        assert_eq!(state.list_shells("w-reattach").len(), 1);
+
+        // Overflow viewer 2 (> 1024 msgs without draining) -> dropped silently without closing the shell.
+        for _ in 0..(SHELL_VIEWER_BOUND + 5) {
+            state.route_shell_output(
+                "w-reattach",
+                w_handle.conn_id,
+                &json!({ "shell_id": sid, "b64": b64_encode(b"x") }),
+            );
+            let _ = v1_rx.try_recv();
+        }
+        assert_eq!(state.list_shells("w-reattach")[0].viewers, 1);
+        assert!(!closed_seen.load(Ordering::SeqCst));
+        drop(v2_rx);
+        let _ = v2_id;
+
+        // Attach by another token id is denied.
+        let denied = state
+            .attach_shell(&w_handle, &sid, "tok-other", 100, 30)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(denied.0, ERR_DENIED);
+
+        // Attach by owner succeeds.
+        let mut reattached = state
+            .attach_shell(&w_handle, &sid, "tok-owner", 100, 30)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), attach_seen_rx.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(sid.as_str())
+        );
+
+        // Second attach while attached -> ERR_WORKER_BUSY.
+        let busy = state
+            .attach_shell(&w_handle, &sid, "tok-owner", 80, 24)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(busy.0, ERR_WORKER_BUSY);
+
+        // Output sent after attach is delivered on both the new handle and shadow viewer 1.
+        state.route_shell_output(
+            "w-reattach",
+            w_handle.conn_id,
+            &json!({ "shell_id": sid, "b64": b64_encode(b"after-attach") }),
+        );
+        let pri_ev = tokio::time::timeout(Duration::from_secs(1), reattached.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pri_ev, ShellEvent::Output(b"after-attach".to_vec()));
+        let shd_ev = tokio::time::timeout(Duration::from_secs(1), v1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shd_ev, ShellEvent::Output(b"after-attach".to_vec()));
+
+        state.remove_shell_viewer(&sid, v1_id);
+        assert_eq!(state.list_shells("w-reattach")[0].viewers, 0);
+
+        state.close_shell(&sid).await;
+        assert!(closed_seen.load(Ordering::SeqCst));
+        assert!(state.list_shells("w-reattach").is_empty());
+
+        worker_task.abort();
+        wh.abort();
     }
 
     #[tokio::test]
