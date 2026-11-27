@@ -1,16 +1,26 @@
 export type AdminLevel = 'viewer' | 'operator' | 'admin';
+export type ShellRecordingPolicy = 'off' | 'optional' | 'required';
 
 export interface SessionResponse {
   authenticated: boolean;
   csrf?: string;
   level?: AdminLevel | null;
   token_name?: string | null;
+  step_up_remaining_secs?: number;
+  shell_recording?: ShellRecordingPolicy;
 }
 
 export interface LoginResponse {
   ok: boolean;
   csrf: string;
   level?: AdminLevel | null;
+  step_up_remaining_secs?: number;
+  shell_recording?: ShellRecordingPolicy;
+}
+
+export interface ReauthResponse {
+  ok: boolean;
+  step_up_remaining_secs: number;
 }
 
 export interface Overview {
@@ -83,6 +93,8 @@ export interface TokenView {
   expired?: boolean;
   scope?: TokenScope | null;
   admin_level?: AdminLevel | null;
+  enroll?: boolean;
+  bound_worker?: string | null;
 }
 
 export interface CreateTokenResponse {
@@ -285,6 +297,21 @@ export interface AuditQueryParams {
 
 export type WorkerControlAction = 'drain' | 'undrain' | 'shutdown' | 'restart';
 
+export type WorkerHealthLevel = 'ok' | 'warn' | 'crit';
+
+export interface WorkerHealth {
+  load?: [number, number, number];
+  cpus?: number;
+  mem_total_bytes?: number;
+  mem_available_bytes?: number;
+  disk_free_bytes?: number;
+  disk_total_bytes?: number;
+  uptime_secs?: number;
+  worker_uptime_secs?: number;
+  acp_tasks?: number;
+  execs?: number;
+}
+
 export interface WorkerInventoryView {
   id: string;
   /** online | busy | degraded | offline */
@@ -317,10 +344,555 @@ export interface WorkerInventoryView {
   permission: string | null;
   cwd: string | null;
   token_name: string | null;
+  allow_outside_workspace?: boolean;
+  shell_pty?: boolean;
+  introspect?: boolean;
+  health?: WorkerHealth | null;
+  health_level?: WorkerHealthLevel | null;
+  health_age_secs?: number | null;
+  approved?: boolean;
+  pending_since?: number | null;
 }
 
 export interface WorkersResponse {
   server_version: string;
   persistent: boolean;
   workers: WorkerInventoryView[];
+}
+
+export interface EnrollWorkerRequest {
+  name?: string;
+  ttl_secs?: number;
+  tags?: string[];
+}
+
+export interface EnrollWorkerResponse {
+  token: TokenView;
+  secret: string;
+  command: string;
+  expires_at: number;
+}
+
+export interface WorkerApproveResponse {
+  worker: WorkerInventoryView;
+}
+
+export interface WorkerRejectResponse {
+  rejected: boolean;
+}
+
+export interface WorkerShellTicketRequest {
+  cols: number;
+  rows: number;
+  record?: boolean;
+}
+
+export interface WorkerShellTicketResponse {
+  ticket: string;
+  expires_in: number;
+  ws_path: string;
+}
+
+export type WorkerShellServerMessage =
+  | {
+      type: 'hello';
+      shell_id: string;
+      sandbox: string;
+      worker: string;
+      recording?: boolean;
+    }
+  | {
+      type: 'exit';
+      code?: number | null;
+      reason?: string | null;
+    }
+  | {
+      type: 'error';
+      error: string;
+    };
+
+export type WorkerProcessKind = 'prompt' | 'exec' | 'shell' | string;
+
+export interface WorkerProcess {
+  kind: WorkerProcessKind;
+  id: string;
+  started_ms: number;
+  pid: number | null;
+  summary: string;
+}
+
+export interface WorkerProcessesResponse {
+  processes: WorkerProcess[];
+}
+
+export interface WorkerKillProcessRequest {
+  kind: WorkerProcessKind;
+  id: string;
+}
+
+export interface WorkerKillProcessResponse {
+  killed: boolean;
+}
+
+export interface WorkerLogLine {
+  ts_ms: number;
+  level: string;
+  msg: string;
+}
+
+export interface WorkerLogsResponse {
+  lines: WorkerLogLine[];
+}
+
+export type WorkerExecStreamKind = 'stdout' | 'stderr';
+
+export type WorkerPromptInnerEvent =
+  | { kind: 'agent'; text: string }
+  | { kind: 'thought'; text: string }
+  | { kind: 'tool_call'; id: string; title: string; status: string }
+  | {
+      kind: 'tool_update';
+      id: string;
+      title?: string | null;
+      status?: string | null;
+      output?: string | null;
+    }
+  | { kind: 'tool'; name: string; summary: string; is_error?: boolean }
+  | { kind: 'status'; text: string }
+  | { kind: 'error'; text?: string; message?: string; error?: string }
+  | { kind: 'blocked'; title: string }
+  | { kind: string; [key: string]: unknown };
+
+export type WorkerStreamPayload =
+  | {
+      kind: 'task_start';
+      task_id: string;
+      text: string;
+      actor?: string;
+      backend?: string | null;
+      model?: string | null;
+      reasoning?: string | null;
+    }
+  | {
+      kind: 'prompt';
+      task_id: string;
+      event: WorkerPromptInnerEvent;
+    }
+  | {
+      kind: 'task_done';
+      task_id: string;
+      stop_reason?: string | null;
+      error?: string | null;
+      duration_ms?: number;
+      dropped_events?: number;
+    }
+  | {
+      kind: 'exec_start';
+      exec_id: string;
+      command: string;
+      cwd?: string | null;
+      actor?: string;
+    }
+  | {
+      kind: 'exec_out';
+      exec_id: string;
+      stream: WorkerExecStreamKind;
+      b64: string;
+    }
+  | {
+      kind: 'gap';
+      exec_id?: string | null;
+      dropped: number;
+    }
+  | {
+      kind: 'exec_exit';
+      exec_id: string;
+      status: string;
+      exit_code?: number | null;
+      duration_ms?: number;
+      dropped_bytes?: number;
+      streamed?: boolean;
+      error?: string | null;
+    };
+
+export interface WorkerStreamEnvelope {
+  epoch: number;
+  seq: number;
+  ts_ms: number;
+  payload: WorkerStreamPayload;
+}
+
+export interface WorkerPromptRequest {
+  text: string;
+  backend?: string;
+  model?: string;
+  reasoning?: string;
+}
+
+export interface WorkerPromptResponse {
+  task_id: string;
+}
+
+export interface WorkerExecRequest {
+  command: string;
+  cwd?: string;
+  timeout_ms?: number;
+}
+
+export interface WorkerExecResponse {
+  exec_id: string;
+}
+
+export type WorkerCancelRequest = { task_id: string } | { exec_id: string };
+
+export interface WorkerCancelResponse {
+  cancelled: boolean;
+}
+
+export interface ExecOutputSegment {
+  stream: WorkerExecStreamKind | 'gap';
+  text: string;
+  bytes: number;
+}
+
+export interface ConsoleExecEntry {
+  kind: 'exec';
+  uid: string;
+  execId: string;
+  command: string;
+  cwd: string | null;
+  actor: string;
+  tsMs: number;
+  status: string;
+  running: boolean;
+  exitCode: number | null;
+  durationMs: number | null;
+  droppedBytes: number;
+  streamed: boolean;
+  error: string | null;
+  segments: ExecOutputSegment[];
+  retainedBytes: number;
+  truncated: boolean;
+}
+
+export interface ConsolePromptEntry {
+  kind: 'prompt';
+  uid: string;
+  taskId: string;
+  promptText: string;
+  actor: string;
+  backend: string | null;
+  model: string | null;
+  reasoning: string | null;
+  tsMs: number;
+  running: boolean;
+  stopReason: string | null;
+  error: string | null;
+  durationMs: number | null;
+  droppedEvents: number;
+  userMessage: ChatMessage;
+  assistantMessage: ChatMessage;
+}
+
+export interface ConsoleGapEntry {
+  kind: 'gap';
+  uid: string;
+  tsMs: number;
+  dropped: number;
+}
+
+export type ConsoleEntry = ConsoleExecEntry | ConsolePromptEntry | ConsoleGapEntry;
+
+export type TaskKind = 'prompt' | 'exec' | 'tool';
+
+export type TaskStatus =
+  | 'running'
+  | 'ok'
+  | 'failed'
+  | 'partial'
+  | 'cancelled'
+  | 'timeout'
+  | 'error'
+  | 'aborted';
+
+export interface TaskActor {
+  channel: 'ctl' | 'admin' | string;
+  token_id?: string;
+  token_name?: string;
+  peer?: string;
+}
+
+export interface TaskWorkerResult {
+  worker: string;
+  status: string;
+  exit_code: number | null;
+  duration_ms: number | null;
+  summary: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  kind: TaskKind;
+  actor: TaskActor;
+  selector: string;
+  workers: string[];
+  text: string;
+  params: Record<string, unknown>;
+  status: TaskStatus;
+  exit_code: number | null;
+  stop_reason: string | null;
+  error: string | null;
+  started_ms: number;
+  finished_ms: number | null;
+  duration_ms: number | null;
+  summary: string;
+  results: TaskWorkerResult[];
+  output_bytes: number;
+  output_truncated: boolean;
+  rerun_of?: string;
+}
+
+export interface TasksQueryParams {
+  kind?: TaskKind | '';
+  status?: TaskStatus | '';
+  worker?: string;
+  q?: string;
+  before?: number;
+  limit?: number;
+}
+
+export interface TasksResponse {
+  tasks: TaskRecord[];
+}
+
+export interface TaskDetailResponse {
+  task: TaskRecord;
+}
+
+export interface TaskRerunResponse {
+  kind: TaskKind | string;
+  task_id?: string;
+  exec_id?: string;
+}
+
+export type BulkRowStatus =
+  | 'queued'
+  | 'running'
+  | 'ok'
+  | 'failed'
+  | 'timeout'
+  | 'cancelled'
+  | 'denied'
+  | 'busy'
+  | 'offline'
+  | string;
+
+export interface BulkCounts {
+  ok: number;
+  failed: number;
+  timeout: number;
+  cancelled: number;
+  denied: number;
+  busy: number;
+  offline: number;
+}
+
+export interface BulkExecRequest {
+  selector: string;
+  command: string;
+  cwd?: string;
+  timeout_ms?: number;
+  max_parallel?: number;
+}
+
+export interface BulkExecResponse {
+  bulk_id: string;
+  workers: string[];
+}
+
+export interface BulkSummary {
+  bulk_id: string;
+  command: string;
+  selector: string;
+  started_ms: number;
+  done: boolean;
+  counts: BulkCounts;
+}
+
+export interface BulkListResponse {
+  bulks: BulkSummary[];
+}
+
+export interface BulkRowSnapshot {
+  worker: string;
+  exec_id: string | null;
+  status: BulkRowStatus;
+  exit_code: number | null;
+  duration_ms: number | null;
+  bytes: number;
+  dropped_bytes: number;
+}
+
+export interface BulkGroup {
+  key: string;
+  exit_code: number | null;
+  status: BulkRowStatus;
+  workers: string[];
+  sample: string;
+  bytes: number;
+}
+
+export interface BulkSnapshotResponse {
+  bulk_id: string;
+  command: string;
+  cwd?: string | null;
+  selector: string;
+  max_parallel: number;
+  started_ms: number;
+  done: boolean;
+  rows: BulkRowSnapshot[];
+  counts: BulkCounts;
+  groups?: BulkGroup[];
+  duration_ms?: number | null;
+}
+
+export interface BulkCancelResponse {
+  cancelled: boolean;
+}
+
+export type BulkStreamPayload =
+  | {
+      kind: 'bulk_start';
+      bulk_id: string;
+      command: string;
+      cwd?: string | null;
+      selector: string;
+      workers: string[];
+      max_parallel: number;
+      actor?: string;
+    }
+  | {
+      kind: 'row';
+      worker: string;
+      exec_id?: string | null;
+      status: BulkRowStatus;
+    }
+  | {
+      kind: 'out';
+      worker: string;
+      exec_id?: string | null;
+      stream: WorkerExecStreamKind;
+      b64: string;
+    }
+  | {
+      kind: 'gap';
+      worker: string;
+      exec_id?: string | null;
+      dropped: number;
+    }
+  | {
+      kind: 'exit';
+      worker: string;
+      exec_id?: string | null;
+      status: BulkRowStatus;
+      exit_code: number | null;
+      duration_ms: number | null;
+      dropped_bytes?: number;
+    }
+  | {
+      kind: 'bulk_done';
+      bulk_id: string;
+      counts: BulkCounts;
+      groups: BulkGroup[];
+      duration_ms: number;
+    };
+
+export interface BulkStreamEnvelope {
+  seq: number;
+  ts_ms: number;
+  payload: BulkStreamPayload;
+}
+
+export interface RunbookParam {
+  name: string;
+  label?: string | null;
+  default?: string | null;
+  required: boolean;
+  choices?: string[] | null;
+}
+
+export interface Runbook {
+  id: string;
+  name: string;
+  description: string;
+  command: string;
+  params: RunbookParam[];
+  selector: string;
+  allow_selector_override: boolean;
+  timeout_ms: number | null;
+  max_parallel: number | null;
+  created_by: string;
+  created_ms: number;
+  updated_ms: number;
+  last_run_ms: number | null;
+  last_bulk_id: string | null;
+}
+
+export interface RunbookPayload {
+  name: string;
+  description: string;
+  command: string;
+  params: RunbookParam[];
+  selector: string;
+  allow_selector_override: boolean;
+  timeout_ms?: number | null;
+  max_parallel?: number | null;
+}
+
+export interface RunbooksResponse {
+  runbooks: Runbook[];
+}
+
+export interface RunbookResponse {
+  runbook: Runbook;
+}
+
+export interface RunbookDeleteResponse {
+  deleted: boolean;
+}
+
+export interface RunbookRunRequest {
+  params: Record<string, string>;
+  selector?: string;
+}
+
+export interface RunbookRunResponse {
+  bulk_id: string;
+  workers: string[];
+  command: string;
+}
+
+export interface ShellRecordingRecord {
+  id: string;
+  shell_id: string;
+  worker: string;
+  actor: string;
+  started_ms: number;
+  duration_ms: number;
+  bytes: number;
+  width: number;
+  height: number;
+  file: string;
+  truncated: boolean;
+  input_recorded: boolean;
+  dropped_events?: number;
+}
+
+export interface RecordingsQueryParams {
+  worker?: string;
+  limit?: number;
+}
+
+export interface RecordingsResponse {
+  recordings: ShellRecordingRecord[];
 }

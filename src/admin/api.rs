@@ -1,31 +1,52 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast};
 use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{Role as WsRole, WebSocketConfig};
 
 use crate::admin::agent::{
     AdminAgent, AdminAgentConfig, AdminAgentEvent, AdminAgentStatus, ApproveOutcome,
 };
 use crate::admin::auth::{
-    AdminAuth, AdminIdentity, AdminPrincipal, AuthFailure, AuthKind, LoginError,
-    SESSION_COOKIE_NAME, extract_session_cookie,
+    AdminAuth, AdminIdentity, AdminPrincipal, AuthFailure, AuthKind, LoginError, ReauthError,
+    SESSION_COOKIE_NAME, extract_bearer_token, extract_session_cookie,
 };
+use crate::admin::bulk::{BulkExecBody, BulkExecManager, BulkStreamEvent};
 use crate::admin::http::{
-    HttpRequest, HttpResponse, ParseError, format_sse_event, read_http_request, write_sse_headers,
+    HttpRequest, HttpResponse, ParseError, format_sse_event, format_sse_event_str,
+    read_http_request, write_sse_headers,
 };
 use crate::admin::rbac::required_level;
+use crate::admin::recording::{
+    RecordingStore, ShellRecording, default_recordings_dir_for, is_safe_recording_id,
+};
+use crate::admin::shell::{
+    DEFAULT_SHELL_COLS, DEFAULT_SHELL_ROWS, MAX_WS_FRAME_BYTES, ShellTicketStore, TicketGrant,
+    TicketIssueError, clamp_shell_dim, clamp_shell_dim_u64, compute_websocket_accept,
+    validate_ws_upgrade_headers,
+};
+use crate::admin::workers::{
+    AdminWorkerHub, WorkerCancelBody, WorkerExecBody, WorkerPromptBody, WorkerStreamEvent,
+    map_fleet_error,
+};
 use crate::config::BackendPreset;
 use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
-use crate::fleet::proto::{ControlAction, random_hex_secure};
+use crate::fleet::proto::{ControlAction, random_hex_secure, validate_worker_id};
 use crate::fleet::registry::ConnEvent;
+use crate::fleet::runbooks::{RunbookError, RunbookInput};
+use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
 
@@ -34,6 +55,8 @@ const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// How often an open SSE stream re-validates the credential behind it.
 const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_HTTP_CONNS: usize = 256;
+const MAX_CONCURRENT_SHELL_WS: usize = 16;
+const SHELL_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct AdminServerConfig {
@@ -42,7 +65,11 @@ pub struct AdminServerConfig {
     pub extra_hosts: Vec<String>,
     pub tls: Option<TlsServerOptions>,
     pub insecure_non_loopback: bool,
+    /// Step-up re-auth window for sensitive actions (`None` = 5 minutes).
+    pub step_up_window: Option<Duration>,
     pub agent_cfg: AdminAgentConfig,
+    pub shell_recording: ShellRecording,
+    pub shell_record_input: bool,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +88,16 @@ struct CreateTokenBody {
     /// Required when `role` is `admin` (admin-panel token): `viewer`, `operator` or `admin`.
     #[serde(default)]
     admin_level: Option<AdminLevel>,
+}
+
+#[derive(Default, Deserialize)]
+struct EnrollBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +123,30 @@ struct ControlBody {
 }
 
 #[derive(Deserialize)]
+struct KillProcessBody {
+    kind: String,
+    id: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RunRunbookBody {
+    #[serde(default)]
+    params: HashMap<String, String>,
+    #[serde(default)]
+    selector: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ShellTicketBody {
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    record: Option<bool>,
+}
+
+#[derive(Deserialize)]
 struct PatchWorkerBody {
     #[serde(default)]
     extra_tags: Option<Vec<String>>,
@@ -99,28 +160,33 @@ const MAX_TAGS: usize = 32;
 const MAX_TAG_LEN: usize = 64;
 const MAX_NOTES_LEN: usize = 2000;
 
+fn validate_tag_list(label: &str, list: &[String]) -> Result<(), String> {
+    if list.len() > MAX_TAGS {
+        return Err(format!("{label}: at most {MAX_TAGS} tags"));
+    }
+    for tag in list {
+        let t = tag.trim();
+        if t.is_empty()
+            || t.chars().count() > MAX_TAG_LEN
+            || !t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        {
+            return Err(format!(
+                "{label}: invalid tag `{tag}` (1-{MAX_TAG_LEN} chars of [A-Za-z0-9._:-])"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_patch_body(body: &PatchWorkerBody) -> Result<(), String> {
     for (label, list) in [
         ("extra_tags", &body.extra_tags),
         ("removed_tags", &body.removed_tags),
     ] {
         let Some(list) = list else { continue };
-        if list.len() > MAX_TAGS {
-            return Err(format!("{label}: at most {MAX_TAGS} tags"));
-        }
-        for tag in list {
-            let t = tag.trim();
-            if t.is_empty()
-                || t.chars().count() > MAX_TAG_LEN
-                || !t
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
-            {
-                return Err(format!(
-                    "{label}: invalid tag `{tag}` (1-{MAX_TAG_LEN} chars of [A-Za-z0-9._:-])"
-                ));
-            }
-        }
+        validate_tag_list(label, list)?;
     }
     if body
         .notes
@@ -135,9 +201,17 @@ fn validate_patch_body(body: &PatchWorkerBody) -> Result<(), String> {
 struct AdminAppState {
     core: AdminCore,
     agent: Arc<AdminAgent>,
+    workers: Arc<AdminWorkerHub>,
+    bulk: Arc<BulkExecManager>,
     auth: AdminAuth,
+    shell_tickets: ShellTicketStore,
+    shell_limit: Arc<Semaphore>,
+    recordings: Arc<RecordingStore>,
+    shell_recording: ShellRecording,
     tls_enabled: bool,
     scheme: &'static str,
+    fleet_addr: String,
+    fleet_tls: bool,
 }
 
 /// Binds to `cfg.listen` and serves the admin HTTP/HTTPS + SSE server.
@@ -186,7 +260,10 @@ pub async fn serve_admin_with_listener(
         cfg.admin_token.as_deref(),
         &cfg.extra_hosts,
     )?;
-    let auth = auth.with_tokens(Arc::clone(&core.tokens));
+    let mut auth = auth.with_tokens(Arc::clone(&core.tokens));
+    if let Some(window) = cfg.step_up_window {
+        auth = auth.with_step_up_window(window);
+    }
 
     let tls_enabled = acceptor.is_some();
     let scheme = if tls_enabled { "https" } else { "http" };
@@ -198,12 +275,35 @@ pub async fn serve_admin_with_listener(
         eprintln!("mini_harness admin token (generated once): {tok}");
     }
 
+    let workers = AdminWorkerHub::new(core.clone());
+    let bulk = BulkExecManager::new(core.clone());
+    let fleet_addr = cfg.agent_cfg.fleet_addr.clone();
+    let fleet_tls = cfg
+        .agent_cfg
+        .fleet_tls
+        .as_ref()
+        .is_some_and(|t| t.is_enabled());
+    let recordings_dir = core
+        .fleet
+        .cfg
+        .token_store_path
+        .as_deref()
+        .map(default_recordings_dir_for);
+    let recordings = RecordingStore::open(recordings_dir, cfg.shell_record_input);
     let app = Arc::new(AdminAppState {
         core,
         agent,
+        workers,
+        bulk,
         auth,
+        shell_tickets: ShellTicketStore::new(),
+        shell_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_WS)),
+        recordings,
+        shell_recording: cfg.shell_recording,
         tls_enabled,
         scheme,
+        fleet_addr,
+        fleet_tls,
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
 
@@ -257,6 +357,24 @@ pub async fn serve_admin_with_listener(
                 handle_agent_sse(&app_clone, &req, peer, &mut writer_half).await;
                 return;
             }
+            if req.method == "GET"
+                && let Some(worker_id) = strip_segment(&req.path, "/api/workers/", "/stream")
+            {
+                handle_worker_sse(&app_clone, &req, peer, worker_id, &mut writer_half).await;
+                return;
+            }
+            if req.method == "GET"
+                && let Some(bulk_id) = strip_segment(&req.path, "/api/exec/", "/stream")
+            {
+                handle_bulk_sse(&app_clone, &req, peer, bulk_id, &mut writer_half).await;
+                return;
+            }
+            if req.method == "GET"
+                && let Some(worker_id) = strip_segment(&req.path, "/api/workers/", "/shell")
+            {
+                handle_worker_shell(&app_clone, &req, peer, worker_id, reader, writer_half).await;
+                return;
+            }
 
             let resp = dispatch_request(&app_clone, &req, peer).await;
             let _ = resp.write_to(&mut writer_half).await;
@@ -274,17 +392,28 @@ async fn dispatch_request(
 
     // Public endpoints.
     if method == "GET" && path == "/" {
-        return serve_admin_html();
+        let host = req.header("host").unwrap_or("").trim();
+        return serve_admin_html(host);
     }
     if method == "GET" && path == "/api/session" {
         let (principal, csrf) = app.auth.session_status(req, peer);
+        let step_up_remaining_secs = if principal.is_some() {
+            app.auth
+                .authenticate_request(req, app.scheme, peer)
+                .map(|ident| app.auth.step_up_remaining(&ident))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         return HttpResponse::json(
             200,
             &json!({
                 "authenticated": principal.is_some(),
+                "step_up_remaining_secs": step_up_remaining_secs,
                 "csrf": csrf,
                 "level": principal.as_ref().map(|p| p.level),
                 "token_name": principal.as_ref().map(|p| p.token_name.clone()),
+                "shell_recording": app.shell_recording.as_str(),
             }),
         );
     }
@@ -327,11 +456,126 @@ async fn dispatch_request(
         return handle_audit_query(app, req);
     }
 
-    let resp = dispatch_authenticated(app, req, &identity).await;
+    if method == "POST" && path == "/api/reauth" {
+        let resp = handle_reauth(app, req, &identity, peer);
+        audit_admin_request(app, req, actor, &resp);
+        return resp;
+    }
+
+    // Step-up (F5): sensitive actions need a re-authentication within the last 5 minutes.
+    if let Some(reason) = step_up_reason(app, req)
+        && !app.auth.is_step_up_fresh(&identity)
+    {
+        let resp = HttpResponse::json(
+            403,
+            &json!({
+                "error": format!("step-up re-authentication required ({reason})"),
+                "step_up_required": true,
+            }),
+        );
+        audit_admin_request(app, req, actor, &resp);
+        return resp;
+    }
+
+    let resp = dispatch_authenticated(app, req, peer, &identity, &actor).await;
     if method != "GET" {
         audit_admin_request(app, req, actor, &resp);
     }
     resp
+}
+
+/// `POST /api/reauth {token}`: refreshes the cookie session's step-up window.
+fn handle_reauth(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+    peer: SocketAddr,
+) -> HttpResponse {
+    let Ok(body) = serde_json::from_slice::<LoginBody>(&req.body) else {
+        return HttpResponse::error_json(400, "invalid JSON body");
+    };
+    match app.auth.reauthenticate(identity, peer, body.token.trim()) {
+        Ok(()) => HttpResponse::json(
+            200,
+            &json!({
+                "ok": true,
+                "step_up_remaining_secs": app.auth.step_up_remaining(identity),
+            }),
+        ),
+        Err(ReauthError::InvalidToken) => HttpResponse::error_json(401, "invalid token"),
+        Err(ReauthError::RateLimited) => HttpResponse::error_json(429, "too many attempts"),
+        Err(ReauthError::NotASession) => HttpResponse::error_json(
+            400,
+            "step-up applies to browser sessions only (bearer requests are always fresh)",
+        ),
+        Err(ReauthError::SessionGone) => HttpResponse::error_json(401, "session expired"),
+    }
+}
+
+/// Why `req` needs a fresh step-up re-authentication, or `None` if it does not.
+///
+/// Sensitive: token creation, worker enrollment, worker shutdown/restart, remote shell
+/// tickets, and any exec / prompt / bulk exec / runbook run / re-run that reaches a worker
+/// started with `--allow-outside-workspace`. Unknown targets are not treated as sensitive here
+/// (the handler rejects them anyway).
+fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str> {
+    if req.method != "POST" {
+        return None;
+    }
+    let segs: Vec<&str> = req
+        .path
+        .trim_start_matches("/api/")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let fleet = &app.core.fleet;
+    let worker_outside = |id: &str| {
+        fleet
+            .worker(id)
+            .is_some_and(|w| w.info.allow_outside_workspace)
+    };
+    let selector_outside = |raw: &str| {
+        crate::fleet::proto::Selector::parse(raw).is_ok_and(|sel| {
+            fleet
+                .matching_workers(&sel)
+                .iter()
+                .any(|w| w.info.allow_outside_workspace)
+        })
+    };
+    match segs.as_slice() {
+        ["tokens"] => Some("token create"),
+        ["enroll"] => Some("worker enrollment"),
+        ["workers", _, "shell", "ticket"] => Some("remote shell"),
+        ["workers", _, "control"] => matches!(
+            body.get("action").and_then(Value::as_str),
+            Some("shutdown" | "restart")
+        )
+        .then_some("worker shutdown/restart"),
+        ["workers", id, "exec" | "prompt"] => {
+            worker_outside(id).then_some("worker allows access outside its workspace")
+        }
+        ["exec"] => body
+            .get("selector")
+            .and_then(Value::as_str)
+            .is_some_and(selector_outside)
+            .then_some("target worker allows access outside its workspace"),
+        ["runbooks", id, "run"] => {
+            let rb = app.core.runbooks.get(id)?;
+            let sel = body
+                .get("selector")
+                .and_then(Value::as_str)
+                .unwrap_or(&rb.selector);
+            (selector_outside(sel) || selector_outside(&rb.selector))
+                .then_some("target worker allows access outside its workspace")
+        }
+        ["tasks", id, "rerun"] => {
+            let rec = app.core.history.get(id)?;
+            (rec.workers.iter().any(|w| worker_outside(w)) || selector_outside(&rec.selector))
+                .then_some("target worker allows access outside its workspace")
+        }
+        _ => None,
+    }
 }
 
 /// Audit actor for an authenticated admin request: channel, token id/name and admin level.
@@ -359,17 +603,46 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         .collect();
     match segs.as_slice() {
         ["tokens"] if method == "POST" => ("token.create".to_string(), None),
+        ["enroll"] if method == "POST" => ("token.enroll".to_string(), None),
         ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
-        ["workers", id, "control"] => ("worker.control".to_string(), Some((*id).to_string())),
+        ["workers", id, "shell", "ticket"] if method == "POST" => {
+            ("shell.ticket".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id, "processes", "kill"] if method == "POST" => {
+            ("worker.process.kill".to_string(), Some((*id).to_string()))
+        }
+        ["recordings"] if method == "GET" => ("recording.list".to_string(), None),
+        ["recordings", id] if method == "GET" => {
+            ("recording.download".to_string(), Some((*id).to_string()))
+        }
+        [
+            "workers",
+            id,
+            op @ ("control" | "prompt" | "exec" | "cancel" | "approve" | "reject"),
+        ] => (format!("worker.{op}"), Some((*id).to_string())),
         ["workers", id] if method == "PATCH" => {
             ("worker.update".to_string(), Some((*id).to_string()))
         }
         ["workers", id] if method == "DELETE" => {
             ("worker.forget".to_string(), Some((*id).to_string()))
         }
+        ["tasks", id, "rerun"] => ("task.rerun".to_string(), Some((*id).to_string())),
+        ["runbooks"] if method == "POST" => ("runbook.create".to_string(), None),
+        ["runbooks", id] if method == "PUT" => {
+            ("runbook.update".to_string(), Some((*id).to_string()))
+        }
+        ["runbooks", id] if method == "DELETE" => {
+            ("runbook.delete".to_string(), Some((*id).to_string()))
+        }
+        ["runbooks", id, "run"] if method == "POST" => {
+            ("runbook.run".to_string(), Some((*id).to_string()))
+        }
+        ["exec"] if method == "POST" => ("bulk.exec".to_string(), None),
+        ["exec", id, "cancel"] => ("bulk.cancel".to_string(), Some((*id).to_string())),
         ["agent", op] => (format!("admin_agent.{op}"), None),
         ["logout"] => ("admin.logout".to_string(), None),
+        ["reauth"] => ("admin.reauth".to_string(), None),
         _ => (
             format!("admin.{}", segs.join("."))
                 .trim_end_matches('.')
@@ -386,7 +659,16 @@ fn audit_admin_request(
     actor: AuditActor,
     resp: &HttpResponse,
 ) {
-    let (action, target) = admin_audit_action(&req.method, &req.path);
+    record_admin_audit(&app.core.audit, req, actor, resp);
+}
+
+fn record_admin_audit(
+    audit: &crate::fleet::audit::AuditLog,
+    req: &HttpRequest,
+    actor: AuditActor,
+    resp: &HttpResponse,
+) {
+    let (action, mut target) = admin_audit_action(&req.method, &req.path);
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     let mut detail = serde_json::Map::new();
     for key in [
@@ -403,25 +685,65 @@ fn audit_admin_request(
         "action",
         "extra_tags",
         "removed_tags",
+        "task_id",
+        "exec_id",
+        "timeout_ms",
+        "timeout_secs",
+        "max_parallel",
+        "record",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
         }
     }
-    if let Some(notes) = body.get("notes").and_then(Value::as_str) {
-        detail.insert("notes".to_string(), Value::String(truncate_detail(notes)));
+    if action == "token.enroll" {
+        if let Some(tags) = body.get("tags").filter(|v| v.is_array()) {
+            detail.insert("tags".to_string(), tags.clone());
+        }
+    } else {
+        for key in ["notes", "text", "command", "cwd", "selector"] {
+            if let Some(val) = body.get(key).and_then(Value::as_str) {
+                detail.insert(key.to_string(), Value::String(truncate_detail(val)));
+            }
+        }
     }
-    if let Some(text) = body.get("text").and_then(Value::as_str) {
-        detail.insert("text".to_string(), Value::String(truncate_detail(text)));
+    if action == "worker.process.kill" {
+        if let Some(kind) = body.get("kind").and_then(Value::as_str) {
+            detail.insert("kind".to_string(), Value::String(truncate_detail(kind)));
+        }
+        if let Some(id) = body.get("id").and_then(Value::as_str) {
+            detail.insert("id".to_string(), Value::String(truncate_detail(id)));
+        }
     }
-    // Response fields worth keeping (never the created token secret).
+    if action == "runbook.run"
+        && let Some(params_obj) = body.get("params").and_then(Value::as_object)
+    {
+        let mut logged_params = serde_json::Map::new();
+        for (k, v) in params_obj {
+            if let Some(s) = v.as_str() {
+                logged_params.insert(k.clone(), Value::String(truncate_chars(s, 200)));
+            }
+        }
+        detail.insert("params".to_string(), Value::Object(logged_params));
+    }
+    // Response fields worth keeping (never the created token secret or enroll command).
     if let Ok(resp_body) = serde_json::from_slice::<Value>(&resp.body) {
-        for key in ["kicked", "disconnected", "resolved", "cancelled"] {
+        for key in [
+            "kicked",
+            "disconnected",
+            "resolved",
+            "cancelled",
+            "task_id",
+            "exec_id",
+            "bulk_id",
+            "rejected",
+            "killed",
+        ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());
             }
         }
-        if action == "token.create"
+        if (action == "token.create" || action == "token.enroll")
             && let Some(id) = resp_body.pointer("/token/id").and_then(Value::as_str)
         {
             detail.insert("token_id".to_string(), Value::String(id.to_string()));
@@ -431,6 +753,17 @@ fn audit_admin_request(
             {
                 detail.insert("expires_at".to_string(), exp.clone());
             }
+        }
+        if action == "runbook.create"
+            && let Some(id) = resp_body.pointer("/runbook/id").and_then(Value::as_str)
+        {
+            target = Some(id.to_string());
+            detail.insert("runbook_id".to_string(), Value::String(id.to_string()));
+        }
+        if action == "runbook.run"
+            && let Some(cmd) = resp_body.get("command").and_then(Value::as_str)
+        {
+            detail.insert("command".to_string(), Value::String(truncate_detail(cmd)));
         }
     }
     detail.insert("status".to_string(), json!(resp.status));
@@ -446,15 +779,9 @@ fn audit_admin_request(
             .unwrap_or_else(|| format!("HTTP {}", resp.status))
     };
     match resp.status {
-        200..=299 => app.core.audit.ok(&action, actor, target, detail),
-        401 | 403 | 429 => app
-            .core
-            .audit
-            .denied(&action, actor, target, detail, err_msg()),
-        _ => app
-            .core
-            .audit
-            .error(&action, actor, target, detail, err_msg()),
+        200..=299 => audit.ok(&action, actor, target, detail),
+        401 | 403 | 429 => audit.denied(&action, actor, target, detail, err_msg()),
+        _ => audit.error(&action, actor, target, detail, err_msg()),
     }
 }
 
@@ -518,10 +845,164 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn handle_tasks_query(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
+    let mut q = TaskQuery {
+        limit: 100,
+        ..TaskQuery::default()
+    };
+    for pair in req.query.as_deref().unwrap_or("").split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = percent_decode(v);
+        match k {
+            "limit" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    q.limit = n;
+                }
+            }
+            "kind" if !v.is_empty() => {
+                q.kind = match v.as_str() {
+                    "prompt" => Some(TaskKind::Prompt),
+                    "exec" => Some(TaskKind::Exec),
+                    "tool" => Some(TaskKind::Tool),
+                    _ => return HttpResponse::error_json(400, &format!("invalid task kind `{v}`")),
+                };
+            }
+            "status" if !v.is_empty() => q.status = Some(v),
+            "worker" if !v.is_empty() => q.worker = Some(v),
+            "q" if !v.is_empty() => q.contains = Some(v),
+            "before" if !v.is_empty() => q.before_ms = v.parse().ok(),
+            _ => {}
+        }
+    }
+    let tasks = app.core.history.query(&q);
+    HttpResponse::json(200, &json!({ "tasks": tasks }))
+}
+
+async fn handle_task_rerun(
+    app: &AdminAppState,
+    id: &str,
+    identity: &AdminIdentity,
+    actor: &AuditActor,
+) -> HttpResponse {
+    let Some(orig) = app.core.history.get(id) else {
+        return HttpResponse::error_json(404, &format!("task `{id}` not found"));
+    };
+    const BULK_UNSUPPORTED: &str =
+        "rerun not supported for this task (bulk exec rerun comes with the bulk exec view)";
+    match orig.kind {
+        TaskKind::Prompt => {
+            if orig.workers.len() != 1 {
+                return HttpResponse::error_json(400, BULK_UNSUPPORTED);
+            }
+            let worker_id = &orig.workers[0];
+            let body = WorkerPromptBody {
+                text: orig.text,
+                backend: orig
+                    .params
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                model: orig
+                    .params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                reasoning: orig
+                    .params
+                    .get("reasoning")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                timeout_secs: orig.params.get("timeout_secs").and_then(Value::as_u64),
+                show_thoughts: orig
+                    .params
+                    .get("show_thoughts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            match app
+                .workers
+                .start_prompt(
+                    worker_id,
+                    body,
+                    actor.clone(),
+                    identity.principal.token_name.clone(),
+                    Some(orig.id),
+                )
+                .await
+            {
+                Ok(task_id) => {
+                    HttpResponse::json(202, &json!({ "task_id": task_id, "kind": "prompt" }))
+                }
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        TaskKind::Exec => {
+            if orig.workers.len() > 1 || orig.id.starts_with("b-") {
+                let body = BulkExecBody {
+                    selector: orig.selector.clone(),
+                    command: orig.text.clone(),
+                    cwd: orig
+                        .params
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    timeout_ms: orig.params.get("timeout_ms").and_then(Value::as_u64),
+                    max_parallel: orig
+                        .params
+                        .get("max_parallel")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok()),
+                    runbook_id: None,
+                    runbook_name: None,
+                };
+                return match app.bulk.start(
+                    body,
+                    actor.clone(),
+                    TaskActor::from_audit("admin", actor),
+                    Some(orig.id),
+                ) {
+                    Ok((bulk_id, _workers)) => {
+                        HttpResponse::json(202, &json!({ "kind": "bulk", "bulk_id": bulk_id }))
+                    }
+                    Err((status, msg)) => HttpResponse::error_json(status, &msg),
+                };
+            }
+            if orig.workers.len() != 1 {
+                return HttpResponse::error_json(400, BULK_UNSUPPORTED);
+            }
+            let worker_id = &orig.workers[0];
+            let body = WorkerExecBody {
+                command: orig.text,
+                cwd: orig
+                    .params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                timeout_ms: orig.params.get("timeout_ms").and_then(Value::as_u64),
+            };
+            match app.workers.start_exec(
+                worker_id,
+                body,
+                actor.clone(),
+                identity.principal.token_name.clone(),
+                Some(orig.id),
+            ) {
+                Ok(exec_id) => {
+                    HttpResponse::json(202, &json!({ "exec_id": exec_id, "kind": "exec" }))
+                }
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        TaskKind::Tool => HttpResponse::error_json(400, BULK_UNSUPPORTED),
+    }
+}
+
 async fn dispatch_authenticated(
     app: &AdminAppState,
     req: &HttpRequest,
+    peer: SocketAddr,
     identity: &AdminIdentity,
+    actor: &AuditActor,
 ) -> HttpResponse {
     let auth_kind = &identity.kind;
     let method = req.method.as_str();
@@ -605,6 +1086,85 @@ async fn dispatch_authenticated(
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
         }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/approve") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/approve") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.approve_worker(id) {
+                Ok(view) => HttpResponse::json(200, &json!({ "worker": view })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/reject") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/reject") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.reject_worker(id) {
+                Ok(()) => HttpResponse::json(200, &json!({ "rejected": true })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/shell/ticket") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/shell/ticket") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            handle_shell_ticket(app, req, peer, id, identity)
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/prompt") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/prompt") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: WorkerPromptBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app
+                .workers
+                .start_prompt(
+                    id,
+                    body,
+                    actor.clone(),
+                    identity.principal.token_name.clone(),
+                    None,
+                )
+                .await
+            {
+                Ok(task_id) => HttpResponse::json(202, &json!({ "task_id": task_id })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/exec") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/exec") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: WorkerExecBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.workers.start_exec(
+                id,
+                body,
+                actor.clone(),
+                identity.principal.token_name.clone(),
+                None,
+            ) {
+                Ok(exec_id) => HttpResponse::json(202, &json!({ "exec_id": exec_id })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/cancel") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/cancel") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: WorkerCancelBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.workers.cancel(id, body, identity.principal.level) {
+                Ok(cancelled) => HttpResponse::json(200, &json!({ "cancelled": cancelled })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
         ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/control") => {
             let Some(id) = strip_segment(p, "/api/workers/", "/control") else {
                 return HttpResponse::error_json(404, "not found");
@@ -632,8 +1192,314 @@ async fn dispatch_authenticated(
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
         }
+        ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/logs") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/logs") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let since = match query_param(req.query.as_deref(), "since").filter(|s| !s.is_empty()) {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return HttpResponse::error_json(400, "invalid `since` query parameter");
+                    }
+                },
+                None => None,
+            };
+            let limit = match query_param(req.query.as_deref(), "limit").filter(|s| !s.is_empty()) {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) => Some(v.min(1000)),
+                    Err(_) => {
+                        return HttpResponse::error_json(400, "invalid `limit` query parameter");
+                    }
+                },
+                None => None,
+            };
+            match app.core.worker_logs(id, since, limit).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/processes") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/processes") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.worker_processes(id).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/processes/kill") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/processes/kill") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: KillProcessBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            if !matches!(body.kind.as_str(), "prompt" | "exec" | "shell") {
+                return HttpResponse::error_json(
+                    400,
+                    "invalid process kind (expected prompt|exec|shell)",
+                );
+            }
+            if body.id.trim().is_empty() {
+                return HttpResponse::error_json(400, "process id must be non-empty");
+            }
+            if body.kind == "shell" && identity.principal.level < AdminLevel::Admin {
+                return HttpResponse::error_json(
+                    403,
+                    "insufficient role: killing a shell requires admin",
+                );
+            }
+            match app.core.worker_kill_process(id, &body.kind, &body.id).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", "/api/exec") => {
+            let body: BulkExecBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.bulk.start(
+                body,
+                actor.clone(),
+                TaskActor::from_audit("admin", actor),
+                None,
+            ) {
+                Ok((bulk_id, workers)) => {
+                    HttpResponse::json(202, &json!({ "bulk_id": bulk_id, "workers": workers }))
+                }
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", "/api/exec") => HttpResponse::json(200, &json!({ "bulks": app.bulk.list() })),
+        ("POST", p) if p.starts_with("/api/exec/") && p.ends_with("/cancel") => {
+            let Some(id) = strip_segment(p, "/api/exec/", "/cancel") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let cancelled = app.bulk.cancel(id);
+            HttpResponse::json(200, &json!({ "cancelled": cancelled }))
+        }
+        ("GET", p) if p.starts_with("/api/exec/") => {
+            let Some(id) = p
+                .strip_prefix("/api/exec/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.bulk.snapshot(id) {
+                Some(snap) => HttpResponse::json(200, &snap),
+                None => HttpResponse::error_json(404, &format!("bulk exec `{id}` not found")),
+            }
+        }
+        ("GET", "/api/runbooks") => {
+            HttpResponse::json(200, &json!({ "runbooks": app.core.runbooks.list() }))
+        }
+        ("POST", "/api/runbooks") => {
+            let body: RunbookInput = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            let created_by = if identity.principal.token_name.trim().is_empty() {
+                "admin"
+            } else {
+                identity.principal.token_name.as_str()
+            };
+            match app.core.runbooks.create(body, created_by) {
+                Ok(rb) => HttpResponse::json(201, &json!({ "runbook": rb })),
+                Err(err) => map_runbook_err(err),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/runbooks/") && p.ends_with("/run") => {
+            let Some(id) = strip_segment(p, "/api/runbooks/", "/run") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: RunRunbookBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+                RunRunbookBody::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+                }
+            };
+            let Some(rb) = app.core.runbooks.get(id) else {
+                return HttpResponse::error_json(404, &format!("runbook `{id}` not found"));
+            };
+            let effective_selector = match body.selector.as_deref().map(str::trim) {
+                Some(sel) if sel != rb.selector => {
+                    if !rb.allow_selector_override {
+                        return HttpResponse::error_json(
+                            403,
+                            "selector override is not allowed for this runbook",
+                        );
+                    }
+                    sel.to_string()
+                }
+                _ => rb.selector.clone(),
+            };
+            let rendered = match app.core.runbooks.render(&rb, &body.params) {
+                Ok(cmd) => cmd,
+                Err(msg) => return HttpResponse::error_json(400, &msg),
+            };
+            let bulk_body = BulkExecBody {
+                selector: effective_selector,
+                command: rendered.clone(),
+                cwd: None,
+                timeout_ms: rb.timeout_ms,
+                max_parallel: rb.max_parallel,
+                runbook_id: Some(rb.id.clone()),
+                runbook_name: Some(rb.name.clone()),
+            };
+            match app.bulk.start(
+                bulk_body,
+                actor.clone(),
+                TaskActor::from_audit("admin", actor),
+                None,
+            ) {
+                Ok((bulk_id, workers)) => {
+                    let _ = app.core.runbooks.mark_run(&rb.id, &bulk_id);
+                    HttpResponse::json(
+                        202,
+                        &json!({
+                            "bulk_id": bulk_id,
+                            "workers": workers,
+                            "command": rendered,
+                        }),
+                    )
+                }
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/runbooks/") => {
+            let Some(id) = p
+                .strip_prefix("/api/runbooks/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.runbooks.get(id) {
+                Some(rb) => HttpResponse::json(200, &json!({ "runbook": rb })),
+                None => HttpResponse::error_json(404, &format!("runbook `{id}` not found")),
+            }
+        }
+        ("PUT", p) if p.starts_with("/api/runbooks/") => {
+            let Some(id) = p
+                .strip_prefix("/api/runbooks/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: RunbookInput = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.core.runbooks.update(id, body) {
+                Ok(rb) => HttpResponse::json(200, &json!({ "runbook": rb })),
+                Err(err) => map_runbook_err(err),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/runbooks/") => {
+            let Some(id) = p
+                .strip_prefix("/api/runbooks/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.runbooks.delete(id) {
+                Ok(true) => HttpResponse::json(200, &json!({ "deleted": true })),
+                Ok(false) => HttpResponse::error_json(404, &format!("runbook `{id}` not found")),
+                Err(err) => map_runbook_err(err),
+            }
+        }
+        ("GET", "/api/tasks") => handle_tasks_query(app, req),
+        ("GET", p) if p.starts_with("/api/tasks/") && p.ends_with("/output") => {
+            let Some(id) = strip_segment(p, "/api/tasks/", "/output") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.history.read_output(id) {
+                Some(bytes) => HttpResponse::new(200)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(bytes),
+                None => HttpResponse::error_json(404, &format!("no stored output for task `{id}`")),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/tasks/") => {
+            let Some(id) = p
+                .strip_prefix("/api/tasks/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.history.get(id) {
+                Some(task) => HttpResponse::json(200, &json!({ "task": task })),
+                None => HttpResponse::error_json(404, &format!("task `{id}` not found")),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/tasks/") && p.ends_with("/rerun") => {
+            let Some(id) = strip_segment(p, "/api/tasks/", "/rerun") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            handle_task_rerun(app, id, identity, actor).await
+        }
+        ("GET", "/api/recordings") => handle_recordings_list(app, req),
+        ("GET", p) if p.starts_with("/api/recordings/") => handle_recording_download(app, p, actor),
         ("GET", "/api/tokens") => {
             HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))
+        }
+        ("POST", "/api/enroll") => {
+            let body: EnrollBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+                EnrollBody::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+                }
+            };
+            if let Some(tags) = &body.tags
+                && let Err(msg) = validate_tag_list("tags", tags)
+            {
+                return HttpResponse::error_json(400, &msg);
+            }
+            let name = body.name.as_deref().unwrap_or("enroll");
+            let ttl_secs = body.ttl_secs.unwrap_or(900).clamp(60, 86_400);
+            match app.core.create_token_with(
+                name,
+                Role::Worker,
+                CreateTokenOpts {
+                    ttl_secs: Some(ttl_secs),
+                    scope: None,
+                    admin_level: None,
+                    enroll: true,
+                },
+            ) {
+                Ok(created) => {
+                    let mut command = format!(
+                        "mini_harness worker --server {} --token {}",
+                        app.fleet_addr, created.secret
+                    );
+                    if let Some(tags) = &body.tags {
+                        for tag in tags {
+                            command.push_str(" --tag ");
+                            command.push_str(tag.trim());
+                        }
+                    }
+                    if app.fleet_tls {
+                        command.push_str(" --tls");
+                    }
+                    HttpResponse::json(
+                        201,
+                        &json!({
+                            "token": created.view,
+                            "secret": created.secret,
+                            "command": command,
+                            "expires_at": created.view.expires_at,
+                        }),
+                    )
+                }
+                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+            }
         }
         ("POST", "/api/tokens") => {
             let body: CreateTokenBody = match serde_json::from_slice(&req.body) {
@@ -660,6 +1526,7 @@ async fn dispatch_authenticated(
                     ttl_secs: body.ttl_secs,
                     scope: body.scope,
                     admin_level: body.admin_level,
+                    enroll: false,
                 },
             ) {
                 Ok(created) => HttpResponse::json(
@@ -785,16 +1652,736 @@ async fn dispatch_authenticated(
     }
 }
 
-fn serve_admin_html() -> HttpResponse {
+fn map_runbook_err(err: RunbookError) -> HttpResponse {
+    match err {
+        RunbookError::Invalid(msg) => HttpResponse::error_json(400, &msg),
+        RunbookError::NotFound(msg) => HttpResponse::error_json(404, &msg),
+        RunbookError::Io(msg) => HttpResponse::error_json(500, &msg),
+    }
+}
+
+fn serve_admin_html(host: &str) -> HttpResponse {
     let nonce = match random_hex_secure(16) {
         Ok(n) => n,
         Err(err) => return HttpResponse::error_json(500, &format!("nonce error: {err:#}")),
     };
     let html = ADMIN_HTML.replace("__CSP_NONCE__", &nonce);
     let csp = format!(
-        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' data:; connect-src 'self' ws://{host} wss://{host}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     HttpResponse::html(200, html).header("Content-Security-Policy", csp)
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    for pair in query.unwrap_or("").split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn handle_shell_ticket(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    worker_id: &str,
+    identity: &AdminIdentity,
+) -> HttpResponse {
+    if let Err(err) = validate_worker_id(worker_id) {
+        return HttpResponse::error_json(400, &format!("invalid worker id: {err}"));
+    }
+    let body: ShellTicketBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+        ShellTicketBody::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+        }
+    };
+    let cols = clamp_shell_dim(body.cols.unwrap_or(DEFAULT_SHELL_COLS));
+    let rows = clamp_shell_dim(body.rows.unwrap_or(DEFAULT_SHELL_ROWS));
+    let record = match app.shell_recording {
+        ShellRecording::Off => false,
+        ShellRecording::Required => true,
+        ShellRecording::Optional => body.record.unwrap_or(true),
+    };
+
+    let Some(worker) = app.core.fleet.worker(worker_id) else {
+        return HttpResponse::error_json(404, &format!("worker `{worker_id}` is not connected"));
+    };
+    if !worker.info.caps.shell_pty {
+        return HttpResponse::error_json(
+            409,
+            "worker does not allow remote shells (--allow-remote-shell)",
+        );
+    }
+
+    let session_sid = match &identity.kind {
+        AuthKind::Cookie { sid, .. } => Some(sid.clone()),
+        AuthKind::Bearer => None,
+    };
+    match app.shell_tickets.issue(
+        worker_id,
+        &identity.principal,
+        session_sid,
+        peer.ip(),
+        cols,
+        rows,
+        record,
+    ) {
+        Ok(ticket) => {
+            let ws_path = format!("/api/workers/{worker_id}/shell?ticket={ticket}");
+            HttpResponse::json(
+                200,
+                &json!({
+                    "ticket": ticket,
+                    "expires_in": app.shell_tickets.ttl_secs(),
+                    "ws_path": ws_path,
+                }),
+            )
+        }
+        Err(TicketIssueError::CapacityReached) => {
+            HttpResponse::error_json(429, "too many outstanding shell tickets; try again shortly")
+        }
+        Err(TicketIssueError::RandomFailed(msg)) => {
+            HttpResponse::error_json(500, &format!("ticket generation failed: {msg}"))
+        }
+    }
+}
+
+enum ShellAuthContext {
+    Bearer(AdminIdentity),
+    Ticket(TicketGrant),
+}
+
+fn shell_auth_still_valid(auth: &AdminAuth, ctx: &ShellAuthContext) -> bool {
+    match ctx {
+        ShellAuthContext::Bearer(ident) => auth.identity_still_valid(ident),
+        ShellAuthContext::Ticket(grant) => match &grant.session_sid {
+            Some(sid) => auth.session_principal(sid).is_some_and(|p| {
+                p.token_id == grant.principal_token_id && p.level >= AdminLevel::Admin
+            }),
+            None => {
+                auth.is_token_id_active(&grant.principal_token_id)
+                    && grant.principal_level >= AdminLevel::Admin
+            }
+        },
+    }
+}
+
+async fn reject_shell_open<W: AsyncWrite + Unpin>(
+    app: &AdminAppState,
+    writer: &mut W,
+    worker_id: &str,
+    actor: AuditActor,
+    status: u16,
+    reason: &str,
+    is_denial: bool,
+) {
+    let detail = json!({ "reason": reason, "status": status });
+    if is_denial {
+        app.core.audit.denied(
+            "shell.open",
+            actor,
+            Some(worker_id.to_string()),
+            detail,
+            reason.to_string(),
+        );
+    } else {
+        app.core.audit.error(
+            "shell.open",
+            actor,
+            Some(worker_id.to_string()),
+            detail,
+            reason.to_string(),
+        );
+    }
+    let _ = HttpResponse::error_json(status, reason)
+        .write_to(writer)
+        .await;
+}
+
+async fn handle_worker_shell<R, W>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    worker_id: &str,
+    reader: BufReader<R>,
+    mut writer: W,
+) where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    if let Err(err) = validate_worker_id(worker_id) {
+        let _ = HttpResponse::error_json(400, &format!("invalid worker id: {err}"))
+            .write_to(&mut writer)
+            .await;
+        return;
+    }
+
+    let ws_key = match validate_ws_upgrade_headers(req) {
+        Ok(k) => k,
+        Err(msg) => {
+            let _ = HttpResponse::error_json(400, msg)
+                .write_to(&mut writer)
+                .await;
+            return;
+        }
+    };
+
+    let (auth_ctx, actor, cols, rows, want_record, auth_mode) = if extract_bearer_token(req)
+        .is_some()
+    {
+        let identity = match app.auth.authenticate_request(req, app.scheme, peer) {
+            Ok(i) => i,
+            Err(AuthFailure::Unauthorized(m)) => {
+                reject_shell_open(
+                    app,
+                    &mut writer,
+                    worker_id,
+                    AuditActor::new("admin_bearer").peer(peer),
+                    401,
+                    m,
+                    true,
+                )
+                .await;
+                return;
+            }
+            Err(AuthFailure::Forbidden(m)) => {
+                reject_shell_open(
+                    app,
+                    &mut writer,
+                    worker_id,
+                    AuditActor::new("admin_bearer").peer(peer),
+                    403,
+                    m,
+                    true,
+                )
+                .await;
+                return;
+            }
+            Err(AuthFailure::RateLimited) => {
+                reject_shell_open(
+                    app,
+                    &mut writer,
+                    worker_id,
+                    AuditActor::new("admin_bearer").peer(peer),
+                    429,
+                    "too many attempts",
+                    true,
+                )
+                .await;
+                return;
+            }
+        };
+        let actor = admin_actor(&identity, peer);
+        if identity.principal.level < AdminLevel::Admin {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                actor,
+                403,
+                "insufficient role: requires admin",
+                true,
+            )
+            .await;
+            return;
+        }
+        let cols = query_param(req.query.as_deref(), "cols")
+            .and_then(|v| v.parse::<u16>().ok())
+            .map(clamp_shell_dim)
+            .unwrap_or(DEFAULT_SHELL_COLS);
+        let rows = query_param(req.query.as_deref(), "rows")
+            .and_then(|v| v.parse::<u16>().ok())
+            .map(clamp_shell_dim)
+            .unwrap_or(DEFAULT_SHELL_ROWS);
+        let want_record = match app.shell_recording {
+            ShellRecording::Off => false,
+            ShellRecording::Required => true,
+            ShellRecording::Optional => query_param(req.query.as_deref(), "record")
+                .map(|v| !matches!(v.as_str(), "false" | "0" | "no"))
+                .unwrap_or(true),
+        };
+        (
+            ShellAuthContext::Bearer(identity),
+            actor,
+            cols,
+            rows,
+            want_record,
+            "bearer",
+        )
+    } else {
+        let anon_actor = AuditActor::new("admin_web").peer(peer);
+        let Some(ticket) = query_param(req.query.as_deref(), "ticket").filter(|t| !t.is_empty())
+        else {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                401,
+                "authentication required: missing shell ticket",
+                true,
+            )
+            .await;
+            return;
+        };
+
+        let host = req.header("host").unwrap_or("");
+        let Some(origin) = req.header("origin") else {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                403,
+                "missing Origin header",
+                true,
+            )
+            .await;
+            return;
+        };
+        if !app.auth.check_origin(Some(origin), app.scheme, host) {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                403,
+                "invalid Origin header",
+                true,
+            )
+            .await;
+            return;
+        }
+
+        let Some(grant) = app.shell_tickets.redeem(&ticket, worker_id) else {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                403,
+                "invalid or expired shell ticket",
+                true,
+            )
+            .await;
+            return;
+        };
+
+        if grant.peer_ip != peer.ip() {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                403,
+                "shell ticket was issued to a different client address",
+                true,
+            )
+            .await;
+            return;
+        }
+
+        let principal = AdminPrincipal {
+            level: grant.principal_level,
+            token_id: grant.principal_token_id.clone(),
+            token_name: grant.principal_token_name.clone(),
+        };
+        let role = if grant.session_sid.is_some() {
+            "admin_web"
+        } else {
+            "admin_bearer"
+        };
+        let actor = principal_actor(role, &principal, peer);
+        let ctx = ShellAuthContext::Ticket(grant.clone());
+        if !shell_auth_still_valid(&app.auth, &ctx) {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                actor,
+                403,
+                "credential expired or revoked",
+                true,
+            )
+            .await;
+            return;
+        }
+        let cols = grant.cols;
+        let rows = grant.rows;
+        let want_record = match app.shell_recording {
+            ShellRecording::Off => false,
+            ShellRecording::Required => true,
+            ShellRecording::Optional => grant.record,
+        };
+        (ctx, actor, cols, rows, want_record, "ticket")
+    };
+
+    let Ok(_shell_permit) = app.shell_limit.clone().try_acquire_owned() else {
+        reject_shell_open(
+            app,
+            &mut writer,
+            worker_id,
+            actor,
+            503,
+            "maximum concurrent admin shells reached",
+            false,
+        )
+        .await;
+        return;
+    };
+
+    let Some(worker) = app.core.fleet.worker(worker_id) else {
+        reject_shell_open(
+            app,
+            &mut writer,
+            worker_id,
+            actor,
+            404,
+            &format!("worker `{worker_id}` is not connected"),
+            false,
+        )
+        .await;
+        return;
+    };
+
+    let mut shell = match app.core.fleet.open_shell(&worker, cols, rows).await {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            let status = map_fleet_error(code);
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                actor,
+                status,
+                &msg,
+                status == 403,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let actor_label = actor
+        .token_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(actor.token_id.as_deref())
+        .or(actor.role.as_deref())
+        .unwrap_or("admin")
+        .to_string();
+
+    let mut recorder = if want_record {
+        match app
+            .recordings
+            .start_recording(&shell.shell_id, worker_id, &actor_label, cols, rows)
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                if app.shell_recording == ShellRecording::Required {
+                    app.core.fleet.close_shell(&shell.shell_id).await;
+                    reject_shell_open(
+                        app,
+                        &mut writer,
+                        worker_id,
+                        actor,
+                        503,
+                        &format!("shell recording required but unavailable: {err}"),
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+                eprintln!(
+                    "admin shell recording disabled for {} ({}): {err}",
+                    shell.shell_id, worker_id
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let accept = compute_websocket_accept(&ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if writer.write_all(handshake.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+        app.core.fleet.close_shell(&shell.shell_id).await;
+        if let Some(rec) = recorder.take() {
+            let _ = rec.finish().await;
+        }
+        return;
+    }
+
+    let is_recording = recorder.is_some();
+    let rec_id = recorder.as_ref().map(|r| r.id().to_string());
+
+    app.core.audit.ok(
+        "shell.open",
+        actor.clone(),
+        Some(worker_id.to_string()),
+        json!({
+            "worker": worker_id,
+            "shell_id": shell.shell_id,
+            "sandbox": shell.sandbox,
+            "auth": auth_mode,
+            "recording": is_recording,
+            "recording_id": rec_id,
+        }),
+    );
+
+    let io = tokio::io::join(reader, writer);
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_WS_FRAME_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+    let mut ws = WebSocketStream::from_raw_socket(io, WsRole::Server, Some(ws_cfg)).await;
+
+    let started_at = Instant::now();
+    let mut bytes_in: u64 = 0;
+    let mut bytes_out: u64 = 0;
+
+    let hello_msg = json!({
+        "type": "hello",
+        "shell_id": shell.shell_id,
+        "sandbox": shell.sandbox,
+        "worker": shell.worker_id,
+        "recording": is_recording,
+    })
+    .to_string();
+    if ws.send(Message::Text(hello_msg.into())).await.is_err() {
+        app.core.fleet.close_shell(&shell.shell_id).await;
+        if let Some(rec) = recorder.take() {
+            let _ = rec.finish().await;
+        }
+        app.core.audit.ok(
+            "shell.close",
+            actor,
+            Some(worker_id.to_string()),
+            json!({
+                "worker": worker_id,
+                "shell_id": shell.shell_id,
+                "duration_ms": started_at.elapsed().as_millis() as u64,
+                "bytes_in": bytes_in,
+                "bytes_out": bytes_out,
+                "reason": "hello_send_failed",
+                "recording": is_recording,
+                "recording_id": rec_id,
+            }),
+        );
+        return;
+    }
+
+    let mut auth_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + SHELL_REVALIDATE_INTERVAL,
+        SHELL_REVALIDATE_INTERVAL,
+    );
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fleet_rx = app.core.subscribe_events();
+
+    let (close_reason, should_close_ws): (String, bool) = loop {
+        tokio::select! {
+            ev = shell.events.recv() => {
+                match ev {
+                    Some(crate::fleet::server::ShellEvent::Output(data)) => {
+                        let len = data.len() as u64;
+                        if let Some(ref rec) = recorder {
+                            rec.record_output(&data);
+                        }
+                        if ws.send(Message::Binary(data.into())).await.is_err() {
+                            app.core.fleet.close_shell(&shell.shell_id).await;
+                            break ("socket_error".to_string(), false);
+                        }
+                        bytes_out = bytes_out.saturating_add(len);
+                        let _ = app.core.fleet.shell_ack(&shell.shell_id, len).await;
+                    }
+                    Some(crate::fleet::server::ShellEvent::Exit { code, reason }) => {
+                        let exit_msg = json!({
+                            "type": "exit",
+                            "code": code,
+                            "reason": reason,
+                        })
+                        .to_string();
+                        let _ = ws.send(Message::Text(exit_msg.into())).await;
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break (reason, true);
+                    }
+                    None => {
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break ("worker_disconnected".to_string(), true);
+                    }
+                }
+            }
+            ws_msg = ws.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        bytes_in = bytes_in.saturating_add(data.len() as u64);
+                        if let Some(ref rec) = recorder {
+                            rec.record_input(&data);
+                        }
+                        let _ = app.core.fleet.shell_input(&shell.shell_id, &data).await;
+                    }
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            match val.get("type").and_then(Value::as_str) {
+                                Some("resize") => {
+                                    if let (Some(c), Some(r)) = (
+                                        val.get("cols").and_then(Value::as_u64),
+                                        val.get("rows").and_then(Value::as_u64),
+                                    ) {
+                                        let cols = clamp_shell_dim_u64(c);
+                                        let rows = clamp_shell_dim_u64(r);
+                                        if let Some(ref rec) = recorder {
+                                            rec.record_resize(cols, rows);
+                                        }
+                                        let _ = app.core.fleet.shell_resize(&shell.shell_id, cols, rows).await;
+                                    }
+                                }
+                                Some("close") => {
+                                    app.core.fleet.close_shell(&shell.shell_id).await;
+                                    break ("client_close".to_string(), true);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break ("client_close".to_string(), false);
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                    Some(Err(_)) => {
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break ("socket_error".to_string(), false);
+                    }
+                    None => {
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break ("client_eof".to_string(), false);
+                    }
+                }
+            }
+            fleet_ev = fleet_rx.recv() => {
+                let should_check = matches!(
+                    fleet_ev,
+                    Ok(ConnEvent::TokenChanged { .. })
+                        | Err(broadcast::error::RecvError::Lagged(_))
+                );
+                if should_check && !shell_auth_still_valid(&app.auth, &auth_ctx) {
+                    let exit_msg = json!({
+                        "type": "exit",
+                        "reason": "credential revoked",
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(exit_msg.into())).await;
+                    app.core.fleet.close_shell(&shell.shell_id).await;
+                    break ("credential revoked".to_string(), true);
+                }
+            }
+            _ = auth_tick.tick() => {
+                if !shell_auth_still_valid(&app.auth, &auth_ctx) {
+                    let exit_msg = json!({
+                        "type": "exit",
+                        "reason": "credential revoked",
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(exit_msg.into())).await;
+                    app.core.fleet.close_shell(&shell.shell_id).await;
+                    break ("credential revoked".to_string(), true);
+                }
+            }
+        }
+    };
+
+    if let Some(rec) = recorder.take() {
+        let _ = rec.finish().await;
+    }
+
+    app.core.audit.ok(
+        "shell.close",
+        actor,
+        Some(worker_id.to_string()),
+        json!({
+            "worker": worker_id,
+            "shell_id": shell.shell_id,
+            "duration_ms": started_at.elapsed().as_millis() as u64,
+            "bytes_in": bytes_in,
+            "bytes_out": bytes_out,
+            "reason": close_reason,
+            "recording": is_recording,
+            "recording_id": rec_id,
+        }),
+    );
+
+    if should_close_ws {
+        let _ = ws.close(None).await;
+    }
+}
+
+fn handle_recordings_list(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
+    let worker = query_param(req.query.as_deref(), "worker");
+    let limit = query_param(req.query.as_deref(), "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100);
+    let recordings = app.recordings.list(worker.as_deref(), limit);
+    HttpResponse::json(200, &json!({ "recordings": recordings }))
+}
+
+fn handle_recording_download(app: &AdminAppState, path: &str, actor: &AuditActor) -> HttpResponse {
+    let Some(raw_id) = path.strip_prefix("/api/recordings/") else {
+        return HttpResponse::error_json(404, "not found");
+    };
+    if raw_id.is_empty() {
+        return HttpResponse::error_json(404, "not found");
+    }
+    let decoded = percent_decode(raw_id);
+    if raw_id.contains('/') || decoded != raw_id || !is_safe_recording_id(&decoded) {
+        let resp = HttpResponse::error_json(400, "invalid recording id");
+        app.core.audit.error(
+            "recording.download",
+            actor.clone(),
+            None,
+            json!({ "status": 400 }),
+            "invalid recording id".to_string(),
+        );
+        return resp;
+    }
+    match app.recordings.read_cast(&decoded) {
+        Some(bytes) => {
+            app.core.audit.ok(
+                "recording.download",
+                actor.clone(),
+                Some(decoded.clone()),
+                json!({ "id": decoded, "bytes": bytes.len(), "status": 200 }),
+            );
+            HttpResponse::new(200)
+                .header("Content-Type", "application/x-asciicast")
+                .header(
+                    "Content-Disposition",
+                    format!("attachment; filename=\"{decoded}.cast\""),
+                )
+                .header("X-Content-Type-Options", "nosniff")
+                .body(bytes)
+        }
+        None => {
+            app.core.audit.error(
+                "recording.download",
+                actor.clone(),
+                Some(decoded.clone()),
+                json!({ "status": 404 }),
+                format!("recording `{decoded}` not found"),
+            );
+            HttpResponse::error_json(404, &format!("recording `{decoded}` not found"))
+        }
+    }
 }
 
 fn handle_login(app: &AdminAppState, req: &HttpRequest, peer: SocketAddr) -> HttpResponse {
@@ -823,7 +2410,12 @@ fn handle_login(app: &AdminAppState, req: &HttpRequest, peer: SocketAddr) -> Htt
             let cookie = build_session_cookie(&sid, app.tls_enabled);
             HttpResponse::json(
                 200,
-                &json!({ "ok": true, "csrf": csrf, "level": principal.level }),
+                &json!({
+                    "ok": true,
+                    "csrf": csrf,
+                    "level": principal.level,
+                    "shell_recording": app.shell_recording.as_str(),
+                }),
             )
             .header("Set-Cookie", cookie)
         }
@@ -1039,6 +2631,218 @@ async fn write_agent_sse_event<W: AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
     let frame = format_sse_event(Some(ev.id), None, &data);
+    writer.write_all(frame.as_bytes()).await
+}
+
+fn parse_worker_last_event_id(s: &str) -> Option<(u64, u64)> {
+    let (epoch, seq) = s.trim().split_once(':')?;
+    Some((epoch.parse::<u64>().ok()?, seq.parse::<u64>().ok()?))
+}
+
+async fn handle_worker_sse<W: AsyncWrite + Unpin>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    worker_id: &str,
+    writer: &mut W,
+) {
+    let identity = match authorize_sse(app, req, peer) {
+        Ok(i) => i,
+        Err(resp) => {
+            let _ = resp.write_to(writer).await;
+            return;
+        }
+    };
+
+    if let Err(err) = validate_worker_id(worker_id) {
+        let _ = HttpResponse::error_json(400, &format!("invalid worker id: {err}"))
+            .write_to(writer)
+            .await;
+        return;
+    }
+
+    let last_event = req
+        .header("last-event-id")
+        .and_then(parse_worker_last_event_id);
+    let (backlog, mut rx) = app.workers.subscribe(worker_id, last_event);
+
+    if write_sse_headers(writer).await.is_err() {
+        return;
+    }
+
+    for ev in &backlog {
+        if write_worker_sse_event(writer, ev).await.is_err() {
+            return;
+        }
+    }
+    if !backlog.is_empty() && writer.flush().await.is_err() {
+        return;
+    }
+
+    let start = tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL;
+    let mut ping_tick = tokio::time::interval_at(start, SSE_KEEPALIVE_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut auth_tick = tokio::time::interval(SSE_REVALIDATE_INTERVAL);
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fleet_rx = app.core.subscribe_events();
+
+    loop {
+        tokio::select! {
+            fleet_ev = fleet_rx.recv() => {
+                match fleet_ev {
+                    Ok(ConnEvent::TokenChanged { .. })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !app.auth.identity_still_valid(&identity) {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = auth_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+            }
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if write_worker_sse_event(writer, &ev).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+                if writer.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn write_worker_sse_event<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    ev: &WorkerStreamEvent,
+) -> std::io::Result<()> {
+    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    let id_str = (ev.seq > 0).then(|| format!("{}:{}", ev.epoch, ev.seq));
+    let frame = format_sse_event_str(id_str.as_deref(), None, &data);
+    writer.write_all(frame.as_bytes()).await
+}
+
+async fn handle_bulk_sse<W: AsyncWrite + Unpin>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    bulk_id: &str,
+    writer: &mut W,
+) {
+    let identity = match authorize_sse(app, req, peer) {
+        Ok(i) => i,
+        Err(resp) => {
+            let _ = resp.write_to(writer).await;
+            return;
+        }
+    };
+
+    let last_seq = req
+        .header("last-event-id")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let Some((backlog, mut rx)) = app.bulk.subscribe(bulk_id, last_seq) else {
+        let _ = HttpResponse::error_json(404, &format!("bulk exec `{bulk_id}` not found"))
+            .write_to(writer)
+            .await;
+        return;
+    };
+
+    if write_sse_headers(writer).await.is_err() {
+        return;
+    }
+
+    for ev in &backlog {
+        if write_bulk_sse_event(writer, ev).await.is_err() {
+            return;
+        }
+    }
+    if !backlog.is_empty() && writer.flush().await.is_err() {
+        return;
+    }
+
+    let start = tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL;
+    let mut ping_tick = tokio::time::interval_at(start, SSE_KEEPALIVE_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut auth_tick = tokio::time::interval(SSE_REVALIDATE_INTERVAL);
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fleet_rx = app.core.subscribe_events();
+
+    loop {
+        tokio::select! {
+            fleet_ev = fleet_rx.recv() => {
+                match fleet_ev {
+                    Ok(ConnEvent::TokenChanged { .. })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !app.auth.identity_still_valid(&identity) {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = auth_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+            }
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if write_bulk_sse_event(writer, &ev).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+                if writer.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn write_bulk_sse_event<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    ev: &BulkStreamEvent,
+) -> std::io::Result<()> {
+    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    let frame = format_sse_event((ev.seq > 0).then_some(ev.seq), None, &data);
     writer.write_all(frame.as_bytes()).await
 }
 
@@ -1310,6 +3114,22 @@ mod audit_helper_tests {
             ("token.create".to_string(), None)
         );
         assert_eq!(
+            admin_audit_action("POST", "/api/enroll"),
+            ("token.enroll".to_string(), None)
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/approve"),
+            ("worker.approve".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/shell/ticket"),
+            ("shell.ticket".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/reject"),
+            ("worker.reject".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
             admin_audit_action("POST", "/api/tokens/tok_1/revoke"),
             ("token.revoke".to_string(), Some("tok_1".to_string()))
         );
@@ -1326,8 +3146,125 @@ mod audit_helper_tests {
             ("admin.logout".to_string(), None)
         );
         assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/prompt"),
+            ("worker.prompt".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/exec"),
+            ("worker.exec".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/cancel"),
+            ("worker.cancel".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/tasks/t-1/rerun"),
+            ("task.rerun".to_string(), Some("t-1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/exec"),
+            ("bulk.exec".to_string(), None)
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/exec/b-1/cancel"),
+            ("bulk.cancel".to_string(), Some("b-1".to_string()))
+        );
+        assert_eq!(
             admin_audit_action("POST", "/api/other/x").0,
             "admin.other.x"
+        );
+    }
+
+    #[test]
+    fn audit_admin_request_for_enroll_never_logs_secret_or_command() {
+        let audit = crate::fleet::audit::AuditLog::memory();
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            raw_target: "/api/enroll".to_string(),
+            path: "/api/enroll".to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({
+                "name": "gpu-box",
+                "ttl_secs": 900,
+                "tags": ["gpu"],
+                "command": "mht_should_not_be_logged"
+            }))
+            .unwrap(),
+        };
+        let resp = HttpResponse::json(
+            201,
+            &json!({
+                "token": {
+                    "id": "tk_deadbeef",
+                    "name": "gpu-box",
+                    "expires_at": 1_700_000_900u64,
+                    "enroll": true,
+                },
+                "secret": "mht_tk_deadbeef_0123456789abcdef",
+                "command": "mini_harness worker --server 127.0.0.1:7878 --token mht_tk_deadbeef_0123456789abcdef --tag gpu",
+                "expires_at": 1_700_000_900u64,
+            }),
+        );
+        let actor = AuditActor::new("admin_bearer");
+        record_admin_audit(&audit, &req, actor, &resp);
+
+        let recs = audit.recent(&AuditQuery::default());
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].action, "token.enroll");
+        assert_eq!(recs[0].detail["token_id"], "tk_deadbeef");
+        assert_eq!(recs[0].detail["expires_at"], 1_700_000_900u64);
+        assert_eq!(recs[0].detail["name"], "gpu-box");
+        let serialized = serde_json::to_string(&recs[0]).unwrap();
+        assert!(
+            !serialized.contains("mht_"),
+            "audit record leaked token secret: {serialized}"
+        );
+        assert!(
+            recs[0].detail.get("secret").is_none() && recs[0].detail.get("command").is_none(),
+            "detail should not contain secret or command: {}",
+            recs[0].detail
+        );
+    }
+
+    #[test]
+    fn audit_admin_request_for_shell_ticket_never_logs_ticket_or_ws_path() {
+        let audit = crate::fleet::audit::AuditLog::memory();
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            raw_target: "/api/workers/w1/shell/ticket".to_string(),
+            path: "/api/workers/w1/shell/ticket".to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({ "cols": 100, "rows": 30 })).unwrap(),
+        };
+        let secret_ticket = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef";
+        let resp = HttpResponse::json(
+            200,
+            &json!({
+                "ticket": secret_ticket,
+                "expires_in": 30,
+                "ws_path": format!("/api/workers/w1/shell?ticket={secret_ticket}"),
+            }),
+        );
+        let actor = AuditActor::new("admin_web");
+        record_admin_audit(&audit, &req, actor, &resp);
+
+        let recs = audit.recent(&AuditQuery::default());
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].action, "shell.ticket");
+        assert_eq!(recs[0].target.as_deref(), Some("w1"));
+        let serialized = serde_json::to_string(&recs[0]).unwrap();
+        assert!(
+            !serialized.contains(secret_ticket),
+            "audit record leaked shell ticket: {serialized}"
+        );
+        assert!(
+            recs[0].detail.get("ticket").is_none() && recs[0].detail.get("ws_path").is_none(),
+            "detail should not contain ticket or ws_path: {}",
+            recs[0].detail
         );
     }
 }

@@ -9,6 +9,9 @@ const props = defineProps<{
   secret?: string;
   redacted?: boolean;
   compact?: boolean;
+  title?: string;
+  copyLabel?: string;
+  hint?: string;
 }>();
 
 const copied = ref(false);
@@ -47,20 +50,20 @@ async function handleCopy(): Promise<void> {
   <div v-else class="secret-card" :class="{ 'secret-card-compact': compact }">
     <div class="secret-card-head">
       <div class="secret-card-title-group">
-        <span class="secret-badge">One-time Secret</span>
+        <span class="secret-badge">{{ title ?? 'One-time Secret' }}</span>
         <strong class="secret-name">{{ name }}</strong>
         <span class="badge-subtle">{{ role }}</span>
         <span class="mono text-xs text-muted">{{ id }}</span>
       </div>
       <button type="button" class="btn btn-primary btn-xs" @click="handleCopy">
-        {{ copied ? 'Copied!' : 'Copy Secret' }}
+        {{ copied ? 'Copied!' : (copyLabel ?? 'Copy Secret') }}
       </button>
     </div>
     <div class="secret-value-box">
       <code class="secret-value">{{ secret }}</code>
     </div>
     <p class="secret-hint">
-      Store this token secret securely now. It cannot be retrieved again after leaving or refreshing.
+      {{ hint ?? 'Store this token secret securely now. It cannot be retrieved again after leaving or refreshing.' }}
     </p>
   </div>
 </template>

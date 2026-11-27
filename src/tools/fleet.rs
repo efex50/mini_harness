@@ -277,6 +277,7 @@ mod tests {
                 draining: false,
                 token_id: None,
                 token_name: None,
+                health: None,
             }],
             acp_active: 1,
             acp_max: 8,

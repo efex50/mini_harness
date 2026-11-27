@@ -127,6 +127,228 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
     }
 }
 
+/// Which pipe a streamed shell chunk came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellStream {
+    Stdout,
+    Stderr,
+}
+
+impl ShellStream {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// A chunk of streamed shell output, or a gap marker when the consumer fell behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellChunk {
+    Data(ShellStream, Vec<u8>),
+    /// `bytes` of output were not forwarded (consumer too slow or `max_bytes` exceeded).
+    Gap(u64),
+}
+
+/// Final status of [`run_shell_streaming`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedExit {
+    /// Process exit code (`None` when killed by a signal, timed out or cancelled).
+    pub exit_code: Option<i32>,
+    /// `code N`, `signal N`, `timeout` or `cancelled`.
+    pub summary: String,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+    pub sandbox: &'static str,
+    pub total_bytes: u64,
+    pub dropped_bytes: u64,
+}
+
+/// Runs `args.command` exactly like [`run_shell`] (same workspace guard and sandbox policy)
+/// but forwards output incrementally to `sink` in chunks of at most `chunk_bytes`.
+///
+/// The sink is never awaited: when it is full (or `max_bytes` have already been forwarded) the
+/// chunk is dropped and accounted, and a [`ShellChunk::Gap`] is emitted before the next chunk
+/// that fits. Setting `cancel` to `true` kills the process.
+pub async fn run_shell_streaming(
+    guard: &WorkspaceGuard,
+    args: ShellArgs,
+    sink: tokio::sync::mpsc::Sender<ShellChunk>,
+    mut cancel: watch::Receiver<bool>,
+    chunk_bytes: usize,
+    max_bytes: u64,
+) -> anyhow::Result<StreamedExit> {
+    if args.command.trim().is_empty() {
+        bail!("command cannot be empty");
+    }
+    if !guard.allow_outside() && args.sandbox == Some(false) {
+        bail!(
+            "sandbox=false is not allowed while workspace confinement is enabled (start mini_harness with --allow-outside-workspace to allow unsandboxed shell commands)"
+        );
+    }
+    let raw_cwd = args.cwd.as_deref().unwrap_or(".");
+    let cwd = guard.resolve_existing(raw_cwd)?;
+    if !cwd.is_dir() {
+        bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
+    }
+    let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 3_600_000);
+    let chunk_bytes = chunk_bytes.clamp(512, 1024 * 1024);
+    let started = Instant::now();
+
+    let (mut cmd, sandbox_desc) =
+        build_shell_command(guard, &cwd, &args.command, args.sandbox).await;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to spawn shell command in {}", cwd.display()))?;
+    let stdout = child.stdout.take().context("missing piped stdout")?;
+    let stderr = child.stderr.take().context("missing piped stderr")?;
+
+    let acct = Arc::new(StreamAccounting {
+        sink,
+        max_bytes,
+        forwarded: AtomicU64::new(0),
+        total: AtomicU64::new(0),
+        pending_gap: AtomicU64::new(0),
+        dropped: AtomicU64::new(0),
+    });
+    let mut out_task = tokio::spawn(pump_stream(
+        stdout,
+        ShellStream::Stdout,
+        Arc::clone(&acct),
+        chunk_bytes,
+    ));
+    let mut err_task = tokio::spawn(pump_stream(
+        stderr,
+        ShellStream::Stderr,
+        Arc::clone(&acct),
+        chunk_bytes,
+    ));
+
+    enum End {
+        Exited(ExitStatus),
+        Timeout,
+        Cancelled,
+    }
+    let end = if *cancel.borrow() {
+        End::Cancelled
+    } else {
+        tokio::select! {
+            res = child.wait() => End::Exited(res.context("failed waiting for shell command")?),
+            _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => End::Timeout,
+            _ = async {
+                loop {
+                    if cancel.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    if *cancel.borrow() {
+                        break;
+                    }
+                }
+            } => End::Cancelled,
+        }
+    };
+    if !matches!(end, End::Exited(_)) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    if tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = tokio::join!(&mut out_task, &mut err_task);
+    })
+    .await
+    .is_err()
+    {
+        out_task.abort();
+        err_task.abort();
+    }
+    acct.flush_gap();
+
+    let (exit_code, summary, timed_out, cancelled) = match end {
+        End::Exited(status) => (status.code(), exit_status_summary(&status), false, false),
+        End::Timeout => (None, "timeout".to_string(), true, false),
+        End::Cancelled => (None, "cancelled".to_string(), false, true),
+    };
+    Ok(StreamedExit {
+        exit_code,
+        summary,
+        timed_out,
+        cancelled,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sandbox: sandbox_desc,
+        total_bytes: acct.total.load(Ordering::Relaxed),
+        dropped_bytes: acct.dropped.load(Ordering::Relaxed),
+    })
+}
+
+struct StreamAccounting {
+    sink: tokio::sync::mpsc::Sender<ShellChunk>,
+    max_bytes: u64,
+    forwarded: AtomicU64,
+    total: AtomicU64,
+    /// Dropped bytes not yet reported with a `Gap` chunk.
+    pending_gap: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl StreamAccounting {
+    fn drop_bytes(&self, n: u64) {
+        self.pending_gap.fetch_add(n, Ordering::Relaxed);
+        self.dropped.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Tries to report pending dropped bytes; returns false when the sink is still full.
+    fn flush_gap(&self) -> bool {
+        let gap = self.pending_gap.swap(0, Ordering::Relaxed);
+        if gap == 0 {
+            return true;
+        }
+        if self.sink.try_send(ShellChunk::Gap(gap)).is_err() {
+            self.pending_gap.fetch_add(gap, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn offer(&self, stream: ShellStream, data: &[u8]) {
+        let n = data.len() as u64;
+        self.total.fetch_add(n, Ordering::Relaxed);
+        if self.forwarded.load(Ordering::Relaxed).saturating_add(n) > self.max_bytes {
+            self.drop_bytes(n);
+            return;
+        }
+        if !self.flush_gap() {
+            self.drop_bytes(n);
+            return;
+        }
+        match self.sink.try_send(ShellChunk::Data(stream, data.to_vec())) {
+            Ok(()) => {
+                self.forwarded.fetch_add(n, Ordering::Relaxed);
+            }
+            Err(_) => self.drop_bytes(n),
+        }
+    }
+}
+
+async fn pump_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    stream: ShellStream,
+    acct: Arc<StreamAccounting>,
+    chunk_bytes: usize,
+) {
+    let mut buf = vec![0u8; chunk_bytes];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => acct.offer(stream, &buf[..n]),
+        }
+    }
+}
+
 fn append_stream_sections(
     out: &mut String,
     stdout_str: &str,
@@ -155,6 +377,60 @@ async fn build_shell_command(
     guard: &WorkspaceGuard,
     cwd: &Path,
     command: &str,
+    sandbox: Option<bool>,
+) -> (Command, &'static str) {
+    build_sandboxed_command(guard, cwd, ShellProgram::Command(command), sandbox).await
+}
+
+/// What [`build_sandboxed_command`] runs inside the (optional) sandbox.
+#[derive(Clone, Copy)]
+enum ShellProgram<'a> {
+    /// `sh -c <command>` with a C locale (tool / exec semantics).
+    Command(&'a str),
+    /// An interactive login-less shell for a PTY (`bash`/`sh -i`, minimal clean environment).
+    #[cfg_attr(not(all(unix, feature = "shell-pty")), allow(dead_code))]
+    Interactive,
+}
+
+/// Interactive shell for a remote PTY session, under the same sandbox policy as the shell tool:
+/// confined workers (no `--allow-outside-workspace`) run it inside bwrap and FAIL CLOSED when
+/// bwrap is unavailable (`None`), since an env-only "sandbox" would expose the host fs.
+/// The environment is cleared except for a minimal PATH/HOME/TERM/LANG.
+#[cfg_attr(not(all(unix, feature = "shell-pty")), allow(dead_code))]
+pub(crate) async fn build_interactive_shell_command(
+    guard: &WorkspaceGuard,
+) -> Option<(Command, &'static str)> {
+    let cwd = guard.root().to_path_buf();
+    if !guard.allow_outside() && !bwrap_caps().await.available {
+        return None;
+    }
+    Some(build_sandboxed_command(guard, &cwd, ShellProgram::Interactive, None).await)
+}
+
+fn interactive_shell_argv() -> Vec<&'static str> {
+    if Path::new("/bin/bash").exists() || Path::new("/usr/bin/bash").exists() {
+        vec!["bash", "--noprofile", "--norc", "-i"]
+    } else {
+        vec!["sh", "-i"]
+    }
+}
+
+fn apply_interactive_env(c: &mut Command, home: &Path) {
+    c.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+        )
+        .env("HOME", home)
+        .env("TERM", "xterm-256color")
+        .env("LANG", "C.UTF-8")
+        .env("PS1", "\\u@\\h:\\w\\$ ");
+}
+
+async fn build_sandboxed_command(
+    guard: &WorkspaceGuard,
+    cwd: &Path,
+    program: ShellProgram<'_>,
     sandbox: Option<bool>,
 ) -> (Command, &'static str) {
     let confine = !guard.allow_outside() || sandbox == Some(true);
@@ -218,14 +494,20 @@ async fn build_shell_command(
                 c.arg("--ro-bind").arg(&protected).arg(&protected);
             }
         }
-        c.arg("--chdir")
-            .arg(cwd)
-            .args(["--", "sh", "-c"])
-            .arg(command)
-            .current_dir(cwd)
-            .env("HOME", guard.root())
-            .env("LC_ALL", "C")
-            .env("LANG", "C");
+        c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
+        match program {
+            ShellProgram::Command(command) => {
+                c.args(["sh", "-c"])
+                    .arg(command)
+                    .env("HOME", guard.root())
+                    .env("LC_ALL", "C")
+                    .env("LANG", "C");
+            }
+            ShellProgram::Interactive => {
+                c.args(interactive_shell_argv());
+                apply_interactive_env(&mut c, guard.root());
+            }
+        }
         let label = if caps.unshare_net {
             "bwrap (net=off)"
         } else {
@@ -234,6 +516,16 @@ async fn build_shell_command(
         return (c, label);
     }
 
+    let command = match program {
+        ShellProgram::Command(command) => command,
+        ShellProgram::Interactive => {
+            let argv = interactive_shell_argv();
+            let mut c = Command::new(argv[0]);
+            c.args(&argv[1..]).current_dir(cwd);
+            apply_interactive_env(&mut c, guard.root());
+            return (c, if confine { "env-only" } else { "off" });
+        }
+    };
     #[cfg(windows)]
     let mut c = {
         let mut cmd = Command::new("cmd");
@@ -818,6 +1110,144 @@ async fn stream_into_buffer<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect(rx: &mut tokio::sync::mpsc::Receiver<ShellChunk>) -> (Vec<u8>, Vec<u8>, u64) {
+        let (mut out, mut err, mut gap) = (Vec::new(), Vec::new(), 0);
+        while let Ok(c) = rx.try_recv() {
+            match c {
+                ShellChunk::Data(ShellStream::Stdout, d) => out.extend(d),
+                ShellChunk::Data(ShellStream::Stderr, d) => err.extend(d),
+                ShellChunk::Gap(n) => gap += n,
+            }
+        }
+        (out, err, gap)
+    }
+
+    #[tokio::test]
+    async fn streaming_shell_forwards_chunks_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (_ctx, crx) = watch::channel(false);
+        let res = run_shell_streaming(
+            &guard,
+            ShellArgs {
+                command: "echo hello; echo warn >&2; exit 3".into(),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+            tx,
+            crx,
+            1024,
+            1 << 20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, Some(3));
+        assert_eq!(res.summary, "code 3");
+        let (out, err, gap) = collect(&mut rx);
+        assert_eq!(String::from_utf8_lossy(&out), "hello\n");
+        assert_eq!(String::from_utf8_lossy(&err), "warn\n");
+        assert_eq!(gap, 0);
+        assert_eq!(res.dropped_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_shell_caps_output_with_gap_and_supports_cancel_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        // Output cap: 8 KiB forwarded, rest reported as a gap.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+        let (_ctx, crx) = watch::channel(false);
+        let res = run_shell_streaming(
+            &guard,
+            ShellArgs {
+                command: "head -c 100000 /dev/zero".into(),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+            tx,
+            crx,
+            4096,
+            8192,
+        )
+        .await
+        .unwrap();
+        let (out, _, gap) = collect(&mut rx);
+        assert!(out.len() <= 8192, "forwarded {}", out.len());
+        assert_eq!(res.total_bytes, 100_000);
+        assert_eq!(out.len() as u64 + gap, 100_000);
+        assert_eq!(res.dropped_bytes, gap);
+
+        // Timeout.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (_ctx, crx) = watch::channel(false);
+        let res = run_shell_streaming(
+            &guard,
+            ShellArgs {
+                command: "sleep 10".into(),
+                timeout_ms: Some(200),
+                ..Default::default()
+            },
+            tx,
+            crx,
+            1024,
+            1024,
+        )
+        .await
+        .unwrap();
+        assert!(res.timed_out && res.exit_code.is_none());
+
+        // Cancel.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (ctx, crx) = watch::channel(false);
+        let started = Instant::now();
+        let handle = tokio::spawn({
+            let guard = guard.clone();
+            async move {
+                run_shell_streaming(
+                    &guard,
+                    ShellArgs {
+                        command: "sleep 10".into(),
+                        timeout_ms: Some(20_000),
+                        ..Default::default()
+                    },
+                    tx,
+                    crx,
+                    1024,
+                    1024,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        ctx.send(true).unwrap();
+        let res = handle.await.unwrap().unwrap();
+        assert!(res.cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn streaming_shell_rejects_cwd_outside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (_ctx, crx) = watch::channel(false);
+        let err = run_shell_streaming(
+            &guard,
+            ShellArgs {
+                command: "true".into(),
+                cwd: Some("..".into()),
+                ..Default::default()
+            },
+            tx,
+            crx,
+            1024,
+            1024,
+        )
+        .await;
+        assert!(err.is_err());
+    }
 
     #[tokio::test]
     async fn run_shell_captures_output_and_enforces_timeout() {

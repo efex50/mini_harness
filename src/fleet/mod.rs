@@ -1,13 +1,20 @@
 #[cfg(feature = "server")]
 pub mod audit;
 pub mod ctl;
+pub mod health;
 #[cfg(feature = "server")]
 pub mod inventory;
 pub mod proto;
+#[cfg(all(unix, feature = "shell-pty"))]
+pub mod pty;
 #[cfg(feature = "server")]
 pub mod registry;
 #[cfg(feature = "server")]
+pub mod runbooks;
+#[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "server")]
+pub mod task_history;
 #[cfg(feature = "server")]
 pub mod tokens;
 #[cfg(feature = "worker")]

@@ -16,6 +16,8 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_MAX_ATTEMPTS: u32 = 5;
 const MAX_ACTIVE_SESSIONS: usize = 1024;
 pub const SESSION_COOKIE_NAME: &str = "mh_admin";
+/// Sensitive actions require a (re-)authentication of the cookie session within this window.
+pub const STEP_UP_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone)]
 struct AdminSession {
@@ -23,6 +25,8 @@ struct AdminSession {
     principal: AdminPrincipal,
     created_at: Instant,
     last_seen: Instant,
+    /// Last time the admin token was presented for this session (login or step-up re-auth).
+    reauth_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +72,17 @@ pub enum LoginError {
     InvalidToken,
 }
 
+/// Result of [`AdminAuth::reauthenticate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReauthError {
+    RateLimited,
+    /// Wrong token, or a valid token of a *different* principal than the session's.
+    InvalidToken,
+    /// Not a cookie session (bearer requests present the token on every call).
+    NotASession,
+    SessionGone,
+}
+
 pub struct AdminAuth {
     token_hash: String,
     /// Managed admin-panel tokens (`Role::Admin`); `None` = only `--admin-token`.
@@ -75,6 +90,7 @@ pub struct AdminAuth {
     allowed_hosts: HashSet<String>,
     sessions: Mutex<HashMap<String, AdminSession>>,
     rate_limits: Mutex<HashMap<IpAddr, RateLimitEntry>>,
+    step_up_window: Duration,
 }
 
 impl AdminAuth {
@@ -109,9 +125,16 @@ impl AdminAuth {
                 allowed_hosts,
                 sessions: Mutex::new(HashMap::new()),
                 rate_limits: Mutex::new(HashMap::new()),
+                step_up_window: STEP_UP_WINDOW,
             },
             generated,
         ))
+    }
+
+    /// Overrides the step-up window (default [`STEP_UP_WINDOW`]; tests use a tiny one).
+    pub fn with_step_up_window(mut self, window: Duration) -> Self {
+        self.step_up_window = window;
+        self
     }
 
     /// Enables managed admin-panel tokens (role `admin`, any [`AdminLevel`]) from `tokens`.
@@ -237,10 +260,108 @@ impl AdminAuth {
                 principal: principal.clone(),
                 created_at: now,
                 last_seen: now,
+                reauth_at: now,
             },
         );
 
         Ok((sid, csrf_token, principal))
+    }
+
+    /// Step-up re-authentication (F5): the caller re-enters its admin token. It must verify
+    /// and resolve to the same token as the session's principal; failures count against the
+    /// same per-IP limiter as login. On success the session's `reauth_at` is refreshed.
+    ///
+    /// TODO(F5): optional TOTP second factor.
+    pub fn reauthenticate(
+        &self,
+        identity: &AdminIdentity,
+        peer: SocketAddr,
+        candidate_token: &str,
+    ) -> Result<(), ReauthError> {
+        let AuthKind::Cookie { sid, .. } = &identity.kind else {
+            return Err(ReauthError::NotASession);
+        };
+        let peer_ip = peer.ip();
+        let now = Instant::now();
+        if self.is_rate_limited(peer_ip, now) {
+            return Err(ReauthError::RateLimited);
+        }
+        let matches = self
+            .verify_credential(candidate_token, peer)
+            .is_some_and(|p| p.token_id == identity.principal.token_id);
+        if !matches {
+            self.note_failure(peer_ip, now);
+            return Err(ReauthError::InvalidToken);
+        }
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        let Some(session) = sessions.get_mut(sid.as_str()) else {
+            return Err(ReauthError::SessionGone);
+        };
+        if session.principal.token_id != identity.principal.token_id {
+            return Err(ReauthError::InvalidToken);
+        }
+        session.reauth_at = now;
+        Ok(())
+    }
+
+    /// Seconds left in the step-up window: bearer callers are always fresh (they present the
+    /// token with every request); cookie sessions are fresh for [`STEP_UP_WINDOW`] after login
+    /// or [`Self::reauthenticate`]. `0` = step-up required.
+    pub fn step_up_remaining(&self, identity: &AdminIdentity) -> u64 {
+        match &identity.kind {
+            AuthKind::Bearer => self.step_up_window.as_secs().max(1),
+            AuthKind::Cookie { sid, .. } => {
+                let sessions = self.sessions.lock().expect("sessions lock poisoned");
+                sessions
+                    .get(sid.as_str())
+                    .map(|s| {
+                        let left = self.step_up_window.saturating_sub(s.reauth_at.elapsed());
+                        // Round up so a still-fresh session never reports 0 seconds left.
+                        left.as_secs() + u64::from(left.subsec_nanos() > 0)
+                    })
+                    .unwrap_or(0)
+            }
+        }
+    }
+
+    /// Whether `identity` may perform a step-up-protected action right now.
+    pub fn is_step_up_fresh(&self, identity: &AdminIdentity) -> bool {
+        self.step_up_remaining(identity) > 0
+    }
+
+    fn is_rate_limited(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut limits = self.rate_limits.lock().expect("rate limit lock poisoned");
+        match limits.get_mut(&ip) {
+            Some(entry) if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW => {
+                entry.window_start = now;
+                entry.failures = 0;
+                false
+            }
+            Some(entry) => entry.failures >= RATE_LIMIT_MAX_ATTEMPTS,
+            None => false,
+        }
+    }
+
+    fn note_failure(&self, ip: IpAddr, now: Instant) {
+        let mut limits = self.rate_limits.lock().expect("rate limit lock poisoned");
+        let entry = limits.entry(ip).or_insert(RateLimitEntry {
+            window_start: now,
+            failures: 0,
+        });
+        if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW {
+            entry.window_start = now;
+            entry.failures = 1;
+        } else {
+            entry.failures = entry.failures.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    fn backdate_reauth(&self, sid: &str, by: Duration) {
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        if let Some(s) = sessions.get_mut(sid) {
+            s.reauth_at = Instant::now().checked_sub(by).unwrap_or(s.reauth_at);
+        }
     }
 
     /// Removes an active session by ID.
@@ -334,14 +455,22 @@ impl AdminAuth {
     pub fn identity_still_valid(&self, identity: &AdminIdentity) -> bool {
         match &identity.kind {
             AuthKind::Cookie { sid, .. } => self.touch_session(sid).is_some(),
-            AuthKind::Bearer => {
-                identity.principal.token_id == CLI_ADMIN_TOKEN_ID
-                    || self
-                        .tokens
-                        .as_ref()
-                        .is_some_and(|t| t.is_token_active(&identity.principal.token_id))
-            }
+            AuthKind::Bearer => self.is_token_id_active(&identity.principal.token_id),
         }
+    }
+
+    /// Returns the active principal for cookie session `sid`, refreshing `last_seen`.
+    pub fn session_principal(&self, sid: &str) -> Option<AdminPrincipal> {
+        self.touch_session(sid).map(|(_, principal)| principal)
+    }
+
+    /// Returns `true` if `token_id` is the CLI `--admin-token` or an active managed admin token.
+    pub fn is_token_id_active(&self, token_id: &str) -> bool {
+        token_id == CLI_ADMIN_TOKEN_ID
+            || self
+                .tokens
+                .as_ref()
+                .is_some_and(|t| t.is_token_active(token_id))
     }
 
     fn touch_session(&self, sid: &str) -> Option<(String, AdminPrincipal)> {
@@ -380,7 +509,7 @@ pub fn extract_session_cookie(req: &HttpRequest) -> Option<&str> {
     None
 }
 
-fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
+pub fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
     let auth = req.header("authorization")?.trim();
     let (scheme, token) = auth.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("bearer") {
@@ -655,5 +784,67 @@ mod tests {
         // Different IP is unaffected.
         let other_ip: SocketAddr = "192.0.2.43:50000".parse().unwrap();
         assert!(auth.login(other_ip, "correct-token").is_ok());
+    }
+
+    #[test]
+    fn step_up_reauth_window_principal_binding_and_rate_limit() {
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let (auth, _) = AdminAuth::new(addr, "127.0.0.1:8080", Some("cli-secret"), &[]).unwrap();
+        let (sid, csrf, principal) = auth.login(PEER, "cli-secret").unwrap();
+        let ident = AdminIdentity {
+            kind: AuthKind::Cookie {
+                sid: sid.clone(),
+                csrf_token: csrf,
+            },
+            principal,
+        };
+        // Fresh right after login.
+        assert!(auth.is_step_up_fresh(&ident));
+        auth.backdate_reauth(&sid, STEP_UP_WINDOW + Duration::from_secs(1));
+        assert!(!auth.is_step_up_fresh(&ident));
+        assert_eq!(auth.step_up_remaining(&ident), 0);
+
+        // Wrong token fails and does not refresh.
+        assert_eq!(
+            auth.reauthenticate(&ident, PEER, "wrong"),
+            Err(ReauthError::InvalidToken)
+        );
+        assert!(!auth.is_step_up_fresh(&ident));
+        // Correct token refreshes.
+        auth.reauthenticate(&ident, PEER, "cli-secret").unwrap();
+        assert!(auth.is_step_up_fresh(&ident));
+
+        // Bearer is always fresh and cannot "reauth".
+        let bearer = AdminIdentity {
+            kind: AuthKind::Bearer,
+            principal: ident.principal.clone(),
+        };
+        assert!(auth.is_step_up_fresh(&bearer));
+        assert_eq!(
+            auth.reauthenticate(&bearer, PEER, "cli-secret"),
+            Err(ReauthError::NotASession)
+        );
+
+        // Logged-out session: gone, and no longer fresh.
+        auth.logout(&sid);
+        assert!(!auth.is_step_up_fresh(&ident));
+        assert_eq!(
+            auth.reauthenticate(&ident, PEER, "cli-secret"),
+            Err(ReauthError::SessionGone)
+        );
+
+        // Failures are rate limited per IP (shared with login).
+        let other: SocketAddr = "10.0.0.9:1".parse().unwrap();
+        for _ in 0..RATE_LIMIT_MAX_ATTEMPTS {
+            let _ = auth.reauthenticate(&ident, other, "nope");
+        }
+        assert_eq!(
+            auth.reauthenticate(&ident, other, "cli-secret"),
+            Err(ReauthError::RateLimited)
+        );
+        assert_eq!(
+            auth.login(other, "cli-secret"),
+            Err(LoginError::RateLimited)
+        );
     }
 }

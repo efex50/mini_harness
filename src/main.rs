@@ -21,7 +21,7 @@ use mini_harness::acp::AcpSession;
 #[cfg(feature = "admin-web")]
 use mini_harness::admin::agent::AdminAgentConfig;
 #[cfg(feature = "admin-web")]
-use mini_harness::admin::{AdminServerConfig, run_admin_server};
+use mini_harness::admin::{AdminServerConfig, ShellRecording, run_admin_server};
 #[cfg(any(feature = "client", feature = "server"))]
 use mini_harness::config::BackendPreset;
 #[cfg(feature = "client")]
@@ -69,6 +69,25 @@ use mini_harness::tools::shell::{ShellArgs, run_shell};
 use mini_harness::tools::subagent::{SubagentArgs, run_subagent};
 #[cfg(feature = "tui")]
 use mini_harness::ui::run_tui;
+
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliShellRecording {
+    Off,
+    Optional,
+    Required,
+}
+
+#[cfg(feature = "admin-web")]
+impl From<CliShellRecording> for ShellRecording {
+    fn from(val: CliShellRecording) -> Self {
+        match val {
+            CliShellRecording::Off => Self::Off,
+            CliShellRecording::Optional => Self::Optional,
+            CliShellRecording::Required => Self::Required,
+        }
+    }
+}
 
 #[cfg(any(feature = "client", feature = "server"))]
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -358,6 +377,23 @@ enum Commands {
         /// Auto-approve admin agent actions (except token revocation)
         #[arg(long = "admin-agent-autoapprove", default_value_t = false)]
         admin_agent_autoapprove: bool,
+
+        /// Require admin approval before unknown workers can join the fleet
+        #[arg(long = "require-worker-approval", default_value_t = false)]
+        require_worker_approval: bool,
+
+        /// Server-side asciinema shell session recording policy (off, optional, required)
+        #[arg(
+            long = "shell-recording",
+            value_enum,
+            default_value_t = CliShellRecording::Optional,
+            env = "MINI_HARNESS_SHELL_RECORDING"
+        )]
+        shell_recording: CliShellRecording,
+
+        /// Also record client input ("i" events) in shell recordings (off by default; may capture passwords)
+        #[arg(long = "shell-record-input", default_value_t = false)]
+        shell_record_input: bool,
     },
 
     /// Connect to a remote mini_harness server
@@ -516,6 +552,23 @@ enum Commands {
         /// `Restart=on-failure` or `Restart=always`)
         #[arg(long = "allow-remote-control", default_value_t = false)]
         allow_remote_control: bool,
+
+        /// Allow the fleet admin to open interactive PTY shells (sandboxed like the shell tool);
+        /// separate from --allow-remote-control
+        #[arg(long = "allow-remote-shell", default_value_t = false)]
+        allow_remote_shell: bool,
+
+        /// Maximum concurrent interactive PTY shells on this worker
+        #[arg(long = "max-shells", default_value_t = 2)]
+        max_shells: usize,
+
+        /// Kill an idle interactive PTY shell after this many seconds without input (0 = disabled)
+        #[arg(long = "shell-idle-secs", default_value_t = 900)]
+        shell_idle_secs: u64,
+
+        /// Hard maximum lifetime in seconds for an interactive PTY shell (0 = disabled)
+        #[arg(long = "shell-max-secs", default_value_t = 0)]
+        shell_max_secs: u64,
 
         #[arg(long, default_value_t = 1)]
         max_tasks: usize,
@@ -779,6 +832,9 @@ async fn real_main() -> anyhow::Result<()> {
             audit_log,
             no_audit_log,
             admin_agent_autoapprove,
+            require_worker_approval,
+            shell_recording,
+            shell_record_input,
         }) => {
             let tls = match (tls_cert, tls_key) {
                 (Some(cert_path), Some(key_path)) => Some(TlsServerOptions {
@@ -817,6 +873,7 @@ async fn real_main() -> anyhow::Result<()> {
                 token_store_path: resolved_token_store,
                 audit_log_path,
                 max_acp,
+                require_worker_approval,
                 ..FleetServerConfig::default()
             };
             if let Some(secs) = heartbeat_secs {
@@ -850,6 +907,7 @@ async fn real_main() -> anyhow::Result<()> {
                         extra_hosts: admin_host,
                         tls: cfg.tls.clone(),
                         insecure_non_loopback: admin_insecure,
+                        step_up_window: None,
                         agent_cfg: AdminAgentConfig {
                             default_backend: cfg.default_backend,
                             custom_cmd: cfg.custom_cmd.clone(),
@@ -857,6 +915,8 @@ async fn real_main() -> anyhow::Result<()> {
                             fleet_tls,
                             autoapprove: admin_agent_autoapprove,
                         },
+                        shell_recording: shell_recording.into(),
+                        shell_record_input,
                     };
                     let admin_core = state.admin_core();
                     tokio::try_join!(
@@ -873,6 +933,8 @@ async fn real_main() -> anyhow::Result<()> {
                         admin_host,
                         admin_insecure,
                         admin_agent_autoapprove,
+                        shell_recording,
+                        shell_record_input,
                     );
                     bail!("--admin-listen requires the `admin-web` feature");
                 }
@@ -882,6 +944,8 @@ async fn real_main() -> anyhow::Result<()> {
                     admin_host,
                     admin_insecure,
                     admin_agent_autoapprove,
+                    shell_recording,
+                    shell_record_input,
                 );
                 run_server_with_state(cfg, state).await
             }
@@ -996,6 +1060,10 @@ async fn real_main() -> anyhow::Result<()> {
             allow_tools,
             no_prompt,
             allow_remote_control,
+            allow_remote_shell,
+            max_shells,
+            shell_idle_secs,
+            shell_max_secs,
             max_tasks,
             max_inflight,
             max_task_secs,
@@ -1030,6 +1098,10 @@ async fn real_main() -> anyhow::Result<()> {
                 max_task_secs,
                 persist_history: !no_history,
                 allow_remote_control,
+                allow_remote_shell,
+                max_shells,
+                shell_idle_secs,
+                shell_max_secs,
             };
             let code = run_worker(cfg).await?;
             if code != 0 {

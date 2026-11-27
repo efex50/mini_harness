@@ -1,10 +1,20 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { apiDelete, apiGet, apiPatch, apiPost } from '@/api/http';
+import {
+  apiDelete,
+  apiGet,
+  apiPatch,
+  apiPost,
+  approveWorker as apiApproveWorker,
+  enrollWorker as apiEnrollWorker,
+  rejectWorker as apiRejectWorker,
+} from '@/api/http';
 import type {
   ConnView,
   CreateTokenOptions,
   CreateTokenResponse,
+  EnrollWorkerRequest,
+  EnrollWorkerResponse,
   Overview,
   TokenActionResponse,
   TokenRole,
@@ -189,6 +199,40 @@ export const useFleetStore = defineStore('fleet', () => {
     }
   }
 
+  async function enrollWorker(payload: EnrollWorkerRequest): Promise<EnrollWorkerResponse> {
+    const res = await apiEnrollWorker(payload);
+    await refreshAll();
+    return res;
+  }
+
+  async function approveWorker(id: string): Promise<void> {
+    const toasts = useToastsStore();
+    try {
+      await apiApproveWorker(id);
+      toasts.pushToast('Worker approved', id, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Approval failed';
+      toasts.pushToast('Approve worker failed', msg, 'error');
+      throw err;
+    } finally {
+      await refreshAll();
+    }
+  }
+
+  async function rejectWorker(id: string): Promise<void> {
+    const toasts = useToastsStore();
+    try {
+      await apiRejectWorker(id);
+      toasts.pushToast('Worker rejected', id, 'info');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Rejection failed';
+      toasts.pushToast('Reject worker failed', msg, 'error');
+      throw err;
+    } finally {
+      await refreshAll();
+    }
+  }
+
   async function createToken(
     name: string,
     role: TokenRole,
@@ -265,6 +309,9 @@ export const useFleetStore = defineStore('fleet', () => {
     controlWorker,
     patchWorker,
     forgetWorker,
+    enrollWorker,
+    approveWorker,
+    rejectWorker,
     refreshAll,
     connectSse,
     disconnectSse,

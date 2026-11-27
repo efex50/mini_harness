@@ -15,22 +15,31 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, wat
 use tokio::task::JoinSet;
 
 use crate::fleet::audit::{AuditActor, AuditLog, truncate_detail};
+use crate::fleet::health::{WorkerHealth, health_level};
 use crate::fleet::inventory::{WorkerInventory, WorkerInventoryView, default_inventory_path_for};
 use crate::fleet::proto::{
     AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED,
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY,
     ERR_WORKER_DISCONNECTED, FLEET_PROTO_VERSION, FleetServerConfig, RunTaskParams, Selector,
-    ToolCallParams, Welcome, WorkerHello, WorkerInfo, WorkerView, constant_time_eq,
+    ToolCallParams, Welcome, WorkerHello, WorkerInfo, WorkerView, b64_encode, constant_time_eq,
     parse_shell_exit_code, random_hex, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
+use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
+use crate::fleet::task_history::{
+    TASK_SUMMARY_MAX_CHARS, TaskActor, TaskHistory, TaskKind, TaskRecord, WorkerTaskResult,
+    default_task_history_path_for, extract_agent_text, prompt_params_json, prompt_task_status,
+    push_tail_chars, summarize_output,
+};
 use crate::fleet::tokens::{
-    CreateTokenOpts, CreatedToken, Role, TokenScope, TokenStatus, TokenStore, TokenView,
+    BindError, BindOutcome, CreateTokenOpts, CreatedToken, Role, TokenScope, TokenStatus,
+    TokenStore, TokenView,
 };
 use crate::rpc::{IncomingRequest, RpcClient};
 
 const RTT_UNSET: u32 = u32::MAX;
 const EVENT_CHANNEL_BOUND: usize = 512;
+const PENDING_AUDIT_COALESCE: Duration = Duration::from_secs(600);
 
 /// Shared server-side registry for fleet workers, active prompt tasks, tokens, connections, and ACP capacity.
 pub struct FleetState {
@@ -40,8 +49,15 @@ pub struct FleetState {
     pub audit: Arc<AuditLog>,
     /// Persistent known-workers inventory (F6) incl. admin tag overrides and notes (F10).
     pub inventory: Arc<WorkerInventory>,
+    /// Persistent fleet task history (F12).
+    pub history: Arc<TaskHistory>,
+    /// Persistent parameterized runbooks (F14).
+    pub runbooks: Arc<RunbookStore>,
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
+    execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
+    shells: std::sync::Mutex<HashMap<String, ShellEntry>>,
+    pending_audit_last: std::sync::Mutex<HashMap<String, Instant>>,
     acp_slots: Arc<Semaphore>,
     conn_seq: AtomicU64,
     task_seq: AtomicU64,
@@ -55,6 +71,8 @@ pub struct AdminCore {
     pub registry: Arc<ConnRegistry>,
     pub audit: Arc<AuditLog>,
     pub inventory: Arc<WorkerInventory>,
+    pub history: Arc<TaskHistory>,
+    pub runbooks: Arc<RunbookStore>,
 }
 
 /// Live handle to a connected fleet worker.
@@ -76,6 +94,7 @@ pub struct WorkerHandle {
     /// Worker reported (heartbeat / control reply) that it is draining.
     draining: AtomicBool,
     disc_reason: std::sync::Mutex<Option<String>>,
+    health: std::sync::Mutex<Option<(WorkerHealth, u64)>>,
 }
 
 impl WorkerHandle {
@@ -105,6 +124,18 @@ impl WorkerHandle {
             *g = Some(reason.to_string());
         }
     }
+
+    fn update_health_from_pong(&self, pong: &Value, received_ms: u64) {
+        if let Some(raw) = pong.get("health")
+            && let Ok(h) = serde_json::from_value::<WorkerHealth>(raw.clone())
+        {
+            *self.health.lock().expect("health lock poisoned") = Some((h, received_ms));
+        }
+    }
+
+    fn health_snapshot(&self) -> Option<(WorkerHealth, u64)> {
+        self.health.lock().expect("health lock poisoned").clone()
+    }
 }
 
 struct TaskEntry {
@@ -113,7 +144,7 @@ struct TaskEntry {
     token_id: String,
     token_name: String,
     ticket: String,
-    ctl_conn_id: u64,
+    owner: TaskOwner,
     first_slot: Option<OwnedSemaphorePermit>,
     acp_count: usize,
     acp_kills: Vec<watch::Sender<bool>>,
@@ -151,17 +182,39 @@ impl FleetState {
             Some(p) => WorkerInventory::open(default_inventory_path_for(p))?,
             None => WorkerInventory::memory(),
         });
+        let history = Arc::new(match cfg.token_store_path.as_deref() {
+            Some(p) => TaskHistory::open(default_task_history_path_for(p))?,
+            None => TaskHistory::memory(),
+        });
+        let runbooks = Arc::new(match cfg.token_store_path.as_deref() {
+            Some(p) => RunbookStore::open(default_runbooks_path_for(p))?,
+            None => RunbookStore::memory(),
+        });
+        let aborted = history.aborted_on_open();
+        if aborted > 0 {
+            audit.ok(
+                "task.aborted_on_restart",
+                AuditActor::system(),
+                None,
+                json!({ "count": aborted }),
+            );
+        }
         Ok(Self {
             cfg,
             tokens,
             registry,
             audit,
             inventory,
+            history,
+            runbooks,
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
+            execs: std::sync::Mutex::new(HashMap::new()),
+            shells: std::sync::Mutex::new(HashMap::new()),
+            pending_audit_last: std::sync::Mutex::new(HashMap::new()),
             acp_slots: Arc::new(Semaphore::new(max_acp)),
             conn_seq: AtomicU64::new(1),
-            task_seq: AtomicU64::new(1),
+            task_seq: AtomicU64::new(now_ms().max(1)),
         })
     }
 
@@ -178,6 +231,8 @@ impl FleetState {
             registry: Arc::clone(&self.registry),
             audit: Arc::clone(&self.audit),
             inventory: Arc::clone(&self.inventory),
+            history: Arc::clone(&self.history),
+            runbooks: Arc::clone(&self.runbooks),
         }
     }
 
@@ -288,6 +343,19 @@ impl FleetState {
         (active, max)
     }
 
+    /// Returns all currently connected workers matching `selector`, sorted by worker id.
+    pub fn matching_workers(&self, selector: &Selector) -> Vec<Arc<WorkerHandle>> {
+        let mut list = self.snapshot_workers(selector);
+        list.sort_by(|a, b| a.info.id.cmp(&b.info.id));
+        list
+    }
+
+    /// Generates a unique task/exec/bulk id with the given prefix using `task_seq`.
+    pub fn next_task_id(&self, prefix: &str) -> String {
+        let seq = self.task_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{seq}")
+    }
+
     fn snapshot_workers(&self, selector: &Selector) -> Vec<Arc<WorkerHandle>> {
         let workers = self.workers.lock().expect("workers lock poisoned");
         workers
@@ -300,6 +368,23 @@ impl FleetState {
     fn remove_task(&self, task_id: &str) -> Option<TaskEntry> {
         let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
         tasks.remove(task_id)
+    }
+
+    fn should_audit_pending(&self, worker_id: &str, now: Instant) -> bool {
+        let mut map = self
+            .pending_audit_last
+            .lock()
+            .expect("pending_audit_last lock poisoned");
+        if let Some(last) = map.get(worker_id)
+            && now.saturating_duration_since(*last) < PENDING_AUDIT_COALESCE
+        {
+            return false;
+        }
+        if map.len() >= 4096 && !map.contains_key(worker_id) {
+            map.retain(|_, t| now.saturating_duration_since(*t) < PENDING_AUDIT_COALESCE);
+        }
+        map.insert(worker_id.to_string(), now);
+        true
     }
 }
 
@@ -485,7 +570,8 @@ impl AdminCore {
         let (active_acp, max_acp) = self.fleet.acp_counts();
         let known = self.list_workers();
         let workers_known = known.len();
-        let workers_offline = known.iter().filter(|w| !w.online).count();
+        let workers_pending = known.iter().filter(|w| !w.approved).count();
+        let workers_offline = known.iter().filter(|w| w.approved && !w.online).count();
         // TODO(F8 follow-up): self-update with signed binaries (checksum + ed25519 + rollback);
         // for now a version mismatch is only reported, never fixed.
         let workers_version_mismatch = known.iter().filter(|w| w.version_mismatch).count();
@@ -493,6 +579,7 @@ impl AdminCore {
             "workers": workers,
             "workers_known": workers_known,
             "workers_offline": workers_offline,
+            "workers_pending": workers_pending,
             "workers_version_mismatch": workers_version_mismatch,
             "server_version": env!("CARGO_PKG_VERSION"),
             "clients": clients,
@@ -578,6 +665,48 @@ impl AdminCore {
         }
     }
 
+    /// Approves a pending worker record. `Err` carries `(http_status, message)`.
+    pub fn approve_worker(
+        &self,
+        id: &str,
+    ) -> std::result::Result<WorkerInventoryView, (u16, String)> {
+        let Some(rec) = self.fleet.inventory.approve(id) else {
+            return Err((404, format!("worker `{id}` not found")));
+        };
+        let live = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned();
+        Ok(build_inventory_view(&rec, live.as_ref(), now_unix_secs()))
+    }
+
+    /// Rejects a pending worker by removing its pending inventory record. `Err` carries `(http_status, message)`.
+    pub fn reject_worker(&self, id: &str) -> std::result::Result<(), (u16, String)> {
+        if self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .contains_key(id)
+        {
+            return Err((
+                409,
+                "worker is online; cannot reject an active worker".into(),
+            ));
+        }
+        let Some(rec) = self.fleet.inventory.get(id) else {
+            return Err((404, format!("worker `{id}` not found")));
+        };
+        if rec.approved {
+            return Err((409, format!("worker `{id}` is already approved")));
+        }
+        self.fleet.inventory.forget(id);
+        Ok(())
+    }
+
     /// Sends `worker/control` to a live worker. `Err` carries `(http_status, message)`.
     pub async fn worker_control(
         &self,
@@ -626,6 +755,88 @@ impl AdminCore {
         }
     }
 
+    async fn worker_introspect_rpc(
+        &self,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, (u16, String)> {
+        let handle = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| (404, format!("worker `{id}` is not online")))?;
+        if !handle.info.caps.introspect {
+            return Err((
+                409,
+                "worker does not support process/log introspection (old worker version)"
+                    .to_string(),
+            ));
+        }
+        let res = tokio::time::timeout(Duration::from_secs(10), handle.rpc.request(method, params))
+            .await
+            .map_err(|_| (504, "worker did not answer in time".to_string()))?;
+        match res {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let status = if is_denied_message(&msg) || msg.contains("disabled") {
+                    403
+                } else if msg.contains("RPC error -32602:") {
+                    400
+                } else {
+                    502
+                };
+                Err((status, msg))
+            }
+        }
+    }
+
+    /// Queries a live worker's log ring buffer (`worker/logs`) with a 10 s timeout.
+    pub async fn worker_logs(
+        &self,
+        id: &str,
+        since_ts_ms: Option<u64>,
+        limit: Option<usize>,
+    ) -> std::result::Result<Value, (u16, String)> {
+        self.worker_introspect_rpc(
+            id,
+            "worker/logs",
+            json!({
+                "since_ts_ms": since_ts_ms,
+                "limit": limit,
+            }),
+        )
+        .await
+    }
+
+    /// Lists active tasks, streamed execs, and shells on a live worker (`worker/processes`).
+    pub async fn worker_processes(&self, id: &str) -> std::result::Result<Value, (u16, String)> {
+        self.worker_introspect_rpc(id, "worker/processes", json!({}))
+            .await
+    }
+
+    /// Kills/cancels an active prompt task, exec, or shell on a live worker (`worker/kill`).
+    pub async fn worker_kill_process(
+        &self,
+        id: &str,
+        kind: &str,
+        proc_id: &str,
+    ) -> std::result::Result<Value, (u16, String)> {
+        self.worker_introspect_rpc(
+            id,
+            "worker/kill",
+            json!({
+                "kind": kind,
+                "id": proc_id,
+            }),
+        )
+        .await
+    }
+
     /// Subscribes to real-time connection and token lifecycle events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<ConnEvent> {
         self.registry.subscribe()
@@ -640,7 +851,11 @@ fn build_inventory_view(
     let server_version = env!("CARGO_PKG_VERSION");
     let mut view = WorkerInventoryView {
         id: rec.id.clone(),
-        status: "offline".to_string(),
+        status: if rec.approved {
+            "offline".to_string()
+        } else {
+            "pending".to_string()
+        },
         online: false,
         hostname: rec.hostname.clone(),
         os: rec.os.clone(),
@@ -655,7 +870,11 @@ fn build_inventory_view(
         last_peer: rec.last_peer.clone(),
         first_seen: rec.first_seen,
         last_seen: rec.last_seen,
-        offline_secs: Some(now.saturating_sub(rec.last_seen)),
+        offline_secs: if rec.approved {
+            Some(now.saturating_sub(rec.last_seen))
+        } else {
+            None
+        },
         total_connected_secs: WorkerInventory::live_total_secs(rec, now),
         last_disconnect_reason: rec.last_disconnect_reason.clone(),
         connected_secs: None,
@@ -665,9 +884,16 @@ fn build_inventory_view(
         draining: false,
         control: false,
         prompt: false,
+        shell_pty: false,
+        introspect: false,
         permission: None,
         cwd: None,
         token_name: None,
+        approved: rec.approved,
+        pending_since: rec.pending_since,
+        health: None,
+        health_level: None,
+        health_age_secs: None,
     };
     if let Some(w) = live {
         let (status, rtt_ms, active_tasks, inflight) = worker_metrics(w);
@@ -684,10 +910,17 @@ fn build_inventory_view(
         view.draining = w.is_draining();
         view.control = w.info.caps.control;
         view.prompt = w.info.caps.prompt;
+        view.shell_pty = w.info.caps.shell_pty;
+        view.introspect = w.info.caps.introspect;
         view.permission = Some(w.info.permission.clone());
         view.cwd = Some(w.info.cwd.clone());
         view.token_name = Some(w.token_name.clone());
         view.last_peer = w.info.peer.clone();
+        if let Some((h, received_ms)) = w.health_snapshot() {
+            view.health_level = Some(health_level(&h).to_string());
+            view.health_age_secs = Some(now.saturating_sub(received_ms / 1000));
+            view.health = Some(h);
+        }
     }
     view
 }
@@ -881,6 +1114,115 @@ where
         return Ok(());
     }
 
+    let mut enrolled_first_bind = false;
+    if auth.enroll {
+        match state
+            .tokens
+            .bind_enrollment_checked(&auth.token_id, &hello.id)
+        {
+            Ok(BindOutcome::NewlyBound) => {
+                enrolled_first_bind = true;
+                state.audit.ok(
+                    "worker.enrolled",
+                    AuditActor::new("worker")
+                        .token(auth.token_id.clone(), auth.token_name.clone())
+                        .peer(peer),
+                    Some(hello.id.clone()),
+                    json!({ "token_id": auth.token_id, "worker": hello.id }),
+                );
+                state
+                    .registry
+                    .notify_token_changed(&auth.token_id, "enrolled");
+            }
+            Ok(BindOutcome::AlreadyBound) => {}
+            Err(bind_err) => {
+                let (err_code, audit_reason, message) = match bind_err {
+                    BindError::AlreadyBound { .. } => (
+                        "unauthorized",
+                        "enroll_token_bound",
+                        "enrollment token is already bound to another worker",
+                    ),
+                    BindError::Expired => {
+                        ("token_expired", "token_expired", "worker token has expired")
+                    }
+                    _ => (
+                        "unauthorized",
+                        "unauthorized",
+                        "worker authentication failed",
+                    ),
+                };
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker")
+                        .token(auth.token_id.clone(), auth.token_name.clone())
+                        .peer(peer),
+                    peer.ip(),
+                    json!({ "token_id": auth.token_id, "worker": hello.id }),
+                    audit_reason,
+                );
+                let _ = write_welcome(
+                    &mut writer,
+                    Welcome {
+                        msg_type: "welcome".to_string(),
+                        ok: false,
+                        proto: Some(FLEET_PROTO_VERSION),
+                        role: None,
+                        worker_id: None,
+                        heartbeat_secs: None,
+                        server: None,
+                        error: Some(err_code.to_string()),
+                        message: Some(message.to_string()),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    }
+
+    if state.cfg.require_worker_approval
+        && !enrolled_first_bind
+        && !state.inventory.is_approved(&hello.id)
+    {
+        let pending_info = WorkerInfo::from_hello(&hello, peer.to_string());
+        let rec = state
+            .inventory
+            .record_pending(&pending_info, now_unix_secs());
+        if !rec.approved {
+            if state.should_audit_pending(&hello.id, Instant::now()) {
+                state.audit.ok(
+                    "worker.pending",
+                    AuditActor::new("worker")
+                        .token(auth.token_id.clone(), auth.token_name.clone())
+                        .peer(peer),
+                    Some(hello.id.clone()),
+                    json!({
+                        "worker": hello.id,
+                        "hostname": hello.hostname,
+                        "version": hello.version,
+                        "tags": hello.tags,
+                    }),
+                );
+            }
+            let _ = write_welcome(
+                &mut writer,
+                Welcome {
+                    msg_type: "welcome".to_string(),
+                    ok: false,
+                    proto: Some(FLEET_PROTO_VERSION),
+                    role: None,
+                    worker_id: None,
+                    heartbeat_secs: None,
+                    server: None,
+                    error: Some("pending_approval".to_string()),
+                    message: Some("worker is waiting for admin approval".to_string()),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+    }
+
     // Conflict resolution: newest wins only with same nonce or proof old worker is unreachable.
     let existing = {
         let workers = state.workers.lock().expect("workers lock poisoned");
@@ -1025,6 +1367,7 @@ where
         tags: std::sync::RwLock::new(effective_tags),
         draining: AtomicBool::new(false),
         disc_reason: std::sync::Mutex::new(None),
+        health: std::sync::Mutex::new(None),
     });
 
     {
@@ -1066,6 +1409,15 @@ where
                     {
                         entry.dropped.fetch_add(1, Ordering::Relaxed);
                     }
+                }
+                "fleet/exec_out" => {
+                    notif_state.route_exec_out(&notif_worker_id, conn_id, &notif.params);
+                }
+                "shell/output" => {
+                    notif_state.route_shell_output(&notif_worker_id, conn_id, &notif.params);
+                }
+                "shell/exit" => {
+                    notif_state.route_shell_exit(&notif_worker_id, conn_id, &notif.params);
                 }
                 "fleet/task_done" => {
                     let Some(task_id) = notif.params.get("task_id").and_then(Value::as_str) else {
@@ -1124,6 +1476,7 @@ where
                     if let Some(d) = pong.get("draining").and_then(Value::as_bool) {
                         hb_handle.draining.store(d, Ordering::Relaxed);
                     }
+                    hb_handle.update_health_from_pong(&pong, now_ms());
                     hb_inventory.touch(&hb_worker_id, now_unix_secs());
                     let rtt = sent_at.elapsed().as_millis().min((RTT_UNSET - 1) as u128) as u32;
                     hb_handle.rtt_ms.store(rtt, Ordering::Relaxed);
@@ -1212,6 +1565,25 @@ where
                 }
             }
         }
+    }
+
+    // Close any interactive shells bound to this disconnected worker connection.
+    let dead_shells: Vec<ShellEntry> = {
+        let mut shells = state.shells.lock().expect("shells lock poisoned");
+        let ids: Vec<String> = shells
+            .iter()
+            .filter(|(_, e)| e.worker_id == hello.id && e.worker_conn_id == conn_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| shells.remove(&id))
+            .collect()
+    };
+    for entry in dead_shells {
+        let _ = entry.tx.try_send(ShellEvent::Exit {
+            code: None,
+            reason: "worker disconnected".to_string(),
+        });
     }
 
     Ok(())
@@ -1371,7 +1743,7 @@ where
         let mut tasks = state.tasks.lock().expect("tasks lock poisoned");
         let mut out = Vec::new();
         for (task_id, entry) in tasks.iter_mut() {
-            if entry.ctl_conn_id == ctl_conn_id {
+            if entry.owner == TaskOwner::Ctl(ctl_conn_id) {
                 for kill_tx in &entry.acp_kills {
                     let _ = kill_tx.send(true);
                 }
@@ -1473,8 +1845,14 @@ async fn handle_ctl_request(
         match req.method.as_str() {
             "fleet/list" => handle_ctl_list(&req.params, &state, scope.as_ref()),
             "fleet/exec" | "fleet/tool" => {
-                handle_ctl_tool_fanout(&req, Arc::clone(&state), ctl_rpc.clone(), scope.as_ref())
-                    .await
+                handle_ctl_tool_fanout(
+                    &req,
+                    Arc::clone(&state),
+                    ctl_rpc.clone(),
+                    scope.as_ref(),
+                    &actor,
+                )
+                .await
             }
             "fleet/prompt" => {
                 handle_ctl_prompt(
@@ -1541,10 +1919,10 @@ async fn handle_ctl_request(
 
 /// Context for the `fleet.prompt.start` audit record, written once the target worker is
 /// known and in scope.
-struct PromptStartAudit {
-    actor: AuditActor,
-    target: Option<String>,
-    detail: Value,
+pub struct PromptStartAudit {
+    pub actor: AuditActor,
+    pub target: Option<String>,
+    pub detail: Value,
 }
 
 /// Denies `method` when the token scope does not list its action. `fleet/tool` is also
@@ -1646,6 +2024,7 @@ fn handle_ctl_list(
                 draining: w.is_draining(),
                 token_id: Some(w.token_id.clone()),
                 token_name: Some(w.token_name.clone()),
+                health: w.health_snapshot().map(|(h, _)| h),
             }
         })
         .collect();
@@ -1661,11 +2040,20 @@ fn handle_ctl_list(
     }))
 }
 
+struct FanoutWorkerOutcome {
+    worker: String,
+    status: &'static str,
+    output: String,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+}
+
 async fn handle_ctl_tool_fanout(
     req: &IncomingRequest,
     state: Arc<FleetState>,
     ctl_rpc: RpcClient,
     scope: Option<&TokenScope>,
+    actor: &AuditActor,
 ) -> std::result::Result<Value, (i64, String)> {
     let raw_sel = req
         .params
@@ -1674,7 +2062,8 @@ async fn handle_ctl_tool_fanout(
         .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `selector`".to_string()))?;
     let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
 
-    let (tool_name, arguments, timeout_ms) = if req.method == "fleet/exec" {
+    let is_exec = req.method == "fleet/exec";
+    let (tool_name, arguments, timeout_ms, kind, task_text) = if is_exec {
         let command = req
             .params
             .get("command")
@@ -1694,7 +2083,13 @@ async fn handle_ctl_tool_fanout(
                 .expect("object")
                 .insert("cwd".to_string(), json!(cwd));
         }
-        ("shell".to_string(), args, timeout_ms)
+        (
+            "shell".to_string(),
+            args,
+            timeout_ms,
+            TaskKind::Exec,
+            command.to_string(),
+        )
     } else {
         let parsed: ToolCallParams = serde_json::from_value(req.params.clone())
             .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid tool call params: {e}")))?;
@@ -1703,7 +2098,14 @@ async fn handle_ctl_tool_fanout(
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .unwrap_or(30_000);
-        (parsed.name, parsed.arguments, timeout_ms)
+        let text = format!("{} {}", parsed.name, parsed.arguments);
+        (
+            parsed.name,
+            parsed.arguments,
+            timeout_ms,
+            TaskKind::Tool,
+            text,
+        )
     };
 
     let parallel = req
@@ -1725,6 +2127,31 @@ async fn handle_ctl_tool_fanout(
     let total = matched.len();
     let mut worker_ids: Vec<String> = matched.iter().map(|w| w.info.id.clone()).collect();
     worker_ids.sort();
+
+    let fan_id = format!("f-{}", state.task_seq.fetch_add(1, Ordering::Relaxed));
+    let task_params = if is_exec {
+        json!({
+            "cwd": req.params.get("cwd").and_then(Value::as_str),
+            "timeout_ms": timeout_ms,
+            "parallel": parallel,
+        })
+    } else {
+        json!({
+            "name": tool_name,
+            "arguments": arguments,
+        })
+    };
+    let mut rec = TaskRecord::start(
+        fan_id.clone(),
+        kind,
+        TaskActor::from_audit("ctl", actor),
+        raw_sel,
+        &task_text,
+        task_params,
+    );
+    rec.workers = worker_ids.clone();
+    state.history.insert(rec);
+
     let req_id_json = serde_json::to_value(&req.id).unwrap_or(Value::Null);
     let fan_sem = Arc::new(Semaphore::new(parallel));
     let mut join_set = JoinSet::new();
@@ -1744,6 +2171,7 @@ async fn handle_ctl_tool_fanout(
             let _fan_permit = fan_permit;
             let started = Instant::now();
             let Ok(_inflight_permit) = worker.inflight.clone().try_acquire_owned() else {
+                let msg = "worker busy (max_inflight reached)".to_string();
                 let _ = ctl_rpc_clone
                     .notify(
                         "fleet/result",
@@ -1751,14 +2179,20 @@ async fn handle_ctl_tool_fanout(
                             "req": req_id_clone,
                             "worker": worker.info.id,
                             "status": "busy",
-                            "output": "worker busy (max_inflight reached)",
+                            "output": msg,
                             "isError": true,
                             "exitCode": Value::Null,
                             "duration_ms": 0,
                         }),
                     )
                     .await;
-                return "busy";
+                return FanoutWorkerOutcome {
+                    worker: worker.info.id.clone(),
+                    status: "busy",
+                    output: msg,
+                    exit_code: None,
+                    duration_ms: 0,
+                };
             };
 
             let call_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
@@ -1832,7 +2266,13 @@ async fn handle_ctl_tool_fanout(
                 )
                 .await;
 
-            status
+            FanoutWorkerOutcome {
+                worker: worker.info.id.clone(),
+                status,
+                output,
+                exit_code,
+                duration_ms,
+            }
         });
     }
 
@@ -1842,17 +2282,68 @@ async fn handle_ctl_tool_fanout(
     let mut busy_count = 0usize;
     let mut timeout_count = 0usize;
     let mut offline_count = 0usize;
+    let mut worker_results: Vec<WorkerTaskResult> = Vec::with_capacity(total);
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok("ok") => ok_count += 1,
-            Ok("timeout") => timeout_count += 1,
-            Ok("offline") => offline_count += 1,
-            Ok("denied") => denied_count += 1,
-            Ok("busy") => busy_count += 1,
-            _ => failed_count += 1,
+            Ok(outcome) => {
+                match outcome.status {
+                    "ok" => ok_count += 1,
+                    "timeout" => timeout_count += 1,
+                    "offline" => offline_count += 1,
+                    "denied" => denied_count += 1,
+                    "busy" => busy_count += 1,
+                    _ => failed_count += 1,
+                }
+                let code_str = outcome
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let formatted = format!(
+                    "=== {} ({}, exit {}) ===\n{}\n",
+                    outcome.worker, outcome.status, code_str, outcome.output
+                );
+                state.history.append_output(&fan_id, formatted.as_bytes());
+                worker_results.push(WorkerTaskResult {
+                    worker: outcome.worker,
+                    status: outcome.status.to_string(),
+                    exit_code: outcome.exit_code,
+                    duration_ms: outcome.duration_ms,
+                    summary: summarize_output(&outcome.output),
+                });
+            }
+            Err(_) => failed_count += 1,
         }
     }
+
+    worker_results.sort_by(|a, b| a.worker.cmp(&b.worker));
+    let final_status = if ok_count == total {
+        "ok"
+    } else if ok_count == 0 {
+        "failed"
+    } else {
+        "partial"
+    };
+    let shared_exit_code = worker_results.first().and_then(|first| {
+        first.exit_code.filter(|code| {
+            worker_results.len() == total
+                && worker_results.iter().all(|r| r.exit_code == Some(*code))
+        })
+    });
+    let overall_summary = if worker_results.len() == 1 {
+        worker_results[0].summary.clone()
+    } else {
+        worker_results
+            .iter()
+            .map(|r| format!("[{}: {}] {}", r.worker, r.status, r.summary))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    state.history.finish(&fan_id, final_status, |rec| {
+        rec.exit_code = shared_exit_code;
+        rec.summary = overall_summary;
+        rec.results = worker_results;
+    });
 
     Ok(json!({
         "workers": worker_ids,
@@ -1866,133 +2357,284 @@ async fn handle_ctl_tool_fanout(
     }))
 }
 
-async fn handle_ctl_prompt(
-    params: &Value,
-    state: Arc<FleetState>,
-    ctl_rpc: RpcClient,
-    ctl_conn_id: u64,
-    scope: Option<&TokenScope>,
-    start_audit: PromptStartAudit,
-) -> std::result::Result<Value, (i64, String)> {
-    let raw_sel = params
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `selector`".to_string()))?;
-    let prompt = params
-        .get("prompt")
-        .and_then(Value::as_str)
-        .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `prompt`".to_string()))?
-        .to_string();
-    let backend = params
-        .get("backend")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let model = params
-        .get("model")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let reasoning = params
-        .get("reasoning")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let timeout_secs = params
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(1800);
-    let queue_secs = params
-        .get("queue_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(30);
-    let show_thoughts = params
-        .get("show_thoughts")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let advisor: Option<AdvisorPolicy> = match params.get("advisor") {
-        None | Some(Value::Null) => None,
-        Some(val) => Some(
-            serde_json::from_value(val.clone())
-                .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid `advisor` policy: {e}")))?,
-        ),
-    };
+/// Who started a fleet prompt task.
+///
+/// Controller disconnect cleanup only cancels `Ctl(conn_id)` tasks of that connection; tasks
+/// started from the admin panel (`Admin`) survive the short-lived HTTP request that created them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum TaskOwner {
+    Ctl(u64),
+    Admin(u64),
+}
 
-    let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
-    let matched = state.snapshot_workers(&selector);
-    if matched.is_empty() {
-        return Err((
-            ERR_NO_WORKERS,
-            format!("no connected workers matched `{raw_sel}`"),
-        ));
-    }
-    scope_check_workers(scope, &matched)?;
-    if matched.len() > 1 {
-        return Err((
-            ERR_INVALID_PARAMS,
-            format!(
-                "fleet/prompt requires a selector matching exactly 1 worker (matched {})",
-                matched.len()
+/// Who is asking to cancel a task; see [`FleetState::cancel_task`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelAuthority {
+    /// A fleet controller (`fleet/cancel`): may cancel controller-owned tasks only.
+    Ctl,
+    /// Admin panel at `operator` level: may cancel admin-owned tasks only.
+    AdminOperator,
+    /// Admin panel at `admin` level: may cancel any task.
+    AdminFull,
+}
+
+/// Parsed `fleet/prompt` request (shared by the ctl RPC and the admin HTTP API).
+#[derive(Debug, Clone)]
+pub struct PromptRequest {
+    pub selector: String,
+    pub prompt: String,
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub timeout_secs: u64,
+    pub queue_secs: u64,
+    pub show_thoughts: bool,
+    pub advisor: Option<AdvisorPolicy>,
+}
+
+impl PromptRequest {
+    /// Parses `fleet/prompt` params (`selector` and `prompt` are required).
+    pub fn from_params(params: &Value) -> std::result::Result<Self, (i64, String)> {
+        let text = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        };
+        let selector = text("selector")
+            .ok_or_else(|| (ERR_INVALID_PARAMS, "missing `selector`".to_string()))?;
+        let prompt =
+            text("prompt").ok_or_else(|| (ERR_INVALID_PARAMS, "missing `prompt`".to_string()))?;
+        let advisor: Option<AdvisorPolicy> = match params.get("advisor") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value(val.clone())
+                    .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid `advisor` policy: {e}")))?,
             ),
-        ));
-    }
-    let worker = matched.into_iter().next().expect("checked len == 1");
-
-    // Only now is the target known and in scope: record the start.
-    let mut start_detail = start_audit.detail;
-    if let Some(obj) = start_detail.as_object_mut() {
-        obj.insert("workers".to_string(), json!([worker.info.id.clone()]));
-    }
-    state.audit.ok(
-        "fleet.prompt.start",
-        start_audit.actor,
-        start_audit.target,
-        start_detail,
-    );
-
-    if !worker.info.caps.prompt {
-        return Err((
-            ERR_DENIED,
-            format!("worker `{}` does not allow remote prompts", worker.info.id),
-        ));
-    }
-
-    let max_tasks = worker.info.caps.max_tasks.max(1);
-    if worker
-        .active_tasks
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-            if cur < max_tasks { Some(cur + 1) } else { None }
+        };
+        Ok(Self {
+            selector,
+            prompt,
+            backend: text("backend"),
+            model: text("model"),
+            reasoning: text("reasoning"),
+            timeout_secs: params
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(1800),
+            queue_secs: params
+                .get("queue_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30),
+            show_thoughts: params
+                .get("show_thoughts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            advisor,
         })
-        .is_err()
-    {
-        return Err((
-            ERR_WORKER_BUSY,
-            format!("worker `{}` is at max concurrent tasks", worker.info.id),
-        ));
     }
-    let _active_guard = ActiveTaskGuard {
-        worker: Arc::clone(&worker),
-    };
+}
 
-    let permit = tokio::time::timeout(
-        Duration::from_secs(queue_secs),
-        state.acp_slots.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| {
-        (
-            ERR_ACP_CAPACITY,
-            "server ACP capacity exhausted (queue timeout)".to_string(),
+/// A started prompt task. Take the event stream with [`TaskHandle::take_events`], then
+/// [`TaskHandle::wait`] for the final result. Dropping an unfinished handle cancels the task.
+pub struct TaskHandle {
+    pub task_id: String,
+    pub worker_id: String,
+    events: Option<mpsc::Receiver<Value>>,
+    state: Arc<FleetState>,
+    worker: Arc<WorkerHandle>,
+    done_rx: Option<oneshot::Receiver<Value>>,
+    dropped: Arc<AtomicU64>,
+    timeout_secs: u64,
+    finished: bool,
+    _active_guard: ActiveTaskGuard,
+}
+
+impl TaskHandle {
+    /// Takes the raw worker event stream (`fleet/event` payloads). Returns an empty, closed
+    /// receiver on the second call.
+    pub fn take_events(&mut self) -> mpsc::Receiver<Value> {
+        self.events.take().unwrap_or_else(|| mpsc::channel(1).1)
+    }
+
+    /// Number of worker events dropped because the event channel was full.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Waits for the task to finish (worker `fleet/task_done`, disconnect, cancel or timeout).
+    pub async fn wait(mut self) -> std::result::Result<Value, (i64, String)> {
+        let done_rx = self.done_rx.take().expect("wait called once");
+        let deadline = Duration::from_secs(self.timeout_secs.saturating_add(15));
+        let res = tokio::time::timeout(deadline, done_rx).await;
+        self.finished = true;
+        let _ = self.state.finish_task(&self.task_id);
+        match res {
+            Err(_) => {
+                send_worker_cancel(&self.worker, &self.task_id);
+                Err((
+                    ERR_TIMEOUT,
+                    format!("fleet task `{}` timed out", self.task_id),
+                ))
+            }
+            Ok(Err(_)) => Err((
+                ERR_WORKER_DISCONNECTED,
+                "worker disconnected before task completion".to_string(),
+            )),
+            Ok(Ok(done_val)) => {
+                if done_val
+                    .get("disconnected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let msg = done_val
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("worker disconnected")
+                        .to_string();
+                    return Err((ERR_WORKER_DISCONNECTED, msg));
+                }
+                Ok(json!({
+                    "task_id": self.task_id,
+                    "worker": self.worker_id,
+                    "workers": [self.worker_id],
+                    "stop_reason": done_val.get("stop_reason").cloned().unwrap_or(Value::Null),
+                    "error": done_val.get("error").cloned().unwrap_or(Value::Null),
+                    "duration_ms": done_val.get("duration_ms").cloned().unwrap_or(Value::Null),
+                    "dropped_events": self.dropped.load(Ordering::Relaxed),
+                }))
+            }
+        }
+    }
+}
+
+impl Drop for TaskHandle {
+    fn drop(&mut self) {
+        if !self.finished && self.state.finish_task(&self.task_id) {
+            send_worker_cancel(&self.worker, &self.task_id);
+        }
+    }
+}
+
+fn send_worker_cancel(worker: &Arc<WorkerHandle>, task_id: &str) {
+    let w = Arc::clone(worker);
+    let task_id = task_id.to_string();
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                w.rpc.request("fleet/cancel", json!({ "task_id": task_id })),
+            )
+            .await;
+        });
+    }
+}
+
+impl FleetState {
+    /// Removes a task entry and kills its ACP sessions. Returns whether it was still present.
+    fn finish_task(&self, task_id: &str) -> bool {
+        match self.remove_task(task_id) {
+            Some(entry) => {
+                for kill_tx in &entry.acp_kills {
+                    let _ = kill_tx.send(true);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Validates and starts a prompt task on exactly one worker matched by `req.selector`.
+    ///
+    /// Returns once the worker acknowledged `fleet/run_task`. `start_audit` (if any) is written
+    /// as `fleet.prompt.start` once the target is known and within `scope`.
+    pub async fn start_prompt(
+        self: &Arc<Self>,
+        req: &PromptRequest,
+        owner: TaskOwner,
+        scope: Option<&TokenScope>,
+        start_audit: Option<PromptStartAudit>,
+    ) -> std::result::Result<TaskHandle, (i64, String)> {
+        let raw_sel = req.selector.as_str();
+        let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
+        let matched = self.snapshot_workers(&selector);
+        if matched.is_empty() {
+            return Err((
+                ERR_NO_WORKERS,
+                format!("no connected workers matched `{raw_sel}`"),
+            ));
+        }
+        scope_check_workers(scope, &matched)?;
+        if matched.len() > 1 {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!(
+                    "fleet/prompt requires a selector matching exactly 1 worker (matched {})",
+                    matched.len()
+                ),
+            ));
+        }
+        let worker = matched.into_iter().next().expect("checked len == 1");
+
+        // Only now is the target known and in scope: record the start.
+        if let Some(start_audit) = start_audit {
+            let mut start_detail = start_audit.detail;
+            if let Some(obj) = start_detail.as_object_mut() {
+                obj.insert("workers".to_string(), json!([worker.info.id.clone()]));
+            }
+            self.audit.ok(
+                "fleet.prompt.start",
+                start_audit.actor,
+                start_audit.target,
+                start_detail,
+            );
+        }
+
+        if !worker.info.caps.prompt {
+            return Err((
+                ERR_DENIED,
+                format!("worker `{}` does not allow remote prompts", worker.info.id),
+            ));
+        }
+
+        let max_tasks = worker.info.caps.max_tasks.max(1);
+        if worker
+            .active_tasks
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                if cur < max_tasks { Some(cur + 1) } else { None }
+            })
+            .is_err()
+        {
+            return Err((
+                ERR_WORKER_BUSY,
+                format!("worker `{}` is at max concurrent tasks", worker.info.id),
+            ));
+        }
+        let active_guard = ActiveTaskGuard {
+            worker: Arc::clone(&worker),
+        };
+
+        let permit = tokio::time::timeout(
+            Duration::from_secs(req.queue_secs),
+            self.acp_slots.clone().acquire_owned(),
         )
-    })?
-    .map_err(|_| (-32000, "ACP semaphore closed".to_string()))?;
+        .await
+        .map_err(|_| {
+            (
+                ERR_ACP_CAPACITY,
+                "server ACP capacity exhausted (queue timeout)".to_string(),
+            )
+        })?
+        .map_err(|_| (-32000, "ACP semaphore closed".to_string()))?;
 
-    let task_id = format!("t-{}", state.task_seq.fetch_add(1, Ordering::Relaxed));
-    let ticket = random_hex(16);
-    let (events_tx, mut events_rx) = mpsc::channel::<Value>(EVENT_CHANNEL_BOUND);
-    let (done_tx, done_rx) = oneshot::channel::<Value>();
-    let dropped = Arc::new(AtomicU64::new(0));
+        let task_id = format!("t-{}", self.task_seq.fetch_add(1, Ordering::Relaxed));
+        let ticket = random_hex(16);
+        let (events_tx, events_rx) = mpsc::channel::<Value>(EVENT_CHANNEL_BOUND);
+        let (done_tx, done_rx) = oneshot::channel::<Value>();
+        let dropped = Arc::new(AtomicU64::new(0));
 
-    {
-        let mut tasks = state.tasks.lock().expect("tasks lock poisoned");
-        tasks.insert(
+        self.tasks.lock().expect("tasks lock poisoned").insert(
             task_id.clone(),
             TaskEntry {
                 worker_id: worker.info.id.clone(),
@@ -2000,7 +2642,7 @@ async fn handle_ctl_prompt(
                 token_id: worker.token_id.clone(),
                 token_name: worker.token_name.clone(),
                 ticket: ticket.clone(),
-                ctl_conn_id,
+                owner,
                 first_slot: Some(permit),
                 acp_count: 0,
                 acp_kills: Vec::new(),
@@ -2009,15 +2651,860 @@ async fn handle_ctl_prompt(
                 dropped: Arc::clone(&dropped),
             },
         );
+
+        // From here on the handle owns the entry: early returns drop it, which cleans up.
+        let mut handle = TaskHandle {
+            task_id: task_id.clone(),
+            worker_id: worker.info.id.clone(),
+            events: Some(events_rx),
+            state: Arc::clone(self),
+            worker: Arc::clone(&worker),
+            done_rx: Some(done_rx),
+            dropped,
+            timeout_secs: req.timeout_secs,
+            finished: false,
+            _active_guard: active_guard,
+        };
+
+        let run_params = RunTaskParams {
+            task_id: task_id.clone(),
+            ticket,
+            prompt: req.prompt.clone(),
+            backend: req.backend.clone(),
+            model: req.model.clone(),
+            reasoning: req.reasoning.clone(),
+            timeout_secs: Some(req.timeout_secs),
+            show_thoughts: req.show_thoughts,
+            advisor: req.advisor.clone(),
+        };
+        let run_payload = serde_json::to_value(&run_params)
+            .map_err(|e| (-32000, format!("failed to serialize run_task params: {e}")))?;
+
+        let ack_res = tokio::time::timeout(
+            Duration::from_secs(15),
+            worker.rpc.request("fleet/run_task", run_payload),
+        )
+        .await;
+        match ack_res {
+            Ok(Ok(_)) => Ok(handle),
+            Ok(Err(err)) => {
+                // The worker never started it: no cancel RPC needed.
+                handle.finished = true;
+                self.finish_task(&task_id);
+                Err((
+                    ERR_WORKER_DISCONNECTED,
+                    format!("worker rejected or failed run_task: {err}"),
+                ))
+            }
+            Err(_) => {
+                handle.finished = true;
+                self.finish_task(&task_id);
+                Err((
+                    ERR_TIMEOUT,
+                    "timed out waiting for worker run_task acknowledgement".to_string(),
+                ))
+            }
+        }
     }
 
-    let fwd_rpc = ctl_rpc.clone();
+    /// Cancels a running prompt task after checking `scope` and ownership.
+    ///
+    /// `expected_worker` (admin API) additionally requires the task to run on that worker.
+    /// Returns `Ok(false)` when the task is unknown or already finished.
+    pub fn cancel_task(
+        &self,
+        task_id: &str,
+        authority: CancelAuthority,
+        scope: Option<&TokenScope>,
+        expected_worker: Option<&str>,
+    ) -> std::result::Result<bool, (i64, String)> {
+        let (worker_id, owner) = {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let Some(entry) = tasks.get(task_id) else {
+                return Ok(false);
+            };
+            (entry.worker_id.clone(), entry.owner)
+        };
+        if expected_worker.is_some_and(|w| w != worker_id) {
+            return Ok(false);
+        }
+        if let Some(scope) = scope.filter(|sc| !sc.workers.is_empty()) {
+            let in_scope = self
+                .workers
+                .lock()
+                .expect("workers lock poisoned")
+                .get(&worker_id)
+                .is_some_and(|w| scope.allows_worker(&w.eff_info()));
+            if !in_scope {
+                return Err((
+                    ERR_DENIED,
+                    format!("token scope does not cover worker(s): {worker_id}"),
+                ));
+            }
+        }
+        match (authority, owner) {
+            (CancelAuthority::AdminFull, _)
+            | (CancelAuthority::Ctl, TaskOwner::Ctl(_))
+            | (CancelAuthority::AdminOperator, TaskOwner::Admin(_)) => {}
+            (CancelAuthority::Ctl, TaskOwner::Admin(_)) => {
+                return Err((
+                    ERR_DENIED,
+                    format!("task `{task_id}` was started from the admin panel"),
+                ));
+            }
+            (CancelAuthority::AdminOperator, TaskOwner::Ctl(_)) => {
+                return Err((
+                    ERR_DENIED,
+                    format!("task `{task_id}` belongs to a fleet controller (requires admin)"),
+                ));
+            }
+        }
+
+        {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let Some(entry) = tasks.get(task_id) else {
+                return Ok(false);
+            };
+            for kill_tx in &entry.acp_kills {
+                let _ = kill_tx.send(true);
+            }
+        }
+        let worker = self
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(&worker_id)
+            .cloned();
+        if let Some(w) = worker {
+            send_worker_cancel(&w, task_id);
+        }
+        Ok(true)
+    }
+
+    /// Owner of a running task (`None` if unknown / finished).
+    pub fn task_owner(&self, task_id: &str) -> Option<(TaskOwner, String)> {
+        self.tasks
+            .lock()
+            .expect("tasks lock poisoned")
+            .get(task_id)
+            .map(|e| (e.owner, e.worker_id.clone()))
+    }
+}
+
+/// Server-side routing entry for a running `fleet/exec_stream` command.
+struct ExecEntry {
+    worker_id: String,
+    worker_conn_id: u64,
+    tx: mpsc::Sender<ExecEvent>,
+    /// Bytes dropped on the server (consumer too slow) not yet reported as a gap.
+    pending_gap: Arc<AtomicU64>,
+}
+
+/// Incremental output of a streamed exec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecEvent {
+    /// `stream` is `stdout` or `stderr`.
+    Out { stream: String, data: Vec<u8> },
+    /// `bytes` of output were dropped (worker or server buffer full, or output cap reached).
+    Gap { bytes: u64 },
+}
+
+/// Final result of a streamed exec (also produced for old workers via the shell tool).
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecResult {
+    pub exec_id: String,
+    pub worker: String,
+    /// `ok`, `failed`, `timeout`, `cancelled`, `denied`, `busy`, `offline`.
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+    pub dropped_bytes: u64,
+    /// False when the worker lacks `caps.exec_stream` and the output arrived in one piece.
+    pub streamed: bool,
+}
+
+/// A running streamed exec: read [`ExecHandle::events`] until it closes, then await `done`.
+pub struct ExecHandle {
+    pub exec_id: String,
+    pub worker_id: String,
+    pub events: mpsc::Receiver<ExecEvent>,
+    pub done: oneshot::Receiver<ExecResult>,
+}
+
+/// Parameters of [`FleetState::start_exec`].
+#[derive(Debug, Clone)]
+pub struct ExecRequest {
+    pub command: String,
+    pub cwd: Option<String>,
+    pub timeout_ms: u64,
+    pub max_bytes: u64,
+}
+
+const EXEC_EVENT_BOUND: usize = 256;
+
+impl FleetState {
+    /// Connected worker by id.
+    pub fn worker(&self, id: &str) -> Option<Arc<WorkerHandle>> {
+        self.workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned()
+    }
+
+    /// Starts `req.command` on `worker` and streams its output.
+    ///
+    /// Workers with `caps.exec_stream` get `fleet/exec_stream` (chunked `fleet/exec_out`
+    /// notifications); older workers fall back to `harness/tool_call {name: "shell"}` and their
+    /// whole output is delivered as a single chunk. Both paths keep the worker-side permission,
+    /// allowlist, workspace and sandbox checks. Output is bounded: when the consumer lags,
+    /// chunks are dropped and reported as [`ExecEvent::Gap`].
+    pub fn start_exec(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        req: ExecRequest,
+    ) -> ExecHandle {
+        let exec_id = format!("x-{}", self.task_seq.fetch_add(1, Ordering::Relaxed));
+        let (tx, events) = mpsc::channel(EXEC_EVENT_BOUND);
+        let (done_tx, done) = oneshot::channel();
+        let pending_gap = Arc::new(AtomicU64::new(0));
+        let streamed = worker.info.caps.exec_stream;
+        if streamed {
+            self.execs.lock().expect("execs lock poisoned").insert(
+                exec_id.clone(),
+                ExecEntry {
+                    worker_id: worker.info.id.clone(),
+                    worker_conn_id: worker.conn_id,
+                    tx: tx.clone(),
+                    pending_gap: Arc::clone(&pending_gap),
+                },
+            );
+        }
+        let state = Arc::clone(self);
+        let worker_id = worker.info.id.clone();
+        let worker = Arc::clone(worker);
+        let id = exec_id.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let mut result = ExecResult {
+                exec_id: id.clone(),
+                worker: worker.info.id.clone(),
+                status: "failed".to_string(),
+                exit_code: None,
+                duration_ms: 0,
+                error: None,
+                dropped_bytes: 0,
+                streamed,
+            };
+            let call_timeout = Duration::from_millis(req.timeout_ms.saturating_add(10_000));
+            match worker.inflight.clone().try_acquire_owned() {
+                Err(_) => {
+                    result.status = "busy".to_string();
+                    result.error = Some("worker busy (max_inflight reached)".to_string());
+                }
+                Ok(_permit) if streamed => {
+                    let mut params = json!({
+                        "exec_id": id,
+                        "command": req.command,
+                        "timeout_ms": req.timeout_ms,
+                        "max_bytes": req.max_bytes,
+                    });
+                    if let Some(cwd) = &req.cwd {
+                        params["cwd"] = json!(cwd);
+                    }
+                    let res = tokio::time::timeout(
+                        call_timeout,
+                        worker.rpc.request("fleet/exec_stream", params),
+                    )
+                    .await;
+                    match res {
+                        Ok(Ok(val)) => {
+                            result.status = val
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("failed")
+                                .to_string();
+                            result.exit_code = val
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .and_then(|c| i32::try_from(c).ok());
+                            result.dropped_bytes = val
+                                .get("dropped_bytes")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                        }
+                        Ok(Err(err)) => {
+                            let msg = err.to_string();
+                            result.status = if msg.contains("EOF") || msg.contains("closed") {
+                                "offline"
+                            } else if is_denied_message(&msg) || msg.contains("disabled") {
+                                "denied"
+                            } else if msg.contains("draining") || msg.contains("capacity") {
+                                "busy"
+                            } else {
+                                "failed"
+                            }
+                            .to_string();
+                            result.error = Some(msg);
+                        }
+                        Err(_) => {
+                            result.status = "timeout".to_string();
+                            result.error = Some("exec timed out".to_string());
+                            let w = Arc::clone(&worker);
+                            let cid = id.clone();
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    w.rpc
+                                        .request("fleet/exec_cancel", json!({ "exec_id": cid })),
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                }
+                Ok(_permit) => {
+                    let mut args = json!({ "command": req.command, "timeout_ms": req.timeout_ms });
+                    if let Some(cwd) = &req.cwd {
+                        args["cwd"] = json!(cwd);
+                    }
+                    let res = tokio::time::timeout(
+                        call_timeout,
+                        worker.rpc.request(
+                            "harness/tool_call",
+                            json!({ "name": "shell", "arguments": args }),
+                        ),
+                    )
+                    .await;
+                    match res {
+                        Ok(Ok(val)) => {
+                            let output = val
+                                .get("output")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| val.to_string());
+                            let is_error =
+                                val.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                            result.exit_code = val
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .and_then(|c| i32::try_from(c).ok())
+                                .or_else(|| parse_shell_exit_code(&output));
+                            result.status = if result.exit_code == Some(0) && !is_error {
+                                "ok"
+                            } else if result.exit_code.is_none() && is_denied_message(&output) {
+                                "denied"
+                            } else {
+                                "failed"
+                            }
+                            .to_string();
+                            let mut data = output.into_bytes();
+                            let cap = usize::try_from(req.max_bytes).unwrap_or(usize::MAX);
+                            if data.len() > cap {
+                                let extra = (data.len() - cap) as u64;
+                                data.truncate(cap);
+                                let _ = tx.try_send(ExecEvent::Out {
+                                    stream: "stdout".to_string(),
+                                    data,
+                                });
+                                let _ = tx.try_send(ExecEvent::Gap { bytes: extra });
+                                result.dropped_bytes = extra;
+                            } else {
+                                let _ = tx.try_send(ExecEvent::Out {
+                                    stream: "stdout".to_string(),
+                                    data,
+                                });
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            let msg = err.to_string();
+                            result.status = if msg.contains("EOF") || msg.contains("closed") {
+                                "offline"
+                            } else if is_denied_message(&msg) {
+                                "denied"
+                            } else {
+                                "failed"
+                            }
+                            .to_string();
+                            result.error = Some(msg);
+                        }
+                        Err(_) => {
+                            result.status = "timeout".to_string();
+                            result.error = Some("tool call timed out".to_string());
+                        }
+                    }
+                }
+            }
+            state.execs.lock().expect("execs lock poisoned").remove(&id);
+            let late_gap = pending_gap.swap(0, Ordering::Relaxed);
+            if late_gap > 0 {
+                result.dropped_bytes = result.dropped_bytes.saturating_add(late_gap);
+                let _ = tx.try_send(ExecEvent::Gap { bytes: late_gap });
+            }
+            drop(tx);
+            result.duration_ms = started.elapsed().as_millis() as u64;
+            let _ = done_tx.send(result);
+        });
+        ExecHandle {
+            exec_id,
+            worker_id,
+            events,
+            done,
+        }
+    }
+
+    /// Asks the worker running `exec_id` to kill it. `expected_worker` must match.
+    pub fn cancel_exec(&self, exec_id: &str, expected_worker: &str) -> bool {
+        let found = {
+            let execs = self.execs.lock().expect("execs lock poisoned");
+            execs
+                .get(exec_id)
+                .filter(|e| e.worker_id == expected_worker)
+                .map(|e| e.worker_id.clone())
+        };
+        let Some(worker_id) = found else {
+            return false;
+        };
+        let Some(w) = self.worker(&worker_id) else {
+            return false;
+        };
+        let exec_id = exec_id.to_string();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                w.rpc
+                    .request("fleet/exec_cancel", json!({ "exec_id": exec_id })),
+            )
+            .await;
+        });
+        true
+    }
+
+    /// Routes a worker `fleet/exec_out` notification to the exec's consumer.
+    fn route_exec_out(&self, worker_id: &str, conn_id: u64, params: &Value) {
+        let Some(exec_id) = params.get("exec_id").and_then(Value::as_str) else {
+            return;
+        };
+        let execs = self.execs.lock().expect("execs lock poisoned");
+        let Some(entry) = execs.get(exec_id) else {
+            return;
+        };
+        if entry.worker_id != worker_id || entry.worker_conn_id != conn_id {
+            return;
+        }
+        let ev = if let Some(gap) = params.get("gap").and_then(Value::as_u64) {
+            ExecEvent::Gap { bytes: gap }
+        } else {
+            let stream = match params.get("stream").and_then(Value::as_str) {
+                Some("stderr") => "stderr",
+                _ => "stdout",
+            };
+            let Some(data) = params
+                .get("b64")
+                .and_then(Value::as_str)
+                .and_then(crate::fleet::proto::b64_decode)
+            else {
+                return;
+            };
+            ExecEvent::Out {
+                stream: stream.to_string(),
+                data,
+            }
+        };
+        let size = match &ev {
+            ExecEvent::Out { data, .. } => data.len() as u64,
+            ExecEvent::Gap { bytes } => *bytes,
+        };
+        let pending = entry.pending_gap.swap(0, Ordering::Relaxed);
+        if pending > 0
+            && entry
+                .tx
+                .try_send(ExecEvent::Gap { bytes: pending })
+                .is_err()
+        {
+            entry
+                .pending_gap
+                .fetch_add(pending + size, Ordering::Relaxed);
+            return;
+        }
+        if entry.tx.try_send(ev).is_err() {
+            entry.pending_gap.fetch_add(size, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Server-side routing entry for an open interactive PTY shell.
+struct ShellEntry {
+    worker_id: String,
+    worker_conn_id: u64,
+    tx: mpsc::Sender<ShellEvent>,
+}
+
+/// Events streamed from a remote PTY shell on a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellEvent {
+    Output(Vec<u8>),
+    Exit { code: Option<i32>, reason: String },
+}
+
+/// Handle to an open interactive PTY shell on a connected worker.
+pub struct ShellHandle {
+    pub shell_id: String,
+    pub worker_id: String,
+    pub sandbox: String,
+    pub pid: Option<i64>,
+    pub events: mpsc::Receiver<ShellEvent>,
+}
+
+const MAX_SERVER_SHELLS: usize = 32;
+/// Output chunks buffered per shell. Bytes are bounded by the worker credit window
+/// (SHELL_CREDIT_WINDOW), so this only needs to be large enough for many tiny chunks
+/// (interactive echo) never to overflow while the WebSocket lags.
+const SHELL_EVENT_BOUND: usize = 8192;
+const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const SHELL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn parse_rpc_error(err: &anyhow::Error) -> (i64, String) {
+    let msg = err.to_string();
+    if let Some(rest) = msg.strip_prefix("RPC error ")
+        && let Some((code_str, reason)) = rest.split_once(": ")
+        && let Ok(code) = code_str.parse::<i64>()
+    {
+        return (code, reason.to_string());
+    }
+    if msg.contains("EOF") || msg.contains("closed") {
+        (ERR_WORKER_DISCONNECTED, msg)
+    } else {
+        (-32000, msg)
+    }
+}
+
+impl FleetState {
+    fn shell_worker(&self, shell_id: &str) -> Option<(Arc<WorkerHandle>, u64)> {
+        let (worker_id, conn_id) = {
+            let shells = self.shells.lock().expect("shells lock poisoned");
+            let entry = shells.get(shell_id)?;
+            (entry.worker_id.clone(), entry.worker_conn_id)
+        };
+        let worker = self.worker(&worker_id)?;
+        if worker.conn_id != conn_id {
+            return None;
+        }
+        Some((worker, conn_id))
+    }
+
+    /// Opens an interactive PTY shell on `worker`.
+    pub async fn open_shell(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<ShellHandle, (i64, String)> {
+        if !worker.info.caps.shell_pty {
+            return Err((
+                ERR_DENIED,
+                "remote shell is disabled on this worker (start it with --allow-remote-shell)"
+                    .to_string(),
+            ));
+        }
+        let shell_id = format!("s-{}", self.task_seq.fetch_add(1, Ordering::Relaxed));
+        let (tx, events) = mpsc::channel(SHELL_EVENT_BOUND);
+        {
+            let mut shells = self.shells.lock().expect("shells lock poisoned");
+            if shells.len() >= MAX_SERVER_SHELLS {
+                return Err((
+                    ERR_WORKER_BUSY,
+                    format!("server max open shells ({MAX_SERVER_SHELLS}) reached"),
+                ));
+            }
+            shells.insert(
+                shell_id.clone(),
+                ShellEntry {
+                    worker_id: worker.info.id.clone(),
+                    worker_conn_id: worker.conn_id,
+                    tx,
+                },
+            );
+        }
+
+        let res = tokio::time::timeout(
+            SHELL_OPEN_TIMEOUT,
+            worker.rpc.request(
+                "shell/open",
+                json!({
+                    "shell_id": shell_id,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            ),
+        )
+        .await;
+
+        match res {
+            Ok(Ok(val)) => {
+                let sandbox = val
+                    .get("sandbox")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let pid = val.get("pid").and_then(Value::as_i64);
+                Ok(ShellHandle {
+                    shell_id,
+                    worker_id: worker.info.id.clone(),
+                    sandbox,
+                    pid,
+                    events,
+                })
+            }
+            Ok(Err(err)) => {
+                self.shells
+                    .lock()
+                    .expect("shells lock poisoned")
+                    .remove(&shell_id);
+                Err(parse_rpc_error(&err))
+            }
+            Err(_) => {
+                self.shells
+                    .lock()
+                    .expect("shells lock poisoned")
+                    .remove(&shell_id);
+                let w = Arc::clone(worker);
+                let sid = shell_id.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        SHELL_CLOSE_TIMEOUT,
+                        w.rpc.request("shell/close", json!({ "shell_id": sid })),
+                    )
+                    .await;
+                });
+                Err((ERR_TIMEOUT, "shell/open timed out".to_string()))
+            }
+        }
+    }
+
+    /// Sends raw keyboard input bytes to an open shell.
+    pub async fn shell_input(&self, shell_id: &str, data: &[u8]) -> bool {
+        let Some((worker, _)) = self.shell_worker(shell_id) else {
+            return false;
+        };
+        if data.is_empty() {
+            return true;
+        }
+        for chunk in data.chunks(crate::fleet::proto::SHELL_INPUT_MAX_BYTES) {
+            if worker
+                .rpc
+                .notify(
+                    "shell/input",
+                    json!({
+                        "shell_id": shell_id,
+                        "b64": b64_encode(chunk),
+                    }),
+                )
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Sends a terminal resize notification to an open shell.
+    pub async fn shell_resize(&self, shell_id: &str, cols: u16, rows: u16) -> bool {
+        let Some((worker, _)) = self.shell_worker(shell_id) else {
+            return false;
+        };
+        worker
+            .rpc
+            .notify(
+                "shell/resize",
+                json!({
+                    "shell_id": shell_id,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// Acknowledges `bytes` of shell output consumed, advancing the worker's credit window.
+    pub async fn shell_ack(&self, shell_id: &str, bytes: u64) -> bool {
+        let Some((worker, _)) = self.shell_worker(shell_id) else {
+            return false;
+        };
+        if bytes == 0 {
+            return true;
+        }
+        worker
+            .rpc
+            .notify(
+                "shell/ack",
+                json!({
+                    "shell_id": shell_id,
+                    "bytes": bytes,
+                }),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// Requests the worker to close `shell_id` (5s timeout), then unregisters it.
+    pub async fn close_shell(&self, shell_id: &str) {
+        if let Some((worker, _)) = self.shell_worker(shell_id) {
+            let _ = tokio::time::timeout(
+                SHELL_CLOSE_TIMEOUT,
+                worker
+                    .rpc
+                    .request("shell/close", json!({ "shell_id": shell_id })),
+            )
+            .await;
+        }
+        self.shells
+            .lock()
+            .expect("shells lock poisoned")
+            .remove(shell_id);
+    }
+
+    async fn close_shell_on_conn(&self, shell_id: &str, worker_id: &str, conn_id: u64) {
+        if let Some(worker) = self.worker(worker_id)
+            && worker.conn_id == conn_id
+        {
+            let _ = tokio::time::timeout(
+                SHELL_CLOSE_TIMEOUT,
+                worker
+                    .rpc
+                    .request("shell/close", json!({ "shell_id": shell_id })),
+            )
+            .await;
+        }
+        self.shells
+            .lock()
+            .expect("shells lock poisoned")
+            .remove(shell_id);
+    }
+
+    /// Routes a worker `shell/output` notification to the shell consumer.
+    fn route_shell_output(self: &Arc<Self>, worker_id: &str, conn_id: u64, params: &Value) {
+        let Some(shell_id) = params.get("shell_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(data) = params
+            .get("b64")
+            .and_then(Value::as_str)
+            .and_then(crate::fleet::proto::b64_decode)
+        else {
+            return;
+        };
+        let overflow_tx = {
+            let mut shells = self.shells.lock().expect("shells lock poisoned");
+            let Some(entry) = shells.get(shell_id) else {
+                return;
+            };
+            if entry.worker_id != worker_id || entry.worker_conn_id != conn_id {
+                return;
+            }
+            match entry.tx.try_send(ShellEvent::Output(data)) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    let _ = shells.remove(shell_id);
+                    None
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => shells.remove(shell_id).map(|e| e.tx),
+            }
+        };
+        if let Some(tx) = overflow_tx {
+            let _ = tx.try_send(ShellEvent::Exit {
+                code: None,
+                reason: "server buffer overflow".to_string(),
+            });
+        }
+        let state = Arc::clone(self);
+        let sid = shell_id.to_string();
+        let wid = worker_id.to_string();
+        tokio::spawn(async move {
+            state.close_shell_on_conn(&sid, &wid, conn_id).await;
+        });
+    }
+
+    /// Routes a worker `shell/exit` notification and removes the shell entry.
+    fn route_shell_exit(&self, worker_id: &str, conn_id: u64, params: &Value) {
+        let Some(shell_id) = params.get("shell_id").and_then(Value::as_str) else {
+            return;
+        };
+        let entry = {
+            let mut shells = self.shells.lock().expect("shells lock poisoned");
+            let Some(existing) = shells.get(shell_id) else {
+                return;
+            };
+            if existing.worker_id != worker_id || existing.worker_conn_id != conn_id {
+                return;
+            }
+            shells.remove(shell_id)
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        let code = params
+            .get("code")
+            .and_then(Value::as_i64)
+            .and_then(|c| i32::try_from(c).ok());
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("exited")
+            .to_string();
+        let _ = entry.tx.try_send(ShellEvent::Exit { code, reason });
+    }
+}
+
+async fn handle_ctl_prompt(
+    params: &Value,
+    state: Arc<FleetState>,
+    ctl_rpc: RpcClient,
+    ctl_conn_id: u64,
+    scope: Option<&TokenScope>,
+    start_audit: PromptStartAudit,
+) -> std::result::Result<Value, (i64, String)> {
+    let actor = start_audit.actor.clone();
+    let req = PromptRequest::from_params(params)?;
+    let mut handle = state
+        .start_prompt(&req, TaskOwner::Ctl(ctl_conn_id), scope, Some(start_audit))
+        .await?;
+    let task_id = handle.task_id.clone();
+    let mut rec = TaskRecord::start(
+        &task_id,
+        TaskKind::Prompt,
+        TaskActor::from_audit("ctl", &actor),
+        &req.selector,
+        &req.prompt,
+        prompt_params_json(
+            req.backend.as_deref(),
+            req.model.as_deref(),
+            req.reasoning.as_deref(),
+            req.timeout_secs,
+            req.show_thoughts,
+        ),
+    );
+    rec.workers = vec![handle.worker_id.clone()];
+    state.history.insert(rec);
+
+    let mut events_rx = handle.take_events();
     let fwd_task_id = task_id.clone();
-    let fwd_worker_id = worker.info.id.clone();
+    let fwd_worker_id = handle.worker_id.clone();
+    let fwd_history = Arc::clone(&state.history);
+    let agent_tail = Arc::new(std::sync::Mutex::new(String::new()));
+    let fwd_tail = Arc::clone(&agent_tail);
     let mut fwd_handle = tokio::spawn(async move {
         let mut seq: u64 = 1;
         while let Some(ev) = events_rx.recv().await {
-            let _ = fwd_rpc
+            if let Some(text) = extract_agent_text(&ev) {
+                fwd_history.append_output(&fwd_task_id, text.as_bytes());
+                let mut g = fwd_tail.lock().expect("agent tail lock poisoned");
+                push_tail_chars(&mut g, text, TASK_SUMMARY_MAX_CHARS);
+            }
+            let _ = ctl_rpc
                 .notify(
                     "fleet/event",
                     json!({
@@ -2031,139 +3518,43 @@ async fn handle_ctl_prompt(
             seq += 1;
         }
     });
-
-    let run_params = RunTaskParams {
-        task_id: task_id.clone(),
-        ticket,
-        prompt,
-        backend,
-        model,
-        reasoning,
-        timeout_secs: Some(timeout_secs),
-        show_thoughts,
-        advisor,
+    let res = handle.wait().await;
+    let grace = if res.is_ok() {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(200)
     };
-    let run_payload = serde_json::to_value(&run_params)
-        .map_err(|e| (-32000, format!("failed to serialize run_task params: {e}")))?;
-
-    let ack_res = tokio::time::timeout(
-        Duration::from_secs(15),
-        worker.rpc.request("fleet/run_task", run_payload),
-    )
-    .await;
-
-    match ack_res {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => {
-            if let Some(entry) = state.remove_task(&task_id) {
-                for kill_tx in &entry.acp_kills {
-                    let _ = kill_tx.send(true);
-                }
-            }
-            fwd_handle.abort();
-            return Err((
-                ERR_WORKER_DISCONNECTED,
-                format!("worker rejected or failed run_task: {err}"),
-            ));
-        }
-        Err(_) => {
-            if let Some(entry) = state.remove_task(&task_id) {
-                for kill_tx in &entry.acp_kills {
-                    let _ = kill_tx.send(true);
-                }
-            }
-            fwd_handle.abort();
-            return Err((
-                ERR_TIMEOUT,
-                "timed out waiting for worker run_task acknowledgement".to_string(),
-            ));
-        }
+    if tokio::time::timeout(grace, &mut fwd_handle).await.is_err() {
+        fwd_handle.abort();
     }
-
-    let deadline = Duration::from_secs(timeout_secs.saturating_add(15));
-    match tokio::time::timeout(deadline, done_rx).await {
-        Err(_) => {
-            if let Some(entry) = state.remove_task(&task_id) {
-                for kill_tx in &entry.acp_kills {
-                    let _ = kill_tx.send(true);
-                }
-            }
-            let cancel_worker = Arc::clone(&worker);
-            let cancel_tid = task_id.clone();
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    cancel_worker
-                        .rpc
-                        .request("fleet/cancel", json!({ "task_id": cancel_tid })),
-                )
-                .await;
-            });
-            if tokio::time::timeout(Duration::from_millis(200), &mut fwd_handle)
-                .await
-                .is_err()
-            {
-                fwd_handle.abort();
-            }
-            Err((ERR_TIMEOUT, format!("fleet task `{task_id}` timed out")))
+    let summary = agent_tail.lock().expect("agent tail lock poisoned").clone();
+    let (status, stop_reason, error) = match &res {
+        Ok(val) => {
+            let sr = val
+                .get("stop_reason")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            (prompt_task_status(sr.as_deref(), err.as_deref()), sr, err)
         }
-        Ok(Err(_)) => {
-            if let Some(entry) = state.remove_task(&task_id) {
-                for kill_tx in &entry.acp_kills {
-                    let _ = kill_tx.send(true);
-                }
+        Err((code, msg)) => {
+            if *code == ERR_TIMEOUT {
+                ("timeout", Some("timeout".to_string()), Some(msg.clone()))
+            } else {
+                ("error", Some("error".to_string()), Some(msg.clone()))
             }
-            if tokio::time::timeout(Duration::from_millis(200), &mut fwd_handle)
-                .await
-                .is_err()
-            {
-                fwd_handle.abort();
-            }
-            Err((
-                ERR_WORKER_DISCONNECTED,
-                "worker disconnected before task completion".to_string(),
-            ))
         }
-        Ok(Ok(done_val)) => {
-            if let Some(entry) = state.remove_task(&task_id) {
-                for kill_tx in &entry.acp_kills {
-                    let _ = kill_tx.send(true);
-                }
-            }
-            if tokio::time::timeout(Duration::from_secs(2), &mut fwd_handle)
-                .await
-                .is_err()
-            {
-                fwd_handle.abort();
-            }
-
-            if done_val
-                .get("disconnected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                let msg = done_val
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("worker disconnected")
-                    .to_string();
-                return Err((ERR_WORKER_DISCONNECTED, msg));
-            }
-
-            let stop_reason = done_val.get("stop_reason").cloned().unwrap_or(Value::Null);
-            let error = done_val.get("error").cloned().unwrap_or(Value::Null);
-            let dropped_events = dropped.load(Ordering::Relaxed);
-
-            Ok(json!({
-                "task_id": task_id,
-                "worker": worker.info.id,
-                "workers": [worker.info.id],
-                "stop_reason": stop_reason,
-                "error": error,
-                "dropped_events": dropped_events,
-            }))
-        }
-    }
+    };
+    state.history.finish(&task_id, status, |rec| {
+        rec.stop_reason = stop_reason;
+        rec.error = error;
+        rec.summary = summary;
+    });
+    res
 }
 
 fn handle_ctl_cancel(
@@ -2173,55 +3564,8 @@ fn handle_ctl_cancel(
 ) -> std::result::Result<Value, (i64, String)> {
     let parsed: CancelTaskParams = serde_json::from_value(params.clone())
         .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid cancel params: {e}")))?;
-
-    if let Some(scope) = scope.filter(|sc| !sc.workers.is_empty()) {
-        let task_worker = {
-            let tasks = state.tasks.lock().expect("tasks lock poisoned");
-            tasks.get(&parsed.task_id).map(|e| e.worker_id.clone())
-        };
-        if let Some(wid) = task_worker {
-            let in_scope = state
-                .workers
-                .lock()
-                .expect("workers lock poisoned")
-                .get(&wid)
-                .is_some_and(|w| scope.allows_worker(&w.eff_info()));
-            if !in_scope {
-                return Err((
-                    ERR_DENIED,
-                    format!("token scope does not cover worker(s): {wid}"),
-                ));
-            }
-        }
-    }
-
-    let worker_id = {
-        let tasks = state.tasks.lock().expect("tasks lock poisoned");
-        let Some(entry) = tasks.get(&parsed.task_id) else {
-            return Ok(json!({ "cancelled": false }));
-        };
-        for kill_tx in &entry.acp_kills {
-            let _ = kill_tx.send(true);
-        }
-        entry.worker_id.clone()
-    };
-
-    let worker = {
-        let workers = state.workers.lock().expect("workers lock poisoned");
-        workers.get(&worker_id).cloned()
-    };
-    if let Some(w) = worker {
-        let task_id = parsed.task_id;
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                w.rpc.request("fleet/cancel", json!({ "task_id": task_id })),
-            )
-            .await;
-        });
-    }
-
-    Ok(json!({ "cancelled": true }))
+    let cancelled = state.cancel_task(&parsed.task_id, CancelAuthority::Ctl, scope, None)?;
+    Ok(json!({ "cancelled": cancelled }))
 }
 
 async fn wait_for_kill_signal(rx: &mut watch::Receiver<bool>) {
@@ -2296,6 +3640,9 @@ mod tests {
                 max_tasks: 2,
                 max_inflight: 4,
                 control: false,
+                exec_stream: false,
+                shell_pty: false,
+                introspect: false,
             },
         }
     }
@@ -2586,7 +3933,7 @@ mod tests {
                 token_id: "open:worker".to_string(),
                 token_name: "Open (worker)".to_string(),
                 ticket: "secret-ticket".to_string(),
-                ctl_conn_id: 2,
+                owner: TaskOwner::Ctl(2),
                 first_slot: Some(first_permit),
                 acp_count: 0,
                 acp_kills: Vec::new(),
@@ -2630,6 +3977,82 @@ mod tests {
         assert_eq!(state.acp_counts(), (1, 2));
         drop(p1);
         assert_eq!(state.acp_counts(), (0, 2));
+    }
+
+    #[test]
+    fn cancel_task_ownership_and_expected_worker_matrix() {
+        let state = FleetState::new(FleetServerConfig::default(), None);
+        let insert_task = |id: &str, worker: &str, owner: TaskOwner| {
+            let (events_tx, _events_rx) = mpsc::channel(4);
+            let (done_tx, _done_rx) = oneshot::channel();
+            let (kill_tx, kill_rx) = watch::channel(false);
+            state.tasks.lock().unwrap().insert(
+                id.to_string(),
+                TaskEntry {
+                    worker_id: worker.to_string(),
+                    worker_conn_id: 1,
+                    token_id: "tok".to_string(),
+                    token_name: "tok".to_string(),
+                    ticket: "t".to_string(),
+                    owner,
+                    first_slot: None,
+                    acp_count: 0,
+                    acp_kills: vec![kill_tx],
+                    events: events_tx,
+                    done: Some(done_tx),
+                    dropped: Arc::new(AtomicU64::new(0)),
+                },
+            );
+            kill_rx
+        };
+
+        let ctl_kill = insert_task("t-ctl", "w1", TaskOwner::Ctl(10));
+        let adm_kill = insert_task("t-adm", "w2", TaskOwner::Admin(20));
+
+        // Ctl authority cannot cancel an Admin task -> ERR_DENIED.
+        let err = state
+            .cancel_task("t-adm", CancelAuthority::Ctl, None, None)
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert!(!*adm_kill.borrow());
+
+        // AdminOperator cannot cancel a Ctl task -> ERR_DENIED.
+        let err = state
+            .cancel_task("t-ctl", CancelAuthority::AdminOperator, None, Some("w1"))
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert!(!*ctl_kill.borrow());
+
+        // expected_worker mismatch returns Ok(false) without cancelling.
+        assert!(
+            !state
+                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w1"))
+                .unwrap()
+        );
+        assert!(!*adm_kill.borrow());
+
+        // AdminOperator can cancel an Admin task when worker matches.
+        assert!(
+            state
+                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w2"))
+                .unwrap()
+        );
+        assert!(*adm_kill.borrow());
+
+        // AdminFull can cancel a Ctl task.
+        assert!(
+            state
+                .cancel_task("t-ctl", CancelAuthority::AdminFull, None, Some("w1"))
+                .unwrap()
+        );
+        assert!(*ctl_kill.borrow());
+
+        // Unknown task returns Ok(false).
+        assert!(
+            !state
+                .cancel_task("t-missing", CancelAuthority::AdminFull, None, None)
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -3257,5 +4680,513 @@ mod tests {
         assert_eq!(recs[0].target.as_deref(), Some(created.view.id.as_str()));
         assert_eq!(recs[0].detail["kicked"], 1);
         assert_eq!(recs[0].actor.role.as_deref(), Some("system"));
+    }
+
+    #[tokio::test]
+    async fn ctl_exec_fanout_records_one_task_with_per_worker_results() {
+        use crate::fleet::task_history::{TaskKind, TaskQuery};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = FleetServerConfig {
+            token_store_path: Some(dir.path().join("tokens.json")),
+            ..Default::default()
+        };
+        let state = Arc::new(FleetState::try_new(cfg, None).unwrap());
+        let (hw1, ws1) = spawn_test_worker(&state, "w-a", "web", 50401).await;
+        let (hw2, ws2) = spawn_test_worker(&state, "w-b", "web", 50402).await;
+
+        let created = state.tokens.create("ops-ctl", Role::Ctl).unwrap();
+        let mut ctl = TestCtl::connect(&state, &created.secret, 50403).await;
+        let res = ctl
+            .call(
+                "fleet/exec",
+                json!({ "selector": "tag:web", "command": "echo hi", "cwd": "/tmp" }),
+            )
+            .await;
+        assert_eq!(res["result"]["total"], 2, "{res}");
+        assert_eq!(res["result"]["ok"], 2, "{res}");
+
+        let recs = state.history.query(&TaskQuery {
+            kind: Some(TaskKind::Exec),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        let rec = &recs[0];
+        assert!(rec.id.starts_with("f-"), "{}", rec.id);
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.exit_code, Some(0));
+        assert_eq!(rec.selector, "tag:web");
+        assert_eq!(rec.text, "echo hi");
+        assert_eq!(rec.params["cwd"], "/tmp");
+        assert_eq!(rec.workers, vec!["w-a", "w-b"]);
+        assert_eq!(rec.actor.channel, "ctl");
+        assert_eq!(rec.actor.token_name.as_deref(), Some("ops-ctl"));
+        assert_eq!(rec.results.len(), 2);
+        assert_eq!(rec.results[0].worker, "w-a");
+        assert_eq!(rec.results[0].status, "ok");
+        assert_eq!(rec.results[0].exit_code, Some(0));
+        assert_eq!(rec.results[1].worker, "w-b");
+
+        let out = String::from_utf8(state.history.read_output(&rec.id).unwrap()).unwrap();
+        assert!(out.contains("=== w-a (ok, exit 0) ===\nhi\n"), "{out}");
+        assert!(out.contains("=== w-b (ok, exit 0) ===\nhi\n"), "{out}");
+
+        ctl.handle.abort();
+        hw1.abort();
+        hw2.abort();
+        ws1.abort();
+        ws2.abort();
+    }
+
+    #[test]
+    fn reopen_aborts_running_tasks_and_writes_audit_record() {
+        use crate::fleet::audit::AuditQuery;
+        use crate::fleet::task_history::{TaskKind, default_task_history_path_for};
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("tokens.json");
+        let audit_path = dir.path().join("audit.jsonl");
+
+        {
+            let h = TaskHistory::open(default_task_history_path_for(&token_path)).unwrap();
+            h.insert(TaskRecord::start(
+                "t-stale",
+                TaskKind::Prompt,
+                TaskActor {
+                    channel: "admin".to_string(),
+                    ..Default::default()
+                },
+                "w1",
+                "still running",
+                json!({}),
+            ));
+        }
+
+        let state = FleetState::try_new(
+            FleetServerConfig {
+                token_store_path: Some(token_path),
+                audit_log_path: Some(audit_path),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let t = state.history.get("t-stale").unwrap();
+        assert_eq!(t.status, "aborted");
+        let recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some("task.aborted_on_restart".into()),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].detail["count"], 1);
+        assert_eq!(recs[0].actor.role.as_deref(), Some("system"));
+    }
+
+    #[tokio::test]
+    async fn pong_health_parsing_and_inventory_view() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let (hw, ws) = spawn_test_worker(&state, "w-health", "gpu", 50410).await;
+
+        let handle = state
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get("w-health")
+            .cloned()
+            .unwrap();
+
+        // Missing or malformed health in pong is ignored cleanly.
+        handle.update_health_from_pong(&json!({ "pong": 1 }), 1_000_000);
+        assert!(handle.health_snapshot().is_none());
+        handle.update_health_from_pong(&json!({ "pong": 2, "health": "bad" }), 1_001_000);
+        assert!(handle.health_snapshot().is_none());
+
+        let sample = WorkerHealth {
+            load: Some([3.0, 1.5, 1.0]),
+            cpus: Some(2),
+            mem_total_bytes: Some(100 << 30),
+            mem_available_bytes: Some(50 << 30),
+            disk_free_bytes: Some(80 << 30),
+            disk_total_bytes: Some(200 << 30),
+            uptime_secs: Some(3600),
+            worker_uptime_secs: Some(42),
+            acp_tasks: Some(1),
+            execs: Some(2),
+        };
+        handle.update_health_from_pong(&json!({ "pong": 3, "health": sample }), 1_000_000);
+
+        let rec = state.inventory.get("w-health").unwrap();
+        let online_view = build_inventory_view(&rec, Some(&handle), 1005);
+        assert_eq!(online_view.health, Some(sample.clone()));
+        assert_eq!(online_view.health_level.as_deref(), Some("warn"));
+        assert_eq!(online_view.health_age_secs, Some(5));
+
+        let offline_view = build_inventory_view(&rec, None, 1005);
+        assert!(offline_view.health.is_none());
+        assert!(offline_view.health_level.is_none());
+        assert!(offline_view.health_age_secs.is_none());
+
+        let list_res = handle_ctl_list(&json!({ "selector": "all" }), &state, None).unwrap();
+        let views: Vec<WorkerView> = serde_json::from_value(list_res["workers"].clone()).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].health, Some(sample));
+
+        hw.abort();
+        ws.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_approval_flow_blocks_until_approved_and_coalesces_audit() {
+        use crate::fleet::audit::AuditQuery;
+
+        let state = Arc::new(FleetState::new(
+            FleetServerConfig {
+                require_worker_approval: true,
+                ..Default::default()
+            },
+            None,
+        ));
+        let core = state.admin_core();
+        let peer: SocketAddr = "127.0.0.1:50420".parse().unwrap();
+
+        // First connection from unknown worker -> pending_approval.
+        for attempt in 0..2 {
+            let (srv, cli) = duplex(8192);
+            let (r, w) = tokio::io::split(srv);
+            let (cli_r, _cli_w) = tokio::io::split(cli);
+            let mut lines = BufReader::new(cli_r).lines();
+
+            let h = tokio::spawn(handle_worker(
+                r,
+                w,
+                peer,
+                Arc::clone(&state),
+                test_worker_hello("w-pend", "n-pend", None),
+            ));
+            let welcome: Welcome =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(!welcome.ok, "attempt {attempt}");
+            assert_eq!(welcome.error.as_deref(), Some("pending_approval"));
+            assert_eq!(
+                welcome.message.as_deref(),
+                Some("worker is waiting for admin approval")
+            );
+            h.await.unwrap().unwrap();
+        }
+
+        // Appears in inventory with approved=false, status="pending".
+        let listed = core.list_workers();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "w-pend");
+        assert_eq!(listed[0].status, "pending");
+        assert!(!listed[0].approved);
+        assert!(listed[0].pending_since.is_some());
+
+        // worker.pending audit was coalesced to 1 record within 10 minutes.
+        let pending_audits = state.audit.recent(&AuditQuery {
+            action_prefix: Some("worker.pending".into()),
+            ..Default::default()
+        });
+        assert_eq!(pending_audits.len(), 1);
+
+        // Approve and reconnect -> succeeds.
+        let approved_view = core.approve_worker("w-pend").unwrap();
+        assert!(approved_view.approved);
+        assert_eq!(approved_view.pending_since, None);
+
+        let (srv, cli) = duplex(8192);
+        let (r, w) = tokio::io::split(srv);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r).lines();
+        let h = tokio::spawn(handle_worker(
+            r,
+            w,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-pend", "n-pend", None),
+        ));
+        let welcome: Welcome =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome.ok, "{welcome:?}");
+        assert!(core.list_workers()[0].approved);
+
+        drop(cli_w);
+        drop(lines);
+        h.await.unwrap().unwrap();
+
+        // Another unknown worker can be rejected (forgotten from pending queue).
+        let (srv2, cli2) = duplex(8192);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli_r2, _cli_w2) = tokio::io::split(cli2);
+        let mut lines2 = BufReader::new(cli_r2).lines();
+        let h2 = tokio::spawn(handle_worker(
+            r2,
+            w2,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-rej", "n-rej", None),
+        ));
+        let w2_welcome: Welcome =
+            serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(w2_welcome.error.as_deref(), Some("pending_approval"));
+        h2.await.unwrap().unwrap();
+
+        core.reject_worker("w-rej").unwrap();
+        assert!(!core.list_workers().iter().any(|w| w.id == "w-rej"));
+    }
+
+    #[tokio::test]
+    async fn enrollment_token_binds_auto_approves_and_rejects_other_worker_id() {
+        use crate::fleet::audit::{AuditOutcome, AuditQuery};
+
+        let state = Arc::new(FleetState::new(
+            FleetServerConfig {
+                require_worker_approval: true,
+                ..Default::default()
+            },
+            None,
+        ));
+        let core = state.admin_core();
+        let peer: SocketAddr = "127.0.0.1:50421".parse().unwrap();
+
+        let enr = core
+            .create_token_with(
+                "enroll-w1",
+                Role::Worker,
+                CreateTokenOpts {
+                    ttl_secs: Some(900),
+                    enroll: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // First worker connects with enrollment token: auto-approved and bound.
+        let (srv1, cli1) = duplex(8192);
+        let (r1, w1) = tokio::io::split(srv1);
+        let (cli_r1, cli_w1) = tokio::io::split(cli1);
+        let mut lines1 = BufReader::new(cli_r1).lines();
+        let h1 = tokio::spawn(handle_worker(
+            r1,
+            w1,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-enrolled", "n-1", Some(&enr.secret)),
+        ));
+        let welcome1: Welcome =
+            serde_json::from_str(&lines1.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome1.ok, "{welcome1:?}");
+
+        let tok_view = core
+            .list_tokens()
+            .into_iter()
+            .find(|t| t.id == enr.view.id)
+            .unwrap();
+        assert!(tok_view.enroll);
+        assert_eq!(tok_view.bound_worker.as_deref(), Some("w-enrolled"));
+        assert_eq!(tok_view.expires_at, None);
+
+        let inv_w = core
+            .list_workers()
+            .into_iter()
+            .find(|w| w.id == "w-enrolled")
+            .unwrap();
+        assert!(inv_w.approved);
+
+        let enrolled_audits = state.audit.recent(&AuditQuery {
+            action_prefix: Some("worker.enrolled".into()),
+            ..Default::default()
+        });
+        assert_eq!(enrolled_audits.len(), 1);
+        assert_eq!(enrolled_audits[0].outcome, AuditOutcome::Ok);
+        assert_eq!(enrolled_audits[0].detail["token_id"], enr.view.id);
+        assert_eq!(enrolled_audits[0].detail["worker"], "w-enrolled");
+
+        // A different worker id using the same bound token is rejected as unauthorized.
+        let (srv2, cli2) = duplex(8192);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli_r2, _cli_w2) = tokio::io::split(cli2);
+        let mut lines2 = BufReader::new(cli_r2).lines();
+        let h2 = tokio::spawn(handle_worker(
+            r2,
+            w2,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-impostor", "n-2", Some(&enr.secret)),
+        ));
+        let welcome2: Welcome =
+            serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(!welcome2.ok);
+        assert_eq!(welcome2.error.as_deref(), Some("unauthorized"));
+        h2.await.unwrap().unwrap();
+
+        let denied = state.audit.recent(&AuditQuery {
+            action_prefix: Some("auth.worker".into()),
+            outcome: Some(AuditOutcome::Denied),
+            ..Default::default()
+        });
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].error.as_deref(), Some("enroll_token_bound"));
+
+        // Disconnect w-enrolled and reconnect with the same id -> succeeds.
+        drop(cli_w1);
+        drop(lines1);
+        h1.await.unwrap().unwrap();
+
+        let (srv3, cli3) = duplex(8192);
+        let (r3, w3) = tokio::io::split(srv3);
+        let (cli_r3, cli_w3) = tokio::io::split(cli3);
+        let mut lines3 = BufReader::new(cli_r3).lines();
+        let h3 = tokio::spawn(handle_worker(
+            r3,
+            w3,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-enrolled", "n-1", Some(&enr.secret)),
+        ));
+        let welcome3: Welcome =
+            serde_json::from_str(&lines3.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome3.ok, "{welcome3:?}");
+
+        // Second connect did NOT emit a duplicate worker.enrolled audit.
+        let enrolled_audits_after = state.audit.recent(&AuditQuery {
+            action_prefix: Some("worker.enrolled".into()),
+            ..Default::default()
+        });
+        assert_eq!(enrolled_audits_after.len(), 1);
+
+        drop(cli_w3);
+        drop(lines3);
+        h3.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_shell_denied_without_cap_and_routing_checks_conn() {
+        use crate::fleet::proto::b64_encode;
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50500".parse().unwrap();
+
+        // 1. Worker without caps.shell_pty is denied.
+        let (srv_no, cli_no) = duplex(8192);
+        let (r_no, w_no) = tokio::io::split(srv_no);
+        let (cli_r_no, cli_w_no) = tokio::io::split(cli_no);
+        let mut lines_no = BufReader::new(cli_r_no).lines();
+        let h_no = tokio::spawn(handle_worker(
+            r_no,
+            w_no,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-noshell", "n-no", None),
+        ));
+        let w_no_welcome: Welcome =
+            serde_json::from_str(&lines_no.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(w_no_welcome.ok);
+        let no_handle = state.worker("w-noshell").unwrap();
+        let err = state.open_shell(&no_handle, 80, 24).await.err().unwrap();
+        assert_eq!(err.0, ERR_DENIED);
+        drop(cli_w_no);
+        drop(lines_no);
+        h_no.await.unwrap().unwrap();
+
+        // 2. Two workers with caps.shell_pty=true: w2 cannot inject output/exit into w1's shell.
+        let mut h1_hello = test_worker_hello("w-shell-1", "n-s1", None);
+        h1_hello.caps.shell_pty = true;
+        let (srv1, cli1) = duplex(16 * 1024);
+        let (r1, w1) = tokio::io::split(srv1);
+        let (cli_r1, mut cli_w1) = tokio::io::split(cli1);
+        let mut lines1 = BufReader::new(cli_r1).lines();
+        let h1 = tokio::spawn(handle_worker(r1, w1, peer, Arc::clone(&state), h1_hello));
+        let welcome1: Welcome =
+            serde_json::from_str(&lines1.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome1.ok);
+
+        let mut h2_hello = test_worker_hello("w-shell-2", "n-s2", None);
+        h2_hello.caps.shell_pty = true;
+        let (srv2, cli2) = duplex(16 * 1024);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli_r2, mut cli_w2) = tokio::io::split(cli2);
+        let mut lines2 = BufReader::new(cli_r2).lines();
+        let h2 = tokio::spawn(handle_worker(r2, w2, peer, Arc::clone(&state), h2_hello));
+        let welcome2: Welcome =
+            serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome2.ok);
+
+        // Spawn responder for w1's shell/open RPC request.
+        let responder1 = tokio::spawn(async move {
+            let line = lines1.next_line().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "shell/open");
+            let sid = req["params"]["shell_id"].as_str().unwrap().to_string();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "shell_id": sid, "sandbox": "off", "pid": 4242 }
+            });
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            cli_w1.write_all(out.as_bytes()).await.unwrap();
+            cli_w1.flush().await.unwrap();
+            (lines1, cli_w1)
+        });
+
+        let w1_handle = state.worker("w-shell-1").unwrap();
+        let mut shell = state.open_shell(&w1_handle, 80, 24).await.ok().unwrap();
+        assert_eq!(shell.sandbox, "off");
+        assert_eq!(shell.pid, Some(4242));
+        let (lines1, mut cli_w1) = responder1.await.unwrap();
+
+        // Spoofed output and exit from w2 must be ignored.
+        for notif in [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "shell/output",
+                "params": { "shell_id": shell.shell_id, "b64": b64_encode(b"spoofed") }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "shell/exit",
+                "params": { "shell_id": shell.shell_id, "code": 0, "reason": "spoofed" }
+            }),
+        ] {
+            let mut s = serde_json::to_string(&notif).unwrap();
+            s.push('\n');
+            cli_w2.write_all(s.as_bytes()).await.unwrap();
+        }
+        cli_w2.flush().await.unwrap();
+
+        // Legitimate output from w1 arrives intact.
+        let legit = json!({
+            "jsonrpc": "2.0",
+            "method": "shell/output",
+            "params": { "shell_id": shell.shell_id, "b64": b64_encode(b"legit") }
+        });
+        let mut s = serde_json::to_string(&legit).unwrap();
+        s.push('\n');
+        cli_w1.write_all(s.as_bytes()).await.unwrap();
+        cli_w1.flush().await.unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), shell.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev, ShellEvent::Output(b"legit".to_vec()));
+
+        // Worker disconnect cleanup emits Exit { code: None, reason: "worker disconnected" }.
+        drop(cli_w1);
+        drop(lines1);
+        h1.await.unwrap().unwrap();
+        let exit_ev = tokio::time::timeout(Duration::from_secs(3), shell.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exit_ev,
+            ShellEvent::Exit {
+                code: None,
+                reason: "worker disconnected".to_string(),
+            }
+        );
+
+        drop(cli_w2);
+        drop(lines2);
+        h2.await.unwrap().unwrap();
     }
 }

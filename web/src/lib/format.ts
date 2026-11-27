@@ -12,6 +12,13 @@ export function formatDuration(totalSecs: number): string {
   return `${days}d ${remHours}h`;
 }
 
+export function formatDurationMs(ms: number): string {
+  const safeMs = Math.max(0, ms);
+  if (safeMs < 1000) return `${Math.round(safeMs)}ms`;
+  if (safeMs < 60_000) return `${(safeMs / 1000).toFixed(1)}s`;
+  return formatDuration(safeMs / 1000);
+}
+
 export function formatElapsedClock(ms: number): string {
   const totalSecs = Math.max(0, Math.floor(ms / 1000));
   const mins = Math.floor(totalSecs / 60);
@@ -65,4 +72,17 @@ export function formatJson(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+export function formatBytes(bytes: number): string {
+  const safe = Math.max(0, bytes);
+  if (safe < 1024) return `${safe} B`;
+  const kib = safe / 1024;
+  if (kib < 1024) return `${kib.toFixed(1)} KiB`;
+  const mib = kib / 1024;
+  if (mib < 1024) return `${mib.toFixed(1)} MiB`;
+  const gib = mib / 1024;
+  if (gib < 1024) return `${gib.toFixed(1)} GiB`;
+  const tib = gib / 1024;
+  return `${tib.toFixed(1)} TiB`;
 }

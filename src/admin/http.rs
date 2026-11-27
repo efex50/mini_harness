@@ -417,11 +417,20 @@ pub async fn write_sse_headers<W: AsyncWrite + Unpin>(writer: &mut W) -> io::Res
     writer.flush().await
 }
 
-/// Formats an SSE event frame, properly splitting multi-line `data` across `data:` lines.
+/// Formats an SSE event frame with a numeric id, properly splitting multi-line `data` across `data:` lines.
 pub fn format_sse_event(id: Option<u64>, event: Option<&str>, data: &str) -> String {
+    let id_str = id.map(|v| v.to_string());
+    format_sse_event_str(id_str.as_deref(), event, data)
+}
+
+/// Formats an SSE event frame with a string id, properly splitting multi-line `data` across `data:` lines.
+pub fn format_sse_event_str(id: Option<&str>, event: Option<&str>, data: &str) -> String {
     let mut out = String::new();
     if let Some(id_val) = id {
-        out.push_str(&format!("id: {id_val}\n"));
+        let clean_id = sanitize_header_value(id_val);
+        if !clean_id.is_empty() {
+            out.push_str(&format!("id: {clean_id}\n"));
+        }
     }
     if let Some(ev_name) = event {
         let clean = sanitize_header_value(ev_name);
@@ -469,6 +478,9 @@ pub fn status_reason(status: u16) -> &'static str {
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         505 => "HTTP Version Not Supported",
         _ => "Unknown",
     }

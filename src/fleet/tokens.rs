@@ -125,6 +125,10 @@ pub enum TokenSource {
 /// Minimum / maximum accepted token TTL in seconds (1 minute .. 365 days).
 pub const MIN_TOKEN_TTL_SECS: u64 = 60;
 pub const MAX_TOKEN_TTL_SECS: u64 = 31_536_000;
+/// Default / clamped TTL bounds for one-time worker enrollment tokens (60s .. 24h).
+pub const DEFAULT_ENROLL_TTL_SECS: u64 = 900;
+pub const MIN_ENROLL_TTL_SECS: u64 = 60;
+pub const MAX_ENROLL_TTL_SECS: u64 = 86_400;
 /// Actions a scoped ctl token may be limited to.
 pub const SCOPE_ACTIONS: [&str; 5] = ["list", "exec", "tool", "prompt", "cancel"];
 const MAX_SCOPE_TERMS: usize = 64;
@@ -242,6 +246,8 @@ pub struct CreateTokenOpts {
     pub scope: Option<TokenScope>,
     /// Required for (and only valid with) `Role::Admin`.
     pub admin_level: Option<AdminLevel>,
+    /// Create a short-TTL one-time worker enrollment token bound on first worker hello.
+    pub enroll: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -261,6 +267,10 @@ pub struct TokenRecord {
     pub scope: Option<TokenScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_level: Option<AdminLevel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enroll: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_worker: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -283,6 +293,10 @@ pub struct TokenView {
     pub scope: Option<TokenScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_level: Option<AdminLevel>,
+    #[serde(default)]
+    pub enroll: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_worker: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,7 +307,48 @@ pub struct AuthIdentity {
     pub source: TokenSource,
     pub scope: Option<TokenScope>,
     pub admin_level: Option<AdminLevel>,
+    pub enroll: bool,
 }
+
+/// Outcome of [`TokenStore::bind_enrollment_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindOutcome {
+    NewlyBound,
+    AlreadyBound,
+}
+
+/// Failure when binding a one-time worker enrollment token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindError {
+    NotFound,
+    NotEnrollmentToken,
+    Inactive,
+    Expired,
+    AlreadyBound { bound_worker: String },
+    PersistenceFailed(String),
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("enrollment token not found"),
+            Self::NotEnrollmentToken => f.write_str("token is not an enrollment token"),
+            Self::Inactive => f.write_str("enrollment token is frozen or revoked"),
+            Self::Expired => f.write_str("enrollment token has expired"),
+            Self::AlreadyBound { bound_worker } => {
+                write!(
+                    f,
+                    "enrollment token is already bound to worker `{bound_worker}`"
+                )
+            }
+            Self::PersistenceFailed(msg) => {
+                write!(f, "failed to persist enrollment binding: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BindError {}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CreatedToken {
@@ -333,6 +388,8 @@ impl CliTokenEntry {
             expires_at: None,
             scope: None,
             admin_level: None,
+            enroll: false,
+            bound_worker: None,
         }
     }
 
@@ -352,6 +409,8 @@ impl CliTokenEntry {
             expired: false,
             scope: None,
             admin_level: None,
+            enroll: false,
+            bound_worker: None,
         }
     }
 }
@@ -482,6 +541,7 @@ impl TokenStore {
                     source: TokenSource::Cli,
                     scope: None,
                     admin_level: None,
+                    enroll: false,
                 });
             }
             return Err("unauthorized");
@@ -501,6 +561,7 @@ impl TokenStore {
                     source: TokenSource::Managed,
                     scope: None,
                     admin_level: None,
+                    enroll: false,
                 });
             }
         }
@@ -537,6 +598,7 @@ impl TokenStore {
                 source: TokenSource::Managed,
                 scope: record.scope.clone(),
                 admin_level: record.admin_level,
+                enroll: record.enroll,
             };
             inner.maybe_flush_last_used();
             return Ok(identity);
@@ -569,6 +631,7 @@ impl TokenStore {
                         source: TokenSource::Cli,
                         scope: None,
                         admin_level: None,
+                        enroll: false,
                     });
                 }
                 if let Some(ref mut worker_cli) = inner.cli_worker
@@ -589,6 +652,7 @@ impl TokenStore {
                         source: TokenSource::Cli,
                         scope: None,
                         admin_level: None,
+                        enroll: false,
                     });
                 }
                 Err("unauthorized")
@@ -656,11 +720,23 @@ impl TokenStore {
         now: u64,
     ) -> anyhow::Result<CreatedToken> {
         let valid_name = validate_token_name(name)?;
-        if let Some(ttl) = opts.ttl_secs
-            && !(MIN_TOKEN_TTL_SECS..=MAX_TOKEN_TTL_SECS).contains(&ttl)
-        {
-            bail!("ttl_secs must be between {MIN_TOKEN_TTL_SECS} and {MAX_TOKEN_TTL_SECS}");
-        }
+        let effective_ttl = if opts.enroll {
+            if role != Role::Worker {
+                bail!("enrollment tokens must have role worker (role is {role})");
+            }
+            Some(
+                opts.ttl_secs
+                    .unwrap_or(DEFAULT_ENROLL_TTL_SECS)
+                    .clamp(MIN_ENROLL_TTL_SECS, MAX_ENROLL_TTL_SECS),
+            )
+        } else {
+            if let Some(ttl) = opts.ttl_secs
+                && !(MIN_TOKEN_TTL_SECS..=MAX_TOKEN_TTL_SECS).contains(&ttl)
+            {
+                bail!("ttl_secs must be between {MIN_TOKEN_TTL_SECS} and {MAX_TOKEN_TTL_SECS}");
+            }
+            opts.ttl_secs
+        };
         let scope = match opts.scope {
             Some(sc) => {
                 if role != Role::Ctl {
@@ -696,9 +772,11 @@ impl TokenStore {
             created_at: now,
             last_used_at: None,
             last_used_peer: None,
-            expires_at: opts.ttl_secs.map(|t| now.saturating_add(t)),
+            expires_at: effective_ttl.map(|t| now.saturating_add(t)),
             scope,
             admin_level,
+            enroll: opts.enroll,
+            bound_worker: None,
         };
 
         let view = record_to_view_at(&record, now);
@@ -795,6 +873,67 @@ impl TokenStore {
             .get(id)
             .map(|r| (r.name.clone(), r.expires_at))
     }
+
+    /// Atomically binds a one-time enrollment token to `worker_id` and clears its expiry.
+    ///
+    /// Re-binding to the *same* `worker_id` succeeds; binding to a different `worker_id` fails
+    /// with [`BindError::AlreadyBound`].
+    pub fn bind_enrollment(&self, token_id: &str, worker_id: &str) -> Result<(), BindError> {
+        self.bind_enrollment_at(token_id, worker_id, now_secs())
+            .map(|_| ())
+    }
+
+    /// Like [`Self::bind_enrollment`], returning whether this call performed the initial bind.
+    pub fn bind_enrollment_checked(
+        &self,
+        token_id: &str,
+        worker_id: &str,
+    ) -> Result<BindOutcome, BindError> {
+        self.bind_enrollment_at(token_id, worker_id, now_secs())
+    }
+
+    /// Like [`Self::bind_enrollment_checked`] with an explicit clock (unix seconds), for tests.
+    pub fn bind_enrollment_at(
+        &self,
+        token_id: &str,
+        worker_id: &str,
+        now: u64,
+    ) -> Result<BindOutcome, BindError> {
+        let mut inner = self.inner.lock().expect("token store lock poisoned");
+        let prev_expires_at = {
+            let rec = inner.records.get_mut(token_id).ok_or(BindError::NotFound)?;
+            if !rec.enroll {
+                return Err(BindError::NotEnrollmentToken);
+            }
+            if rec.status != TokenStatus::Active {
+                return Err(BindError::Inactive);
+            }
+            if let Some(ref existing) = rec.bound_worker {
+                return if existing == worker_id {
+                    Ok(BindOutcome::AlreadyBound)
+                } else {
+                    Err(BindError::AlreadyBound {
+                        bound_worker: existing.clone(),
+                    })
+                };
+            }
+            if rec.expires_at.is_some_and(|e| now >= e) {
+                return Err(BindError::Expired);
+            }
+            let prev = rec.expires_at;
+            rec.bound_worker = Some(worker_id.to_string());
+            rec.expires_at = None;
+            prev
+        };
+        if let Err(err) = inner.save_to_disk() {
+            if let Some(rec) = inner.records.get_mut(token_id) {
+                rec.bound_worker = None;
+                rec.expires_at = prev_expires_at;
+            }
+            return Err(BindError::PersistenceFailed(format!("{err:#}")));
+        }
+        Ok(BindOutcome::NewlyBound)
+    }
 }
 
 impl TokenStoreInner {
@@ -872,6 +1011,7 @@ fn authenticate_cli_entry(
         source: TokenSource::Cli,
         scope: None,
         admin_level: None,
+        enroll: false,
     })
 }
 
@@ -895,6 +1035,8 @@ fn record_to_view_at(rec: &TokenRecord, now: u64) -> TokenView {
         expired: rec.expires_at.is_some_and(|e| now >= e),
         scope: rec.scope.clone(),
         admin_level: rec.admin_level,
+        enroll: rec.enroll,
+        bound_worker: rec.bound_worker.clone(),
     }
 }
 
@@ -1554,5 +1696,198 @@ mod tests {
         assert!(store.authenticate(Role::Admin, None, peer).is_err());
         assert!(AdminLevel::Viewer < AdminLevel::Operator);
         assert!(AdminLevel::Operator < AdminLevel::Admin);
+    }
+
+    #[test]
+    fn enrollment_token_binds_once_clears_expiry_and_rejects_second_worker() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tokens.json");
+        let store = TokenStore::new(Some(path.clone()), None, None, None).unwrap();
+        let t0 = 1_000_000u64;
+
+        // Non-worker roles cannot be enrollment tokens.
+        assert!(
+            store
+                .create_with_at(
+                    "bad",
+                    Role::Ctl,
+                    CreateTokenOpts {
+                        enroll: true,
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .is_err()
+        );
+
+        // Default TTL is 900s, clamped to 60..=86400.
+        let default_ttl = store
+            .create_with_at(
+                "enr-default",
+                Role::Worker,
+                CreateTokenOpts {
+                    enroll: true,
+                    ..Default::default()
+                },
+                t0,
+            )
+            .unwrap();
+        assert!(default_ttl.view.enroll);
+        assert_eq!(default_ttl.view.bound_worker, None);
+        assert_eq!(default_ttl.view.expires_at, Some(t0 + 900));
+
+        let clamped_low = store
+            .create_with_at(
+                "enr-low",
+                Role::Worker,
+                CreateTokenOpts {
+                    ttl_secs: Some(5),
+                    enroll: true,
+                    ..Default::default()
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(clamped_low.view.expires_at, Some(t0 + 60));
+
+        let clamped_high = store
+            .create_with_at(
+                "enr-high",
+                Role::Worker,
+                CreateTokenOpts {
+                    ttl_secs: Some(999_999),
+                    enroll: true,
+                    ..Default::default()
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(clamped_high.view.expires_at, Some(t0 + 86_400));
+
+        // First bind succeeds and clears expires_at.
+        let outcome = store
+            .bind_enrollment_at(&default_ttl.view.id, "worker-a", t0 + 10)
+            .unwrap();
+        assert_eq!(outcome, BindOutcome::NewlyBound);
+
+        let view = store
+            .list()
+            .into_iter()
+            .find(|v| v.id == default_ttl.view.id)
+            .unwrap();
+        assert!(view.enroll);
+        assert_eq!(view.bound_worker.as_deref(), Some("worker-a"));
+        assert_eq!(view.expires_at, None);
+        assert!(!view.expired);
+
+        // Same worker can re-bind and authenticate even long after the original TTL.
+        assert_eq!(
+            store
+                .bind_enrollment_at(&default_ttl.view.id, "worker-a", t0 + 100_000)
+                .unwrap(),
+            BindOutcome::AlreadyBound
+        );
+        assert!(
+            store
+                .authenticate_at(
+                    Role::Worker,
+                    Some(&default_ttl.secret),
+                    peer(),
+                    t0 + 100_000
+                )
+                .is_ok()
+        );
+
+        // Second worker id is rejected.
+        assert_eq!(
+            store
+                .bind_enrollment_at(&default_ttl.view.id, "worker-b", t0 + 20)
+                .unwrap_err(),
+            BindError::AlreadyBound {
+                bound_worker: "worker-a".to_string()
+            }
+        );
+
+        // Persisted across reload.
+        let reloaded = TokenStore::new(Some(path), None, None, None).unwrap();
+        let reloaded_view = reloaded
+            .list()
+            .into_iter()
+            .find(|v| v.id == default_ttl.view.id)
+            .unwrap();
+        assert!(reloaded_view.enroll);
+        assert_eq!(reloaded_view.bound_worker.as_deref(), Some("worker-a"));
+        assert_eq!(reloaded_view.expires_at, None);
+        assert_eq!(
+            reloaded.bind_enrollment(&default_ttl.view.id, "worker-b"),
+            Err(BindError::AlreadyBound {
+                bound_worker: "worker-a".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn enrollment_concurrent_bind_single_winner() {
+        use std::sync::{Arc, Barrier};
+
+        let store = Arc::new(TokenStore::new(None, None, None, None).unwrap());
+        let created = store
+            .create_with(
+                "race",
+                Role::Worker,
+                CreateTokenOpts {
+                    enroll: true,
+                    ttl_secs: Some(900),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let results: Vec<Result<(), BindError>> = std::thread::scope(|s| {
+            let h1 = s.spawn({
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let id = created.view.id.clone();
+                move || {
+                    barrier.wait();
+                    store.bind_enrollment(&id, "worker-1")
+                }
+            });
+            let h2 = s.spawn({
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let id = created.view.id.clone();
+                move || {
+                    barrier.wait();
+                    store.bind_enrollment(&id, "worker-2")
+                }
+            });
+            vec![h1.join().unwrap(), h2.join().unwrap()]
+        });
+
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        let bound_err_count = results
+            .iter()
+            .filter(|r| matches!(r, Err(BindError::AlreadyBound { .. })))
+            .count();
+        assert_eq!(ok_count, 1, "{results:?}");
+        assert_eq!(bound_err_count, 1, "{results:?}");
+    }
+
+    #[test]
+    fn old_json_without_enroll_fields_loads() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tokens.json");
+        let hash = sha256_hex(b"abc");
+        let raw = format!(
+            r#"{{"version":1,"tokens":[{{"id":"tk_00000002","name":"legacy","role":"worker","status":"active","secret_hash":"{hash}","created_at":5,"last_used_at":null,"last_used_peer":null}}]}}"#
+        );
+        write_atomic_secure(&path, raw.as_bytes()).unwrap();
+        let store = TokenStore::new(Some(path), None, None, None).unwrap();
+        let views = store.list();
+        assert_eq!(views.len(), 1);
+        assert!(!views[0].enroll);
+        assert_eq!(views[0].bound_worker, None);
     }
 }

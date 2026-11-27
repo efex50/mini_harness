@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow};
 use serde_json::{Value, json};
@@ -13,13 +13,24 @@ use crate::acp::AcpSession;
 use crate::acp::callbacks::{CallbackHandler, HarnessEvent};
 use crate::acp::types::SessionModels;
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
+use crate::fleet::health::{self, WorkerHealth};
 use crate::fleet::proto::{
     CancelTaskParams, ControlAction, ControlParams, ERR_DENIED, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, FLEET_PROTO_VERSION, FleetTicket, RunTaskParams,
-    ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, backoff_delay,
-    event_to_json, random_hex, read_line_capped, validate_worker_id,
+    ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES,
+    EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams, FLEET_PROTO_VERSION, FleetTicket,
+    LogLine, RunTaskParams, ShellCloseParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome,
+    WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_encode,
+    backoff_delay, event_to_json, random_hex, read_line_capped, validate_worker_id,
 };
-use crate::rpc::{IncomingRequest, RpcClient};
+#[cfg(all(unix, feature = "shell-pty"))]
+use crate::fleet::proto::{
+    SHELL_CREDIT_WINDOW, SHELL_INPUT_MAX_BYTES, ShellAckParams, ShellInputParams, ShellOpenParams,
+    ShellResizeParams, b64_decode,
+};
+#[cfg(all(unix, feature = "shell-pty"))]
+use crate::fleet::pty::PtyProcess;
+use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
+use crate::tools::shell::{ShellArgs, ShellChunk, run_shell_streaming};
 use crate::tools::{HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard};
 
 #[derive(Debug, Clone)]
@@ -40,6 +51,11 @@ pub struct WorkerConfig {
     pub persist_history: bool,
     /// Accept `worker/control` (drain/undrain/shutdown/restart) from the fleet server.
     pub allow_remote_control: bool,
+    /// Accept interactive PTY shells (`shell/open`, ...) from the fleet server.
+    pub allow_remote_shell: bool,
+    pub max_shells: usize,
+    pub shell_idle_secs: u64,
+    pub shell_max_secs: u64,
 }
 
 fn read_hostname_raw() -> String {
@@ -97,22 +113,280 @@ fn advertised_tools(cfg: &WorkerConfig) -> Vec<String> {
     }
 }
 
+pub const WORKER_LOG_MAX_LINES: usize = 1000;
+pub const WORKER_LOG_MAX_BYTES: usize = 256 * 1024;
+const PROCESS_SUMMARY_MAX_CHARS: usize = 200;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    s[..idx].to_string()
+}
+
+fn log_line_bytes(line: &LogLine) -> usize {
+    line.level.len() + line.msg.len()
+}
+
+struct WorkerLogInner {
+    lines: VecDeque<LogLine>,
+    total_bytes: usize,
+}
+
+/// Bounded in-memory ring buffer of worker daemon log lines (1000 lines / 256 KiB).
+#[derive(Clone)]
+pub struct WorkerLog {
+    inner: Arc<std::sync::Mutex<WorkerLogInner>>,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+impl WorkerLog {
+    pub fn new() -> Self {
+        Self::with_limits(WORKER_LOG_MAX_LINES, WORKER_LOG_MAX_BYTES)
+    }
+
+    pub fn with_limits(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(WorkerLogInner {
+                lines: VecDeque::new(),
+                total_bytes: 0,
+            })),
+            max_lines,
+            max_bytes,
+        }
+    }
+
+    pub fn push(&self, level: &str, msg: impl Into<String>) {
+        self.push_at(now_ms(), level, msg);
+    }
+
+    fn push_at(&self, ts_ms: u64, level: &str, msg: impl Into<String>) {
+        if self.max_lines == 0 || self.max_bytes == 0 {
+            return;
+        }
+        let max_msg_bytes = self.max_bytes.saturating_sub(level.len());
+        let msg = truncate_utf8_bytes(&msg.into(), max_msg_bytes);
+        let line = LogLine {
+            ts_ms,
+            level: level.to_string(),
+            msg,
+        };
+        let entry_bytes = log_line_bytes(&line);
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        let mut guard = self.inner.lock().expect("worker log lock poisoned");
+        while !guard.lines.is_empty()
+            && (guard.lines.len() >= self.max_lines
+                || guard.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
+        {
+            if let Some(old) = guard.lines.pop_front() {
+                guard.total_bytes = guard.total_bytes.saturating_sub(log_line_bytes(&old));
+            }
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
+        guard.lines.push_back(line);
+    }
+
+    pub fn query(&self, since_ts_ms: Option<u64>, limit: Option<usize>) -> Vec<LogLine> {
+        let limit = limit
+            .unwrap_or(WORKER_LOG_MAX_LINES)
+            .min(WORKER_LOG_MAX_LINES);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let guard = self.inner.lock().expect("worker log lock poisoned");
+        let mut matched: Vec<LogLine> = guard
+            .lines
+            .iter()
+            .filter(|l| since_ts_ms.is_none_or(|since| l.ts_ms > since))
+            .cloned()
+            .collect();
+        if matched.len() > limit {
+            matched.drain(..matched.len() - limit);
+        }
+        matched
+    }
+}
+
+impl Default for WorkerLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+trait WorkerLogTarget {
+    fn worker_log(&self) -> &WorkerLog;
+}
+
+impl WorkerLogTarget for WorkerLog {
+    fn worker_log(&self) -> &WorkerLog {
+        self
+    }
+}
+
+impl WorkerLogTarget for WorkerRuntime {
+    fn worker_log(&self) -> &WorkerLog {
+        &self.log
+    }
+}
+
+macro_rules! wlog {
+    ($target:expr, warn: $($arg:tt)+) => {{
+        let msg = format!($($arg)+);
+        eprintln!("[worker] {msg}");
+        $target.worker_log().push("warn", msg);
+    }};
+    ($target:expr, error: $($arg:tt)+) => {{
+        let msg = format!($($arg)+);
+        eprintln!("[worker] {msg}");
+        $target.worker_log().push("error", msg);
+    }};
+    ($target:expr, info: $($arg:tt)+) => {{
+        let msg = format!($($arg)+);
+        eprintln!("[worker] {msg}");
+        $target.worker_log().push("info", msg);
+    }};
+    ($target:expr, $($arg:tt)+) => {{
+        let msg = format!($($arg)+);
+        eprintln!("[worker] {msg}");
+        $target.worker_log().push("info", msg);
+    }};
+}
+
+#[derive(Clone)]
+struct ActiveTaskEntry {
+    cancel_tx: watch::Sender<bool>,
+    started_ms: u64,
+    summary: String,
+}
+
+#[derive(Clone)]
+struct ActiveExecEntry {
+    cancel_tx: watch::Sender<bool>,
+    started_ms: u64,
+    summary: String,
+}
+
 struct WorkerRuntime {
     cfg: WorkerConfig,
     guard: WorkspaceGuard,
     direct_handler: Arc<CallbackHandler>,
     rpc: RpcClient,
+    log: WorkerLog,
+    started_at: Instant,
     last_ping: Arc<Mutex<Instant>>,
+    health_cache: Mutex<Option<(Instant, WorkerHealth)>>,
     draining: Arc<AtomicBool>,
     inflight_sem: Arc<Semaphore>,
-    active_tasks: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active_tasks: Arc<Mutex<HashMap<String, ActiveTaskEntry>>>,
+    /// Running `fleet/exec_stream` commands by exec id.
+    active_execs: Arc<Mutex<HashMap<String, ActiveExecEntry>>>,
+    #[cfg(all(unix, feature = "shell-pty"))]
+    active_shells: Arc<Mutex<HashMap<String, ShellControl>>>,
+    #[cfg(all(unix, feature = "shell-pty"))]
+    shells_finished: Arc<Notify>,
     tasks_finished: Arc<Notify>,
     /// `Some(code)` once a remote `shutdown`/`restart` asks the daemon to exit with `code`.
     exit_tx: watch::Sender<Option<i32>>,
 }
 
+#[cfg(all(unix, feature = "shell-pty"))]
+struct CreditState {
+    sent: u64,
+    acked: u64,
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+struct ShellCredit {
+    state: std::sync::Mutex<CreditState>,
+    acked_tx: watch::Sender<u64>,
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+impl ShellCredit {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CreditState { sent: 0, acked: 0 }),
+            acked_tx: watch::channel(0).0,
+        }
+    }
+
+    fn has_credit(&self) -> bool {
+        let st = self.state.lock().expect("credit lock poisoned");
+        st.sent.saturating_sub(st.acked) < SHELL_CREDIT_WINDOW
+    }
+
+    fn add_sent(&self, bytes: u64) {
+        let mut st = self.state.lock().expect("credit lock poisoned");
+        st.sent = st.sent.saturating_add(bytes);
+    }
+
+    fn add_ack(&self, bytes: u64) {
+        let new_acked = {
+            let mut st = self.state.lock().expect("credit lock poisoned");
+            st.acked = st.acked.saturating_add(bytes).min(st.sent);
+            st.acked
+        };
+        let _ = self.acked_tx.send(new_acked);
+    }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+#[derive(Clone)]
+struct ShellControl {
+    input_tx: mpsc::Sender<Vec<u8>>,
+    resize_tx: watch::Sender<(u16, u16)>,
+    close_tx: watch::Sender<Option<&'static str>>,
+    credit: Arc<ShellCredit>,
+    done_tx: watch::Sender<bool>,
+    started_ms: u64,
+    pid: Option<i64>,
+    sandbox: String,
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+impl ShellControl {
+    fn request_close(&self, reason: &'static str) {
+        let _ = self.close_tx.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 impl WorkerRuntime {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(cfg: WorkerConfig, guard: WorkspaceGuard, rpc: RpcClient) -> Arc<Self> {
+        Self::with_log(cfg, guard, rpc, WorkerLog::new())
+    }
+
+    fn with_log(
+        cfg: WorkerConfig,
+        guard: WorkspaceGuard,
+        rpc: RpcClient,
+        log: WorkerLog,
+    ) -> Arc<Self> {
         let (noop_tx, mut noop_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move { while noop_rx.recv().await.is_some() {} });
 
@@ -143,13 +417,41 @@ impl WorkerRuntime {
             guard,
             direct_handler,
             rpc,
+            log,
+            started_at: Instant::now(),
             last_ping: Arc::new(Mutex::new(Instant::now())),
+            health_cache: Mutex::new(None),
             draining: Arc::new(AtomicBool::new(false)),
             inflight_sem: Arc::new(Semaphore::new(max_inflight)),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            active_execs: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(all(unix, feature = "shell-pty"))]
+            active_shells: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(all(unix, feature = "shell-pty"))]
+            shells_finished: Arc::new(Notify::new()),
             tasks_finished: Arc::new(Notify::new()),
             exit_tx: watch::channel(None).0,
         })
+    }
+
+    async fn collect_health(&self) -> WorkerHealth {
+        const HEALTH_CACHE_TTL: Duration = Duration::from_secs(10);
+        let mut h = {
+            let mut cache = self.health_cache.lock().await;
+            if let Some((at, cached)) = cache.as_ref()
+                && at.elapsed() < HEALTH_CACHE_TTL
+            {
+                cached.clone()
+            } else {
+                let collected = health::collect(self.guard.root());
+                *cache = Some((Instant::now(), collected.clone()));
+                collected
+            }
+        };
+        h.worker_uptime_secs = Some(self.started_at.elapsed().as_secs());
+        h.acp_tasks = u32::try_from(self.active_tasks.lock().await.len()).ok();
+        h.execs = u32::try_from(self.active_execs.lock().await.len()).ok();
+        h
     }
 
     async fn handle_request(self: Arc<Self>, req: IncomingRequest) {
@@ -158,13 +460,23 @@ impl WorkerRuntime {
                 *self.last_ping.lock().await = Instant::now();
                 let ts = req.params.get("ts").cloned().unwrap_or(Value::Null);
                 let draining = self.draining.load(Ordering::SeqCst);
+                let health = self.collect_health().await;
                 let _ = req
                     .responder
-                    .ok(json!({ "pong": ts, "draining": draining }))
+                    .ok(json!({ "pong": ts, "draining": draining, "health": health }))
                     .await;
             }
             "worker/control" => {
                 self.handle_control(req).await;
+            }
+            "worker/logs" => {
+                self.handle_logs(req).await;
+            }
+            "worker/processes" => {
+                self.handle_processes(req).await;
+            }
+            "worker/kill" => {
+                self.handle_kill(req).await;
             }
             "harness/tool_call" => {
                 self.handle_tool_call(req).await;
@@ -174,6 +486,18 @@ impl WorkerRuntime {
             }
             "fleet/cancel" => {
                 self.handle_cancel_task(req).await;
+            }
+            "fleet/exec_stream" => {
+                self.handle_exec_stream(req).await;
+            }
+            "fleet/exec_cancel" => {
+                self.handle_exec_cancel(req).await;
+            }
+            "shell/open" => {
+                self.handle_shell_open(req).await;
+            }
+            "shell/close" => {
+                self.handle_shell_close(req).await;
             }
             other => {
                 let _ = req
@@ -190,6 +514,7 @@ impl WorkerRuntime {
     /// `Restart=on-failure` / `Restart=always`) is expected to start the worker again.
     async fn handle_control(&self, req: IncomingRequest) {
         if !self.cfg.allow_remote_control {
+            wlog!(self, warn: "control action denied (remote control disabled)");
             let _ = req
                 .responder
                 .err(
@@ -225,6 +550,12 @@ impl WorkerRuntime {
             // Stop accepting new work immediately; the connection loop does the graceful drain.
             self.draining.store(true, Ordering::SeqCst);
         }
+        wlog!(
+            self,
+            "control action={} draining={}",
+            params.action.as_str(),
+            self.draining.load(Ordering::SeqCst)
+        );
         let _ = req
             .responder
             .ok(json!({
@@ -236,6 +567,169 @@ impl WorkerRuntime {
         if let Some(code) = exit_code {
             let _ = self.exit_tx.send(Some(code));
         }
+    }
+
+    async fn handle_logs(&self, req: IncomingRequest) {
+        let params: WorkerLogsParams = if req.params.is_null() {
+            WorkerLogsParams::default()
+        } else {
+            match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                        .await;
+                    return;
+                }
+            }
+        };
+        let lines = self.log.query(params.since_ts_ms, params.limit);
+        let _ = req.responder.ok(json!({ "lines": lines })).await;
+    }
+
+    async fn handle_processes(&self, req: IncomingRequest) {
+        let mut processes = Vec::new();
+        {
+            let tasks = self.active_tasks.lock().await;
+            for (id, entry) in tasks.iter() {
+                processes.push(WorkerProcess {
+                    kind: "prompt".to_string(),
+                    id: id.clone(),
+                    started_ms: entry.started_ms,
+                    pid: None,
+                    summary: entry.summary.clone(),
+                });
+            }
+        }
+        {
+            let execs = self.active_execs.lock().await;
+            for (id, entry) in execs.iter() {
+                processes.push(WorkerProcess {
+                    kind: "exec".to_string(),
+                    id: id.clone(),
+                    started_ms: entry.started_ms,
+                    pid: None,
+                    summary: entry.summary.clone(),
+                });
+            }
+        }
+        #[cfg(all(unix, feature = "shell-pty"))]
+        {
+            let shells = self.active_shells.lock().await;
+            for (id, ctrl) in shells.iter() {
+                processes.push(WorkerProcess {
+                    kind: "shell".to_string(),
+                    id: id.clone(),
+                    started_ms: ctrl.started_ms,
+                    pid: ctrl.pid,
+                    summary: ctrl.sandbox.clone(),
+                });
+            }
+        }
+        processes.sort_by(|a, b| {
+            a.started_ms
+                .cmp(&b.started_ms)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let _ = req.responder.ok(json!({ "processes": processes })).await;
+    }
+
+    async fn handle_kill(&self, req: IncomingRequest) {
+        let params: WorkerKillParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if params.id.trim().is_empty() {
+            let _ = req
+                .responder
+                .err(ERR_INVALID_PARAMS, "id must be non-empty")
+                .await;
+            return;
+        }
+        let killed = match params.kind.as_str() {
+            "prompt" => {
+                if let Some(entry) = self.active_tasks.lock().await.get(&params.id).cloned() {
+                    let _ = entry.cancel_tx.send(true);
+                    true
+                } else {
+                    false
+                }
+            }
+            "exec" => {
+                if let Some(entry) = self.active_execs.lock().await.get(&params.id).cloned() {
+                    let _ = entry.cancel_tx.send(true);
+                    true
+                } else {
+                    false
+                }
+            }
+            "shell" => {
+                if !self.cfg.allow_remote_shell {
+                    wlog!(
+                        self,
+                        warn: "kill shell denied id={} (remote shell disabled)",
+                        params.id
+                    );
+                    let _ = req
+                        .responder
+                        .err(
+                            ERR_DENIED,
+                            "remote shell is disabled on this worker (start it with --allow-remote-shell)",
+                        )
+                        .await;
+                    return;
+                }
+                #[cfg(not(all(unix, feature = "shell-pty")))]
+                {
+                    false
+                }
+                #[cfg(all(unix, feature = "shell-pty"))]
+                {
+                    let ctrl = self.active_shells.lock().await.get(&params.id).cloned();
+                    if let Some(ctrl) = ctrl {
+                        let mut done_rx = ctrl.done_tx.subscribe();
+                        ctrl.request_close("killed by admin");
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            done_rx.wait_for(|&done| done),
+                        )
+                        .await;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            other => {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("invalid process kind `{other}` (expected prompt|exec|shell)"),
+                    )
+                    .await;
+                return;
+            }
+        };
+        if killed {
+            wlog!(self, warn: "kill kind={} id={} killed=true", params.kind, params.id);
+        } else {
+            wlog!(
+                self,
+                "kill kind={} id={} killed=false",
+                params.kind,
+                params.id
+            );
+        }
+        let _ = req.responder.ok(json!({ "killed": killed })).await;
     }
 
     async fn handle_tool_call(&self, req: IncomingRequest) {
@@ -296,6 +790,449 @@ impl WorkerRuntime {
         }
     }
 
+    /// `fleet/exec_stream`: same gates as `harness/tool_call {name: "shell"}` (draining, inflight
+    /// capacity, tool allowlist, non-interactive permission policy, workspace guard + sandbox),
+    /// but output is streamed as `fleet/exec_out` notifications while the command runs.
+    async fn handle_exec_stream(&self, req: IncomingRequest) {
+        if self.draining.load(Ordering::SeqCst) {
+            let _ = req
+                .responder
+                .err(ERR_WORKER_BUSY, "worker is draining")
+                .await;
+            return;
+        }
+        let Ok(_permit) = self.inflight_sem.clone().try_acquire_owned() else {
+            let _ = req
+                .responder
+                .err(ERR_WORKER_BUSY, "worker inflight capacity reached")
+                .await;
+            return;
+        };
+        let params: ExecStreamParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if params.exec_id.trim().is_empty() || params.exec_id.len() > 128 {
+            let _ = req
+                .responder
+                .err(ERR_INVALID_PARAMS, "exec_id must be 1..=128 bytes")
+                .await;
+            return;
+        }
+        if let Some(ref allowed) = self.cfg.allow_tools
+            && !allowed.iter().any(|a| a == "shell")
+        {
+            let _ = req
+                .responder
+                .err(ERR_DENIED, "tool 'shell' is disabled on this worker")
+                .await;
+            return;
+        }
+        // The worker's direct handler is non-interactive: only `auto-all` may run shell.
+        if self.cfg.permission != PermissionMode::AutoAll {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "permission denied for shell in non-interactive mode",
+                )
+                .await;
+            return;
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let exec_summary = truncate_chars(&params.command, PROCESS_SUMMARY_MAX_CHARS);
+        {
+            let mut execs = self.active_execs.lock().await;
+            if execs.contains_key(&params.exec_id) {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("duplicate exec_id `{}`", params.exec_id),
+                    )
+                    .await;
+                return;
+            }
+            execs.insert(
+                params.exec_id.clone(),
+                ActiveExecEntry {
+                    cancel_tx,
+                    started_ms: now_ms(),
+                    summary: exec_summary,
+                },
+            );
+        }
+        wlog!(self, "exec start id={}", params.exec_id);
+
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<ShellChunk>(64);
+        let fwd_rpc = self.rpc.clone();
+        let fwd_id = params.exec_id.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(chunk) = chunk_rx.recv().await {
+                let payload = match chunk {
+                    ShellChunk::Data(stream, data) => json!({
+                        "exec_id": fwd_id,
+                        "stream": stream.as_str(),
+                        "b64": b64_encode(&data),
+                    }),
+                    ShellChunk::Gap(n) => json!({ "exec_id": fwd_id, "gap": n }),
+                };
+                if fwd_rpc.notify("fleet/exec_out", payload).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let max_bytes = params
+            .max_bytes
+            .unwrap_or(EXEC_DEFAULT_MAX_BYTES)
+            .min(EXEC_HARD_MAX_BYTES);
+        let timeout_ms = params.timeout_ms.unwrap_or(30_000);
+        let res = run_shell_streaming(
+            &self.guard,
+            ShellArgs {
+                command: params.command,
+                cwd: params.cwd,
+                timeout_ms: Some(timeout_ms),
+                max_output: None,
+                sandbox: None,
+            },
+            chunk_tx,
+            cancel_rx,
+            EXEC_CHUNK_BYTES,
+            max_bytes,
+        )
+        .await;
+        // All output notifications are written before the reply.
+        let _ = tokio::time::timeout(Duration::from_secs(10), forwarder).await;
+        self.active_execs.lock().await.remove(&params.exec_id);
+
+        match res {
+            Ok(exit) => {
+                let status = if exit.cancelled {
+                    "cancelled"
+                } else if exit.timed_out {
+                    "timeout"
+                } else if exit.exit_code == Some(0) {
+                    "ok"
+                } else {
+                    "failed"
+                };
+                wlog!(
+                    self,
+                    "exec end id={} status={} duration_ms={}",
+                    params.exec_id,
+                    status,
+                    exit.duration_ms
+                );
+                let _ = req
+                    .responder
+                    .ok(json!({
+                        "exec_id": params.exec_id,
+                        "status": status,
+                        "exitCode": exit.exit_code,
+                        "summary": exit.summary,
+                        "duration_ms": exit.duration_ms,
+                        "sandbox": exit.sandbox,
+                        "total_bytes": exit.total_bytes,
+                        "dropped_bytes": exit.dropped_bytes,
+                    }))
+                    .await;
+            }
+            Err(err) => {
+                wlog!(self, error: "exec error id={}: {err:#}", params.exec_id);
+                let _ = req.responder.err(-32000, format!("{err:#}")).await;
+            }
+        }
+    }
+
+    async fn handle_exec_cancel(&self, req: IncomingRequest) {
+        let params: ExecCancelParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let found = match self.active_execs.lock().await.get(&params.exec_id) {
+            Some(entry) => {
+                let _ = entry.cancel_tx.send(true);
+                true
+            }
+            None => false,
+        };
+        wlog!(self, "exec cancel id={} found={}", params.exec_id, found);
+        let _ = req.responder.ok(json!({ "cancelled": found })).await;
+    }
+
+    async fn handle_notification(&self, notif: IncomingNotification) {
+        #[cfg(all(unix, feature = "shell-pty"))]
+        match notif.method.as_str() {
+            "shell/input" => {
+                let Ok(params) = serde_json::from_value::<ShellInputParams>(notif.params) else {
+                    return;
+                };
+                let Some(ctrl) = self
+                    .active_shells
+                    .lock()
+                    .await
+                    .get(&params.shell_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                let max_b64 = SHELL_INPUT_MAX_BYTES.div_ceil(3) * 4 + 4;
+                if params.b64.len() > max_b64 {
+                    ctrl.request_close("input overflow");
+                    return;
+                }
+                let Some(data) = b64_decode(&params.b64) else {
+                    return;
+                };
+                if data.len() > SHELL_INPUT_MAX_BYTES {
+                    ctrl.request_close("input overflow");
+                    return;
+                }
+                if let Err(mpsc::error::TrySendError::Full(_)) = ctrl.input_tx.try_send(data) {
+                    ctrl.request_close("input overflow");
+                }
+            }
+            "shell/resize" => {
+                let Ok(params) = serde_json::from_value::<ShellResizeParams>(notif.params) else {
+                    return;
+                };
+                if let Some(ctrl) = self
+                    .active_shells
+                    .lock()
+                    .await
+                    .get(&params.shell_id)
+                    .cloned()
+                {
+                    let _ = ctrl.resize_tx.send((params.cols, params.rows));
+                }
+            }
+            "shell/ack" => {
+                let Ok(params) = serde_json::from_value::<ShellAckParams>(notif.params) else {
+                    return;
+                };
+                if let Some(ctrl) = self
+                    .active_shells
+                    .lock()
+                    .await
+                    .get(&params.shell_id)
+                    .cloned()
+                {
+                    ctrl.credit.add_ack(params.bytes);
+                }
+            }
+            _ => {}
+        }
+        #[cfg(not(all(unix, feature = "shell-pty")))]
+        let _ = notif;
+    }
+
+    async fn handle_shell_open(self: &Arc<Self>, req: IncomingRequest) {
+        #[cfg(not(all(unix, feature = "shell-pty")))]
+        {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "remote shell is disabled on this worker (start it with --allow-remote-shell)",
+                )
+                .await;
+        }
+        #[cfg(all(unix, feature = "shell-pty"))]
+        {
+            if !self.cfg.allow_remote_shell {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_DENIED,
+                        "remote shell is disabled on this worker (start it with --allow-remote-shell)",
+                    )
+                    .await;
+                return;
+            }
+            if self.draining.load(Ordering::SeqCst) {
+                let _ = req
+                    .responder
+                    .err(ERR_WORKER_BUSY, "worker is draining")
+                    .await;
+                return;
+            }
+            let params: ShellOpenParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                        .await;
+                    return;
+                }
+            };
+            if params.shell_id.trim().is_empty() || params.shell_id.len() > 128 {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, "shell_id must be 1..=128 bytes")
+                    .await;
+                return;
+            }
+
+            let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (resize_tx, resize_rx) = watch::channel((params.cols, params.rows));
+            let (close_tx, close_rx) = watch::channel(None);
+            let (done_tx, _done_rx) = watch::channel(false);
+            let credit = Arc::new(ShellCredit::new());
+
+            {
+                let mut shells = self.active_shells.lock().await;
+                if shells.contains_key(&params.shell_id) {
+                    let _ = req
+                        .responder
+                        .err(
+                            ERR_INVALID_PARAMS,
+                            format!("duplicate shell_id `{}`", params.shell_id),
+                        )
+                        .await;
+                    return;
+                }
+                if shells.len() >= self.cfg.max_shells {
+                    let _ = req
+                        .responder
+                        .err(ERR_WORKER_BUSY, "worker max_shells capacity reached")
+                        .await;
+                    return;
+                }
+                shells.insert(
+                    params.shell_id.clone(),
+                    ShellControl {
+                        input_tx,
+                        resize_tx,
+                        close_tx,
+                        credit: Arc::clone(&credit),
+                        done_tx: done_tx.clone(),
+                        started_ms: now_ms(),
+                        pid: None,
+                        sandbox: String::new(),
+                    },
+                );
+            }
+
+            let mut pty = match PtyProcess::spawn(&self.guard, params.cols, params.rows).await {
+                Ok(p) => p,
+                Err(err) => {
+                    self.active_shells.lock().await.remove(&params.shell_id);
+                    self.shells_finished.notify_waiters();
+                    wlog!(self, error: "shell open failed id={}: {err:#}", params.shell_id);
+                    let _ = req.responder.err(-32000, format!("{err:#}")).await;
+                    return;
+                }
+            };
+
+            if self.draining.load(Ordering::SeqCst) || close_rx.borrow().is_some() {
+                self.active_shells.lock().await.remove(&params.shell_id);
+                self.shells_finished.notify_waiters();
+                let _ = pty.kill().await;
+                let _ = req
+                    .responder
+                    .err(ERR_WORKER_BUSY, "worker is draining")
+                    .await;
+                return;
+            }
+
+            let pid = pty.pid();
+            let sandbox = pty.sandbox;
+            if let Some(ctrl) = self.active_shells.lock().await.get_mut(&params.shell_id) {
+                ctrl.pid = Some(i64::from(pid));
+                ctrl.sandbox = sandbox.to_string();
+            }
+            if req
+                .responder
+                .ok(json!({
+                    "shell_id": params.shell_id,
+                    "sandbox": sandbox,
+                    "pid": pid,
+                }))
+                .await
+                .is_err()
+            {
+                self.active_shells.lock().await.remove(&params.shell_id);
+                self.shells_finished.notify_waiters();
+                let _ = pty.kill().await;
+                return;
+            }
+
+            wlog!(
+                self,
+                "shell open id={} pid={} sandbox={}",
+                params.shell_id,
+                pid,
+                sandbox
+            );
+            let rt = Arc::clone(self);
+            tokio::spawn(async move {
+                run_pty_shell(
+                    rt,
+                    params.shell_id,
+                    pty,
+                    input_rx,
+                    resize_rx,
+                    close_rx,
+                    credit,
+                    done_tx,
+                )
+                .await;
+            });
+        }
+    }
+
+    async fn handle_shell_close(&self, req: IncomingRequest) {
+        let params: ShellCloseParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        #[cfg(not(all(unix, feature = "shell-pty")))]
+        {
+            let _ = params;
+            let _ = req.responder.ok(json!({ "closed": false })).await;
+        }
+        #[cfg(all(unix, feature = "shell-pty"))]
+        {
+            let ctrl = self
+                .active_shells
+                .lock()
+                .await
+                .get(&params.shell_id)
+                .cloned();
+            let Some(ctrl) = ctrl else {
+                let _ = req.responder.ok(json!({ "closed": false })).await;
+                return;
+            };
+            let mut done_rx = ctrl.done_tx.subscribe();
+            ctrl.request_close("closed");
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), done_rx.wait_for(|&done| done)).await;
+            let _ = req.responder.ok(json!({ "closed": true })).await;
+        }
+    }
+
     async fn handle_run_task(self: &Arc<Self>, req: IncomingRequest) {
         if self.draining.load(Ordering::SeqCst) || !self.cfg.allow_prompt {
             let _ = req
@@ -327,6 +1264,7 @@ impl WorkerRuntime {
         }
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let task_summary = truncate_chars(&params.prompt, PROCESS_SUMMARY_MAX_CHARS);
         {
             let mut tasks = self.active_tasks.lock().await;
             if tasks.len() >= self.cfg.max_tasks {
@@ -346,7 +1284,14 @@ impl WorkerRuntime {
                     .await;
                 return;
             }
-            tasks.insert(params.task_id.clone(), cancel_tx);
+            tasks.insert(
+                params.task_id.clone(),
+                ActiveTaskEntry {
+                    cancel_tx,
+                    started_ms: now_ms(),
+                    summary: task_summary,
+                },
+            );
         }
 
         if req.responder.ok(json!({ "accepted": true })).await.is_err() {
@@ -354,6 +1299,7 @@ impl WorkerRuntime {
             self.tasks_finished.notify_waiters();
             return;
         }
+        wlog!(self, "task start id={}", params.task_id);
 
         let rt = Arc::clone(self);
         tokio::spawn(async move {
@@ -372,34 +1318,212 @@ impl WorkerRuntime {
                 return;
             }
         };
-        if let Some(cancel_tx) = self.active_tasks.lock().await.get(&params.task_id).cloned() {
-            let _ = cancel_tx.send(true);
+        if let Some(entry) = self.active_tasks.lock().await.get(&params.task_id).cloned() {
+            let _ = entry.cancel_tx.send(true);
+            wlog!(self, "task cancel id={}", params.task_id);
         }
         let _ = req.responder.ok(json!({})).await;
     }
 
     async fn cancel_all_and_drain(&self, grace: Duration) {
         self.draining.store(true, Ordering::SeqCst);
-        let senders: Vec<watch::Sender<bool>> = {
+        let mut senders: Vec<watch::Sender<bool>> = {
             let guard = self.active_tasks.lock().await;
-            guard.values().cloned().collect()
+            guard.values().map(|e| e.cancel_tx.clone()).collect()
         };
+        senders.extend(
+            self.active_execs
+                .lock()
+                .await
+                .values()
+                .map(|e| e.cancel_tx.clone()),
+        );
         for tx in senders {
             let _ = tx.send(true);
+        }
+        #[cfg(all(unix, feature = "shell-pty"))]
+        {
+            let shells: Vec<ShellControl> = {
+                let guard = self.active_shells.lock().await;
+                guard.values().cloned().collect()
+            };
+            for ctrl in shells {
+                ctrl.request_close("drain");
+            }
         }
 
         let deadline = tokio::time::Instant::now() + grace;
         loop {
-            if self.active_tasks.lock().await.is_empty() {
+            let tasks_empty = self.active_tasks.lock().await.is_empty();
+            #[cfg(all(unix, feature = "shell-pty"))]
+            let shells_empty = self.active_shells.lock().await.is_empty();
+            #[cfg(not(all(unix, feature = "shell-pty")))]
+            let shells_empty = true;
+            if tasks_empty && shells_empty {
                 break;
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
             }
-            let _ = tokio::time::timeout(deadline - now, self.tasks_finished.notified()).await;
+            #[cfg(all(unix, feature = "shell-pty"))]
+            {
+                let _ = tokio::time::timeout(deadline - now, async {
+                    if !tasks_empty {
+                        self.tasks_finished.notified().await;
+                    } else {
+                        self.shells_finished.notified().await;
+                    }
+                })
+                .await;
+            }
+            #[cfg(not(all(unix, feature = "shell-pty")))]
+            {
+                let _ = tokio::time::timeout(deadline - now, self.tasks_finished.notified()).await;
+            }
         }
     }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+async fn wait_for_credit(credit: &ShellCredit, acked_rx: &mut watch::Receiver<u64>) {
+    loop {
+        let _ = acked_rx.borrow_and_update();
+        if credit.has_credit() {
+            return;
+        }
+        if acked_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+async fn sleep_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+#[allow(clippy::too_many_arguments)]
+async fn run_pty_shell(
+    rt: Arc<WorkerRuntime>,
+    shell_id: String,
+    mut pty: PtyProcess,
+    mut input_rx: mpsc::Receiver<Vec<u8>>,
+    mut resize_rx: watch::Receiver<(u16, u16)>,
+    mut close_rx: watch::Receiver<Option<&'static str>>,
+    credit: Arc<ShellCredit>,
+    done_tx: watch::Sender<bool>,
+) {
+    let started = Instant::now();
+    let pid = pty.pid();
+    let mut acked_rx = credit.acked_tx.subscribe();
+    let mut read_buf = [0u8; EXEC_CHUNK_BYTES];
+    let mut idle_deadline = (rt.cfg.shell_idle_secs > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(rt.cfg.shell_idle_secs));
+    let max_deadline = (rt.cfg.shell_max_secs > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(rt.cfg.shell_max_secs));
+    let _ = resize_rx.borrow_and_update();
+
+    let (reason, natural_exit) = if let Some(reason) = *close_rx.borrow_and_update() {
+        (reason.to_string(), false)
+    } else {
+        loop {
+            tokio::select! {
+                read_res = async {
+                    wait_for_credit(&credit, &mut acked_rx).await;
+                    pty.read(&mut read_buf).await
+                } => {
+                    match read_res {
+                        Ok(0) => break ("exited".to_string(), true),
+                        Ok(n) => {
+                            credit.add_sent(n as u64);
+                            let payload = json!({
+                                "shell_id": shell_id,
+                                "b64": b64_encode(&read_buf[..n]),
+                            });
+                            if rt.rpc.notify("shell/output", payload).await.is_err() {
+                                break ("error: rpc closed".to_string(), false);
+                            }
+                        }
+                        Err(err) => break (format!("error: {err}"), false),
+                    }
+                }
+                maybe_input = input_rx.recv() => {
+                    let Some(data) = maybe_input else {
+                        break ("closed".to_string(), false);
+                    };
+                    if rt.cfg.shell_idle_secs > 0 {
+                        idle_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_secs(rt.cfg.shell_idle_secs),
+                        );
+                    }
+                    if !data.is_empty()
+                        && let Err(err) = pty.write_all(&data).await
+                    {
+                        if err.raw_os_error() == Some(libc::EIO)
+                            || err.kind() == std::io::ErrorKind::BrokenPipe
+                        {
+                            break ("exited".to_string(), true);
+                        }
+                        break (format!("error: {err}"), false);
+                    }
+                }
+                res = resize_rx.changed() => {
+                    if res.is_ok() {
+                        let (cols, rows) = *resize_rx.borrow_and_update();
+                        let _ = pty.resize(cols, rows);
+                    }
+                }
+                res = close_rx.changed() => {
+                    if res.is_err() {
+                        break ("closed".to_string(), false);
+                    }
+                    if let Some(reason) = *close_rx.borrow_and_update() {
+                        break (reason.to_string(), false);
+                    }
+                }
+                _ = sleep_opt(idle_deadline) => {
+                    break ("idle timeout".to_string(), false);
+                }
+                _ = sleep_opt(max_deadline) => {
+                    break ("max duration".to_string(), false);
+                }
+            }
+        }
+    };
+
+    let code = if natural_exit {
+        pty.wait().await
+    } else {
+        pty.kill().await
+    };
+    rt.active_shells.lock().await.remove(&shell_id);
+    rt.shells_finished.notify_waiters();
+    wlog!(
+        rt,
+        "shell close id={} pid={} reason={} duration_ms={}",
+        shell_id,
+        pid,
+        reason,
+        started.elapsed().as_millis()
+    );
+    let _ = rt
+        .rpc
+        .notify(
+            "shell/exit",
+            json!({
+                "shell_id": shell_id,
+                "code": code,
+                "reason": reason,
+            }),
+        )
+        .await;
+    let _ = done_tx.send(true);
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
@@ -419,6 +1543,24 @@ async fn run_fleet_task(
     let task_id = params.task_id.clone();
     let (stop_reason, error) = execute_fleet_task(&rt, params, cancel_rx).await;
     let duration_ms = started.elapsed().as_millis() as u64;
+    if let Some(ref err) = error {
+        wlog!(
+            rt,
+            warn: "task end id={} stop_reason={} error={} duration_ms={}",
+            task_id,
+            stop_reason.as_deref().unwrap_or("-"),
+            err,
+            duration_ms
+        );
+    } else {
+        wlog!(
+            rt,
+            "task end id={} stop_reason={} duration_ms={}",
+            task_id,
+            stop_reason.as_deref().unwrap_or("-"),
+            duration_ms
+        );
+    }
 
     let _ = rt
         .rpc
@@ -632,6 +1774,7 @@ pub async fn run_worker(cfg: WorkerConfig) -> anyhow::Result<i32> {
     validate_worker_id(&cfg.id)?;
     let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace)?;
     let nonce = random_hex(16);
+    let log = WorkerLog::new();
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
@@ -647,24 +1790,24 @@ pub async fn run_worker(cfg: WorkerConfig) -> anyhow::Result<i32> {
             break 0;
         }
 
-        match run_worker_connection(&cfg, &guard, &nonce, &mut shutdown_rx).await {
+        match run_worker_connection(&cfg, &guard, &nonce, &log, &mut shutdown_rx).await {
             Ok(ConnectionExit::Fatal(code)) => break code,
             Ok(ConnectionExit::Shutdown) => break 0,
             Ok(ConnectionExit::Disconnected {
                 reason,
                 healthy_uptime,
             }) => {
-                eprintln!("[worker] disconnected: {reason}");
+                wlog!(log, warn: "disconnected: {reason}");
                 if healthy_uptime {
                     attempt = 0;
                 }
             }
             Err(err) => {
-                eprintln!("[worker] connection error: {err:#}");
+                wlog!(log, error: "connection error: {err:#}");
             }
         }
 
-        let delay = backoff_delay(attempt);
+        let delay = backoff_delay(attempt).min(Duration::from_secs(60));
         attempt = attempt.saturating_add(1);
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
@@ -680,6 +1823,7 @@ async fn run_worker_connection(
     cfg: &WorkerConfig,
     guard: &WorkspaceGuard,
     nonce: &str,
+    log: &WorkerLog,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<ConnectionExit> {
     let transport = tokio::select! {
@@ -710,6 +1854,9 @@ async fn run_worker_connection(
             max_tasks: cfg.max_tasks,
             max_inflight: cfg.max_inflight,
             control: cfg.allow_remote_control,
+            exec_stream: true,
+            shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
+            introspect: true,
         },
     };
     let mut hello_line = serde_json::to_string(&hello)?;
@@ -737,12 +1884,13 @@ async fn run_worker_connection(
     if !welcome.ok {
         return match welcome.error.as_deref() {
             Some("unauthorized") => {
-                eprintln!("[worker] authentication failed (unauthorized)");
+                wlog!(log, error: "authentication failed (unauthorized)");
                 Ok(ConnectionExit::Fatal(2))
             }
             Some("invalid hello") | Some("proto_unsupported") => {
-                eprintln!(
-                    "[worker] fatal handshake error: {}",
+                wlog!(
+                    log,
+                    error: "fatal handshake error: {}",
                     welcome.message.as_deref().unwrap_or("invalid hello")
                 );
                 Ok(ConnectionExit::Fatal(4))
@@ -751,6 +1899,19 @@ async fn run_worker_connection(
                 reason: "worker id conflict; retrying".to_string(),
                 healthy_uptime: false,
             }),
+            Some("pending_approval") => {
+                wlog!(
+                    log,
+                    warn: "waiting for admin approval (worker id `{}` is pending); retrying",
+                    cfg.id
+                );
+                Ok(ConnectionExit::Disconnected {
+                    reason: welcome
+                        .message
+                        .unwrap_or_else(|| "worker is waiting for admin approval".to_string()),
+                    healthy_uptime: false,
+                })
+            }
             other => Ok(ConnectionExit::Disconnected {
                 reason: format!("handshake rejected: {}", other.unwrap_or("unknown error")),
                 healthy_uptime: false,
@@ -758,13 +1919,14 @@ async fn run_worker_connection(
         };
     }
 
+    wlog!(log, "connected to {} as {}", cfg.server, cfg.id);
     let up_since = Instant::now();
     let heartbeat_secs = welcome.heartbeat_secs.unwrap_or(15);
     let watchdog_timeout = Duration::from_secs(heartbeat_secs.saturating_mul(3).max(15));
 
     let (rpc, mut req_rx, mut notif_rx) =
         RpcClient::spawn_with_limit(buf_reader, writer, 4 * 1024 * 1024);
-    let runtime = WorkerRuntime::new(cfg.clone(), guard.clone(), rpc.clone());
+    let runtime = WorkerRuntime::with_log(cfg.clone(), guard.clone(), rpc.clone(), log.clone());
     let mut exit_rx = runtime.exit_tx.subscribe();
 
     let disconnect_reason = loop {
@@ -785,9 +1947,10 @@ async fn run_worker_connection(
                 });
             }
             maybe_notif = notif_rx.recv() => {
-                if maybe_notif.is_none() {
+                let Some(notif) = maybe_notif else {
                     break "RPC notification channel closed".to_string();
-                }
+                };
+                runtime.handle_notification(notif).await;
             }
             _ = tokio::time::sleep(remaining) => {
                 if runtime.last_ping.lock().await.elapsed() >= watchdog_timeout {
@@ -847,6 +2010,10 @@ mod tests {
             max_task_secs: 60,
             persist_history: false,
             allow_remote_control: false,
+            allow_remote_shell: false,
+            max_shells: 2,
+            shell_idle_secs: 900,
+            shell_max_secs: 0,
         }
     }
 
@@ -863,7 +2030,7 @@ mod tests {
         let (w_read, w_write) = tokio::io::split(worker_stream);
         let (p_read, p_write) = tokio::io::split(peer_stream);
 
-        let (worker_rpc, mut worker_req_rx, _worker_notif_rx) =
+        let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
             RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
         let (peer_rpc, _peer_req_rx, _peer_notif_rx) =
             RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
@@ -871,14 +2038,125 @@ mod tests {
         let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
         let rt_out = Arc::clone(&rt);
         let loop_task = tokio::spawn(async move {
-            while let Some(req) = worker_req_rx.recv().await {
-                let r = Arc::clone(&rt);
-                tokio::spawn(async move {
-                    r.handle_request(req).await;
-                });
+            loop {
+                tokio::select! {
+                    maybe_req = worker_req_rx.recv() => {
+                        let Some(req) = maybe_req else { break; };
+                        let r = Arc::clone(&rt);
+                        tokio::spawn(async move {
+                            r.handle_request(req).await;
+                        });
+                    }
+                    maybe_notif = worker_notif_rx.recv() => {
+                        let Some(notif) = maybe_notif else { break; };
+                        rt.handle_notification(notif).await;
+                    }
+                }
             }
         });
         (peer_rpc, loop_task, rt_out)
+    }
+
+    #[tokio::test]
+    async fn exec_stream_streams_output_and_enforces_permission_and_allowlist() {
+        use crate::fleet::proto::b64_decode;
+        let dir = tempfile::tempdir().unwrap();
+
+        let spawn = |cfg: WorkerConfig| {
+            let guard = WorkspaceGuard::new(cfg.cwd.clone(), false).unwrap();
+            let (worker_stream, peer_stream) = tokio::io::duplex(256 * 1024);
+            let (w_read, w_write) = tokio::io::split(worker_stream);
+            let (p_read, p_write) = tokio::io::split(peer_stream);
+            let (worker_rpc, mut worker_req_rx, _wn) =
+                RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+            let (peer_rpc, _pr, peer_notif_rx) =
+                RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+            let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+            tokio::spawn(async move {
+                while let Some(req) = worker_req_rx.recv().await {
+                    let r = Arc::clone(&rt);
+                    tokio::spawn(async move { r.handle_request(req).await });
+                }
+            });
+            (peer_rpc, peer_notif_rx, _pr, _wn)
+        };
+
+        // auto-read worker refuses exec_stream like it refuses the shell tool.
+        let (peer, _n, _a, _b) = spawn(test_worker_config(
+            dir.path().to_path_buf(),
+            PermissionMode::AutoRead,
+        ));
+        let err = peer
+            .request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e1", "command": "echo hi" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("permission denied"), "{err:#}");
+
+        // allow_tools without shell refuses too.
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+        cfg.allow_tools = Some(vec!["read".to_string()]);
+        let (peer, _n, _a, _b) = spawn(cfg);
+        let err = peer
+            .request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e1", "command": "echo hi" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("disabled"), "{err:#}");
+
+        // auto-all streams chunks before the reply.
+        let (peer, mut notifs, _a, _b) = spawn(test_worker_config(
+            dir.path().to_path_buf(),
+            PermissionMode::AutoAll,
+        ));
+        let res = peer
+            .request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e2", "command": "echo out; echo err >&2; exit 4" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "failed");
+        assert_eq!(res["exitCode"], 4);
+        let mut out = String::new();
+        let mut err = String::new();
+        while let Ok(n) = notifs.try_recv() {
+            assert_eq!(n.method, "fleet/exec_out");
+            assert_eq!(n.params["exec_id"], "e2");
+            let data = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+            match n.params["stream"].as_str().unwrap() {
+                "stdout" => out.push_str(&String::from_utf8_lossy(&data)),
+                _ => err.push_str(&String::from_utf8_lossy(&data)),
+            }
+        }
+        assert_eq!(out, "out\n");
+        assert_eq!(err, "err\n");
+
+        // exec_cancel stops a long command.
+        let p2 = peer.clone();
+        let run = tokio::spawn(async move {
+            p2.request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e3", "command": "sleep 20", "timeout_ms": 30000 }),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let c = peer
+            .request("fleet/exec_cancel", json!({ "exec_id": "e3" }))
+            .await
+            .unwrap();
+        assert_eq!(c["cancelled"], true);
+        let res = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["status"], "cancelled");
     }
 
     #[tokio::test]
@@ -912,6 +2190,10 @@ mod tests {
 
         let pong = peer.request("ping", json!({ "ts": 1 })).await.unwrap();
         assert_eq!(pong["draining"], false);
+        assert!(pong["health"]["cpus"].as_u64().is_some());
+        assert!(pong["health"]["worker_uptime_secs"].as_u64().is_some());
+        assert_eq!(pong["health"]["acp_tasks"], 0);
+        assert_eq!(pong["health"]["execs"], 0);
 
         let r = peer
             .request("worker/control", json!({ "action": "drain" }))
@@ -1151,6 +2433,499 @@ mod tests {
         .unwrap();
         assert_eq!(parsed_run.task_id, "t1");
 
+        task.abort();
+    }
+
+    #[cfg(all(unix, feature = "shell-pty"))]
+    #[tokio::test]
+    async fn remote_shell_requires_opt_in_and_enforces_limits_and_credit() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let spawn_shell_rt = |cfg: WorkerConfig| {
+            let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+            let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+            let (w_read, w_write) = tokio::io::split(worker_stream);
+            let (p_read, p_write) = tokio::io::split(peer_stream);
+            let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+                RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+            let (peer_rpc, _peer_req_rx, peer_notif_rx) =
+                RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+            let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+            let rt_clone = Arc::clone(&rt);
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        maybe_req = worker_req_rx.recv() => {
+                            let Some(req) = maybe_req else { break; };
+                            let r = Arc::clone(&rt_clone);
+                            tokio::spawn(async move { r.handle_request(req).await; });
+                        }
+                        maybe_notif = worker_notif_rx.recv() => {
+                            let Some(notif) = maybe_notif else { break; };
+                            rt_clone.handle_notification(notif).await;
+                        }
+                    }
+                }
+            });
+            (peer_rpc, peer_notif_rx, task, rt)
+        };
+
+        // 1. Denied when allow_remote_shell=false.
+        let mut denied_cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        denied_cfg.allow_outside_workspace = true;
+        let (peer, _notifs, task, _rt) = spawn_shell_rt(denied_cfg);
+        let err = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("remote shell is disabled"),
+            "{err:#}"
+        );
+        task.abort();
+
+        // 2. Opted in: open, interactive input/output, max_shells, close -> single shell/exit.
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.allow_outside_workspace = true;
+        cfg.allow_remote_shell = true;
+        cfg.max_shells = 1;
+        let (peer, mut notifs, task, _rt) = spawn_shell_rt(cfg);
+
+        let err = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("RPC error -32602:"), "{err:#}");
+
+        let opened = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened["shell_id"], "s1");
+        assert!(opened["pid"].as_i64().is_some());
+
+        // Duplicate shell_id and max_shells=1 enforcement.
+        let dup_err = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{dup_err:#}").contains("duplicate shell_id"),
+            "{dup_err:#}"
+        );
+        let busy_err = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s2", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{busy_err:#}").contains("max_shells"),
+            "{busy_err:#}"
+        );
+
+        peer.notify(
+            "shell/input",
+            json!({ "shell_id": "s1", "b64": b64_encode(b"echo hi_$((1+1))\n") }),
+        )
+        .await
+        .unwrap();
+
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !collected.contains("hi_2") {
+            let n = tokio::time::timeout_at(deadline, notifs.recv())
+                .await
+                .expect("timed out waiting for shell/output")
+                .expect("notif channel closed");
+            if n.method == "shell/output" && n.params["shell_id"] == "s1" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                peer.notify(
+                    "shell/ack",
+                    json!({ "shell_id": "s1", "bytes": raw.len() as u64 }),
+                )
+                .await
+                .unwrap();
+                collected.push_str(&String::from_utf8_lossy(&raw));
+            }
+        }
+        assert!(collected.contains("hi_2"), "{collected}");
+
+        let closed = peer
+            .request("shell/close", json!({ "shell_id": "s1" }))
+            .await
+            .unwrap();
+        assert_eq!(closed["closed"], true);
+
+        // Drain any trailing output and confirm exactly one shell/exit with reason "closed".
+        let mut exits = Vec::new();
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match tokio::time::timeout_at(exit_deadline, notifs.recv()).await {
+                Ok(Some(n)) if n.method == "shell/exit" && n.params["shell_id"] == "s1" => {
+                    exits.push(n.params);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        // Make sure no second shell/exit arrives.
+        if let Ok(Some(extra)) =
+            tokio::time::timeout(Duration::from_millis(100), notifs.recv()).await
+            && extra.method == "shell/exit"
+        {
+            exits.push(extra.params);
+        }
+        assert_eq!(exits.len(), 1, "exits={exits:?}");
+        assert_eq!(exits[0]["reason"], "closed");
+        task.abort();
+    }
+
+    #[cfg(all(unix, feature = "shell-pty"))]
+    #[tokio::test]
+    async fn remote_shell_credit_window_and_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let spawn_shell_rt = |cfg: WorkerConfig| {
+            let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+            let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+            let (w_read, w_write) = tokio::io::split(worker_stream);
+            let (p_read, p_write) = tokio::io::split(peer_stream);
+            let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+                RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+            let (peer_rpc, _peer_req_rx, peer_notif_rx) =
+                RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+            let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+            let rt_clone = Arc::clone(&rt);
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        maybe_req = worker_req_rx.recv() => {
+                            let Some(req) = maybe_req else { break; };
+                            let r = Arc::clone(&rt_clone);
+                            tokio::spawn(async move { r.handle_request(req).await; });
+                        }
+                        maybe_notif = worker_notif_rx.recv() => {
+                            let Some(notif) = maybe_notif else { break; };
+                            rt_clone.handle_notification(notif).await;
+                        }
+                    }
+                }
+            });
+            (peer_rpc, peer_notif_rx, task)
+        };
+
+        // 1. Credit window pauses without acks after ~256 KiB and resumes on ack.
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.allow_outside_workspace = true;
+        cfg.allow_remote_shell = true;
+        let (peer, mut notifs, task) = spawn_shell_rt(cfg);
+        peer.request(
+            "shell/open",
+            json!({ "shell_id": "cw", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap();
+        peer.notify(
+            "shell/input",
+            json!({ "shell_id": "cw", "b64": b64_encode(b"yes\n") }),
+        )
+        .await
+        .unwrap();
+
+        let mut total_received = 0usize;
+        while let Ok(Some(n)) =
+            tokio::time::timeout(Duration::from_millis(300), notifs.recv()).await
+        {
+            if n.method == "shell/output" && n.params["shell_id"] == "cw" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                total_received += raw.len();
+            }
+        }
+        assert!(
+            total_received >= SHELL_CREDIT_WINDOW as usize,
+            "expected at least 256 KiB before pausing, got {total_received}"
+        );
+        assert!(
+            total_received < SHELL_CREDIT_WINDOW as usize + EXEC_CHUNK_BYTES,
+            "exceeded credit window + 1 chunk: {total_received}"
+        );
+
+        // Send an ack (even larger than sent is clamped, and unblocks reading).
+        peer.notify(
+            "shell/ack",
+            json!({ "shell_id": "cw", "bytes": (total_received as u64) + 10_000_000 }),
+        )
+        .await
+        .unwrap();
+
+        let mut more_received = 0usize;
+        let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while more_received == 0 {
+            let n = tokio::time::timeout_at(resume_deadline, notifs.recv())
+                .await
+                .expect("credit ack did not resume output")
+                .expect("notif channel closed");
+            if n.method == "shell/output" && n.params["shell_id"] == "cw" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                more_received += raw.len();
+            }
+        }
+        assert!(more_received > 0);
+        peer.request("shell/close", json!({ "shell_id": "cw" }))
+            .await
+            .unwrap();
+        task.abort();
+
+        // 2. Idle timeout (1s) kills the shell with reason "idle timeout".
+        let mut idle_cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        idle_cfg.allow_outside_workspace = true;
+        idle_cfg.allow_remote_shell = true;
+        idle_cfg.shell_idle_secs = 1;
+        let (peer2, mut notifs2, task2) = spawn_shell_rt(idle_cfg);
+        peer2
+            .request(
+                "shell/open",
+                json!({ "shell_id": "idle1", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap();
+
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let exit_reason = loop {
+            let n = tokio::time::timeout_at(exit_deadline, notifs2.recv())
+                .await
+                .expect("timed out waiting for idle timeout exit")
+                .expect("notif channel closed");
+            if n.method == "shell/exit" && n.params["shell_id"] == "idle1" {
+                break n.params["reason"].as_str().map(ToString::to_string);
+            }
+        };
+        assert_eq!(exit_reason.as_deref(), Some("idle timeout"));
+        task2.abort();
+    }
+
+    #[test]
+    fn worker_log_ring_caps_lines_bytes_and_queries() {
+        let log = WorkerLog::new();
+        for i in 0..1100 {
+            log.push_at(1000 + i as u64, "info", format!("line-{i}"));
+        }
+        let lines = log.query(None, None);
+        assert_eq!(lines.len(), WORKER_LOG_MAX_LINES);
+        assert_eq!(lines.first().unwrap().msg, "line-100");
+        assert_eq!(lines.last().unwrap().msg, "line-1099");
+
+        // since_ts_ms and limit filtering.
+        let since = log.query(Some(2097), None);
+        assert_eq!(since.len(), 2);
+        assert_eq!(since[0].msg, "line-1098");
+        assert_eq!(since[1].msg, "line-1099");
+
+        let limited = log.query(None, Some(3));
+        assert_eq!(limited.len(), 3);
+        assert_eq!(limited[0].msg, "line-1097");
+        assert_eq!(limited[2].msg, "line-1099");
+
+        // Byte cap (256 KiB): 300 messages of ~1 KiB each -> evicted so total <= 256 KiB.
+        let byte_log = WorkerLog::new();
+        let payload = "x".repeat(1020);
+        for i in 0..300 {
+            byte_log.push_at(i as u64, "warn", format!("{i:04}{payload}"));
+        }
+        let kept = byte_log.query(None, None);
+        let total_bytes: usize = kept.iter().map(log_line_bytes).sum();
+        assert!(
+            total_bytes <= WORKER_LOG_MAX_BYTES,
+            "total_bytes={total_bytes}"
+        );
+        assert!(kept.len() < 300);
+        assert!(kept.last().unwrap().msg.starts_with("0299"));
+
+        // wlog! records to WorkerLog.
+        wlog!(byte_log, "hello {}", 42);
+        let tail = byte_log.query(None, Some(1));
+        assert_eq!(tail[0].level, "info");
+        assert_eq!(tail[0].msg, "hello 42");
+    }
+
+    #[tokio::test]
+    async fn worker_introspect_logs_processes_and_kill_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+        cfg.allow_remote_control = true;
+        let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+
+        // Start a long exec via fleet/exec_stream.
+        let p2 = peer.clone();
+        let long_cmd = format!("sleep 20 # {}", "a".repeat(250));
+        let exec_fut = tokio::spawn(async move {
+            p2.request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e-long", "command": long_cmd, "timeout_ms": 30_000 }),
+            )
+            .await
+        });
+
+        // Wait until worker/processes lists the running exec.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let procs = loop {
+            let resp = peer.request("worker/processes", json!({})).await.unwrap();
+            let list = resp["processes"].as_array().unwrap().clone();
+            if !list.is_empty() {
+                break list;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for e-long in worker/processes"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(procs.len(), 1);
+        assert_eq!(procs[0]["kind"], "exec");
+        assert_eq!(procs[0]["id"], "e-long");
+        assert!(procs[0]["started_ms"].as_u64().is_some());
+        assert!(procs[0]["pid"].is_null());
+        let summary = procs[0]["summary"].as_str().unwrap();
+        assert_eq!(summary.chars().count(), PROCESS_SUMMARY_MAX_CHARS);
+        assert!(summary.starts_with("sleep 20 # "));
+
+        // worker/logs captured exec start without leaking the command body.
+        let logs = peer.request("worker/logs", json!({})).await.unwrap();
+        let lines = logs["lines"].as_array().unwrap();
+        assert!(lines.iter().any(|l| {
+            l["msg"]
+                .as_str()
+                .is_some_and(|m| m.contains("exec start id=e-long"))
+        }));
+        assert!(
+            lines
+                .iter()
+                .all(|l| { !l["msg"].as_str().unwrap_or("").contains("aaaaaaaaaa") })
+        );
+
+        // Kill exec via worker/kill.
+        let kill_res = peer
+            .request("worker/kill", json!({ "kind": "exec", "id": "e-long" }))
+            .await
+            .unwrap();
+        assert_eq!(kill_res["killed"], true);
+
+        let exec_res = tokio::time::timeout(Duration::from_secs(5), exec_fut)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exec_res["status"], "cancelled");
+
+        // Process list is empty now.
+        let after = peer.request("worker/processes", json!({})).await.unwrap();
+        assert_eq!(after["processes"].as_array().unwrap().len(), 0);
+
+        // Unknown id -> killed: false; invalid kind -> -32602; shell kill without opt-in -> denied.
+        let miss = peer
+            .request("worker/kill", json!({ "kind": "exec", "id": "missing" }))
+            .await
+            .unwrap();
+        assert_eq!(miss["killed"], false);
+        let bad_kind = peer
+            .request("worker/kill", json!({ "kind": "bogus", "id": "1" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{bad_kind:#}").contains("-32602"));
+        let denied_shell = peer
+            .request("worker/kill", json!({ "kind": "shell", "id": "s1" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{denied_shell:#}").contains("remote shell is disabled"));
+
+        task.abort();
+    }
+
+    #[cfg(all(unix, feature = "shell-pty"))]
+    #[tokio::test]
+    async fn worker_introspect_lists_and_kills_shell_with_admin_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.allow_outside_workspace = true;
+        cfg.allow_remote_shell = true;
+
+        let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+        let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+        let (w_read, w_write) = tokio::io::split(worker_stream);
+        let (p_read, p_write) = tokio::io::split(peer_stream);
+        let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+            RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+        let (peer, _peer_req_rx, mut notifs) =
+            RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+        let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+        let rt_clone = Arc::clone(&rt);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_req = worker_req_rx.recv() => {
+                        let Some(req) = maybe_req else { break; };
+                        let r = Arc::clone(&rt_clone);
+                        tokio::spawn(async move { r.handle_request(req).await; });
+                    }
+                    maybe_notif = worker_notif_rx.recv() => {
+                        let Some(notif) = maybe_notif else { break; };
+                        rt_clone.handle_notification(notif).await;
+                    }
+                }
+            }
+        });
+
+        let opened = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s-kill", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap();
+        let pid = opened["pid"].as_i64().unwrap();
+
+        let procs = peer.request("worker/processes", json!({})).await.unwrap();
+        let list = procs["processes"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["kind"], "shell");
+        assert_eq!(list[0]["id"], "s-kill");
+        assert_eq!(list[0]["pid"], pid);
+        assert_eq!(list[0]["summary"], opened["sandbox"]);
+
+        let kill = peer
+            .request("worker/kill", json!({ "kind": "shell", "id": "s-kill" }))
+            .await
+            .unwrap();
+        assert_eq!(kill["killed"], true);
+
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let reason = loop {
+            let n = tokio::time::timeout_at(exit_deadline, notifs.recv())
+                .await
+                .expect("timed out waiting for shell/exit")
+                .expect("notif channel closed");
+            if n.method == "shell/exit" && n.params["shell_id"] == "s-kill" {
+                break n.params["reason"].as_str().map(ToString::to_string);
+            }
+        };
+        assert_eq!(reason.as_deref(), Some("killed by admin"));
+
+        let after = peer.request("worker/processes", json!({})).await.unwrap();
+        assert_eq!(after["processes"].as_array().unwrap().len(), 0);
         task.abort();
     }
 }

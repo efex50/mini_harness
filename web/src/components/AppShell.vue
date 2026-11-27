@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { useAgentStore } from '@/stores/agent';
+import { useBulkExecStore } from '@/stores/bulkExec';
 import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
 
@@ -9,8 +10,27 @@ const route = useRoute();
 const session = useSessionStore();
 const fleet = useFleetStore();
 const agent = useAgentStore();
+const bulkExec = useBulkExecStore();
 
 const mobileMenuOpen = ref(false);
+const nowMs = ref(Date.now());
+let verifiedTimer: number | null = null;
+
+onMounted(() => {
+  verifiedTimer = window.setInterval(() => {
+    nowMs.value = Date.now();
+  }, 15_000);
+});
+
+onBeforeUnmount(() => {
+  if (verifiedTimer !== null) window.clearInterval(verifiedTimer);
+});
+
+const verifiedLabel = computed(() => {
+  const secs = session.stepUpRemainingSecs(nowMs.value);
+  if (secs <= 0) return '';
+  return `${Math.max(1, Math.ceil(secs / 60))}m`;
+});
 
 const totalTokens = computed(
   () => fleet.overview.tokens_active + fleet.overview.tokens_frozen
@@ -25,6 +45,7 @@ function closeMobileMenu(): void {
 async function handleLogout(): Promise<void> {
   fleet.reset();
   agent.clearLocal();
+  bulkExec.reset();
   await session.logout();
 }
 </script>
@@ -44,6 +65,12 @@ async function handleLogout(): Promise<void> {
               :title="session.tokenName ? `Signed in as ${session.tokenName}` : 'Admin level'"
               data-testid="admin-level"
             >{{ session.level }}</span>
+            <span
+              v-if="verifiedLabel"
+              class="badge-subtle verified-badge"
+              title="Step-up verification active"
+              data-testid="step-up-verified"
+            >verified {{ verifiedLabel }}</span>
           </span>
         </div>
         <button
@@ -111,6 +138,47 @@ async function handleLogout(): Promise<void> {
         </RouterLink>
 
         <RouterLink
+          to="/tasks"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 6h11M9 12h11M9 18h11" />
+            <path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2" />
+          </svg>
+          <span class="nav-label">Tasks</span>
+        </RouterLink>
+
+        <RouterLink
+          v-if="session.canOperate"
+          to="/bulk"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="4 17 10 11 4 5" />
+            <line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+          <span class="nav-label">Bulk exec</span>
+        </RouterLink>
+
+        <RouterLink
+          to="/runbooks"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+            <path d="M9 7h7M9 11h5" />
+          </svg>
+          <span class="nav-label">Runbooks</span>
+        </RouterLink>
+
+        <RouterLink
           to="/tokens"
           class="nav-item"
           active-class="nav-item-active"
@@ -134,6 +202,20 @@ async function handleLogout(): Promise<void> {
             <path d="M14 3v6h6M8 13h8M8 17h8" />
           </svg>
           <span class="nav-label">Audit</span>
+        </RouterLink>
+
+        <RouterLink
+          v-if="session.isAdmin"
+          to="/recordings"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="9" />
+            <polygon points="10 8 16 12 10 16 10 8" />
+          </svg>
+          <span class="nav-label">Recordings</span>
         </RouterLink>
 
         <RouterLink
@@ -192,6 +274,7 @@ async function handleLogout(): Promise<void> {
         </button>
         <span class="mobile-page-title">{{ route.meta.title ?? 'mini-harness' }}</span>
         <span v-if="session.level" class="badge-subtle role-badge">{{ session.level }}</span>
+        <span v-if="verifiedLabel" class="badge-subtle verified-badge">verified {{ verifiedLabel }}</span>
         <span v-if="agent.busy" class="pulse-dot" title="Agent running"></span>
       </header>
 

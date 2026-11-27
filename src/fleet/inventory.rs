@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::fleet::health::WorkerHealth;
 use crate::fleet::proto::WorkerInfo;
 
 const INVENTORY_FORMAT: u32 = 1;
@@ -19,6 +20,10 @@ const PERIODIC_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 pub const MAX_NOTES_LEN: usize = 2000;
 pub const MAX_TAGS: usize = 32;
 pub const MAX_TAG_LEN: usize = 64;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Persisted record of one worker id that has ever connected.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +58,12 @@ pub struct WorkerRecord {
     pub total_connected_secs: u64,
     #[serde(default)]
     pub last_disconnect_reason: Option<String>,
+    /// Whether this worker is approved to join the fleet (defaults to `true` for back-compat).
+    #[serde(default = "default_true")]
+    pub approved: bool,
+    /// Unix seconds when this worker first entered the pending approval queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_since: Option<u64>,
     /// Unix seconds of the last accounting tick while connected (`None` while offline).
     #[serde(skip)]
     last_tick: Option<u64>,
@@ -215,6 +226,8 @@ impl WorkerInventory {
                 last_seen: now,
                 total_connected_secs: 0,
                 last_disconnect_reason: None,
+                approved: true,
+                pending_since: None,
                 last_tick: None,
             });
         // A replaced connection may not have been closed out yet: account what we know.
@@ -228,10 +241,71 @@ impl WorkerInventory {
         rec.tags = info.tags.clone();
         rec.last_peer = info.peer.clone();
         rec.last_seen = now;
+        rec.approved = true;
+        rec.pending_since = None;
         rec.last_tick = Some(now);
         let eff = rec.effective_tags();
         self.flush(&mut inner);
         eff
+    }
+
+    /// Records or refreshes a pending-approval worker without marking it connected.
+    ///
+    /// If an admin concurrently approved the worker before this call took the lock, the
+    /// existing `approved = true` state is preserved.
+    pub fn record_pending(&self, info: &WorkerInfo, now: u64) -> WorkerRecord {
+        let mut inner = self.lock();
+        let rec = inner
+            .records
+            .entry(info.id.clone())
+            .or_insert_with(|| WorkerRecord {
+                id: info.id.clone(),
+                hostname: String::new(),
+                os: String::new(),
+                arch: String::new(),
+                version: String::new(),
+                tags: Vec::new(),
+                extra_tags: Vec::new(),
+                removed_tags: Vec::new(),
+                notes: String::new(),
+                last_peer: String::new(),
+                first_seen: now,
+                last_seen: now,
+                total_connected_secs: 0,
+                last_disconnect_reason: None,
+                approved: false,
+                pending_since: Some(now),
+                last_tick: None,
+            });
+        rec.hostname = info.hostname.clone();
+        rec.os = info.os.clone();
+        rec.arch = info.arch.clone();
+        rec.version = info.version.clone();
+        rec.tags = info.tags.clone();
+        rec.last_peer = info.peer.clone();
+        rec.last_seen = now;
+        if !rec.approved {
+            rec.pending_since.get_or_insert(now);
+        }
+        let out = rec.clone();
+        self.flush(&mut inner);
+        out
+    }
+
+    /// Returns `true` if `id` is present in the inventory and approved.
+    pub fn is_approved(&self, id: &str) -> bool {
+        self.lock().records.get(id).is_some_and(|r| r.approved)
+    }
+
+    /// Approves a worker record, clearing `pending_since`. Returns `None` if unknown.
+    pub fn approve(&self, id: &str) -> Option<WorkerRecord> {
+        let mut inner = self.lock();
+        let rec = inner.records.get_mut(id)?;
+        rec.approved = true;
+        rec.pending_since = None;
+        let out = rec.clone();
+        self.flush(&mut inner);
+        Some(out)
     }
 
     /// Periodic accounting while a worker is online (disk flush is throttled).
@@ -403,9 +477,23 @@ pub struct WorkerInventoryView {
     /// Worker advertises (and has opted in to) remote lifecycle control.
     pub control: bool,
     pub prompt: bool,
+    #[serde(default)]
+    pub shell_pty: bool,
+    #[serde(default)]
+    pub introspect: bool,
     pub permission: Option<String>,
     pub cwd: Option<String>,
     pub token_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub approved: bool,
+    #[serde(default)]
+    pub pending_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<WorkerHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_age_secs: Option<u64>,
 }
 
 #[cfg(test)]
@@ -500,5 +588,56 @@ mod tests {
             inv.patch("w", None, None, Some(&"x".repeat(MAX_NOTES_LEN + 1)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn old_inventory_json_defaults_to_approved_and_pending_approve_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workers.json");
+        let old_json = r#"{
+            "version": 1,
+            "workers": [
+                {
+                    "id": "legacy-w",
+                    "hostname": "old-host",
+                    "os": "linux",
+                    "arch": "x86_64",
+                    "version": "0.1.0",
+                    "tags": ["gpu"],
+                    "extra_tags": [],
+                    "removed_tags": [],
+                    "notes": "",
+                    "last_peer": "10.0.0.2:1234",
+                    "first_seen": 100,
+                    "last_seen": 200,
+                    "total_connected_secs": 50,
+                    "last_disconnect_reason": null
+                }
+            ]
+        }"#;
+        std::fs::write(&path, old_json).unwrap();
+
+        let inv = WorkerInventory::open(&path).unwrap();
+        let legacy = inv.get("legacy-w").unwrap();
+        assert!(legacy.approved);
+        assert_eq!(legacy.pending_since, None);
+        assert!(inv.is_approved("legacy-w"));
+
+        // Unknown worker recorded as pending stays unapproved until approve().
+        let p = inv.record_pending(&info("new-w", &["cpu"]), 500);
+        assert!(!p.approved);
+        assert_eq!(p.pending_since, Some(500));
+        assert!(!inv.is_approved("new-w"));
+
+        // Refreshing preserves the original pending_since timestamp.
+        let p2 = inv.record_pending(&info("new-w", &["cpu", "fast"]), 600);
+        assert!(!p2.approved);
+        assert_eq!(p2.pending_since, Some(500));
+        assert_eq!(p2.last_seen, 600);
+
+        let approved = inv.approve("new-w").unwrap();
+        assert!(approved.approved);
+        assert_eq!(approved.pending_since, None);
+        assert!(inv.is_approved("new-w"));
     }
 }
