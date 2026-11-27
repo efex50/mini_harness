@@ -24,6 +24,7 @@ use crate::fleet::proto::{
     parse_shell_exit_code, random_hex, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
+use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
 use crate::fleet::task_history::{
     TASK_SUMMARY_MAX_CHARS, TaskActor, TaskHistory, TaskKind, TaskRecord, WorkerTaskResult,
     default_task_history_path_for, extract_agent_text, prompt_params_json, prompt_task_status,
@@ -47,6 +48,8 @@ pub struct FleetState {
     pub inventory: Arc<WorkerInventory>,
     /// Persistent fleet task history (F12).
     pub history: Arc<TaskHistory>,
+    /// Persistent parameterized runbooks (F14).
+    pub runbooks: Arc<RunbookStore>,
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
@@ -64,6 +67,7 @@ pub struct AdminCore {
     pub audit: Arc<AuditLog>,
     pub inventory: Arc<WorkerInventory>,
     pub history: Arc<TaskHistory>,
+    pub runbooks: Arc<RunbookStore>,
 }
 
 /// Live handle to a connected fleet worker.
@@ -164,6 +168,10 @@ impl FleetState {
             Some(p) => TaskHistory::open(default_task_history_path_for(p))?,
             None => TaskHistory::memory(),
         });
+        let runbooks = Arc::new(match cfg.token_store_path.as_deref() {
+            Some(p) => RunbookStore::open(default_runbooks_path_for(p))?,
+            None => RunbookStore::memory(),
+        });
         let aborted = history.aborted_on_open();
         if aborted > 0 {
             audit.ok(
@@ -180,6 +188,7 @@ impl FleetState {
             audit,
             inventory,
             history,
+            runbooks,
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
             execs: std::sync::Mutex::new(HashMap::new()),
@@ -203,6 +212,7 @@ impl FleetState {
             audit: Arc::clone(&self.audit),
             inventory: Arc::clone(&self.inventory),
             history: Arc::clone(&self.history),
+            runbooks: Arc::clone(&self.runbooks),
         }
     }
 

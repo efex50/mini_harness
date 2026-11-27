@@ -22,9 +22,10 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             "GET" | "HEAD" | "OPTIONS",
             [
                 "session" | "overview" | "connections" | "tokens" | "audit" | "events" | "workers"
-                | "tasks",
+                | "tasks" | "runbooks",
             ]
             | ["tasks", _]
+            | ["runbooks", _]
             | ["agent", "config" | "stream"],
         ) if path.starts_with("/api/") => AdminLevel::Viewer,
         ("POST", ["logout"]) => AdminLevel::Viewer,
@@ -47,6 +48,7 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("POST", ["workers", _, "control" | "prompt" | "exec" | "cancel"]) => AdminLevel::Operator,
         ("POST", ["exec"] | ["exec", _, "cancel"]) => AdminLevel::Operator,
         ("POST", ["tasks", _, "rerun"]) => AdminLevel::Operator,
+        ("POST", ["runbooks", _, "run"]) => AdminLevel::Operator,
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke"]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
@@ -113,6 +115,17 @@ mod tests {
             ("POST", "/api/tokens/tk_ab/freeze", Admin),
             ("POST", "/api/tokens/tk_ab/unfreeze", Admin),
             ("POST", "/api/tokens/tk_ab/revoke", Admin),
+            ("GET", "/api/runbooks", Viewer),
+            ("GET", "/api/runbooks/rb_1", Viewer),
+            ("POST", "/api/runbooks", Admin),
+            ("PUT", "/api/runbooks/rb_1", Admin),
+            ("DELETE", "/api/runbooks/rb_1", Admin),
+            ("POST", "/api/runbooks/rb_1/run", Operator),
+            ("GET", "/api/runbooks/rb_1/extra", Admin),
+            ("POST", "/api/runbooks/rb_1/other", Admin),
+            ("POST", "/api/runbooks/rb_1/run/extra", Admin),
+            ("DELETE", "/api/runbooks", Admin),
+            ("PUT", "/api/runbooks", Admin),
             // Unknown mutating routes fail closed to admin.
             ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),

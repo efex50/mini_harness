@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +32,8 @@ use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
 use crate::fleet::proto::{ControlAction, random_hex_secure, validate_worker_id};
 use crate::fleet::registry::ConnEvent;
-use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery};
+use crate::fleet::runbooks::{RunbookError, RunbookInput};
+use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
 
@@ -89,6 +91,14 @@ struct ApproveBody {
 #[derive(Deserialize)]
 struct ControlBody {
     action: ControlAction,
+}
+
+#[derive(Default, Deserialize)]
+struct RunRunbookBody {
+    #[serde(default)]
+    params: HashMap<String, String>,
+    #[serde(default)]
+    selector: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -397,6 +407,16 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
             ("worker.forget".to_string(), Some((*id).to_string()))
         }
         ["tasks", id, "rerun"] => ("task.rerun".to_string(), Some((*id).to_string())),
+        ["runbooks"] if method == "POST" => ("runbook.create".to_string(), None),
+        ["runbooks", id] if method == "PUT" => {
+            ("runbook.update".to_string(), Some((*id).to_string()))
+        }
+        ["runbooks", id] if method == "DELETE" => {
+            ("runbook.delete".to_string(), Some((*id).to_string()))
+        }
+        ["runbooks", id, "run"] if method == "POST" => {
+            ("runbook.run".to_string(), Some((*id).to_string()))
+        }
         ["exec"] if method == "POST" => ("bulk.exec".to_string(), None),
         ["exec", id, "cancel"] => ("bulk.cancel".to_string(), Some((*id).to_string())),
         ["agent", op] => (format!("admin_agent.{op}"), None),
@@ -417,7 +437,7 @@ fn audit_admin_request(
     actor: AuditActor,
     resp: &HttpResponse,
 ) {
-    let (action, target) = admin_audit_action(&req.method, &req.path);
+    let (action, mut target) = admin_audit_action(&req.method, &req.path);
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     let mut detail = serde_json::Map::new();
     for key in [
@@ -449,6 +469,17 @@ fn audit_admin_request(
             detail.insert(key.to_string(), Value::String(truncate_detail(val)));
         }
     }
+    if action == "runbook.run"
+        && let Some(params_obj) = body.get("params").and_then(Value::as_object)
+    {
+        let mut logged_params = serde_json::Map::new();
+        for (k, v) in params_obj {
+            if let Some(s) = v.as_str() {
+                logged_params.insert(k.clone(), Value::String(truncate_chars(s, 200)));
+            }
+        }
+        detail.insert("params".to_string(), Value::Object(logged_params));
+    }
     // Response fields worth keeping (never the created token secret).
     if let Ok(resp_body) = serde_json::from_slice::<Value>(&resp.body) {
         for key in [
@@ -474,6 +505,17 @@ fn audit_admin_request(
             {
                 detail.insert("expires_at".to_string(), exp.clone());
             }
+        }
+        if action == "runbook.create"
+            && let Some(id) = resp_body.pointer("/runbook/id").and_then(Value::as_str)
+        {
+            target = Some(id.to_string());
+            detail.insert("runbook_id".to_string(), Value::String(id.to_string()));
+        }
+        if action == "runbook.run"
+            && let Some(cmd) = resp_body.get("command").and_then(Value::as_str)
+        {
+            detail.insert("command".to_string(), Value::String(truncate_detail(cmd)));
         }
     }
     detail.insert("status".to_string(), json!(resp.status));
@@ -668,6 +710,8 @@ async fn handle_task_rerun(
                         .get("max_parallel")
                         .and_then(Value::as_u64)
                         .and_then(|v| usize::try_from(v).ok()),
+                    runbook_id: None,
+                    runbook_name: None,
                 };
                 return match app.bulk.start(
                     body,
@@ -918,6 +962,125 @@ async fn dispatch_authenticated(
                 None => HttpResponse::error_json(404, &format!("bulk exec `{id}` not found")),
             }
         }
+        ("GET", "/api/runbooks") => {
+            HttpResponse::json(200, &json!({ "runbooks": app.core.runbooks.list() }))
+        }
+        ("POST", "/api/runbooks") => {
+            let body: RunbookInput = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            let created_by = if identity.principal.token_name.trim().is_empty() {
+                "admin"
+            } else {
+                identity.principal.token_name.as_str()
+            };
+            match app.core.runbooks.create(body, created_by) {
+                Ok(rb) => HttpResponse::json(201, &json!({ "runbook": rb })),
+                Err(err) => map_runbook_err(err),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/runbooks/") && p.ends_with("/run") => {
+            let Some(id) = strip_segment(p, "/api/runbooks/", "/run") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: RunRunbookBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+                RunRunbookBody::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+                }
+            };
+            let Some(rb) = app.core.runbooks.get(id) else {
+                return HttpResponse::error_json(404, &format!("runbook `{id}` not found"));
+            };
+            let effective_selector = match body.selector.as_deref().map(str::trim) {
+                Some(sel) if sel != rb.selector => {
+                    if !rb.allow_selector_override {
+                        return HttpResponse::error_json(
+                            403,
+                            "selector override is not allowed for this runbook",
+                        );
+                    }
+                    sel.to_string()
+                }
+                _ => rb.selector.clone(),
+            };
+            let rendered = match app.core.runbooks.render(&rb, &body.params) {
+                Ok(cmd) => cmd,
+                Err(msg) => return HttpResponse::error_json(400, &msg),
+            };
+            let bulk_body = BulkExecBody {
+                selector: effective_selector,
+                command: rendered.clone(),
+                cwd: None,
+                timeout_ms: rb.timeout_ms,
+                max_parallel: rb.max_parallel,
+                runbook_id: Some(rb.id.clone()),
+                runbook_name: Some(rb.name.clone()),
+            };
+            match app.bulk.start(
+                bulk_body,
+                actor.clone(),
+                TaskActor::from_audit("admin", actor),
+                None,
+            ) {
+                Ok((bulk_id, workers)) => {
+                    let _ = app.core.runbooks.mark_run(&rb.id, &bulk_id);
+                    HttpResponse::json(
+                        202,
+                        &json!({
+                            "bulk_id": bulk_id,
+                            "workers": workers,
+                            "command": rendered,
+                        }),
+                    )
+                }
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/runbooks/") => {
+            let Some(id) = p
+                .strip_prefix("/api/runbooks/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.runbooks.get(id) {
+                Some(rb) => HttpResponse::json(200, &json!({ "runbook": rb })),
+                None => HttpResponse::error_json(404, &format!("runbook `{id}` not found")),
+            }
+        }
+        ("PUT", p) if p.starts_with("/api/runbooks/") => {
+            let Some(id) = p
+                .strip_prefix("/api/runbooks/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: RunbookInput = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.core.runbooks.update(id, body) {
+                Ok(rb) => HttpResponse::json(200, &json!({ "runbook": rb })),
+                Err(err) => map_runbook_err(err),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/runbooks/") => {
+            let Some(id) = p
+                .strip_prefix("/api/runbooks/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.runbooks.delete(id) {
+                Ok(true) => HttpResponse::json(200, &json!({ "deleted": true })),
+                Ok(false) => HttpResponse::error_json(404, &format!("runbook `{id}` not found")),
+                Err(err) => map_runbook_err(err),
+            }
+        }
         ("GET", "/api/tasks") => handle_tasks_query(app, req),
         ("GET", p) if p.starts_with("/api/tasks/") && p.ends_with("/output") => {
             let Some(id) = strip_segment(p, "/api/tasks/", "/output") else {
@@ -1099,6 +1262,14 @@ async fn dispatch_authenticated(
             }
         }
         _ => HttpResponse::error_json(404, "not found"),
+    }
+}
+
+fn map_runbook_err(err: RunbookError) -> HttpResponse {
+    match err {
+        RunbookError::Invalid(msg) => HttpResponse::error_json(400, &msg),
+        RunbookError::NotFound(msg) => HttpResponse::error_json(404, &msg),
+        RunbookError::Io(msg) => HttpResponse::error_json(500, &msg),
     }
 }
 

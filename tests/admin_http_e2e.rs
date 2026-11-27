@@ -2180,3 +2180,331 @@ async fn bulk_exec_grouping_rbac_sse_history_and_rerun() {
         t.abort();
     }
 }
+
+#[tokio::test]
+async fn runbooks_crud_rbac_quoting_and_bulk_execution() {
+    let h = spawn_harness().await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+
+    let (_, _, wsecret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "w", "role": "worker" }),
+    )
+    .await;
+    let (_, _, viewer_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "rb-viewer", "role": "admin", "admin_level": "viewer" }),
+    )
+    .await;
+    let (_, _, op_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "rb-op", "role": "admin", "admin_level": "operator" }),
+    )
+    .await;
+    let viewer = format!("Bearer {viewer_secret}");
+    let operator = format!("Bearer {op_secret}");
+
+    // Connect 2 fake workers that echo back the received shell command in tool_call output.
+    let mut fake_workers = Vec::new();
+    for id in ["w-rb-1", "w-rb-2"] {
+        let (welcome, reader, mut writer) = connect_worker(h.fleet_addr, id, &wsecret).await;
+        assert!(welcome.ok);
+        let _online = poll_worker_status(h.admin_addr, &root, id, "online")
+            .await
+            .expect("worker online");
+        fake_workers.push(tokio::spawn(async move {
+            let mut lines = reader.lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let result = match msg.get("method").and_then(Value::as_str) {
+                    Some("ping") => json!({ "ok": true }),
+                    Some("harness/tool_call") => {
+                        let cmd = msg["params"]["arguments"]["command"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        json!({ "output": cmd, "isError": false, "exitCode": 0 })
+                    }
+                    _ => continue,
+                };
+                let mut s = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": result,
+                }))
+                .unwrap();
+                s.push('\n');
+                if writer.write_all(s.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+            }
+        }));
+    }
+
+    let create_body = json!({
+        "name": "Echo greeting",
+        "description": "Echoes a quoted message",
+        "command": "echo {{msg}}",
+        "params": [
+            {
+                "name": "msg",
+                "label": "Message",
+                "required": true
+            }
+        ],
+        "selector": "all",
+        "allow_selector_override": false,
+        "timeout_ms": 5000,
+        "max_parallel": 2
+    });
+
+    // Operator and viewer cannot create runbooks (403).
+    for auth in [&operator, &viewer] {
+        let r = send_http(
+            h.admin_addr,
+            "POST",
+            "/api/runbooks",
+            &[("Authorization", auth)],
+            Some(&create_body.to_string()),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{}", r.body);
+    }
+
+    // Invalid placeholder fails with 400.
+    let bad = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/runbooks",
+        &[("Authorization", &root)],
+        Some(
+            &json!({
+                "name": "Bad",
+                "command": "echo {{unknown}}",
+                "params": [],
+                "selector": "all",
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad.status, 400, "{}", bad.body);
+
+    // Admin creates runbook -> 201.
+    let created = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/runbooks",
+        &[("Authorization", &root)],
+        Some(&create_body.to_string()),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let rb = created.json()["runbook"].clone();
+    let rb_id = rb["id"].as_str().unwrap().to_string();
+    assert!(rb_id.starts_with("rb_"), "{rb_id}");
+
+    // Viewer can list and get runbooks.
+    let list_r = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/runbooks",
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(list_r.status, 200, "{}", list_r.body);
+    assert_eq!(list_r.json()["runbooks"].as_array().unwrap().len(), 1);
+
+    let get_r = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/runbooks/{rb_id}"),
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(get_r.status, 200, "{}", get_r.body);
+    assert_eq!(get_r.json()["runbook"]["id"], rb_id);
+
+    // Viewer cannot run (403); operator cannot edit or delete (403).
+    let viewer_run = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/runbooks/{rb_id}/run"),
+        &[("Authorization", &viewer)],
+        Some(&json!({ "params": { "msg": "hi" } }).to_string()),
+    )
+    .await;
+    assert_eq!(viewer_run.status, 403, "{}", viewer_run.body);
+
+    let op_put = send_http(
+        h.admin_addr,
+        "PUT",
+        &format!("/api/runbooks/{rb_id}"),
+        &[("Authorization", &operator)],
+        Some(&create_body.to_string()),
+    )
+    .await;
+    assert_eq!(op_put.status, 403, "{}", op_put.body);
+
+    let op_del = send_http(
+        h.admin_addr,
+        "DELETE",
+        &format!("/api/runbooks/{rb_id}"),
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(op_del.status, 403, "{}", op_del.body);
+
+    // Selector override when allow_selector_override=false -> 403.
+    let bad_override = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/runbooks/{rb_id}/run"),
+        &[("Authorization", &operator)],
+        Some(&json!({ "params": { "msg": "hi" }, "selector": "w-rb-1" }).to_string()),
+    )
+    .await;
+    assert_eq!(bad_override.status, 403, "{}", bad_override.body);
+
+    // Operator runs with shell-injection payload; value is single-quoted safely.
+    let payload = "a'; rm -rf / #";
+    let expected_cmd = "echo 'a'\\''; rm -rf / #'";
+    let run_resp = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/runbooks/{rb_id}/run"),
+        &[("Authorization", &operator)],
+        Some(&json!({ "params": { "msg": payload } }).to_string()),
+    )
+    .await;
+    assert_eq!(run_resp.status, 202, "{}", run_resp.body);
+    let run_json = run_resp.json();
+    let bulk_id = run_json["bulk_id"].as_str().unwrap().to_string();
+    assert_eq!(run_json["command"], expected_cmd);
+    assert_eq!(run_json["workers"], json!(["w-rb-1", "w-rb-2"]));
+
+    // Wait for bulk completion and verify fake workers received the quoted command.
+    let mut snap = Value::Null;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let r = send_http(
+            h.admin_addr,
+            "GET",
+            &format!("/api/exec/{bulk_id}"),
+            &[("Authorization", &operator)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let body = r.json();
+        if body["done"] == true {
+            snap = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(snap["done"], true, "{snap}");
+    assert_eq!(snap["counts"]["ok"], 2, "{snap}");
+    assert_eq!(snap["groups"][0]["sample"], expected_cmd, "{snap}");
+
+    // History record carries runbook_id and runbook_name.
+    let hist = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{bulk_id}"),
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(hist.status, 200, "{}", hist.body);
+    let task = hist.json()["task"].clone();
+    assert_eq!(task["params"]["runbook_id"], rb_id);
+    assert_eq!(task["params"]["runbook_name"], "Echo greeting");
+
+    // Runbook recorded last_bulk_id & last_run_ms.
+    let after_run = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/runbooks/{rb_id}"),
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(after_run.status, 200);
+    assert_eq!(after_run.json()["runbook"]["last_bulk_id"], bulk_id);
+    assert!(after_run.json()["runbook"]["last_run_ms"].is_u64());
+
+    // Audit recorded runbook.create and runbook.run with target id & truncated details.
+    let au = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=runbook.&limit=50",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(au.status, 200, "{}", au.body);
+    let recs = au.json()["records"].as_array().unwrap().clone();
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "runbook.create" && r["target"] == rb_id),
+        "{}",
+        au.body
+    );
+    assert!(
+        recs.iter().any(|r| {
+            r["action"] == "runbook.run"
+                && r["target"] == rb_id
+                && r["detail"]["command"] == expected_cmd
+                && r["detail"]["params"]["msg"] == payload
+        }),
+        "{}",
+        au.body
+    );
+
+    // Admin can update and delete the runbook.
+    let mut updated_body = create_body.clone();
+    updated_body["name"] = json!("Echo v2");
+    let upd = send_http(
+        h.admin_addr,
+        "PUT",
+        &format!("/api/runbooks/{rb_id}"),
+        &[("Authorization", &root)],
+        Some(&updated_body.to_string()),
+    )
+    .await;
+    assert_eq!(upd.status, 200, "{}", upd.body);
+    assert_eq!(upd.json()["runbook"]["name"], "Echo v2");
+
+    let del = send_http(
+        h.admin_addr,
+        "DELETE",
+        &format!("/api/runbooks/{rb_id}"),
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(del.status, 200, "{}", del.body);
+    assert_eq!(del.json()["deleted"], true);
+
+    let gone = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/runbooks/{rb_id}"),
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, 404, "{}", gone.body);
+
+    for t in fake_workers {
+        t.abort();
+    }
+}

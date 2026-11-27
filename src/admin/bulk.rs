@@ -38,6 +38,10 @@ pub struct BulkExecBody {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub max_parallel: Option<usize>,
+    #[serde(skip)]
+    pub runbook_id: Option<String>,
+    #[serde(skip)]
+    pub runbook_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -334,17 +338,25 @@ impl BulkExecManager {
             .unwrap_or("admin")
             .to_string();
 
+        let mut params = json!({
+            "cwd": cwd,
+            "timeout_ms": timeout_ms,
+            "max_parallel": max_parallel,
+        });
+        if let Some(ref rb_id) = body.runbook_id {
+            params["runbook_id"] = json!(rb_id);
+        }
+        if let Some(ref rb_name) = body.runbook_name {
+            params["runbook_name"] = json!(rb_name);
+        }
+
         let mut rec = TaskRecord::start(
             &bulk_id,
             TaskKind::Exec,
             task_actor,
             &selector_str,
             &body.command,
-            json!({
-                "cwd": cwd,
-                "timeout_ms": timeout_ms,
-                "max_parallel": max_parallel,
-            }),
+            params,
         );
         rec.workers = workers.clone();
         rec.rerun_of = rerun_of.clone();
@@ -1320,6 +1332,8 @@ mod tests {
                     cwd: None,
                     timeout_ms: Some(10_000),
                     max_parallel: Some(1),
+                    runbook_id: None,
+                    runbook_name: None,
                 },
                 AuditActor::new("admin_bearer"),
                 TaskActor {
