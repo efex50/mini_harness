@@ -91,6 +91,9 @@ pub struct WorkerCaps {
     /// Worker supports process/log introspection (`worker/logs`, `worker/processes`, `worker/kill`).
     #[serde(default)]
     pub introspect: bool,
+    /// Worker forwards permission requests of prompt tasks to the server (`fleet/permission_request`).
+    #[serde(default)]
+    pub remote_approval: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +363,27 @@ pub struct WorkerLogsParams {
 pub struct WorkerKillParams {
     pub kind: String,
     pub id: String,
+}
+
+pub const APPROVAL_DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub const APPROVAL_MIN_TIMEOUT_SECS: u64 = 5;
+pub const APPROVAL_MAX_TIMEOUT_SECS: u64 = 600;
+pub const APPROVAL_MAX_PENDING: usize = 64;
+pub const APPROVAL_MAX_PENDING_PER_TASK: usize = 4;
+pub const APPROVAL_TITLE_MAX_CHARS: usize = 256;
+pub const APPROVAL_SUMMARY_MAX_CHARS: usize = 4000;
+
+/// Worker -> server `fleet/permission_request`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionRequestParams {
+    pub task_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1073,6 +1097,28 @@ mod tests {
             "tools": [], "prompt": true, "max_tasks": 1, "max_inflight": 1
         }))
         .unwrap();
-        assert!(!caps.exec_stream && !caps.control && !caps.shell_pty && !caps.introspect);
+        assert!(
+            !caps.exec_stream
+                && !caps.control
+                && !caps.shell_pty
+                && !caps.introspect
+                && !caps.remote_approval
+        );
+    }
+
+    #[test]
+    fn worker_caps_without_remote_approval_defaults_false() {
+        let caps: WorkerCaps = serde_json::from_value(serde_json::json!({
+            "tools": ["ls"],
+            "prompt": true,
+            "max_tasks": 2,
+            "max_inflight": 4,
+            "control": true,
+            "exec_stream": true,
+            "shell_pty": true,
+            "introspect": true
+        }))
+        .unwrap();
+        assert!(!caps.remote_approval);
     }
 }

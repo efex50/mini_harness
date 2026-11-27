@@ -103,6 +103,7 @@ async fn send_worker_hello(
             exec_stream: false,
             shell_pty: false,
             introspect: false,
+            remote_approval: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();

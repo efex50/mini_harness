@@ -69,6 +69,7 @@ const emit = defineEmits<{
           :required-level="part.required_level"
           :resolved="part.resolved"
           :allowed="part.allowed"
+          :note="part.note"
           @decide="(reqId, allow) => emit('approve', reqId, allow)"
         />
 

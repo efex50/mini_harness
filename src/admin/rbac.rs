@@ -5,6 +5,7 @@ use crate::fleet::tokens::AdminLevel;
 /// Minimum admin level required for `method` + `path`.
 ///
 /// Known read routes (and the fleet/agent SSE streams) need `viewer`; agent prompt/cancel/reset/approve,
+/// remote task approval listing/resolution (`GET /api/approvals`, `POST /api/approvals/:id`),
 /// connection disconnect, worker tag/notes editing, worker lifecycle control, and the worker console
 /// (`GET /api/workers/:id/stream` and `POST /api/workers/:id/prompt|exec|cancel`) need `operator`;
 /// everything else (token management, worker forgetting, and any unknown route, whatever the method)
@@ -49,6 +50,10 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("POST", ["exec"] | ["exec", _, "cancel"]) => AdminLevel::Operator,
         ("POST", ["tasks", _, "rerun"]) => AdminLevel::Operator,
         ("POST", ["runbooks", _, "run"]) => AdminLevel::Operator,
+        ("GET" | "HEAD" | "OPTIONS", ["approvals"]) if path.starts_with("/api/") => {
+            AdminLevel::Operator
+        }
+        ("POST", ["approvals", _]) => AdminLevel::Operator,
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["enroll"]) => AdminLevel::Admin,
         ("POST", ["workers", _, "approve" | "reject"]) => AdminLevel::Admin,
@@ -147,6 +152,12 @@ mod tests {
             ("POST", "/api/runbooks/rb_1/run/extra", Admin),
             ("DELETE", "/api/runbooks", Admin),
             ("PUT", "/api/runbooks", Admin),
+            ("GET", "/api/approvals", Operator),
+            ("POST", "/api/approvals/ap-1", Operator),
+            ("GET", "/api/approvals/ap-1", Admin),
+            ("POST", "/api/approvals", Admin),
+            ("DELETE", "/api/approvals/ap-1", Admin),
+            ("POST", "/api/approvals/ap-1/x", Admin),
             // Unknown mutating routes fail closed to admin.
             ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),

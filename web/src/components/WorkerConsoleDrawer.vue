@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { ApiError, resolveApproval } from '@/api/http';
 import StatusPill from '@/components/StatusPill.vue';
 import ChatMessage from '@/components/chat/ChatMessage.vue';
 import ThinkingIndicator from '@/components/chat/ThinkingIndicator.vue';
 import { formatDurationMs, formatTimestamp } from '@/lib/format';
+import { useToastsStore } from '@/stores/toasts';
 import { useWorkerConsoleStore } from '@/stores/workerConsole';
-import type { WorkerInventoryView } from '@/types/api';
+import type { ConsolePromptEntry, WorkerInventoryView } from '@/types/api';
 
 const props = defineProps<{
   worker: WorkerInventoryView | null;
@@ -16,6 +18,7 @@ const emit = defineEmits<{
 }>();
 
 const consoleStore = useWorkerConsoleStore();
+const toasts = useToastsStore();
 
 const activeTab = ref<'exec' | 'prompt'>('exec');
 const execCommand = ref('');
@@ -115,6 +118,27 @@ function handlePromptKeydown(event: KeyboardEvent): void {
 function jumpToBottom(): void {
   stickToBottom.value = true;
   void scrollToBottom(true);
+}
+
+function hasPendingApproval(entry: ConsolePromptEntry): boolean {
+  return entry.assistantMessage.parts.some(
+    (part) => part.kind === 'approval_request' && !part.resolved
+  );
+}
+
+async function handleApprove(reqId: string, allow: boolean): Promise<void> {
+  try {
+    await resolveApproval(reqId, allow);
+    consoleStore.markApprovalResolved(reqId, allow);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      toasts.pushToast('Approval unavailable', 'approval expired or already resolved', 'warning');
+      consoleStore.markApprovalResolved(reqId, false, 'expired or already resolved');
+    } else {
+      const msg = err instanceof Error ? err.message : 'Could not submit decision';
+      toasts.pushToast('Approval failed', msg, 'error');
+    }
+  }
 }
 </script>
 
@@ -299,12 +323,13 @@ function jumpToBottom(): void {
                 v-if="entry.assistantMessage.parts.length > 0 || entry.running"
                 :message="entry.assistantMessage"
                 :role-label="`Worker · ${consoleStore.workerId}`"
+                @approve="handleApprove"
               />
 
               <div v-if="entry.running" class="console-prompt-running">
                 <ThinkingIndicator
                   :started-at="entry.tsMs"
-                  activity="Running on worker..."
+                  :activity="hasPendingApproval(entry) ? 'Awaiting approval…' : 'Running on worker...'"
                 />
                 <button
                   type="button"

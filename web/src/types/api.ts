@@ -232,6 +232,7 @@ export type MessagePart =
       required_level?: AdminLevel;
       resolved?: boolean;
       allowed?: boolean;
+      note?: string;
     }
   | {
       kind: 'token_secret';
@@ -461,6 +462,22 @@ export type WorkerPromptInnerEvent =
   | { kind: 'status'; text: string }
   | { kind: 'error'; text?: string; message?: string; error?: string }
   | { kind: 'blocked'; title: string }
+  | {
+      kind: 'permission_request';
+      approval_id: string;
+      title: string;
+      tool_kind?: string | null;
+      summary: string;
+      timeout_secs: number;
+      expires_ms: number;
+    }
+  | {
+      kind: 'permission_resolved';
+      approval_id: string;
+      decision: 'allow' | 'deny' | string;
+      by: string | null;
+      reason: string | null;
+    }
   | { kind: string; [key: string]: unknown };
 
 export type WorkerStreamPayload =
@@ -895,4 +912,29 @@ export interface RecordingsQueryParams {
 
 export interface RecordingsResponse {
   recordings: ShellRecordingRecord[];
+}
+
+export interface FleetApprovalOwner {
+  kind: 'ctl' | 'admin' | string;
+  id: number;
+}
+
+export interface FleetApproval {
+  approval_id: string;
+  task_id: string;
+  worker_id: string;
+  owner: FleetApprovalOwner;
+  title: string;
+  kind: string | null;
+  summary: string;
+  created_ms: number;
+  expires_ms: number;
+}
+
+export interface ApprovalsResponse {
+  approvals: FleetApproval[];
+}
+
+export interface ApprovalResolveResponse {
+  resolved: boolean;
 }

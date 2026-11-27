@@ -18,11 +18,14 @@ use crate::fleet::audit::{AuditActor, AuditLog, truncate_detail};
 use crate::fleet::health::{WorkerHealth, health_level};
 use crate::fleet::inventory::{WorkerInventory, WorkerInventoryView, default_inventory_path_for};
 use crate::fleet::proto::{
-    AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED,
-    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY,
-    ERR_WORKER_DISCONNECTED, FLEET_PROTO_VERSION, FleetServerConfig, RunTaskParams, Selector,
-    ToolCallParams, Welcome, WorkerHello, WorkerInfo, WorkerView, b64_encode, constant_time_eq,
-    parse_shell_exit_code, random_hex, validate_worker_id,
+    APPROVAL_DEFAULT_TIMEOUT_SECS, APPROVAL_MAX_PENDING, APPROVAL_MAX_PENDING_PER_TASK,
+    APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
+    APPROVAL_TITLE_MAX_CHARS, AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello,
+    ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS,
+    ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED, FLEET_PROTO_VERSION, FleetServerConfig,
+    PermissionRequestParams, RunTaskParams, Selector, ToolCallParams, Welcome, WorkerHello,
+    WorkerInfo, WorkerView, b64_encode, constant_time_eq, parse_shell_exit_code, random_hex,
+    validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
@@ -55,6 +58,7 @@ pub struct FleetState {
     pub runbooks: Arc<RunbookStore>,
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
+    approvals: std::sync::Mutex<HashMap<String, ApprovalEntry>>,
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
     shells: std::sync::Mutex<HashMap<String, ShellEntry>>,
     pending_audit_last: std::sync::Mutex<HashMap<String, Instant>>,
@@ -138,6 +142,45 @@ impl WorkerHandle {
     }
 }
 
+struct ApprovalEntry {
+    approval_id: String,
+    task_id: String,
+    worker_id: String,
+    worker_conn_id: u64,
+    owner: TaskOwner,
+    title: String,
+    kind: Option<String>,
+    summary: String,
+    created_ms: u64,
+    expires_ms: u64,
+    reply: oneshot::Sender<bool>,
+}
+
+/// Public view of a pending remote approval request.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalView {
+    pub approval_id: String,
+    pub task_id: String,
+    pub worker_id: String,
+    pub owner: TaskOwner,
+    pub title: String,
+    pub kind: Option<String>,
+    pub summary: String,
+    pub created_ms: u64,
+    pub expires_ms: u64,
+}
+
+/// Who is asking to resolve a pending remote approval; see [`FleetState::resolve_approval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAuthority {
+    /// A fleet controller (`fleet/approve`): may resolve approvals of its own controller connection only.
+    Ctl(u64),
+    /// Admin panel at `operator` level: may resolve approvals of admin-owned tasks only.
+    AdminOperator,
+    /// Admin panel at `admin` level: may resolve any approval.
+    AdminFull,
+}
+
 struct TaskEntry {
     worker_id: String,
     worker_conn_id: u64,
@@ -209,6 +252,7 @@ impl FleetState {
             runbooks,
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
+            approvals: std::sync::Mutex::new(HashMap::new()),
             execs: std::sync::Mutex::new(HashMap::new()),
             shells: std::sync::Mutex::new(HashMap::new()),
             pending_audit_last: std::sync::Mutex::new(HashMap::new()),
@@ -367,7 +411,14 @@ impl FleetState {
 
     fn remove_task(&self, task_id: &str) -> Option<TaskEntry> {
         let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
-        tasks.remove(task_id)
+        let removed = tasks.remove(task_id);
+        if removed.is_some() {
+            self.approvals
+                .lock()
+                .expect("approvals lock poisoned")
+                .retain(|_, a| a.task_id != task_id);
+        }
+        removed
     }
 
     fn should_audit_pending(&self, worker_id: &str, now: Instant) -> bool {
@@ -1375,16 +1426,27 @@ where
         workers.insert(hello.id.clone(), Arc::clone(&handle));
     }
 
-    // 1. Request guard: workers must never invoke server/controller RPC methods.
+    // 1. Request guard: allow only `fleet/permission_request` from workers; reject everything else.
+    let guard_state = Arc::clone(&state);
+    let guard_worker = Arc::clone(&handle);
     let req_guard_task = tokio::spawn(async move {
         while let Some(req) = req_rx.recv().await {
-            let _ = req
-                .responder
-                .err(
-                    ERR_METHOD_NOT_FOUND,
-                    format!("workers cannot invoke method `{}`", req.method),
-                )
-                .await;
+            if req.method == "fleet/permission_request" {
+                let st = Arc::clone(&guard_state);
+                let wk = Arc::clone(&guard_worker);
+                tokio::spawn(async move {
+                    let val = st.handle_permission_request(&wk, req.params).await;
+                    let _ = req.responder.ok(val).await;
+                });
+            } else {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_METHOD_NOT_FOUND,
+                        format!("workers cannot invoke method `{}`", req.method),
+                    )
+                    .await;
+            }
         }
     });
 
@@ -1546,7 +1608,7 @@ where
         }
     }
 
-    // Fail any tasks bound to this disconnected worker connection.
+    // Fail any tasks bound to this disconnected worker connection and drop their approvals.
     {
         let mut tasks = state.tasks.lock().expect("tasks lock poisoned");
         for (task_id, entry) in tasks.iter_mut() {
@@ -1565,6 +1627,11 @@ where
                 }
             }
         }
+        state
+            .approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .retain(|_, a| !(a.worker_id == hello.id && a.worker_conn_id == conn_id));
     }
 
     // Close any interactive shells bound to this disconnected worker connection.
@@ -1759,6 +1826,11 @@ where
                 out.push((task_id.clone(), entry.worker_id.clone()));
             }
         }
+        state
+            .approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .retain(|_, a| a.owner != TaskOwner::Ctl(ctl_conn_id));
         out
     };
 
@@ -1870,6 +1942,7 @@ async fn handle_ctl_request(
                 .await
             }
             "fleet/cancel" => handle_ctl_cancel(&req.params, &state, scope.as_ref()),
+            "fleet/approve" => handle_ctl_approve(&req.params, &state, ctl_conn_id, actor.clone()),
             other => Err((
                 ERR_METHOD_NOT_FOUND,
                 format!("unknown fleet method `{other}`"),
@@ -1934,7 +2007,12 @@ fn scope_check_action(
     params: &Value,
 ) -> Option<(i64, String)> {
     let scope = scope?;
-    let action = method.strip_prefix("fleet/")?;
+    let raw_action = method.strip_prefix("fleet/")?;
+    let action = if raw_action == "approve" {
+        "prompt"
+    } else {
+        raw_action
+    };
     if !scope.allows_action(action) {
         return Some((
             ERR_DENIED,
@@ -2789,6 +2867,328 @@ impl FleetState {
             .get(task_id)
             .map(|e| (e.owner, e.worker_id.clone()))
     }
+
+    fn emit_task_event(&self, task_id: &str, event: Value) {
+        let tasks = self.tasks.lock().expect("tasks lock poisoned");
+        if let Some(entry) = tasks.get(task_id)
+            && entry.events.try_send(event).is_err()
+        {
+            entry.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Handles a worker `fleet/permission_request` RPC, queuing a pending approval and awaiting
+    /// an operator/controller decision or timeout.
+    pub async fn handle_permission_request(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        params: Value,
+    ) -> Value {
+        let Ok(req) = serde_json::from_value::<PermissionRequestParams>(params) else {
+            return json!({
+                "decision": "deny",
+                "approval_id": Value::Null,
+                "reason": "invalid params",
+            });
+        };
+        let title = truncate_chars_plain(&req.title, APPROVAL_TITLE_MAX_CHARS);
+        let summary = truncate_chars_plain(&req.summary, APPROVAL_SUMMARY_MAX_CHARS);
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(APPROVAL_DEFAULT_TIMEOUT_SECS)
+            .clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
+        let worker_actor = AuditActor::new("worker")
+            .token(worker.token_id.clone(), worker.token_name.clone())
+            .peer_str(worker.info.peer.clone());
+
+        let (approval_id, expires_ms, events_tx, dropped, rx) = {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            let Some(entry) = tasks.get(&req.task_id) else {
+                return json!({
+                    "decision": "deny",
+                    "approval_id": Value::Null,
+                    "reason": "unknown task",
+                });
+            };
+            if entry.worker_id != worker.info.id || entry.worker_conn_id != worker.conn_id {
+                return json!({
+                    "decision": "deny",
+                    "approval_id": Value::Null,
+                    "reason": "unknown task",
+                });
+            }
+
+            let mut approvals = self.approvals.lock().expect("approvals lock poisoned");
+            let per_task = approvals
+                .values()
+                .filter(|a| a.task_id == req.task_id)
+                .count();
+            if approvals.len() >= APPROVAL_MAX_PENDING || per_task >= APPROVAL_MAX_PENDING_PER_TASK
+            {
+                drop(approvals);
+                drop(tasks);
+                self.audit.denied(
+                    "fleet.approval.request",
+                    worker_actor,
+                    Some(worker.info.id.clone()),
+                    json!({
+                        "task_id": req.task_id,
+                        "title": title,
+                        "kind": req.kind,
+                        "timeout_secs": timeout_secs,
+                    }),
+                    "approval queue full",
+                );
+                return json!({
+                    "decision": "deny",
+                    "approval_id": Value::Null,
+                    "reason": "approval queue full",
+                });
+            }
+
+            let approval_id = format!("ap-{}", random_hex(16));
+            let created_ms = now_ms();
+            let expires_ms = created_ms.saturating_add(timeout_secs.saturating_mul(1000));
+            let (tx, rx) = oneshot::channel();
+            approvals.insert(
+                approval_id.clone(),
+                ApprovalEntry {
+                    approval_id: approval_id.clone(),
+                    task_id: req.task_id.clone(),
+                    worker_id: worker.info.id.clone(),
+                    worker_conn_id: worker.conn_id,
+                    owner: entry.owner,
+                    title: title.clone(),
+                    kind: req.kind.clone(),
+                    summary: summary.clone(),
+                    created_ms,
+                    expires_ms,
+                    reply: tx,
+                },
+            );
+            (
+                approval_id,
+                expires_ms,
+                entry.events.clone(),
+                Arc::clone(&entry.dropped),
+                rx,
+            )
+        };
+
+        let event = json!({
+            "type": "permission_request",
+            "approval_id": approval_id,
+            "title": title,
+            // Not `kind`: the admin hub renames the event `type` to `kind`.
+            "tool_kind": req.kind,
+            "summary": summary,
+            "timeout_secs": timeout_secs,
+            "expires_ms": expires_ms,
+        });
+        if events_tx.try_send(event).is_err() {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.audit.ok(
+            "fleet.approval.request",
+            worker_actor,
+            Some(worker.info.id.clone()),
+            json!({
+                "approval_id": approval_id,
+                "task_id": req.task_id,
+                "title": title,
+                "kind": req.kind,
+                "timeout_secs": timeout_secs,
+            }),
+        );
+
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(true)) => json!({
+                "decision": "allow",
+                "approval_id": approval_id,
+                "reason": Value::Null,
+            }),
+            Ok(Ok(false)) => json!({
+                "decision": "deny",
+                "approval_id": approval_id,
+                "reason": "denied",
+            }),
+            Ok(Err(_)) => json!({
+                "decision": "deny",
+                "approval_id": approval_id,
+                "reason": "task finished",
+            }),
+            Err(_) => {
+                let removed = self
+                    .approvals
+                    .lock()
+                    .expect("approvals lock poisoned")
+                    .remove(&approval_id);
+                if removed.is_some() {
+                    self.audit.ok(
+                        "fleet.approval.timeout",
+                        AuditActor::system(),
+                        Some(worker.info.id.clone()),
+                        json!({
+                            "approval_id": approval_id,
+                            "task_id": req.task_id,
+                            "decision": "deny",
+                        }),
+                    );
+                    self.emit_task_event(
+                        &req.task_id,
+                        json!({
+                            "type": "permission_resolved",
+                            "approval_id": approval_id,
+                            "decision": "deny",
+                            "by": Value::Null,
+                            "reason": "timeout",
+                        }),
+                    );
+                }
+                json!({
+                    "decision": "deny",
+                    "approval_id": approval_id,
+                    "reason": "timeout",
+                })
+            }
+        }
+    }
+
+    /// Resolves a pending remote approval request.
+    ///
+    /// Returns `Ok(false)` when `approval_id` is unknown/already resolved or the target worker
+    /// connection is gone. Returns `Err((ERR_DENIED, ...))` on authority mismatch without removing
+    /// the pending entry.
+    pub fn resolve_approval(
+        &self,
+        approval_id: &str,
+        allow: bool,
+        authority: ApprovalAuthority,
+        actor: AuditActor,
+    ) -> std::result::Result<bool, (i64, String)> {
+        let entry = {
+            let mut approvals = self.approvals.lock().expect("approvals lock poisoned");
+            let Some(existing) = approvals.get(approval_id) else {
+                return Ok(false);
+            };
+            let denied_reason = match (authority, existing.owner) {
+                (ApprovalAuthority::AdminFull, _) => None,
+                (ApprovalAuthority::Ctl(c), TaskOwner::Ctl(o)) if c == o => None,
+                (ApprovalAuthority::Ctl(_), TaskOwner::Ctl(_)) => {
+                    Some("approval belongs to another fleet controller".to_string())
+                }
+                (ApprovalAuthority::Ctl(_), TaskOwner::Admin(_)) => Some(format!(
+                    "task `{}` was started from the admin panel",
+                    existing.task_id
+                )),
+                (ApprovalAuthority::AdminOperator, TaskOwner::Admin(_)) => None,
+                (ApprovalAuthority::AdminOperator, TaskOwner::Ctl(_)) => Some(format!(
+                    "task `{}` belongs to a fleet controller (requires admin)",
+                    existing.task_id
+                )),
+            };
+            if let Some(reason) = denied_reason {
+                let detail = json!({
+                    "approval_id": existing.approval_id,
+                    "task_id": existing.task_id,
+                    "decision": if allow { "allow" } else { "deny" },
+                    "title": existing.title,
+                    "owner": existing.owner,
+                });
+                let target = Some(existing.worker_id.clone());
+                drop(approvals);
+                self.audit.denied(
+                    "fleet.approval.resolve",
+                    actor,
+                    target,
+                    detail,
+                    reason.clone(),
+                );
+                return Err((ERR_DENIED, reason));
+            }
+            approvals
+                .remove(approval_id)
+                .expect("checked present under lock")
+        };
+
+        let still_connected = self
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(&entry.worker_id)
+            .is_some_and(|w| w.conn_id == entry.worker_conn_id);
+        if !still_connected {
+            return Ok(false);
+        }
+
+        let _ = entry.reply.send(allow);
+        let decision_str = if allow { "allow" } else { "deny" };
+        let by = actor.token_name.clone().or_else(|| actor.role.clone());
+        self.emit_task_event(
+            &entry.task_id,
+            json!({
+                "type": "permission_resolved",
+                "approval_id": entry.approval_id,
+                "decision": decision_str,
+                "by": by,
+                "reason": Value::Null,
+            }),
+        );
+        self.audit.ok(
+            "fleet.approval.resolve",
+            actor,
+            Some(entry.worker_id),
+            json!({
+                "approval_id": entry.approval_id,
+                "task_id": entry.task_id,
+                "decision": decision_str,
+                "title": entry.title,
+                "owner": entry.owner,
+            }),
+        );
+        Ok(true)
+    }
+
+    /// Lists all pending remote approvals, sorted by `created_ms`.
+    pub fn list_approvals(&self) -> Vec<ApprovalView> {
+        let mut views: Vec<ApprovalView> = self
+            .approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .values()
+            .map(|a| ApprovalView {
+                approval_id: a.approval_id.clone(),
+                task_id: a.task_id.clone(),
+                worker_id: a.worker_id.clone(),
+                owner: a.owner,
+                title: a.title.clone(),
+                kind: a.kind.clone(),
+                summary: a.summary.clone(),
+                created_ms: a.created_ms,
+                expires_ms: a.expires_ms,
+            })
+            .collect();
+        views.sort_by(|a, b| {
+            a.created_ms
+                .cmp(&b.created_ms)
+                .then_with(|| a.approval_id.cmp(&b.approval_id))
+        });
+        views
+    }
+
+    /// Returns the `worker_id` associated with a pending approval, if any.
+    pub fn approval_worker(&self, approval_id: &str) -> Option<String> {
+        self.approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .get(approval_id)
+            .map(|a| a.worker_id.clone())
+    }
+}
+
+fn truncate_chars_plain(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 /// Server-side routing entry for a running `fleet/exec_stream` command.
@@ -3633,6 +4033,32 @@ fn handle_ctl_cancel(
     Ok(json!({ "cancelled": cancelled }))
 }
 
+#[derive(serde::Deserialize)]
+struct CtlApproveParams {
+    approval_id: String,
+    allow: bool,
+}
+
+fn handle_ctl_approve(
+    params: &Value,
+    state: &FleetState,
+    ctl_conn_id: u64,
+    actor: AuditActor,
+) -> std::result::Result<Value, (i64, String)> {
+    let parsed: CtlApproveParams = serde_json::from_value(params.clone())
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid approve params: {e}")))?;
+    if parsed.approval_id.trim().is_empty() {
+        return Err((ERR_INVALID_PARAMS, "missing `approval_id`".to_string()));
+    }
+    let resolved = state.resolve_approval(
+        &parsed.approval_id,
+        parsed.allow,
+        ApprovalAuthority::Ctl(ctl_conn_id),
+        actor,
+    )?;
+    Ok(json!({ "resolved": resolved }))
+}
+
 async fn wait_for_kill_signal(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow() {
@@ -3708,6 +4134,7 @@ mod tests {
                 exec_stream: false,
                 shell_pty: false,
                 introspect: false,
+                remote_approval: false,
             },
         }
     }
@@ -5347,5 +5774,385 @@ mod tests {
         drop(cli_w2);
         drop(lines2);
         h2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_approval_flow_ownership_queue_and_task_finish() {
+        use crate::fleet::audit::AuditQuery;
+
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50510".parse().unwrap();
+
+        // Connect fake worker w1.
+        let mut h1 = test_worker_hello("w-ap-1", "n-ap-1", None);
+        h1.caps.remote_approval = true;
+        let (srv1, cli1) = duplex(64 * 1024);
+        let (r1, w1) = tokio::io::split(srv1);
+        let (cli_r1, mut cli_w1) = tokio::io::split(cli1);
+        let mut lines1 = BufReader::new(cli_r1).lines();
+        let wh1 = tokio::spawn(handle_worker(r1, w1, peer, Arc::clone(&state), h1));
+        let welcome1: Welcome =
+            serde_json::from_str(&lines1.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome1.ok);
+
+        // Connect second fake worker w2 (for cross-worker task check).
+        let (srv2, cli2) = duplex(16 * 1024);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli_r2, mut cli_w2) = tokio::io::split(cli2);
+        let mut lines2 = BufReader::new(cli_r2).lines();
+        let wh2 = tokio::spawn(handle_worker(
+            r2,
+            w2,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-ap-2", "n-ap-2", None),
+        ));
+        let welcome2: Welcome =
+            serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome2.ok);
+
+        // Ack `fleet/run_task` on w1.
+        let run_ack = tokio::spawn(async move {
+            loop {
+                let line = lines1.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("fleet/run_task") {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": { "accepted": true }
+                    });
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    cli_w1.write_all(out.as_bytes()).await.unwrap();
+                    cli_w1.flush().await.unwrap();
+                    return (lines1, cli_w1);
+                }
+            }
+        });
+
+        let req = PromptRequest {
+            selector: "w-ap-1".to_string(),
+            prompt: "do something".to_string(),
+            backend: None,
+            model: None,
+            reasoning: None,
+            timeout_secs: 60,
+            queue_secs: 5,
+            show_thoughts: false,
+            advisor: None,
+        };
+        let mut task = state
+            .start_prompt(&req, TaskOwner::Admin(1), None, None)
+            .await
+            .ok()
+            .unwrap();
+        let (mut lines1, mut cli_w1) = run_ack.await.unwrap();
+        let mut task_events = task.take_events();
+        let task_id = task.task_id.clone();
+
+        // 1. w1 sends `fleet/permission_request`; test reads event, checks authority, resolves allow, checks replay.
+        let perm_req = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "fleet/permission_request",
+            "params": {
+                "task_id": task_id,
+                "title": "Run shell command",
+                "kind": "execute",
+                "summary": "ls -la",
+                "timeout_secs": 30
+            }
+        });
+        let mut s = serde_json::to_string(&perm_req).unwrap();
+        s.push('\n');
+        cli_w1.write_all(s.as_bytes()).await.unwrap();
+        cli_w1.flush().await.unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), task_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev["type"], "permission_request");
+        assert_eq!(ev["title"], "Run shell command");
+        assert_eq!(ev["tool_kind"], "execute");
+        assert_eq!(ev["summary"], "ls -la");
+        assert_eq!(ev["timeout_secs"], 30);
+        let ap_id = ev["approval_id"].as_str().unwrap().to_string();
+        assert!(ap_id.starts_with("ap-"));
+        assert_eq!(state.approval_worker(&ap_id).as_deref(), Some("w-ap-1"));
+        assert_eq!(state.list_approvals().len(), 1);
+
+        // (a) Ctl(99) denied without removing entry.
+        let err = state
+            .resolve_approval(
+                &ap_id,
+                true,
+                ApprovalAuthority::Ctl(99),
+                AuditActor::new("ctl"),
+            )
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert_eq!(state.list_approvals().len(), 1);
+
+        // (b) AdminOperator resolves allow -> Ok(true) and w1 receives {"decision":"allow"}.
+        let ok = state
+            .resolve_approval(
+                &ap_id,
+                true,
+                ApprovalAuthority::AdminOperator,
+                AuditActor::new("admin_web").token("tk_1", "op-alice"),
+            )
+            .unwrap();
+        assert!(ok);
+
+        let w1_resp_line = loop {
+            let line = tokio::time::timeout(Duration::from_secs(3), lines1.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(101)) {
+                break v;
+            }
+        };
+        assert_eq!(w1_resp_line["result"]["decision"], "allow");
+        assert_eq!(w1_resp_line["result"]["approval_id"], ap_id);
+
+        let resolved_ev = tokio::time::timeout(Duration::from_secs(3), task_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_ev["type"], "permission_resolved");
+        assert_eq!(resolved_ev["approval_id"], ap_id);
+        assert_eq!(resolved_ev["decision"], "allow");
+        assert_eq!(resolved_ev["by"], "op-alice");
+
+        // (c) Replay of same approval_id -> Ok(false).
+        assert!(
+            !state
+                .resolve_approval(
+                    &ap_id,
+                    true,
+                    ApprovalAuthority::AdminFull,
+                    AuditActor::new("admin_web"),
+                )
+                .unwrap()
+        );
+
+        // 2. Request for unknown task and for task belonging to another worker -> deny "unknown task".
+        for (req_id, tid, w) in [
+            (201, "t-nonexistent", &mut cli_w1),
+            (202, task_id.as_str(), &mut cli_w2),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "fleet/permission_request",
+                "params": {
+                    "task_id": tid,
+                    "title": "Read file",
+                    "summary": "secret"
+                }
+            });
+            let mut out = serde_json::to_string(&msg).unwrap();
+            out.push('\n');
+            w.write_all(out.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+        }
+
+        let r201: Value = loop {
+            let line = lines1.next_line().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(201)) {
+                break v;
+            }
+        };
+        assert_eq!(r201["result"]["decision"], "deny");
+        assert_eq!(r201["result"]["reason"], "unknown task");
+
+        let r202: Value = loop {
+            let line = lines2.next_line().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(202)) {
+                break v;
+            }
+        };
+        assert_eq!(r202["result"]["decision"], "deny");
+        assert_eq!(r202["result"]["reason"], "unknown task");
+
+        // 3. Queue full: 4 pending requests succeed in queuing, 5th returns "approval queue full".
+        for i in 1..=APPROVAL_MAX_PENDING_PER_TASK {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 300 + i,
+                "method": "fleet/permission_request",
+                "params": {
+                    "task_id": task_id,
+                    "title": format!("Queued {i}"),
+                    "summary": "payload"
+                }
+            });
+            let mut out = serde_json::to_string(&msg).unwrap();
+            out.push('\n');
+            cli_w1.write_all(out.as_bytes()).await.unwrap();
+        }
+        cli_w1.flush().await.unwrap();
+
+        for _ in 0..APPROVAL_MAX_PENDING_PER_TASK {
+            let ev = tokio::time::timeout(Duration::from_secs(3), task_events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ev["type"], "permission_request");
+        }
+        assert_eq!(state.list_approvals().len(), APPROVAL_MAX_PENDING_PER_TASK);
+
+        let msg_5th = json!({
+            "jsonrpc": "2.0",
+            "id": 399,
+            "method": "fleet/permission_request",
+            "params": {
+                "task_id": task_id,
+                "title": "Overflow",
+                "summary": "payload"
+            }
+        });
+        let mut out = serde_json::to_string(&msg_5th).unwrap();
+        out.push('\n');
+        cli_w1.write_all(out.as_bytes()).await.unwrap();
+        cli_w1.flush().await.unwrap();
+
+        let r399: Value = loop {
+            let line = tokio::time::timeout(Duration::from_secs(3), lines1.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(399)) {
+                break v;
+            }
+        };
+        assert_eq!(r399["result"]["decision"], "deny");
+        assert_eq!(r399["result"]["reason"], "approval queue full");
+
+        // Ensure summary was never logged to the audit log.
+        let req_audits = state.audit.recent(&AuditQuery {
+            action_prefix: Some("fleet.approval.request".into()),
+            ..Default::default()
+        });
+        assert!(!req_audits.is_empty());
+        for rec in &req_audits {
+            assert!(rec.detail.get("summary").is_none());
+        }
+
+        // 4. Task finished -> pending requests return deny "task finished".
+        drop(task);
+        let mut finished_ids = std::collections::HashSet::new();
+        while finished_ids.len() < APPROVAL_MAX_PENDING_PER_TASK {
+            let line = tokio::time::timeout(Duration::from_secs(3), lines1.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if let Some(id) = v.get("id").and_then(Value::as_u64)
+                && (301..=304).contains(&(id as usize))
+            {
+                assert_eq!(v["result"]["decision"], "deny");
+                assert_eq!(v["result"]["reason"], "task finished");
+                finished_ids.insert(id);
+            }
+        }
+        assert!(state.list_approvals().is_empty());
+
+        drop(cli_w1);
+        drop(lines1);
+        drop(cli_w2);
+        drop(lines2);
+        wh1.await.unwrap().unwrap();
+        wh2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_approval_clamps_timeout_to_min_and_times_out() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let (rpc, _req_rx, _notif_rx) = {
+            let (a, b) = duplex(4096);
+            let (ar, aw) = tokio::io::split(a);
+            let (_br, _bw) = tokio::io::split(b);
+            RpcClient::spawn_with_limit(ar, aw, 64 * 1024)
+        };
+        let mut hello = test_worker_hello("w-to", "n-to", None);
+        hello.caps.remote_approval = true;
+        let worker = Arc::new(WorkerHandle {
+            info: WorkerInfo::from_hello(&hello, "127.0.0.1:50511"),
+            nonce: hello.nonce,
+            conn_id: 42,
+            token_id: "tk_w".to_string(),
+            token_name: "w".to_string(),
+            rpc,
+            inflight: Arc::new(Semaphore::new(1)),
+            active_tasks: AtomicUsize::new(0),
+            missed_pings: AtomicU32::new(0),
+            rtt_ms: AtomicU32::new(RTT_UNSET),
+            connected_at: Instant::now(),
+            kill: watch::channel(false).0,
+            tags: std::sync::RwLock::new(vec![]),
+            draining: AtomicBool::new(false),
+            disc_reason: std::sync::Mutex::new(None),
+            health: std::sync::Mutex::new(None),
+        });
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        let (done_tx, _done_rx) = oneshot::channel();
+        state.tasks.lock().unwrap().insert(
+            "t-to".to_string(),
+            TaskEntry {
+                worker_id: "w-to".to_string(),
+                worker_conn_id: 42,
+                token_id: "tk_w".to_string(),
+                token_name: "w".to_string(),
+                ticket: "tick".to_string(),
+                owner: TaskOwner::Admin(1),
+                first_slot: None,
+                acp_count: 0,
+                acp_kills: vec![],
+                events: events_tx,
+                done: Some(done_tx),
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+        );
+
+        let st = Arc::clone(&state);
+        let wk = Arc::clone(&worker);
+        let fut = tokio::spawn(async move {
+            st.handle_permission_request(
+                &wk,
+                json!({
+                    "task_id": "t-to",
+                    "title": "Slow op",
+                    "summary": "details",
+                    "timeout_secs": 1
+                }),
+            )
+            .await
+        });
+
+        let req_ev = events_rx.recv().await.unwrap();
+        assert_eq!(req_ev["type"], "permission_request");
+        assert_eq!(req_ev["timeout_secs"], APPROVAL_MIN_TIMEOUT_SECS);
+
+        let resp = fut.await.unwrap();
+        assert_eq!(resp["decision"], "deny");
+        assert_eq!(resp["reason"], "timeout");
+        assert!(state.list_approvals().is_empty());
+
+        let res_ev = events_rx.recv().await.unwrap();
+        assert_eq!(res_ev["type"], "permission_resolved");
+        assert_eq!(res_ev["decision"], "deny");
+        assert_eq!(res_ev["reason"], "timeout");
+        assert!(res_ev["by"].is_null());
     }
 }

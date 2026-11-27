@@ -14,6 +14,7 @@ const props = defineProps<{
   requiredLevel?: AdminLevel;
   resolved?: boolean;
   allowed?: boolean;
+  note?: string;
 }>();
 
 const emit = defineEmits<{
@@ -79,5 +80,7 @@ function decide(allow: boolean): void {
       </button>
       <span class="mono text-xs text-muted">req: {{ reqId }}</span>
     </div>
+
+    <div v-if="note" class="text-xs text-muted">{{ note }}</div>
   </div>
 </template>

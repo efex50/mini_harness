@@ -497,6 +497,26 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
     }
   }
 
+  function markApprovalResolved(reqId: string, allowed: boolean, note?: string): void {
+    let changed = false;
+    for (const entry of entries.value) {
+      if (entry.kind !== 'prompt') continue;
+      for (const part of entry.assistantMessage.parts) {
+        if (part.kind === 'approval_request' && part.req_id === reqId) {
+          part.resolved = true;
+          part.allowed = allowed;
+          if (note !== undefined) {
+            part.note = note;
+          }
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      revision.value += 1;
+    }
+  }
+
   return {
     workerId,
     sseConnected,
@@ -515,5 +535,6 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
     runExec,
     sendPrompt,
     cancel,
+    markApprovalResolved,
   };
 });

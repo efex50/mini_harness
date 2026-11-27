@@ -256,6 +256,7 @@ async fn connect_worker_with_caps(
             exec_stream: false,
             shell_pty,
             introspect,
+            remote_approval: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();

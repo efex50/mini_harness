@@ -579,6 +579,10 @@ enum Commands {
         #[arg(long, default_value_t = 1800)]
         max_task_secs: u64,
 
+        /// In --permission ask mode, how long a forwarded permission request waits for an operator decision before it is denied
+        #[arg(long = "approval-timeout-secs", default_value_t = 120)]
+        approval_timeout_secs: u64,
+
         #[arg(long = "no-history", default_value_t = false)]
         no_history: bool,
     },
@@ -1067,6 +1071,7 @@ async fn real_main() -> anyhow::Result<()> {
             max_tasks,
             max_inflight,
             max_task_secs,
+            approval_timeout_secs,
             no_history,
         }) => {
             let raw_server = server_pos.or(server_flag).ok_or_else(|| {
@@ -1096,6 +1101,7 @@ async fn real_main() -> anyhow::Result<()> {
                 max_tasks,
                 max_inflight,
                 max_task_secs,
+                approval_timeout_secs,
                 persist_history: !no_history,
                 allow_remote_control,
                 allow_remote_shell,

@@ -1,4 +1,6 @@
 import type {
+  ApprovalResolveResponse,
+  ApprovalsResponse,
   AuditQueryParams,
   AuditResponse,
   BulkCancelResponse,
@@ -315,6 +317,17 @@ export async function approveWorker(id: string): Promise<WorkerApproveResponse> 
 
 export async function rejectWorker(id: string): Promise<WorkerRejectResponse> {
   return apiPost<WorkerRejectResponse>(`/api/workers/${encodeURIComponent(id)}/reject`, {});
+}
+
+export async function fetchApprovals(): Promise<ApprovalsResponse> {
+  return apiGet<ApprovalsResponse>('/api/approvals');
+}
+
+export async function resolveApproval(
+  id: string,
+  allow: boolean
+): Promise<ApprovalResolveResponse> {
+  return apiPost<ApprovalResolveResponse>(`/api/approvals/${encodeURIComponent(id)}`, { allow });
 }
 
 export async function requestWorkerShellTicket(

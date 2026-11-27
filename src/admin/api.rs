@@ -43,9 +43,10 @@ use crate::admin::workers::{
 use crate::config::BackendPreset;
 use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
-use crate::fleet::proto::{ControlAction, random_hex_secure, validate_worker_id};
+use crate::fleet::proto::{ControlAction, ERR_DENIED, random_hex_secure, validate_worker_id};
 use crate::fleet::registry::ConnEvent;
 use crate::fleet::runbooks::{RunbookError, RunbookInput};
+use crate::fleet::server::ApprovalAuthority;
 use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
@@ -574,6 +575,16 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
             (rec.workers.iter().any(|w| worker_outside(w)) || selector_outside(&rec.selector))
                 .then_some("target worker allows access outside its workspace")
         }
+        ["approvals", id] => {
+            let allow = body.get("allow").and_then(Value::as_bool).unwrap_or(false);
+            if !allow {
+                return None;
+            }
+            fleet
+                .approval_worker(id)
+                .is_some_and(|w| worker_outside(&w))
+                .then_some("worker allows access outside its workspace")
+        }
         _ => None,
     }
 }
@@ -640,6 +651,9 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         }
         ["exec"] if method == "POST" => ("bulk.exec".to_string(), None),
         ["exec", id, "cancel"] => ("bulk.cancel".to_string(), Some((*id).to_string())),
+        ["approvals", id] if method == "POST" => {
+            ("approval.resolve".to_string(), Some((*id).to_string()))
+        }
         ["agent", op] => (format!("admin_agent.{op}"), None),
         ["logout"] => ("admin.logout".to_string(), None),
         ["reauth"] => ("admin.reauth".to_string(), None),
@@ -1646,6 +1660,41 @@ async fn dispatch_authenticated(
                     403,
                     &format!("insufficient role: this approval requires {required}"),
                 ),
+            }
+        }
+        ("GET", "/api/approvals") => HttpResponse::json(
+            200,
+            &json!({ "approvals": app.core.fleet.list_approvals() }),
+        ),
+        ("POST", p) if p.starts_with("/api/approvals/") => {
+            let Some(id) = p
+                .strip_prefix("/api/approvals/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            #[derive(Deserialize)]
+            struct ApprovalDecisionBody {
+                allow: bool,
+            }
+            let body: ApprovalDecisionBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            let authority = if identity.principal.level >= AdminLevel::Admin {
+                ApprovalAuthority::AdminFull
+            } else {
+                ApprovalAuthority::AdminOperator
+            };
+            match app
+                .core
+                .fleet
+                .resolve_approval(id, body.allow, authority, actor.clone())
+            {
+                Ok(true) => HttpResponse::json(200, &json!({ "resolved": true })),
+                Ok(false) => HttpResponse::error_json(404, "approval not found"),
+                Err((code, msg)) if code == ERR_DENIED => HttpResponse::error_json(403, &msg),
+                Err((_, msg)) => HttpResponse::error_json(400, &msg),
             }
         }
         _ => HttpResponse::error_json(404, "not found"),
@@ -3168,6 +3217,10 @@ mod audit_helper_tests {
         assert_eq!(
             admin_audit_action("POST", "/api/exec/b-1/cancel"),
             ("bulk.cancel".to_string(), Some("b-1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/approvals/ap-1"),
+            ("approval.resolve".to_string(), Some("ap-1".to_string()))
         );
         assert_eq!(
             admin_audit_action("POST", "/api/other/x").0,

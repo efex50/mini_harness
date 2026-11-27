@@ -10,17 +10,19 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 
 use crate::acp::AcpSession;
-use crate::acp::callbacks::{CallbackHandler, HarnessEvent};
-use crate::acp::types::SessionModels;
+use crate::acp::callbacks::{CallbackHandler, HarnessEvent, PendingPermission, PermissionDecision};
+use crate::acp::types::{PermissionOption, SessionModels};
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
 use crate::fleet::health::{self, WorkerHealth};
 use crate::fleet::proto::{
-    CancelTaskParams, ControlAction, ControlParams, ERR_DENIED, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES,
-    EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams, FLEET_PROTO_VERSION, FleetTicket,
-    LogLine, RunTaskParams, ShellCloseParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome,
-    WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_encode,
-    backoff_delay, event_to_json, random_hex, read_line_capped, validate_worker_id,
+    APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
+    APPROVAL_TITLE_MAX_CHARS, CancelTaskParams, ControlAction, ControlParams, ERR_DENIED,
+    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
+    EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
+    FLEET_PROTO_VERSION, FleetTicket, LogLine, PermissionRequestParams, RunTaskParams,
+    ShellCloseParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello,
+    WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_encode, backoff_delay, event_to_json,
+    random_hex, read_line_capped, validate_worker_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::proto::{
@@ -48,6 +50,7 @@ pub struct WorkerConfig {
     pub max_tasks: usize,
     pub max_inflight: usize,
     pub max_task_secs: u64,
+    pub approval_timeout_secs: u64,
     pub persist_history: bool,
     /// Accept `worker/control` (drain/undrain/shutdown/restart) from the fleet server.
     pub allow_remote_control: bool,
@@ -1632,6 +1635,11 @@ async fn execute_fleet_task(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let pump_rpc = rt.rpc.clone();
     let pump_task_id = params.task_id.clone();
+    let pump_log = rt.log.clone();
+    let approval_timeout_secs = rt
+        .cfg
+        .approval_timeout_secs
+        .clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
     let show_thoughts = params.show_thoughts;
     let pump_task = tokio::spawn(async move {
         let mut seq: u64 = 0;
@@ -1639,18 +1647,37 @@ async fn execute_fleet_task(
             if matches!(ev, HarnessEvent::ThoughtChunk(_)) && !show_thoughts {
                 continue;
             }
-            if let Some(ev_json) = event_to_json(&ev) {
-                seq += 1;
-                let _ = pump_rpc
-                    .notify(
-                        "fleet/event",
-                        json!({
-                            "task_id": pump_task_id,
-                            "seq": seq,
-                            "event": ev_json,
-                        }),
-                    )
-                    .await;
+            match ev {
+                HarnessEvent::PermissionPrompt(pending) => {
+                    let rpc = pump_rpc.clone();
+                    let task_id = pump_task_id.clone();
+                    let log = pump_log.clone();
+                    tokio::spawn(async move {
+                        handle_remote_permission_prompt(
+                            rpc,
+                            log,
+                            task_id,
+                            pending,
+                            approval_timeout_secs,
+                        )
+                        .await;
+                    });
+                }
+                other => {
+                    if let Some(ev_json) = event_to_json(&other) {
+                        seq += 1;
+                        let _ = pump_rpc
+                            .notify(
+                                "fleet/event",
+                                json!({
+                                    "task_id": pump_task_id,
+                                    "seq": seq,
+                                    "event": ev_json,
+                                }),
+                            )
+                            .await;
+                    }
+                }
             }
         }
     });
@@ -1667,13 +1694,14 @@ async fn execute_fleet_task(
         advisor: advisor.clone(),
     };
 
+    let interactive = rt.cfg.permission == PermissionMode::Ask;
     let connect_fut = AcpSession::connect_remote_target(
         &target,
         Some(backend),
         &hcfg,
         rt.guard.clone(),
         ev_tx,
-        false,
+        interactive,
         0,
     );
     tokio::pin!(connect_fut);
@@ -1737,6 +1765,74 @@ async fn execute_fleet_task(
     session.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_millis(250), pump_task).await;
     result
+}
+
+/// Maps a server `allow`/`deny` decision to a worker-local `PermissionDecision`.
+///
+/// Always selects from the worker's own `options` (never trusting server-supplied option IDs)
+/// and never produces `AllowAlways` for remote approvals.
+fn select_remote_permission_decision(
+    allow: bool,
+    options: &[PermissionOption],
+) -> PermissionDecision {
+    if !allow {
+        return PermissionDecision::Reject;
+    }
+    if let Some(opt) = options.iter().find(|o| o.kind == "allow_once").or_else(|| {
+        options
+            .iter()
+            .find(|o| o.kind.starts_with("allow") && o.kind != "allow_always")
+    }) {
+        PermissionDecision::SelectOption(opt.option_id.clone())
+    } else {
+        PermissionDecision::Reject
+    }
+}
+
+async fn handle_remote_permission_prompt(
+    rpc: RpcClient,
+    log: WorkerLog,
+    task_id: String,
+    pending: PendingPermission,
+    timeout_secs: u64,
+) {
+    let title = truncate_chars(&pending.title, APPROVAL_TITLE_MAX_CHARS);
+    let summary = truncate_chars(&pending.summary, APPROVAL_SUMMARY_MAX_CHARS);
+    let req_params = PermissionRequestParams {
+        task_id: task_id.clone(),
+        title: title.clone(),
+        kind: pending.kind.clone(),
+        summary,
+        timeout_secs: Some(timeout_secs),
+    };
+    let allow = match serde_json::to_value(&req_params) {
+        Ok(payload) => {
+            let rpc_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
+            let res = tokio::time::timeout(
+                rpc_timeout,
+                rpc.request("fleet/permission_request", payload),
+            )
+            .await;
+            matches!(
+                res,
+                Ok(Ok(ref val)) if val.get("decision").and_then(Value::as_str) == Some("allow")
+            )
+        }
+        Err(_) => false,
+    };
+    let decision = select_remote_permission_decision(allow, &pending.options);
+    let decision_label = match &decision {
+        PermissionDecision::SelectOption(_) => "allow",
+        PermissionDecision::AllowAlways(_) | PermissionDecision::Reject => "deny",
+    };
+    wlog!(
+        log,
+        "permission_request task={} title={} decision={}",
+        task_id,
+        title,
+        decision_label
+    );
+    let _ = pending.reply.send(decision);
 }
 
 enum ConnectionExit {
@@ -1867,6 +1963,7 @@ async fn run_worker_connection(
             exec_stream: true,
             shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
             introspect: true,
+            remote_approval: cfg.permission == PermissionMode::Ask && cfg.allow_prompt,
         },
     };
     let mut hello_line = serde_json::to_string(&hello)?;
@@ -2018,6 +2115,7 @@ mod tests {
             max_tasks: 2,
             max_inflight: 4,
             max_task_secs: 60,
+            approval_timeout_secs: crate::fleet::proto::APPROVAL_DEFAULT_TIMEOUT_SECS,
             persist_history: false,
             allow_remote_control: false,
             allow_remote_shell: false,
@@ -2937,5 +3035,53 @@ mod tests {
         let after = peer.request("worker/processes", json!({})).await.unwrap();
         assert_eq!(after["processes"].as_array().unwrap().len(), 0);
         task.abort();
+    }
+
+    #[test]
+    fn select_remote_permission_decision_prefers_allow_once_and_never_allow_always() {
+        let opt = |id: &str, kind: &str| PermissionOption {
+            option_id: id.to_string(),
+            name: id.to_string(),
+            kind: kind.to_string(),
+        };
+
+        // allow -> allow_once preferred even if allow_always or another allow* comes first.
+        let opts = vec![
+            opt("opt-always", "allow_always"),
+            opt("opt-session", "allow_session"),
+            opt("opt-once", "allow_once"),
+            opt("opt-reject", "reject_once"),
+        ];
+        match select_remote_permission_decision(true, &opts) {
+            PermissionDecision::SelectOption(id) => assert_eq!(id, "opt-once"),
+            other => panic!("expected SelectOption(opt-once), got {other:?}"),
+        }
+
+        // allow -> fallback to first allow* that is not allow_always.
+        let no_once = vec![
+            opt("opt-always", "allow_always"),
+            opt("opt-session", "allow_session"),
+            opt("opt-reject", "reject_once"),
+        ];
+        match select_remote_permission_decision(true, &no_once) {
+            PermissionDecision::SelectOption(id) => assert_eq!(id, "opt-session"),
+            other => panic!("expected SelectOption(opt-session), got {other:?}"),
+        }
+
+        // allow with only allow_always (and reject) -> Reject (never AllowAlways).
+        let only_always = vec![
+            opt("opt-always", "allow_always"),
+            opt("opt-reject", "reject_once"),
+        ];
+        assert!(matches!(
+            select_remote_permission_decision(true, &only_always),
+            PermissionDecision::Reject
+        ));
+
+        // deny -> Reject even when allow_once is available.
+        assert!(matches!(
+            select_remote_permission_decision(false, &opts),
+            PermissionDecision::Reject
+        ));
     }
 }
