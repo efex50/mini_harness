@@ -11,6 +11,27 @@ Son TODO güncellemesinden beri tamamlanan, ancak TODO maddesi olmayan işler:
 
 ---
 
+## Kullanılabilirlik & Pratik Güvenlik (2026-11-27) — ÖNCELİKLİ
+
+Kullanıcı geri bildirimi: güvenlik katmanları projeyi kullanılmaz hale getirdi (çok bayrak, her şey varsayılan kapalı, sessiz `denied`/`unauthorized`, ayarlar sadece CLI'dan). Hedef: makul temel güvenlik + otomasyon/yardımcılar + web panelinden ayar yönetimi. G5–G15 bu maddelerden sonra, bu çerçeveye uydurularak yapılmalı.
+
+### Değişmeyecek temel (taban güvenlik)
+Sırlar hash'li ve log'a yazılmaz; admin paneli varsayılan loopback; loopback dışı dinlemede TLS; agent sınırsız token açamaz (G13/G16 kuralı); audit log açık. Geri kalan her şey profile/ayara bağlı ve varsayılanı kullanışlı olmalı.
+
+- [ ] **U1 — Güvenlik profilleri.** `serve --profile dev|lan|internet` (settings'ten de seçilebilir): tek seçimle tutarlı varsayılanlar. `dev`: loopback, legacy token açık, worker onayı ve step-up kapalı. `lan`: aktivasyon token'ı, onay opsiyonel. `internet`: TLS zorunlu, legacy kapalı, onay açık, rate limit açık. Açılışta tek satırlık "etkin güvenlik ayarları" özeti.
+- [ ] **U2 — Web panelinden sunucu ayarları.** Ayarlar sayfası: `require_worker_approval`, `disable_legacy_worker_token`, `admin_agent_autoapprove`, `max_acp`, step-up süresi, shell kaydı, audit saklama, token varsayılan TTL'leri vb. Çalışırken değişir, `settings.json`'a yazılır; restart isteyenler işaretli. Sadece güvenliği *düşüren* değişiklikler step-up + audit ister.
+- [ ] **U3 — Worker ayarlarını panelden yönetme.** Worker `--managed` ile başlarsa izin modu (`ask/auto-read/auto-all`), `allow-remote-shell/upload/control`, `max-tasks`, tag'ler panelden değiştirilebilir ve worker'da kalıcı olur (yeniden başlatma gerekmeden). Worker'ın yerel üst sınırı (ör. `--max-permission auto-all`) aşılamaz; G14 politika dosyası gelince o tavan olur.
+- [ ] **U4 — Tek komutla worker kurulumu.** `mini_harness worker install --server X --activation-token Y [--full]`: binary'yi `/usr/local/bin`'e koyar, systemd unit yazar (`Restart=always`, exit 75), kimlik dosyasını `/var/lib/mini_harness/`'e alır, ilk bağlantıdan sonra token'ı siler. Panelde "Worker ekle" → hazır kopyala-yapıştır komut (profil seçimli: kısıtlı / tam yetki VM). `worker uninstall` da olsun.
+- [ ] **U5 — `serve init` sihirbazı + config dosyası.** `mini_harness serve init`: admin/ctl token üretir (0600 dosya), istenirse TLS sertifikası üretir, `serve.toml` yazar; sonra `mini_harness serve` argümansız çalışır. Uzun CLI bayrak listeleri yerine config dosyası (CLI bayrakları override eder).
+- [ ] **U6 — `fleet login` / profil.** `mini_harness fleet login --server X` token'ı ve sunucuyu yerel config'e (0600) kaydeder; sonra `fleet list/exec` env değişkeni olmadan çalışır. Birden çok sunucu için isimli profiller.
+- [ ] **U7 — Yol gösterici hata mesajları.** Worker sadece kodu basıyor (`authentication failed (unauthorized)`); sunucu mesajını ve çözümü de göster: ör. "worker id Ed25519 kimliğine bağlı → `--identity-file` kullan", "exec `ask` modunda reddedildi → panelden onayla veya `--permission auto-all`", "token tükendi → panelden yeni aktivasyon token'ı". Panelde de aynı açıklamalar.
+- [ ] **U8 — `ask` modunda exec onayı panele düşsün.** Şu an `fleet exec` / panel exec `ask` modunda anında `denied` (`worker.rs` "non-interactive mode"). F18 onay kuyruğuna yönlendir: panelde onayla/reddet, zaman aşımında reddet.
+- [ ] **U9 — Step-up/onay sürtünmesini azalt.** Step-up süresi ayarlanabilir ("bu oturum boyunca hatırla"), tek kullanıcılı `dev` profilinde kapalı. Aynı işlem tekrarında tekrar sormasın.
+- [ ] **U10 — Panelden token/worker yardımcıları.** Hazır şablonlar: "salt-okunur ctl", "tam ctl (süreli)", "CI token'ı (exec, tag:ci)"; tek tıkla oluştur + kopyala. Süresi yaklaşan token'lar için uyarı ve tek tıkla yenile.
+- [ ] **U11 — PROXY protocol desteği (playit vb. tüneller).** Fleet ve admin dinleyicilerinde PROXY v1/v2 başlığı → gerçek istemci IP'si `peer` olur (giriş kilidi, shell ticket IP bağı, audit). Yalnızca `--proxy-protocol-from <cidr>` listesindeki kaynaklardan kabul; listedeki kaynaktan başlıksız ya da liste dışından başlıklı bağlantı reddedilir. Başlık için kısa zaman aşımı + boyut sınırı. v1/v2/sahte/eksik/bozuk başlık testleri.
+
+---
+
 ## TUI & REPL: `/model` ve `/reason` Birleştirme / Kaldırma
 
 - TUI ve REPL tarafında `/model` ve `/reason` komutları birleştirilecek **veya** TUI'deki `Ctrl+P` model + reasoning seçicisi (sağ/sol yön tuşlarıyla reasoning seçimi) tek standart akış haline getirilip `/model` ve `/reason` komutları kaldırılacak.
