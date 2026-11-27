@@ -15,7 +15,8 @@ use mini_harness::admin::{
 use mini_harness::config::BackendPreset;
 use mini_harness::fleet::AdminCore;
 use mini_harness::fleet::proto::{
-    CtlHello, FLEET_PROTO_VERSION, FleetServerConfig, Welcome, WorkerCaps, WorkerHello,
+    CtlHello, FLEET_PROTO_VERSION, FleetServerConfig, Welcome, WorkerCaps, WorkerHello, b64_encode,
+    digest_hex,
 };
 use mini_harness::fleet::server::FleetState;
 use mini_harness::remote::{ServerConfig, serve_with_listener};
@@ -257,6 +258,8 @@ async fn connect_worker_with_shell_reattach(
             introspect: false,
             remote_approval: false,
             sessions: false,
+            files: false,
+            upload: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();
@@ -310,6 +313,8 @@ async fn connect_worker_with_caps(
             introspect,
             remote_approval: false,
             sessions: false,
+            files: false,
+            upload: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();
@@ -4759,6 +4764,8 @@ async fn worker_sessions_http_endpoints_step_up_and_audit() {
             introspect: false,
             remote_approval: false,
             sessions: true,
+            files: false,
+            upload: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();
@@ -4996,6 +5003,350 @@ async fn worker_sessions_http_endpoints_step_up_and_audit() {
         recs.iter()
             .any(|r| r["action"] == "session.terminate" && r["detail"]["session_id"] == "sess:abc")
     );
+
+    worker_task.abort();
+    drop(rpc);
+    drop(h);
+}
+
+#[tokio::test]
+async fn worker_files_http_endpoints_rbac_step_up_and_audit() {
+    let h = spawn_harness_with(Some(Duration::ZERO)).await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+
+    // Create an operator token and a worker token.
+    let op_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+    )
+    .await;
+    assert_eq!(op_resp.status, 201);
+    let operator = format!("Bearer {}", op_resp.json()["secret"].as_str().unwrap());
+
+    let tok_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "name": "file-worker", "role": "worker" }).to_string()),
+    )
+    .await;
+    assert_eq!(tok_resp.status, 201);
+    let w_secret = tok_resp.json()["secret"].as_str().unwrap().to_string();
+
+    // Connect worker with files=true and upload=true.
+    let stream = TcpStream::connect(h.fleet_addr).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let hello = WorkerHello {
+        msg_type: "worker_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token: Some(w_secret),
+        id: "w-files-e2e".to_string(),
+        nonce: "n-files-e2e".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        hostname: "h".to_string(),
+        cwd: "/tmp".to_string(),
+        tags: vec![],
+        permission: "auto-read".to_string(),
+        allow_outside_workspace: false,
+        caps: WorkerCaps {
+            tools: vec!["ls".to_string(), "read".to_string(), "edit".to_string()],
+            prompt: true,
+            max_tasks: 2,
+            max_inflight: 4,
+            control: false,
+            exec_stream: false,
+            shell_pty: false,
+            shell_reattach: false,
+            introspect: false,
+            remote_approval: false,
+            sessions: false,
+            files: true,
+            upload: true,
+        },
+    };
+    let mut line = serde_json::to_string(&hello).unwrap();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    let mut reader = BufReader::new(r);
+    let mut welcome_line = String::new();
+    reader.read_line(&mut welcome_line).await.unwrap();
+    let welcome: Welcome = serde_json::from_str(welcome_line.trim()).unwrap();
+    assert!(welcome.ok);
+
+    let (rpc, mut req_rx, _notif_rx) =
+        mini_harness::rpc::RpcClient::spawn_with_limit(reader, w, 4 * 1024 * 1024);
+    let download_payload = b"downloaded-file-bytes".to_vec();
+    let download_sha = digest_hex(&ring::digest::digest(
+        &ring::digest::SHA256,
+        &download_payload,
+    ));
+    let dl_bytes_clone = download_payload.clone();
+    let dl_sha_clone = download_sha.clone();
+    let worker_task = tokio::spawn(async move {
+        while let Some(req) = req_rx.recv().await {
+            match req.method.as_str() {
+                "files/list" => {
+                    let p = req.params["path"].as_str().unwrap_or("");
+                    let _ = req
+                        .responder
+                        .ok(json!({
+                            "path": p,
+                            "entries": [{ "name": "hello\"bad.txt", "kind": "file", "size": 21, "mtime_secs": 100 }],
+                            "truncated": false
+                        }))
+                        .await;
+                }
+                "files/stat" => {
+                    let _ = req
+                        .responder
+                        .ok(json!({
+                            "path": "sub/hello\"bad.txt",
+                            "kind": "file",
+                            "size": dl_bytes_clone.len(),
+                            "mtime_secs": 100,
+                            "sha256": dl_sha_clone,
+                        }))
+                        .await;
+                }
+                "files/read" => {
+                    let _ = req
+                        .responder
+                        .ok(json!({
+                            "b64": b64_encode(&dl_bytes_clone),
+                            "offset": 0,
+                            "len": dl_bytes_clone.len(),
+                            "eof": true,
+                            "size": dl_bytes_clone.len(),
+                        }))
+                        .await;
+                }
+                "files/write" => {
+                    let final_chunk = req.params["final_chunk"].as_bool().unwrap_or(false);
+                    if final_chunk {
+                        let _ = req
+                            .responder
+                            .ok(json!({
+                                "path": req.params["path"],
+                                "size": req.params["total_size"],
+                                "sha256": req.params["sha256"],
+                            }))
+                            .await;
+                    } else {
+                        let _ = req.responder.ok(json!({ "ok": true, "offset": 4 })).await;
+                    }
+                }
+                _ => {
+                    let _ = req.responder.ok(json!({})).await;
+                }
+            }
+        }
+    });
+
+    // Inventory exposes files=true, upload=true.
+    let inv = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let w_view = inv.json()["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "w-files-e2e")
+        .unwrap()
+        .clone();
+    assert_eq!(w_view["files"], true);
+    assert_eq!(w_view["upload"], true);
+
+    // Operator can list & download.
+    let list = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-files-e2e/files?path=sub%2Fdir",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(list.status, 200);
+    assert_eq!(list.json()["path"], "sub/dir");
+
+    let dl = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-files-e2e/files/download?path=sub%2Fhello%22bad.txt",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(dl.status, 200);
+    assert_eq!(dl.body.as_bytes(), download_payload.as_slice());
+    assert_eq!(dl.header("x-content-sha256"), Some(download_sha.as_str()));
+    assert_eq!(dl.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        dl.header("content-disposition"),
+        Some("attachment; filename=\"hellobad.txt\"")
+    );
+
+    // Operator is denied upload (RBAC 403).
+    let op_up = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-files-e2e/files/upload",
+        &[
+            ("Authorization", &operator),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({
+                "upload_id": "up1",
+                "path": "a.txt",
+                "offset": 0,
+                "b64": b64_encode(b"hi"),
+                "final_chunk": true,
+                "sha256": "0".repeat(64),
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(op_up.status, 403);
+
+    // Cookie admin requires step-up for upload.
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&json!({ "token": ADMIN_TOKEN }).to_string()),
+    )
+    .await;
+    let csrf = login.json()["csrf"].as_str().unwrap().to_string();
+    let cookie = login
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let origin = format!("http://{}", h.admin_addr);
+    let step_up_blocked = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-files-e2e/files/upload",
+        &[
+            ("Cookie", &cookie),
+            ("X-MH-CSRF", &csrf),
+            ("Origin", &origin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({
+                "upload_id": "up2",
+                "path": "a.txt",
+                "offset": 0,
+                "b64": b64_encode(b"hi"),
+                "final_chunk": true,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(step_up_blocked.status, 403);
+    assert_eq!(step_up_blocked.json()["step_up_required"], true);
+
+    // Bearer admin multi-chunk upload: intermediate chunk NOT audited, final chunk IS audited without b64.
+    let b64_secret = b64_encode(b"CHUNK_SECRET_DATA");
+    let up1 = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-files-e2e/files/upload",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({
+                "upload_id": "up3",
+                "path": "out.txt",
+                "offset": 0,
+                "b64": b64_secret,
+                "final_chunk": false,
+                "total_size": 10,
+                "overwrite": true,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(up1.status, 200);
+
+    let up2 = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-files-e2e/files/upload",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({
+                "upload_id": "up3",
+                "path": "out.txt",
+                "offset": 4,
+                "b64": b64_secret,
+                "final_chunk": true,
+                "sha256": "deadbeef",
+                "total_size": 10,
+                "overwrite": true,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(up2.status, 200);
+
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?limit=50",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let audit_str = serde_json::to_string(&audit.json()).unwrap();
+    assert!(!audit_str.contains(&b64_secret));
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    assert!(recs.iter().any(|r| {
+        r["action"] == "file.download"
+            && r["outcome"] == "ok"
+            && r["target"] == "w-files-e2e"
+            && r["detail"]["size"] == download_payload.len()
+            && r["detail"]["sha256"] == download_sha
+    }));
+    let ok_uploads: Vec<_> = recs
+        .iter()
+        .filter(|r| r["action"] == "file.upload" && r["outcome"] == "ok")
+        .collect();
+    assert_eq!(ok_uploads.len(), 1);
+    assert_eq!(ok_uploads[0]["detail"]["upload_id"], "up3");
+    assert_eq!(ok_uploads[0]["detail"]["size"], 10);
 
     worker_task.abort();
     drop(rpc);

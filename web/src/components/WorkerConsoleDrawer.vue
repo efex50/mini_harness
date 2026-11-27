@@ -20,7 +20,12 @@ const emit = defineEmits<{
 const consoleStore = useWorkerConsoleStore();
 const toasts = useToastsStore();
 
-const activeTab = ref<'exec' | 'prompt'>('exec');
+const activeTab = computed<'exec' | 'prompt'>({
+  get: () => consoleStore.activeTab,
+  set: (tab) => {
+    consoleStore.activeTab = tab;
+  },
+});
 const execCommand = ref('');
 const execCwd = ref('');
 const promptText = ref('');

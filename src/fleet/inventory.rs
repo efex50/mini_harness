@@ -487,6 +487,10 @@ pub struct WorkerInventoryView {
     pub remote_approval: bool,
     #[serde(default)]
     pub sessions: bool,
+    #[serde(default)]
+    pub files: bool,
+    #[serde(default)]
+    pub upload: bool,
     pub permission: Option<String>,
     pub cwd: Option<String>,
     pub token_name: Option<String>,

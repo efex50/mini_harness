@@ -100,6 +100,12 @@ pub struct WorkerCaps {
     /// Worker supports `sessions/list`, `sessions/history`, and `RunTaskParams.resume_session`.
     #[serde(default)]
     pub sessions: bool,
+    /// Worker supports `files/list`, `files/stat`, `files/read`.
+    #[serde(default)]
+    pub files: bool,
+    /// Worker accepts `files/write` (opt-in via `--allow-remote-upload`).
+    #[serde(default)]
+    pub upload: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +407,75 @@ pub const SESSIONS_LIST_MAX: usize = 200;
 pub const SESSION_HISTORY_MAX_BYTES: usize = 256 * 1024;
 pub const SESSION_HISTORY_ENTRY_MAX_CHARS: usize = 4000;
 pub const SESSION_HISTORY_FILE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+pub const FILE_CHUNK_BYTES: usize = 128 * 1024;
+pub const FILE_DOWNLOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+pub const FILE_UPLOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+pub const FILE_LIST_MAX_ENTRIES: usize = 2000;
+pub const FILE_UPLOADS_MAX_CONCURRENT: usize = 4;
+pub const FILE_UPLOAD_IDLE_SECS: u64 = 120;
+
+/// Server -> worker `files/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileListParams {
+    #[serde(default)]
+    pub path: String,
+}
+
+/// Server -> worker `files/stat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStatParams {
+    pub path: String,
+}
+
+/// Server -> worker `files/read`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileReadParams {
+    pub path: String,
+    pub offset: u64,
+    pub len: usize,
+}
+
+/// Server -> worker `files/write`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileWriteParams {
+    pub upload_id: String,
+    pub path: String,
+    pub offset: u64,
+    pub b64: String,
+    #[serde(default)]
+    pub final_chunk: bool,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub total_size: Option<u64>,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Validates a file upload ID (`[A-Za-z0-9_-]{1,64}`).
+pub fn validate_upload_id(id: &str) -> anyhow::Result<()> {
+    if id.is_empty() || id.len() > 64 {
+        bail!("upload_id must be 1..=64 characters");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        bail!("upload_id may only contain [A-Za-z0-9_-]");
+    }
+    Ok(())
+}
+
+/// Encodes a `ring::digest::Digest` as lowercase hexadecimal.
+pub fn digest_hex(digest: &ring::digest::Digest) -> String {
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
 
 /// Worker -> server `fleet/permission_request`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1153,6 +1228,8 @@ mod tests {
                 && !caps.shell_reattach
                 && !caps.introspect
                 && !caps.remote_approval
+                && !caps.files
+                && !caps.upload
         );
     }
 
@@ -1172,6 +1249,21 @@ mod tests {
         assert!(!caps.remote_approval);
         assert!(!caps.shell_reattach);
         assert!(!caps.sessions);
+        assert!(!caps.files);
+        assert!(!caps.upload);
+    }
+
+    #[test]
+    fn validate_upload_id_rules() {
+        assert!(validate_upload_id("up_1-abcXYZ").is_ok());
+        assert!(validate_upload_id("a").is_ok());
+        assert!(validate_upload_id(&"x".repeat(64)).is_ok());
+
+        assert!(validate_upload_id("").is_err());
+        assert!(validate_upload_id(&"x".repeat(65)).is_err());
+        assert!(validate_upload_id("a.b").is_err());
+        assert!(validate_upload_id("a/b").is_err());
+        assert!(validate_upload_id("a b").is_err());
     }
 
     #[test]

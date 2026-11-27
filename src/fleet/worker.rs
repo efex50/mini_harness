@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader as StdBufReader, Read};
+use std::io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,18 +22,19 @@ use crate::fleet::proto::{
     APPROVAL_TITLE_MAX_CHARS, CancelTaskParams, ControlAction, ControlParams, ERR_DENIED,
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
     EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
-    FLEET_PROTO_VERSION, FleetTicket, LogLine, PermissionRequestParams, RunTaskParams,
-    SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES,
-    SESSIONS_LIST_MAX, ShellCloseParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome,
-    WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_encode,
-    backoff_delay, event_to_json, random_hex, read_line_capped, validate_session_id,
-    validate_worker_id,
+    FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS,
+    FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams,
+    FileReadParams, FileStatParams, FileWriteParams, FleetTicket, LogLine, PermissionRequestParams,
+    RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES,
+    SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, ShellCloseParams, ToolCallParams,
+    WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams,
+    WorkerProcess, b64_decode, b64_encode, backoff_delay, digest_hex, event_to_json, random_hex,
+    read_line_capped, validate_session_id, validate_upload_id, validate_worker_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::proto::{
     SHELL_CREDIT_WINDOW, SHELL_INPUT_MAX_BYTES, SHELL_REPLAY_MAX_BYTES, ShellAckParams,
     ShellAttachParams, ShellDetachParams, ShellInputParams, ShellOpenParams, ShellResizeParams,
-    b64_decode,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::pty::PtyProcess;
@@ -64,6 +65,8 @@ pub struct WorkerConfig {
     pub allow_remote_control: bool,
     /// Accept interactive PTY shells (`shell/open`, ...) from the fleet server.
     pub allow_remote_shell: bool,
+    /// Allow the fleet admin to upload files into this worker's workspace (`files/write`).
+    pub allow_remote_upload: bool,
     pub max_shells: usize,
     pub shell_idle_secs: u64,
     pub shell_max_secs: u64,
@@ -317,8 +320,25 @@ struct WorkerRuntime {
     #[cfg(all(unix, feature = "shell-pty"))]
     shells_finished: Arc<Notify>,
     tasks_finished: Arc<Notify>,
+    active_uploads: Arc<Mutex<HashMap<String, UploadSlot>>>,
     /// `Some(code)` once a remote `shutdown`/`restart` asks the daemon to exit with `code`.
     exit_tx: watch::Sender<Option<i32>>,
+}
+
+struct ActiveUpload {
+    target: PathBuf,
+    temp_path: PathBuf,
+    file: std::fs::File,
+    next_offset: u64,
+    bytes: u64,
+    hasher: ring::digest::Context,
+    overwrite: bool,
+    last_activity: Instant,
+}
+
+enum UploadSlot {
+    Busy,
+    Ready(Box<ActiveUpload>),
 }
 
 #[cfg(all(unix, feature = "shell-pty"))]
@@ -464,6 +484,7 @@ impl WorkerRuntime {
             #[cfg(all(unix, feature = "shell-pty"))]
             shells_finished: Arc::new(Notify::new()),
             tasks_finished: Arc::new(Notify::new()),
+            active_uploads: Arc::new(Mutex::new(HashMap::new())),
             exit_tx: watch::channel(None).0,
         })
     }
@@ -517,6 +538,18 @@ impl WorkerRuntime {
             }
             "sessions/history" => {
                 self.handle_sessions_history(req).await;
+            }
+            "files/list" => {
+                self.handle_files_list(req).await;
+            }
+            "files/stat" => {
+                self.handle_files_stat(req).await;
+            }
+            "files/read" => {
+                self.handle_files_read(req).await;
+            }
+            "files/write" => {
+                self.handle_files_write(req).await;
             }
             "harness/tool_call" => {
                 self.handle_tool_call(req).await;
@@ -887,6 +920,308 @@ impl WorkerRuntime {
                     .err(
                         ERR_INVALID_PARAMS,
                         format!("sessions/history task failed: {err}"),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    fn check_tool_allowed(&self, tool: &str) -> Result<(), (i64, String)> {
+        if let Some(ref allowed) = self.cfg.allow_tools
+            && !allowed.iter().any(|a| a == tool)
+        {
+            return Err((
+                ERR_DENIED,
+                format!("tool '{tool}' is disabled on this worker"),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn handle_files_list(&self, req: IncomingRequest) {
+        if let Err((code, msg)) = self.check_tool_allowed("ls") {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+        let params: FileListParams = if req.params.is_null() {
+            FileListParams::default()
+        } else {
+            match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                        .await;
+                    return;
+                }
+            }
+        };
+        let guard = self.guard.clone();
+        let res =
+            tokio::task::spawn_blocking(move || files_list_blocking(&guard, &params.path)).await;
+        match res {
+            Ok(Ok(val)) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err((code, msg))) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("files/list task failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_files_stat(&self, req: IncomingRequest) {
+        if let Err((code, msg)) = self.check_tool_allowed("read") {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+        let params: FileStatParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let guard = self.guard.clone();
+        let res =
+            tokio::task::spawn_blocking(move || files_stat_blocking(&guard, &params.path)).await;
+        match res {
+            Ok(Ok((val, log_info))) => {
+                if let Some((path, size)) = log_info {
+                    wlog!(self, "file stat path={} size={}", path, size);
+                }
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err((code, msg))) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("files/stat task failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_files_read(&self, req: IncomingRequest) {
+        if let Err((code, msg)) = self.check_tool_allowed("read") {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+        let params: FileReadParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let guard = self.guard.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            files_read_blocking(&guard, &params.path, params.offset, params.len)
+        })
+        .await;
+        match res {
+            Ok(Ok(val)) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err((code, msg))) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("files/read task failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_files_write(&self, req: IncomingRequest) {
+        if !self.cfg.allow_remote_upload {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "remote upload is disabled on this worker (start it with --allow-remote-upload)",
+                )
+                .await;
+            return;
+        }
+        if let Err((code, msg)) = self.check_tool_allowed("edit") {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+        if self.cfg.permission == PermissionMode::Plan {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "permission denied: remote upload is disabled in plan mode",
+                )
+                .await;
+            return;
+        }
+        let params: FileWriteParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if let Err(err) = validate_upload_id(&params.upload_id) {
+            let _ = req
+                .responder
+                .err(ERR_INVALID_PARAMS, format!("invalid upload_id: {err}"))
+                .await;
+            return;
+        }
+
+        let upload_id = params.upload_id.clone();
+        let mut stale_temps = Vec::new();
+        let existing: Option<Box<ActiveUpload>> = {
+            let mut uploads = self.active_uploads.lock().await;
+            let stale_ids: Vec<String> = uploads
+                .iter()
+                .filter_map(|(id, slot)| match slot {
+                    UploadSlot::Ready(u)
+                        if u.last_activity.elapsed()
+                            > Duration::from_secs(FILE_UPLOAD_IDLE_SECS) =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for id in stale_ids {
+                if let Some(UploadSlot::Ready(u)) = uploads.remove(&id) {
+                    drop(u.file);
+                    stale_temps.push(u.temp_path);
+                }
+            }
+
+            match uploads.get(&upload_id) {
+                Some(UploadSlot::Busy) => {
+                    drop(uploads);
+                    if !stale_temps.is_empty() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for p in stale_temps {
+                                let _ = std::fs::remove_file(p);
+                            }
+                        })
+                        .await;
+                    }
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, "upload chunk already in progress")
+                        .await;
+                    return;
+                }
+                Some(UploadSlot::Ready(_)) => {
+                    let Some(UploadSlot::Ready(u)) = uploads.remove(&upload_id) else {
+                        unreachable!();
+                    };
+                    uploads.insert(upload_id.clone(), UploadSlot::Busy);
+                    Some(u)
+                }
+                None => {
+                    if params.offset != 0 {
+                        drop(uploads);
+                        if !stale_temps.is_empty() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for p in stale_temps {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                            })
+                            .await;
+                        }
+                        let _ = req
+                            .responder
+                            .err(ERR_INVALID_PARAMS, "unexpected offset")
+                            .await;
+                        return;
+                    }
+                    if uploads.len() >= FILE_UPLOADS_MAX_CONCURRENT {
+                        drop(uploads);
+                        if !stale_temps.is_empty() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for p in stale_temps {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                            })
+                            .await;
+                        }
+                        let _ = req
+                            .responder
+                            .err(ERR_WORKER_BUSY, "too many concurrent uploads")
+                            .await;
+                        return;
+                    }
+                    uploads.insert(upload_id.clone(), UploadSlot::Busy);
+                    None
+                }
+            }
+        };
+
+        let guard = self.guard.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            for p in stale_temps {
+                let _ = std::fs::remove_file(p);
+            }
+            files_write_blocking(&guard, existing, params)
+        })
+        .await;
+
+        let mut uploads = self.active_uploads.lock().await;
+        uploads.remove(&upload_id);
+        match res {
+            Ok(Ok(WriteOutcome::Continue(u))) => {
+                let next_offset = u.next_offset;
+                uploads.insert(upload_id, UploadSlot::Ready(u));
+                drop(uploads);
+                let _ = req
+                    .responder
+                    .ok(json!({ "ok": true, "offset": next_offset }))
+                    .await;
+            }
+            Ok(Ok(WriteOutcome::Finished { path, size, sha256 })) => {
+                drop(uploads);
+                wlog!(self, "file upload path={} size={}", path, size);
+                let _ = req
+                    .responder
+                    .ok(json!({
+                        "path": path,
+                        "size": size,
+                        "sha256": sha256,
+                    }))
+                    .await;
+            }
+            Ok(Err((code, msg))) => {
+                drop(uploads);
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                drop(uploads);
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("files/write task failed: {err}"),
                     )
                     .await;
             }
@@ -1632,6 +1967,15 @@ impl WorkerRuntime {
             };
             for ctrl in shells {
                 ctrl.request_close("drain");
+            }
+        }
+        {
+            let mut uploads = self.active_uploads.lock().await;
+            for (_, slot) in uploads.drain() {
+                if let UploadSlot::Ready(u) = slot {
+                    drop(u.file);
+                    let _ = std::fs::remove_file(u.temp_path);
+                }
             }
         }
 
@@ -2459,6 +2803,464 @@ async fn handle_remote_permission_prompt(
     let _ = pending.reply.send(decision);
 }
 
+fn format_guard_path(guard: &WorkspaceGuard, abs: &Path) -> String {
+    match abs.strip_prefix(guard.root()) {
+        Ok(rel) if rel.as_os_str().is_empty() => String::new(),
+        Ok(rel) => rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => abs.to_string_lossy().into_owned(),
+    }
+}
+
+fn mtime_secs_from_meta(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn files_list_blocking(guard: &WorkspaceGuard, raw_path: &str) -> Result<Value, (i64, String)> {
+    let raw = if raw_path.trim().is_empty() {
+        "."
+    } else {
+        raw_path
+    };
+    let dir_path = guard
+        .resolve_existing(raw)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    let dir_meta = std::fs::symlink_metadata(&dir_path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to stat directory: {e}")))?;
+    if !dir_meta.is_dir() {
+        return Err((ERR_INVALID_PARAMS, format!("not a directory: {raw}")));
+    }
+    let rd = std::fs::read_dir(&dir_path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to read directory: {e}")))?;
+
+    #[derive(serde::Serialize)]
+    struct Entry {
+        name: String,
+        kind: &'static str,
+        size: u64,
+        mtime_secs: u64,
+    }
+
+    let mut entries = Vec::new();
+    for item in rd {
+        let Ok(item) = item else {
+            continue;
+        };
+        let name = item.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::symlink_metadata(item.path()) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        let kind = if ft.is_symlink() {
+            "symlink"
+        } else if ft.is_dir() {
+            "dir"
+        } else if ft.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        let size = if ft.is_file() { meta.len() } else { 0 };
+        entries.push(Entry {
+            name,
+            kind,
+            size,
+            mtime_secs: mtime_secs_from_meta(&meta),
+        });
+    }
+    entries.sort_by(|a, b| {
+        (a.kind != "dir")
+            .cmp(&(b.kind != "dir"))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let truncated = entries.len() > FILE_LIST_MAX_ENTRIES;
+    if truncated {
+        entries.truncate(FILE_LIST_MAX_ENTRIES);
+    }
+    Ok(json!({
+        "path": format_guard_path(guard, &dir_path),
+        "entries": entries,
+        "truncated": truncated,
+    }))
+}
+
+#[allow(clippy::type_complexity)]
+fn files_stat_blocking(
+    guard: &WorkspaceGuard,
+    raw_path: &str,
+) -> Result<(Value, Option<(String, u64)>), (i64, String)> {
+    let resolved = guard
+        .resolve_existing(raw_path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to stat path: {e}")))?;
+    let rel_path = format_guard_path(guard, &resolved);
+    if meta.is_dir() {
+        return Ok((json!({ "path": rel_path, "kind": "dir" }), None));
+    }
+    if !meta.is_file() {
+        return Err((ERR_INVALID_PARAMS, "not a regular file".to_string()));
+    }
+    let size = meta.len();
+    if size > FILE_DOWNLOAD_MAX_BYTES {
+        return Err((ERR_INVALID_PARAMS, "file too large".to_string()));
+    }
+    let mtime_secs = mtime_secs_from_meta(&meta);
+
+    let mut file = std::fs::File::open(&resolved)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to open file: {e}")))?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hashed_bytes: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hashed_bytes = hashed_bytes.saturating_add(n as u64);
+                if hashed_bytes > FILE_DOWNLOAD_MAX_BYTES {
+                    return Err((ERR_INVALID_PARAMS, "file too large".to_string()));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err((ERR_INVALID_PARAMS, format!("failed to read file: {e}"))),
+        }
+    }
+    let sha256 = digest_hex(&hasher.finish());
+    Ok((
+        json!({
+            "path": rel_path,
+            "kind": "file",
+            "size": hashed_bytes,
+            "mtime_secs": mtime_secs,
+            "sha256": sha256,
+        }),
+        Some((rel_path, hashed_bytes)),
+    ))
+}
+
+fn files_read_blocking(
+    guard: &WorkspaceGuard,
+    raw_path: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Value, (i64, String)> {
+    let len = len.clamp(1, FILE_CHUNK_BYTES);
+    let resolved = guard
+        .resolve_existing(raw_path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to stat file: {e}")))?;
+    if !meta.is_file() {
+        return Err((ERR_INVALID_PARAMS, "not a regular file".to_string()));
+    }
+    let size = meta.len();
+    if size > FILE_DOWNLOAD_MAX_BYTES {
+        return Err((ERR_INVALID_PARAMS, "file too large".to_string()));
+    }
+    let mut buf = Vec::new();
+    if offset < size {
+        let mut file = std::fs::File::open(&resolved)
+            .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to open file: {e}")))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to seek file: {e}")))?;
+        buf.resize(len, 0);
+        let mut filled = 0;
+        while filled < len {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err((ERR_INVALID_PARAMS, format!("failed to read file: {e}"))),
+            }
+        }
+        buf.truncate(filled);
+    }
+    let eof = offset.saturating_add(buf.len() as u64) >= size;
+    Ok(json!({
+        "b64": b64_encode(&buf),
+        "offset": offset,
+        "len": buf.len(),
+        "eof": eof,
+        "size": size,
+    }))
+}
+
+enum WriteOutcome {
+    Continue(Box<ActiveUpload>),
+    Finished {
+        path: String,
+        size: u64,
+        sha256: String,
+    },
+}
+
+fn files_write_blocking(
+    guard: &WorkspaceGuard,
+    existing: Option<Box<ActiveUpload>>,
+    params: FileWriteParams,
+) -> Result<WriteOutcome, (i64, String)> {
+    let mut temp_to_delete: Option<PathBuf> = existing.as_ref().map(|u| u.temp_path.clone());
+    let mut existing_holder = existing;
+    let res = files_write_inner(guard, &mut existing_holder, &mut temp_to_delete, params);
+    if res.is_err() {
+        drop(existing_holder);
+        if let Some(tmp) = temp_to_delete {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+    res
+}
+
+fn files_write_inner(
+    guard: &WorkspaceGuard,
+    existing_holder: &mut Option<Box<ActiveUpload>>,
+    temp_to_delete: &mut Option<PathBuf>,
+    params: FileWriteParams,
+) -> Result<WriteOutcome, (i64, String)> {
+    let chunk = b64_decode(&params.b64)
+        .ok_or_else(|| (ERR_INVALID_PARAMS, "invalid base64 payload".to_string()))?;
+    if chunk.len() > FILE_CHUNK_BYTES {
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("chunk exceeds maximum size of {FILE_CHUNK_BYTES} bytes"),
+        ));
+    }
+    if let Some(ts) = params.total_size
+        && ts > FILE_UPLOAD_MAX_BYTES
+    {
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("file exceeds maximum upload size of {FILE_UPLOAD_MAX_BYTES} bytes"),
+        ));
+    }
+    if params.path.ends_with('/') || params.path.ends_with('\\') {
+        return Err((ERR_INVALID_PARAMS, "target is a directory".to_string()));
+    }
+
+    let raw_path = if Path::new(&params.path).is_absolute() {
+        PathBuf::from(&params.path)
+    } else {
+        guard.root().join(&params.path)
+    };
+    if let Ok(m) = std::fs::symlink_metadata(&raw_path) {
+        if m.file_type().is_symlink() {
+            return Err((ERR_INVALID_PARAMS, "target is a symlink".to_string()));
+        }
+        if m.is_dir() {
+            return Err((ERR_INVALID_PARAMS, "target is a directory".to_string()));
+        }
+    }
+
+    let target = guard
+        .resolve_for_write(&params.path)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    let Some(parent) = target.parent() else {
+        return Err((
+            ERR_INVALID_PARAMS,
+            "target has no parent directory".to_string(),
+        ));
+    };
+    let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else {
+        return Err((ERR_INVALID_PARAMS, "invalid target file name".to_string()));
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "parent path is not a directory".to_string(),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "parent directory does not exist".to_string(),
+            ));
+        }
+    }
+
+    let effective_overwrite = existing_holder
+        .as_ref()
+        .map_or(params.overwrite, |u| u.overwrite);
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err((ERR_INVALID_PARAMS, "target is a symlink".to_string()));
+            }
+            if m.is_dir() {
+                return Err((ERR_INVALID_PARAMS, "target is a directory".to_string()));
+            }
+            if !m.is_file() {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    "target is not a regular file".to_string(),
+                ));
+            }
+            if !effective_overwrite {
+                return Err((ERR_INVALID_PARAMS, "target exists".to_string()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((ERR_INVALID_PARAMS, format!("failed to inspect target: {e}")));
+        }
+    }
+
+    let mut upload = match existing_holder.take() {
+        Some(u) => {
+            if u.target != target {
+                *existing_holder = Some(u);
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    "upload path does not match initial chunk".to_string(),
+                ));
+            }
+            if params.offset != u.next_offset {
+                *existing_holder = Some(u);
+                return Err((ERR_INVALID_PARAMS, "unexpected offset".to_string()));
+            }
+            u
+        }
+        None => {
+            if params.offset != 0 {
+                return Err((ERR_INVALID_PARAMS, "unexpected offset".to_string()));
+            }
+            let temp_name = format!(".{file_name}.mh-upload-{}", params.upload_id);
+            let temp_path = parent.join(temp_name);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&temp_path).map_err(|e| {
+                (
+                    ERR_INVALID_PARAMS,
+                    format!("failed to create upload temp file: {e}"),
+                )
+            })?;
+            *temp_to_delete = Some(temp_path.clone());
+            Box::new(ActiveUpload {
+                target: target.clone(),
+                temp_path,
+                file,
+                next_offset: 0,
+                bytes: 0,
+                hasher: ring::digest::Context::new(&ring::digest::SHA256),
+                overwrite: params.overwrite,
+                last_activity: Instant::now(),
+            })
+        }
+    };
+
+    let Some(new_bytes) = upload.bytes.checked_add(chunk.len() as u64) else {
+        *existing_holder = Some(upload);
+        return Err((
+            ERR_INVALID_PARAMS,
+            "file exceeds maximum upload size".to_string(),
+        ));
+    };
+    if new_bytes > FILE_UPLOAD_MAX_BYTES {
+        *existing_holder = Some(upload);
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("file exceeds maximum upload size of {FILE_UPLOAD_MAX_BYTES} bytes"),
+        ));
+    }
+
+    if let Err(e) = upload.file.write_all(&chunk) {
+        *existing_holder = Some(upload);
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("failed to write upload chunk: {e}"),
+        ));
+    }
+    upload.hasher.update(&chunk);
+    upload.bytes = new_bytes;
+    upload.next_offset = new_bytes;
+    upload.last_activity = Instant::now();
+
+    if !params.final_chunk {
+        return Ok(WriteOutcome::Continue(upload));
+    }
+
+    if let Some(ts) = params.total_size
+        && ts != upload.bytes
+    {
+        *existing_holder = Some(upload);
+        return Err((ERR_INVALID_PARAMS, "size mismatch".to_string()));
+    }
+
+    let Some(ref expected_sha) = params.sha256 else {
+        *existing_holder = Some(upload);
+        return Err((ERR_INVALID_PARAMS, "checksum mismatch".to_string()));
+    };
+    let total_bytes = upload.bytes;
+    let overwrite = upload.overwrite;
+    let temp_path = upload.temp_path.clone();
+    let actual_sha = digest_hex(&upload.hasher.finish());
+    if expected_sha != &actual_sha {
+        drop(upload.file);
+        return Err((ERR_INVALID_PARAMS, "checksum mismatch".to_string()));
+    }
+
+    if let Err(e) = upload.file.sync_all() {
+        drop(upload.file);
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("failed to sync upload file: {e}"),
+        ));
+    }
+    drop(upload.file);
+
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) => {
+            if !overwrite {
+                return Err((ERR_INVALID_PARAMS, "target exists".to_string()));
+            }
+            if m.file_type().is_symlink() {
+                return Err((ERR_INVALID_PARAMS, "target is a symlink".to_string()));
+            }
+            if m.is_dir() {
+                return Err((ERR_INVALID_PARAMS, "target is a directory".to_string()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!("failed to inspect target before rename: {e}"),
+            ));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&temp_path, &target) {
+        return Err((
+            ERR_INVALID_PARAMS,
+            format!("failed to finalize uploaded file: {e}"),
+        ));
+    }
+    *temp_to_delete = None;
+
+    Ok(WriteOutcome::Finished {
+        path: format_guard_path(guard, &target),
+        size: total_bytes,
+        sha256: actual_sha,
+    })
+}
+
 enum ConnectionExit {
     Fatal(i32),
     Shutdown,
@@ -2590,6 +3392,8 @@ async fn run_worker_connection(
             introspect: true,
             remote_approval: cfg.permission == PermissionMode::Ask && cfg.allow_prompt,
             sessions: cfg.persist_history,
+            files: true,
+            upload: cfg.allow_remote_upload,
         },
     };
     let mut hello_line = serde_json::to_string(&hello)?;
@@ -2745,6 +3549,7 @@ mod tests {
             persist_history: false,
             allow_remote_control: false,
             allow_remote_shell: false,
+            allow_remote_upload: false,
             max_shells: 2,
             shell_idle_secs: 900,
             shell_max_secs: 0,
@@ -4136,6 +4941,281 @@ mod tests {
         let (sr, err_msg) = execute_fleet_task(&rt, no_hist_params, crx2, sid_slot).await;
         assert!(sr.is_none());
         assert!(err_msg.unwrap().contains("persist_history"));
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn files_list_stat_read_and_security_gates() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("a.txt"), "alpha").unwrap();
+        std::fs::write(ws.join("sub/b.bin"), vec![42u8; 300_000]).unwrap();
+        std::fs::write(outside.join("secret.txt"), "topsecret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_link")).unwrap();
+
+        let cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+        let (peer, task) = spawn_test_runtime(cfg).await;
+
+        // List root: dirs first, then files/symlinks by name.
+        let root_list = peer
+            .request("files/list", json!({ "path": "" }))
+            .await
+            .unwrap();
+        assert_eq!(root_list["path"], "");
+        assert_eq!(root_list["truncated"], false);
+        let entries = root_list["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["name"], "sub");
+        assert_eq!(entries[0]["kind"], "dir");
+        assert_eq!(entries[1]["name"], "a.txt");
+        assert_eq!(entries[1]["kind"], "file");
+        assert_eq!(entries[1]["size"], 5);
+        #[cfg(unix)]
+        {
+            assert_eq!(entries[2]["name"], "escape_link");
+            assert_eq!(entries[2]["kind"], "symlink");
+        }
+
+        // List subdir.
+        let sub_list = peer
+            .request("files/list", json!({ "path": "sub" }))
+            .await
+            .unwrap();
+        assert_eq!(sub_list["path"], "sub");
+        assert_eq!(sub_list["entries"][0]["name"], "b.bin");
+
+        // `..` escape denied.
+        let err = peer
+            .request("files/list", json!({ "path": "../outside" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("escapes workspace root"));
+
+        // Symlink pointing outside denied for stat and read.
+        #[cfg(unix)]
+        {
+            let err = peer
+                .request(
+                    "files/read",
+                    json!({ "path": "escape_link", "offset": 0, "len": 64 }),
+                )
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("escapes workspace root"));
+        }
+
+        // Stat file sha256 matches, and dir stat has no sha256.
+        let st = peer
+            .request("files/stat", json!({ "path": "sub/b.bin" }))
+            .await
+            .unwrap();
+        assert_eq!(st["kind"], "file");
+        assert_eq!(st["size"], 300_000);
+        let expected_sha = digest_hex(&ring::digest::digest(
+            &ring::digest::SHA256,
+            &vec![42u8; 300_000],
+        ));
+        assert_eq!(st["sha256"], expected_sha);
+
+        let dir_st = peer
+            .request("files/stat", json!({ "path": "sub" }))
+            .await
+            .unwrap();
+        assert_eq!(dir_st["kind"], "dir");
+        assert!(dir_st.get("sha256").is_none());
+
+        // Chunked read reassembles original bytes and reports eof.
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let chunk = peer
+                .request(
+                    "files/read",
+                    json!({ "path": "sub/b.bin", "offset": offset, "len": FILE_CHUNK_BYTES }),
+                )
+                .await
+                .unwrap();
+            let data = b64_decode(chunk["b64"].as_str().unwrap()).unwrap();
+            assembled.extend_from_slice(&data);
+            offset += data.len() as u64;
+            if chunk["eof"].as_bool().unwrap() {
+                break;
+            }
+        }
+        assert_eq!(assembled, vec![42u8; 300_000]);
+
+        task.abort();
+
+        // allow_tools without `read` denies files/read and files/stat.
+        let mut no_read_cfg = test_worker_config(ws, PermissionMode::AutoRead);
+        no_read_cfg.allow_tools = Some(vec!["ls".to_string()]);
+        let (peer2, task2) = spawn_test_runtime(no_read_cfg).await;
+        assert!(
+            peer2
+                .request("files/list", json!({ "path": "" }))
+                .await
+                .is_ok()
+        );
+        let err = peer2
+            .request(
+                "files/read",
+                json!({ "path": "a.txt", "offset": 0, "len": 16 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("disabled"));
+        let err_stat = peer2
+            .request("files/stat", json!({ "path": "a.txt" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{err_stat:#}").contains("disabled"));
+        task2.abort();
+    }
+
+    #[tokio::test]
+    async fn files_write_opt_in_checksum_overwrite_and_offset_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+
+        // Disabled by default.
+        let (peer_dis, task_dis) =
+            spawn_test_runtime(test_worker_config(ws.clone(), PermissionMode::AutoAll)).await;
+        let err = peer_dis
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "u1",
+                    "path": "x.txt",
+                    "offset": 0,
+                    "b64": b64_encode(b"hi"),
+                    "final_chunk": true,
+                    "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hi")),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("--allow-remote-upload"));
+        task_dis.abort();
+
+        // Enabled worker.
+        let mut cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+        cfg.allow_remote_upload = true;
+        let (peer, task) = spawn_test_runtime(cfg).await;
+
+        // Happy path: multi-chunk upload with checksum.
+        let part1 = b"hello ";
+        let part2 = b"world!";
+        let full = b"hello world!";
+        let sha = digest_hex(&ring::digest::digest(&ring::digest::SHA256, full));
+        let r1 = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_ok",
+                    "path": "greeting.txt",
+                    "offset": 0,
+                    "b64": b64_encode(part1),
+                    "final_chunk": false,
+                    "overwrite": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1["ok"], true);
+        let r2 = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_ok",
+                    "path": "greeting.txt",
+                    "offset": part1.len() as u64,
+                    "b64": b64_encode(part2),
+                    "final_chunk": true,
+                    "sha256": sha,
+                    "total_size": full.len() as u64,
+                    "overwrite": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2["path"], "greeting.txt");
+        assert_eq!(r2["size"], full.len() as u64);
+        assert_eq!(r2["sha256"], sha);
+        assert_eq!(std::fs::read(ws.join("greeting.txt")).unwrap(), full);
+
+        // overwrite=false refuses existing target.
+        let err = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_exists",
+                    "path": "greeting.txt",
+                    "offset": 0,
+                    "b64": b64_encode(b"new"),
+                    "final_chunk": true,
+                    "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"new")),
+                    "overwrite": false,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("target exists"));
+
+        // Checksum mismatch deletes temp file and creates no target file.
+        let err = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_badsha",
+                    "path": "bad.txt",
+                    "offset": 0,
+                    "b64": b64_encode(b"payload"),
+                    "final_chunk": true,
+                    "sha256": "0".repeat(64),
+                    "overwrite": false,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("checksum mismatch"));
+        assert!(!ws.join("bad.txt").exists());
+        assert!(!ws.join(".bad.txt.mh-upload-up_badsha").exists());
+
+        // Wrong offset rejected and aborts upload.
+        peer.request(
+            "files/write",
+            json!({
+                "upload_id": "up_off",
+                "path": "off.txt",
+                "offset": 0,
+                "b64": b64_encode(b"abc"),
+                "final_chunk": false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(ws.join(".off.txt.mh-upload-up_off").exists());
+        let err = peer
+            .request(
+                "files/write",
+                json!({
+                    "upload_id": "up_off",
+                    "path": "off.txt",
+                    "offset": 99,
+                    "b64": b64_encode(b"def"),
+                    "final_chunk": true,
+                    "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"abcdef")),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("unexpected offset"));
+        assert!(!ws.join("off.txt").exists());
+        assert!(!ws.join(".off.txt.mh-upload-up_off").exists());
 
         task.abort();
     }

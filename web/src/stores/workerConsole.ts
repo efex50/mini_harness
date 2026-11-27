@@ -25,6 +25,7 @@ let entrySeq = 0;
 
 export const useWorkerConsoleStore = defineStore('workerConsole', () => {
   const workerId = ref<string | null>(null);
+  const activeTab = ref<'exec' | 'prompt'>('exec');
   const sseConnected = ref(false);
   const entries = ref<ConsoleEntry[]>([]);
   const submittingExec = ref(false);
@@ -381,13 +382,15 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
     }
     sseConnected.value = false;
     workerId.value = null;
+    activeTab.value = 'exec';
     lastEpoch = null;
     clearConsoleState();
   }
 
-  function open(id: string): void {
+  function open(id: string, tab: 'exec' | 'prompt' = 'exec'): void {
     close();
     if (typeof window === 'undefined') return;
+    activeTab.value = tab;
     workerId.value = id;
     const url = `/api/workers/${encodeURIComponent(id)}/stream`;
     const es = new EventSource(url, { withCredentials: true });
@@ -519,6 +522,7 @@ export const useWorkerConsoleStore = defineStore('workerConsole', () => {
 
   return {
     workerId,
+    activeTab,
     sseConnected,
     entries,
     execEntries,

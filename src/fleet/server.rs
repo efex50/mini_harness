@@ -22,10 +22,11 @@ use crate::fleet::proto::{
     APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
     APPROVAL_TITLE_MAX_CHARS, AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello,
     ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS,
-    ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED, FLEET_PROTO_VERSION, FleetServerConfig,
+    ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED, FILE_CHUNK_BYTES,
+    FILE_DOWNLOAD_MAX_BYTES, FLEET_PROTO_VERSION, FileWriteParams, FleetServerConfig,
     PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX, Selector, ToolCallParams, Welcome,
-    WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_encode, constant_time_eq,
-    parse_shell_exit_code, random_hex, validate_session_id, validate_worker_id,
+    WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_decode, b64_encode, constant_time_eq,
+    digest_hex, parse_shell_exit_code, random_hex, validate_session_id, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
@@ -817,6 +818,29 @@ impl AdminCore {
     where
         F: FnOnce(&WorkerCaps) -> bool,
     {
+        self.worker_cap_rpc_with_timeout(
+            id,
+            method,
+            params,
+            Duration::from_secs(10),
+            cap_check,
+            unsupported_msg,
+        )
+        .await
+    }
+
+    async fn worker_cap_rpc_with_timeout<F>(
+        &self,
+        id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cap_check: F,
+        unsupported_msg: &str,
+    ) -> std::result::Result<Value, (u16, String)>
+    where
+        F: FnOnce(&WorkerCaps) -> bool,
+    {
         let handle = self
             .fleet
             .workers
@@ -828,7 +852,7 @@ impl AdminCore {
         if !cap_check(&handle.info.caps) {
             return Err((409, unsupported_msg.to_string()));
         }
-        let res = tokio::time::timeout(Duration::from_secs(10), handle.rpc.request(method, params))
+        let res = tokio::time::timeout(timeout, handle.rpc.request(method, params))
             .await
             .map_err(|_| (504, "worker did not answer in time".to_string()))?;
         match res {
@@ -842,6 +866,8 @@ impl AdminCore {
                     403
                 } else if msg.contains("RPC error -32602:") {
                     400
+                } else if msg.contains("RPC error -32003:") {
+                    409
                 } else {
                     502
                 };
@@ -950,6 +976,173 @@ impl AdminCore {
         .await
     }
 
+    /// Lists a directory inside a live worker's workspace (`files/list`).
+    pub async fn worker_file_list(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> std::result::Result<Value, (u16, String)> {
+        self.worker_cap_rpc_with_timeout(
+            id,
+            "files/list",
+            json!({ "path": path }),
+            Duration::from_secs(30),
+            |c| c.files,
+            "worker does not support file browsing (old worker version)",
+        )
+        .await
+    }
+
+    /// Stats a path inside a live worker's workspace (`files/stat`).
+    pub async fn worker_file_stat(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> std::result::Result<Value, (u16, String)> {
+        self.worker_cap_rpc_with_timeout(
+            id,
+            "files/stat",
+            json!({ "path": path }),
+            Duration::from_secs(30),
+            |c| c.files,
+            "worker does not support file browsing (old worker version)",
+        )
+        .await
+    }
+
+    /// Reads one chunk from a regular file on a live worker (`files/read`).
+    pub async fn worker_file_read(
+        &self,
+        id: &str,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> std::result::Result<Value, (u16, String)> {
+        self.worker_cap_rpc_with_timeout(
+            id,
+            "files/read",
+            json!({ "path": path, "offset": offset, "len": len }),
+            Duration::from_secs(30),
+            |c| c.files,
+            "worker does not support file browsing (old worker version)",
+        )
+        .await
+    }
+
+    /// Uploads one chunk to a file on a live worker (`files/write`).
+    pub async fn worker_file_write(
+        &self,
+        id: &str,
+        params: FileWriteParams,
+    ) -> std::result::Result<Value, (u16, String)> {
+        let payload = serde_json::to_value(params)
+            .map_err(|e| (400, format!("invalid upload params: {e}")))?;
+        self.worker_cap_rpc_with_timeout(
+            id,
+            "files/write",
+            payload,
+            Duration::from_secs(30),
+            |c| c.upload,
+            "worker does not allow remote file uploads (start worker with --allow-remote-upload)",
+        )
+        .await
+    }
+
+    /// Downloads and sha256-verifies a regular file from a live worker chunk-by-chunk.
+    pub async fn download_worker_file(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> std::result::Result<(Vec<u8>, String, String), (u16, String)> {
+        let stat = self.worker_file_stat(id, path).await?;
+        let kind = stat.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind == "dir" {
+            return Err((400, "path is a directory, not a regular file".to_string()));
+        }
+        if kind != "file" {
+            return Err((400, "path is not a regular file".to_string()));
+        }
+        let stat_size = stat.get("size").and_then(Value::as_u64).ok_or_else(|| {
+            (
+                502,
+                "worker returned invalid file stat (missing size)".to_string(),
+            )
+        })?;
+        if stat_size > FILE_DOWNLOAD_MAX_BYTES {
+            return Err((
+                413,
+                format!("file exceeds maximum download size of {FILE_DOWNLOAD_MAX_BYTES} bytes"),
+            ));
+        }
+        let stat_sha = stat
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                (
+                    502,
+                    "worker returned invalid file stat (missing sha256)".to_string(),
+                )
+            })?
+            .to_string();
+        let stat_path = stat.get("path").and_then(Value::as_str).unwrap_or(path);
+        let file_name = std::path::Path::new(stat_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_string();
+
+        let mut out = Vec::with_capacity(usize::try_from(stat_size).unwrap_or(0).min(1024 * 1024));
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut offset: u64 = 0;
+        loop {
+            let chunk_val = self
+                .worker_file_read(id, path, offset, FILE_CHUNK_BYTES)
+                .await?;
+            let b64 = chunk_val
+                .get("b64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    (
+                        502,
+                        "worker returned invalid file chunk (missing b64)".to_string(),
+                    )
+                })?;
+            let bytes = b64_decode(b64)
+                .ok_or_else(|| (502, "worker returned invalid base64 chunk".to_string()))?;
+            if bytes.len() > FILE_CHUNK_BYTES {
+                return Err((502, "worker returned oversized file chunk".to_string()));
+            }
+            if (out.len() as u64).saturating_add(bytes.len() as u64) > FILE_DOWNLOAD_MAX_BYTES {
+                return Err((
+                    413,
+                    format!(
+                        "file exceeds maximum download size of {FILE_DOWNLOAD_MAX_BYTES} bytes"
+                    ),
+                ));
+            }
+            hasher.update(&bytes);
+            out.extend_from_slice(&bytes);
+            offset = offset.saturating_add(bytes.len() as u64);
+            let eof = chunk_val
+                .get("eof")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if eof {
+                break;
+            }
+            if bytes.is_empty() {
+                return Err((502, "worker returned empty non-eof chunk".to_string()));
+            }
+        }
+
+        let actual_sha = digest_hex(&hasher.finish());
+        if out.len() as u64 != stat_size || actual_sha != stat_sha {
+            return Err((409, "file changed during download".to_string()));
+        }
+        Ok((out, stat_sha, file_name))
+    }
+
     /// Subscribes to real-time connection and token lifecycle events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<ConnEvent> {
         self.registry.subscribe()
@@ -1002,6 +1195,8 @@ fn build_inventory_view(
         shell_reattach: false,
         remote_approval: false,
         sessions: false,
+        files: false,
+        upload: false,
         permission: None,
         cwd: None,
         token_name: None,
@@ -1031,6 +1226,8 @@ fn build_inventory_view(
         view.shell_reattach = w.info.caps.shell_reattach;
         view.remote_approval = w.info.caps.remote_approval;
         view.sessions = w.info.caps.sessions;
+        view.files = w.info.caps.files;
+        view.upload = w.info.caps.upload;
         view.permission = Some(w.info.permission.clone());
         view.cwd = Some(w.info.cwd.clone());
         view.token_name = Some(w.token_name.clone());
@@ -4509,6 +4706,8 @@ mod tests {
                 introspect: false,
                 remote_approval: false,
                 sessions: false,
+                files: false,
+                upload: false,
             },
         }
     }
@@ -6835,6 +7034,169 @@ mod tests {
         assert_eq!(listed["sessions"][0]["session_id"], "s-1");
         responder.await.unwrap();
 
+        t1.abort();
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_files_caps_chunked_download_and_mismatch() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+
+        // Worker without files cap -> 409.
+        let h1 = test_worker_hello("w-nofiles", "n1", None);
+        let (srv1, _cli1) = duplex(4096);
+        let (r1, w1) = tokio::io::split(srv1);
+        let t1 = tokio::spawn(handle_worker(
+            r1,
+            w1,
+            "127.0.0.1:50530".parse().unwrap(),
+            Arc::clone(&state),
+            h1,
+        ));
+
+        // Worker with files=true, upload=false.
+        let mut h2 = test_worker_hello("w-files", "n2", None);
+        h2.caps.files = true;
+        h2.caps.upload = false;
+        let (srv2, cli2) = duplex(64 * 1024);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli2_r, mut cli2_w) = tokio::io::split(cli2);
+        let t2 = tokio::spawn(handle_worker(
+            r2,
+            w2,
+            "127.0.0.1:50531".parse().unwrap(),
+            Arc::clone(&state),
+            h2,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.worker("w-nofiles").is_none() || state.worker("w-files").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let workers = core.list_workers();
+        let v1 = workers.iter().find(|w| w.id == "w-nofiles").unwrap();
+        let v2 = workers.iter().find(|w| w.id == "w-files").unwrap();
+        assert!(!v1.files && !v1.upload);
+        assert!(v2.files && !v2.upload);
+
+        let (st_no, _) = core.worker_file_list("w-nofiles", "").await.unwrap_err();
+        assert_eq!(st_no, 409);
+        let (st_up, _) = core
+            .worker_file_write(
+                "w-files",
+                FileWriteParams {
+                    upload_id: "u1".into(),
+                    path: "a.txt".into(),
+                    offset: 0,
+                    b64: String::new(),
+                    final_chunk: true,
+                    sha256: None,
+                    total_size: Some(0),
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(st_up, 409);
+
+        let responder = tokio::spawn(async move {
+            let mut lines = BufReader::new(cli2_r).lines();
+            let mut read_count = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let id = msg["id"].clone();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "files/stat" => {
+                        let p = msg["params"]["path"].as_str().unwrap_or("");
+                        if p == "dir" {
+                            json!({ "path": "dir", "kind": "dir" })
+                        } else if p == "huge" {
+                            json!({
+                                "path": "huge",
+                                "kind": "file",
+                                "size": FILE_DOWNLOAD_MAX_BYTES + 1,
+                                "mtime_secs": 1,
+                                "sha256": "0".repeat(64)
+                            })
+                        } else if p == "changed" {
+                            json!({
+                                "path": "changed",
+                                "kind": "file",
+                                "size": 5,
+                                "mtime_secs": 1,
+                                "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hello"))
+                            })
+                        } else {
+                            json!({
+                                "path": "sub/hi.txt",
+                                "kind": "file",
+                                "size": 5,
+                                "mtime_secs": 1,
+                                "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hello"))
+                            })
+                        }
+                    }
+                    "files/read" => {
+                        let p = msg["params"]["path"].as_str().unwrap_or("");
+                        if p == "changed" {
+                            json!({ "b64": b64_encode(b"world"), "offset": 0, "len": 5, "eof": true, "size": 5 })
+                        } else {
+                            read_count += 1;
+                            if read_count == 1 {
+                                json!({ "b64": b64_encode(b"he"), "offset": 0, "len": 2, "eof": false, "size": 5 })
+                            } else {
+                                json!({ "b64": b64_encode(b"llo"), "offset": 2, "len": 3, "eof": true, "size": 5 })
+                            }
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let mut out = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result,
+                }))
+                .unwrap();
+                out.push('\n');
+                cli2_w.write_all(out.as_bytes()).await.unwrap();
+                cli2_w.flush().await.unwrap();
+            }
+        });
+
+        let (st_dir, _) = core
+            .download_worker_file("w-files", "dir")
+            .await
+            .unwrap_err();
+        assert_eq!(st_dir, 400);
+        let (st_huge, _) = core
+            .download_worker_file("w-files", "huge")
+            .await
+            .unwrap_err();
+        assert_eq!(st_huge, 413);
+        let (st_chg, _) = core
+            .download_worker_file("w-files", "changed")
+            .await
+            .unwrap_err();
+        assert_eq!(st_chg, 409);
+
+        let (bytes, sha, name) = core
+            .download_worker_file("w-files", "sub/hi.txt")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(name, "hi.txt");
+        assert_eq!(
+            sha,
+            digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hello"))
+        );
+
+        responder.abort();
         t1.abort();
         t2.abort();
     }

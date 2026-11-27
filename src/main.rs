@@ -558,6 +558,11 @@ enum Commands {
         #[arg(long = "allow-remote-shell", default_value_t = false)]
         allow_remote_shell: bool,
 
+        /// Allow the fleet admin to upload files into this worker's workspace
+        /// (separate from --allow-remote-shell; paths are limited by the workspace guard)
+        #[arg(long = "allow-remote-upload", default_value_t = false)]
+        allow_remote_upload: bool,
+
         /// Maximum concurrent interactive PTY shells on this worker
         #[arg(long = "max-shells", default_value_t = 2)]
         max_shells: usize,
@@ -1067,6 +1072,7 @@ async fn real_main() -> anyhow::Result<()> {
             no_prompt,
             allow_remote_control,
             allow_remote_shell,
+            allow_remote_upload,
             max_shells,
             shell_idle_secs,
             shell_max_secs,
@@ -1107,6 +1113,7 @@ async fn real_main() -> anyhow::Result<()> {
                 persist_history: !no_history,
                 allow_remote_control,
                 allow_remote_shell,
+                allow_remote_upload,
                 max_shells,
                 shell_idle_secs,
                 shell_max_secs,

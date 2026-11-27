@@ -106,6 +106,8 @@ async fn send_worker_hello(
             introspect: false,
             remote_approval: false,
             sessions: false,
+            files: false,
+            upload: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();

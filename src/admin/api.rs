@@ -44,8 +44,8 @@ use crate::config::BackendPreset;
 use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
 use crate::fleet::proto::{
-    ControlAction, ERR_DENIED, SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, random_hex_secure,
-    validate_session_id, validate_worker_id,
+    ControlAction, ERR_DENIED, FileWriteParams, SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX,
+    random_hex_secure, validate_session_id, validate_worker_id,
 };
 use crate::fleet::registry::ConnEvent;
 use crate::fleet::runbooks::{RunbookError, RunbookInput};
@@ -555,6 +555,7 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
         ["tokens"] => Some("token create"),
         ["enroll"] => Some("worker enrollment"),
         ["workers", _, "shell", "ticket"] => Some("remote shell"),
+        ["workers", _, "files", "upload"] => Some("file upload"),
         ["workers", _, "control"] => matches!(
             body.get("action").and_then(Value::as_str),
             Some("shutdown" | "restart")
@@ -627,6 +628,12 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
         ["workers", id, "shell", "ticket"] if method == "POST" => {
             ("shell.ticket".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id, "files", "upload"] if method == "POST" => {
+            ("file.upload".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id, "files", "download"] if method == "GET" => {
+            ("file.download".to_string(), Some((*id).to_string()))
         }
         ["workers", id, "processes", "kill"] if method == "POST" => {
             ("worker.process.kill".to_string(), Some((*id).to_string()))
@@ -704,6 +711,15 @@ fn record_admin_audit(
 ) {
     let (action, mut target) = admin_audit_action(&req.method, &req.path);
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    if action == "file.upload"
+        && (200..=299).contains(&resp.status)
+        && !body
+            .get("final_chunk")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return;
+    }
     let mut detail = serde_json::Map::new();
     for key in [
         "name",
@@ -747,6 +763,23 @@ fn record_admin_audit(
         }
         if let Some(id) = body.get("id").and_then(Value::as_str) {
             detail.insert("id".to_string(), Value::String(truncate_detail(id)));
+        }
+    }
+    if action == "file.upload" {
+        if let Some(p) = body.get("path").and_then(Value::as_str) {
+            detail.insert("path".to_string(), Value::String(truncate_detail(p)));
+        }
+        if let Some(uid) = body.get("upload_id").and_then(Value::as_str) {
+            detail.insert("upload_id".to_string(), Value::String(truncate_detail(uid)));
+        }
+        if let Some(ts) = body.get("total_size").and_then(Value::as_u64) {
+            detail.insert("total_size".to_string(), json!(ts));
+        }
+        if let Some(sha) = body.get("sha256").and_then(Value::as_str) {
+            detail.insert("sha256".to_string(), Value::String(truncate_detail(sha)));
+        }
+        if let Some(ow) = body.get("overwrite").and_then(Value::as_bool) {
+            detail.insert("overwrite".to_string(), json!(ow));
         }
     }
     if action.starts_with("session.") {
@@ -812,6 +845,17 @@ fn record_admin_audit(
             && let Some(cmd) = resp_body.get("command").and_then(Value::as_str)
         {
             detail.insert("command".to_string(), Value::String(truncate_detail(cmd)));
+        }
+        if action == "file.upload" {
+            if let Some(size) = resp_body.get("size").and_then(Value::as_u64) {
+                detail.insert("size".to_string(), json!(size));
+            }
+            if let Some(sha) = resp_body.get("sha256").and_then(Value::as_str) {
+                detail.insert("sha256".to_string(), Value::String(truncate_detail(sha)));
+            }
+            if let Some(p) = resp_body.get("path").and_then(Value::as_str) {
+                detail.insert("path".to_string(), Value::String(truncate_detail(p)));
+            }
         }
     }
     detail.insert("status".to_string(), json!(resp.status));
@@ -1484,6 +1528,122 @@ async fn dispatch_authenticated(
                 );
             }
             match app.core.worker_kill_process(id, &body.kind, &body.id).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/files") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/files") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            if let Err(err) = validate_worker_id(id) {
+                return HttpResponse::error_json(400, &format!("invalid worker id: {err}"));
+            }
+            let file_path = query_param(req.query.as_deref(), "path").unwrap_or_default();
+            if file_path.len() > 4096 {
+                return HttpResponse::error_json(400, "path exceeds maximum length (4096 bytes)");
+            }
+            match app.core.worker_file_list(id, &file_path).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/files/download") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/files/download") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            if let Err(err) = validate_worker_id(id) {
+                app.core.audit.error(
+                    "file.download",
+                    actor.clone(),
+                    Some(truncate_detail(id)),
+                    json!({ "status": 400 }),
+                    format!("invalid worker id: {err}"),
+                );
+                return HttpResponse::error_json(400, &format!("invalid worker id: {err}"));
+            }
+            let file_path = query_param(req.query.as_deref(), "path").unwrap_or_default();
+            if file_path.trim().is_empty() || file_path.len() > 4096 {
+                let msg = if file_path.trim().is_empty() {
+                    "missing `path` query parameter"
+                } else {
+                    "path exceeds maximum length (4096 bytes)"
+                };
+                app.core.audit.error(
+                    "file.download",
+                    actor.clone(),
+                    Some(id.to_string()),
+                    json!({ "path": truncate_detail(&file_path), "status": 400 }),
+                    msg.to_string(),
+                );
+                return HttpResponse::error_json(400, msg);
+            }
+            match app.core.download_worker_file(id, &file_path).await {
+                Ok((bytes, sha256, file_name)) => {
+                    let size = bytes.len();
+                    let safe_name = sanitize_download_filename(&file_name);
+                    app.core.audit.ok(
+                        "file.download",
+                        actor.clone(),
+                        Some(id.to_string()),
+                        json!({
+                            "path": truncate_detail(&file_path),
+                            "size": size,
+                            "sha256": sha256,
+                            "status": 200,
+                        }),
+                    );
+                    HttpResponse::new(200)
+                        .header("Content-Type", "application/octet-stream")
+                        .header(
+                            "Content-Disposition",
+                            format!("attachment; filename=\"{safe_name}\""),
+                        )
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header("X-Content-SHA256", sha256)
+                        .body(bytes)
+                }
+                Err((status, msg)) => {
+                    let detail = json!({
+                        "path": truncate_detail(&file_path),
+                        "status": status,
+                    });
+                    if status == 403 {
+                        app.core.audit.denied(
+                            "file.download",
+                            actor.clone(),
+                            Some(id.to_string()),
+                            detail,
+                            msg.clone(),
+                        );
+                    } else {
+                        app.core.audit.error(
+                            "file.download",
+                            actor.clone(),
+                            Some(id.to_string()),
+                            detail,
+                            msg.clone(),
+                        );
+                    }
+                    HttpResponse::error_json(status, &msg)
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/files/upload") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/files/upload") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            if let Err(err) = validate_worker_id(id) {
+                return HttpResponse::error_json(400, &format!("invalid worker id: {err}"));
+            }
+            let body: FileWriteParams = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            if body.path.len() > 4096 {
+                return HttpResponse::error_json(400, "path exceeds maximum length (4096 bytes)");
+            }
+            match app.core.worker_file_write(id, body).await {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
@@ -3682,6 +3842,20 @@ fn parse_worker_session_action<'a>(path: &'a str, action: &str) -> Option<(&'a s
     Some((id, sid))
 }
 
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '"' | '\'' | '/' | '\\'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn map_token_err(err: &anyhow::Error) -> HttpResponse {
     let msg = format!("{err:#}");
     let status = if msg.to_ascii_lowercase().contains("not found") {
@@ -4002,6 +4176,14 @@ mod audit_helper_tests {
             ("session.terminate".to_string(), Some("w1".to_string()))
         );
         assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/files/upload"),
+            ("file.upload".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("GET", "/api/workers/w1/files/download"),
+            ("file.download".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
             admin_audit_action("POST", "/api/other/x").0,
             "admin.other.x"
         );
@@ -4121,5 +4303,85 @@ mod audit_helper_tests {
         assert_eq!(recs[0].target.as_deref(), Some("w1"));
         assert_eq!(recs[0].detail["session_id"], "sess:1");
         assert_eq!(recs[0].detail["task_id"], "t-9");
+    }
+
+    #[test]
+    fn audit_admin_request_file_upload_skips_intermediate_ok_and_never_logs_b64() {
+        let audit = crate::fleet::audit::AuditLog::memory();
+        let secret_b64 = "U0VDUkVUX0ZJTEVfQ09OVEVOVA==";
+        let mid_req = HttpRequest {
+            method: "POST".to_string(),
+            raw_target: "/api/workers/w1/files/upload".to_string(),
+            path: "/api/workers/w1/files/upload".to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({
+                "upload_id": "up1",
+                "path": "sub/file.bin",
+                "offset": 0,
+                "b64": secret_b64,
+                "final_chunk": false,
+                "total_size": 20,
+                "overwrite": true,
+            }))
+            .unwrap(),
+        };
+        let mid_resp = HttpResponse::json(200, &json!({ "ok": true, "offset": 10 }));
+        record_admin_audit(&audit, &mid_req, AuditActor::new("admin_web"), &mid_resp);
+        assert!(audit.recent(&AuditQuery::default()).is_empty());
+
+        let final_req = HttpRequest {
+            body: serde_json::to_vec(&json!({
+                "upload_id": "up1",
+                "path": "sub/file.bin",
+                "offset": 10,
+                "b64": secret_b64,
+                "final_chunk": true,
+                "sha256": "abc123",
+                "total_size": 20,
+                "overwrite": true,
+            }))
+            .unwrap(),
+            ..mid_req.clone()
+        };
+        let final_resp = HttpResponse::json(
+            200,
+            &json!({ "path": "sub/file.bin", "size": 20, "sha256": "abc123" }),
+        );
+        record_admin_audit(
+            &audit,
+            &final_req,
+            AuditActor::new("admin_web"),
+            &final_resp,
+        );
+        let recs = audit.recent(&AuditQuery::default());
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].action, "file.upload");
+        assert_eq!(recs[0].target.as_deref(), Some("w1"));
+        assert_eq!(recs[0].detail["upload_id"], "up1");
+        assert_eq!(recs[0].detail["path"], "sub/file.bin");
+        assert_eq!(recs[0].detail["size"], 20);
+        assert_eq!(recs[0].detail["total_size"], 20);
+        assert_eq!(recs[0].detail["sha256"], "abc123");
+        assert_eq!(recs[0].detail["overwrite"], true);
+        let serialized = serde_json::to_string(&recs[0]).unwrap();
+        assert!(!serialized.contains(secret_b64));
+        assert!(recs[0].detail.get("b64").is_none());
+
+        // Failed intermediate chunk IS audited.
+        let err_resp = HttpResponse::error_json(400, "unexpected offset");
+        record_admin_audit(&audit, &mid_req, AuditActor::new("admin_web"), &err_resp);
+        assert_eq!(audit.recent(&AuditQuery::default()).len(), 2);
+    }
+
+    #[test]
+    fn sanitize_download_filename_strips_unsafe_chars() {
+        assert_eq!(
+            sanitize_download_filename("dir/sub/he\"ll'o\r\n.txt"),
+            "hello.txt"
+        );
+        assert_eq!(sanitize_download_filename(".."), "download");
+        assert_eq!(sanitize_download_filename("\"\""), "download");
     }
 }

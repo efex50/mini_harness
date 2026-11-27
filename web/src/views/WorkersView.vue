@@ -4,7 +4,9 @@ import { ApiError, fetchApprovals, resolveApproval } from '@/api/http';
 import EnrollWorkerModal from '@/components/EnrollWorkerModal.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import WorkerConsoleDrawer from '@/components/WorkerConsoleDrawer.vue';
+import WorkerFilesDrawer from '@/components/WorkerFilesDrawer.vue';
 import WorkerProcessLogDrawer from '@/components/WorkerProcessLogDrawer.vue';
+import WorkerSessionsDrawer from '@/components/WorkerSessionsDrawer.vue';
 import WorkerShellDrawer from '@/components/WorkerShellDrawer.vue';
 import { formatDuration, formatRelativeTime, formatTimestamp } from '@/lib/format';
 import { evaluateWorkerHealth, type EvaluatedWorkerHealth } from '@/lib/workerHealth';
@@ -35,6 +37,8 @@ const editNotes = ref('');
 const enrollModalOpen = ref(false);
 const shellWorkerId = ref<string | null>(null);
 const processesWorkerId = ref<string | null>(null);
+const sessionsWorkerId = ref<string | null>(null);
+const filesWorkerId = ref<string | null>(null);
 
 onMounted(() => {
   void fleet.refreshWorkers();
@@ -51,6 +55,8 @@ onBeforeUnmount(() => {
   consoleStore.close();
   closeShell();
   closeProcesses();
+  closeSessions();
+  closeFiles();
 });
 
 const activeConsoleWorker = computed(() =>
@@ -71,17 +77,33 @@ const activeProcessesWorker = computed(() =>
     : null
 );
 
-function openConsole(w: WorkerInventoryView): void {
+const activeSessionsWorker = computed(() =>
+  sessionsWorkerId.value
+    ? fleet.workers.find((w) => w.id === sessionsWorkerId.value) ?? null
+    : null
+);
+
+const activeFilesWorker = computed(() =>
+  filesWorkerId.value
+    ? fleet.workers.find((w) => w.id === filesWorkerId.value) ?? null
+    : null
+);
+
+function openConsole(w: WorkerInventoryView, tab: 'exec' | 'prompt' = 'exec'): void {
   if (!w.online || !session.canOperate) return;
   closeShell();
   closeProcesses();
-  consoleStore.open(w.id);
+  closeSessions();
+  closeFiles();
+  consoleStore.open(w.id, tab);
 }
 
 function openShell(w: WorkerInventoryView): void {
   if (!w.online || w.shell_pty !== true || !session.isAdmin) return;
   consoleStore.close();
   closeProcesses();
+  closeSessions();
+  closeFiles();
   shellWorkerId.value = w.id;
 }
 
@@ -93,11 +115,39 @@ function openProcesses(w: WorkerInventoryView): void {
   if (!w.online || w.introspect !== true || !session.canOperate) return;
   consoleStore.close();
   closeShell();
+  closeSessions();
+  closeFiles();
   processesWorkerId.value = w.id;
 }
 
 function closeProcesses(): void {
   processesWorkerId.value = null;
+}
+
+function openSessions(w: WorkerInventoryView): void {
+  if (!w.online || w.sessions === false || !session.canOperate) return;
+  consoleStore.close();
+  closeShell();
+  closeProcesses();
+  closeFiles();
+  sessionsWorkerId.value = w.id;
+}
+
+function closeSessions(): void {
+  sessionsWorkerId.value = null;
+}
+
+function openFiles(w: WorkerInventoryView): void {
+  if (!w.online || w.files === false || !session.canOperate) return;
+  consoleStore.close();
+  closeShell();
+  closeProcesses();
+  closeSessions();
+  filesWorkerId.value = w.id;
+}
+
+function closeFiles(): void {
+  filesWorkerId.value = null;
 }
 
 const pendingWorkers = computed(() =>
@@ -269,9 +319,9 @@ async function handleFleetApproval(approval: FleetApproval, allow: boolean): Pro
   }
 }
 
-function openWorkerConsoleById(workerId: string): void {
+function openWorkerConsoleById(workerId: string, tab: 'exec' | 'prompt' = 'exec'): void {
   const w = fleet.workers.find((item) => item.id === workerId);
-  if (w) openConsole(w);
+  if (w) openConsole(w, tab);
 }
 
 async function reject(w: WorkerInventoryView): Promise<void> {
@@ -643,6 +693,24 @@ async function reject(w: WorkerInventoryView): Promise<void> {
                       Processes &amp; logs
                     </button>
                     <button
+                      v-if="w.online && w.sessions !== false && session.canOperate"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      :data-testid="`worker-sessions-${w.id}`"
+                      @click="openSessions(w)"
+                    >
+                      Sessions
+                    </button>
+                    <button
+                      v-if="w.online && w.files !== false && session.canOperate"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      :data-testid="`worker-files-${w.id}`"
+                      @click="openFiles(w)"
+                    >
+                      Files
+                    </button>
+                    <button
                       v-if="session.canOperate"
                       type="button"
                       class="btn btn-secondary btn-xs"
@@ -751,6 +819,23 @@ async function reject(w: WorkerInventoryView): Promise<void> {
       :worker-id="processesWorkerId"
       :worker="activeProcessesWorker"
       @close="closeProcesses()"
+    />
+
+    <WorkerSessionsDrawer
+      v-if="sessionsWorkerId"
+      :key="sessionsWorkerId"
+      :worker-id="sessionsWorkerId"
+      :worker="activeSessionsWorker"
+      @close="closeSessions()"
+      @open-console="openWorkerConsoleById($event, 'prompt')"
+    />
+
+    <WorkerFilesDrawer
+      v-if="filesWorkerId"
+      :key="filesWorkerId"
+      :worker-id="filesWorkerId"
+      :worker="activeFilesWorker"
+      @close="closeFiles()"
     />
 
     <EnrollWorkerModal

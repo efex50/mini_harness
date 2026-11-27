@@ -349,6 +349,9 @@ export interface WorkerInventoryView {
   shell_pty?: boolean;
   shell_reattach?: boolean;
   introspect?: boolean;
+  sessions?: boolean;
+  files?: boolean;
+  upload?: boolean;
   health?: WorkerHealth | null;
   health_level?: WorkerHealthLevel | null;
   health_age_secs?: number | null;
@@ -961,4 +964,115 @@ export interface ApprovalsResponse {
 
 export interface ApprovalResolveResponse {
   resolved: boolean;
+}
+
+export interface WorkerSessionSummary {
+  session_id: string;
+  backend: string;
+  agent_name: string;
+  model: string | null;
+  updated_at_secs: number;
+  turn_count: number;
+  preview: string;
+  active_task_id: string | null;
+}
+
+export interface WorkerSessionsResponse {
+  sessions: WorkerSessionSummary[];
+}
+
+export type WorkerSessionEntry =
+  | {
+      kind: 'meta';
+      backend: string;
+      agent_name: string;
+      model: string | null;
+      created_at_secs: number;
+    }
+  | {
+      kind: 'turn';
+      role: string;
+      text: string;
+      ts_secs: number;
+    }
+  | {
+      kind: 'tool';
+      name: string;
+      summary: string;
+      is_error: boolean;
+      ts_secs: number;
+    }
+  | {
+      kind: 'subagent';
+      session_id: string;
+      backend: string;
+      model: string | null;
+      task_summary: string;
+      status: string;
+      ts_secs: number;
+    };
+
+export interface WorkerSessionHistoryResponse {
+  session_id: string;
+  entries: WorkerSessionEntry[];
+  truncated: boolean;
+  total_entries: number;
+}
+
+export interface WorkerSessionResumeRequest {
+  text: string;
+  backend?: string;
+  model?: string;
+  reasoning?: string;
+  timeout_secs?: number;
+  show_thoughts?: boolean;
+}
+
+export interface WorkerSessionResumeResponse {
+  task_id: string;
+}
+
+export interface WorkerSessionTerminateResponse {
+  cancelled: boolean;
+  task_id: string | null;
+}
+
+export type WorkerFileKind = 'file' | 'dir' | 'symlink' | 'other';
+
+export interface WorkerFileEntry {
+  name: string;
+  kind: WorkerFileKind | string;
+  size: number;
+  mtime_secs: number;
+}
+
+export interface WorkerFilesResponse {
+  path: string;
+  entries: WorkerFileEntry[];
+  truncated: boolean;
+}
+
+export interface WorkerFileDownloadResult {
+  blob: Blob;
+  sha256: string | null;
+  size: number;
+  filename: string;
+}
+
+export interface WorkerFileUploadChunkRequest {
+  upload_id: string;
+  path: string;
+  offset: number;
+  b64: string;
+  final_chunk: boolean;
+  sha256?: string;
+  total_size?: number;
+  overwrite?: boolean;
+}
+
+export interface WorkerFileUploadResponse {
+  ok?: boolean;
+  path?: string;
+  size?: number;
+  sha256?: string;
 }

@@ -38,7 +38,12 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("PATCH", ["workers", _]) => AdminLevel::Operator,
         (
             "GET" | "HEAD" | "OPTIONS",
-            ["workers", _, "stream" | "logs" | "processes" | "sessions"]
+            [
+                "workers",
+                _,
+                "stream" | "logs" | "processes" | "sessions" | "files",
+            ]
+            | ["workers", _, "files", "download"]
             | ["workers", _, "sessions", _]
             | ["tasks", _, "output"],
         ) if path.starts_with("/api/") => AdminLevel::Operator,
@@ -61,6 +66,7 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("POST", ["enroll"]) => AdminLevel::Admin,
         ("POST", ["workers", _, "approve" | "reject"]) => AdminLevel::Admin,
         ("POST", ["workers", _, "shell", "ticket"]) => AdminLevel::Admin,
+        ("POST", ["workers", _, "files", "upload"]) => AdminLevel::Admin,
         ("GET", ["workers", _, "shell"]) => AdminLevel::Admin,
         ("GET" | "HEAD" | "OPTIONS", ["workers", _, "shells"]) => AdminLevel::Admin,
         ("GET" | "HEAD" | "OPTIONS", ["recordings"] | ["recordings", _]) => AdminLevel::Admin,
@@ -106,6 +112,13 @@ mod tests {
             ("GET", "/api/workers/w1/sessions/abc", Operator),
             ("POST", "/api/workers/w1/sessions/abc/resume", Operator),
             ("POST", "/api/workers/w1/sessions/abc/terminate", Operator),
+            ("GET", "/api/workers/w1/files", Operator),
+            ("GET", "/api/workers/w1/files/download", Operator),
+            ("POST", "/api/workers/w1/files/upload", Admin),
+            ("POST", "/api/workers/w1/files", Admin),
+            ("DELETE", "/api/workers/w1/files", Admin),
+            ("GET", "/api/workers/w1/files/upload", Admin),
+            ("GET", "/api/workers/w1/files/other", Admin),
             ("POST", "/api/workers/w1/sessions", Admin),
             ("DELETE", "/api/workers/w1/sessions/abc", Admin),
             ("GET", "/api/workers/w1/sessions/abc/resume", Admin),

@@ -24,11 +24,20 @@ import type {
   TasksQueryParams,
   TasksResponse,
   WorkerApproveResponse,
+  WorkerFileDownloadResult,
+  WorkerFilesResponse,
+  WorkerFileUploadChunkRequest,
+  WorkerFileUploadResponse,
   WorkerKillProcessRequest,
   WorkerKillProcessResponse,
   WorkerLogsResponse,
   WorkerProcessesResponse,
   WorkerRejectResponse,
+  WorkerSessionHistoryResponse,
+  WorkerSessionResumeRequest,
+  WorkerSessionResumeResponse,
+  WorkerSessionsResponse,
+  WorkerSessionTerminateResponse,
   WorkerShellsResponse,
   WorkerShellTicketRequest,
   WorkerShellTicketResponse,
@@ -399,4 +408,96 @@ export async function fetchRecordingCast(id: string): Promise<string> {
 
 export function recordingDownloadUrl(id: string): string {
   return `/api/recordings/${encodeURIComponent(id)}`;
+}
+
+export function formatWorkerApiError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    if (err.status === 409) return 'Not supported by this worker';
+    if (err.status === 413) return 'File exceeds 32 MiB limit';
+    return err.message;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
+export async function fetchWorkerSessions(id: string): Promise<WorkerSessionsResponse> {
+  return apiGet<WorkerSessionsResponse>(`/api/workers/${encodeURIComponent(id)}/sessions`);
+}
+
+export async function fetchWorkerSessionHistory(
+  id: string,
+  sessionId: string,
+  maxBytes = 262144
+): Promise<WorkerSessionHistoryResponse> {
+  const qs = new URLSearchParams();
+  qs.set('max_bytes', String(maxBytes));
+  return apiGet<WorkerSessionHistoryResponse>(
+    `/api/workers/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}?${qs.toString()}`
+  );
+}
+
+export async function resumeWorkerSession(
+  id: string,
+  sessionId: string,
+  payload: WorkerSessionResumeRequest
+): Promise<WorkerSessionResumeResponse> {
+  return apiPost<WorkerSessionResumeResponse>(
+    `/api/workers/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}/resume`,
+    payload
+  );
+}
+
+export async function terminateWorkerSession(
+  id: string,
+  sessionId: string
+): Promise<WorkerSessionTerminateResponse> {
+  return apiPost<WorkerSessionTerminateResponse>(
+    `/api/workers/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}/terminate`,
+    {}
+  );
+}
+
+export async function fetchWorkerFiles(id: string, path = ''): Promise<WorkerFilesResponse> {
+  const qs = new URLSearchParams();
+  qs.set('path', path);
+  return apiGet<WorkerFilesResponse>(
+    `/api/workers/${encodeURIComponent(id)}/files?${qs.toString()}`
+  );
+}
+
+export async function downloadWorkerFile(
+  id: string,
+  path: string
+): Promise<WorkerFileDownloadResult> {
+  const qs = new URLSearchParams();
+  qs.set('path', path);
+  const url = `/api/workers/${encodeURIComponent(id)}/files/download?${qs.toString()}`;
+  const { resp, errorBody } = await executeWithStepUp(url, () => ({
+    method: 'GET',
+    credentials: 'same-origin',
+  }));
+
+  if (!resp.ok) {
+    throw new ApiError(resp.status, extractErrorMessage(resp.status, errorBody), errorBody);
+  }
+
+  const sha256 = resp.headers.get('X-Content-SHA256');
+  const blob = await resp.blob();
+  const segments = path.split('/').filter(Boolean);
+  const filename = segments[segments.length - 1] ?? 'download';
+  return {
+    blob,
+    sha256,
+    size: blob.size,
+    filename,
+  };
+}
+
+export async function uploadWorkerFileChunk(
+  id: string,
+  payload: WorkerFileUploadChunkRequest
+): Promise<WorkerFileUploadResponse> {
+  return apiPost<WorkerFileUploadResponse>(
+    `/api/workers/${encodeURIComponent(id)}/files/upload`,
+    payload
+  );
 }
