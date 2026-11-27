@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ApiError, fetchApprovals, resolveApproval } from '@/api/http';
 import EnrollWorkerModal from '@/components/EnrollWorkerModal.vue';
+import SecretCard from '@/components/SecretCard.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import WorkerConsoleDrawer from '@/components/WorkerConsoleDrawer.vue';
 import WorkerFilesDrawer from '@/components/WorkerFilesDrawer.vue';
@@ -14,7 +15,12 @@ import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
 import { useToastsStore } from '@/stores/toasts';
 import { useWorkerConsoleStore } from '@/stores/workerConsole';
-import type { FleetApproval, WorkerControlAction, WorkerInventoryView } from '@/types/api';
+import type {
+  EnrollWorkerResponse,
+  FleetApproval,
+  WorkerControlAction,
+  WorkerInventoryView,
+} from '@/types/api';
 
 const fleet = useFleetStore();
 const session = useSessionStore();
@@ -35,6 +41,7 @@ const editExtra = ref('');
 const editRemoved = ref('');
 const editNotes = ref('');
 const enrollModalOpen = ref(false);
+const reactivateModal = ref<{ workerId: string; response: EnrollWorkerResponse } | null>(null);
 const shellWorkerId = ref<string | null>(null);
 const processesWorkerId = ref<string | null>(null);
 const sessionsWorkerId = ref<string | null>(null);
@@ -331,6 +338,46 @@ async function reject(w: WorkerInventoryView): Promise<void> {
   }
   await withBusy(w.id, () => fleet.rejectWorker(w.id));
 }
+
+async function freezeIdentity(w: WorkerInventoryView): Promise<void> {
+  if (!session.isAdmin || !w.has_identity) return;
+  await withBusy(w.id, async () => {
+    await fleet.freezeWorker(w.id);
+  });
+}
+
+async function unfreezeIdentity(w: WorkerInventoryView): Promise<void> {
+  if (!session.isAdmin || !w.has_identity) return;
+  await withBusy(w.id, async () => {
+    await fleet.unfreezeWorker(w.id);
+  });
+}
+
+async function revokeIdentity(w: WorkerInventoryView): Promise<void> {
+  if (!session.isAdmin || !w.has_identity) return;
+  if (
+    !window.confirm(
+      `Revoke Ed25519 identity for worker ${w.id}? It will be disconnected and must be re-activated to reconnect.`
+    )
+  ) {
+    return;
+  }
+  await withBusy(w.id, async () => {
+    await fleet.revokeWorker(w.id);
+  });
+}
+
+async function reactivateIdentity(w: WorkerInventoryView): Promise<void> {
+  if (!session.isAdmin || !w.has_identity) return;
+  await withBusy(w.id, async () => {
+    const response = await fleet.reactivateWorker(w.id);
+    reactivateModal.value = { workerId: w.id, response };
+  });
+}
+
+function closeReactivateModal(): void {
+  reactivateModal.value = null;
+}
 </script>
 
 <template>
@@ -557,6 +604,33 @@ async function reject(w: WorkerInventoryView): Promise<void> {
                   <div class="cell-primary">{{ w.id }}</div>
                   <div class="cell-sub">{{ w.hostname }}</div>
                   <div class="cell-sub">{{ [w.os, w.arch].filter(Boolean).join('/') }}</div>
+                  <div class="cell-sub action-row" style="margin-top: 4px; flex-wrap: wrap">
+                    <span
+                      v-if="w.has_identity"
+                      class="badge-subtle badge-emerald"
+                      title="Worker authenticates with an Ed25519 keypair"
+                      :data-testid="`worker-identity-badge-${w.id}`"
+                    >Ed25519</span>
+                    <span
+                      v-else
+                      class="badge-subtle"
+                      title="Legacy shared-token worker without per-worker Ed25519 identity"
+                      :data-testid="`worker-identity-badge-${w.id}`"
+                    >legacy</span>
+                    <span
+                      v-if="w.has_identity && w.identity_status === 'frozen'"
+                      class="badge-subtle badge-amber"
+                      :data-testid="`worker-identity-status-${w.id}`"
+                    >frozen</span>
+                    <span
+                      v-else-if="w.has_identity && w.identity_status === 'revoked'"
+                      class="badge-subtle badge-rose"
+                      :data-testid="`worker-identity-status-${w.id}`"
+                    >revoked</span>
+                  </div>
+                  <div v-if="w.activated_by_token_name" class="cell-sub">
+                    via <span class="mono">{{ w.activated_by_token_name }}</span>
+                  </div>
                 </td>
                 <td>
                   <StatusPill :status="w.status" />
@@ -762,6 +836,39 @@ async function reject(w: WorkerInventoryView): Promise<void> {
                       :disabled="busyIds.has(w.id)"
                       @click="forget(w)"
                     >Forget</button>
+                    <template v-if="w.has_identity && session.isAdmin">
+                      <button
+                        v-if="(w.identity_status ?? 'active') === 'active'"
+                        type="button"
+                        class="btn btn-amber btn-xs"
+                        :disabled="busyIds.has(w.id)"
+                        :data-testid="`worker-freeze-${w.id}`"
+                        @click="freezeIdentity(w)"
+                      >Freeze</button>
+                      <button
+                        v-if="w.identity_status === 'frozen'"
+                        type="button"
+                        class="btn btn-emerald btn-xs"
+                        :disabled="busyIds.has(w.id)"
+                        :data-testid="`worker-unfreeze-${w.id}`"
+                        @click="unfreezeIdentity(w)"
+                      >Unfreeze</button>
+                      <button
+                        v-if="w.identity_status !== 'revoked'"
+                        type="button"
+                        class="btn btn-rose btn-xs"
+                        :disabled="busyIds.has(w.id)"
+                        :data-testid="`worker-revoke-${w.id}`"
+                        @click="revokeIdentity(w)"
+                      >Revoke</button>
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-xs"
+                        :disabled="busyIds.has(w.id)"
+                        :data-testid="`worker-reactivate-${w.id}`"
+                        @click="reactivateIdentity(w)"
+                      >Re-activate</button>
+                    </template>
                   </div>
                 </td>
               </tr>
@@ -842,6 +949,57 @@ async function reject(w: WorkerInventoryView): Promise<void> {
       v-if="enrollModalOpen"
       @close="enrollModalOpen = false"
     />
+
+    <div
+      v-if="reactivateModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="reactivate-modal-title"
+      data-testid="reactivate-worker-modal"
+      @click.self="closeReactivateModal"
+      @keydown.esc="closeReactivateModal"
+    >
+      <div class="modal-card modal-card-wide">
+        <div class="modal-head">
+          <div>
+            <h2 id="reactivate-modal-title" class="modal-title">
+              Re-activate worker {{ reactivateModal.workerId }}
+            </h2>
+            <p class="modal-subtitle">
+              One-time reactivation command to issue a new Ed25519 identity for this worker.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            aria-label="Close modal"
+            @click="closeReactivateModal"
+          >
+            &times;
+          </button>
+        </div>
+        <div class="modal-body">
+          <SecretCard
+            :id="reactivateModal.response.token.id"
+            :name="reactivateModal.response.token.name"
+            :role="String(reactivateModal.response.token.role)"
+            :secret="reactivateModal.response.command"
+            title="One-time Reactivation Command"
+            copy-label="Copy Command"
+            :hint="reactivateModal.response.expires_at == null ? 'Shown only once. Never expires (DEBUG unlimited).' : `Shown only once. Expires at ${formatTimestamp(reactivateModal.response.expires_at)} unless used.`"
+          />
+          <p class="text-xs text-amber enroll-warning">
+            Run this command on <span class="mono">{{ reactivateModal.workerId }}</span> to rotate/re-activate its Ed25519 keypair. The secret cannot be retrieved after closing this dialog.
+          </p>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-primary btn-sm" @click="closeReactivateModal">
+              Done
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 

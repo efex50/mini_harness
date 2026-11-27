@@ -260,7 +260,12 @@ async fn connect_worker_with_shell_reattach(
             sessions: false,
             files: false,
             upload: false,
+            ed25519_auth: false,
         },
+        auth_mode: None,
+        pubkey: None,
+        new_pubkey: None,
+        worker_name: None,
     };
     let mut line = serde_json::to_string(&hello).unwrap();
     line.push('\n');
@@ -315,7 +320,12 @@ async fn connect_worker_with_caps(
             sessions: false,
             files: false,
             upload: false,
+            ed25519_auth: false,
         },
+        auth_mode: None,
+        pubkey: None,
+        new_pubkey: None,
+        worker_name: None,
     };
     let mut line = serde_json::to_string(&hello).unwrap();
     line.push('\n');
@@ -411,7 +421,7 @@ async fn login_cookie_csrf_origin_and_logout_flow() {
     let origin = format!("http://{}", h.admin_addr);
 
     // Missing X-MH-CSRF on cookie-authenticated POST -> 403.
-    let token_body = json!({ "name": "csrf-test", "role": "worker" }).to_string();
+    let token_body = json!({ "name": "csrf-test", "role": "worker", "ttl_secs": 3600 }).to_string();
     let missing_csrf = send_http(
         h.admin_addr,
         "POST",
@@ -518,7 +528,7 @@ async fn bearer_token_manages_worker_tokens_and_kicks_live_worker() {
     let bearer = format!("Bearer {ADMIN_TOKEN}");
 
     // 1. Create worker token via Bearer auth (CSRF exempt).
-    let create_body = json!({ "name": "gpu-box", "role": "worker" }).to_string();
+    let create_body = json!({ "name": "gpu-box", "role": "worker", "ttl_secs": 3600 }).to_string();
     let created_resp = send_http(
         h.admin_addr,
         "POST",
@@ -669,7 +679,7 @@ async fn audit_endpoint_records_login_and_token_actions_without_secrets() {
         "POST",
         "/api/tokens",
         &[("Authorization", &bearer)],
-        Some(&json!({ "name": "audited-box", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "audited-box", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     assert_eq!(created.status, 201);
@@ -765,7 +775,7 @@ async fn admin_roles_viewer_operator_admin_are_enforced() {
     let (r, viewer_id, viewer_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "watcher", "role": "admin", "admin_level": "viewer" }),
+        json!({ "name": "watcher", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
     )
     .await;
     assert_eq!(r.status, 201, "{}", r.body);
@@ -773,7 +783,7 @@ async fn admin_roles_viewer_operator_admin_are_enforced() {
     let (r, _, operator_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "oncall", "role": "admin", "admin_level": "operator" }),
+        json!({ "name": "oncall", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 }),
     )
     .await;
     assert_eq!(r.status, 201, "{}", r.body);
@@ -781,7 +791,7 @@ async fn admin_roles_viewer_operator_admin_are_enforced() {
     let (r, _, _) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "nolevel", "role": "admin" }),
+        json!({ "name": "nolevel", "role": "admin", "ttl_secs": 3600 }),
     )
     .await;
     assert_eq!(r.status, 400, "{}", r.body);
@@ -825,7 +835,7 @@ async fn admin_roles_viewer_operator_admin_are_enforced() {
         "POST",
         "/api/tokens",
         &[("Authorization", &viewer)],
-        Some(&json!({ "name": "x", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "x", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     assert_eq!(r.status, 403);
@@ -863,14 +873,14 @@ async fn admin_roles_viewer_operator_admin_are_enforced() {
     let (r, _, _) = api_create(
         h.admin_addr,
         &operator,
-        json!({ "name": "w", "role": "worker" }),
+        json!({ "name": "w", "role": "worker", "ttl_secs": 3600 }),
     )
     .await;
     assert_eq!(r.status, 403);
     let (r, _, _) = api_create(
         h.admin_addr,
         &operator,
-        json!({ "name": "escalate", "role": "admin", "admin_level": "admin" }),
+        json!({ "name": "escalate", "role": "admin", "admin_level": "admin", "ttl_secs": 3600 }),
     )
     .await;
     assert_eq!(r.status, 403);
@@ -889,7 +899,7 @@ async fn admin_roles_viewer_operator_admin_are_enforced() {
     let (r, _, admin_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "boss", "role": "admin", "admin_level": "admin" }),
+        json!({ "name": "boss", "role": "admin", "admin_level": "admin", "ttl_secs": 3600 }),
     )
     .await;
     assert_eq!(r.status, 201);
@@ -897,7 +907,7 @@ async fn admin_roles_viewer_operator_admin_are_enforced() {
     let (r, _, _) = api_create(
         h.admin_addr,
         &admin,
-        json!({ "name": "viewer2", "role": "admin", "admin_level": "viewer" }),
+        json!({ "name": "viewer2", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
     )
     .await;
     assert_eq!(r.status, 201, "{}", r.body);
@@ -1003,11 +1013,15 @@ async fn admin_panel_tokens_and_fleet_tokens_are_not_interchangeable() {
     let (_, _, admin_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "panel", "role": "admin", "admin_level": "admin" }),
+        json!({ "name": "panel", "role": "admin", "admin_level": "admin", "ttl_secs": 3600 }),
     )
     .await;
-    let (_, _, ctl_secret) =
-        api_create(h.admin_addr, &root, json!({ "name": "c", "role": "ctl" })).await;
+    let (_, _, ctl_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "c", "role": "ctl", "ttl_secs": 3600 }),
+    )
+    .await;
 
     // Admin-panel token on the fleet ctl handshake is rejected.
     let stream = TcpStream::connect(h.fleet_addr).await.unwrap();
@@ -1108,7 +1122,7 @@ async fn revoking_admin_token_closes_open_sse_streams() {
     let (r, id, secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "watcher", "role": "admin", "admin_level": "viewer" }),
+        json!({ "name": "watcher", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
     )
     .await;
     assert_eq!(r.status, 201, "{}", r.body);
@@ -1175,19 +1189,19 @@ async fn workers_inventory_patch_forget_and_control_guards() {
     let (_, _, wsecret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "w", "role": "worker" }),
+        json!({ "name": "w", "role": "worker", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, viewer_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "v", "role": "admin", "admin_level": "viewer" }),
+        json!({ "name": "v", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, op_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "o", "role": "admin", "admin_level": "operator" }),
+        json!({ "name": "o", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 }),
     )
     .await;
     let viewer = format!("Bearer {viewer_secret}");
@@ -1451,19 +1465,19 @@ async fn worker_console_rbac_exec_stream_cancel_and_errors() {
     let (_, _, wsecret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "w", "role": "worker" }),
+        json!({ "name": "w", "role": "worker", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, viewer_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "v", "role": "admin", "admin_level": "viewer" }),
+        json!({ "name": "v", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, op_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "oncall-op", "role": "admin", "admin_level": "operator" }),
+        json!({ "name": "oncall-op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 }),
     )
     .await;
     let viewer = format!("Bearer {viewer_secret}");
@@ -1645,19 +1659,19 @@ async fn task_history_exec_output_rbac_filter_and_rerun() {
     let (_, _, wsecret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "w", "role": "worker" }),
+        json!({ "name": "w", "role": "worker", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, viewer_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "v", "role": "admin", "admin_level": "viewer" }),
+        json!({ "name": "v", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, op_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "oncall-op", "role": "admin", "admin_level": "operator" }),
+        json!({ "name": "oncall-op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 }),
     )
     .await;
     let viewer = format!("Bearer {viewer_secret}");
@@ -1891,19 +1905,19 @@ async fn bulk_exec_grouping_rbac_sse_history_and_rerun() {
     let (_, _, wsecret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "w", "role": "worker" }),
+        json!({ "name": "w", "role": "worker", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, viewer_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "v", "role": "admin", "admin_level": "viewer" }),
+        json!({ "name": "v", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, op_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "bulk-op", "role": "admin", "admin_level": "operator" }),
+        json!({ "name": "bulk-op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 }),
     )
     .await;
     let viewer = format!("Bearer {viewer_secret}");
@@ -2301,19 +2315,19 @@ async fn runbooks_crud_rbac_quoting_and_bulk_execution() {
     let (_, _, wsecret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "w", "role": "worker" }),
+        json!({ "name": "w", "role": "worker", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, viewer_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "rb-viewer", "role": "admin", "admin_level": "viewer" }),
+        json!({ "name": "rb-viewer", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
     )
     .await;
     let (_, _, op_secret) = api_create(
         h.admin_addr,
         &root,
-        json!({ "name": "rb-op", "role": "admin", "admin_level": "operator" }),
+        json!({ "name": "rb-op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 }),
     )
     .await;
     let viewer = format!("Bearer {viewer_secret}");
@@ -2650,7 +2664,7 @@ async fn step_up_reauth_gates_sensitive_actions_for_cookie_sessions() {
         ("X-MH-CSRF", csrf.as_str()),
         ("Content-Type", "application/json"),
     ];
-    let token_body = json!({ "name": "stepup", "role": "worker" }).to_string();
+    let token_body = json!({ "name": "stepup", "role": "worker", "ttl_secs": 3600 }).to_string();
 
     // Fresh right after login.
     let sess = send_http(h.admin_addr, "GET", "/api/session", &hdrs[..1], None).await;
@@ -2776,7 +2790,10 @@ async fn enroll_endpoint_rbac_command_binding_and_no_secret_in_audit() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+        Some(
+            &json!({ "name": "op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 })
+                .to_string(),
+        ),
     )
     .await;
     assert_eq!(op_tok.status, 201);
@@ -2804,7 +2821,7 @@ async fn enroll_endpoint_rbac_command_binding_and_no_secret_in_audit() {
     .await;
     assert_eq!(bad_tag.status, 400, "{}", bad_tag.body);
 
-    // Admin creates enrollment token -> 201 with secret, one-line command, expires_at.
+    // Admin creates enrollment/activation token -> 201 with secret, one-line --activation-token command, expires_at.
     let created = send_http(
         h.admin_addr,
         "POST",
@@ -2820,12 +2837,15 @@ async fn enroll_endpoint_rbac_command_binding_and_no_secret_in_audit() {
     let command = body["command"].as_str().unwrap().to_string();
     assert!(secret.starts_with("mht_"), "{secret}");
     assert_eq!(body["token"]["enroll"], true);
+    assert_eq!(body["token"]["activation"], true);
+    assert_eq!(body["token"]["max_uses"], 1);
+    assert_eq!(body["token"]["remaining_uses"], 1);
     assert!(body["token"]["bound_worker"].is_null());
     assert!(body["expires_at"].is_u64());
     assert_eq!(body["expires_at"], body["token"]["expires_at"]);
     assert!(
         command.starts_with(&format!(
-            "mini_harness worker --server {} --token {secret}",
+            "mini_harness worker --server {} --activation-token {secret}",
             h.fleet_addr
         )),
         "{command}"
@@ -2833,7 +2853,7 @@ async fn enroll_endpoint_rbac_command_binding_and_no_secret_in_audit() {
     assert!(command.contains(" --tag edge --tag gpu"), "{command}");
     assert!(!command.contains('\n'), "{command}");
 
-    // Worker connects using the enrollment secret -> binds bound_worker and clears expires_at.
+    // Legacy worker connects using the enrollment secret -> binds bound_worker and clears expires_at.
     let (welcome, _r, _w) = connect_worker(h.fleet_addr, "edge-node-1", &secret).await;
     assert!(welcome.ok, "{welcome:?}");
 
@@ -2862,7 +2882,46 @@ async fn enroll_endpoint_rbac_command_binding_and_no_secret_in_audit() {
     assert!(!welcome2.ok);
     assert_eq!(welcome2.error.as_deref(), Some("unauthorized"));
 
-    // Audit contains token.enroll and worker.enrolled, and NEVER the secret.
+    // G13 Ed25519 activation via POST /api/enroll consumes 1 use and audits worker.activated without secret.
+    let created_act = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/enroll",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "edge-act", "ttl_secs": 300, "tags": ["edge"] }).to_string()),
+    )
+    .await;
+    assert_eq!(created_act.status, 201, "{}", created_act.body);
+    let act_body = created_act.json();
+    let act_token_id = act_body["token"]["id"].as_str().unwrap().to_string();
+    let act_secret = act_body["secret"].as_str().unwrap().to_string();
+    assert_eq!(act_body["token"]["activation"], true);
+    assert_eq!(act_body["token"]["max_uses"], 1);
+    assert_eq!(act_body["token"]["remaining_uses"], 1);
+
+    let (pkcs8, pubkey) = mini_harness::fleet::identity::generate_ed25519_keypair().unwrap();
+    let pkcs8_b64 = b64_encode(&pkcs8);
+    let pubkey_b64 = b64_encode(&pubkey);
+    let (act_welcome, _act_r, _act_w) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: mini_harness::fleet::proto::WORKER_AUTH_ACTIVATE,
+            worker_id: "temp",
+            worker_name: Some("edge-act"),
+            hostname: "edgehost",
+            token: Some(&act_secret),
+            pubkey_b64: &pubkey_b64,
+            pkcs8_b64: &pkcs8_b64,
+            new_pubkey_b64: None,
+            tags: vec!["edge".to_string()],
+            nonce: "n-enroll-act",
+        },
+    )
+    .await;
+    assert!(act_welcome.ok, "{act_welcome:?}");
+    let act_wid = act_welcome.worker_id.unwrap();
+
+    // Audit contains token.enroll, worker.enrolled, and worker.activated, and NEVER any secret.
     let audit = send_http(
         h.admin_addr,
         "GET",
@@ -2873,7 +2932,7 @@ async fn enroll_endpoint_rbac_command_binding_and_no_secret_in_audit() {
     .await;
     assert_eq!(audit.status, 200);
     assert!(
-        !audit.body.contains(&secret),
+        !audit.body.contains(&secret) && !audit.body.contains(&act_secret),
         "secret leaked in audit: {}",
         audit.body
     );
@@ -2891,6 +2950,11 @@ async fn enroll_endpoint_rbac_command_binding_and_no_secret_in_audit() {
         r["action"] == "worker.enrolled"
             && r["detail"]["token_id"] == token_id
             && r["detail"]["worker"] == "edge-node-1"
+    }));
+    assert!(recs.iter().any(|r| {
+        r["action"] == "worker.activated"
+            && r["detail"]["token_id"] == act_token_id
+            && r["detail"]["worker"] == act_wid
     }));
 }
 
@@ -2953,7 +3017,10 @@ async fn pending_approval_admin_endpoints_and_rbac() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+        Some(
+            &json!({ "name": "op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 })
+                .to_string(),
+        ),
     )
     .await;
     let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
@@ -2962,7 +3029,7 @@ async fn pending_approval_admin_endpoints_and_rbac() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "wk", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
@@ -3076,7 +3143,10 @@ async fn remote_shell_ticket_auth_ws_echo_acks_and_revocation() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+        Some(
+            &json!({ "name": "op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 })
+                .to_string(),
+        ),
     )
     .await;
     let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
@@ -3086,7 +3156,10 @@ async fn remote_shell_ticket_auth_ws_echo_acks_and_revocation() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "adm2", "role": "admin", "admin_level": "admin" }).to_string()),
+        Some(
+            &json!({ "name": "adm2", "role": "admin", "admin_level": "admin", "ttl_secs": 3600 })
+                .to_string(),
+        ),
     )
     .await;
     let adm2_id = adm2_tok.json()["token"]["id"].as_str().unwrap().to_string();
@@ -3097,7 +3170,7 @@ async fn remote_shell_ticket_auth_ws_echo_acks_and_revocation() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "wk", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
@@ -3659,7 +3732,10 @@ async fn shell_recording_lists_downloads_cast_and_enforces_rbac_and_safe_ids() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+        Some(
+            &json!({ "name": "op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 })
+                .to_string(),
+        ),
     )
     .await;
     let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
@@ -3669,7 +3745,7 @@ async fn shell_recording_lists_downloads_cast_and_enforces_rbac_and_safe_ids() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "wk", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
@@ -3920,7 +3996,7 @@ async fn shell_recording_required_refuses_when_dir_unwritable() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "wk", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
@@ -3978,7 +4054,7 @@ async fn worker_introspect_logs_processes_and_kill_rbac_and_audit() {
         "/api/tokens",
         &[("Authorization", &admin)],
         Some(
-            &json!({ "name": "viewer-intro", "role": "admin", "admin_level": "viewer" })
+            &json!({ "name": "viewer-intro", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 })
                 .to_string(),
         ),
     )
@@ -3990,7 +4066,7 @@ async fn worker_introspect_logs_processes_and_kill_rbac_and_audit() {
         "/api/tokens",
         &[("Authorization", &admin)],
         Some(
-            &json!({ "name": "op-intro", "role": "admin", "admin_level": "operator" }).to_string(),
+            &json!({ "name": "op-intro", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 }).to_string(),
         ),
     )
     .await;
@@ -4001,7 +4077,7 @@ async fn worker_introspect_logs_processes_and_kill_rbac_and_audit() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "wk", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
@@ -4313,7 +4389,10 @@ async fn shell_reattach_shadow_and_shells_listing_e2e() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+        Some(
+            &json!({ "name": "op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 })
+                .to_string(),
+        ),
     )
     .await;
     let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
@@ -4323,7 +4402,7 @@ async fn shell_reattach_shadow_and_shells_listing_e2e() {
         "POST",
         "/api/tokens",
         &[("Authorization", &admin)],
-        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "wk", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
@@ -4729,7 +4808,7 @@ async fn worker_sessions_http_endpoints_step_up_and_audit() {
             ("Authorization", &admin),
             ("Content-Type", "application/json"),
         ],
-        Some(&json!({ "name": "sess-worker", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "sess-worker", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     assert_eq!(tok_resp.status, 201);
@@ -4766,7 +4845,12 @@ async fn worker_sessions_http_endpoints_step_up_and_audit() {
             sessions: true,
             files: false,
             upload: false,
+            ed25519_auth: false,
         },
+        auth_mode: None,
+        pubkey: None,
+        new_pubkey: None,
+        worker_name: None,
     };
     let mut line = serde_json::to_string(&hello).unwrap();
     line.push('\n');
@@ -5023,7 +5107,10 @@ async fn worker_files_http_endpoints_rbac_step_up_and_audit() {
             ("Authorization", &admin),
             ("Content-Type", "application/json"),
         ],
-        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+        Some(
+            &json!({ "name": "op", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 })
+                .to_string(),
+        ),
     )
     .await;
     assert_eq!(op_resp.status, 201);
@@ -5037,7 +5124,7 @@ async fn worker_files_http_endpoints_rbac_step_up_and_audit() {
             ("Authorization", &admin),
             ("Content-Type", "application/json"),
         ],
-        Some(&json!({ "name": "file-worker", "role": "worker" }).to_string()),
+        Some(&json!({ "name": "file-worker", "role": "worker", "ttl_secs": 3600 }).to_string()),
     )
     .await;
     assert_eq!(tok_resp.status, 201);
@@ -5074,7 +5161,12 @@ async fn worker_files_http_endpoints_rbac_step_up_and_audit() {
             sessions: false,
             files: true,
             upload: true,
+            ed25519_auth: false,
         },
+        auth_mode: None,
+        pubkey: None,
+        new_pubkey: None,
+        worker_name: None,
     };
     let mut line = serde_json::to_string(&hello).unwrap();
     line.push('\n');
@@ -5351,4 +5443,1100 @@ async fn worker_files_http_endpoints_rbac_step_up_and_audit() {
     worker_task.abort();
     drop(rpc);
     drop(h);
+}
+
+struct Ed25519HelloOpts<'a> {
+    auth_mode: &'a str,
+    worker_id: &'a str,
+    worker_name: Option<&'a str>,
+    hostname: &'a str,
+    token: Option<&'a str>,
+    pubkey_b64: &'a str,
+    pkcs8_b64: &'a str,
+    new_pubkey_b64: Option<&'a str>,
+    tags: Vec<String>,
+    nonce: &'a str,
+}
+
+async fn connect_worker_ed25519(
+    fleet_addr: SocketAddr,
+    opts: Ed25519HelloOpts<'_>,
+) -> (
+    Welcome,
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    use mini_harness::fleet::identity;
+    use mini_harness::fleet::proto::{AuthChallenge, AuthResponse, WORKER_AUTH_ACTIVATE};
+
+    let stream = TcpStream::connect(fleet_addr).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let hello = WorkerHello {
+        msg_type: "worker_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token: opts.token.map(ToString::to_string),
+        id: opts.worker_id.to_string(),
+        nonce: opts.nonce.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        hostname: opts.hostname.to_string(),
+        cwd: "/tmp".to_string(),
+        tags: opts.tags,
+        permission: "auto-read".to_string(),
+        allow_outside_workspace: false,
+        caps: WorkerCaps {
+            tools: vec!["read".to_string()],
+            prompt: true,
+            max_tasks: 1,
+            max_inflight: 4,
+            ed25519_auth: true,
+            ..Default::default()
+        },
+        auth_mode: Some(opts.auth_mode.to_string()),
+        pubkey: Some(opts.pubkey_b64.to_string()),
+        new_pubkey: opts.new_pubkey_b64.map(ToString::to_string),
+        worker_name: opts.worker_name.map(ToString::to_string),
+    };
+    let mut line = serde_json::to_string(&hello).unwrap();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+
+    let mut reader = BufReader::new(r);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await.unwrap();
+
+    if let Ok(chal) = serde_json::from_str::<AuthChallenge>(resp_line.trim())
+        && chal.msg_type == "auth_challenge"
+    {
+        let transcript_wid = if opts.auth_mode == WORKER_AUTH_ACTIVATE {
+            "__activate__"
+        } else {
+            opts.worker_id
+        };
+        let sig = identity::sign_auth_challenge(
+            opts.pkcs8_b64,
+            transcript_wid,
+            &chal.challenge,
+            opts.nonce,
+            opts.new_pubkey_b64,
+        )
+        .unwrap();
+        let auth_resp = AuthResponse {
+            msg_type: "auth_response".to_string(),
+            signature: sig,
+        };
+        let mut sig_line = serde_json::to_string(&auth_resp).unwrap();
+        sig_line.push('\n');
+        w.write_all(sig_line.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+
+        resp_line.clear();
+        reader.read_line(&mut resp_line).await.unwrap();
+    }
+
+    let welcome: Welcome = serde_json::from_str(resp_line.trim()).unwrap();
+    (welcome, reader, w)
+}
+
+async fn spawn_harness_with_agent_cmd(tempdir: TempDir, custom_cmd: String) -> HttpTestHarness {
+    let token_path = tempdir.path().join("tokens.json");
+    let fleet_cfg = FleetServerConfig {
+        token_store_path: Some(token_path),
+        heartbeat: Duration::from_secs(30),
+        ping_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let state = Arc::new(FleetState::try_new(fleet_cfg.clone(), None).unwrap());
+    let core: AdminCore = state.admin_core();
+
+    let fleet_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fleet_addr = fleet_listener.local_addr().unwrap();
+    let srv_cfg = ServerConfig {
+        listen: fleet_addr.to_string(),
+        token: None,
+        default_backend: BackendPreset::Custom,
+        custom_cmd: Some("cat".to_string()),
+        allow_agent_tools: false,
+        fleet: fleet_cfg,
+        tls: None,
+    };
+    let fleet_task = tokio::spawn(async move {
+        let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;
+    });
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let admin_cfg = AdminServerConfig {
+        listen: admin_addr.to_string(),
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        extra_hosts: Vec::new(),
+        tls: None,
+        insecure_non_loopback: false,
+        step_up_window: None,
+        agent_cfg: AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some(custom_cmd),
+            fleet_addr: fleet_addr.to_string(),
+            fleet_tls: None,
+            autoapprove: false,
+        },
+        shell_recording: ShellRecording::Optional,
+        shell_record_input: false,
+    };
+    let agent = AdminAgent::new(core.clone(), admin_cfg.agent_cfg.clone());
+    let admin_task = tokio::spawn(async move {
+        let _ = serve_admin_with_listener(admin_listener, admin_cfg, core, agent).await;
+    });
+
+    HttpTestHarness {
+        admin_addr,
+        fleet_addr,
+        admin_task,
+        fleet_task,
+        _tempdir: tempdir,
+    }
+}
+
+#[tokio::test]
+async fn g1_viewer_agent_sse_never_sees_plaintext_token_secret() {
+    let tempdir = TempDir::new().unwrap();
+    let script_path = tempdir.path().join("mock_agent_g1.py");
+    let script = r#"
+import json, os, socket, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv_line():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+def call_client(req_id, method, params):
+    send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+    while True:
+        msg = recv_line()
+        if msg is None:
+            raise RuntimeError("EOF")
+        if msg.get("id") == req_id:
+            return msg
+
+mcp_servers = []
+session_id = "sess_g1_1"
+
+while True:
+    msg = recv_line()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "MockG1", "version": "0.1.0"},
+                "agentCapabilities": {},
+            },
+        })
+    elif method == "session/new":
+        mcp_servers = params.get("mcpServers", [])
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id}})
+    elif method == "session/prompt":
+        perm = call_client(100, "session/request_permission", {
+            "sessionId": session_id,
+            "toolCall": {
+                "toolCallId": "tc_g1",
+                "title": "mcp__mini-harness-admin__admin_tokens",
+                "kind": "execute",
+                "rawInput": {"action": "create", "name": "sse-worker", "role": "worker", "ttl_secs": 3600},
+            },
+            "options": [
+                {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+            ],
+        })
+        assert perm["result"]["outcome"]["optionId"] == "allow_once"
+        bridge_addr = mcp_servers[0]["args"][2]
+        host, port = bridge_addr.rsplit(":", 1)
+        secret = os.environ["MINI_HARNESS_ADMIN_BRIDGE_SECRET"]
+        with socket.create_connection((host, int(port)), timeout=15) as s:
+            s.sendall((json.dumps({"type": "admin_bridge_auth", "secret": secret}) + "\n").encode())
+            s.sendall((json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "harness/tool_call",
+                "params": {
+                    "name": "admin_tokens",
+                    "arguments": {"action": "create", "name": "sse-worker", "role": "worker", "ttl_secs": 3600},
+                },
+            }) + "\n").encode())
+            f = s.makefile("r", encoding="utf-8")
+            res = json.loads(f.readline())
+            assert res["result"]["isError"] is False, res
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&script_path, script).unwrap();
+
+    let h =
+        spawn_harness_with_agent_cmd(tempdir, format!("python3 {}", script_path.display())).await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+
+    let (vr, _, viewer_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "g1-viewer", "role": "admin", "admin_level": "viewer", "ttl_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(vr.status, 201, "{}", vr.body);
+    let (or, _, _op_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "g1-operator", "role": "admin", "admin_level": "operator", "ttl_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(or.status, 201, "{}", or.body);
+    let (ar, _, admin_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "g1-admin", "role": "admin", "admin_level": "admin", "ttl_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(ar.status, 201, "{}", ar.body);
+
+    let viewer = format!("Bearer {viewer_secret}");
+    let admin = format!("Bearer {admin_secret}");
+
+    // Open /api/agent/stream SSE for BOTH Viewer and Admin.
+    let viewer_sse = open_sse(h.admin_addr, "/api/agent/stream", &viewer).await;
+    let admin_sse = open_sse(h.admin_addr, "/api/agent/stream", &admin).await;
+
+    // Trigger agent prompt as Admin.
+    let prompt_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/agent/prompt",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "text": "create worker token" }).to_string()),
+    )
+    .await;
+    assert_eq!(prompt_resp.status, 202, "{}", prompt_resp.body);
+
+    // Read Admin SSE until approval_request, approve it, then read both streams until turn_done.
+    let mut admin_lines = BufReader::new(admin_sse).lines();
+    let mut viewer_lines = BufReader::new(viewer_sse).lines();
+    let mut admin_secret_ev: Option<Value> = None;
+    let mut admin_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+
+    while tokio::time::Instant::now() < deadline && !admin_done {
+        let line = tokio::time::timeout(Duration::from_secs(10), admin_lines.next_line())
+            .await
+            .expect("admin SSE timeout")
+            .unwrap()
+            .expect("admin SSE closed early");
+        if let Some(data) = line.strip_prefix("data: ") {
+            let ev: Value = serde_json::from_str(data).unwrap();
+            match ev["payload"]["kind"].as_str() {
+                Some("approval_request") => {
+                    let req_id = ev["payload"]["req_id"].as_str().unwrap();
+                    let app_resp = send_http(
+                        h.admin_addr,
+                        "POST",
+                        "/api/agent/approve",
+                        &[
+                            ("Authorization", &admin),
+                            ("Content-Type", "application/json"),
+                        ],
+                        Some(&json!({ "req_id": req_id, "allow": true }).to_string()),
+                    )
+                    .await;
+                    assert_eq!(app_resp.status, 200, "{}", app_resp.body);
+                }
+                Some("token_secret") => {
+                    admin_secret_ev = Some(ev["payload"].clone());
+                }
+                Some("turn_done") => {
+                    admin_done = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(admin_done, "admin SSE did not receive turn_done");
+    let admin_payload = admin_secret_ev.expect("admin SSE did not receive token_secret event");
+    let created_secret = admin_payload["secret"]
+        .as_str()
+        .expect("admin SSE token_secret missing plaintext secret")
+        .to_string();
+    assert!(created_secret.starts_with("mht_"), "{created_secret}");
+    assert_eq!(admin_payload["name"], "sse-worker");
+
+    let mut viewer_raw_lines = Vec::new();
+    let mut viewer_secret_ev: Option<Value> = None;
+    let mut viewer_done = false;
+    while tokio::time::Instant::now() < deadline && !viewer_done {
+        let line = tokio::time::timeout(Duration::from_secs(10), viewer_lines.next_line())
+            .await
+            .expect("viewer SSE timeout")
+            .unwrap()
+            .expect("viewer SSE closed early");
+        viewer_raw_lines.push(line.clone());
+        if let Some(data) = line.strip_prefix("data: ") {
+            let ev: Value = serde_json::from_str(data).unwrap();
+            match ev["payload"]["kind"].as_str() {
+                Some("token_secret") => {
+                    viewer_secret_ev = Some(ev["payload"].clone());
+                }
+                Some("turn_done") => {
+                    viewer_done = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(viewer_done, "viewer SSE did not receive turn_done");
+    let viewer_raw = viewer_raw_lines.join("\n");
+    assert!(
+        !viewer_raw.contains("mht_") && !viewer_raw.contains(&created_secret),
+        "viewer SSE leaked secret: {viewer_raw}"
+    );
+    let viewer_payload = viewer_secret_ev.expect("viewer SSE did not receive token_secret event");
+    assert_eq!(viewer_payload["redacted"], true, "{viewer_payload}");
+    assert!(
+        viewer_payload.get("secret").is_none(),
+        "viewer token_secret must not contain secret key: {viewer_payload}"
+    );
+
+    let _ = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/agent/reset",
+        &[("Authorization", &admin)],
+        Some("{}"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn g16_unlimited_debug_token_requires_explicit_flag_and_audit() {
+    let h = spawn_harness_with(Some(Duration::ZERO)).await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+
+    // 1. Human Admin calling POST /api/tokens without ttl_secs and without debug_unlimited -> 400.
+    let no_ttl = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "name": "missing-ttl", "role": "worker" }).to_string()),
+    )
+    .await;
+    assert_eq!(no_ttl.status, 400, "{}", no_ttl.body);
+
+    // 2. Human Admin calling POST /api/enroll with max_uses: null or ttl_secs: null without debug_unlimited -> 400.
+    let enroll_unlim_uses = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/enroll",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "name": "unlim-uses", "ttl_secs": 600, "max_uses": null }).to_string()),
+    )
+    .await;
+    assert_eq!(enroll_unlim_uses.status, 400, "{}", enroll_unlim_uses.body);
+
+    let enroll_no_exp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/enroll",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "name": "no-exp", "ttl_secs": null, "max_uses": 1 }).to_string()),
+    )
+    .await;
+    assert_eq!(enroll_no_exp.status, 400, "{}", enroll_no_exp.body);
+
+    // 3. Human Admin calling POST /api/tokens with ttl_secs omitted and debug_unlimited: true -> 201 + audited.
+    let dbg_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "name": "dbg-tok", "role": "worker", "debug_unlimited": true }).to_string()),
+    )
+    .await;
+    assert_eq!(dbg_resp.status, 201, "{}", dbg_resp.body);
+    let dbg_json = dbg_resp.json();
+    let dbg_id = dbg_json["token"]["id"].as_str().unwrap().to_string();
+    let dbg_secret = dbg_json["secret"].as_str().unwrap().to_string();
+    assert_eq!(dbg_json["token"]["debug_unlimited"], true);
+    assert!(dbg_json["token"]["expires_at"].is_null());
+
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=token.create&limit=50",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, 200, "{}", audit.body);
+    assert!(
+        !audit.body.contains(&dbg_secret) && !audit.body.contains("mht_"),
+        "secret leaked in audit: {}",
+        audit.body
+    );
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    assert!(recs.iter().any(|r| {
+        r["action"] == "token.create"
+            && r["outcome"] == "ok"
+            && r["detail"]["token_id"] == dbg_id
+            && r["detail"]["debug_unlimited"] == true
+    }));
+
+    // 4. Cookie session without fresh step-up calling POST /api/tokens with debug_unlimited: true -> 403 step_up_required.
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&json!({ "token": ADMIN_TOKEN }).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 200, "{}", login.body);
+    let csrf = login.json()["csrf"].as_str().unwrap().to_string();
+    let cookie = login
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let origin = format!("http://{}", h.admin_addr);
+    let step_up = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-MH-CSRF", &csrf),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({ "name": "dbg-cookie", "role": "worker", "debug_unlimited": true }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(step_up.status, 403, "{}", step_up.body);
+    assert_eq!(step_up.json()["step_up_required"], true);
+}
+
+#[tokio::test]
+async fn g13_activation_ed25519_identity_uses_limit_tags_hijack_and_lifecycle_e2e() {
+    use mini_harness::fleet::identity;
+    use mini_harness::fleet::proto::{
+        WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
+    };
+
+    let h = spawn_harness().await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+
+    // 1. Create a 2-use activation token via POST /api/enroll.
+    let enroll_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/enroll",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({
+                "name": "build",
+                "ttl_secs": 600,
+                "max_uses": 2,
+                "tags": ["build", "gpu"],
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(enroll_resp.status, 201, "{}", enroll_resp.body);
+    let ej = enroll_resp.json();
+    let act_id = ej["token"]["id"].as_str().unwrap().to_string();
+    let act_secret = ej["secret"].as_str().unwrap().to_string();
+    let act_cmd = ej["command"].as_str().unwrap().to_string();
+    assert_eq!(ej["token"]["activation"], true);
+    assert_eq!(ej["token"]["max_uses"], 2);
+    assert_eq!(ej["token"]["remaining_uses"], 2);
+    assert!(act_cmd.contains("--activation-token"), "{act_cmd}");
+
+    // 2. Activate Worker 1 with Ed25519 handshake and an unapproved "evil-tag".
+    let (pkcs8_1, pub_1) = identity::generate_ed25519_keypair().unwrap();
+    let pkcs8_1_b64 = b64_encode(&pkcs8_1);
+    let pub_1_b64 = b64_encode(&pub_1);
+
+    let (w1_welcome, r1, w1_stream) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ACTIVATE,
+            worker_id: "temp",
+            worker_name: Some("build"),
+            hostname: "efeserver",
+            token: Some(&act_secret),
+            pubkey_b64: &pub_1_b64,
+            pkcs8_b64: &pkcs8_1_b64,
+            new_pubkey_b64: None,
+            tags: vec!["build".to_string(), "evil-tag".to_string()],
+            nonce: "n-w1-act",
+        },
+    )
+    .await;
+    assert!(w1_welcome.ok, "{w1_welcome:?}");
+    let w1_id = w1_welcome.worker_id.clone().unwrap();
+    let suffix = w1_id
+        .strip_prefix("build-efeserver-")
+        .expect("worker_id should start with build-efeserver-");
+    assert_eq!(suffix.len(), 6, "{w1_id}");
+    assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()), "{w1_id}");
+
+    // Verify GET /api/tokens shows uses_count=1, remaining_uses=1, exhausted=false.
+    let toks = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let tok_view = toks.json()["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == act_id)
+        .unwrap()
+        .clone();
+    assert_eq!(tok_view["uses_count"], 1);
+    assert_eq!(tok_view["remaining_uses"], 1);
+    assert_eq!(tok_view["exhausted"], false);
+
+    // Verify GET /api/workers shows Worker 1 with has_identity=true, identity_status="active", and tags=["build"] (no evil-tag).
+    let w1_view = poll_worker_status(h.admin_addr, &admin, &w1_id, "online")
+        .await
+        .expect("w1 online");
+    assert_eq!(w1_view["has_identity"], true);
+    assert_eq!(w1_view["identity_status"], "active");
+    let tags1: Vec<String> = w1_view["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(tags1.contains(&"build".to_string()), "{tags1:?}");
+    assert!(!tags1.contains(&"evil-tag".to_string()), "{tags1:?}");
+
+    // 3. Disconnect Worker 1 and reconnect using auth_mode: "ed25519" (NO token).
+    drop(w1_stream);
+    drop(r1);
+    poll_worker_status(h.admin_addr, &admin, &w1_id, "offline")
+        .await
+        .expect("w1 offline");
+
+    let (w1_ed, r1_ed, w1_ed_stream) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ED25519,
+            worker_id: &w1_id,
+            worker_name: None,
+            hostname: "efeserver",
+            token: None,
+            pubkey_b64: &pub_1_b64,
+            pkcs8_b64: &pkcs8_1_b64,
+            new_pubkey_b64: None,
+            tags: vec!["build".to_string(), "evil-tag".to_string()],
+            nonce: "n-w1-ed1",
+        },
+    )
+    .await;
+    assert!(w1_ed.ok, "{w1_ed:?}");
+    poll_worker_status(h.admin_addr, &admin, &w1_id, "online")
+        .await
+        .expect("w1 online after ed25519");
+
+    // 4. G4 hijack attempt: legacy token auth claiming Worker 1's worker_id -> rejected (unauthorized).
+    let (_, _, legacy_secret) = api_create(
+        h.admin_addr,
+        &admin,
+        json!({ "name": "legacy-hijack", "role": "worker", "ttl_secs": 600 }),
+    )
+    .await;
+    let (hj_welcome, _hj_r, _hj_w) = connect_worker(h.fleet_addr, &w1_id, &legacy_secret).await;
+    assert!(!hj_welcome.ok);
+    assert_eq!(hj_welcome.error.as_deref(), Some("unauthorized"));
+
+    // 5. Activate Worker 2 using the same activation token -> different worker_id, uses_count=2, remaining_uses=0, exhausted=true.
+    let (pkcs8_w2, pub_w2) = identity::generate_ed25519_keypair().unwrap();
+    let pkcs8_w2_b64 = b64_encode(&pkcs8_w2);
+    let pub_w2_b64 = b64_encode(&pub_w2);
+    let (w2_welcome, _r2, _w2) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ACTIVATE,
+            worker_id: "temp2",
+            worker_name: Some("build"),
+            hostname: "efeserver2",
+            token: Some(&act_secret),
+            pubkey_b64: &pub_w2_b64,
+            pkcs8_b64: &pkcs8_w2_b64,
+            new_pubkey_b64: None,
+            tags: vec!["gpu".to_string()],
+            nonce: "n-w2-act",
+        },
+    )
+    .await;
+    assert!(w2_welcome.ok, "{w2_welcome:?}");
+    let w2_id = w2_welcome.worker_id.clone().unwrap();
+    assert_ne!(w2_id, w1_id);
+    assert!(w2_id.starts_with("build-"), "{w2_id}");
+
+    let toks2 = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let tok_view2 = toks2.json()["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == act_id)
+        .unwrap()
+        .clone();
+    assert_eq!(tok_view2["uses_count"], 2);
+    assert_eq!(tok_view2["remaining_uses"], 0);
+    assert_eq!(tok_view2["exhausted"], true);
+
+    // 6. Activate Worker 3 using the exhausted token -> rejected with token_exhausted.
+    let (pkcs8_w3, pub_w3) = identity::generate_ed25519_keypair().unwrap();
+    let pkcs8_w3_b64 = b64_encode(&pkcs8_w3);
+    let pub_w3_b64 = b64_encode(&pub_w3);
+    let (w3_welcome, _r3, _w3) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ACTIVATE,
+            worker_id: "temp3",
+            worker_name: Some("build"),
+            hostname: "efeserver3",
+            token: Some(&act_secret),
+            pubkey_b64: &pub_w3_b64,
+            pkcs8_b64: &pkcs8_w3_b64,
+            new_pubkey_b64: None,
+            tags: vec!["build".to_string()],
+            nonce: "n-w3-act",
+        },
+    )
+    .await;
+    assert!(!w3_welcome.ok);
+    assert_eq!(w3_welcome.error.as_deref(), Some("token_exhausted"));
+
+    // 7. Per-worker lifecycle via HTTP API:
+    // Set notes so we verify preservation across revoke + reactivate.
+    let patch_resp = send_http(
+        h.admin_addr,
+        "PATCH",
+        &format!("/api/workers/{w1_id}"),
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "notes": "keep-this-note" }).to_string()),
+    )
+    .await;
+    assert_eq!(patch_resp.status, 200, "{}", patch_resp.body);
+
+    // Freeze kicks live Worker 1 and rejects Ed25519 reconnect with worker_frozen.
+    let freeze_resp = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/workers/{w1_id}/freeze"),
+        &[("Authorization", &admin)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(freeze_resp.status, 200, "{}", freeze_resp.body);
+    assert_eq!(freeze_resp.json()["kicked"], 1);
+    assert_eq!(freeze_resp.json()["worker"]["identity_status"], "frozen");
+    let mut r1_ed = r1_ed;
+    let mut eof_buf = String::new();
+    let eof_n = tokio::time::timeout(Duration::from_secs(3), r1_ed.read_line(&mut eof_buf))
+        .await
+        .expect("freeze kick timeout")
+        .unwrap();
+    assert_eq!(eof_n, 0);
+    drop(w1_ed_stream);
+
+    let (w1_frozen, _, _) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ED25519,
+            worker_id: &w1_id,
+            worker_name: None,
+            hostname: "efeserver",
+            token: None,
+            pubkey_b64: &pub_1_b64,
+            pkcs8_b64: &pkcs8_1_b64,
+            new_pubkey_b64: None,
+            tags: vec![],
+            nonce: "n-w1-frozen",
+        },
+    )
+    .await;
+    assert!(!w1_frozen.ok);
+    assert_eq!(w1_frozen.error.as_deref(), Some("worker_frozen"));
+
+    // Unfreeze restores active status and allows Ed25519 reconnect.
+    let unfreeze_resp = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/workers/{w1_id}/unfreeze"),
+        &[("Authorization", &admin)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(unfreeze_resp.status, 200, "{}", unfreeze_resp.body);
+    assert_eq!(unfreeze_resp.json()["worker"]["identity_status"], "active");
+
+    let (w1_unfr, r1_unfr, w1_unfr_stream) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ED25519,
+            worker_id: &w1_id,
+            worker_name: None,
+            hostname: "efeserver",
+            token: None,
+            pubkey_b64: &pub_1_b64,
+            pkcs8_b64: &pkcs8_1_b64,
+            new_pubkey_b64: None,
+            tags: vec![],
+            nonce: "n-w1-unfr",
+        },
+    )
+    .await;
+    assert!(w1_unfr.ok, "{w1_unfr:?}");
+    drop(w1_unfr_stream);
+    drop(r1_unfr);
+    poll_worker_status(h.admin_addr, &admin, &w1_id, "offline")
+        .await
+        .expect("w1 offline before rotate");
+
+    // Key rotation: rotate key1 -> key2; old key1 rejected, new key2 accepted.
+    let (pkcs8_2, pub_2) = identity::generate_ed25519_keypair().unwrap();
+    let pkcs8_2_b64 = b64_encode(&pkcs8_2);
+    let pub_2_b64 = b64_encode(&pub_2);
+    let (w1_rot, r1_rot, w1_rot_stream) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ROTATE,
+            worker_id: &w1_id,
+            worker_name: None,
+            hostname: "efeserver",
+            token: None,
+            pubkey_b64: &pub_1_b64,
+            pkcs8_b64: &pkcs8_1_b64,
+            new_pubkey_b64: Some(&pub_2_b64),
+            tags: vec![],
+            nonce: "n-w1-rot",
+        },
+    )
+    .await;
+    assert!(w1_rot.ok, "{w1_rot:?}");
+    drop(w1_rot_stream);
+    drop(r1_rot);
+    poll_worker_status(h.admin_addr, &admin, &w1_id, "offline")
+        .await
+        .expect("w1 offline after rotate");
+
+    let (w1_old_rej, _, _) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ED25519,
+            worker_id: &w1_id,
+            worker_name: None,
+            hostname: "efeserver",
+            token: None,
+            pubkey_b64: &pub_1_b64,
+            pkcs8_b64: &pkcs8_1_b64,
+            new_pubkey_b64: None,
+            tags: vec![],
+            nonce: "n-w1-old",
+        },
+    )
+    .await;
+    assert!(!w1_old_rej.ok);
+    assert_eq!(w1_old_rej.error.as_deref(), Some("unauthorized"));
+
+    let (w1_new_ok, mut r1_new, w1_new_stream) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ED25519,
+            worker_id: &w1_id,
+            worker_name: None,
+            hostname: "efeserver",
+            token: None,
+            pubkey_b64: &pub_2_b64,
+            pkcs8_b64: &pkcs8_2_b64,
+            new_pubkey_b64: None,
+            tags: vec![],
+            nonce: "n-w1-new",
+        },
+    )
+    .await;
+    assert!(w1_new_ok.ok, "{w1_new_ok:?}");
+    poll_worker_status(h.admin_addr, &admin, &w1_id, "online")
+        .await
+        .expect("w1 online with key2");
+
+    // Revoke kicks live Worker 1 and rejects Ed25519 reconnect with unauthorized.
+    let revoke_resp = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/workers/{w1_id}/revoke"),
+        &[("Authorization", &admin)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(revoke_resp.status, 200, "{}", revoke_resp.body);
+    assert_eq!(revoke_resp.json()["kicked"], 1);
+    assert_eq!(revoke_resp.json()["worker"]["identity_status"], "revoked");
+    eof_buf.clear();
+    let rev_eof = tokio::time::timeout(Duration::from_secs(3), r1_new.read_line(&mut eof_buf))
+        .await
+        .expect("revoke kick timeout")
+        .unwrap();
+    assert_eq!(rev_eof, 0);
+    drop(w1_new_stream);
+
+    let (w1_rev_rej, _, _) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ED25519,
+            worker_id: &w1_id,
+            worker_name: None,
+            hostname: "efeserver",
+            token: None,
+            pubkey_b64: &pub_2_b64,
+            pkcs8_b64: &pkcs8_2_b64,
+            new_pubkey_b64: None,
+            tags: vec![],
+            nonce: "n-w1-rev",
+        },
+    )
+    .await;
+    assert!(!w1_rev_rej.ok);
+    assert_eq!(w1_rev_rej.error.as_deref(), Some("unauthorized"));
+
+    // Reactivate returns 1-use reactivation token & --reactivate command; activating with key3 restores same worker_id, active status, notes, tags.
+    let react_resp = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/workers/{w1_id}/reactivate"),
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(react_resp.status, 201, "{}", react_resp.body);
+    let rj = react_resp.json();
+    let react_secret = rj["secret"].as_str().unwrap().to_string();
+    let react_cmd = rj["command"].as_str().unwrap().to_string();
+    assert_eq!(rj["token"]["max_uses"], 1);
+    assert_eq!(rj["token"]["reactivate_worker_id"], w1_id);
+    assert!(react_cmd.contains("--activation-token"), "{react_cmd}");
+    assert!(react_cmd.contains("--reactivate"), "{react_cmd}");
+
+    let (pkcs8_3, pub_3) = identity::generate_ed25519_keypair().unwrap();
+    let pkcs8_3_b64 = b64_encode(&pkcs8_3);
+    let pub_3_b64 = b64_encode(&pub_3);
+    let (w1_react, _r1_react, _w1_react_stream) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ACTIVATE,
+            worker_id: "temp-react",
+            worker_name: Some("ignored"),
+            hostname: "efeserver",
+            token: Some(&react_secret),
+            pubkey_b64: &pub_3_b64,
+            pkcs8_b64: &pkcs8_3_b64,
+            new_pubkey_b64: None,
+            tags: vec!["build".to_string(), "evil-tag".to_string()],
+            nonce: "n-w1-react",
+        },
+    )
+    .await;
+    assert!(w1_react.ok, "{w1_react:?}");
+    assert_eq!(w1_react.worker_id.as_deref(), Some(w1_id.as_str()));
+
+    let w1_after = poll_worker_status(h.admin_addr, &admin, &w1_id, "online")
+        .await
+        .expect("w1 online after reactivate");
+    assert_eq!(w1_after["identity_status"], "active");
+    assert_eq!(w1_after["notes"], "keep-this-note");
+    assert_eq!(w1_after["approved_tags"], json!(["build", "gpu"]));
+    assert_eq!(w1_after["tags"], json!(["build"]));
+}
+
+#[tokio::test]
+async fn g13_activation_with_pending_approval_saves_identity_without_reconsuming_token() {
+    use mini_harness::fleet::identity;
+    use mini_harness::fleet::proto::{WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519};
+
+    let h = spawn_harness().await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+
+    let enroll_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/enroll",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({
+                "name": "pending-act",
+                "ttl_secs": 600,
+                "max_uses": 1,
+                "require_approval": true,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(enroll_resp.status, 201, "{}", enroll_resp.body);
+    let ej = enroll_resp.json();
+    let tok_id = ej["token"]["id"].as_str().unwrap().to_string();
+    let secret = ej["secret"].as_str().unwrap().to_string();
+
+    let (pkcs8, pubkey) = identity::generate_ed25519_keypair().unwrap();
+    let pkcs8_b64 = b64_encode(&pkcs8);
+    let pub_b64 = b64_encode(&pubkey);
+
+    // 1. Worker activates with Ed25519 -> pending_approval with assigned worker_id; 1-use token is consumed.
+    let (w_act, _r1, _w1) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ACTIVATE,
+            worker_id: "temp",
+            worker_name: Some("pending-act"),
+            hostname: "pendhost",
+            token: Some(&secret),
+            pubkey_b64: &pub_b64,
+            pkcs8_b64: &pkcs8_b64,
+            new_pubkey_b64: None,
+            tags: vec![],
+            nonce: "n-pend-act",
+        },
+    )
+    .await;
+    assert!(!w_act.ok);
+    assert_eq!(w_act.error.as_deref(), Some("pending_approval"));
+    let assigned_id = w_act
+        .worker_id
+        .clone()
+        .expect("pending_approval welcome must include assigned worker_id");
+
+    let toks = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let tok_view = toks.json()["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == tok_id)
+        .unwrap()
+        .clone();
+    assert_eq!(tok_view["uses_count"], 1);
+    assert_eq!(tok_view["remaining_uses"], 0);
+    assert_eq!(tok_view["exhausted"], true);
+
+    // 2. Worker retries using auth_mode: "ed25519" (NO token) -> still pending_approval.
+    let (w_retry1, _r2, _w2) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ED25519,
+            worker_id: &assigned_id,
+            worker_name: None,
+            hostname: "pendhost",
+            token: None,
+            pubkey_b64: &pub_b64,
+            pkcs8_b64: &pkcs8_b64,
+            new_pubkey_b64: None,
+            tags: vec![],
+            nonce: "n-pend-retry1",
+        },
+    )
+    .await;
+    assert!(!w_retry1.ok);
+    assert_eq!(w_retry1.error.as_deref(), Some("pending_approval"));
+
+    // 3. Admin approves via POST /api/workers/<assigned_id>/approve.
+    let app_resp = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/workers/{assigned_id}/approve"),
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(app_resp.status, 200, "{}", app_resp.body);
+    assert_eq!(app_resp.json()["worker"]["approved"], true);
+
+    // 4. Worker retries via auth_mode: "ed25519" -> Welcome { ok: true }.
+    let (w_retry2, _r3, _w3) = connect_worker_ed25519(
+        h.fleet_addr,
+        Ed25519HelloOpts {
+            auth_mode: WORKER_AUTH_ED25519,
+            worker_id: &assigned_id,
+            worker_name: None,
+            hostname: "pendhost",
+            token: None,
+            pubkey_b64: &pub_b64,
+            pkcs8_b64: &pkcs8_b64,
+            new_pubkey_b64: None,
+            tags: vec![],
+            nonce: "n-pend-retry2",
+        },
+    )
+    .await;
+    assert!(w_retry2.ok, "{w_retry2:?}");
+    assert_eq!(w_retry2.worker_id.as_deref(), Some(assigned_id.as_str()));
 }

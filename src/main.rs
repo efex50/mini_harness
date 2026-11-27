@@ -382,6 +382,14 @@ enum Commands {
         #[arg(long = "require-worker-approval", default_value_t = false)]
         require_worker_approval: bool,
 
+        /// Reject legacy static worker tokens (`--worker-token` / `--token` for workers); require activation tokens
+        #[arg(
+            long = "disable-legacy-worker-token",
+            default_value_t = false,
+            env = "MINI_HARNESS_DISABLE_LEGACY_WORKER_TOKEN"
+        )]
+        disable_legacy_worker_token: bool,
+
         /// Server-side asciinema shell session recording policy (off, optional, required)
         #[arg(
             long = "shell-recording",
@@ -522,6 +530,30 @@ enum Commands {
 
         #[arg(long, env = "MINI_HARNESS_WORKER_TOKEN")]
         token: Option<String>,
+
+        /// One-time or multi-use worker activation token (`mht_...`) for Ed25519 enrollment
+        #[arg(long = "activation-token", env = "MINI_HARNESS_ACTIVATION_TOKEN")]
+        activation_token: Option<String>,
+
+        /// Path to persisted Ed25519 worker identity file (`worker-identity.json`)
+        #[arg(
+            long = "identity-file",
+            value_name = "PATH",
+            env = "MINI_HARNESS_WORKER_IDENTITY"
+        )]
+        identity_file: Option<PathBuf>,
+
+        /// Human-readable worker name hint sent during activation
+        #[arg(long = "name")]
+        name: Option<String>,
+
+        /// Rotate the worker's Ed25519 keypair on connect using the existing identity
+        #[arg(long = "rotate-key", default_value_t = false)]
+        rotate_key: bool,
+
+        /// Re-activate this worker using a reactivation token
+        #[arg(long = "reactivate", default_value_t = false)]
+        reactivate: bool,
 
         #[command(flatten)]
         tls: TlsClientArgs,
@@ -867,9 +899,18 @@ async fn real_main() -> anyhow::Result<()> {
             no_audit_log,
             admin_agent_autoapprove,
             require_worker_approval,
+            disable_legacy_worker_token,
             shell_recording,
             shell_record_input,
         }) => {
+            if worker_token.is_some() && disable_legacy_worker_token {
+                bail!("cannot pass both --worker-token and --disable-legacy-worker-token");
+            }
+            if worker_token.is_some() {
+                eprintln!(
+                    "[fleet] WARNING: --worker-token is a legacy shared static token; prefer per-worker activation tokens (or pass --disable-legacy-worker-token)."
+                );
+            }
             let tls = match (tls_cert, tls_key) {
                 (Some(cert_path), Some(key_path)) => Some(TlsServerOptions {
                     cert_path,
@@ -908,6 +949,7 @@ async fn real_main() -> anyhow::Result<()> {
                 audit_log_path,
                 max_acp,
                 require_worker_approval,
+                disable_legacy_worker_token,
                 ..FleetServerConfig::default()
             };
             if let Some(secs) = heartbeat_secs {
@@ -1085,6 +1127,11 @@ async fn real_main() -> anyhow::Result<()> {
             server_pos,
             server_flag,
             token,
+            activation_token,
+            identity_file,
+            name,
+            rotate_key,
+            reactivate,
             tls,
             id,
             tag,
@@ -1121,6 +1168,11 @@ async fn real_main() -> anyhow::Result<()> {
             let cfg = WorkerConfig {
                 server,
                 token,
+                activation_token,
+                identity_file,
+                worker_name: name,
+                rotate_key,
+                reactivate,
                 tls: tls.into_options(),
                 id: id.unwrap_or_else(default_worker_id),
                 tags: tag,

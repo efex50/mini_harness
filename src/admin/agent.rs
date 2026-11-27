@@ -15,14 +15,14 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::acp::types::{
-    ModelInfo, PermissionOption, SessionModels, SessionUpdateEvent, initialize_params,
-    mcp_server_stdio, new_session_params, parse_session_models, parse_session_update,
-    set_config_option_params, set_model_params,
+    ModelInfo, PermissionOption, SessionModels, SessionUpdateEvent, initialize_params_for,
+    mcp_server_stdio, new_session_params_with_meta, parse_session_models, parse_session_update,
+    set_config_option_params, set_model_params, strict_session_meta,
 };
 use crate::admin::auth::AdminPrincipal;
 use crate::admin::tools::{
-    ADMIN_BRIDGE_SECRET_ENV, ADMIN_MCP_SERVER_NAME, ADMIN_TOOL_NAMES, is_admin_mcp_tool,
-    is_admin_tool_read_only,
+    ADMIN_BRIDGE_SECRET_ENV, ADMIN_MCP_SERVER_NAME, ADMIN_TOOL_NAMES, AGENT_MAX_TOKEN_TTL_SECS,
+    is_admin_mcp_tool, is_admin_tool_read_only,
 };
 use crate::config::{BackendPreset, resolve_backend_command};
 use crate::fleet::ctl::{
@@ -136,6 +136,7 @@ pub struct AdminAgent {
     events_buf: Mutex<VecDeque<AdminAgentEvent>>,
     next_event_id: AtomicU64,
     events_tx: broadcast::Sender<AdminAgentEvent>,
+    admin_events_tx: broadcast::Sender<AdminAgentEvent>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     /// Principal that submitted the prompt of the active turn.
     active_principal: Mutex<Option<AdminPrincipal>>,
@@ -153,6 +154,7 @@ impl AdminAgent {
     /// Creates a new `AdminAgent` backed by `admin` and `cfg`.
     pub fn new(admin: AdminCore, cfg: AdminAgentConfig) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let (admin_events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let default_backend = cfg.default_backend;
         Arc::new(Self {
             admin,
@@ -161,6 +163,7 @@ impl AdminAgent {
             events_buf: Mutex::new(VecDeque::with_capacity(EVENT_RING_CAPACITY)),
             next_event_id: AtomicU64::new(1),
             events_tx,
+            admin_events_tx,
             pending_approvals: Mutex::new(HashMap::new()),
             active_principal: Mutex::new(None),
             next_approval_id: AtomicU64::new(1),
@@ -187,7 +190,8 @@ impl AdminAgent {
             payload,
         };
         push_ring_event(&mut buf, ev.clone());
-        let _ = self.events_tx.send(ev);
+        let _ = self.events_tx.send(ev.clone());
+        let _ = self.admin_events_tx.send(ev);
     }
 
     fn emit_secret(&self, full: Value, redacted: Value) -> bool {
@@ -207,22 +211,40 @@ impl AdminAgent {
             turn,
             payload: redacted,
         };
-        push_ring_event(&mut buf, redacted_ev);
-        self.events_tx.send(full_ev).is_ok()
+        push_ring_event(&mut buf, redacted_ev.clone());
+        let _ = self.events_tx.send(redacted_ev);
+        self.admin_events_tx.send(full_ev).is_ok()
     }
 
-    /// Subscribes to the live SSE event stream, returning buffered events after `last_event_id`.
-    pub fn subscribe(
+    /// Subscribes to the live SSE event stream for `level`, returning buffered events after `last_event_id`.
+    ///
+    /// Only `AdminLevel::Admin` receives plaintext `token_secret` events; `Viewer` and
+    /// `Operator` receive redacted events.
+    pub fn subscribe_for(
         &self,
+        level: AdminLevel,
         last_event_id: Option<u64>,
     ) -> (Vec<AdminAgentEvent>, broadcast::Receiver<AdminAgentEvent>) {
         let buf = self.events_buf.lock().expect("events_buf lock poisoned");
-        let rx = self.events_tx.subscribe();
+        let rx = if level == AdminLevel::Admin {
+            self.admin_events_tx.subscribe()
+        } else {
+            self.events_tx.subscribe()
+        };
         let replay = match last_event_id {
             Some(since) => buf.iter().filter(|ev| ev.id > since).cloned().collect(),
             None => buf.iter().cloned().collect(),
         };
         (replay, rx)
+    }
+
+    /// Subscribes to the live SSE event stream (fail-safe `Viewer` stream), returning buffered
+    /// events after `last_event_id`.
+    pub fn subscribe(
+        &self,
+        last_event_id: Option<u64>,
+    ) -> (Vec<AdminAgentEvent>, broadcast::Receiver<AdminAgentEvent>) {
+        self.subscribe_for(AdminLevel::Viewer, last_event_id)
     }
 
     /// Returns a point-in-time status snapshot for the admin UI.
@@ -623,25 +645,27 @@ impl AdminAgent {
         tasks.push(stderr_task);
 
         let timeout_dur = startup_timeout(&program);
-        let init_res =
-            match tokio::time::timeout(timeout_dur, rpc.request("initialize", initialize_params()))
-                .await
-            {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => {
-                    cleanup_failed_spawn(&mut child, tasks).await;
-                    return Err(anyhow!(
-                        "admin ACP initialize failed for `{program}`: {err:#}"
-                    ));
-                }
-                Err(_) => {
-                    cleanup_failed_spawn(&mut child, tasks).await;
-                    return Err(anyhow!(
-                        "admin ACP initialize timed out after {}s for `{program}`",
-                        timeout_dur.as_secs()
-                    ));
-                }
-            };
+        let init_res = match tokio::time::timeout(
+            timeout_dur,
+            rpc.request("initialize", initialize_params_for(false)),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                cleanup_failed_spawn(&mut child, tasks).await;
+                return Err(anyhow!(
+                    "admin ACP initialize failed for `{program}`: {err:#}"
+                ));
+            }
+            Err(_) => {
+                cleanup_failed_spawn(&mut child, tasks).await;
+                return Err(anyhow!(
+                    "admin ACP initialize timed out after {}s for `{program}`",
+                    timeout_dur.as_secs()
+                ));
+            }
+        };
         let _ = init_res;
 
         let exe =
@@ -668,7 +692,11 @@ impl AdminAgent {
             timeout_dur,
             rpc.request(
                 "session/new",
-                new_session_params(&cwd_str, vec![mcp_server]),
+                new_session_params_with_meta(
+                    &cwd_str,
+                    vec![mcp_server],
+                    Some(strict_session_meta()),
+                ),
             ),
         )
         .await
@@ -1196,7 +1224,8 @@ impl AdminAgent {
     }
 
     /// Pre-flight checks for `admin_tokens` mutations: the prompting principal must be admin
-    /// level, and admin-panel tokens are never touched by the agent.
+    /// level, admin-panel tokens are never touched by the agent, and created tokens must be
+    /// bounded (finite TTL <= 30 days, scoped ctl actions, finite max_uses).
     fn guard_token_mutation(&self, args: &Value) -> Result<()> {
         if self.prompting_level() != Some(AdminLevel::Admin) {
             bail!(
@@ -1204,6 +1233,68 @@ impl AdminAgent {
             );
         }
         let action = normalized_action(args).unwrap_or_default();
+        if action == "create" {
+            if args.get("debug_unlimited").and_then(Value::as_bool) == Some(true) {
+                bail!("admin agent can never create unlimited/debug tokens");
+            }
+            match args.get("ttl_secs") {
+                None | Some(Value::Null) => {
+                    bail!(
+                        "never-expiring tokens are forbidden for the admin agent: 'ttl_secs' is required (60..={AGENT_MAX_TOKEN_TTL_SECS}); only a human admin can create debug unlimited tokens in the Tokens panel"
+                    );
+                }
+                Some(v) => {
+                    let Some(ttl) = v.as_u64() else {
+                        bail!(
+                            "'ttl_secs' must be an integer in 60..={AGENT_MAX_TOKEN_TTL_SECS} (max 30 days)"
+                        );
+                    };
+                    if !(60..=AGENT_MAX_TOKEN_TTL_SECS).contains(&ttl) {
+                        bail!(
+                            "'ttl_secs' must be in 60..={AGENT_MAX_TOKEN_TTL_SECS} (max 30 days), got {ttl}"
+                        );
+                    }
+                }
+            }
+            if args
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("ctl"))
+            {
+                let Some(scope_val) = args.get("scope").filter(|v| !v.is_null()) else {
+                    bail!(
+                        "admin agent cannot create unscoped/allow-all ctl tokens: 'scope' with non-empty 'scope.actions' is required"
+                    );
+                };
+                if !scope_val.is_object() {
+                    bail!("'scope' must be an object with non-empty 'actions' for ctl tokens");
+                }
+                let parsed: TokenScope = serde_json::from_value(scope_val.clone())
+                    .map_err(|e| anyhow!("invalid scope: {e}"))?;
+                let normalized = parsed
+                    .normalized()?
+                    .filter(|s| !s.actions.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "admin agent cannot create unscoped/allow-all ctl tokens: 'scope.actions' must be non-empty"
+                        )
+                    })?;
+                let _ = normalized;
+            }
+            if let Some(mu) = args.get("max_uses") {
+                let Some(n) = mu.as_u64() else {
+                    bail!(
+                        "unlimited-use tokens are forbidden for the admin agent: 'max_uses' must be an integer in 1..=100"
+                    );
+                };
+                if !(1..=100).contains(&n) {
+                    bail!(
+                        "unlimited-use tokens are forbidden for the admin agent: 'max_uses' must be in 1..=100"
+                    );
+                }
+                // max_uses validated here; wired to CreateTokenOpts in G13
+            }
+        }
         if matches!(action.as_str(), "freeze" | "unfreeze" | "revoke")
             && let Some(id) = args.get("id").and_then(Value::as_str).map(str::trim)
             && (id == crate::admin::auth::CLI_ADMIN_TOKEN_ID
@@ -1275,7 +1366,16 @@ impl AdminAgent {
         if let Some(scope) = &opts.scope {
             base["scope"] = json!(scope);
         }
-        let created = match self.admin.create_token_with(name, role, opts) {
+        let res = self.admin.create_token_with(name, role, opts);
+        self.deliver_created_token_for_agent(base, res)
+    }
+
+    fn deliver_created_token_for_agent(
+        &self,
+        base: Value,
+        created_res: Result<crate::fleet::tokens::CreatedToken>,
+    ) -> Result<String> {
+        let created = match created_res {
             Ok(c) => c,
             Err(e) => {
                 self.audit_mutation::<()>("token.create", None, base, &Err(anyhow!("{e:#}")));
@@ -1347,6 +1447,16 @@ impl AdminAgent {
                             .ok_or_else(|| anyhow!("ttl_secs must be a positive integer"))?,
                     ),
                 };
+                let max_uses = match args.get("max_uses") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        u32::try_from(
+                            v.as_u64()
+                                .ok_or_else(|| anyhow!("max_uses must be an integer in 1..=100"))?,
+                        )
+                        .map_err(|_| anyhow!("max_uses out of range"))?,
+                    ),
+                };
                 let scope = match args.get("scope") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(
@@ -1354,6 +1464,30 @@ impl AdminAgent {
                             .map_err(|e| anyhow!("invalid scope: {e}"))?,
                     ),
                 };
+                if role == Role::Worker {
+                    let ttl = ttl_secs.ok_or_else(|| anyhow!("ttl_secs is required"))?;
+                    let uses = max_uses.unwrap_or(1);
+                    let base = json!({
+                        "name": name,
+                        "role": role.to_string(),
+                        "ttl_secs": ttl,
+                        "max_uses": uses,
+                        "activation": true,
+                    });
+                    let res = self.admin.create_activation_token(
+                        name,
+                        crate::fleet::tokens::ActivationTokenOpts {
+                            ttl_secs: Some(ttl),
+                            max_uses: Some(uses),
+                            debug_unlimited: false,
+                            allowed_tags: Vec::new(),
+                            reactivate_worker_id: None,
+                            require_approval: None,
+                            enroll_compat: false,
+                        },
+                    );
+                    return self.deliver_created_token_for_agent(base, res);
+                }
                 self.create_token_for_agent(
                     name,
                     role,
@@ -2021,7 +2155,7 @@ mod audit_tests {
         let out = call_approved(
             &agent,
             "admin_tokens",
-            json!({ "action": "create", "name": "box", "role": "worker" }),
+            json!({ "action": "create", "name": "box", "role": "worker", "ttl_secs": 3600 }),
         )
         .await;
         assert_eq!(out["isError"], true);
@@ -2158,7 +2292,13 @@ mod audit_tests {
         let (state, agent) = agent(true);
         set_principal(&agent, AdminLevel::Operator);
         for args in [
-            json!({ "action": "create", "name": "x", "role": "ctl" }),
+            json!({
+                "action": "create",
+                "name": "x",
+                "role": "ctl",
+                "ttl_secs": 3600,
+                "scope": { "actions": ["list"] }
+            }),
             json!({ "action": "freeze", "id": "tk_1" }),
             json!({ "action": "unfreeze", "id": "tk_1" }),
             json!({ "action": "revoke", "id": "tk_1" }),
@@ -2302,5 +2442,182 @@ mod audit_tests {
             .find(|t| t.id == panel.view.id)
             .unwrap();
         assert_eq!(tok.status, crate::fleet::tokens::TokenStatus::Active);
+    }
+
+    #[tokio::test]
+    async fn g1_secret_only_delivered_to_admin_subscribers_never_viewer_or_operator() {
+        let (state, agent) = agent(false);
+        set_principal(&agent, AdminLevel::Admin);
+
+        let (_vr, mut viewer_rx) = agent.subscribe_for(AdminLevel::Viewer, None);
+        let (_or, mut operator_rx) = agent.subscribe_for(AdminLevel::Operator, None);
+        let (_ar, mut admin_rx) = agent.subscribe_for(AdminLevel::Admin, None);
+        // Default subscribe() must also be fail-safe (Viewer).
+        let (_dr, mut default_rx) = agent.subscribe(None);
+
+        let out = call_approved(
+            &agent,
+            "admin_tokens",
+            json!({ "action": "create", "name": "scoped-w", "role": "worker", "ttl_secs": 3600 }),
+        )
+        .await;
+        assert_eq!(out["isError"], false, "{out}");
+
+        let mut admin_secret_ev = None;
+        while let Ok(ev) = admin_rx.try_recv() {
+            if ev.payload["kind"] == "token_secret" {
+                admin_secret_ev = Some(ev);
+                break;
+            }
+        }
+        let admin_ev = admin_secret_ev.expect("admin must receive token_secret");
+        let secret = admin_ev.payload["secret"].as_str().unwrap();
+        assert!(secret.starts_with("mht_"));
+
+        for (label, rx) in [
+            ("viewer", &mut viewer_rx),
+            ("operator", &mut operator_rx),
+            ("default", &mut default_rx),
+        ] {
+            let mut found = None;
+            while let Ok(ev) = rx.try_recv() {
+                if ev.payload["kind"] == "token_secret" {
+                    found = Some(ev);
+                    break;
+                }
+            }
+            let ev = found.unwrap_or_else(|| panic!("{label} must receive redacted event"));
+            assert_eq!(ev.id, admin_ev.id);
+            assert_eq!(ev.payload["redacted"], true);
+            assert!(ev.payload.get("secret").is_none());
+            let raw = serde_json::to_string(&ev).unwrap();
+            assert!(
+                !raw.contains("mht_"),
+                "{label} received plaintext secret: {raw}"
+            );
+        }
+        assert!(
+            state
+                .admin_core()
+                .list_tokens()
+                .iter()
+                .any(|t| t.name == "scoped-w"
+                    && t.status == crate::fleet::tokens::TokenStatus::Active)
+        );
+    }
+
+    #[tokio::test]
+    async fn g1_viewer_and_operator_only_subscribers_cause_auto_revoke() {
+        let (state, agent) = agent(false);
+        set_principal(&agent, AdminLevel::Admin);
+
+        let (_vr, mut viewer_rx) = agent.subscribe_for(AdminLevel::Viewer, None);
+        let (_or, mut operator_rx) = agent.subscribe_for(AdminLevel::Operator, None);
+
+        let out = call_approved(
+            &agent,
+            "admin_tokens",
+            json!({ "action": "create", "name": "no-admin-sub", "role": "worker", "ttl_secs": 3600 }),
+        )
+        .await;
+        assert_eq!(out["isError"], true, "{out}");
+        assert!(
+            out["output"]
+                .as_str()
+                .unwrap()
+                .contains("automatically revoked")
+        );
+
+        for (label, rx) in [("viewer", &mut viewer_rx), ("operator", &mut operator_rx)] {
+            while let Ok(ev) = rx.try_recv() {
+                let raw = serde_json::to_string(&ev).unwrap();
+                assert!(
+                    !raw.contains("mht_"),
+                    "{label} must never see secret: {raw}"
+                );
+                if ev.payload["kind"] == "token_secret" {
+                    assert_eq!(ev.payload["redacted"], true);
+                    assert!(ev.payload.get("secret").is_none());
+                }
+            }
+        }
+
+        let tok = state
+            .admin_core()
+            .list_tokens()
+            .into_iter()
+            .find(|t| t.name == "no-admin-sub")
+            .expect("expected auto-revoked token record");
+        assert_eq!(tok.status, crate::fleet::tokens::TokenStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn g16_agent_cannot_create_never_expiring_or_unscoped_tokens() {
+        let (state, agent) = agent(true);
+        set_principal(&agent, AdminLevel::Admin);
+        let (_ar, _admin_rx) = agent.subscribe_for(AdminLevel::Admin, None);
+
+        let refused_cases = [
+            // Missing ttl_secs
+            json!({ "action": "create", "name": "forever", "role": "worker" }),
+            // Null ttl_secs
+            json!({ "action": "create", "name": "forever-null", "role": "worker", "ttl_secs": null }),
+            // ttl_secs > 30 days
+            json!({ "action": "create", "name": "too-long", "role": "worker", "ttl_secs": AGENT_MAX_TOKEN_TTL_SECS + 1 }),
+            // ttl_secs < 60
+            json!({ "action": "create", "name": "too-short", "role": "worker", "ttl_secs": 59 }),
+            // debug_unlimited: true
+            json!({ "action": "create", "name": "dbg", "role": "worker", "ttl_secs": 3600, "debug_unlimited": true }),
+            // ctl without scope
+            json!({ "action": "create", "name": "unscoped-ctl", "role": "ctl", "ttl_secs": 3600 }),
+            // ctl with empty scope.actions
+            json!({ "action": "create", "name": "empty-actions", "role": "ctl", "ttl_secs": 3600, "scope": { "actions": [] } }),
+            // ctl with workers only and no actions
+            json!({ "action": "create", "name": "workers-only", "role": "ctl", "ttl_secs": 3600, "scope": { "workers": ["w-1"] } }),
+            // max_uses null / 0 / > 100
+            json!({ "action": "create", "name": "unlim-uses-null", "role": "worker", "ttl_secs": 3600, "max_uses": null }),
+            json!({ "action": "create", "name": "unlim-uses-zero", "role": "worker", "ttl_secs": 3600, "max_uses": 0 }),
+            json!({ "action": "create", "name": "too-many-uses", "role": "worker", "ttl_secs": 3600, "max_uses": 101 }),
+        ];
+
+        for args in &refused_cases {
+            let out = agent
+                .handle_admin_tool_call(&json!({ "name": "admin_tokens", "arguments": args }))
+                .await
+                .unwrap();
+            assert_eq!(out["isError"], true, "expected refusal for {args}");
+        }
+        assert!(agent.pending_approvals.lock().unwrap().is_empty());
+        assert!(state.admin_core().list_tokens().is_empty());
+        assert_eq!(
+            records(&state, "admin_agent.refused").len(),
+            refused_cases.len()
+        );
+
+        // Valid scoped ctl token with finite ttl_secs succeeds once Admin approves.
+        let ok_out = call_approved(
+            &agent,
+            "admin_tokens",
+            json!({
+                "action": "create",
+                "name": "scoped-ctl",
+                "role": "ctl",
+                "ttl_secs": 3600,
+                "scope": { "actions": ["list"] }
+            }),
+        )
+        .await;
+        assert_eq!(ok_out["isError"], false, "{ok_out}");
+        let tok = state
+            .admin_core()
+            .list_tokens()
+            .into_iter()
+            .find(|t| t.name == "scoped-ctl")
+            .expect("expected created scoped ctl token");
+        assert!(tok.expires_at.is_some());
+        assert_eq!(
+            tok.scope.as_ref().map(|s| s.actions.clone()),
+            Some(vec!["list".to_string()])
+        );
     }
 }

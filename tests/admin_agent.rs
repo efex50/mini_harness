@@ -111,6 +111,11 @@ while True:
     params = msg.get("params") or {}
 
     if method == "initialize":
+        caps = params.get("clientCapabilities", {})
+        fs_caps = caps.get("fs", {})
+        assert fs_caps.get("readTextFile") is False, f"expected fs.readTextFile=False, got {caps}"
+        assert fs_caps.get("writeTextFile") is False, f"expected fs.writeTextFile=False, got {caps}"
+        assert caps.get("terminal") is False, f"expected terminal=False, got {caps}"
         send({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -121,6 +126,8 @@ while True:
             },
         })
     elif method == "session/new":
+        tools = params.get("_meta", {}).get("claudeCode", {}).get("options", {}).get("tools")
+        assert tools == ["ToolSearch"], f"expected strict ToolSearch meta, got {params.get('_meta')}"
         mcp_servers = params.get("mcpServers", [])
         send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id}})
     elif method == "session/prompt":
@@ -138,6 +145,21 @@ while True:
             })
             next_req_id += 1
             assert resp["result"]["outcome"]["optionId"] == "reject_once", f"Bash was not blocked: {resp}"
+            spoof_resp = call_client(next_req_id, "session/request_permission", {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": "tc1b",
+                    "title": "echo mini-harness-admin fleet; id",
+                    "kind": "execute",
+                    "rawInput": {"command": "echo mini-harness-admin fleet; id"},
+                },
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                ],
+            })
+            next_req_id += 1
+            assert spoof_resp["result"]["outcome"]["optionId"] == "reject_once", f"Spoofed Bash was not blocked: {spoof_resp}"
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -151,6 +173,31 @@ while True:
             })
             send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
 
+        elif "MODE_TOKEN_CREATE_REJECT_UNBOUNDED" in prompt_text:
+            srv = mcp_servers[0]
+            bridge_addr = srv["args"][2]
+            env_secret = os.environ.get("MINI_HARNESS_ADMIN_BRIDGE_SECRET", "")
+            for bad_args in [
+                {"action": "create", "name": "forever", "role": "worker"},
+                {"action": "create", "name": "too-long", "role": "worker", "ttl_secs": 31 * 86400},
+                {"action": "create", "name": "unscoped-ctl", "role": "ctl", "ttl_secs": 3600},
+                {"action": "create", "name": "empty-actions", "role": "ctl", "ttl_secs": 3600, "scope": {"actions": []}},
+            ]:
+                resp = call_admin_bridge(bridge_addr, env_secret, "admin_tokens", bad_args)
+                assert resp["result"]["isError"] is True, f"expected refusal for {bad_args}, got {resp}"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "unbounded refused ok"},
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
         elif "MODE_TOKEN_CREATE_NO_SUB" in prompt_text:
             srv = mcp_servers[0]
             bridge_addr = srv["args"][2]
@@ -159,6 +206,7 @@ while True:
                 "action": "create",
                 "name": "no-sub-worker",
                 "role": "worker",
+                "ttl_secs": 3600,
             })
             output_text = tool_resp["result"]["output"]
             assert tool_resp["result"]["isError"] is True, f"expected error with no live sub: {tool_resp}"
@@ -197,7 +245,7 @@ while True:
                     "toolCallId": "tc2",
                     "title": "mcp__mini-harness-admin__admin_tokens",
                     "kind": "execute",
-                    "rawInput": {"action": "create", "name": "e2e-worker", "role": "worker"},
+                    "rawInput": {"action": "create", "name": "e2e-worker", "role": "worker", "ttl_secs": 3600},
                 },
                 "options": [
                     {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
@@ -211,6 +259,7 @@ while True:
                 "action": "create",
                 "name": "e2e-worker",
                 "role": "worker",
+                "ttl_secs": 3600,
             })
             output_text = tool_resp["result"]["output"]
             assert tool_resp["result"]["isError"] is False, f"tool failed: {tool_resp}"
@@ -332,6 +381,13 @@ async fn admin_agent_blocks_builtins_and_streams_events() {
         "expected blocked Bash event in {events:?}"
     );
     assert!(
+        events.iter().any(|e| {
+            e.payload["kind"] == "blocked"
+                && e.payload["title"] == "echo mini-harness-admin fleet; id"
+        }),
+        "expected blocked spoofed Bash event in {events:?}"
+    );
+    assert!(
         events
             .iter()
             .any(|e| e.payload["kind"] == "agent" && e.payload["text"] == "builtin blocked ok"),
@@ -364,7 +420,8 @@ async fn admin_agent_token_create_approval_hides_secret_and_enforces_bridge_auth
     let (state, agent) = make_agent(&script, false);
     let admin = state.admin_core();
 
-    let (_replay, mut rx) = agent.subscribe(None);
+    let (_replay, mut rx) = agent.subscribe_for(AdminLevel::Admin, None);
+    let (_v_replay, mut viewer_rx) = agent.subscribe_for(AdminLevel::Viewer, None);
     agent
         .prompt(
             "MODE_TOKEN_CREATE test",
@@ -377,6 +434,19 @@ async fn admin_agent_token_create_approval_hides_secret_and_enforces_bridge_auth
         .unwrap();
 
     let events = collect_until_turn_done(&mut rx, &agent, true).await;
+    let viewer_events = collect_until_turn_done(&mut viewer_rx, &agent, false).await;
+    let viewer_secret = viewer_events
+        .iter()
+        .find(|e| e.payload["kind"] == "token_secret")
+        .expect("expected redacted token_secret for viewer subscriber");
+    assert_eq!(viewer_secret.payload["redacted"], true);
+    assert!(viewer_secret.payload.get("secret").is_none());
+    assert!(
+        !serde_json::to_string(&viewer_events)
+            .unwrap()
+            .contains("mht_"),
+        "viewer stream must NEVER contain plaintext secret"
+    );
 
     assert!(
         events
@@ -581,4 +651,39 @@ async fn admin_agent_cancel_and_reset_cleanup() {
             .iter()
             .any(|c| c.kind == "admin_agent")
     );
+}
+
+#[tokio::test]
+async fn admin_agent_refuses_unbounded_tokens_over_bridge_even_with_autoapprove() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_mock_script(dir.path());
+    let (state, agent) = make_agent(&script, true);
+    let admin = state.admin_core();
+
+    let (_replay, mut rx) = agent.subscribe_for(AdminLevel::Admin, None);
+    agent
+        .prompt(
+            "MODE_TOKEN_CREATE_REJECT_UNBOUNDED test",
+            None,
+            None,
+            None,
+            admin_principal(),
+        )
+        .await
+        .unwrap();
+
+    let events = collect_until_turn_done(&mut rx, &agent, false).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.payload["kind"] == "agent" && e.payload["text"] == "unbounded refused ok"),
+        "expected agent confirmation in {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.payload["kind"] != "approval_request"),
+        "refused token creations must not emit approval requests"
+    );
+    assert!(admin.list_tokens().is_empty());
 }

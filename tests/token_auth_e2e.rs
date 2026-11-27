@@ -108,7 +108,12 @@ async fn send_worker_hello(
             sessions: false,
             files: false,
             upload: false,
+            ed25519_auth: false,
         },
+        auth_mode: None,
+        pubkey: None,
+        new_pubkey: None,
+        worker_name: None,
     };
     let mut line = serde_json::to_string(&hello).unwrap();
     line.push('\n');

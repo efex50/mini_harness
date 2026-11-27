@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow};
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 #[cfg(all(unix, feature = "shell-pty"))]
 use tokio::sync::oneshot;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
@@ -17,16 +17,21 @@ use crate::acp::callbacks::{CallbackHandler, HarnessEvent, PendingPermission, Pe
 use crate::acp::types::{PermissionOption, SessionModels};
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
 use crate::fleet::health::{self, WorkerHealth};
+use crate::fleet::identity::{
+    WORKER_CREDENTIAL_VERSION, WorkerCredentialFile, default_worker_identity_path,
+    generate_ed25519_keypair, load_credential_file, save_credential_file, sign_auth_challenge,
+};
 use crate::fleet::proto::{
     APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
-    APPROVAL_TITLE_MAX_CHARS, CancelTaskParams, ControlAction, ControlParams, ERR_DENIED,
-    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
-    EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
-    FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS,
-    FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams,
-    FileReadParams, FileStatParams, FileWriteParams, FleetTicket, LogLine, PermissionRequestParams,
-    RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES,
-    SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, ShellCloseParams, ToolCallParams,
+    APPROVAL_TITLE_MAX_CHARS, AuthChallenge, AuthResponse, CancelTaskParams, ControlAction,
+    ControlParams, ERR_DENIED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY,
+    EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams,
+    ExecStreamParams, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES,
+    FILE_UPLOAD_IDLE_SECS, FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION,
+    FileListParams, FileReadParams, FileStatParams, FileWriteParams, FirstLine, FleetTicket,
+    LogLine, PermissionRequestParams, RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS,
+    SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, ShellCloseParams,
+    ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
     WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams,
     WorkerProcess, b64_decode, b64_encode, backoff_delay, digest_hex, event_to_json, random_hex,
     read_line_capped, validate_session_id, validate_upload_id, validate_worker_id,
@@ -48,6 +53,11 @@ use crate::tools::{HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard};
 pub struct WorkerConfig {
     pub server: String,
     pub token: Option<String>,
+    pub activation_token: Option<String>,
+    pub identity_file: Option<PathBuf>,
+    pub worker_name: Option<String>,
+    pub rotate_key: bool,
+    pub reactivate: bool,
     pub tls: Option<crate::tls::TlsClientOptions>,
     pub id: String,
     pub tags: Vec<String>,
@@ -3316,13 +3326,38 @@ pub async fn run_worker(cfg: WorkerConfig) -> anyhow::Result<i32> {
         std::process::exit(130);
     });
 
+    let mut pending_activation_token = cfg
+        .activation_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut pending_rotate = cfg.rotate_key;
+    let mut pending_reactivate = cfg.reactivate;
+    let identity_path: Option<PathBuf> = cfg.identity_file.clone().or_else(|| {
+        (pending_activation_token.is_some() || pending_rotate || pending_reactivate)
+            .then(default_worker_identity_path)
+    });
+
     let mut attempt: u32 = 0;
     let exit_code = loop {
         if *shutdown_rx.borrow() {
             break 0;
         }
 
-        match run_worker_connection(&cfg, &guard, &nonce, &log, &mut shutdown_rx).await {
+        match run_worker_connection(
+            &cfg,
+            &guard,
+            &nonce,
+            &log,
+            &mut shutdown_rx,
+            identity_path.as_deref(),
+            &mut pending_activation_token,
+            &mut pending_rotate,
+            &mut pending_reactivate,
+        )
+        .await
+        {
             Ok(ConnectionExit::Fatal(code)) => break code,
             Ok(ConnectionExit::Shutdown) => break 0,
             Ok(ConnectionExit::Disconnected {
@@ -3351,12 +3386,76 @@ pub async fn run_worker(cfg: WorkerConfig) -> anyhow::Result<i32> {
     Ok(exit_code)
 }
 
+enum ChallengeOrWelcome {
+    Challenge(AuthChallenge),
+    Welcome(Welcome),
+}
+
+async fn read_challenge_or_welcome<R: tokio::io::AsyncBufRead + Unpin>(
+    buf_reader: &mut R,
+) -> anyhow::Result<ChallengeOrWelcome> {
+    let line = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_line_capped(buf_reader, 64 * 1024),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out waiting for fleet auth challenge"))??
+    .ok_or_else(|| anyhow!("fleet server closed connection during auth handshake"))?;
+    let trimmed = line.trim();
+    let first: FirstLine =
+        serde_json::from_str(trimmed).context("invalid handshake JSON from fleet server")?;
+    match first.msg_type.as_str() {
+        "auth_challenge" => {
+            let chal: AuthChallenge = serde_json::from_str(trimmed)
+                .context("invalid auth_challenge JSON from fleet server")?;
+            Ok(ChallengeOrWelcome::Challenge(chal))
+        }
+        "welcome" => {
+            let welcome: Welcome =
+                serde_json::from_str(trimmed).context("invalid welcome JSON from fleet server")?;
+            Ok(ChallengeOrWelcome::Welcome(welcome))
+        }
+        other => anyhow::bail!("unexpected handshake message type `{other}`"),
+    }
+}
+
+async fn read_welcome<R: tokio::io::AsyncBufRead + Unpin>(
+    buf_reader: &mut R,
+) -> anyhow::Result<Welcome> {
+    let welcome_line = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_line_capped(buf_reader, 64 * 1024),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out waiting for fleet welcome handshake"))??
+    .ok_or_else(|| anyhow!("fleet server closed connection during handshake"))?;
+
+    serde_json::from_str(welcome_line.trim())
+        .context("invalid welcome handshake JSON from fleet server")
+}
+
+async fn write_json_line<W: tokio::io::AsyncWriteExt + Unpin, T: serde::Serialize>(
+    writer: &mut W,
+    msg: &T,
+) -> anyhow::Result<()> {
+    let mut line = serde_json::to_string(msg)?;
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_worker_connection(
     cfg: &WorkerConfig,
     guard: &WorkspaceGuard,
     nonce: &str,
     log: &WorkerLog,
     shutdown_rx: &mut watch::Receiver<bool>,
+    identity_path: Option<&Path>,
+    pending_activation_token: &mut Option<String>,
+    pending_rotate: &mut bool,
+    pending_reactivate: &mut bool,
 ) -> anyhow::Result<ConnectionExit> {
     let transport = tokio::select! {
         res = crate::tls::connect_stream(&cfg.server, cfg.tls.as_ref()) => {
@@ -3365,12 +3464,35 @@ async fn run_worker_connection(
         _ = wait_shutdown_flag(shutdown_rx) => return Ok(ConnectionExit::Shutdown),
     };
     let (reader, mut writer) = tokio::io::split(transport);
+    let mut buf_reader = BufReader::new(reader);
 
-    let hello = WorkerHello {
+    let caps = WorkerCaps {
+        tools: advertised_tools(cfg),
+        prompt: cfg.allow_prompt,
+        max_tasks: cfg.max_tasks,
+        max_inflight: cfg.max_inflight,
+        control: cfg.allow_remote_control,
+        exec_stream: true,
+        shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
+        shell_reattach: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
+        introspect: true,
+        remote_approval: cfg.permission == PermissionMode::Ask && cfg.allow_prompt,
+        sessions: cfg.persist_history,
+        files: true,
+        upload: cfg.allow_remote_upload,
+        ed25519_auth: true,
+    };
+
+    let make_hello = |token: Option<String>,
+                      id: String,
+                      auth_mode: Option<&str>,
+                      pubkey: Option<String>,
+                      new_pubkey: Option<String>,
+                      worker_name: Option<String>| WorkerHello {
         msg_type: "worker_hello".to_string(),
         proto: FLEET_PROTO_VERSION,
-        token: cfg.token.clone(),
-        id: cfg.id.clone(),
+        token,
+        id,
         nonce: nonce.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
@@ -3380,38 +3502,187 @@ async fn run_worker_connection(
         tags: cfg.tags.clone(),
         permission: cfg.permission.to_string(),
         allow_outside_workspace: cfg.allow_outside_workspace,
-        caps: WorkerCaps {
-            tools: advertised_tools(cfg),
-            prompt: cfg.allow_prompt,
-            max_tasks: cfg.max_tasks,
-            max_inflight: cfg.max_inflight,
-            control: cfg.allow_remote_control,
-            exec_stream: true,
-            shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
-            shell_reattach: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
-            introspect: true,
-            remote_approval: cfg.permission == PermissionMode::Ask && cfg.allow_prompt,
-            sessions: cfg.persist_history,
-            files: true,
-            upload: cfg.allow_remote_upload,
-        },
+        caps: caps.clone(),
+        auth_mode: auth_mode.map(ToString::to_string),
+        pubkey,
+        new_pubkey,
+        worker_name,
     };
-    let mut hello_line = serde_json::to_string(&hello)?;
-    hello_line.push('\n');
-    writer.write_all(hello_line.as_bytes()).await?;
-    writer.flush().await?;
 
-    let mut buf_reader = BufReader::new(reader);
-    let welcome_line = tokio::time::timeout(
-        Duration::from_secs(10),
-        read_line_capped(&mut buf_reader, 64 * 1024),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out waiting for fleet welcome handshake"))??
-    .ok_or_else(|| anyhow!("fleet server closed connection during handshake"))?;
+    let mut effective_worker_id = cfg.id.clone();
+    let welcome = if let Some(id_path) = identity_path {
+        let existing_cred = if *pending_reactivate {
+            None
+        } else {
+            load_credential_file(id_path)?
+        };
 
-    let welcome: Welcome = serde_json::from_str(welcome_line.trim())
-        .context("invalid welcome handshake JSON from fleet server")?;
+        if let Some(cred) = existing_cred {
+            effective_worker_id = cred.worker_id.clone();
+            if *pending_rotate {
+                let (new_pkcs8, new_pub) = generate_ed25519_keypair()?;
+                let new_pkcs8_b64 = b64_encode(&new_pkcs8);
+                let new_pub_b64 = b64_encode(&new_pub);
+                let hello = make_hello(
+                    None,
+                    cred.worker_id.clone(),
+                    Some(WORKER_AUTH_ROTATE),
+                    Some(cred.pubkey_b64.clone()),
+                    Some(new_pub_b64.clone()),
+                    cfg.worker_name.clone(),
+                );
+                write_json_line(&mut writer, &hello).await?;
+
+                match read_challenge_or_welcome(&mut buf_reader).await? {
+                    ChallengeOrWelcome::Welcome(w) => w,
+                    ChallengeOrWelcome::Challenge(chal) => {
+                        let sig = sign_auth_challenge(
+                            &cred.pkcs8_b64,
+                            &cred.worker_id,
+                            &chal.challenge,
+                            nonce,
+                            Some(&new_pub_b64),
+                        )?;
+                        write_json_line(
+                            &mut writer,
+                            &AuthResponse {
+                                msg_type: "auth_response".to_string(),
+                                signature: sig,
+                            },
+                        )
+                        .await?;
+                        let w = read_welcome(&mut buf_reader).await?;
+                        if w.ok {
+                            let new_cred = WorkerCredentialFile {
+                                version: WORKER_CREDENTIAL_VERSION,
+                                worker_id: cred.worker_id.clone(),
+                                server: cfg.server.clone(),
+                                pkcs8_b64: new_pkcs8_b64,
+                                pubkey_b64: new_pub_b64,
+                                created_at: now_ms() / 1000,
+                            };
+                            save_credential_file(id_path, &new_cred)?;
+                            *pending_rotate = false;
+                        }
+                        w
+                    }
+                }
+            } else {
+                let hello = make_hello(
+                    None,
+                    cred.worker_id.clone(),
+                    Some(WORKER_AUTH_ED25519),
+                    Some(cred.pubkey_b64.clone()),
+                    None,
+                    cfg.worker_name.clone(),
+                );
+                write_json_line(&mut writer, &hello).await?;
+
+                match read_challenge_or_welcome(&mut buf_reader).await? {
+                    ChallengeOrWelcome::Welcome(w) => w,
+                    ChallengeOrWelcome::Challenge(chal) => {
+                        let sig = sign_auth_challenge(
+                            &cred.pkcs8_b64,
+                            &cred.worker_id,
+                            &chal.challenge,
+                            nonce,
+                            None,
+                        )?;
+                        write_json_line(
+                            &mut writer,
+                            &AuthResponse {
+                                msg_type: "auth_response".to_string(),
+                                signature: sig,
+                            },
+                        )
+                        .await?;
+                        read_welcome(&mut buf_reader).await?
+                    }
+                }
+            }
+        } else if let Some(act_tok) = pending_activation_token.as_ref() {
+            let (pkcs8, pubkey) = generate_ed25519_keypair()?;
+            let pkcs8_b64 = b64_encode(&pkcs8);
+            let pub_b64 = b64_encode(&pubkey);
+            let hello = make_hello(
+                Some(act_tok.clone()),
+                cfg.id.clone(),
+                Some(WORKER_AUTH_ACTIVATE),
+                Some(pub_b64.clone()),
+                None,
+                cfg.worker_name.clone().or_else(|| Some(cfg.id.clone())),
+            );
+            write_json_line(&mut writer, &hello).await?;
+
+            match read_challenge_or_welcome(&mut buf_reader).await? {
+                ChallengeOrWelcome::Welcome(w) => w,
+                ChallengeOrWelcome::Challenge(chal) => {
+                    let sig = sign_auth_challenge(
+                        &pkcs8_b64,
+                        "__activate__",
+                        &chal.challenge,
+                        nonce,
+                        None,
+                    )?;
+                    write_json_line(
+                        &mut writer,
+                        &AuthResponse {
+                            msg_type: "auth_response".to_string(),
+                            signature: sig,
+                        },
+                    )
+                    .await?;
+                    let w = read_welcome(&mut buf_reader).await?;
+                    if let Some(ref assigned_id) = w.worker_id
+                        && (w.ok || w.error.as_deref() == Some("pending_approval"))
+                    {
+                        let cred = WorkerCredentialFile {
+                            version: WORKER_CREDENTIAL_VERSION,
+                            worker_id: assigned_id.clone(),
+                            server: cfg.server.clone(),
+                            pkcs8_b64,
+                            pubkey_b64: pub_b64,
+                            created_at: now_ms() / 1000,
+                        };
+                        save_credential_file(id_path, &cred)?;
+                        *pending_activation_token = None;
+                        *pending_reactivate = false;
+                        effective_worker_id = assigned_id.clone();
+                    }
+                    w
+                }
+            }
+        } else if *pending_rotate {
+            wlog!(
+                log,
+                error: "cannot rotate key: no worker identity file at {}",
+                id_path.display()
+            );
+            return Ok(ConnectionExit::Fatal(2));
+        } else if *pending_reactivate {
+            wlog!(log, error: "--reactivate requires --activation-token");
+            return Ok(ConnectionExit::Fatal(2));
+        } else {
+            wlog!(
+                log,
+                error: "no worker identity file at {} and no --activation-token provided",
+                id_path.display()
+            );
+            return Ok(ConnectionExit::Fatal(2));
+        }
+    } else {
+        let hello = make_hello(
+            cfg.token.clone(),
+            cfg.id.clone(),
+            None,
+            None,
+            None,
+            cfg.worker_name.clone(),
+        );
+        write_json_line(&mut writer, &hello).await?;
+        read_welcome(&mut buf_reader).await?
+    };
+
     if welcome.msg_type != "welcome" {
         return Ok(ConnectionExit::Disconnected {
             reason: format!("unexpected handshake message type `{}`", welcome.msg_type),
@@ -3436,11 +3707,24 @@ async fn run_worker_connection(
                 reason: "worker id conflict; retrying".to_string(),
                 healthy_uptime: false,
             }),
+            Some("worker_frozen") => {
+                wlog!(
+                    log,
+                    warn: "worker identity `{}` is frozen; retrying",
+                    effective_worker_id
+                );
+                Ok(ConnectionExit::Disconnected {
+                    reason: welcome
+                        .message
+                        .unwrap_or_else(|| "worker identity is frozen".to_string()),
+                    healthy_uptime: false,
+                })
+            }
             Some("pending_approval") => {
                 wlog!(
                     log,
                     warn: "waiting for admin approval (worker id `{}` is pending); retrying",
-                    cfg.id
+                    effective_worker_id
                 );
                 Ok(ConnectionExit::Disconnected {
                     reason: welcome
@@ -3456,14 +3740,20 @@ async fn run_worker_connection(
         };
     }
 
-    wlog!(log, "connected to {} as {}", cfg.server, cfg.id);
+    let connected_id = welcome
+        .worker_id
+        .clone()
+        .unwrap_or_else(|| effective_worker_id.clone());
+    wlog!(log, "connected to {} as {}", cfg.server, connected_id);
     let up_since = Instant::now();
     let heartbeat_secs = welcome.heartbeat_secs.unwrap_or(15);
     let watchdog_timeout = Duration::from_secs(heartbeat_secs.saturating_mul(3).max(15));
 
     let (rpc, mut req_rx, mut notif_rx) =
         RpcClient::spawn_with_limit(buf_reader, writer, 4 * 1024 * 1024);
-    let runtime = WorkerRuntime::with_log(cfg.clone(), guard.clone(), rpc.clone(), log.clone());
+    let mut runtime_cfg = cfg.clone();
+    runtime_cfg.id = connected_id;
+    let runtime = WorkerRuntime::with_log(runtime_cfg, guard.clone(), rpc.clone(), log.clone());
     let mut exit_rx = runtime.exit_tx.subscribe();
 
     let disconnect_reason = loop {
@@ -3534,6 +3824,11 @@ mod tests {
         WorkerConfig {
             server: "127.0.0.1:0".to_string(),
             token: None,
+            activation_token: None,
+            identity_file: None,
+            worker_name: None,
+            rotate_key: false,
+            reactivate: false,
             tls: None,
             id: "test-worker".to_string(),
             tags: vec![],

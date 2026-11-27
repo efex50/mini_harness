@@ -10,24 +10,29 @@ use anyhow::Result;
 use futures_util::task::AtomicWaker;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::fleet::audit::{AuditActor, AuditLog, truncate_detail};
 use crate::fleet::health::{WorkerHealth, health_level};
-use crate::fleet::inventory::{WorkerInventory, WorkerInventoryView, default_inventory_path_for};
+use crate::fleet::identity;
+use crate::fleet::inventory::{
+    IdentityStatus, WorkerInventory, WorkerInventoryView, WorkerRecord, default_inventory_path_for,
+    normalize_tags,
+};
 use crate::fleet::proto::{
     APPROVAL_DEFAULT_TIMEOUT_SECS, APPROVAL_MAX_PENDING, APPROVAL_MAX_PENDING_PER_TASK,
     APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
-    APPROVAL_TITLE_MAX_CHARS, AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello,
-    ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS,
-    ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED, FILE_CHUNK_BYTES,
-    FILE_DOWNLOAD_MAX_BYTES, FLEET_PROTO_VERSION, FileWriteParams, FleetServerConfig,
-    PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX, Selector, ToolCallParams, Welcome,
+    APPROVAL_TITLE_MAX_CHARS, AdvisorPolicy, AuthChallenge, AuthResponse, CancelTaskParams,
+    ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
+    ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED,
+    FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FLEET_PROTO_VERSION, FileWriteParams,
+    FleetServerConfig, PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX, Selector,
+    ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE, Welcome,
     WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_decode, b64_encode, constant_time_eq,
-    digest_hex, parse_shell_exit_code, random_hex, validate_session_id, validate_upload_id,
-    validate_worker_id,
+    digest_hex, parse_shell_exit_code, random_hex, random_hex_secure, read_line_capped,
+    validate_session_id, validate_upload_id, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
@@ -37,8 +42,8 @@ use crate::fleet::task_history::{
     push_tail_chars, summarize_output,
 };
 use crate::fleet::tokens::{
-    BindError, BindOutcome, CreateTokenOpts, CreatedToken, Role, TokenScope, TokenStatus,
-    TokenStore, TokenView,
+    ActivationError, ActivationTokenOpts, BindError, BindOutcome, CreateTokenOpts, CreatedToken,
+    Role, TokenScope, TokenStatus, TokenStore, TokenView,
 };
 use crate::rpc::{IncomingRequest, RpcClient};
 
@@ -481,6 +486,35 @@ impl AdminCore {
         Ok(created)
     }
 
+    /// Creates a G13 worker activation token and notifies live event subscribers.
+    pub fn create_activation_token(
+        &self,
+        name: &str,
+        opts: ActivationTokenOpts,
+    ) -> Result<CreatedToken> {
+        let created = self.tokens.create_activation(name, opts)?;
+        self.registry
+            .notify_token_changed(&created.view.id, "active");
+        Ok(created)
+    }
+
+    /// Creates an explicit debug-unlimited token (sets `debug_unlimited = true` for worker role)
+    /// and notifies live event subscribers.
+    pub fn create_debug_token(
+        &self,
+        name: &str,
+        role: Role,
+        opts: CreateTokenOpts,
+    ) -> Result<CreatedToken> {
+        let mut created = self.tokens.create_with(name, role, opts)?;
+        if role == Role::Worker {
+            created.view = self.tokens.set_debug_unlimited(&created.view.id)?;
+        }
+        self.registry
+            .notify_token_changed(&created.view.id, "active");
+        Ok(created)
+    }
+
     /// Kicks live connections of managed tokens that expired at `now` (unix seconds) and audits
     /// each as `token.expired`. Returns `(token_id, kicked)` for every token handled that is
     /// either newly reported or still had live connections.
@@ -758,6 +792,124 @@ impl AdminCore {
         }
         self.fleet.inventory.forget(id);
         Ok(())
+    }
+
+    /// Builds a `WorkerInventoryView` for `rec`, enriched with live connection metrics if online.
+    pub fn worker_inventory_view(&self, rec: &WorkerRecord) -> WorkerInventoryView {
+        let live = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(&rec.id)
+            .cloned();
+        build_inventory_view(rec, live.as_ref(), now_unix_secs())
+    }
+
+    fn kick_worker_connections(&self, id: &str, reason: &str) -> usize {
+        let handle = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned();
+        if let Some(ref h) = handle {
+            h.note_disconnect(reason);
+        }
+        // Trigger registry kick first so `handle_worker` sees `kicked_by_registry = true`
+        // and aborts the live transport immediately.
+        let reg_kicked = self.registry.kick_token(&format!("wid:{id}"));
+        if reg_kicked > 0 {
+            return reg_kicked;
+        }
+        if let Some(h) = handle {
+            let _ = h.kill.send(true);
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Freezes a worker's Ed25519 identity and immediately disconnects any live session for `id`.
+    pub fn freeze_worker_identity(&self, id: &str) -> Result<Option<(WorkerRecord, usize)>> {
+        let Some(rec) = self
+            .fleet
+            .inventory
+            .set_identity_status(id, IdentityStatus::Frozen)?
+        else {
+            return Ok(None);
+        };
+        let kicked = self.kick_worker_connections(id, "worker identity frozen by admin");
+        Ok(Some((rec, kicked)))
+    }
+
+    /// Unfreezes a worker's Ed25519 identity, allowing it to reconnect.
+    pub fn unfreeze_worker_identity(&self, id: &str) -> Result<Option<WorkerRecord>> {
+        self.fleet
+            .inventory
+            .set_identity_status(id, IdentityStatus::Active)
+    }
+
+    /// Permanently revokes a worker's Ed25519 identity (until reactivated) and kicks live connections.
+    pub fn revoke_worker_identity(&self, id: &str) -> Result<Option<(WorkerRecord, usize)>> {
+        let Some(rec) = self
+            .fleet
+            .inventory
+            .set_identity_status(id, IdentityStatus::Revoked)?
+        else {
+            return Ok(None);
+        };
+        let kicked = self.kick_worker_connections(id, "worker identity revoked by admin");
+        Ok(Some((rec, kicked)))
+    }
+
+    /// Issues a single-use finite-TTL reactivation token bound to an existing worker ID.
+    pub fn create_reactivation_token(
+        &self,
+        worker_id: &str,
+        ttl_secs: u64,
+    ) -> Result<Option<CreatedToken>> {
+        if self.fleet.inventory.get(worker_id).is_none() {
+            return Ok(None);
+        }
+        let created = self.tokens.create_activation(
+            &format!("reactivate-{worker_id}"),
+            ActivationTokenOpts {
+                ttl_secs: Some(ttl_secs.clamp(60, 86_400)),
+                max_uses: Some(1),
+                debug_unlimited: false,
+                allowed_tags: Vec::new(),
+                reactivate_worker_id: Some(worker_id.to_string()),
+                require_approval: None,
+                enroll_compat: false,
+            },
+        )?;
+        self.registry
+            .notify_token_changed(&created.view.id, "active");
+        Ok(Some(created))
+    }
+
+    /// Updates `approved_tags` for `id` and refreshes any live worker handle's effective tags.
+    pub fn patch_worker_approved_tags(
+        &self,
+        id: &str,
+        approved_tags: Option<&[String]>,
+    ) -> Result<Option<WorkerRecord>> {
+        let Some(rec) = self.fleet.inventory.set_approved_tags(id, approved_tags)? else {
+            return Ok(None);
+        };
+        let live = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned();
+        if let Some(h) = live.as_ref() {
+            h.set_tags(rec.effective_tags());
+        }
+        Ok(Some(rec))
     }
 
     /// Sends `worker/control` to a live worker. `Err` carries `(http_status, message)`.
@@ -1206,6 +1358,11 @@ fn build_inventory_view(
         health: None,
         health_level: None,
         health_age_secs: None,
+        has_identity: rec.identity_pubkey.is_some(),
+        identity_status: rec.identity_status,
+        activated_by_token_id: rec.activated_by_token_id.clone(),
+        activated_by_token_name: rec.activated_by_token_name.clone(),
+        approved_tags: rec.approved_tags.clone(),
     };
     if let Some(w) = live {
         let (status, rtt_ms, active_tasks, inflight) = worker_metrics(w);
@@ -1353,121 +1510,682 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for KillableWrite<W> {
     }
 }
 
+fn map_activation_error(err: ActivationError) -> (&'static str, &'static str, &'static str) {
+    match err {
+        ActivationError::Frozen => ("token_frozen", "token_frozen", "activation token is frozen"),
+        ActivationError::Expired => (
+            "token_expired",
+            "token_expired",
+            "activation token has expired",
+        ),
+        ActivationError::Exhausted => (
+            "token_exhausted",
+            "token_exhausted",
+            "activation token has reached max uses",
+        ),
+        ActivationError::Unauthorized
+        | ActivationError::NotActivationToken
+        | ActivationError::PersistenceFailed(_) => (
+            "unauthorized",
+            "unauthorized",
+            "worker activation authentication failed",
+        ),
+    }
+}
+
+async fn write_welcome_err<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    worker_id: Option<String>,
+    error: &str,
+    message: &str,
+) {
+    let _ = write_welcome(
+        writer,
+        Welcome {
+            msg_type: "welcome".to_string(),
+            ok: false,
+            proto: Some(FLEET_PROTO_VERSION),
+            role: None,
+            worker_id,
+            heartbeat_secs: None,
+            server: None,
+            error: Some(error.to_string()),
+            message: Some(message.to_string()),
+        },
+    )
+    .await;
+}
+
 /// Handles a fleet worker connection after its `worker_hello` handshake line has been parsed.
 pub async fn handle_worker<R, W>(
     reader: R,
     mut writer: W,
     peer: SocketAddr,
     state: Arc<FleetState>,
-    hello: WorkerHello,
+    mut hello: WorkerHello,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let mut buf_reader = BufReader::new(reader);
+
     if hello.proto != FLEET_PROTO_VERSION {
-        let _ = write_welcome(
+        write_welcome_err(
             &mut writer,
-            Welcome {
-                msg_type: "welcome".to_string(),
-                ok: false,
-                proto: Some(FLEET_PROTO_VERSION),
-                role: None,
-                worker_id: None,
-                heartbeat_secs: None,
-                server: None,
-                error: Some("proto_unsupported".to_string()),
-                message: Some(format!("unsupported protocol version {}", hello.proto)),
-            },
+            None,
+            "proto_unsupported",
+            &format!("unsupported protocol version {}", hello.proto),
         )
         .await;
         return Ok(());
     }
 
-    let auth = match state.authenticate_audited(Role::Worker, hello.token.as_deref(), peer) {
-        Ok(auth) => auth,
-        Err(err_code) => {
-            let _ = write_welcome(
+    let (principal_token_id, principal_token_name) = match hello.auth_mode.as_deref() {
+        Some(WORKER_AUTH_ACTIVATE) => {
+            let Some(secret) = hello
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "activate", "token_presented": false }),
+                    "missing_token",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "activation token is required",
+                )
+                .await;
+                return Ok(());
+            };
+            let Some(pubkey) = hello
+                .pubkey
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "activate" }),
+                    "missing_pubkey",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "worker Ed25519 public key is required",
+                )
+                .await;
+                return Ok(());
+            };
+            if identity::validate_pubkey_b64(pubkey).is_err() {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "activate" }),
+                    "invalid_pubkey",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "invalid worker Ed25519 public key",
+                )
+                .await;
+                return Ok(());
+            }
+
+            let act_info = match state.tokens.verify_activation_token(secret) {
+                Ok(info) => info,
+                Err(err) => {
+                    let (err_code, audit_reason, msg) = map_activation_error(err);
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker").peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": "activate", "token_presented": true }),
+                        audit_reason,
+                    );
+                    write_welcome_err(&mut writer, None, err_code, msg).await;
+                    return Ok(());
+                }
+            };
+
+            let challenge = random_hex_secure(32)?;
+            write_json_line(
                 &mut writer,
-                Welcome {
-                    msg_type: "welcome".to_string(),
-                    ok: false,
-                    proto: Some(FLEET_PROTO_VERSION),
-                    role: None,
-                    worker_id: None,
-                    heartbeat_secs: None,
-                    server: None,
-                    error: Some(err_code.to_string()),
-                    message: Some(if err_code == "token_frozen" {
-                        "worker token is frozen".to_string()
-                    } else if err_code == "token_expired" {
-                        "worker token has expired".to_string()
-                    } else {
-                        "worker authentication failed".to_string()
-                    }),
+                &AuthChallenge {
+                    msg_type: "auth_challenge".to_string(),
+                    challenge: challenge.clone(),
                 },
             )
-            .await;
-            return Ok(());
-        }
-    };
+            .await?;
 
-    if let Err(err) = validate_worker_id(&hello.id) {
-        let _ = write_welcome(
-            &mut writer,
-            Welcome {
-                msg_type: "welcome".to_string(),
-                ok: false,
-                proto: Some(FLEET_PROTO_VERSION),
-                role: None,
-                worker_id: None,
-                heartbeat_secs: None,
-                server: None,
-                error: Some("invalid hello".to_string()),
-                message: Some(err.to_string()),
-            },
-        )
-        .await;
-        return Ok(());
-    }
+            let resp_line = match tokio::time::timeout(
+                Duration::from_secs(10),
+                read_line_capped(&mut buf_reader, 16 * 1024),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => line,
+                _ => {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker")
+                            .token(act_info.token_id.clone(), act_info.token_name.clone())
+                            .peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": "activate" }),
+                        "invalid_signature",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
+                        "unauthorized",
+                        "worker authentication challenge failed",
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
 
-    let mut enrolled_first_bind = false;
-    if auth.enroll {
-        match state
-            .tokens
-            .bind_enrollment_checked(&auth.token_id, &hello.id)
-        {
-            Ok(BindOutcome::NewlyBound) => {
-                enrolled_first_bind = true;
-                state.audit.ok(
-                    "worker.enrolled",
+            let sig_ok = serde_json::from_str::<AuthResponse>(resp_line.trim())
+                .ok()
+                .filter(|r| r.msg_type == "auth_response")
+                .is_some_and(|r| {
+                    identity::verify_auth_signature(
+                        pubkey,
+                        "__activate__",
+                        &challenge,
+                        &hello.nonce,
+                        None,
+                        &r.signature,
+                    )
+                    .is_ok()
+                });
+            if !sig_ok {
+                state.audit.denied_coalesced(
+                    "auth.worker",
                     AuditActor::new("worker")
-                        .token(auth.token_id.clone(), auth.token_name.clone())
+                        .token(act_info.token_id.clone(), act_info.token_name.clone())
                         .peer(peer),
-                    Some(hello.id.clone()),
-                    json!({ "token_id": auth.token_id, "worker": hello.id }),
+                    peer.ip(),
+                    json!({ "auth_mode": "activate" }),
+                    "invalid_signature",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "worker authentication failed",
+                )
+                .await;
+                return Ok(());
+            }
+
+            let redeemed = match state.tokens.redeem_activation(&act_info.token_id, peer) {
+                Ok(info) => info,
+                Err(err) => {
+                    let (err_code, audit_reason, msg) = map_activation_error(err);
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker")
+                            .token(act_info.token_id.clone(), act_info.token_name.clone())
+                            .peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": "activate" }),
+                        audit_reason,
+                    );
+                    write_welcome_err(&mut writer, None, err_code, msg).await;
+                    return Ok(());
+                }
+            };
+
+            let (assigned_id, approved) = if let Some(ref target_id) = redeemed.reactivate_worker_id
+            {
+                let Some(rec) = state.inventory.reactivate_worker_identity(
+                    target_id,
+                    pubkey,
+                    &redeemed.token_id,
+                    &redeemed.token_name,
+                    now_unix_secs(),
+                )?
+                else {
+                    write_welcome_err(&mut writer, None, "unauthorized", "target worker not found")
+                        .await;
+                    return Ok(());
+                };
+                state.audit.ok(
+                    "worker.reactivated",
+                    AuditActor::new("worker")
+                        .token(redeemed.token_id.clone(), redeemed.token_name.clone())
+                        .peer(peer),
+                    Some(target_id.clone()),
+                    json!({
+                        "worker": target_id,
+                        "token_id": redeemed.token_id,
+                        "token_name": redeemed.token_name,
+                    }),
                 );
                 state
                     .registry
-                    .notify_token_changed(&auth.token_id, "enrolled");
+                    .notify_token_changed(&redeemed.token_id, "reactivated");
+                (target_id.clone(), rec.approved)
+            } else {
+                let requested_name = hello
+                    .worker_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(Some(redeemed.token_name.as_str()));
+                let needs_approval = redeemed
+                    .require_approval
+                    .unwrap_or(state.cfg.require_worker_approval);
+                let approved_tags = if !redeemed.allowed_tags.is_empty() {
+                    redeemed.allowed_tags.clone()
+                } else if needs_approval {
+                    Vec::new()
+                } else {
+                    normalize_tags(&hello.tags).unwrap_or_default()
+                };
+                let rec = state.inventory.register_activated_worker(
+                    requested_name,
+                    &hello.hostname,
+                    &hello.os,
+                    &hello.arch,
+                    &hello.version,
+                    &peer.to_string(),
+                    pubkey,
+                    &redeemed.token_id,
+                    &redeemed.token_name,
+                    approved_tags,
+                    hello.tags.clone(),
+                    !needs_approval,
+                    now_unix_secs(),
+                )?;
+                let assigned_id = rec.id.clone();
+                state.audit.ok(
+                    "worker.activated",
+                    AuditActor::new("worker")
+                        .token(redeemed.token_id.clone(), redeemed.token_name.clone())
+                        .peer(peer),
+                    Some(assigned_id.clone()),
+                    json!({
+                        "worker": assigned_id,
+                        "token_id": redeemed.token_id,
+                        "token_name": redeemed.token_name,
+                        "remaining_uses": redeemed.remaining_uses,
+                        "debug_unlimited": redeemed.debug_unlimited,
+                        "pending_approval": needs_approval,
+                    }),
+                );
+                state
+                    .registry
+                    .notify_token_changed(&redeemed.token_id, "activated");
+                (assigned_id, rec.approved)
+            };
+
+            if !approved {
+                write_welcome_err(
+                    &mut writer,
+                    Some(assigned_id),
+                    "pending_approval",
+                    "worker activated; waiting for admin approval",
+                )
+                .await;
+                return Ok(());
             }
-            Ok(BindOutcome::AlreadyBound) => {}
-            Err(bind_err) => {
-                let (err_code, audit_reason, message) = match bind_err {
-                    BindError::AlreadyBound { .. } => (
+
+            hello.id = assigned_id.clone();
+            (
+                format!("wid:{assigned_id}"),
+                format!("Ed25519 ({assigned_id})"),
+            )
+        }
+        Some(mode @ (WORKER_AUTH_ED25519 | WORKER_AUTH_ROTATE)) => {
+            let is_rotate = mode == WORKER_AUTH_ROTATE;
+            if let Err(err) = validate_worker_id(&hello.id) {
+                write_welcome_err(&mut writer, None, "invalid hello", &err.to_string()).await;
+                return Ok(());
+            }
+            let Some(hello_pk) = hello
+                .pubkey
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": mode, "worker": hello.id }),
+                    "invalid_pubkey",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "worker Ed25519 public key is required",
+                )
+                .await;
+                return Ok(());
+            };
+            if identity::validate_pubkey_b64(hello_pk).is_err() {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": mode, "worker": hello.id }),
+                    "invalid_pubkey",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "invalid worker Ed25519 public key",
+                )
+                .await;
+                return Ok(());
+            }
+
+            let new_pk_opt = if is_rotate {
+                let Some(npk) = hello
+                    .new_pubkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker").peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": mode, "worker": hello.id }),
+                        "invalid_new_pubkey",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
                         "unauthorized",
-                        "enroll_token_bound",
-                        "enrollment token is already bound to another worker",
-                    ),
-                    BindError::Expired => {
-                        ("token_expired", "token_expired", "worker token has expired")
-                    }
-                    _ => (
+                        "new_pubkey is required for key rotation",
+                    )
+                    .await;
+                    return Ok(());
+                };
+                if identity::validate_pubkey_b64(npk).is_err() {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker").peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": mode, "worker": hello.id }),
+                        "invalid_new_pubkey",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
                         "unauthorized",
+                        "invalid new_pubkey for key rotation",
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Some(npk.to_string())
+            } else {
+                None
+            };
+
+            let rec = state.inventory.get(&hello.id);
+            let stored_pk = rec
+                .as_ref()
+                .and_then(|r| r.identity_pubkey.as_deref())
+                .map(ToString::to_string);
+            let Some((rec, stored_pk)) = rec.zip(stored_pk) else {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": mode, "worker": hello.id }),
+                    "unknown_identity",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "worker authentication failed",
+                )
+                .await;
+                return Ok(());
+            };
+            if !constant_time_eq(stored_pk.as_bytes(), hello_pk.as_bytes()) {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": mode, "worker": hello.id }),
+                    "unknown_identity",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "worker authentication failed",
+                )
+                .await;
+                return Ok(());
+            }
+
+            let principal_id = format!("wid:{}", hello.id);
+            let principal_name = format!("Ed25519 ({})", hello.id);
+
+            match rec.identity_status {
+                IdentityStatus::Active => {}
+                IdentityStatus::Frozen => {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker")
+                            .token(principal_id, principal_name)
+                            .peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": mode, "worker": hello.id }),
+                        "worker_frozen",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
+                        "worker_frozen",
+                        "worker identity is frozen",
+                    )
+                    .await;
+                    return Ok(());
+                }
+                IdentityStatus::Revoked => {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker")
+                            .token(principal_id, principal_name)
+                            .peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": mode, "worker": hello.id }),
+                        "worker_revoked",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
+                        "unauthorized",
+                        "worker identity is revoked",
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+
+            let challenge = random_hex_secure(32)?;
+            write_json_line(
+                &mut writer,
+                &AuthChallenge {
+                    msg_type: "auth_challenge".to_string(),
+                    challenge: challenge.clone(),
+                },
+            )
+            .await?;
+
+            let resp_line = match tokio::time::timeout(
+                Duration::from_secs(10),
+                read_line_capped(&mut buf_reader, 16 * 1024),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => line,
+                _ => {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker")
+                            .token(principal_id, principal_name)
+                            .peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": mode, "worker": hello.id }),
+                        "invalid_signature",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
                         "unauthorized",
                         "worker authentication failed",
-                    ),
-                };
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+
+            let sig_ok = serde_json::from_str::<AuthResponse>(resp_line.trim())
+                .ok()
+                .filter(|r| r.msg_type == "auth_response")
+                .is_some_and(|r| {
+                    identity::verify_auth_signature(
+                        &stored_pk,
+                        &hello.id,
+                        &challenge,
+                        &hello.nonce,
+                        new_pk_opt.as_deref(),
+                        &r.signature,
+                    )
+                    .is_ok()
+                });
+            if !sig_ok {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker")
+                        .token(principal_id, principal_name)
+                        .peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": mode, "worker": hello.id }),
+                    "invalid_signature",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "worker authentication failed",
+                )
+                .await;
+                return Ok(());
+            }
+
+            if let Some(ref new_pk) = new_pk_opt {
+                if let Err(err) = state
+                    .inventory
+                    .rotate_worker_pubkey(&hello.id, &stored_pk, new_pk)
+                {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker")
+                            .token(principal_id, principal_name)
+                            .peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": mode, "worker": hello.id }),
+                        "rotate_failed",
+                    );
+                    write_welcome_err(&mut writer, None, "unauthorized", &err.to_string()).await;
+                    return Ok(());
+                }
+                state.audit.ok(
+                    "worker.key_rotated",
+                    AuditActor::new("worker")
+                        .token(principal_id.clone(), principal_name.clone())
+                        .peer(peer),
+                    Some(hello.id.clone()),
+                    json!({ "worker": hello.id }),
+                );
+            }
+
+            if !rec.approved {
+                write_welcome_err(
+                    &mut writer,
+                    Some(hello.id.clone()),
+                    "pending_approval",
+                    "worker is waiting for admin approval",
+                )
+                .await;
+                return Ok(());
+            }
+
+            (principal_id, principal_name)
+        }
+        None => {
+            if state.cfg.disable_legacy_worker_token {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({
+                        "auth_mode": "legacy",
+                        "token_presented": hello.token.as_deref().is_some_and(|t| !t.is_empty()),
+                    }),
+                    "legacy_disabled",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "legacy worker token auth is disabled; use an activation token",
+                )
+                .await;
+                return Ok(());
+            }
+
+            let auth = match state.authenticate_audited(Role::Worker, hello.token.as_deref(), peer)
+            {
+                Ok(auth) => auth,
+                Err(err_code) => {
+                    let msg = if err_code == "token_frozen" {
+                        "worker token is frozen"
+                    } else if err_code == "token_expired" {
+                        "worker token has expired"
+                    } else {
+                        "worker authentication failed"
+                    };
+                    write_welcome_err(&mut writer, None, err_code, msg).await;
+                    return Ok(());
+                }
+            };
+
+            if let Err(err) = validate_worker_id(&hello.id) {
+                write_welcome_err(&mut writer, None, "invalid hello", &err.to_string()).await;
+                return Ok(());
+            }
+
+            // G4 Anti-Hijack Check: a worker ID bound to an Ed25519 identity can never
+            // be claimed via a legacy static token or legacy enrollment token.
+            if state.inventory.has_identity(&hello.id) {
                 state.audit.denied_coalesced(
                     "auth.worker",
                     AuditActor::new("worker")
@@ -1475,70 +2193,146 @@ where
                         .peer(peer),
                     peer.ip(),
                     json!({ "token_id": auth.token_id, "worker": hello.id }),
-                    audit_reason,
+                    "identity_required",
                 );
-                let _ = write_welcome(
+                write_welcome_err(
                     &mut writer,
-                    Welcome {
-                        msg_type: "welcome".to_string(),
-                        ok: false,
-                        proto: Some(FLEET_PROTO_VERSION),
-                        role: None,
-                        worker_id: None,
-                        heartbeat_secs: None,
-                        server: None,
-                        error: Some(err_code.to_string()),
-                        message: Some(message.to_string()),
-                    },
+                    None,
+                    "unauthorized",
+                    "worker id is bound to an Ed25519 identity",
                 )
                 .await;
                 return Ok(());
             }
-        }
-    }
 
-    if state.cfg.require_worker_approval
-        && !enrolled_first_bind
-        && !state.inventory.is_approved(&hello.id)
-    {
-        let pending_info = WorkerInfo::from_hello(&hello, peer.to_string());
-        let rec = state
-            .inventory
-            .record_pending(&pending_info, now_unix_secs());
-        if !rec.approved {
-            if state.should_audit_pending(&hello.id, Instant::now()) {
-                state.audit.ok(
-                    "worker.pending",
-                    AuditActor::new("worker")
-                        .token(auth.token_id.clone(), auth.token_name.clone())
-                        .peer(peer),
-                    Some(hello.id.clone()),
-                    json!({
-                        "worker": hello.id,
-                        "hostname": hello.hostname,
-                        "version": hello.version,
-                        "tags": hello.tags,
-                    }),
-                );
+            let mut enrolled_first_bind = false;
+            if auth.enroll {
+                let bound_worker = state
+                    .tokens
+                    .list()
+                    .into_iter()
+                    .find(|t| t.id == auth.token_id)
+                    .and_then(|t| t.bound_worker);
+                if bound_worker.as_deref() != Some(hello.id.as_str())
+                    && state.inventory.get(&hello.id).is_some_and(|r| r.approved)
+                {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker")
+                            .token(auth.token_id.clone(), auth.token_name.clone())
+                            .peer(peer),
+                        peer.ip(),
+                        json!({ "token_id": auth.token_id, "worker": hello.id }),
+                        "enroll_existing_worker",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
+                        "unauthorized",
+                        "enrollment token cannot claim an already-approved worker id",
+                    )
+                    .await;
+                    return Ok(());
+                }
+
+                match state
+                    .tokens
+                    .bind_enrollment_checked(&auth.token_id, &hello.id)
+                {
+                    Ok(BindOutcome::NewlyBound) => {
+                        enrolled_first_bind = true;
+                        state.audit.ok(
+                            "worker.enrolled",
+                            AuditActor::new("worker")
+                                .token(auth.token_id.clone(), auth.token_name.clone())
+                                .peer(peer),
+                            Some(hello.id.clone()),
+                            json!({ "token_id": auth.token_id, "worker": hello.id }),
+                        );
+                        state
+                            .registry
+                            .notify_token_changed(&auth.token_id, "enrolled");
+                    }
+                    Ok(BindOutcome::AlreadyBound) => {}
+                    Err(bind_err) => {
+                        let (err_code, audit_reason, message) = match bind_err {
+                            BindError::AlreadyBound { .. } => (
+                                "unauthorized",
+                                "enroll_token_bound",
+                                "enrollment token is already bound to another worker",
+                            ),
+                            BindError::Expired => {
+                                ("token_expired", "token_expired", "worker token has expired")
+                            }
+                            _ => (
+                                "unauthorized",
+                                "unauthorized",
+                                "worker authentication failed",
+                            ),
+                        };
+                        state.audit.denied_coalesced(
+                            "auth.worker",
+                            AuditActor::new("worker")
+                                .token(auth.token_id.clone(), auth.token_name.clone())
+                                .peer(peer),
+                            peer.ip(),
+                            json!({ "token_id": auth.token_id, "worker": hello.id }),
+                            audit_reason,
+                        );
+                        write_welcome_err(&mut writer, None, err_code, message).await;
+                        return Ok(());
+                    }
+                }
             }
-            let _ = write_welcome(
+
+            if state.cfg.require_worker_approval
+                && !enrolled_first_bind
+                && !state.inventory.is_approved(&hello.id)
+            {
+                let pending_info = WorkerInfo::from_hello(&hello, peer.to_string());
+                let rec = state
+                    .inventory
+                    .record_pending(&pending_info, now_unix_secs());
+                if !rec.approved {
+                    if state.should_audit_pending(&hello.id, Instant::now()) {
+                        state.audit.ok(
+                            "worker.pending",
+                            AuditActor::new("worker")
+                                .token(auth.token_id.clone(), auth.token_name.clone())
+                                .peer(peer),
+                            Some(hello.id.clone()),
+                            json!({
+                                "worker": hello.id,
+                                "hostname": hello.hostname,
+                                "version": hello.version,
+                                "tags": hello.tags,
+                            }),
+                        );
+                    }
+                    write_welcome_err(
+                        &mut writer,
+                        None,
+                        "pending_approval",
+                        "worker is waiting for admin approval",
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+
+            (auth.token_id, auth.token_name)
+        }
+        Some(other) => {
+            write_welcome_err(
                 &mut writer,
-                Welcome {
-                    msg_type: "welcome".to_string(),
-                    ok: false,
-                    proto: Some(FLEET_PROTO_VERSION),
-                    role: None,
-                    worker_id: None,
-                    heartbeat_secs: None,
-                    server: None,
-                    error: Some("pending_approval".to_string()),
-                    message: Some("worker is waiting for admin approval".to_string()),
-                },
+                None,
+                "invalid hello",
+                &format!("unsupported auth_mode `{other}`"),
             )
             .await;
             return Ok(());
         }
-    }
+    };
 
     // Conflict resolution: newest wins only with same nonce or proof old worker is unreachable.
     let existing = {
@@ -1641,19 +2435,24 @@ where
             worker_id: hello.id.clone(),
         },
         peer,
-        token_id: auth.token_id.clone(),
-        token_name: auth.token_name.clone(),
+        token_id: principal_token_id.clone(),
+        token_name: principal_token_name.clone(),
         connected_at: Instant::now(),
         kill: reg_kill_tx,
     });
 
-    if !state.tokens.is_token_active(&auth.token_id) {
+    let active = if principal_token_id.starts_with("wid:") {
+        state.inventory.is_identity_active(&hello.id)
+    } else {
+        state.tokens.is_token_active(&principal_token_id)
+    };
+    if !active {
         return Ok(());
     }
 
     let abort = AbortHandle::new();
     let killable_reader = KillableRead {
-        inner: reader,
+        inner: buf_reader,
         abort: Arc::clone(&abort),
     };
     let killable_writer = KillableWrite {
@@ -1672,8 +2471,8 @@ where
         info: worker_info,
         nonce: hello.nonce.clone(),
         conn_id,
-        token_id: auth.token_id,
-        token_name: auth.token_name,
+        token_id: principal_token_id,
+        token_name: principal_token_name,
         rpc: rpc.clone(),
         inflight: Arc::new(Semaphore::new(max_inflight)),
         active_tasks: AtomicUsize::new(0),
@@ -4968,7 +5767,12 @@ mod tests {
                 sessions: false,
                 files: false,
                 upload: false,
+                ed25519_auth: false,
             },
+            auth_mode: None,
+            pubkey: None,
+            new_pubkey: None,
+            worker_name: None,
         }
     }
 
@@ -7459,5 +8263,463 @@ mod tests {
         responder.abort();
         t1.abort();
         t2.abort();
+    }
+
+    async fn run_ed25519_handshake(
+        state: Arc<FleetState>,
+        peer: SocketAddr,
+        hello: WorkerHello,
+        sign_worker_id_override: Option<&str>,
+        pkcs8_b64: &str,
+        bad_signature: bool,
+    ) -> (
+        Welcome,
+        Option<(
+            tokio::task::JoinHandle<Result<()>>,
+            BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+            tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        )>,
+    ) {
+        let nonce = hello.nonce.clone();
+        let new_pk = hello.new_pubkey.clone();
+        let sign_id = sign_worker_id_override
+            .map(ToString::to_string)
+            .unwrap_or_else(|| hello.id.clone());
+        let (srv, cli) = duplex(16 * 1024);
+        let (r, w) = tokio::io::split(srv);
+        let (cli_r, mut cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r);
+        let h = tokio::spawn(handle_worker(r, w, peer, state, hello));
+
+        let first = read_line_capped(&mut lines, 16 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let first_parsed: crate::fleet::proto::FirstLine =
+            serde_json::from_str(first.trim()).unwrap();
+        if first_parsed.msg_type == "welcome" {
+            let welcome: Welcome = serde_json::from_str(first.trim()).unwrap();
+            let _ = h.await;
+            return (welcome, None);
+        }
+        assert_eq!(first_parsed.msg_type, "auth_challenge");
+        let chal: AuthChallenge = serde_json::from_str(first.trim()).unwrap();
+        let mut sig = identity::sign_auth_challenge(
+            pkcs8_b64,
+            &sign_id,
+            &chal.challenge,
+            &nonce,
+            new_pk.as_deref(),
+        )
+        .unwrap();
+        if bad_signature {
+            let mut raw = b64_decode(&sig).unwrap();
+            raw[0] ^= 0xff;
+            sig = b64_encode(&raw);
+        }
+        let mut resp_line = serde_json::to_string(&AuthResponse {
+            msg_type: "auth_response".to_string(),
+            signature: sig,
+        })
+        .unwrap();
+        resp_line.push('\n');
+        cli_w.write_all(resp_line.as_bytes()).await.unwrap();
+        cli_w.flush().await.unwrap();
+
+        let wline = read_line_capped(&mut lines, 16 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let welcome: Welcome = serde_json::from_str(wline.trim()).unwrap();
+        if welcome.ok {
+            (welcome, Some((h, lines, cli_w)))
+        } else {
+            let _ = h.await;
+            (welcome, None)
+        }
+    }
+
+    #[tokio::test]
+    async fn g13_activation_ed25519_antihijack_and_tag_pinning() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+        let peer: SocketAddr = "127.0.0.1:50601".parse().unwrap();
+
+        let act = core
+            .create_activation_token(
+                "edge-box",
+                ActivationTokenOpts {
+                    ttl_secs: Some(600),
+                    max_uses: Some(1),
+                    allowed_tags: vec!["edge".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let (pkcs8, pubkey) = identity::generate_ed25519_keypair().unwrap();
+        let pkcs8_b64 = b64_encode(&pkcs8);
+        let pub_b64 = b64_encode(&pubkey);
+
+        let mut hello = test_worker_hello("temp", "n-act", Some(&act.secret));
+        hello.auth_mode = Some(WORKER_AUTH_ACTIVATE.to_string());
+        hello.pubkey = Some(pub_b64.clone());
+        hello.worker_name = Some("Edge Worker".to_string());
+        hello.hostname = "Build_PC.local".to_string();
+        hello.tags = vec!["edge".into(), "unapproved-admin".into()];
+
+        let (welcome, conn) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            hello,
+            Some("__activate__"),
+            &pkcs8_b64,
+            false,
+        )
+        .await;
+        assert!(welcome.ok, "{welcome:?}");
+        let assigned_id = welcome.worker_id.clone().unwrap();
+        assert!(
+            assigned_id.starts_with("edge-worker-build-pc-local-"),
+            "unexpected assigned_id: {assigned_id}"
+        );
+
+        // Unapproved hello tag stripped; only approved tag kept.
+        let view = core
+            .list_workers()
+            .into_iter()
+            .find(|w| w.id == assigned_id)
+            .unwrap();
+        assert!(view.has_identity);
+        assert_eq!(view.identity_status, IdentityStatus::Active);
+        assert_eq!(view.tags, vec!["edge".to_string()]);
+        assert_eq!(view.approved_tags, Some(vec!["edge".to_string()]));
+
+        // Activation token is now exhausted (single-use).
+        let mut exhaust_hello = test_worker_hello("temp2", "n-act2", Some(&act.secret));
+        exhaust_hello.auth_mode = Some(WORKER_AUTH_ACTIVATE.to_string());
+        exhaust_hello.pubkey = Some(pub_b64.clone());
+        let (exhaust_welcome, _) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            exhaust_hello,
+            Some("__activate__"),
+            &pkcs8_b64,
+            false,
+        )
+        .await;
+        assert!(!exhaust_welcome.ok);
+        assert_eq!(exhaust_welcome.error.as_deref(), Some("token_exhausted"));
+
+        // Disconnect and reconnect via Ed25519 challenge-response.
+        let (h, lines, cli_w) = conn.unwrap();
+        drop(cli_w);
+        drop(lines);
+        h.await.unwrap().unwrap();
+
+        // Wrong signature rejected.
+        let mut bad_sig_hello = test_worker_hello(&assigned_id, "n-ed-bad", None);
+        bad_sig_hello.auth_mode = Some(WORKER_AUTH_ED25519.to_string());
+        bad_sig_hello.pubkey = Some(pub_b64.clone());
+        let (bad_welcome, _) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            bad_sig_hello,
+            None,
+            &pkcs8_b64,
+            true,
+        )
+        .await;
+        assert!(!bad_welcome.ok);
+        assert_eq!(bad_welcome.error.as_deref(), Some("unauthorized"));
+
+        // Legacy static token hijack attempt for `assigned_id` rejected!
+        let legacy_tok = core
+            .create_token_with(
+                "legacy-wk",
+                Role::Worker,
+                CreateTokenOpts {
+                    ttl_secs: Some(600),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (srv_hijack, cli_hijack) = duplex(8192);
+        let (r_h, w_h) = tokio::io::split(srv_hijack);
+        let (cli_r_h, _cli_w_h) = tokio::io::split(cli_hijack);
+        let mut lines_h = BufReader::new(cli_r_h);
+        let hj_task = tokio::spawn(handle_worker(
+            r_h,
+            w_h,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello(&assigned_id, "n-hj", Some(&legacy_tok.secret)),
+        ));
+        let hj_line = read_line_capped(&mut lines_h, 16 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let hj_welcome: Welcome = serde_json::from_str(hj_line.trim()).unwrap();
+        assert!(!hj_welcome.ok);
+        assert_eq!(hj_welcome.error.as_deref(), Some("unauthorized"));
+        hj_task.await.unwrap().unwrap();
+
+        // Valid Ed25519 reconnect succeeds even if worker tries to inject extra tags.
+        let mut ed_hello = test_worker_hello(&assigned_id, "n-ed-ok", None);
+        ed_hello.auth_mode = Some(WORKER_AUTH_ED25519.to_string());
+        ed_hello.pubkey = Some(pub_b64.clone());
+        ed_hello.tags = vec!["edge".into(), "evil".into()];
+        let (ed_welcome, conn2) =
+            run_ed25519_handshake(Arc::clone(&state), peer, ed_hello, None, &pkcs8_b64, false)
+                .await;
+        assert!(ed_welcome.ok, "{ed_welcome:?}");
+        let view2 = core
+            .list_workers()
+            .into_iter()
+            .find(|w| w.id == assigned_id)
+            .unwrap();
+        assert_eq!(view2.tags, vec!["edge".to_string()]);
+
+        let (h2, lines2, cli_w2) = conn2.unwrap();
+        drop(cli_w2);
+        drop(lines2);
+        h2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn g13_freeze_unfreeze_revoke_reactivate_and_rotate() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+        let peer: SocketAddr = "127.0.0.1:50602".parse().unwrap();
+
+        let act = core
+            .create_activation_token(
+                "worker-a",
+                ActivationTokenOpts {
+                    ttl_secs: Some(600),
+                    max_uses: Some(1),
+                    allowed_tags: vec!["prod".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (pkcs8_1, pub_1) = identity::generate_ed25519_keypair().unwrap();
+        let pkcs8_1_b64 = b64_encode(&pkcs8_1);
+        let pub_1_b64 = b64_encode(&pub_1);
+
+        let mut act_hello = test_worker_hello("temp", "n-1", Some(&act.secret));
+        act_hello.auth_mode = Some(WORKER_AUTH_ACTIVATE.to_string());
+        act_hello.pubkey = Some(pub_1_b64.clone());
+        act_hello.tags = vec!["prod".into()];
+        let (w_act, conn1) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            act_hello,
+            Some("__activate__"),
+            &pkcs8_1_b64,
+            false,
+        )
+        .await;
+        assert!(w_act.ok);
+        let wid = w_act.worker_id.unwrap();
+        let (h1, _l1, _cw1) = conn1.unwrap();
+
+        core.patch_worker(&wid, None, None, Some("keep-note"))
+            .unwrap()
+            .unwrap();
+
+        // Freeze kicks live worker and rejects reconnect with worker_frozen.
+        let (frozen_rec, kicked) = core.freeze_worker_identity(&wid).unwrap().unwrap();
+        assert_eq!(frozen_rec.identity_status, IdentityStatus::Frozen);
+        assert_eq!(kicked, 1);
+        h1.await.unwrap().unwrap();
+
+        let mut frozen_hello = test_worker_hello(&wid, "n-2", None);
+        frozen_hello.auth_mode = Some(WORKER_AUTH_ED25519.to_string());
+        frozen_hello.pubkey = Some(pub_1_b64.clone());
+        let (w_frozen, _) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            frozen_hello,
+            None,
+            &pkcs8_1_b64,
+            false,
+        )
+        .await;
+        assert!(!w_frozen.ok);
+        assert_eq!(w_frozen.error.as_deref(), Some("worker_frozen"));
+
+        // Unfreeze lets it reconnect.
+        let unfrozen = core.unfreeze_worker_identity(&wid).unwrap().unwrap();
+        assert_eq!(unfrozen.identity_status, IdentityStatus::Active);
+        let mut unfr_hello = test_worker_hello(&wid, "n-3", None);
+        unfr_hello.auth_mode = Some(WORKER_AUTH_ED25519.to_string());
+        unfr_hello.pubkey = Some(pub_1_b64.clone());
+        let (w_unfr, conn2) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            unfr_hello,
+            None,
+            &pkcs8_1_b64,
+            false,
+        )
+        .await;
+        assert!(w_unfr.ok);
+        let (h2, _l2, _cw2) = conn2.unwrap();
+
+        // Key rotation: rotate from key1 -> key2; old key1 rejected, new key2 accepted.
+        drop(_cw2);
+        drop(_l2);
+        h2.await.unwrap().unwrap();
+
+        let (pkcs8_2, pub_2) = identity::generate_ed25519_keypair().unwrap();
+        let pkcs8_2_b64 = b64_encode(&pkcs8_2);
+        let pub_2_b64 = b64_encode(&pub_2);
+        let mut rot_hello = test_worker_hello(&wid, "n-rot", None);
+        rot_hello.auth_mode = Some(WORKER_AUTH_ROTATE.to_string());
+        rot_hello.pubkey = Some(pub_1_b64.clone());
+        rot_hello.new_pubkey = Some(pub_2_b64.clone());
+        let (w_rot, conn_rot) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            rot_hello,
+            None,
+            &pkcs8_1_b64,
+            false,
+        )
+        .await;
+        assert!(w_rot.ok, "{w_rot:?}");
+        let (h_rot, _lr, _cwr) = conn_rot.unwrap();
+        drop(_cwr);
+        drop(_lr);
+        h_rot.await.unwrap().unwrap();
+
+        let mut old_key_hello = test_worker_hello(&wid, "n-old", None);
+        old_key_hello.auth_mode = Some(WORKER_AUTH_ED25519.to_string());
+        old_key_hello.pubkey = Some(pub_1_b64.clone());
+        let (w_old, _) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            old_key_hello,
+            None,
+            &pkcs8_1_b64,
+            false,
+        )
+        .await;
+        assert!(!w_old.ok);
+        assert_eq!(w_old.error.as_deref(), Some("unauthorized"));
+
+        let mut new_key_hello = test_worker_hello(&wid, "n-new", None);
+        new_key_hello.auth_mode = Some(WORKER_AUTH_ED25519.to_string());
+        new_key_hello.pubkey = Some(pub_2_b64.clone());
+        let (w_new, conn_new) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            new_key_hello,
+            None,
+            &pkcs8_2_b64,
+            false,
+        )
+        .await;
+        assert!(w_new.ok);
+        let (h_new, _ln, _cwn) = conn_new.unwrap();
+
+        // Revoke kicks live worker and rejects reconnect with unauthorized.
+        let (rev_rec, rev_kicked) = core.revoke_worker_identity(&wid).unwrap().unwrap();
+        assert_eq!(rev_rec.identity_status, IdentityStatus::Revoked);
+        assert_eq!(rev_kicked, 1);
+        h_new.await.unwrap().unwrap();
+
+        let mut rev_hello = test_worker_hello(&wid, "n-rev", None);
+        rev_hello.auth_mode = Some(WORKER_AUTH_ED25519.to_string());
+        rev_hello.pubkey = Some(pub_2_b64.clone());
+        let (w_rev, _) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            rev_hello,
+            None,
+            &pkcs8_2_b64,
+            false,
+        )
+        .await;
+        assert!(!w_rev.ok);
+        assert_eq!(w_rev.error.as_deref(), Some("unauthorized"));
+
+        // Reactivate with key3: preserves notes & approved_tags!
+        let react = core.create_reactivation_token(&wid, 300).unwrap().unwrap();
+        let (pkcs8_3, pub_3) = identity::generate_ed25519_keypair().unwrap();
+        let pkcs8_3_b64 = b64_encode(&pkcs8_3);
+        let pub_3_b64 = b64_encode(&pub_3);
+        let mut react_hello = test_worker_hello("temp", "n-react", Some(&react.secret));
+        react_hello.auth_mode = Some(WORKER_AUTH_ACTIVATE.to_string());
+        react_hello.pubkey = Some(pub_3_b64.clone());
+        let (w_react, conn_react) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            react_hello,
+            Some("__activate__"),
+            &pkcs8_3_b64,
+            false,
+        )
+        .await;
+        assert!(w_react.ok, "{w_react:?}");
+        assert_eq!(w_react.worker_id.as_deref(), Some(wid.as_str()));
+        let rec_after = core
+            .list_workers()
+            .into_iter()
+            .find(|w| w.id == wid)
+            .unwrap();
+        assert_eq!(rec_after.notes, "keep-note");
+        assert_eq!(rec_after.approved_tags, Some(vec!["prod".to_string()]));
+        assert_eq!(rec_after.identity_status, IdentityStatus::Active);
+
+        let (h_react, lr3, cwr3) = conn_react.unwrap();
+        drop(cwr3);
+        drop(lr3);
+        h_react.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn disable_legacy_worker_token_rejects_legacy_handshake() {
+        let state = Arc::new(FleetState::new(
+            FleetServerConfig {
+                disable_legacy_worker_token: true,
+                ..Default::default()
+            },
+            None,
+        ));
+        let core = state.admin_core();
+        let peer: SocketAddr = "127.0.0.1:50603".parse().unwrap();
+
+        let tok = core
+            .create_token_with(
+                "legacy-only",
+                Role::Worker,
+                CreateTokenOpts {
+                    ttl_secs: Some(600),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let (srv, cli) = duplex(8192);
+        let (r, w) = tokio::io::split(srv);
+        let (cli_r, _cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r);
+        let h = tokio::spawn(handle_worker(
+            r,
+            w,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-legacy", "n-leg", Some(&tok.secret)),
+        ));
+        let line = read_line_capped(&mut lines, 16 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let welcome: Welcome = serde_json::from_str(line.trim()).unwrap();
+        assert!(!welcome.ok);
+        assert_eq!(welcome.error.as_deref(), Some("unauthorized"));
+        h.await.unwrap().unwrap();
     }
 }

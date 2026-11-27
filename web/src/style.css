@@ -3518,3 +3518,52 @@ pre,
   flex-direction: column;
   gap: 4px;
 }
+
+.badge-debug {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(244, 63, 94, 0.22);
+  border: 1px solid rgba(244, 63, 94, 0.65);
+  color: #fda4af;
+  white-space: nowrap;
+}
+
+.debug-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: rgba(244, 63, 94, 0.12);
+  border: 1px solid rgba(244, 63, 94, 0.5);
+  color: #fecdd3;
+  font-size: 0.83rem;
+}
+
+.debug-confirm-title {
+  font-weight: 700;
+  color: var(--rose-400);
+}
+
+.debug-confirm-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 0.82rem;
+}
+
+.debug-confirm-label input[type='checkbox'] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
