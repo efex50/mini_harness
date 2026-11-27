@@ -12,6 +12,90 @@ use crate::fleet::health::WorkerHealth;
 
 pub const FLEET_PROTO_VERSION: u32 = 1;
 
+pub const WORKER_AUTH_ACTIVATE: &str = "activate";
+pub const WORKER_AUTH_ED25519: &str = "ed25519";
+pub const WORKER_AUTH_ROTATE: &str = "rotate";
+
+/// Authentication mode advertised by a worker in `WorkerHello`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerAuthMode {
+    Activate,
+    Ed25519,
+    Rotate,
+}
+
+impl WorkerAuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Activate => WORKER_AUTH_ACTIVATE,
+            Self::Ed25519 => WORKER_AUTH_ED25519,
+            Self::Rotate => WORKER_AUTH_ROTATE,
+        }
+    }
+}
+
+impl std::fmt::Display for WorkerAuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WorkerAuthMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            WORKER_AUTH_ACTIVATE => Ok(Self::Activate),
+            WORKER_AUTH_ED25519 => Ok(Self::Ed25519),
+            WORKER_AUTH_ROTATE => Ok(Self::Rotate),
+            other => bail!("unknown worker auth mode `{other}`"),
+        }
+    }
+}
+
+/// Server -> worker challenge line sent during Ed25519 worker authentication.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthChallenge {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub challenge: String,
+}
+
+/// Worker -> server signature response line for [`AuthChallenge`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthResponse {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub signature: String,
+}
+
+/// Builds the domain-separated transcript bytes signed during Ed25519 worker authentication.
+pub fn build_auth_transcript(
+    worker_id: &str,
+    challenge: &str,
+    nonce: &str,
+    new_pubkey: Option<&str>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        32 + worker_id.len()
+            + challenge.len()
+            + nonce.len()
+            + new_pubkey.map_or(0, |k| 8 + k.len()),
+    );
+    out.extend_from_slice(b"mini_harness:worker-auth:v1\0");
+    out.extend_from_slice(worker_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(challenge.as_bytes());
+    out.push(0);
+    out.extend_from_slice(nonce.as_bytes());
+    if let Some(npk) = new_pubkey {
+        out.extend_from_slice(b"\0rotate\0");
+        out.extend_from_slice(npk.as_bytes());
+    }
+    out
+}
+
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const ERR_NO_WORKERS: i64 = -32001;
@@ -39,6 +123,8 @@ pub struct FleetServerConfig {
     pub token_sweep_interval: Duration,
     /// Require admin approval before unknown worker IDs can join the fleet.
     pub require_worker_approval: bool,
+    /// Reject legacy static `--worker-token` / `--token` worker handshakes; require Ed25519 activation.
+    pub disable_legacy_worker_token: bool,
 }
 
 impl Default for FleetServerConfig {
@@ -57,6 +143,7 @@ impl Default for FleetServerConfig {
             max_parallel: 128,
             token_sweep_interval: Duration::from_secs(30),
             require_worker_approval: false,
+            disable_legacy_worker_token: false,
         }
     }
 }
@@ -106,6 +193,9 @@ pub struct WorkerCaps {
     /// Worker accepts `files/write` (opt-in via `--allow-remote-upload`).
     #[serde(default)]
     pub upload: bool,
+    /// Worker supports G13 Ed25519 challenge-response authentication and key rotation.
+    #[serde(default)]
+    pub ed25519_auth: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +217,14 @@ pub struct WorkerHello {
     #[serde(default)]
     pub allow_outside_workspace: bool,
     pub caps: WorkerCaps,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1280,5 +1378,40 @@ mod tests {
         assert!(validate_session_id("a/b").is_err());
         assert!(validate_session_id("a\\b").is_err());
         assert!(validate_session_id("a b").is_err());
+    }
+
+    #[test]
+    fn worker_auth_proto_types_and_transcript() {
+        assert_eq!(FLEET_PROTO_VERSION, 1);
+        assert_eq!(WorkerAuthMode::Activate.as_str(), WORKER_AUTH_ACTIVATE);
+        assert_eq!(WorkerAuthMode::Ed25519.as_str(), WORKER_AUTH_ED25519);
+        assert_eq!(WorkerAuthMode::Rotate.as_str(), WORKER_AUTH_ROTATE);
+        assert_eq!(
+            "ed25519".parse::<WorkerAuthMode>().unwrap(),
+            WorkerAuthMode::Ed25519
+        );
+        assert!("bad".parse::<WorkerAuthMode>().is_err());
+
+        let chal = AuthChallenge {
+            msg_type: "auth_challenge".to_string(),
+            challenge: "c123".to_string(),
+        };
+        let chal_roundtrip: AuthChallenge =
+            serde_json::from_str(&serde_json::to_string(&chal).unwrap()).unwrap();
+        assert_eq!(chal_roundtrip, chal);
+
+        let resp = AuthResponse {
+            msg_type: "auth_response".to_string(),
+            signature: "sig==".to_string(),
+        };
+        let resp_roundtrip: AuthResponse =
+            serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+        assert_eq!(resp_roundtrip, resp);
+
+        let t1 = build_auth_transcript("w1", "c1", "n1", None);
+        assert_eq!(t1, b"mini_harness:worker-auth:v1\0w1\0c1\0n1");
+        let t2 = build_auth_transcript("w1", "c1", "n1", Some("npk"));
+        assert_eq!(t2, b"mini_harness:worker-auth:v1\0w1\0c1\0n1\0rotate\0npk");
+        assert_ne!(t1, t2);
     }
 }

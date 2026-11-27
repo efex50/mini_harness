@@ -73,9 +73,14 @@ export interface TokenScope {
 }
 
 export interface CreateTokenOptions {
-  ttl_secs?: number;
+  ttl_secs?: number | null;
   scope?: TokenScope;
   admin_level?: AdminLevel;
+  max_uses?: number | null;
+  debug_unlimited?: boolean;
+  activation?: boolean;
+  allowed_tags?: string[];
+  require_approval?: boolean;
 }
 
 export interface TokenView {
@@ -95,6 +100,14 @@ export interface TokenView {
   admin_level?: AdminLevel | null;
   enroll?: boolean;
   bound_worker?: string | null;
+  max_uses?: number | null;
+  uses_count?: number;
+  remaining_uses?: number | null;
+  exhausted?: boolean;
+  debug_unlimited?: boolean;
+  activation?: boolean;
+  allowed_tags?: string[];
+  reactivate_worker_id?: string | null;
 }
 
 export interface CreateTokenResponse {
@@ -357,6 +370,11 @@ export interface WorkerInventoryView {
   health_age_secs?: number | null;
   approved?: boolean;
   pending_since?: number | null;
+  has_identity?: boolean;
+  identity_status?: 'active' | 'frozen' | 'revoked';
+  activated_by_token_id?: string | null;
+  activated_by_token_name?: string | null;
+  approved_tags?: string[] | null;
 }
 
 export interface WorkersResponse {
@@ -367,15 +385,34 @@ export interface WorkersResponse {
 
 export interface EnrollWorkerRequest {
   name?: string;
-  ttl_secs?: number;
+  ttl_secs?: number | null;
+  max_uses?: number | null;
   tags?: string[];
+  debug_unlimited?: boolean;
+  require_approval?: boolean;
 }
 
 export interface EnrollWorkerResponse {
   token: TokenView;
   secret: string;
   command: string;
-  expires_at: number;
+  expires_at: number | null;
+  max_uses?: number | null;
+  debug_unlimited?: boolean;
+}
+
+export interface WorkerFreezeResponse {
+  worker: WorkerInventoryView;
+  kicked?: number;
+}
+
+export interface WorkerUnfreezeResponse {
+  worker: WorkerInventoryView;
+}
+
+export interface WorkerRevokeResponse {
+  worker: WorkerInventoryView;
+  kicked?: number;
 }
 
 export interface WorkerApproveResponse {

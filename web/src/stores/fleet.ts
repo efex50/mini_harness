@@ -7,7 +7,11 @@ import {
   apiPost,
   approveWorker as apiApproveWorker,
   enrollWorker as apiEnrollWorker,
+  freezeWorker as apiFreezeWorker,
+  reactivateWorker as apiReactivateWorker,
   rejectWorker as apiRejectWorker,
+  revokeWorker as apiRevokeWorker,
+  unfreezeWorker as apiUnfreezeWorker,
 } from '@/api/http';
 import type {
   ConnView,
@@ -20,8 +24,11 @@ import type {
   TokenRole,
   TokenView,
   WorkerControlAction,
+  WorkerFreezeResponse,
   WorkerInventoryView,
+  WorkerRevokeResponse,
   WorkersResponse,
+  WorkerUnfreezeResponse,
 } from '@/types/api';
 import { useToastsStore } from './toasts';
 
@@ -170,7 +177,12 @@ export const useFleetStore = defineStore('fleet', () => {
 
   async function patchWorker(
     id: string,
-    patch: { extra_tags?: string[]; removed_tags?: string[]; notes?: string }
+    patch: {
+      extra_tags?: string[];
+      removed_tags?: string[];
+      notes?: string;
+      approved_tags?: string[];
+    }
   ): Promise<void> {
     const toasts = useToastsStore();
     try {
@@ -230,6 +242,75 @@ export const useFleetStore = defineStore('fleet', () => {
       throw err;
     } finally {
       await refreshAll();
+    }
+  }
+
+  async function freezeWorker(id: string): Promise<WorkerFreezeResponse> {
+    const toasts = useToastsStore();
+    try {
+      const res = await apiFreezeWorker(id);
+      const kickedNote =
+        typeof res.kicked === 'number' && res.kicked > 0
+          ? ` (${res.kicked} connection${res.kicked === 1 ? '' : 's'} closed)`
+          : '';
+      toasts.pushToast('Worker frozen', `${id}${kickedNote}`, 'success');
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Freeze failed';
+      toasts.pushToast('Freeze worker failed', msg, 'error');
+      throw err;
+    } finally {
+      await refreshAll();
+    }
+  }
+
+  async function unfreezeWorker(id: string): Promise<WorkerUnfreezeResponse> {
+    const toasts = useToastsStore();
+    try {
+      const res = await apiUnfreezeWorker(id);
+      toasts.pushToast('Worker unfrozen', id, 'success');
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unfreeze failed';
+      toasts.pushToast('Unfreeze worker failed', msg, 'error');
+      throw err;
+    } finally {
+      await refreshAll();
+    }
+  }
+
+  async function revokeWorker(id: string): Promise<WorkerRevokeResponse> {
+    const toasts = useToastsStore();
+    try {
+      const res = await apiRevokeWorker(id);
+      const kickedNote =
+        typeof res.kicked === 'number' && res.kicked > 0
+          ? ` (${res.kicked} connection${res.kicked === 1 ? '' : 's'} closed)`
+          : '';
+      toasts.pushToast('Worker identity revoked', `${id}${kickedNote}`, 'success');
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Revoke failed';
+      toasts.pushToast('Revoke worker failed', msg, 'error');
+      throw err;
+    } finally {
+      await refreshAll();
+    }
+  }
+
+  async function reactivateWorker(
+    id: string,
+    ttlSecs?: number
+  ): Promise<EnrollWorkerResponse> {
+    const toasts = useToastsStore();
+    try {
+      const res = await apiReactivateWorker(id, ttlSecs);
+      await refreshAll();
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Reactivation failed';
+      toasts.pushToast('Reactivate worker failed', msg, 'error');
+      throw err;
     }
   }
 
@@ -312,6 +393,10 @@ export const useFleetStore = defineStore('fleet', () => {
     enrollWorker,
     approveWorker,
     rejectWorker,
+    freezeWorker,
+    unfreezeWorker,
+    revokeWorker,
+    reactivateWorker,
     refreshAll,
     connectSse,
     disconnectSse,

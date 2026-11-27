@@ -51,7 +51,7 @@ use crate::fleet::registry::ConnEvent;
 use crate::fleet::runbooks::{RunbookError, RunbookInput};
 use crate::fleet::server::{ApprovalAuthority, CancelAuthority, ShellEvent, ShellHandle};
 use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
-use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
+use crate::fleet::tokens::{ActivationTokenOpts, AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
 
 const ADMIN_HTML: &str = include_str!("../../web/dist/index.html");
@@ -81,6 +81,14 @@ struct LoginBody {
     token: String,
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct CreateTokenBody {
     name: String,
@@ -92,16 +100,38 @@ struct CreateTokenBody {
     /// Required when `role` is `admin` (admin-panel token): `viewer`, `operator` or `admin`.
     #[serde(default)]
     admin_level: Option<AdminLevel>,
+    #[serde(default)]
+    max_uses: Option<u32>,
+    #[serde(default)]
+    debug_unlimited: bool,
+    #[serde(default)]
+    activation: bool,
+    #[serde(default)]
+    allowed_tags: Option<Vec<String>>,
+    #[serde(default)]
+    require_approval: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
 struct EnrollBody {
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    ttl_secs: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    ttl_secs: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_uses: Option<Option<u32>>,
     #[serde(default)]
     tags: Option<Vec<String>>,
+    #[serde(default)]
+    debug_unlimited: bool,
+    #[serde(default)]
+    require_approval: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+struct ReactivateWorkerBody {
+    #[serde(default)]
+    ttl_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +191,8 @@ struct PatchWorkerBody {
     #[serde(default)]
     removed_tags: Option<Vec<String>>,
     #[serde(default)]
+    approved_tags: Option<Vec<String>>,
+    #[serde(default)]
     notes: Option<String>,
 }
 
@@ -192,6 +224,7 @@ fn validate_patch_body(body: &PatchWorkerBody) -> Result<(), String> {
     for (label, list) in [
         ("extra_tags", &body.extra_tags),
         ("removed_tags", &body.removed_tags),
+        ("approved_tags", &body.approved_tags),
     ] {
         let Some(list) = list else { continue };
         validate_tag_list(label, list)?;
@@ -554,6 +587,7 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
     match segs.as_slice() {
         ["tokens"] => Some("token create"),
         ["enroll"] => Some("worker enrollment"),
+        ["workers", _, "revoke" | "reactivate"] => Some("worker identity revoke/reactivate"),
         ["workers", _, "shell", "ticket"] => Some("remote shell"),
         ["workers", _, "files", "upload"] => Some("file upload"),
         ["workers", _, "control"] => matches!(
@@ -654,6 +688,22 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["recordings", id] if method == "GET" => {
             ("recording.download".to_string(), Some((*id).to_string()))
         }
+        ["workers", id, "freeze"] if method == "POST" => (
+            "worker.identity.freeze".to_string(),
+            Some((*id).to_string()),
+        ),
+        ["workers", id, "unfreeze"] if method == "POST" => (
+            "worker.identity.unfreeze".to_string(),
+            Some((*id).to_string()),
+        ),
+        ["workers", id, "revoke"] if method == "POST" => (
+            "worker.identity.revoke".to_string(),
+            Some((*id).to_string()),
+        ),
+        ["workers", id, "reactivate"] if method == "POST" => (
+            "worker.identity.reactivate".to_string(),
+            Some((*id).to_string()),
+        ),
         [
             "workers",
             id,
@@ -730,11 +780,17 @@ fn record_admin_audit(
         "req_id",
         "allow",
         "ttl_secs",
+        "max_uses",
+        "debug_unlimited",
+        "activation",
+        "allowed_tags",
+        "require_approval",
         "scope",
         "admin_level",
         "action",
         "extra_tags",
         "removed_tags",
+        "approved_tags",
         "task_id",
         "exec_id",
         "timeout_ms",
@@ -832,6 +888,21 @@ fn record_admin_audit(
                 .pointer("/token/expires_at")
                 .filter(|v| !v.is_null())
             {
+                detail.insert("expires_at".to_string(), exp.clone());
+            }
+            if resp_body
+                .pointer("/token/debug_unlimited")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                detail.insert("debug_unlimited".to_string(), json!(true));
+            }
+        }
+        if action == "worker.identity.reactivate"
+            && let Some(id) = resp_body.pointer("/token/id").and_then(Value::as_str)
+        {
+            detail.insert("token_id".to_string(), Value::String(id.to_string()));
+            if let Some(exp) = resp_body.get("expires_at").filter(|v| !v.is_null()) {
                 detail.insert("expires_at".to_string(), exp.clone());
             }
         }
@@ -1150,7 +1221,9 @@ async fn dispatch_authenticated(
                 Ok(b) => b,
                 Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
             };
-            if (body.extra_tags.is_some() || body.removed_tags.is_some())
+            if (body.extra_tags.is_some()
+                || body.removed_tags.is_some()
+                || body.approved_tags.is_some())
                 && identity.principal.level < AdminLevel::Admin
             {
                 return HttpResponse::error_json(
@@ -1161,16 +1234,29 @@ async fn dispatch_authenticated(
             if let Err(msg) = validate_patch_body(&body) {
                 return HttpResponse::error_json(400, &msg);
             }
-            match app.core.patch_worker(
+            let mut view = match app.core.patch_worker(
                 id,
                 body.extra_tags.as_deref(),
                 body.removed_tags.as_deref(),
                 body.notes.as_deref(),
             ) {
-                Ok(Some(view)) => HttpResponse::json(200, &json!({ "worker": view })),
-                Ok(None) => HttpResponse::error_json(404, "worker not found"),
-                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+                Ok(Some(view)) => view,
+                Ok(None) => return HttpResponse::error_json(404, "worker not found"),
+                Err(err) => return HttpResponse::error_json(400, &format!("{err:#}")),
+            };
+            if let Some(ref approved_tags) = body.approved_tags {
+                match app
+                    .core
+                    .patch_worker_approved_tags(id, Some(approved_tags.as_slice()))
+                {
+                    Ok(Some(rec)) => {
+                        view = app.core.worker_inventory_view(&rec);
+                    }
+                    Ok(None) => return HttpResponse::error_json(404, "worker not found"),
+                    Err(err) => return HttpResponse::error_json(400, &format!("{err:#}")),
+                }
             }
+            HttpResponse::json(200, &json!({ "worker": view }))
         }
         ("DELETE", p) if p.starts_with("/api/workers/") => {
             let Some(id) = p
@@ -1200,6 +1286,87 @@ async fn dispatch_authenticated(
             match app.core.reject_worker(id) {
                 Ok(()) => HttpResponse::json(200, &json!({ "rejected": true })),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/freeze") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/freeze") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.freeze_worker_identity(id) {
+                Ok(Some((rec, kicked))) => HttpResponse::json(
+                    200,
+                    &json!({
+                        "worker": app.core.worker_inventory_view(&rec),
+                        "kicked": kicked,
+                    }),
+                ),
+                Ok(None) => HttpResponse::error_json(404, "worker not found"),
+                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/unfreeze") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/unfreeze") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.unfreeze_worker_identity(id) {
+                Ok(Some(rec)) => HttpResponse::json(
+                    200,
+                    &json!({ "worker": app.core.worker_inventory_view(&rec) }),
+                ),
+                Ok(None) => HttpResponse::error_json(404, "worker not found"),
+                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/revoke") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/revoke") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.revoke_worker_identity(id) {
+                Ok(Some((rec, kicked))) => HttpResponse::json(
+                    200,
+                    &json!({
+                        "worker": app.core.worker_inventory_view(&rec),
+                        "kicked": kicked,
+                    }),
+                ),
+                Ok(None) => HttpResponse::error_json(404, "worker not found"),
+                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/reactivate") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/reactivate") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let body: ReactivateWorkerBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+                ReactivateWorkerBody::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+                }
+            };
+            let ttl_secs = body.ttl_secs.unwrap_or(900);
+            match app.core.create_reactivation_token(id, ttl_secs) {
+                Ok(Some(created)) => {
+                    let mut command = format!(
+                        "mini_harness worker --server {} --activation-token {} --reactivate",
+                        app.fleet_addr, created.secret
+                    );
+                    if app.fleet_tls {
+                        command.push_str(" --tls");
+                    }
+                    HttpResponse::json(
+                        201,
+                        &json!({
+                            "token": created.view,
+                            "secret": created.secret,
+                            "command": command,
+                            "expires_at": created.view.expires_at,
+                        }),
+                    )
+                }
+                Ok(None) => HttpResponse::error_json(404, "worker not found"),
+                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
             }
         }
         ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/shell/ticket") => {
@@ -1855,20 +2022,30 @@ async fn dispatch_authenticated(
                 return HttpResponse::error_json(400, &msg);
             }
             let name = body.name.as_deref().unwrap_or("enroll");
-            let ttl_secs = body.ttl_secs.unwrap_or(900).clamp(60, 86_400);
-            match app.core.create_token_with(
+            let ttl_secs = match body.ttl_secs {
+                None => Some(900),
+                Some(opt) => opt,
+            };
+            let max_uses = match body.max_uses {
+                None => Some(1),
+                Some(opt) => opt,
+            };
+            let allowed_tags = body.tags.clone().unwrap_or_default();
+            match app.core.create_activation_token(
                 name,
-                Role::Worker,
-                CreateTokenOpts {
-                    ttl_secs: Some(ttl_secs),
-                    scope: None,
-                    admin_level: None,
-                    enroll: true,
+                ActivationTokenOpts {
+                    ttl_secs,
+                    max_uses,
+                    debug_unlimited: body.debug_unlimited,
+                    allowed_tags,
+                    reactivate_worker_id: None,
+                    require_approval: body.require_approval,
+                    enroll_compat: true,
                 },
             ) {
                 Ok(created) => {
                     let mut command = format!(
-                        "mini_harness worker --server {} --token {}",
+                        "mini_harness worker --server {} --activation-token {}",
                         app.fleet_addr, created.secret
                     );
                     if let Some(tags) = &body.tags {
@@ -1887,6 +2064,8 @@ async fn dispatch_authenticated(
                             "secret": created.secret,
                             "command": command,
                             "expires_at": created.view.expires_at,
+                            "max_uses": created.view.max_uses,
+                            "debug_unlimited": created.view.debug_unlimited,
                         }),
                     )
                 }
@@ -1911,16 +2090,63 @@ async fn dispatch_authenticated(
                     ),
                 );
             }
-            match app.core.create_token_with(
-                &body.name,
-                body.role,
-                CreateTokenOpts {
-                    ttl_secs: body.ttl_secs,
-                    scope: body.scope,
-                    admin_level: body.admin_level,
-                    enroll: false,
-                },
-            ) {
+            if body.activation && body.role != Role::Worker {
+                return HttpResponse::error_json(
+                    400,
+                    "activation tokens are only supported for role=worker",
+                );
+            }
+            if let Some(ref tags) = body.allowed_tags
+                && let Err(msg) = validate_tag_list("allowed_tags", tags)
+            {
+                return HttpResponse::error_json(400, &msg);
+            }
+            let unlimited_expiry = body.ttl_secs.is_none();
+            let unlimited_uses =
+                body.role == Role::Worker && body.activation && body.max_uses.is_none();
+            if (unlimited_expiry || unlimited_uses) && !body.debug_unlimited {
+                return HttpResponse::error_json(
+                    400,
+                    "unlimited tokens (no expiry or unlimited uses) require explicit debug_unlimited=true confirmation",
+                );
+            }
+            let res = if body.role == Role::Worker && body.activation {
+                app.core.create_activation_token(
+                    &body.name,
+                    ActivationTokenOpts {
+                        ttl_secs: body.ttl_secs,
+                        max_uses: body.max_uses,
+                        debug_unlimited: body.debug_unlimited,
+                        allowed_tags: body.allowed_tags.unwrap_or_default(),
+                        reactivate_worker_id: None,
+                        require_approval: body.require_approval,
+                        enroll_compat: false,
+                    },
+                )
+            } else if body.debug_unlimited {
+                app.core.create_debug_token(
+                    &body.name,
+                    body.role,
+                    CreateTokenOpts {
+                        ttl_secs: body.ttl_secs,
+                        scope: body.scope,
+                        admin_level: body.admin_level,
+                        enroll: false,
+                    },
+                )
+            } else {
+                app.core.create_token_with(
+                    &body.name,
+                    body.role,
+                    CreateTokenOpts {
+                        ttl_secs: body.ttl_secs,
+                        scope: body.scope,
+                        admin_level: body.admin_level,
+                        enroll: false,
+                    },
+                )
+            };
+            match res {
                 Ok(created) => HttpResponse::json(
                     201,
                     &json!({
@@ -3505,14 +3731,19 @@ async fn handle_agent_sse<W: AsyncWrite + Unpin>(
     let last_event_id = req
         .header("last-event-id")
         .and_then(|s| s.trim().parse::<u64>().ok());
-    let (backlog, mut rx) = app.agent.subscribe(last_event_id);
+    let (backlog, mut rx) = app
+        .agent
+        .subscribe_for(identity.principal.level, last_event_id);
 
     if write_sse_headers(writer).await.is_err() {
         return;
     }
 
     for ev in &backlog {
-        if write_agent_sse_event(writer, ev).await.is_err() {
+        if write_agent_sse_event(writer, ev, identity.principal.level)
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -3549,7 +3780,10 @@ async fn handle_agent_sse<W: AsyncWrite + Unpin>(
             recv_res = rx.recv() => {
                 match recv_res {
                     Ok(ev) => {
-                        if write_agent_sse_event(writer, &ev).await.is_err() {
+                        if write_agent_sse_event(writer, &ev, identity.principal.level)
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         if writer.flush().await.is_err() {
@@ -3578,8 +3812,20 @@ async fn handle_agent_sse<W: AsyncWrite + Unpin>(
 async fn write_agent_sse_event<W: AsyncWrite + Unpin>(
     writer: &mut W,
     ev: &AdminAgentEvent,
+    level: AdminLevel,
 ) -> std::io::Result<()> {
-    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    let data = if level < AdminLevel::Admin
+        && ev.payload.get("kind").and_then(Value::as_str) == Some("token_secret")
+    {
+        let mut redacted = ev.clone();
+        if let Some(obj) = redacted.payload.as_object_mut() {
+            obj.remove("secret");
+            obj.insert("redacted".to_string(), Value::Bool(true));
+        }
+        serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".to_string())
+    } else {
+        serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string())
+    };
     let frame = format_sse_event(Some(ev.id), None, &data);
     writer.write_all(frame.as_bytes()).await
 }
@@ -4116,6 +4362,28 @@ mod audit_helper_tests {
             ("worker.reject".to_string(), Some("w1".to_string()))
         );
         assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/freeze"),
+            ("worker.identity.freeze".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/unfreeze"),
+            (
+                "worker.identity.unfreeze".to_string(),
+                Some("w1".to_string())
+            )
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/revoke"),
+            ("worker.identity.revoke".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/reactivate"),
+            (
+                "worker.identity.reactivate".to_string(),
+                Some("w1".to_string())
+            )
+        );
+        assert_eq!(
             admin_audit_action("POST", "/api/tokens/tok_1/revoke"),
             ("token.revoke".to_string(), Some("tok_1".to_string()))
         );
@@ -4383,5 +4651,82 @@ mod audit_helper_tests {
         );
         assert_eq!(sanitize_download_filename(".."), "download");
         assert_eq!(sanitize_download_filename("\"\""), "download");
+    }
+
+    #[test]
+    fn audit_admin_request_for_reactivate_never_logs_secret_or_command() {
+        let audit = crate::fleet::audit::AuditLog::memory();
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            raw_target: "/api/workers/w1/reactivate".to_string(),
+            path: "/api/workers/w1/reactivate".to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({ "ttl_secs": 300 })).unwrap(),
+        };
+        let resp = HttpResponse::json(
+            201,
+            &json!({
+                "token": {
+                    "id": "tk_cafe1234",
+                    "name": "reactivate-w1",
+                    "expires_at": 1_700_000_300u64,
+                },
+                "secret": "mht_tk_cafe1234_0123456789abcdef",
+                "command": "mini_harness worker --server 127.0.0.1:7878 --activation-token mht_tk_cafe1234_0123456789abcdef --reactivate",
+                "expires_at": 1_700_000_300u64,
+            }),
+        );
+        record_admin_audit(&audit, &req, AuditActor::new("admin_bearer"), &resp);
+        let recs = audit.recent(&AuditQuery::default());
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].action, "worker.identity.reactivate");
+        assert_eq!(recs[0].target.as_deref(), Some("w1"));
+        assert_eq!(recs[0].detail["token_id"], "tk_cafe1234");
+        assert_eq!(recs[0].detail["expires_at"], 1_700_000_300u64);
+        let serialized = serde_json::to_string(&recs[0]).unwrap();
+        assert!(!serialized.contains("mht_"));
+        assert!(recs[0].detail.get("secret").is_none());
+        assert!(recs[0].detail.get("command").is_none());
+    }
+
+    #[tokio::test]
+    async fn write_agent_sse_event_redacts_token_secret_for_non_admin() {
+        let ev = AdminAgentEvent {
+            id: 7,
+            turn: 1,
+            ts_ms: 1_700_000_000_000,
+            payload: json!({
+                "kind": "token_secret",
+                "id": "tk_12345678",
+                "name": "w",
+                "role": "worker",
+                "secret": "mht_tk_12345678_secretvalue",
+            }),
+        };
+
+        let mut viewer_buf = Vec::new();
+        write_agent_sse_event(&mut viewer_buf, &ev, AdminLevel::Viewer)
+            .await
+            .unwrap();
+        let viewer_txt = String::from_utf8(viewer_buf).unwrap();
+        assert!(!viewer_txt.contains("mht_"));
+        assert!(viewer_txt.contains("\"redacted\":true"));
+
+        let mut op_buf = Vec::new();
+        write_agent_sse_event(&mut op_buf, &ev, AdminLevel::Operator)
+            .await
+            .unwrap();
+        let op_txt = String::from_utf8(op_buf).unwrap();
+        assert!(!op_txt.contains("mht_"));
+        assert!(op_txt.contains("\"redacted\":true"));
+
+        let mut admin_buf = Vec::new();
+        write_agent_sse_event(&mut admin_buf, &ev, AdminLevel::Admin)
+            .await
+            .unwrap();
+        let admin_txt = String::from_utf8(admin_buf).unwrap();
+        assert!(admin_txt.contains("mht_tk_12345678_secretvalue"));
     }
 }

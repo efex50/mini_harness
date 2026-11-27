@@ -28,11 +28,13 @@ import type {
   WorkerFilesResponse,
   WorkerFileUploadChunkRequest,
   WorkerFileUploadResponse,
+  WorkerFreezeResponse,
   WorkerKillProcessRequest,
   WorkerKillProcessResponse,
   WorkerLogsResponse,
   WorkerProcessesResponse,
   WorkerRejectResponse,
+  WorkerRevokeResponse,
   WorkerSessionHistoryResponse,
   WorkerSessionResumeRequest,
   WorkerSessionResumeResponse,
@@ -41,6 +43,7 @@ import type {
   WorkerShellsResponse,
   WorkerShellTicketRequest,
   WorkerShellTicketResponse,
+  WorkerUnfreezeResponse,
 } from '@/types/api';
 
 export class ApiError extends Error {
@@ -327,6 +330,29 @@ export async function approveWorker(id: string): Promise<WorkerApproveResponse> 
 
 export async function rejectWorker(id: string): Promise<WorkerRejectResponse> {
   return apiPost<WorkerRejectResponse>(`/api/workers/${encodeURIComponent(id)}/reject`, {});
+}
+
+export async function freezeWorker(id: string): Promise<WorkerFreezeResponse> {
+  return apiPost<WorkerFreezeResponse>(`/api/workers/${encodeURIComponent(id)}/freeze`, {});
+}
+
+export async function unfreezeWorker(id: string): Promise<WorkerUnfreezeResponse> {
+  return apiPost<WorkerUnfreezeResponse>(`/api/workers/${encodeURIComponent(id)}/unfreeze`, {});
+}
+
+export async function revokeWorker(id: string): Promise<WorkerRevokeResponse> {
+  return apiPost<WorkerRevokeResponse>(`/api/workers/${encodeURIComponent(id)}/revoke`, {});
+}
+
+export async function reactivateWorker(
+  id: string,
+  ttlSecs?: number
+): Promise<EnrollWorkerResponse> {
+  const payload = ttlSecs !== undefined ? { ttl_secs: ttlSecs } : {};
+  return apiPost<EnrollWorkerResponse>(
+    `/api/workers/${encodeURIComponent(id)}/reactivate`,
+    payload
+  );
 }
 
 export async function fetchApprovals(): Promise<ApprovalsResponse> {

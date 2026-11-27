@@ -25,6 +25,16 @@ fn default_true() -> bool {
     true
 }
 
+/// Cryptographic identity status for an activated worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityStatus {
+    #[default]
+    Active,
+    Frozen,
+    Revoked,
+}
+
 /// Persisted record of one worker id that has ever connected.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerRecord {
@@ -64,15 +74,41 @@ pub struct WorkerRecord {
     /// Unix seconds when this worker first entered the pending approval queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_since: Option<u64>,
+    /// Base64-encoded 32-byte raw Ed25519 public key bound to this worker identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_pubkey: Option<String>,
+    /// Current status of the worker's cryptographic identity.
+    #[serde(default)]
+    pub identity_status: IdentityStatus,
+    /// Token id that originally activated (or most recently reactivated) this worker identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_by_token_id: Option<String>,
+    /// Token name that originally activated (or most recently reactivated) this worker identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_by_token_name: Option<String>,
+    /// Optional allowlist of worker-declared hello tags (`None` = unrestricted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_tags: Option<Vec<String>>,
     /// Unix seconds of the last accounting tick while connected (`None` while offline).
     #[serde(skip)]
     last_tick: Option<u64>,
 }
 
 impl WorkerRecord {
-    /// Effective tags: `(hello tags - removed) U extra`, sorted and de-duplicated.
+    /// Effective tags: `((hello tags filtered by approved_tags) - removed) U extra`, sorted and de-duplicated.
     pub fn effective_tags(&self) -> Vec<String> {
-        effective_tags(&self.tags, &self.extra_tags, &self.removed_tags)
+        match self.approved_tags {
+            Some(ref allowed) => {
+                let filtered: Vec<String> = self
+                    .tags
+                    .iter()
+                    .filter(|t| allowed.contains(t))
+                    .cloned()
+                    .collect();
+                effective_tags(&filtered, &self.extra_tags, &self.removed_tags)
+            }
+            None => effective_tags(&self.tags, &self.extra_tags, &self.removed_tags),
+        }
     }
 }
 
@@ -228,6 +264,11 @@ impl WorkerInventory {
                 last_disconnect_reason: None,
                 approved: true,
                 pending_since: None,
+                identity_pubkey: None,
+                identity_status: IdentityStatus::Active,
+                activated_by_token_id: None,
+                activated_by_token_name: None,
+                approved_tags: None,
                 last_tick: None,
             });
         // A replaced connection may not have been closed out yet: account what we know.
@@ -275,6 +316,11 @@ impl WorkerInventory {
                 last_disconnect_reason: None,
                 approved: false,
                 pending_since: Some(now),
+                identity_pubkey: None,
+                identity_status: IdentityStatus::Active,
+                activated_by_token_id: None,
+                activated_by_token_name: None,
+                approved_tags: None,
                 last_tick: None,
             });
         rec.hostname = info.hostname.clone();
@@ -295,6 +341,181 @@ impl WorkerInventory {
     /// Returns `true` if `id` is present in the inventory and approved.
     pub fn is_approved(&self, id: &str) -> bool {
         self.lock().records.get(id).is_some_and(|r| r.approved)
+    }
+
+    /// Returns `true` if `id` is present in the inventory and has a bound Ed25519 identity.
+    pub fn has_identity(&self, id: &str) -> bool {
+        self.lock()
+            .records
+            .get(id)
+            .is_some_and(|r| r.identity_pubkey.is_some())
+    }
+
+    /// Returns `true` if `id` has a bound Ed25519 identity whose status is `Active`.
+    pub fn is_identity_active(&self, id: &str) -> bool {
+        self.lock().records.get(id).is_some_and(|r| {
+            r.identity_pubkey.is_some() && r.identity_status == IdentityStatus::Active
+        })
+    }
+
+    /// Registers a newly activated worker with an allocated unique worker ID and bound Ed25519 key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_activated_worker(
+        &self,
+        requested_name: Option<&str>,
+        hostname: &str,
+        os: &str,
+        arch: &str,
+        version: &str,
+        peer: &str,
+        pubkey_b64: &str,
+        token_id: &str,
+        token_name: &str,
+        approved_tags: Vec<String>,
+        hello_tags: Vec<String>,
+        approved: bool,
+        now: u64,
+    ) -> anyhow::Result<WorkerRecord> {
+        crate::fleet::identity::validate_pubkey_b64(pubkey_b64)?;
+        let normalized_approved = normalize_tags(&approved_tags)?;
+
+        let mut inner = self.lock();
+        let mut worker_id = None;
+        for _ in 0..16 {
+            let candidate =
+                crate::fleet::identity::build_registered_worker_id(requested_name, hostname)?;
+            if !inner.records.contains_key(&candidate) {
+                worker_id = Some(candidate);
+                break;
+            }
+        }
+        let id = worker_id.ok_or_else(|| anyhow::anyhow!("failed to allocate unique worker id"))?;
+
+        let rec = WorkerRecord {
+            id: id.clone(),
+            hostname: hostname.to_string(),
+            os: os.to_string(),
+            arch: arch.to_string(),
+            version: version.to_string(),
+            tags: hello_tags,
+            extra_tags: Vec::new(),
+            removed_tags: Vec::new(),
+            notes: String::new(),
+            last_peer: peer.to_string(),
+            first_seen: now,
+            last_seen: now,
+            total_connected_secs: 0,
+            last_disconnect_reason: None,
+            approved,
+            pending_since: (!approved).then_some(now),
+            identity_pubkey: Some(pubkey_b64.to_string()),
+            identity_status: IdentityStatus::Active,
+            activated_by_token_id: Some(token_id.to_string()),
+            activated_by_token_name: Some(token_name.to_string()),
+            approved_tags: Some(normalized_approved),
+            last_tick: None,
+        };
+        inner.records.insert(id, rec.clone());
+        self.flush(&mut inner);
+        Ok(rec)
+    }
+
+    /// Re-binds an existing worker record to a new Ed25519 public key via a reactivation token.
+    ///
+    /// Preserves `extra_tags`, `removed_tags`, `approved_tags`, `notes`, `approved`,
+    /// `first_seen`, and `total_connected_secs`.
+    pub fn reactivate_worker_identity(
+        &self,
+        worker_id: &str,
+        new_pubkey_b64: &str,
+        token_id: &str,
+        token_name: &str,
+        now: u64,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        crate::fleet::identity::validate_pubkey_b64(new_pubkey_b64)?;
+        let mut inner = self.lock();
+        let Some(rec) = inner.records.get_mut(worker_id) else {
+            return Ok(None);
+        };
+        rec.identity_pubkey = Some(new_pubkey_b64.to_string());
+        rec.identity_status = IdentityStatus::Active;
+        rec.activated_by_token_id = Some(token_id.to_string());
+        rec.activated_by_token_name = Some(token_name.to_string());
+        rec.last_seen = now;
+        let out = rec.clone();
+        self.flush(&mut inner);
+        Ok(Some(out))
+    }
+
+    /// Rotates a worker's active Ed25519 public key after verifying possession of `expected_old_pubkey`.
+    pub fn rotate_worker_pubkey(
+        &self,
+        worker_id: &str,
+        expected_old_pubkey: &str,
+        new_pubkey_b64: &str,
+    ) -> anyhow::Result<WorkerRecord> {
+        crate::fleet::identity::validate_pubkey_b64(new_pubkey_b64)?;
+        let mut inner = self.lock();
+        let Some(rec) = inner.records.get_mut(worker_id) else {
+            bail!("unknown worker `{worker_id}`");
+        };
+        if rec.identity_status != IdentityStatus::Active {
+            bail!("worker `{worker_id}` identity is not active");
+        }
+        let Some(ref current_pub) = rec.identity_pubkey else {
+            bail!("worker `{worker_id}` has no cryptographic identity");
+        };
+        if !crate::fleet::proto::constant_time_eq(
+            current_pub.as_bytes(),
+            expected_old_pubkey.as_bytes(),
+        ) {
+            bail!("worker `{worker_id}` public key mismatch during rotation");
+        }
+        rec.identity_pubkey = Some(new_pubkey_b64.to_string());
+        let out = rec.clone();
+        self.flush(&mut inner);
+        Ok(out)
+    }
+
+    /// Updates a worker's cryptographic identity status (`Revoked` is terminal until reactivated).
+    pub fn set_identity_status(
+        &self,
+        worker_id: &str,
+        new_status: IdentityStatus,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let mut inner = self.lock();
+        let Some(rec) = inner.records.get_mut(worker_id) else {
+            return Ok(None);
+        };
+        if rec.identity_pubkey.is_none() {
+            bail!("worker `{worker_id}` has no cryptographic identity");
+        }
+        if rec.identity_status == IdentityStatus::Revoked && new_status != IdentityStatus::Revoked {
+            bail!(
+                "worker `{worker_id}` identity is revoked (terminal; issue a reactivation token)"
+            );
+        }
+        rec.identity_status = new_status;
+        let out = rec.clone();
+        self.flush(&mut inner);
+        Ok(Some(out))
+    }
+
+    /// Sets or clears the allowlist of worker-declared hello tags for `worker_id`.
+    pub fn set_approved_tags(
+        &self,
+        worker_id: &str,
+        approved_tags: Option<&[String]>,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let normalized = approved_tags.map(normalize_tags).transpose()?;
+        let mut inner = self.lock();
+        let Some(rec) = inner.records.get_mut(worker_id) else {
+            return Ok(None);
+        };
+        rec.approved_tags = normalized;
+        let out = rec.clone();
+        self.flush(&mut inner);
+        Ok(Some(out))
     }
 
     /// Approves a worker record, clearing `pending_since`. Returns `None` if unknown.
@@ -504,6 +725,16 @@ pub struct WorkerInventoryView {
     pub health_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_age_secs: Option<u64>,
+    #[serde(default)]
+    pub has_identity: bool,
+    #[serde(default)]
+    pub identity_status: IdentityStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_by_token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_by_token_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_tags: Option<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -649,5 +880,147 @@ mod tests {
         assert!(approved.approved);
         assert_eq!(approved.pending_since, None);
         assert!(inv.is_approved("new-w"));
+        assert!(!inv.has_identity("legacy-w"));
+        assert!(!inv.is_identity_active("legacy-w"));
+    }
+
+    #[test]
+    fn activation_tag_restriction_rotation_status_and_reactivation() {
+        use crate::fleet::identity::generate_ed25519_keypair;
+        use crate::fleet::proto::b64_encode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workers.json");
+        let inv = WorkerInventory::open(&path).unwrap();
+
+        let (_, pub1) = generate_ed25519_keypair().unwrap();
+        let pub1_b64 = b64_encode(&pub1);
+        let (_, pub2) = generate_ed25519_keypair().unwrap();
+        let pub2_b64 = b64_encode(&pub2);
+        let (_, pub3) = generate_ed25519_keypair().unwrap();
+        let pub3_b64 = b64_encode(&pub3);
+
+        // Register activated worker with restricted approved_tags ["gpu", "linux"].
+        let rec = inv
+            .register_activated_worker(
+                Some("Build Box"),
+                "host1",
+                "linux",
+                "x86_64",
+                "1.0.0",
+                "10.0.0.1:4000",
+                &pub1_b64,
+                "tk_11112222",
+                "act-1",
+                vec!["gpu".into(), "linux".into()],
+                vec!["gpu".into(), "prod-secret".into()],
+                true,
+                1000,
+            )
+            .unwrap();
+        assert!(rec.id.starts_with("build-box-host1-"));
+        assert!(inv.has_identity(&rec.id));
+        assert!(inv.is_identity_active(&rec.id));
+        assert_eq!(rec.identity_pubkey.as_deref(), Some(pub1_b64.as_str()));
+        assert_eq!(rec.identity_status, IdentityStatus::Active);
+        assert_eq!(rec.activated_by_token_id.as_deref(), Some("tk_11112222"));
+        assert_eq!(rec.activated_by_token_name.as_deref(), Some("act-1"));
+        // Unapproved hello tag "prod-secret" is stripped from effective_tags().
+        assert_eq!(rec.effective_tags(), vec!["gpu".to_string()]);
+
+        // Admin extra_tags still apply alongside approved_tags, and reconnect preserves approved_tags.
+        inv.patch(&rec.id, Some(&["admin-added".into()]), None, Some("notes"))
+            .unwrap()
+            .unwrap();
+        let eff = inv.record_connect(&info(&rec.id, &["gpu", "linux", "rogue"]), 1010);
+        assert_eq!(
+            eff,
+            vec![
+                "admin-added".to_string(),
+                "gpu".to_string(),
+                "linux".to_string()
+            ]
+        );
+
+        // Rotate key: wrong expected_old_pubkey fails; matching succeeds.
+        assert!(
+            inv.rotate_worker_pubkey(&rec.id, &pub2_b64, &pub3_b64)
+                .is_err()
+        );
+        let rotated = inv
+            .rotate_worker_pubkey(&rec.id, &pub1_b64, &pub2_b64)
+            .unwrap();
+        assert_eq!(rotated.identity_pubkey.as_deref(), Some(pub2_b64.as_str()));
+
+        // Freeze -> unfreeze -> revoke (terminal for set_identity_status).
+        let frozen = inv
+            .set_identity_status(&rec.id, IdentityStatus::Frozen)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frozen.identity_status, IdentityStatus::Frozen);
+        assert!(!inv.is_identity_active(&rec.id));
+        assert!(
+            inv.rotate_worker_pubkey(&rec.id, &pub2_b64, &pub3_b64)
+                .is_err()
+        );
+
+        inv.set_identity_status(&rec.id, IdentityStatus::Active)
+            .unwrap()
+            .unwrap();
+        assert!(inv.is_identity_active(&rec.id));
+
+        inv.set_identity_status(&rec.id, IdentityStatus::Revoked)
+            .unwrap()
+            .unwrap();
+        assert!(!inv.is_identity_active(&rec.id));
+        assert!(
+            inv.set_identity_status(&rec.id, IdentityStatus::Active)
+                .is_err()
+        );
+
+        // Reactivate restores Active status with new key while preserving overrides and notes.
+        let reactivated = inv
+            .reactivate_worker_identity(&rec.id, &pub3_b64, "tk_33334444", "re-1", 2000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reactivated.identity_pubkey.as_deref(),
+            Some(pub3_b64.as_str())
+        );
+        assert_eq!(reactivated.identity_status, IdentityStatus::Active);
+        assert_eq!(
+            reactivated.activated_by_token_id.as_deref(),
+            Some("tk_33334444")
+        );
+        assert_eq!(reactivated.notes, "notes");
+        assert_eq!(reactivated.first_seen, 1000);
+        assert_eq!(reactivated.extra_tags, vec!["admin-added".to_string()]);
+        assert_eq!(
+            reactivated.approved_tags,
+            Some(vec!["gpu".to_string(), "linux".to_string()])
+        );
+
+        // set_approved_tags(None) removes tag restriction; empty list blocks all hello tags.
+        let unrestricted = inv.set_approved_tags(&rec.id, None).unwrap().unwrap();
+        assert_eq!(
+            unrestricted.effective_tags(),
+            vec![
+                "admin-added".to_string(),
+                "gpu".to_string(),
+                "linux".to_string(),
+                "rogue".to_string()
+            ]
+        );
+        let empty_allowed = inv.set_approved_tags(&rec.id, Some(&[])).unwrap().unwrap();
+        assert_eq!(
+            empty_allowed.effective_tags(),
+            vec!["admin-added".to_string()]
+        );
+
+        // Persisted across reload.
+        let reloaded = WorkerInventory::open(&path).unwrap();
+        let rec2 = reloaded.get(&rec.id).unwrap();
+        assert_eq!(rec2.identity_pubkey.as_deref(), Some(pub3_b64.as_str()));
+        assert_eq!(rec2.approved_tags, Some(Vec::new()));
     }
 }

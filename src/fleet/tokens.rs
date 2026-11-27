@@ -125,6 +125,8 @@ pub enum TokenSource {
 /// Minimum / maximum accepted token TTL in seconds (1 minute .. 365 days).
 pub const MIN_TOKEN_TTL_SECS: u64 = 60;
 pub const MAX_TOKEN_TTL_SECS: u64 = 31_536_000;
+/// Maximum token TTL allowed for agent-requested tokens (30 days).
+pub const AGENT_MAX_TOKEN_TTL_SECS: u64 = 30 * 86_400;
 /// Default / clamped TTL bounds for one-time worker enrollment tokens (60s .. 24h).
 pub const DEFAULT_ENROLL_TTL_SECS: u64 = 900;
 pub const MIN_ENROLL_TTL_SECS: u64 = 60;
@@ -281,6 +283,20 @@ pub struct TokenRecord {
     pub enroll: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub uses_count: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub debug_unlimited: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub activation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactivate_worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_approval: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -307,7 +323,82 @@ pub struct TokenView {
     pub enroll: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub uses_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_uses: Option<u32>,
+    #[serde(default)]
+    pub exhausted: bool,
+    #[serde(default)]
+    pub debug_unlimited: bool,
+    #[serde(default)]
+    pub activation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactivate_worker_id: Option<String>,
 }
+
+/// Optional parameters for [`TokenStore::create_activation`].
+#[derive(Debug, Clone, Default)]
+pub struct ActivationTokenOpts {
+    /// Expiry duration (`None` = unlimited expiry, only valid when `debug_unlimited == true`).
+    pub ttl_secs: Option<u64>,
+    /// Maximum activations (`Some(n)` with `n >= 1`, or `None` only when `debug_unlimited == true`).
+    pub max_uses: Option<u32>,
+    /// Explicitly permits unlimited expiry and/or unlimited uses (not valid for reactivation).
+    pub debug_unlimited: bool,
+    /// Allowlist of hello tags workers activated with this token may advertise.
+    pub allowed_tags: Vec<String>,
+    /// If set, this single-use token reactivates an existing worker's cryptographic identity.
+    pub reactivate_worker_id: Option<String>,
+    /// Optional per-token override for whether activated workers require admin approval.
+    pub require_approval: Option<bool>,
+    /// Preserve `enroll = true` flag when `max_uses == Some(1)` and not reactivating.
+    pub enroll_compat: bool,
+}
+
+/// Metadata returned when verifying or redeeming a worker activation token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationTokenInfo {
+    pub token_id: String,
+    pub token_name: String,
+    pub allowed_tags: Vec<String>,
+    pub reactivate_worker_id: Option<String>,
+    pub require_approval: Option<bool>,
+    pub remaining_uses: Option<u32>,
+    pub debug_unlimited: bool,
+}
+
+/// Failure when verifying or redeeming a worker activation token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationError {
+    Unauthorized,
+    Frozen,
+    Expired,
+    Exhausted,
+    NotActivationToken,
+    PersistenceFailed(String),
+}
+
+impl fmt::Display for ActivationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("unauthorized activation token"),
+            Self::Frozen => f.write_str("activation token is frozen"),
+            Self::Expired => f.write_str("activation token has expired"),
+            Self::Exhausted => f.write_str("activation token has reached max uses"),
+            Self::NotActivationToken => f.write_str("token is not a worker activation token"),
+            Self::PersistenceFailed(msg) => {
+                write!(f, "failed to persist activation token redemption: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ActivationError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthIdentity {
@@ -400,6 +491,13 @@ impl CliTokenEntry {
             admin_level: None,
             enroll: false,
             bound_worker: None,
+            max_uses: None,
+            uses_count: 0,
+            debug_unlimited: false,
+            activation: false,
+            allowed_tags: Vec::new(),
+            reactivate_worker_id: None,
+            require_approval: None,
         }
     }
 
@@ -421,6 +519,14 @@ impl CliTokenEntry {
             admin_level: None,
             enroll: false,
             bound_worker: None,
+            max_uses: None,
+            uses_count: 0,
+            remaining_uses: None,
+            exhausted: false,
+            debug_unlimited: false,
+            activation: false,
+            allowed_tags: Vec::new(),
+            reactivate_worker_id: None,
         }
     }
 }
@@ -787,6 +893,13 @@ impl TokenStore {
             admin_level,
             enroll: opts.enroll,
             bound_worker: None,
+            max_uses: None,
+            uses_count: 0,
+            debug_unlimited: false,
+            activation: false,
+            allowed_tags: Vec::new(),
+            reactivate_worker_id: None,
+            require_approval: None,
         };
 
         let view = record_to_view_at(&record, now);
@@ -944,6 +1057,276 @@ impl TokenStore {
         }
         Ok(BindOutcome::NewlyBound)
     }
+
+    /// Creates a new G13 worker activation (or reactivation) token with bounded TTL and uses
+    /// (unless `debug_unlimited == true` for a non-reactivation token).
+    pub fn create_activation(
+        &self,
+        name: &str,
+        opts: ActivationTokenOpts,
+    ) -> anyhow::Result<CreatedToken> {
+        self.create_activation_at(name, opts, now_secs())
+    }
+
+    /// Like [`Self::create_activation`] with an explicit clock (unix seconds), for tests.
+    pub fn create_activation_at(
+        &self,
+        name: &str,
+        opts: ActivationTokenOpts,
+        now: u64,
+    ) -> anyhow::Result<CreatedToken> {
+        let valid_name = validate_token_name(name)?;
+        let allowed_tags = crate::fleet::inventory::normalize_tags(&opts.allowed_tags)?;
+
+        if let Some(ref wid) = opts.reactivate_worker_id {
+            crate::fleet::proto::validate_worker_id(wid)
+                .with_context(|| format!("invalid reactivate_worker_id `{wid}`"))?;
+            if opts.debug_unlimited {
+                bail!("reactivation tokens cannot have debug_unlimited=true");
+            }
+            match opts.max_uses {
+                Some(0) => bail!("max_uses must be at least 1"),
+                Some(1) | None => {}
+                Some(_) => bail!("reactivation tokens must have max_uses=1"),
+            }
+            let Some(ttl) = opts.ttl_secs else {
+                bail!("reactivation tokens require a finite ttl_secs (never unlimited)");
+            };
+            if !(MIN_TOKEN_TTL_SECS..=MAX_TOKEN_TTL_SECS).contains(&ttl) {
+                bail!("ttl_secs must be between {MIN_TOKEN_TTL_SECS} and {MAX_TOKEN_TTL_SECS}");
+            }
+        } else {
+            if opts.max_uses == Some(0) {
+                bail!(
+                    "max_uses must be at least 1 (or omitted with debug_unlimited=true for unlimited)"
+                );
+            }
+            if (opts.ttl_secs.is_none() || opts.max_uses.is_none()) && !opts.debug_unlimited {
+                bail!(
+                    "unlimited activation tokens (no expiry or unlimited uses) require debug_unlimited=true"
+                );
+            }
+            if let Some(ttl) = opts.ttl_secs
+                && !(MIN_TOKEN_TTL_SECS..=MAX_TOKEN_TTL_SECS).contains(&ttl)
+            {
+                bail!("ttl_secs must be between {MIN_TOKEN_TTL_SECS} and {MAX_TOKEN_TTL_SECS}");
+            }
+        }
+
+        let effective_max_uses = if opts.reactivate_worker_id.is_some() {
+            Some(1)
+        } else {
+            opts.max_uses
+        };
+        let enroll = opts.enroll_compat
+            && effective_max_uses == Some(1)
+            && opts.reactivate_worker_id.is_none();
+
+        let mut inner = self.inner.lock().expect("token store lock poisoned");
+        let mut id = format!("tk_{}", random_hex_secure(4)?);
+        while inner.records.contains_key(&id) {
+            id = format!("tk_{}", random_hex_secure(4)?);
+        }
+        let secret_hex = random_hex_secure(32)?;
+        let secret = format!("mht_{id}_{secret_hex}");
+        let secret_hash = sha256_hex(secret_hex.as_bytes());
+        let record = TokenRecord {
+            id: id.clone(),
+            name: valid_name,
+            role: Role::Worker,
+            status: TokenStatus::Active,
+            secret_hash,
+            created_at: now,
+            last_used_at: None,
+            last_used_peer: None,
+            expires_at: opts.ttl_secs.map(|t| now.saturating_add(t)),
+            scope: None,
+            admin_level: None,
+            enroll,
+            bound_worker: None,
+            max_uses: effective_max_uses,
+            uses_count: 0,
+            debug_unlimited: opts.debug_unlimited && opts.reactivate_worker_id.is_none(),
+            activation: true,
+            allowed_tags,
+            reactivate_worker_id: opts.reactivate_worker_id,
+            require_approval: opts.require_approval,
+        };
+
+        let view = record_to_view_at(&record, now);
+        inner.records.insert(id.clone(), record);
+        if let Err(err) = inner.save_to_disk() {
+            inner.records.remove(&id);
+            return Err(err);
+        }
+
+        Ok(CreatedToken { view, secret })
+    }
+
+    /// Creates an unlimited debug worker activation token (`ttl=None, max_uses=None, debug_unlimited=true`).
+    pub fn create_debug_token(
+        &self,
+        name: &str,
+        allowed_tags: Vec<String>,
+    ) -> anyhow::Result<CreatedToken> {
+        self.create_debug_token_with_at(name, allowed_tags, now_secs())
+    }
+
+    /// Like [`Self::create_debug_token`] with an explicit clock (unix seconds), for tests.
+    pub fn create_debug_token_with_at(
+        &self,
+        name: &str,
+        allowed_tags: Vec<String>,
+        now: u64,
+    ) -> anyhow::Result<CreatedToken> {
+        self.create_activation_at(
+            name,
+            ActivationTokenOpts {
+                ttl_secs: None,
+                max_uses: None,
+                debug_unlimited: true,
+                allowed_tags,
+                reactivate_worker_id: None,
+                require_approval: None,
+                enroll_compat: false,
+            },
+            now,
+        )
+    }
+
+    /// Marks an existing managed token (any role) as `debug_unlimited = true` and persists.
+    pub fn set_debug_unlimited(&self, token_id: &str) -> anyhow::Result<TokenView> {
+        let mut inner = self.inner.lock().expect("token store lock poisoned");
+        let prev = {
+            let rec = inner
+                .records
+                .get_mut(token_id)
+                .ok_or_else(|| anyhow::anyhow!("token `{token_id}` not found"))?;
+            if rec.status == TokenStatus::Revoked {
+                bail!("token `{token_id}` is revoked (terminal state)");
+            }
+            if rec.reactivate_worker_id.is_some() {
+                bail!("reactivation tokens cannot be marked debug_unlimited");
+            }
+            let prev = rec.debug_unlimited;
+            rec.debug_unlimited = true;
+            prev
+        };
+        if let Err(err) = inner.save_to_disk() {
+            if let Some(rec) = inner.records.get_mut(token_id) {
+                rec.debug_unlimited = prev;
+            }
+            return Err(err);
+        }
+        let rec = inner.records.get(token_id).expect("checked above");
+        Ok(record_to_view(rec))
+    }
+
+    /// Verifies a presented worker activation token without incrementing `uses_count`.
+    pub fn verify_activation_token(
+        &self,
+        presented: &str,
+    ) -> Result<ActivationTokenInfo, ActivationError> {
+        self.verify_activation_token_at(presented, now_secs())
+    }
+
+    /// Like [`Self::verify_activation_token`] with an explicit clock (unix seconds), for tests.
+    pub fn verify_activation_token_at(
+        &self,
+        presented: &str,
+        now: u64,
+    ) -> Result<ActivationTokenInfo, ActivationError> {
+        let Some((id, secret_hex)) = parse_managed_token(presented) else {
+            return Err(ActivationError::Unauthorized);
+        };
+        let presented_hash = sha256_hex(secret_hex.as_bytes());
+        let inner = self.inner.lock().expect("token store lock poisoned");
+        let Some(rec) = inner.records.get(id) else {
+            return Err(ActivationError::Unauthorized);
+        };
+        if !constant_time_eq(rec.secret_hash.as_bytes(), presented_hash.as_bytes()) {
+            return Err(ActivationError::Unauthorized);
+        }
+        check_activation_record(rec, now)
+    }
+
+    /// Atomically redeems one use of an activation token, persisting the updated `uses_count`.
+    pub fn redeem_activation(
+        &self,
+        token_id: &str,
+        peer: SocketAddr,
+    ) -> Result<ActivationTokenInfo, ActivationError> {
+        self.redeem_activation_at(token_id, peer, now_secs())
+    }
+
+    /// Like [`Self::redeem_activation`] with an explicit clock (unix seconds), for tests.
+    pub fn redeem_activation_at(
+        &self,
+        token_id: &str,
+        peer: SocketAddr,
+        now: u64,
+    ) -> Result<ActivationTokenInfo, ActivationError> {
+        let mut inner = self.inner.lock().expect("token store lock poisoned");
+        let (prev_uses, prev_last_used_at, prev_last_used_peer, info) = {
+            let Some(rec) = inner.records.get_mut(token_id) else {
+                return Err(ActivationError::Unauthorized);
+            };
+            check_activation_record(rec, now)?;
+            let prev_uses = rec.uses_count;
+            let prev_last_used_at = rec.last_used_at;
+            let prev_last_used_peer = rec.last_used_peer.clone();
+            rec.uses_count = rec.uses_count.saturating_add(1);
+            rec.last_used_at = Some(now);
+            rec.last_used_peer = Some(peer.to_string());
+            let info = activation_info_from_record(rec);
+            (prev_uses, prev_last_used_at, prev_last_used_peer, info)
+        };
+        if let Err(err) = inner.save_to_disk() {
+            if let Some(rec) = inner.records.get_mut(token_id) {
+                rec.uses_count = prev_uses;
+                rec.last_used_at = prev_last_used_at;
+                rec.last_used_peer = prev_last_used_peer;
+            }
+            return Err(ActivationError::PersistenceFailed(format!("{err:#}")));
+        }
+        Ok(info)
+    }
+}
+
+fn check_activation_record(
+    rec: &TokenRecord,
+    now: u64,
+) -> Result<ActivationTokenInfo, ActivationError> {
+    if rec.role != Role::Worker {
+        return Err(ActivationError::Unauthorized);
+    }
+    match rec.status {
+        TokenStatus::Active => {}
+        TokenStatus::Frozen => return Err(ActivationError::Frozen),
+        TokenStatus::Revoked => return Err(ActivationError::Unauthorized),
+    }
+    if rec.expires_at.is_some_and(|e| now >= e) {
+        return Err(ActivationError::Expired);
+    }
+    if rec.max_uses.is_some_and(|m| rec.uses_count >= m) {
+        return Err(ActivationError::Exhausted);
+    }
+    if !rec.activation && rec.enroll && rec.bound_worker.is_some() {
+        return Err(ActivationError::Exhausted);
+    }
+    Ok(activation_info_from_record(rec))
+}
+
+fn activation_info_from_record(rec: &TokenRecord) -> ActivationTokenInfo {
+    ActivationTokenInfo {
+        token_id: rec.id.clone(),
+        token_name: rec.name.clone(),
+        allowed_tags: rec.allowed_tags.clone(),
+        reactivate_worker_id: rec.reactivate_worker_id.clone(),
+        require_approval: rec.require_approval,
+        remaining_uses: rec.max_uses.map(|m| m.saturating_sub(rec.uses_count)),
+        debug_unlimited: rec.debug_unlimited,
+    }
 }
 
 impl TokenStoreInner {
@@ -1047,6 +1430,14 @@ fn record_to_view_at(rec: &TokenRecord, now: u64) -> TokenView {
         admin_level: rec.admin_level,
         enroll: rec.enroll,
         bound_worker: rec.bound_worker.clone(),
+        max_uses: rec.max_uses,
+        uses_count: rec.uses_count,
+        remaining_uses: rec.max_uses.map(|m| m.saturating_sub(rec.uses_count)),
+        exhausted: rec.max_uses.is_some_and(|m| rec.uses_count >= m),
+        debug_unlimited: rec.debug_unlimited,
+        activation: rec.activation,
+        allowed_tags: rec.allowed_tags.clone(),
+        reactivate_worker_id: rec.reactivate_worker_id.clone(),
     }
 }
 
@@ -1899,5 +2290,312 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert!(!views[0].enroll);
         assert_eq!(views[0].bound_worker, None);
+        assert_eq!(views[0].max_uses, None);
+        assert_eq!(views[0].uses_count, 0);
+        assert!(!views[0].debug_unlimited);
+        assert!(!views[0].activation);
+        assert!(views[0].allowed_tags.is_empty());
+        assert_eq!(views[0].reactivate_worker_id, None);
+    }
+
+    #[test]
+    fn activation_token_creation_requires_bounds_unless_debug_unlimited() {
+        let store = TokenStore::new(None, None, None, None).unwrap();
+        let t0 = 1_000_000u64;
+
+        // Omitting ttl_secs or max_uses without debug_unlimited=true fails.
+        assert!(
+            store
+                .create_activation_at(
+                    "no-ttl",
+                    ActivationTokenOpts {
+                        ttl_secs: None,
+                        max_uses: Some(1),
+                        debug_unlimited: false,
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .create_activation_at(
+                    "no-uses",
+                    ActivationTokenOpts {
+                        ttl_secs: Some(300),
+                        max_uses: None,
+                        debug_unlimited: false,
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .create_activation_at(
+                    "zero-uses",
+                    ActivationTokenOpts {
+                        ttl_secs: Some(300),
+                        max_uses: Some(0),
+                        debug_unlimited: true,
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .is_err()
+        );
+        // Invalid tag rejected.
+        assert!(
+            store
+                .create_activation_at(
+                    "bad-tag",
+                    ActivationTokenOpts {
+                        ttl_secs: Some(300),
+                        max_uses: Some(1),
+                        allowed_tags: vec!["bad tag".to_string()],
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .is_err()
+        );
+
+        // Debug unlimited token works and persists.
+        let dbg = store
+            .create_debug_token_with_at("debug-open", vec!["gpu".into(), "dev".into()], t0)
+            .unwrap();
+        assert!(dbg.view.activation);
+        assert!(dbg.view.debug_unlimited);
+        assert_eq!(dbg.view.expires_at, None);
+        assert_eq!(dbg.view.max_uses, None);
+        assert_eq!(dbg.view.remaining_uses, None);
+        assert!(!dbg.view.exhausted);
+        assert_eq!(dbg.view.allowed_tags, vec!["dev", "gpu"]);
+    }
+
+    #[test]
+    fn activation_token_verify_redeem_exhaustion_and_persistence() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tokens.json");
+        let store = TokenStore::new(Some(path.clone()), None, None, None).unwrap();
+        let t0 = 1_000_000u64;
+
+        let created = store
+            .create_activation_at(
+                "fleet-batch",
+                ActivationTokenOpts {
+                    ttl_secs: Some(600),
+                    max_uses: Some(2),
+                    debug_unlimited: false,
+                    allowed_tags: vec!["gpu".into(), "linux".into()],
+                    reactivate_worker_id: None,
+                    require_approval: Some(true),
+                    enroll_compat: false,
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(created.view.max_uses, Some(2));
+        assert_eq!(created.view.uses_count, 0);
+        assert_eq!(created.view.remaining_uses, Some(2));
+        assert!(!created.view.exhausted);
+        assert!(created.view.activation);
+
+        // Verify does not consume a use.
+        let v1 = store
+            .verify_activation_token_at(&created.secret, t0 + 10)
+            .unwrap();
+        assert_eq!(v1.remaining_uses, Some(2));
+        assert_eq!(v1.allowed_tags, vec!["gpu", "linux"]);
+        assert_eq!(v1.require_approval, Some(true));
+
+        // First redeem.
+        let r1 = store
+            .redeem_activation_at(&created.view.id, peer(), t0 + 20)
+            .unwrap();
+        assert_eq!(r1.remaining_uses, Some(1));
+
+        // Reload from disk and verify remaining_uses == 1.
+        let reloaded = TokenStore::new(Some(path), None, None, None).unwrap();
+        let v2 = reloaded
+            .verify_activation_token_at(&created.secret, t0 + 30)
+            .unwrap();
+        assert_eq!(v2.remaining_uses, Some(1));
+
+        // Expired at t0 + 600.
+        assert_eq!(
+            reloaded
+                .verify_activation_token_at(&created.secret, t0 + 600)
+                .unwrap_err(),
+            ActivationError::Expired
+        );
+
+        // Second redeem succeeds before expiry, then exhausted.
+        let r2 = reloaded
+            .redeem_activation_at(&created.view.id, peer(), t0 + 40)
+            .unwrap();
+        assert_eq!(r2.remaining_uses, Some(0));
+        assert_eq!(
+            reloaded
+                .verify_activation_token_at(&created.secret, t0 + 41)
+                .unwrap_err(),
+            ActivationError::Exhausted
+        );
+        assert_eq!(
+            reloaded
+                .redeem_activation_at(&created.view.id, peer(), t0 + 41)
+                .unwrap_err(),
+            ActivationError::Exhausted
+        );
+
+        let view = reloaded
+            .list()
+            .into_iter()
+            .find(|v| v.id == created.view.id)
+            .unwrap();
+        assert_eq!(view.uses_count, 2);
+        assert_eq!(view.remaining_uses, Some(0));
+        assert!(view.exhausted);
+    }
+
+    #[test]
+    fn reactivation_token_and_frozen_revoked_and_legacy_enroll_checks() {
+        let store = TokenStore::new(None, None, None, None).unwrap();
+        let t0 = 1_000_000u64;
+
+        // Reactivation token cannot be debug_unlimited, multi-use, or missing TTL.
+        assert!(
+            store
+                .create_activation_at(
+                    "bad-re-1",
+                    ActivationTokenOpts {
+                        ttl_secs: Some(300),
+                        max_uses: Some(1),
+                        debug_unlimited: true,
+                        reactivate_worker_id: Some("w-1".into()),
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .create_activation_at(
+                    "bad-re-2",
+                    ActivationTokenOpts {
+                        ttl_secs: Some(300),
+                        max_uses: Some(2),
+                        reactivate_worker_id: Some("w-1".into()),
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .create_activation_at(
+                    "bad-re-3",
+                    ActivationTokenOpts {
+                        ttl_secs: None,
+                        max_uses: Some(1),
+                        reactivate_worker_id: Some("w-1".into()),
+                        ..Default::default()
+                    },
+                    t0,
+                )
+                .is_err()
+        );
+
+        let react = store
+            .create_activation_at(
+                "react-w1",
+                ActivationTokenOpts {
+                    ttl_secs: Some(300),
+                    max_uses: None,
+                    debug_unlimited: false,
+                    reactivate_worker_id: Some("w-1".into()),
+                    ..Default::default()
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(react.view.max_uses, Some(1));
+        assert_eq!(react.view.reactivate_worker_id.as_deref(), Some("w-1"));
+        assert!(!react.view.debug_unlimited);
+        assert!(store.set_debug_unlimited(&react.view.id).is_err());
+
+        // Freeze/unfreeze/revoke checks.
+        store
+            .set_status(&react.view.id, TokenStatus::Frozen)
+            .unwrap();
+        assert_eq!(
+            store
+                .verify_activation_token_at(&react.secret, t0 + 10)
+                .unwrap_err(),
+            ActivationError::Frozen
+        );
+        store
+            .set_status(&react.view.id, TokenStatus::Active)
+            .unwrap();
+        assert!(
+            store
+                .verify_activation_token_at(&react.secret, t0 + 10)
+                .is_ok()
+        );
+        store
+            .set_status(&react.view.id, TokenStatus::Revoked)
+            .unwrap();
+        assert_eq!(
+            store
+                .verify_activation_token_at(&react.secret, t0 + 10)
+                .unwrap_err(),
+            ActivationError::Unauthorized
+        );
+
+        // Legacy worker enroll token bound to a worker is treated as Exhausted for activation.
+        let legacy_enr = store
+            .create_with_at(
+                "legacy-enr",
+                Role::Worker,
+                CreateTokenOpts {
+                    enroll: true,
+                    ttl_secs: Some(300),
+                    ..Default::default()
+                },
+                t0,
+            )
+            .unwrap();
+        assert!(
+            store
+                .verify_activation_token_at(&legacy_enr.secret, t0 + 5)
+                .is_ok()
+        );
+        store
+            .bind_enrollment_at(&legacy_enr.view.id, "old-w", t0 + 5)
+            .unwrap();
+        assert_eq!(
+            store
+                .verify_activation_token_at(&legacy_enr.secret, t0 + 6)
+                .unwrap_err(),
+            ActivationError::Exhausted
+        );
+
+        // Non-worker token is rejected.
+        let ctl = store.create("ctl", Role::Ctl).unwrap();
+        assert_eq!(
+            store
+                .verify_activation_token_at(&ctl.secret, t0 + 6)
+                .unwrap_err(),
+            ActivationError::Unauthorized
+        );
+
+        // set_debug_unlimited works on regular worker tokens.
+        let plain_worker = store.create("plain-w", Role::Worker).unwrap();
+        let dbg_view = store.set_debug_unlimited(&plain_worker.view.id).unwrap();
+        assert!(dbg_view.debug_unlimited);
     }
 }

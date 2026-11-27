@@ -2,6 +2,8 @@
 pub mod audit;
 pub mod ctl;
 pub mod health;
+#[cfg(any(feature = "server", feature = "worker"))]
+pub mod identity;
 #[cfg(feature = "server")]
 pub mod inventory;
 pub mod proto;

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import SecretCard from '@/components/SecretCard.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import { formatExpiry, formatRelativeTime, formatTimestamp } from '@/lib/format';
@@ -12,6 +12,7 @@ import type {
   SecretPayload,
   TokenRole,
   TokenScope,
+  TokenView,
 } from '@/types/api';
 
 const fleet = useFleetStore();
@@ -21,7 +22,12 @@ const canManage = computed(() => session.isAdmin);
 
 const name = ref('');
 const role = ref<TokenRole>('worker');
-const ttlSecs = ref<number>(0);
+const ttlSecs = ref<number>(7 * 86400);
+const usesPreset = ref<'1' | '2' | '5' | '10' | 'custom' | '0'>('1');
+const customMaxUses = ref<number>(3);
+const allowedTagsRaw = ref('');
+const requireApproval = ref(false);
+const debugConfirm = ref(false);
 const scopeWorkers = ref('');
 const scopeActions = ref<string[]>([]);
 const scopeTools = ref<string[]>([]);
@@ -29,12 +35,14 @@ const adminLevel = ref<AdminLevel>('viewer');
 const SCOPE_ACTIONS = ['list', 'exec', 'tool', 'prompt', 'cancel', 'files', 'files.write'];
 const SCOPE_TOOLS = ['ls', 'read', 'edit', 'shell', 'search', 'subagent', 'fleet'];
 const TTL_OPTIONS: { label: string; secs: number }[] = [
-  { label: 'No expiry', secs: 0 },
+  { label: '15 minutes', secs: 900 },
   { label: '1 hour', secs: 3600 },
+  { label: '6 hours', secs: 21600 },
   { label: '1 day', secs: 86400 },
   { label: '7 days', secs: 7 * 86400 },
   { label: '30 days', secs: 30 * 86400 },
   { label: '90 days', secs: 90 * 86400 },
+  { label: 'Unlimited / No expiry (DEBUG)', secs: 0 },
 ];
 const creating = ref(false);
 const createError = ref('');
@@ -42,18 +50,64 @@ const lastCreatedSecret = ref<SecretPayload | null>(null);
 const sourceFilter = ref<'all' | 'managed' | 'cli'>('all');
 const busyTokenIds = ref<Set<string>>(new Set());
 
+const isUnlimitedUses = computed(() => role.value === 'worker' && usesPreset.value === '0');
+const isUnlimitedRequest = computed(() => ttlSecs.value === 0 || isUnlimitedUses.value);
+
+watch(isUnlimitedRequest, () => {
+  debugConfirm.value = false;
+});
+
 const filteredTokens = computed(() => {
   if (sourceFilter.value === 'all') return fleet.tokens;
   return fleet.tokens.filter((t) => t.source === sourceFilter.value);
 });
 
+function resolveMaxUses(): number | null {
+  if (usesPreset.value === '0') return null;
+  if (usesPreset.value === 'custom') {
+    const n = Math.floor(Number(customMaxUses.value));
+    return Number.isFinite(n) && n >= 1 ? n : 1;
+  }
+  return Number(usesPreset.value);
+}
+
 async function handleCreate(): Promise<void> {
   if (!canManage.value || !name.value.trim() || creating.value) return;
+  if (isUnlimitedRequest.value && !debugConfirm.value) return;
+
+  if (role.value === 'worker' && usesPreset.value === 'custom') {
+    const n = Number(customMaxUses.value);
+    if (!Number.isFinite(n) || Math.floor(n) < 1) {
+      createError.value = 'Custom uses limit must be an integer >= 1.';
+      return;
+    }
+  }
+
   creating.value = true;
   createError.value = '';
   try {
     const opts: CreateTokenOptions = {};
     if (ttlSecs.value > 0) opts.ttl_secs = ttlSecs.value;
+    if (isUnlimitedRequest.value) {
+      opts.debug_unlimited = true;
+    }
+    if (role.value === 'worker') {
+      opts.activation = true;
+      const maxUses = resolveMaxUses();
+      if (maxUses !== null) {
+        opts.max_uses = maxUses;
+      }
+      const allowedTags = allowedTagsRaw.value
+        .split(',')
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0);
+      if (allowedTags.length > 0) {
+        opts.allowed_tags = allowedTags;
+      }
+      if (requireApproval.value) {
+        opts.require_approval = true;
+      }
+    }
     if (role.value === 'ctl') {
       const workers = scopeWorkers.value
         .split(',')
@@ -76,6 +130,9 @@ async function handleCreate(): Promise<void> {
       secret: res.secret,
     };
     name.value = '';
+    allowedTagsRaw.value = '';
+    requireApproval.value = false;
+    debugConfirm.value = false;
     scopeWorkers.value = '';
     scopeActions.value = [];
     scopeTools.value = [];
@@ -84,6 +141,15 @@ async function handleCreate(): Promise<void> {
   } finally {
     creating.value = false;
   }
+}
+
+function formatUsesSummary(tok: TokenView): string {
+  const used = tok.uses_count ?? 0;
+  if (tok.max_uses != null) {
+    const remaining = tok.remaining_uses ?? Math.max(0, tok.max_uses - used);
+    return `${used} / ${tok.max_uses} (${remaining} left)`;
+  }
+  return `${used} / ∞`;
 }
 
 function scopeSummary(scope: TokenScope | null | undefined): string {
@@ -176,6 +242,46 @@ async function handleTokenAction(
             <option v-for="o in TTL_OPTIONS" :key="o.secs" :value="o.secs">{{ o.label }}</option>
           </select>
         </div>
+        <div v-if="role === 'worker'" class="field-group">
+          <label class="field-label" for="token-uses-select">Uses limit</label>
+          <select id="token-uses-select" v-model="usesPreset" class="select">
+            <option value="1">1 use</option>
+            <option value="2">2 uses</option>
+            <option value="5">5 uses</option>
+            <option value="10">10 uses</option>
+            <option value="custom">Custom</option>
+            <option value="0">Unlimited uses (DEBUG)</option>
+          </select>
+        </div>
+        <div v-if="role === 'worker' && usesPreset === 'custom'" class="field-group">
+          <label class="field-label" for="token-custom-uses">Custom uses</label>
+          <input
+            id="token-custom-uses"
+            v-model.number="customMaxUses"
+            type="number"
+            class="input"
+            min="1"
+            step="1"
+            style="width: 110px"
+            required
+          />
+        </div>
+        <div v-if="role === 'worker'" class="field-group field-grow">
+          <label class="field-label" for="token-allowed-tags">Allowed tags (comma-separated)</label>
+          <input
+            id="token-allowed-tags"
+            v-model="allowedTagsRaw"
+            type="text"
+            class="input"
+            placeholder="optional, e.g. prod, gpu, linux"
+          />
+        </div>
+        <div v-if="role === 'worker'" class="field-group field-submit">
+          <label class="files-checkbox-label text-xs">
+            <input v-model="requireApproval" type="checkbox" />
+            <span>Require admin approval on activation</span>
+          </label>
+        </div>
         <div v-if="role === 'ctl'" class="field-group field-grow">
           <label class="field-label" for="token-scope-workers">Scope: workers</label>
           <input
@@ -212,10 +318,24 @@ async function handleTokenAction(
           <button
             type="submit"
             class="btn btn-primary"
-            :disabled="creating || !name.trim()"
+            :disabled="creating || !name.trim() || (isUnlimitedRequest && !debugConfirm)"
           >
             {{ creating ? 'Creating...' : 'Create Token' }}
           </button>
+        </div>
+        <div
+          v-if="isUnlimitedRequest"
+          class="debug-confirm-box"
+          data-testid="debug-unlimited-warning"
+        >
+          <div class="debug-confirm-title">DEBUG / Unlimited Token Warning</div>
+          <p style="margin: 0">
+            Unlimited tokens bypass expiry and/or activation usage limits and can only be created manually as DEBUG tokens.
+          </p>
+          <label class="debug-confirm-label">
+            <input v-model="debugConfirm" type="checkbox" />
+            <span>DEBUG / unlimited token: I understand the risk and accept responsibility (sorumluluk bende)</span>
+          </label>
         </div>
       </form>
 
@@ -287,8 +407,23 @@ async function handleTokenAction(
               <td>
                 <span class="badge-subtle">{{ tok.role }}</span>
                 <span v-if="tok.admin_level" class="badge-subtle role-badge">{{ tok.admin_level }}</span>
+                <span v-if="tok.activation" class="badge-subtle badge-indigo role-badge">activation</span>
+                <span v-if="tok.reactivate_worker_id" class="badge-subtle badge-amber role-badge">reactivation</span>
                 <span v-if="tok.enroll" class="badge-subtle badge-amber role-badge">enrollment</span>
+                <span
+                  v-if="tok.debug_unlimited"
+                  class="badge-debug role-badge"
+                  data-testid="debug-unlimited-badge"
+                >
+                  DEBUG / unlimited
+                </span>
                 <div class="cell-sub">{{ tok.source }}</div>
+                <div v-if="tok.reactivate_worker_id" class="cell-sub mono">
+                  for {{ tok.reactivate_worker_id }}
+                </div>
+                <div v-if="tok.allowed_tags && tok.allowed_tags.length > 0" class="tag-list" style="margin-top: 4px">
+                  <span v-for="tag in tok.allowed_tags" :key="tag" class="tag-chip">{{ tag }}</span>
+                </div>
               </td>
               <td>
                 <StatusPill :status="tok.status" />
@@ -302,6 +437,14 @@ async function handleTokenAction(
                 </span>
               </td>
               <td>
+                <div
+                  v-if="tok.activation || tok.max_uses != null"
+                  class="cell-sub mono"
+                  :class="{ 'text-danger': tok.exhausted }"
+                  :data-testid="`token-uses-${tok.id}`"
+                >
+                  Uses: {{ formatUsesSummary(tok) }}
+                </div>
                 <div v-if="tok.enroll" class="cell-sub enroll-binding">
                   <span v-if="tok.bound_worker">
                     bound to <span class="mono">{{ tok.bound_worker }}</span>
@@ -313,7 +456,7 @@ async function handleTokenAction(
                     {{ cid }}
                   </span>
                 </div>
-                <span v-else-if="!tok.enroll || tok.active_connections > 0" class="text-muted text-xs">
+                <span v-else-if="!tok.enroll && !tok.activation && tok.max_uses == null || tok.active_connections > 0" class="text-muted text-xs">
                   {{ tok.active_connections > 0 ? `${tok.active_connections} active` : 'Idle' }}
                 </span>
               </td>

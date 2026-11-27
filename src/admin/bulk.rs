@@ -1280,7 +1280,12 @@ mod tests {
                     sessions: false,
                     files: false,
                     upload: false,
+                    ed25519_auth: false,
                 },
+                auth_mode: None,
+                pubkey: None,
+                new_pubkey: None,
+                worker_name: None,
             };
             let mut s = serde_json::to_string(&hello).unwrap();
             s.push('\n');
