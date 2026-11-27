@@ -313,6 +313,19 @@ impl FleetState {
         (active, max)
     }
 
+    /// Returns all currently connected workers matching `selector`, sorted by worker id.
+    pub fn matching_workers(&self, selector: &Selector) -> Vec<Arc<WorkerHandle>> {
+        let mut list = self.snapshot_workers(selector);
+        list.sort_by(|a, b| a.info.id.cmp(&b.info.id));
+        list
+    }
+
+    /// Generates a unique task/exec/bulk id with the given prefix using `task_seq`.
+    pub fn next_task_id(&self, prefix: &str) -> String {
+        let seq = self.task_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{seq}")
+    }
+
     fn snapshot_workers(&self, selector: &Selector) -> Vec<Arc<WorkerHandle>> {
         let workers = self.workers.lock().expect("workers lock poisoned");
         workers

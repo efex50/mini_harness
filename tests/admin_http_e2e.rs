@@ -1770,3 +1770,413 @@ async fn task_history_exec_output_rbac_filter_and_rerun() {
 
     fake_worker.abort();
 }
+
+#[tokio::test]
+async fn bulk_exec_grouping_rbac_sse_history_and_rerun() {
+    let h = spawn_harness().await;
+    let root = format!("Bearer {ADMIN_TOKEN}");
+
+    let (_, _, wsecret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "w", "role": "worker" }),
+    )
+    .await;
+    let (_, _, viewer_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "v", "role": "admin", "admin_level": "viewer" }),
+    )
+    .await;
+    let (_, _, op_secret) = api_create(
+        h.admin_addr,
+        &root,
+        json!({ "name": "bulk-op", "role": "admin", "admin_level": "operator" }),
+    )
+    .await;
+    let viewer = format!("Bearer {viewer_secret}");
+    let operator = format!("Bearer {op_secret}");
+
+    // Connect 3 fake workers: w-a and w-b return identical output/exit, w-c fails with exit 2.
+    let mut fake_workers = Vec::new();
+    for (id, output, is_err, exit_code) in [
+        ("w-a", "cluster-ok\n", false, 0),
+        ("w-b", "cluster-ok\n", false, 0),
+        ("w-c", "disk-full\n", true, 2),
+    ] {
+        let (welcome, reader, mut writer) = connect_worker(h.fleet_addr, id, &wsecret).await;
+        assert!(welcome.ok);
+        let _online = poll_worker_status(h.admin_addr, &root, id, "online")
+            .await
+            .expect("worker online");
+        fake_workers.push(tokio::spawn(async move {
+            let mut lines = reader.lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let result = match msg.get("method").and_then(Value::as_str) {
+                    Some("ping") => json!({ "ok": true }),
+                    Some("harness/tool_call") => {
+                        json!({ "output": output, "isError": is_err, "exitCode": exit_code })
+                    }
+                    _ => continue,
+                };
+                let mut s = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": result,
+                }))
+                .unwrap();
+                s.push('\n');
+                if writer.write_all(s.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+            }
+        }));
+    }
+
+    // Viewer gets 403 on bulk exec endpoints.
+    for (method, path, body) in [
+        (
+            "POST",
+            "/api/exec",
+            Some(json!({ "selector": "all", "command": "uname" }).to_string()),
+        ),
+        ("GET", "/api/exec", None),
+        ("GET", "/api/exec/b-1", None),
+        ("GET", "/api/exec/b-1/stream", None),
+        ("POST", "/api/exec/b-1/cancel", Some("{}".to_string())),
+    ] {
+        let r = send_http(
+            h.admin_addr,
+            method,
+            path,
+            &[("Authorization", &viewer)],
+            body.as_deref(),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{method} {path}: {}", r.body);
+    }
+
+    // 0-matched selector -> 404; invalid selector -> 400.
+    let no_match = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/exec",
+        &[("Authorization", &operator)],
+        Some(&json!({ "selector": "tag:nonexistent", "command": "uname" }).to_string()),
+    )
+    .await;
+    assert_eq!(no_match.status, 404, "{}", no_match.body);
+
+    let bad_sel = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/exec",
+        &[("Authorization", &operator)],
+        Some(&json!({ "selector": "tag:", "command": "uname" }).to_string()),
+    )
+    .await;
+    assert_eq!(bad_sel.status, 400, "{}", bad_sel.body);
+
+    // Unknown bulk SSE stream returns 404 before SSE headers.
+    let unknown_sse = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/exec/b-does-not-exist/stream",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(unknown_sse.status, 404, "{}", unknown_sse.body);
+
+    // Start bulk exec with selector "all".
+    let start = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/exec",
+        &[("Authorization", &operator)],
+        Some(
+            &json!({
+                "selector": "all",
+                "command": "check-health",
+                "cwd": "/srv",
+                "max_parallel": 2,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start.status, 202, "{}", start.body);
+    let start_json = start.json();
+    let bulk_id = start_json["bulk_id"].as_str().unwrap().to_string();
+    assert!(bulk_id.starts_with("b-"), "{bulk_id}");
+    assert_eq!(start_json["workers"], json!(["w-a", "w-b", "w-c"]));
+
+    // Poll GET /api/exec/:id until done.
+    let mut snap = Value::Null;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let r = send_http(
+            h.admin_addr,
+            "GET",
+            &format!("/api/exec/{bulk_id}"),
+            &[("Authorization", &operator)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let body = r.json();
+        if body["done"] == true {
+            snap = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(snap["done"], true, "{snap}");
+    assert_eq!(snap["counts"]["ok"], 2, "{snap}");
+    assert_eq!(snap["counts"]["failed"], 1, "{snap}");
+    assert_eq!(snap["counts"]["timeout"], 0, "{snap}");
+    assert_eq!(snap["counts"]["cancelled"], 0, "{snap}");
+
+    let groups = snap["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{snap}");
+    assert_eq!(groups[0]["workers"], json!(["w-a", "w-b"]));
+    assert_eq!(groups[0]["status"], "ok");
+    assert_eq!(groups[0]["exit_code"], 0);
+    assert_eq!(groups[0]["sample"], "cluster-ok\n");
+    assert_eq!(groups[1]["workers"], json!(["w-c"]));
+    assert_eq!(groups[1]["status"], "failed");
+    assert_eq!(groups[1]["exit_code"], 2);
+    assert_eq!(groups[1]["sample"], "disk-full\n");
+
+    // GET /api/exec lists the bulk run.
+    let list_resp = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/exec",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status, 200, "{}", list_resp.body);
+    let bulks = list_resp.json()["bulks"].as_array().unwrap().clone();
+    assert!(
+        bulks
+            .iter()
+            .any(|b| b["id"] == bulk_id && b["done"] == true)
+    );
+
+    // SSE stream replays backlog with numeric seq id and includes bulk_done.
+    let mut sse_stream = TcpStream::connect(h.admin_addr).await.unwrap();
+    let sse_req = format!(
+        "GET /api/exec/{bulk_id}/stream HTTP/1.1\r\nHost: {}\r\nAuthorization: {operator}\r\nAccept: text/event-stream\r\n\r\n",
+        h.admin_addr
+    );
+    sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+    let mut sse_reader = BufReader::new(sse_stream);
+    let mut header_buf = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = tokio::time::timeout(Duration::from_secs(5), sse_reader.read_line(&mut line))
+            .await
+            .expect("sse headers timed out")
+            .unwrap();
+        assert!(n > 0, "sse closed before headers");
+        header_buf.extend_from_slice(line.as_bytes());
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&header_buf).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&header_buf)
+    );
+
+    let mut seen_start = false;
+    let mut seen_done = false;
+    let mut first_seq_id: Option<String> = None;
+    let mut last_seq_id = None;
+    let sse_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < sse_deadline && !seen_done {
+        line.clear();
+        let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_secs(2), sse_reader.read_line(&mut line)).await
+        else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if let Some(id_val) = trimmed.strip_prefix("id: ") {
+            if first_seq_id.is_none() {
+                first_seq_id = Some(id_val.to_string());
+            }
+            last_seq_id = Some(id_val.to_string());
+        } else if let Some(data) = trimmed.strip_prefix("data: ") {
+            let ev: Value = serde_json::from_str(data).unwrap();
+            match ev["payload"]["kind"].as_str() {
+                Some("bulk_start") => seen_start = true,
+                Some("bulk_done") => seen_done = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        seen_start && seen_done,
+        "start={seen_start} done={seen_done}"
+    );
+    assert!(
+        last_seq_id
+            .as_deref()
+            .is_some_and(|s| s.parse::<u64>().is_ok()),
+        "expected numeric seq id, got {last_seq_id:?}"
+    );
+    drop(sse_reader);
+
+    // Resume via Last-Event-ID skips bulk_start and replays remaining events up to bulk_done.
+    let mut res_stream = TcpStream::connect(h.admin_addr).await.unwrap();
+    let res_req = format!(
+        "GET /api/exec/{bulk_id}/stream HTTP/1.1\r\nHost: {}\r\nAuthorization: {operator}\r\nAccept: text/event-stream\r\nLast-Event-ID: {}\r\n\r\n",
+        h.admin_addr,
+        first_seq_id.as_deref().unwrap_or("1"),
+    );
+    res_stream.write_all(res_req.as_bytes()).await.unwrap();
+    let mut res_reader = BufReader::new(res_stream);
+    loop {
+        line.clear();
+        let n = res_reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0);
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let mut resumed_start = false;
+    let mut resumed_done = false;
+    let res_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < res_deadline && !resumed_done {
+        line.clear();
+        let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_secs(2), res_reader.read_line(&mut line)).await
+        else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if let Some(data) = trimmed.strip_prefix("data: ") {
+            let ev: Value = serde_json::from_str(data).unwrap();
+            match ev["payload"]["kind"].as_str() {
+                Some("bulk_start") => resumed_start = true,
+                Some("bulk_done") => resumed_done = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        !resumed_start && resumed_done,
+        "resumed_start={resumed_start} resumed_done={resumed_done}"
+    );
+    drop(res_reader);
+
+    // Task history record exists with partial status and combined output.
+    let hist = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{bulk_id}"),
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(hist.status, 200, "{}", hist.body);
+    let task = hist.json()["task"].clone();
+    assert_eq!(task["status"], "partial");
+    assert!(task["exit_code"].is_null());
+    assert_eq!(task["params"]["max_parallel"], 2);
+    assert_eq!(task["params"]["cwd"], "/srv");
+
+    let out = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{bulk_id}/output"),
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(out.status, 200, "{}", out.body);
+    assert!(out.body.contains("=== w-a (ok, exit 0) ===\ncluster-ok\n"));
+    assert!(
+        out.body
+            .contains("=== w-c (failed, exit 2) ===\ndisk-full\n")
+    );
+
+    // Rerun the history record -> returns 202 { kind: "bulk", bulk_id }.
+    let rerun = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tasks/{bulk_id}/rerun"),
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(rerun.status, 202, "{}", rerun.body);
+    let rerun_json = rerun.json();
+    assert_eq!(rerun_json["kind"], "bulk");
+    let rerun_bulk_id = rerun_json["bulk_id"].as_str().unwrap().to_string();
+    assert!(rerun_bulk_id.starts_with("b-"));
+    assert_ne!(rerun_bulk_id, bulk_id);
+
+    let mut rerun_snap = Value::Null;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let r = send_http(
+            h.admin_addr,
+            "GET",
+            &format!("/api/exec/{rerun_bulk_id}"),
+            &[("Authorization", &operator)],
+            None,
+        )
+        .await;
+        if r.status == 200 && r.json()["done"] == true {
+            rerun_snap = r.json();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rerun_snap["done"], true, "{rerun_snap}");
+    assert_eq!(rerun_snap["rerun_of"], bulk_id);
+    assert_eq!(rerun_snap["counts"]["ok"], 2);
+    assert_eq!(rerun_snap["counts"]["failed"], 1);
+
+    // Audit recorded bulk.exec and bulk.exec.done.
+    let au = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=bulk.&limit=50",
+        &[("Authorization", &root)],
+        None,
+    )
+    .await;
+    assert_eq!(au.status, 200, "{}", au.body);
+    let recs = au.json()["records"].as_array().unwrap().clone();
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "bulk.exec" && r["detail"]["bulk_id"] == bulk_id),
+        "{}",
+        au.body
+    );
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "bulk.exec.done" && r["detail"]["bulk_id"] == bulk_id),
+        "{}",
+        au.body
+    );
+
+    for t in fake_workers {
+        t.abort();
+    }
+}

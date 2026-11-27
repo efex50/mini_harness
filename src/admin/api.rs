@@ -17,6 +17,7 @@ use crate::admin::auth::{
     AdminAuth, AdminIdentity, AdminPrincipal, AuthFailure, AuthKind, LoginError,
     SESSION_COOKIE_NAME, extract_session_cookie,
 };
+use crate::admin::bulk::{BulkExecBody, BulkExecManager, BulkStreamEvent};
 use crate::admin::http::{
     HttpRequest, HttpResponse, ParseError, format_sse_event, format_sse_event_str,
     read_http_request, write_sse_headers,
@@ -30,7 +31,7 @@ use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
 use crate::fleet::proto::{ControlAction, random_hex_secure, validate_worker_id};
 use crate::fleet::registry::ConnEvent;
-use crate::fleet::task_history::{TaskKind, TaskQuery};
+use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery};
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
 
@@ -141,6 +142,7 @@ struct AdminAppState {
     core: AdminCore,
     agent: Arc<AdminAgent>,
     workers: Arc<AdminWorkerHub>,
+    bulk: Arc<BulkExecManager>,
     auth: AdminAuth,
     tls_enabled: bool,
     scheme: &'static str,
@@ -205,10 +207,12 @@ pub async fn serve_admin_with_listener(
     }
 
     let workers = AdminWorkerHub::new(core.clone());
+    let bulk = BulkExecManager::new(core.clone());
     let app = Arc::new(AdminAppState {
         core,
         agent,
         workers,
+        bulk,
         auth,
         tls_enabled,
         scheme,
@@ -269,6 +273,12 @@ pub async fn serve_admin_with_listener(
                 && let Some(worker_id) = strip_segment(&req.path, "/api/workers/", "/stream")
             {
                 handle_worker_sse(&app_clone, &req, peer, worker_id, &mut writer_half).await;
+                return;
+            }
+            if req.method == "GET"
+                && let Some(bulk_id) = strip_segment(&req.path, "/api/exec/", "/stream")
+            {
+                handle_bulk_sse(&app_clone, &req, peer, bulk_id, &mut writer_half).await;
                 return;
             }
 
@@ -387,6 +397,8 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
             ("worker.forget".to_string(), Some((*id).to_string()))
         }
         ["tasks", id, "rerun"] => ("task.rerun".to_string(), Some((*id).to_string())),
+        ["exec"] if method == "POST" => ("bulk.exec".to_string(), None),
+        ["exec", id, "cancel"] => ("bulk.cancel".to_string(), Some((*id).to_string())),
         ["agent", op] => (format!("admin_agent.{op}"), None),
         ["logout"] => ("admin.logout".to_string(), None),
         _ => (
@@ -426,12 +438,13 @@ fn audit_admin_request(
         "exec_id",
         "timeout_ms",
         "timeout_secs",
+        "max_parallel",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
         }
     }
-    for key in ["notes", "text", "command", "cwd"] {
+    for key in ["notes", "text", "command", "cwd", "selector"] {
         if let Some(val) = body.get(key).and_then(Value::as_str) {
             detail.insert(key.to_string(), Value::String(truncate_detail(val)));
         }
@@ -445,6 +458,7 @@ fn audit_admin_request(
             "cancelled",
             "task_id",
             "exec_id",
+            "bulk_id",
         ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());
@@ -639,6 +653,34 @@ async fn handle_task_rerun(
             }
         }
         TaskKind::Exec => {
+            if orig.workers.len() > 1 || orig.id.starts_with("b-") {
+                let body = BulkExecBody {
+                    selector: orig.selector.clone(),
+                    command: orig.text.clone(),
+                    cwd: orig
+                        .params
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    timeout_ms: orig.params.get("timeout_ms").and_then(Value::as_u64),
+                    max_parallel: orig
+                        .params
+                        .get("max_parallel")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok()),
+                };
+                return match app.bulk.start(
+                    body,
+                    actor.clone(),
+                    TaskActor::from_audit("admin", actor),
+                    Some(orig.id),
+                ) {
+                    Ok((bulk_id, _workers)) => {
+                        HttpResponse::json(202, &json!({ "kind": "bulk", "bulk_id": bulk_id }))
+                    }
+                    Err((status, msg)) => HttpResponse::error_json(status, &msg),
+                };
+            }
             if orig.workers.len() != 1 {
                 return HttpResponse::error_json(400, BULK_UNSUPPORTED);
             }
@@ -837,6 +879,43 @@ async fn dispatch_authenticated(
             match app.core.worker_control(id, body.action).await {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", "/api/exec") => {
+            let body: BulkExecBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app.bulk.start(
+                body,
+                actor.clone(),
+                TaskActor::from_audit("admin", actor),
+                None,
+            ) {
+                Ok((bulk_id, workers)) => {
+                    HttpResponse::json(202, &json!({ "bulk_id": bulk_id, "workers": workers }))
+                }
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", "/api/exec") => HttpResponse::json(200, &json!({ "bulks": app.bulk.list() })),
+        ("POST", p) if p.starts_with("/api/exec/") && p.ends_with("/cancel") => {
+            let Some(id) = strip_segment(p, "/api/exec/", "/cancel") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let cancelled = app.bulk.cancel(id);
+            HttpResponse::json(200, &json!({ "cancelled": cancelled }))
+        }
+        ("GET", p) if p.starts_with("/api/exec/") => {
+            let Some(id) = p
+                .strip_prefix("/api/exec/")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.bulk.snapshot(id) {
+                Some(snap) => HttpResponse::json(200, &snap),
+                None => HttpResponse::error_json(404, &format!("bulk exec `{id}` not found")),
             }
         }
         ("GET", "/api/tasks") => handle_tasks_query(app, req),
@@ -1390,6 +1469,108 @@ async fn write_worker_sse_event<W: AsyncWrite + Unpin>(
     writer.write_all(frame.as_bytes()).await
 }
 
+async fn handle_bulk_sse<W: AsyncWrite + Unpin>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    bulk_id: &str,
+    writer: &mut W,
+) {
+    let identity = match authorize_sse(app, req, peer) {
+        Ok(i) => i,
+        Err(resp) => {
+            let _ = resp.write_to(writer).await;
+            return;
+        }
+    };
+
+    let last_seq = req
+        .header("last-event-id")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let Some((backlog, mut rx)) = app.bulk.subscribe(bulk_id, last_seq) else {
+        let _ = HttpResponse::error_json(404, &format!("bulk exec `{bulk_id}` not found"))
+            .write_to(writer)
+            .await;
+        return;
+    };
+
+    if write_sse_headers(writer).await.is_err() {
+        return;
+    }
+
+    for ev in &backlog {
+        if write_bulk_sse_event(writer, ev).await.is_err() {
+            return;
+        }
+    }
+    if !backlog.is_empty() && writer.flush().await.is_err() {
+        return;
+    }
+
+    let start = tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL;
+    let mut ping_tick = tokio::time::interval_at(start, SSE_KEEPALIVE_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut auth_tick = tokio::time::interval(SSE_REVALIDATE_INTERVAL);
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fleet_rx = app.core.subscribe_events();
+
+    loop {
+        tokio::select! {
+            fleet_ev = fleet_rx.recv() => {
+                match fleet_ev {
+                    Ok(ConnEvent::TokenChanged { .. })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !app.auth.identity_still_valid(&identity) {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = auth_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+            }
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if write_bulk_sse_event(writer, &ev).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_))
+                    | Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_tick.tick() => {
+                if !app.auth.identity_still_valid(&identity) {
+                    break;
+                }
+                if writer.write_all(b": ping\n\n").await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn write_bulk_sse_event<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    ev: &BulkStreamEvent,
+) -> std::io::Result<()> {
+    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    let frame = format_sse_event((ev.seq > 0).then_some(ev.seq), None, &data);
+    writer.write_all(frame.as_bytes()).await
+}
+
 fn build_session_cookie(sid: &str, tls_enabled: bool) -> String {
     if tls_enabled {
         format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Secure")
@@ -1688,6 +1869,14 @@ mod audit_helper_tests {
         assert_eq!(
             admin_audit_action("POST", "/api/tasks/t-1/rerun"),
             ("task.rerun".to_string(), Some("t-1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/exec"),
+            ("bulk.exec".to_string(), None)
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/exec/b-1/cancel"),
+            ("bulk.cancel".to_string(), Some("b-1".to_string()))
         );
         assert_eq!(
             admin_audit_action("POST", "/api/other/x").0,

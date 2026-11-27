@@ -39,7 +39,13 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         {
             AdminLevel::Operator
         }
+        ("GET" | "HEAD" | "OPTIONS", ["exec"] | ["exec", _] | ["exec", _, "stream"])
+            if path.starts_with("/api/") =>
+        {
+            AdminLevel::Operator
+        }
         ("POST", ["workers", _, "control" | "prompt" | "exec" | "cancel"]) => AdminLevel::Operator,
+        ("POST", ["exec"] | ["exec", _, "cancel"]) => AdminLevel::Operator,
         ("POST", ["tasks", _, "rerun"]) => AdminLevel::Operator,
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke"]) => AdminLevel::Admin,
@@ -81,6 +87,14 @@ mod tests {
             ("POST", "/api/workers/w1/prompt", Operator),
             ("POST", "/api/workers/w1/exec", Operator),
             ("POST", "/api/workers/w1/cancel", Operator),
+            ("POST", "/api/exec", Operator),
+            ("GET", "/api/exec", Operator),
+            ("GET", "/api/exec/b-1", Operator),
+            ("GET", "/api/exec/b-1/stream", Operator),
+            ("POST", "/api/exec/b-1/cancel", Operator),
+            ("GET", "/api/exec/b-1/unknown", Admin),
+            ("POST", "/api/exec/b-1/other", Admin),
+            ("DELETE", "/api/exec/b-1", Admin),
             ("GET", "/api/tasks", Viewer),
             ("GET", "/api/tasks/t-1", Viewer),
             ("GET", "/api/tasks/t-1/output", Operator),

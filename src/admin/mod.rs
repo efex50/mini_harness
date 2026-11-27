@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod api;
 pub mod auth;
+pub mod bulk;
 pub mod http;
 pub mod rbac;
 pub mod tools;
