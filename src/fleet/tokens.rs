@@ -130,7 +130,15 @@ pub const DEFAULT_ENROLL_TTL_SECS: u64 = 900;
 pub const MIN_ENROLL_TTL_SECS: u64 = 60;
 pub const MAX_ENROLL_TTL_SECS: u64 = 86_400;
 /// Actions a scoped ctl token may be limited to.
-pub const SCOPE_ACTIONS: [&str; 5] = ["list", "exec", "tool", "prompt", "cancel"];
+pub const SCOPE_ACTIONS: [&str; 7] = [
+    "list",
+    "exec",
+    "tool",
+    "prompt",
+    "cancel",
+    "files",
+    "files.write",
+];
 const MAX_SCOPE_TERMS: usize = 64;
 
 /// Restricts what a ctl token may do. Empty lists mean "no restriction" on that axis.
@@ -139,7 +147,9 @@ pub struct TokenScope {
     /// Worker selector terms (`w-1`, `tag:web`); a worker is in scope if it matches any term.
     #[serde(default)]
     pub workers: Vec<String>,
-    /// Subset of [`SCOPE_ACTIONS`]; empty = all.
+    /// Subset of [`SCOPE_ACTIONS`]; empty = all (legacy tokens stay allow-all, which already
+    /// includes `exec`). `files` covers file list/stat/read; `files.write` (upload) is a
+    /// separate action, and the worker must additionally run `--allow-remote-upload`.
     #[serde(default)]
     pub actions: Vec<String>,
     /// Allowlist of harness tool names usable through `fleet/tool` (see
