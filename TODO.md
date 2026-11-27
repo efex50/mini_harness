@@ -111,6 +111,9 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 - [ ] **F22 — Kullanım/maliyet takibi.** Worker ve token bazında prompt token kullanımı (TODO **C1**'e bağlı), dashboard'da toplamlar.
 - [ ] **F23 — Komut paleti ve arama.** Admin TUI ve Web'de `Ctrl+K` palet: worker/tag/task/token arama, sık işlemlere hızlı erişim.
 - [~] **F24 — Server state kalıcılığı / yeniden başlatma.** Sunucu restart olduğunda devam eden task'ların durumu kayboluyor; en azından "server restart nedeniyle iptal edildi" olarak görev geçmişine (F12) yazılmalı, worker'lar yeniden bağlanınca yarım kalan task'ları raporlamalı. — kısmi: restart'ta yarım kalan task'lar F12 geçmişinde `aborted (server restart)` olarak işaretleniyor; worker'ların yarım task raporlaması yok.
+- [ ] **F25 — `fleet push` / `fleet pull` CLI dosya aktarımı.** Ctl bağlantısına worker'ın mevcut `files/list|stat|read|write` RPC'lerini aç (parçalı, SHA-256'lı, workspace guard'lı). Token scope'a `files` aksiyonu (okuma) ve `files.write` (yazma) ekle; yazma worker'da `--allow-remote-upload` ister. `fleet ls <worker> [path]`, `fleet pull <worker>:<path> <local>`, `fleet push <local> <worker>:<path> [--overwrite]`. Her aktarım audit'lenir (içerik loglanmaz).
+- [ ] **F26 — Worker → worker kopyalama.** `fleet cp <w1>:<path> <w2>:<path>` ve web'de "başka worker'a kopyala"; sunucu üzerinden akıtılır (diske yazılmaz), kaynak okuma + hedef yazma yetkisi ayrı ayrı kontrol edilir.
+- [ ] **F27 — `connect` client ↔ sunucu dosya aktarımı.** Remote ACP köprüsünde (serve/connect) client'ın workspace'i ile sunucu tarafı arasında açık bir aktarım kanalı; aynı parçalı/checksum'lı protokol, client tarafında onay.
 
 ---
 
