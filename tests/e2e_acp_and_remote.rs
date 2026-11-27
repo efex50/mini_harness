@@ -2,7 +2,6 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use mini_harness::acp::AcpSession;
@@ -79,7 +78,7 @@ def run_mcp_roundtrip(mcp_cfg):
         }
     finally:
         proc.stdin.close()
-        proc.wait(timeout=5)
+        proc.wait(timeout=60)
 
 mcp_servers = []
 session_id = "sess_mock_1"
@@ -172,6 +171,183 @@ fn find_mini_harness_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_mini_harness"))
 }
 
+/// Per-test isolated directories for spawned `mini_harness` binaries so user
+/// config, state, and session history never interfere with test runs.
+struct IsolatedEnv {
+    _dir: tempfile::TempDir,
+    home: std::path::PathBuf,
+    xdg_config: std::path::PathBuf,
+    xdg_data: std::path::PathBuf,
+    xdg_state: std::path::PathBuf,
+    config_dir: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    history_dir: std::path::PathBuf,
+}
+
+impl IsolatedEnv {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let home = p.join("home");
+        let xdg_config = p.join("xdg_config");
+        let xdg_data = p.join("xdg_data");
+        let xdg_state = p.join("xdg_state");
+        let config_dir = p.join("config");
+        let state_dir = p.join("state");
+        let history_dir = p.join("history");
+        for d in [
+            &home,
+            &xdg_config,
+            &xdg_data,
+            &xdg_state,
+            &config_dir,
+            &state_dir,
+            &history_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        Self {
+            _dir: dir,
+            home,
+            xdg_config,
+            xdg_data,
+            xdg_state,
+            config_dir,
+            state_dir,
+            history_dir,
+        }
+    }
+
+    fn apply(&self, cmd: &mut tokio::process::Command) {
+        cmd.env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg_config)
+            .env("XDG_DATA_HOME", &self.xdg_data)
+            .env("XDG_STATE_HOME", &self.xdg_state)
+            .env("MINI_HARNESS_CONFIG_DIR", &self.config_dir)
+            .env("MINI_HARNESS_STATE_DIR", &self.state_dir)
+            .env("MINI_HARNESS_HISTORY_DIR", &self.history_dir);
+    }
+}
+
+/// Spawns `mini_harness serve` bound to an ephemeral loopback port (`127.0.0.1:0`),
+/// waits up to 20s for the listening announcement and TCP readiness, and keeps
+/// draining stderr in the background so the child cannot block on pipe buffers.
+async fn spawn_test_serve(
+    custom_cmd: &str,
+    token: &str,
+    iso: &IsolatedEnv,
+) -> (tokio::process::Child, String) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let bin = find_mini_harness_bin();
+    let mut cmd = tokio::process::Command::new(&bin);
+    iso.apply(&mut cmd);
+    cmd.args([
+        "serve",
+        "--listen",
+        "127.0.0.1:0",
+        "--cmd",
+        custom_cmd,
+        "--token",
+        token,
+        "--no-audit-log",
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut server_child = cmd.spawn().expect("failed to start mini_harness serve");
+    let stderr = server_child.stderr.take().expect("piped stderr");
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<String>();
+    let stderr_log = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let stderr_log_bg = std::sync::Arc::clone(&stderr_log);
+
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut addr_tx = Some(addr_tx);
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(rest) = line.strip_prefix("mini_harness server listening on ")
+                && let Some(addr) = rest.split_whitespace().next()
+                && let Some(tx) = addr_tx.take()
+            {
+                let _ = tx.send(addr.to_string());
+            }
+            stderr_log_bg.lock().await.push(line);
+        }
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let addr = match tokio::time::timeout_at(deadline, addr_rx).await {
+        Ok(Ok(addr)) => addr,
+        other => {
+            let logs = stderr_log.lock().await.join("\n");
+            panic!("mini_harness serve did not announce listen addr ({other:?}):\n{logs}");
+        }
+    };
+
+    let mut ready = false;
+    while tokio::time::Instant::now() < deadline {
+        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !ready {
+        let logs = stderr_log.lock().await.join("\n");
+        panic!("mini_harness serve did not become connectable on {addr}:\n{logs}");
+    }
+
+    (server_child, addr)
+}
+
+/// Drains events from `rx` until `done` returns true or `timeout` elapses.
+async fn drain_events_until<F>(
+    rx: &mut mpsc::UnboundedReceiver<HarnessEvent>,
+    timeout: Duration,
+    mut done: F,
+) -> Vec<HarnessEvent>
+where
+    F: FnMut(&[HarnessEvent]) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut events = Vec::new();
+    while !done(&events) {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(ev)) => events.push(ev),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    events
+}
+
+fn collect_agent_text(events: &[HarnessEvent]) -> String {
+    let mut text = String::new();
+    for ev in events {
+        if let HarnessEvent::AgentChunk(s) = ev {
+            text.push_str(s);
+        }
+    }
+    text
+}
+
+async fn recv_agent_json(
+    rx: &mut mpsc::UnboundedReceiver<HarnessEvent>,
+    timeout: Duration,
+) -> serde_json::Value {
+    let events = drain_events_until(rx, timeout, |evs| {
+        let text = collect_agent_text(evs);
+        serde_json::from_str::<serde_json::Value>(text.trim()).is_ok()
+    })
+    .await;
+    let out = collect_agent_text(&events);
+    serde_json::from_str(out.trim())
+        .unwrap_or_else(|e| panic!("failed to parse agent JSON ({e}): {out:?}"))
+}
+
 #[tokio::test]
 async fn e2e_local_acp_blocks_builtins_and_runs_mcp_tools() {
     let script_dir = tempfile::tempdir().unwrap();
@@ -191,9 +367,13 @@ async fn e2e_local_acp_blocks_builtins_and_runs_mcp_tools() {
     // IS the real `mini_harness` binary!
     let bin = find_mini_harness_bin();
     let custom_cmd = format!("python3 {}", script_path.display());
+    let iso = IsolatedEnv::new();
 
-    let output = tokio::process::Command::new(&bin)
+    let mut cmd = tokio::process::Command::new(&bin);
+    iso.apply(&mut cmd);
+    let output = cmd
         .args([
+            "--no-history",
             "--cmd",
             &custom_cmd,
             "--cwd",
@@ -248,42 +428,9 @@ async fn e2e_remote_server_executes_tools_on_client_and_enforces_auth() {
     let script_path = write_mock_script(script_dir.path());
     let custom_cmd = format!("python3 {}", script_path.display());
 
-    // Pick a free ephemeral port by binding then releasing it, then start the real
-    // `mini_harness serve` binary so `current_exe()` on the server is `mini_harness`!
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap().to_string();
-    drop(probe);
-
-    let bin = find_mini_harness_bin();
-    let mut server_child = tokio::process::Command::new(&bin)
-        .args([
-            "serve",
-            "--listen",
-            &addr,
-            "--cmd",
-            &custom_cmd,
-            "--token",
-            "super-secret-token",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start mini_harness serve");
-
-    // Wait briefly for server socket to listen
-    let mut ready = false;
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        ready,
-        "mini_harness serve did not start listening on {addr}"
-    );
+    let iso = IsolatedEnv::new();
+    let (mut server_child, addr) =
+        spawn_test_serve(&custom_cmd, "super-secret-token", &iso).await;
 
     let client_ws = tempfile::tempdir().unwrap();
     fs::write(
@@ -338,11 +485,26 @@ async fn e2e_remote_server_executes_tools_on_client_and_enforces_auth() {
     let stop_reason = session.prompt("run remote test").await.unwrap();
     assert_eq!(stop_reason, "end_turn");
 
-    // Drain events
+    // Drain events with a deadline so async notification tasks can flush under CPU load
+    let events = drain_events_until(&mut rx, Duration::from_secs(10), |evs| {
+        let has_blocked = evs.iter().any(|ev| {
+            matches!(ev, HarnessEvent::BlockedBuiltinTool { title } if title == "Bash")
+        });
+        let tool_count = evs
+            .iter()
+            .filter(|ev| matches!(ev, HarnessEvent::HarnessToolExecuted { .. }))
+            .count();
+        let text = collect_agent_text(evs);
+        has_blocked
+            && tool_count >= 5
+            && serde_json::from_str::<serde_json::Value>(text.trim()).is_ok()
+    })
+    .await;
+
     let mut agent_text = String::new();
     let mut saw_blocked = false;
     let mut executed_tools = Vec::new();
-    while let Ok(ev) = rx.try_recv() {
+    for ev in events {
         match ev {
             HarnessEvent::AgentChunk(s) => agent_text.push_str(&s),
             HarnessEvent::BlockedBuiltinTool { title } => {
@@ -531,7 +693,7 @@ while True:
             r = mreq(2, "tools/call", {"name": "read", "arguments": {"path": "subagent_note.txt"}})
             file_snippet = r["result"]["content"][0]["text"]
             proc.stdin.close()
-            proc.wait(timeout=5)
+            proc.wait(timeout=60)
 
         reply = json.dumps({
             "model": current_model,
@@ -606,7 +768,7 @@ while True:
             },
         })
         proc.stdin.close()
-        proc.wait(timeout=5)
+        proc.wait(timeout=60)
         assert not sub_res["result"]["isError"], f"subagent error: {sub_res}"
         text = sub_res["result"]["content"][0]["text"]
         send({
@@ -660,13 +822,7 @@ async fn e2e_model_switching_config_option_and_legacy_fallback() {
     }
     sess.set_model("gemini-2.5-flash").await.unwrap();
     let _ = sess.prompt("ping").await.unwrap();
-    let mut out = String::new();
-    while let Ok(ev) = rx.try_recv() {
-        if let HarnessEvent::AgentChunk(s) = ev {
-            out.push_str(&s);
-        }
-    }
-    let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let parsed = recv_agent_json(&mut rx, Duration::from_secs(10)).await;
     assert_eq!(parsed["model"], "gemini-2.5-flash");
     sess.shutdown().await;
 
@@ -690,13 +846,7 @@ async fn e2e_model_switching_config_option_and_legacy_fallback() {
         .await
         .expect("legacy model session should connect");
     let _ = sess2.prompt("ping").await.unwrap();
-    let mut out2 = String::new();
-    while let Ok(ev) = rx2.try_recv() {
-        if let HarnessEvent::AgentChunk(s) = ev {
-            out2.push_str(&s);
-        }
-    }
-    let parsed2: serde_json::Value = serde_json::from_str(out2.trim()).unwrap();
+    let parsed2 = recv_agent_json(&mut rx2, Duration::from_secs(10)).await;
     assert_eq!(parsed2["model"], "claude-opus-4");
     sess2.shutdown().await;
 }
@@ -719,10 +869,14 @@ async fn e2e_claude_invokes_gemini_subagent_with_model() {
     let child_cmd = format!("python3 {} modern", child_script.display());
     let parent_cmd = format!("python3 {}", parent_script.display());
     let bin = find_mini_harness_bin();
+    let iso = IsolatedEnv::new();
 
-    let output = tokio::process::Command::new(&bin)
+    let mut cmd = tokio::process::Command::new(&bin);
+    iso.apply(&mut cmd);
+    let output = cmd
         .env("GEMINI_ACP_CMD", &child_cmd)
         .args([
+            "--no-history",
             "--cmd",
             &parent_cmd,
             "--cwd",
@@ -831,13 +985,14 @@ async fn e2e_history_persistence_and_resume_native_and_replay() {
     fs::write(&script, MOCK_HISTORY_AGENT).unwrap();
 
     let workspace = tempfile::tempdir().unwrap();
-    let hist_dir = tempfile::tempdir().unwrap();
+    let iso = IsolatedEnv::new();
     let bin = find_mini_harness_bin();
 
     // 1. Fresh session saves JSONL history
     let cmd_load = format!("python3 {} load", script.display());
-    let out1 = tokio::process::Command::new(&bin)
-        .env("MINI_HARNESS_HISTORY_DIR", hist_dir.path())
+    let mut c1 = tokio::process::Command::new(&bin);
+    iso.apply(&mut c1);
+    let out1 = c1
         .args([
             "--cmd",
             &cmd_load,
@@ -857,8 +1012,9 @@ async fn e2e_history_persistence_and_resume_native_and_replay() {
     );
 
     // 2. `mini_harness history` lists the saved session
-    let hist_list = tokio::process::Command::new(&bin)
-        .env("MINI_HARNESS_HISTORY_DIR", hist_dir.path())
+    let mut c_list = tokio::process::Command::new(&bin);
+    iso.apply(&mut c_list);
+    let hist_list = c_list
         .args(["history"])
         .output()
         .await
@@ -872,8 +1028,9 @@ async fn e2e_history_persistence_and_resume_native_and_replay() {
     );
 
     // 3. `-c` resumes via native `session/load` when agent supports loadSession
-    let out2 = tokio::process::Command::new(&bin)
-        .env("MINI_HARNESS_HISTORY_DIR", hist_dir.path())
+    let mut c2 = tokio::process::Command::new(&bin);
+    iso.apply(&mut c2);
+    let out2 = c2
         .args([
             "--cmd",
             &cmd_load,
@@ -898,8 +1055,9 @@ async fn e2e_history_persistence_and_resume_native_and_replay() {
 
     // 4. `-r <prefix>` against agent WITHOUT loadSession falls back to JSONL replay context
     let cmd_noload = format!("python3 {} noload", script.display());
-    let out3 = tokio::process::Command::new(&bin)
-        .env("MINI_HARNESS_HISTORY_DIR", hist_dir.path())
+    let mut c3 = tokio::process::Command::new(&bin);
+    iso.apply(&mut c3);
+    let out3 = c3
         .args([
             "--cmd",
             &cmd_noload,
@@ -1009,7 +1167,7 @@ while True:
             }})
             out = json.dumps({"read": r_read["result"]["content"][0]["text"]})
         proc.stdin.close()
-        proc.wait(timeout=10)
+        proc.wait(timeout=60)
 
         send({
             "jsonrpc": "2.0",
@@ -1032,39 +1190,8 @@ async fn e2e_remote_subagent_routes_through_server_and_executes_tools_on_client(
     fs::write(&script_path, MOCK_REMOTE_SUBAGENT_SCRIPT).unwrap();
     let custom_cmd = format!("python3 {}", script_path.display());
 
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap().to_string();
-    drop(probe);
-
-    let bin = find_mini_harness_bin();
-    let mut server_child = tokio::process::Command::new(&bin)
-        .args([
-            "serve",
-            "--listen",
-            &addr,
-            "--cmd",
-            &custom_cmd,
-            "--token",
-            "sub-tok",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start mini_harness serve");
-
-    let mut ready = false;
-    for _ in 0..40 {
-        if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        ready,
-        "mini_harness serve did not start listening on {addr}"
-    );
+    let iso = IsolatedEnv::new();
+    let (mut server_child, addr) = spawn_test_serve(&custom_cmd, "sub-tok", &iso).await;
 
     let client_ws = tempfile::tempdir().unwrap();
     fs::write(
@@ -1105,9 +1232,19 @@ async fn e2e_remote_subagent_routes_through_server_and_executes_tools_on_client(
     let stop = session.prompt("PARENT_TASK").await.unwrap();
     assert_eq!(stop, "end_turn");
 
+    let events = drain_events_until(&mut rx, Duration::from_secs(10), |evs| {
+        let tool_count = evs
+            .iter()
+            .filter(|ev| matches!(ev, HarnessEvent::HarnessToolExecuted { .. }))
+            .count();
+        let text = collect_agent_text(evs);
+        tool_count >= 2 && serde_json::from_str::<serde_json::Value>(text.trim()).is_ok()
+    })
+    .await;
+
     let mut agent_text = String::new();
     let mut executed_tools = Vec::new();
-    while let Ok(ev) = rx.try_recv() {
+    for ev in events {
         match ev {
             HarnessEvent::AgentChunk(s) => agent_text.push_str(&s),
             HarnessEvent::HarnessToolExecuted { name, .. } => executed_tools.push(name),
