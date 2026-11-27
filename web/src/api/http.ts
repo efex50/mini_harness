@@ -9,6 +9,8 @@ import type {
   EnrollWorkerRequest,
   EnrollWorkerResponse,
   ReauthResponse,
+  RecordingsQueryParams,
+  RecordingsResponse,
   RunbookDeleteResponse,
   RunbookPayload,
   RunbookResponse,
@@ -319,4 +321,31 @@ export async function requestWorkerShellTicket(
     `/api/workers/${encodeURIComponent(id)}/shell/ticket`,
     payload
   );
+}
+
+export async function fetchRecordings(
+  params: RecordingsQueryParams = {}
+): Promise<RecordingsResponse> {
+  const qs = new URLSearchParams();
+  if (params.worker) qs.set('worker', params.worker);
+  if (params.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString();
+  return apiGet<RecordingsResponse>(suffix ? `/api/recordings?${suffix}` : '/api/recordings');
+}
+
+export async function fetchRecordingCast(id: string): Promise<string> {
+  const url = `/api/recordings/${encodeURIComponent(id)}`;
+  const { resp, errorBody } = await executeWithStepUp(url, () => ({
+    credentials: 'same-origin',
+  }));
+
+  if (!resp.ok) {
+    throw new ApiError(resp.status, extractErrorMessage(resp.status, errorBody), errorBody);
+  }
+
+  return resp.text();
+}
+
+export function recordingDownloadUrl(id: string): string {
+  return `/api/recordings/${encodeURIComponent(id)}`;
 }

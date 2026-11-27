@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { ApiError, apiGet, apiPost, registerUnauthorizedHandler, setCsrfToken } from '@/api/http';
-import type { AdminLevel, LoginResponse, SessionResponse } from '@/types/api';
+import type { AdminLevel, LoginResponse, SessionResponse, ShellRecordingPolicy } from '@/types/api';
 
 const LEVEL_RANK: Record<AdminLevel, number> = { viewer: 0, operator: 1, admin: 2 };
 
@@ -14,6 +14,7 @@ export const useSessionStore = defineStore('session', () => {
   const level = ref<AdminLevel | null>(null);
   const tokenName = ref('');
   const stepUpExpiresAtMs = ref(0);
+  const shellRecording = ref<ShellRecordingPolicy>('optional');
 
   /** Whether the signed-in credential is at least `min`. */
   function atLeast(min: AdminLevel): boolean {
@@ -56,6 +57,9 @@ export const useSessionStore = defineStore('session', () => {
       level.value = res.level ?? null;
       tokenName.value = res.token_name ?? '';
       csrf.value = res.csrf ?? '';
+      if (res.shell_recording) {
+        shellRecording.value = res.shell_recording;
+      }
       setStepUpRemainingSecs(res.step_up_remaining_secs);
       setCsrfToken(csrf.value);
       return authenticated.value;
@@ -75,6 +79,9 @@ export const useSessionStore = defineStore('session', () => {
       authenticated.value = Boolean(res.ok);
       level.value = res.level ?? null;
       csrf.value = res.csrf ?? '';
+      if (res.shell_recording) {
+        shellRecording.value = res.shell_recording;
+      }
       setStepUpRemainingSecs(res.step_up_remaining_secs);
       setCsrfToken(csrf.value);
       return authenticated.value;
@@ -110,6 +117,7 @@ export const useSessionStore = defineStore('session', () => {
     level,
     tokenName,
     stepUpExpiresAtMs,
+    shellRecording,
     setStepUpRemainingSecs,
     stepUpRemainingSecs,
     atLeast,

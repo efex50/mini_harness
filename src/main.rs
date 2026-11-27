@@ -21,7 +21,7 @@ use mini_harness::acp::AcpSession;
 #[cfg(feature = "admin-web")]
 use mini_harness::admin::agent::AdminAgentConfig;
 #[cfg(feature = "admin-web")]
-use mini_harness::admin::{AdminServerConfig, run_admin_server};
+use mini_harness::admin::{AdminServerConfig, ShellRecording, run_admin_server};
 #[cfg(any(feature = "client", feature = "server"))]
 use mini_harness::config::BackendPreset;
 #[cfg(feature = "client")]
@@ -69,6 +69,25 @@ use mini_harness::tools::shell::{ShellArgs, run_shell};
 use mini_harness::tools::subagent::{SubagentArgs, run_subagent};
 #[cfg(feature = "tui")]
 use mini_harness::ui::run_tui;
+
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliShellRecording {
+    Off,
+    Optional,
+    Required,
+}
+
+#[cfg(feature = "admin-web")]
+impl From<CliShellRecording> for ShellRecording {
+    fn from(val: CliShellRecording) -> Self {
+        match val {
+            CliShellRecording::Off => Self::Off,
+            CliShellRecording::Optional => Self::Optional,
+            CliShellRecording::Required => Self::Required,
+        }
+    }
+}
 
 #[cfg(any(feature = "client", feature = "server"))]
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -362,6 +381,19 @@ enum Commands {
         /// Require admin approval before unknown workers can join the fleet
         #[arg(long = "require-worker-approval", default_value_t = false)]
         require_worker_approval: bool,
+
+        /// Server-side asciinema shell session recording policy (off, optional, required)
+        #[arg(
+            long = "shell-recording",
+            value_enum,
+            default_value_t = CliShellRecording::Optional,
+            env = "MINI_HARNESS_SHELL_RECORDING"
+        )]
+        shell_recording: CliShellRecording,
+
+        /// Also record client input ("i" events) in shell recordings (off by default; may capture passwords)
+        #[arg(long = "shell-record-input", default_value_t = false)]
+        shell_record_input: bool,
     },
 
     /// Connect to a remote mini_harness server
@@ -790,6 +822,8 @@ async fn main() -> anyhow::Result<()> {
             no_audit_log,
             admin_agent_autoapprove,
             require_worker_approval,
+            shell_recording,
+            shell_record_input,
         }) => {
             let tls = match (tls_cert, tls_key) {
                 (Some(cert_path), Some(key_path)) => Some(TlsServerOptions {
@@ -870,6 +904,8 @@ async fn main() -> anyhow::Result<()> {
                             fleet_tls,
                             autoapprove: admin_agent_autoapprove,
                         },
+                        shell_recording: shell_recording.into(),
+                        shell_record_input,
                     };
                     let admin_core = state.admin_core();
                     tokio::try_join!(
@@ -886,6 +922,8 @@ async fn main() -> anyhow::Result<()> {
                         admin_host,
                         admin_insecure,
                         admin_agent_autoapprove,
+                        shell_recording,
+                        shell_record_input,
                     );
                     bail!("--admin-listen requires the `admin-web` feature");
                 }
@@ -895,6 +933,8 @@ async fn main() -> anyhow::Result<()> {
                     admin_host,
                     admin_insecure,
                     admin_agent_autoapprove,
+                    shell_recording,
+                    shell_record_input,
                 );
                 run_server_with_state(cfg, state).await
             }

@@ -39,6 +39,7 @@ pub struct TicketGrant {
     pub peer_ip: IpAddr,
     pub cols: u16,
     pub rows: u16,
+    pub record: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +97,7 @@ impl ShellTicketStore {
     /// Issues a single-use ticket bound to `worker_id` and the caller's principal/session.
     ///
     /// Evicts expired entries first; returns [`TicketIssueError::CapacityReached`] if still full.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &self,
         worker_id: &str,
@@ -104,6 +106,7 @@ impl ShellTicketStore {
         peer_ip: IpAddr,
         cols: u16,
         rows: u16,
+        record: bool,
     ) -> Result<String, TicketIssueError> {
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("shell tickets lock poisoned");
@@ -127,6 +130,7 @@ impl ShellTicketStore {
                 peer_ip,
                 cols: clamp_shell_dim(cols),
                 rows: clamp_shell_dim(rows),
+                record,
             },
         });
         Ok(secret)
@@ -237,7 +241,7 @@ mod tests {
         let p = admin_principal();
 
         let ticket = store
-            .issue("w1", &p, Some("sid-1".to_string()), ip, 120, 40)
+            .issue("w1", &p, Some("sid-1".to_string()), ip, 120, 40, true)
             .unwrap();
         assert_eq!(ticket.len(), TICKET_SECRET_BYTES * 2);
 
@@ -247,6 +251,7 @@ mod tests {
         assert_eq!(grant.session_sid.as_deref(), Some("sid-1"));
         assert_eq!(grant.cols, 120);
         assert_eq!(grant.rows, 40);
+        assert!(grant.record);
 
         // Replay must fail.
         assert!(store.redeem(&ticket, "w1").is_none());
@@ -258,7 +263,9 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let p = admin_principal();
 
-        let ticket = store.issue("worker-a", &p, None, ip, 80, 24).unwrap();
+        let ticket = store
+            .issue("worker-a", &p, None, ip, 80, 24, false)
+            .unwrap();
         // Wrong worker -> rejected AND consumed.
         assert!(store.redeem(&ticket, "worker-b").is_none());
         // Subsequent attempt even with the right worker must also fail.
@@ -271,11 +278,11 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let p = admin_principal();
 
-        let t1 = store.issue("w1", &p, None, ip, 80, 24).unwrap();
-        let t2 = store.issue("w2", &p, None, ip, 80, 24).unwrap();
+        let t1 = store.issue("w1", &p, None, ip, 80, 24, true).unwrap();
+        let t2 = store.issue("w2", &p, None, ip, 80, 24, true).unwrap();
         // Store is full while neither has expired.
         assert_eq!(
-            store.issue("w3", &p, None, ip, 80, 24),
+            store.issue("w3", &p, None, ip, 80, 24, true),
             Err(TicketIssueError::CapacityReached)
         );
 
@@ -283,10 +290,11 @@ mod tests {
         // Expired tickets cannot be redeemed.
         assert!(store.redeem(&t1, "w1").is_none());
         // Issuing after expiry evicts remaining expired entries and succeeds.
-        let t3 = store.issue("w3", &p, None, ip, 0, 5000).unwrap();
+        let t3 = store.issue("w3", &p, None, ip, 0, 5000, false).unwrap();
         let grant = store.redeem(&t3, "w3").unwrap();
         assert_eq!(grant.cols, 1);
         assert_eq!(grant.rows, 1000);
+        assert!(!grant.record);
         assert!(store.redeem(&t2, "w2").is_none());
     }
 

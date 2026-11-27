@@ -205,6 +205,20 @@ async function handleLogout(): Promise<void> {
         </RouterLink>
 
         <RouterLink
+          v-if="session.isAdmin"
+          to="/recordings"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="9" />
+            <polygon points="10 8 16 12 10 16 10 8" />
+          </svg>
+          <span class="nav-label">Recordings</span>
+        </RouterLink>
+
+        <RouterLink
           to="/agent"
           class="nav-item"
           active-class="nav-item-active"

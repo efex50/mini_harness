@@ -28,6 +28,9 @@ use crate::admin::http::{
     read_http_request, write_sse_headers,
 };
 use crate::admin::rbac::required_level;
+use crate::admin::recording::{
+    RecordingStore, ShellRecording, default_recordings_dir_for, is_safe_recording_id,
+};
 use crate::admin::shell::{
     DEFAULT_SHELL_COLS, DEFAULT_SHELL_ROWS, MAX_WS_FRAME_BYTES, ShellTicketStore, TicketGrant,
     TicketIssueError, clamp_shell_dim, clamp_shell_dim_u64, compute_websocket_accept,
@@ -65,6 +68,8 @@ pub struct AdminServerConfig {
     /// Step-up re-auth window for sensitive actions (`None` = 5 minutes).
     pub step_up_window: Option<Duration>,
     pub agent_cfg: AdminAgentConfig,
+    pub shell_recording: ShellRecording,
+    pub shell_record_input: bool,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +136,8 @@ struct ShellTicketBody {
     cols: Option<u16>,
     #[serde(default)]
     rows: Option<u16>,
+    #[serde(default)]
+    record: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +200,8 @@ struct AdminAppState {
     auth: AdminAuth,
     shell_tickets: ShellTicketStore,
     shell_limit: Arc<Semaphore>,
+    recordings: Arc<RecordingStore>,
+    shell_recording: ShellRecording,
     tls_enabled: bool,
     scheme: &'static str,
     fleet_addr: String,
@@ -268,6 +277,13 @@ pub async fn serve_admin_with_listener(
         .fleet_tls
         .as_ref()
         .is_some_and(|t| t.is_enabled());
+    let recordings_dir = core
+        .fleet
+        .cfg
+        .token_store_path
+        .as_deref()
+        .map(default_recordings_dir_for);
+    let recordings = RecordingStore::open(recordings_dir, cfg.shell_record_input);
     let app = Arc::new(AdminAppState {
         core,
         agent,
@@ -276,6 +292,8 @@ pub async fn serve_admin_with_listener(
         auth,
         shell_tickets: ShellTicketStore::new(),
         shell_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_WS)),
+        recordings,
+        shell_recording: cfg.shell_recording,
         tls_enabled,
         scheme,
         fleet_addr,
@@ -389,6 +407,7 @@ async fn dispatch_request(
                 "csrf": csrf,
                 "level": principal.as_ref().map(|p| p.level),
                 "token_name": principal.as_ref().map(|p| p.token_name.clone()),
+                "shell_recording": app.shell_recording.as_str(),
             }),
         );
     }
@@ -584,6 +603,10 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["workers", id, "shell", "ticket"] if method == "POST" => {
             ("shell.ticket".to_string(), Some((*id).to_string()))
         }
+        ["recordings"] if method == "GET" => ("recording.list".to_string(), None),
+        ["recordings", id] if method == "GET" => {
+            ("recording.download".to_string(), Some((*id).to_string()))
+        }
         [
             "workers",
             id,
@@ -658,6 +681,7 @@ fn record_admin_audit(
         "timeout_ms",
         "timeout_secs",
         "max_parallel",
+        "record",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
@@ -1337,6 +1361,8 @@ async fn dispatch_authenticated(
             };
             handle_task_rerun(app, id, identity, actor).await
         }
+        ("GET", "/api/recordings") => handle_recordings_list(app, req),
+        ("GET", p) if p.starts_with("/api/recordings/") => handle_recording_download(app, p, actor),
         ("GET", "/api/tokens") => {
             HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))
         }
@@ -1597,6 +1623,11 @@ fn handle_shell_ticket(
     };
     let cols = clamp_shell_dim(body.cols.unwrap_or(DEFAULT_SHELL_COLS));
     let rows = clamp_shell_dim(body.rows.unwrap_or(DEFAULT_SHELL_ROWS));
+    let record = match app.shell_recording {
+        ShellRecording::Off => false,
+        ShellRecording::Required => true,
+        ShellRecording::Optional => body.record.unwrap_or(true),
+    };
 
     let Some(worker) = app.core.fleet.worker(worker_id) else {
         return HttpResponse::error_json(404, &format!("worker `{worker_id}` is not connected"));
@@ -1619,6 +1650,7 @@ fn handle_shell_ticket(
         peer.ip(),
         cols,
         rows,
+        record,
     ) {
         Ok(ticket) => {
             let ws_path = format!("/api/workers/{worker_id}/shell?ticket={ticket}");
@@ -1720,7 +1752,9 @@ async fn handle_worker_shell<R, W>(
         }
     };
 
-    let (auth_ctx, actor, cols, rows, auth_mode) = if extract_bearer_token(req).is_some() {
+    let (auth_ctx, actor, cols, rows, want_record, auth_mode) = if extract_bearer_token(req)
+        .is_some()
+    {
         let identity = match app.auth.authenticate_request(req, app.scheme, peer) {
             Ok(i) => i,
             Err(AuthFailure::Unauthorized(m)) => {
@@ -1785,11 +1819,19 @@ async fn handle_worker_shell<R, W>(
             .and_then(|v| v.parse::<u16>().ok())
             .map(clamp_shell_dim)
             .unwrap_or(DEFAULT_SHELL_ROWS);
+        let want_record = match app.shell_recording {
+            ShellRecording::Off => false,
+            ShellRecording::Required => true,
+            ShellRecording::Optional => query_param(req.query.as_deref(), "record")
+                .map(|v| !matches!(v.as_str(), "false" | "0" | "no"))
+                .unwrap_or(true),
+        };
         (
             ShellAuthContext::Bearer(identity),
             actor,
             cols,
             rows,
+            want_record,
             "bearer",
         )
     } else {
@@ -1892,7 +1934,12 @@ async fn handle_worker_shell<R, W>(
         }
         let cols = grant.cols;
         let rows = grant.rows;
-        (ctx, actor, cols, rows, "ticket")
+        let want_record = match app.shell_recording {
+            ShellRecording::Off => false,
+            ShellRecording::Required => true,
+            ShellRecording::Optional => grant.record,
+        };
+        (ctx, actor, cols, rows, want_record, "ticket")
     };
 
     let Ok(_shell_permit) = app.shell_limit.clone().try_acquire_owned() else {
@@ -1941,14 +1988,61 @@ async fn handle_worker_shell<R, W>(
         }
     };
 
+    let actor_label = actor
+        .token_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(actor.token_id.as_deref())
+        .or(actor.role.as_deref())
+        .unwrap_or("admin")
+        .to_string();
+
+    let mut recorder = if want_record {
+        match app
+            .recordings
+            .start_recording(&shell.shell_id, worker_id, &actor_label, cols, rows)
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                if app.shell_recording == ShellRecording::Required {
+                    app.core.fleet.close_shell(&shell.shell_id).await;
+                    reject_shell_open(
+                        app,
+                        &mut writer,
+                        worker_id,
+                        actor,
+                        503,
+                        &format!("shell recording required but unavailable: {err}"),
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+                eprintln!(
+                    "admin shell recording disabled for {} ({}): {err}",
+                    shell.shell_id, worker_id
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let accept = compute_websocket_accept(&ws_key);
     let handshake = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
     if writer.write_all(handshake.as_bytes()).await.is_err() || writer.flush().await.is_err() {
         app.core.fleet.close_shell(&shell.shell_id).await;
+        if let Some(rec) = recorder.take() {
+            let _ = rec.finish().await;
+        }
         return;
     }
+
+    let is_recording = recorder.is_some();
+    let rec_id = recorder.as_ref().map(|r| r.id().to_string());
 
     app.core.audit.ok(
         "shell.open",
@@ -1959,6 +2053,8 @@ async fn handle_worker_shell<R, W>(
             "shell_id": shell.shell_id,
             "sandbox": shell.sandbox,
             "auth": auth_mode,
+            "recording": is_recording,
+            "recording_id": rec_id,
         }),
     );
 
@@ -1977,10 +2073,14 @@ async fn handle_worker_shell<R, W>(
         "shell_id": shell.shell_id,
         "sandbox": shell.sandbox,
         "worker": shell.worker_id,
+        "recording": is_recording,
     })
     .to_string();
     if ws.send(Message::Text(hello_msg.into())).await.is_err() {
         app.core.fleet.close_shell(&shell.shell_id).await;
+        if let Some(rec) = recorder.take() {
+            let _ = rec.finish().await;
+        }
         app.core.audit.ok(
             "shell.close",
             actor,
@@ -1992,6 +2092,8 @@ async fn handle_worker_shell<R, W>(
                 "bytes_in": bytes_in,
                 "bytes_out": bytes_out,
                 "reason": "hello_send_failed",
+                "recording": is_recording,
+                "recording_id": rec_id,
             }),
         );
         return;
@@ -2004,15 +2106,18 @@ async fn handle_worker_shell<R, W>(
     auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut fleet_rx = app.core.subscribe_events();
 
-    let close_reason: String = loop {
+    let (close_reason, should_close_ws): (String, bool) = loop {
         tokio::select! {
             ev = shell.events.recv() => {
                 match ev {
                     Some(crate::fleet::server::ShellEvent::Output(data)) => {
                         let len = data.len() as u64;
+                        if let Some(ref rec) = recorder {
+                            rec.record_output(&data);
+                        }
                         if ws.send(Message::Binary(data.into())).await.is_err() {
                             app.core.fleet.close_shell(&shell.shell_id).await;
-                            break "socket_error".to_string();
+                            break ("socket_error".to_string(), false);
                         }
                         bytes_out = bytes_out.saturating_add(len);
                         let _ = app.core.fleet.shell_ack(&shell.shell_id, len).await;
@@ -2025,14 +2130,12 @@ async fn handle_worker_shell<R, W>(
                         })
                         .to_string();
                         let _ = ws.send(Message::Text(exit_msg.into())).await;
-                        let _ = ws.close(None).await;
                         app.core.fleet.close_shell(&shell.shell_id).await;
-                        break reason;
+                        break (reason, true);
                     }
                     None => {
-                        let _ = ws.close(None).await;
                         app.core.fleet.close_shell(&shell.shell_id).await;
-                        break "worker_disconnected".to_string();
+                        break ("worker_disconnected".to_string(), true);
                     }
                 }
             }
@@ -2040,6 +2143,9 @@ async fn handle_worker_shell<R, W>(
                 match ws_msg {
                     Some(Ok(Message::Binary(data))) => {
                         bytes_in = bytes_in.saturating_add(data.len() as u64);
+                        if let Some(ref rec) = recorder {
+                            rec.record_input(&data);
+                        }
                         let _ = app.core.fleet.shell_input(&shell.shell_id, &data).await;
                     }
                     Some(Ok(Message::Text(txt))) => {
@@ -2052,13 +2158,15 @@ async fn handle_worker_shell<R, W>(
                                     ) {
                                         let cols = clamp_shell_dim_u64(c);
                                         let rows = clamp_shell_dim_u64(r);
+                                        if let Some(ref rec) = recorder {
+                                            rec.record_resize(cols, rows);
+                                        }
                                         let _ = app.core.fleet.shell_resize(&shell.shell_id, cols, rows).await;
                                     }
                                 }
                                 Some("close") => {
                                     app.core.fleet.close_shell(&shell.shell_id).await;
-                                    let _ = ws.close(None).await;
-                                    break "client_close".to_string();
+                                    break ("client_close".to_string(), true);
                                 }
                                 _ => {}
                             }
@@ -2066,16 +2174,16 @@ async fn handle_worker_shell<R, W>(
                     }
                     Some(Ok(Message::Close(_))) => {
                         app.core.fleet.close_shell(&shell.shell_id).await;
-                        break "client_close".to_string();
+                        break ("client_close".to_string(), false);
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                     Some(Err(_)) => {
                         app.core.fleet.close_shell(&shell.shell_id).await;
-                        break "socket_error".to_string();
+                        break ("socket_error".to_string(), false);
                     }
                     None => {
                         app.core.fleet.close_shell(&shell.shell_id).await;
-                        break "client_eof".to_string();
+                        break ("client_eof".to_string(), false);
                     }
                 }
             }
@@ -2092,9 +2200,8 @@ async fn handle_worker_shell<R, W>(
                     })
                     .to_string();
                     let _ = ws.send(Message::Text(exit_msg.into())).await;
-                    let _ = ws.close(None).await;
                     app.core.fleet.close_shell(&shell.shell_id).await;
-                    break "credential revoked".to_string();
+                    break ("credential revoked".to_string(), true);
                 }
             }
             _ = auth_tick.tick() => {
@@ -2105,13 +2212,16 @@ async fn handle_worker_shell<R, W>(
                     })
                     .to_string();
                     let _ = ws.send(Message::Text(exit_msg.into())).await;
-                    let _ = ws.close(None).await;
                     app.core.fleet.close_shell(&shell.shell_id).await;
-                    break "credential revoked".to_string();
+                    break ("credential revoked".to_string(), true);
                 }
             }
         }
     };
+
+    if let Some(rec) = recorder.take() {
+        let _ = rec.finish().await;
+    }
 
     app.core.audit.ok(
         "shell.close",
@@ -2124,8 +2234,72 @@ async fn handle_worker_shell<R, W>(
             "bytes_in": bytes_in,
             "bytes_out": bytes_out,
             "reason": close_reason,
+            "recording": is_recording,
+            "recording_id": rec_id,
         }),
     );
+
+    if should_close_ws {
+        let _ = ws.close(None).await;
+    }
+}
+
+fn handle_recordings_list(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
+    let worker = query_param(req.query.as_deref(), "worker");
+    let limit = query_param(req.query.as_deref(), "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100);
+    let recordings = app.recordings.list(worker.as_deref(), limit);
+    HttpResponse::json(200, &json!({ "recordings": recordings }))
+}
+
+fn handle_recording_download(app: &AdminAppState, path: &str, actor: &AuditActor) -> HttpResponse {
+    let Some(raw_id) = path.strip_prefix("/api/recordings/") else {
+        return HttpResponse::error_json(404, "not found");
+    };
+    if raw_id.is_empty() {
+        return HttpResponse::error_json(404, "not found");
+    }
+    let decoded = percent_decode(raw_id);
+    if raw_id.contains('/') || decoded != raw_id || !is_safe_recording_id(&decoded) {
+        let resp = HttpResponse::error_json(400, "invalid recording id");
+        app.core.audit.error(
+            "recording.download",
+            actor.clone(),
+            None,
+            json!({ "status": 400 }),
+            "invalid recording id".to_string(),
+        );
+        return resp;
+    }
+    match app.recordings.read_cast(&decoded) {
+        Some(bytes) => {
+            app.core.audit.ok(
+                "recording.download",
+                actor.clone(),
+                Some(decoded.clone()),
+                json!({ "id": decoded, "bytes": bytes.len(), "status": 200 }),
+            );
+            HttpResponse::new(200)
+                .header("Content-Type", "application/x-asciicast")
+                .header(
+                    "Content-Disposition",
+                    format!("attachment; filename=\"{decoded}.cast\""),
+                )
+                .header("X-Content-Type-Options", "nosniff")
+                .body(bytes)
+        }
+        None => {
+            app.core.audit.error(
+                "recording.download",
+                actor.clone(),
+                Some(decoded.clone()),
+                json!({ "status": 404 }),
+                format!("recording `{decoded}` not found"),
+            );
+            HttpResponse::error_json(404, &format!("recording `{decoded}` not found"))
+        }
+    }
 }
 
 fn handle_login(app: &AdminAppState, req: &HttpRequest, peer: SocketAddr) -> HttpResponse {
@@ -2154,7 +2328,12 @@ fn handle_login(app: &AdminAppState, req: &HttpRequest, peer: SocketAddr) -> Htt
             let cookie = build_session_cookie(&sid, app.tls_enabled);
             HttpResponse::json(
                 200,
-                &json!({ "ok": true, "csrf": csrf, "level": principal.level }),
+                &json!({
+                    "ok": true,
+                    "csrf": csrf,
+                    "level": principal.level,
+                    "shell_recording": app.shell_recording.as_str(),
+                }),
             )
             .header("Set-Cookie", cookie)
         }

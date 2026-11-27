@@ -8,6 +8,7 @@ import RunbooksView from '@/views/RunbooksView.vue';
 import TokensView from '@/views/TokensView.vue';
 import AuditView from '@/views/AuditView.vue';
 import AgentView from '@/views/AgentView.vue';
+import RecordingsView from '@/views/RecordingsView.vue';
 
 export const router = createRouter({
   history: createWebHashHistory(),
@@ -59,6 +60,12 @@ export const router = createRouter({
       name: 'audit',
       component: AuditView,
       meta: { title: 'Audit' },
+    },
+    {
+      path: '/recordings',
+      name: 'recordings',
+      component: RecordingsView,
+      meta: { title: 'Recordings' },
     },
     {
       path: '/agent',

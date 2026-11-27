@@ -1,4 +1,5 @@
 export type AdminLevel = 'viewer' | 'operator' | 'admin';
+export type ShellRecordingPolicy = 'off' | 'optional' | 'required';
 
 export interface SessionResponse {
   authenticated: boolean;
@@ -6,6 +7,7 @@ export interface SessionResponse {
   level?: AdminLevel | null;
   token_name?: string | null;
   step_up_remaining_secs?: number;
+  shell_recording?: ShellRecordingPolicy;
 }
 
 export interface LoginResponse {
@@ -13,6 +15,7 @@ export interface LoginResponse {
   csrf: string;
   level?: AdminLevel | null;
   step_up_remaining_secs?: number;
+  shell_recording?: ShellRecordingPolicy;
 }
 
 export interface ReauthResponse {
@@ -380,6 +383,7 @@ export interface WorkerRejectResponse {
 export interface WorkerShellTicketRequest {
   cols: number;
   rows: number;
+  record?: boolean;
 }
 
 export interface WorkerShellTicketResponse {
@@ -394,6 +398,7 @@ export type WorkerShellServerMessage =
       shell_id: string;
       sandbox: string;
       worker: string;
+      recording?: boolean;
     }
   | {
       type: 'exit';
@@ -831,4 +836,29 @@ export interface RunbookRunResponse {
   bulk_id: string;
   workers: string[];
   command: string;
+}
+
+export interface ShellRecordingRecord {
+  id: string;
+  shell_id: string;
+  worker: string;
+  actor: string;
+  started_ms: number;
+  duration_ms: number;
+  bytes: number;
+  width: number;
+  height: number;
+  file: string;
+  truncated: boolean;
+  input_recorded: boolean;
+  dropped_events?: number;
+}
+
+export interface RecordingsQueryParams {
+  worker?: string;
+  limit?: number;
+}
+
+export interface RecordingsResponse {
+  recordings: ShellRecordingRecord[];
 }

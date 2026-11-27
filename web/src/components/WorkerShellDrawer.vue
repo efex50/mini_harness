@@ -7,6 +7,7 @@ import { ApiError, requestWorkerShellTicket } from '@/api/http';
 import StatusPill from '@/components/StatusPill.vue';
 import { installStyleNoncePatch } from '@/lib/cspNonce';
 import { formatElapsedClock } from '@/lib/format';
+import { useSessionStore } from '@/stores/session';
 import type { WorkerInventoryView, WorkerShellServerMessage } from '@/types/api';
 
 const MAX_OUTGOING_BINARY_BYTES = 32 * 1024;
@@ -21,11 +22,15 @@ const emit = defineEmits<{
   close: [];
 }>();
 
+const session = useSessionStore();
+
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
 
 const connState = ref<ConnectionState>('connecting');
 const sandbox = ref<string | null>(null);
 const shellId = ref<string | null>(null);
+const isRecording = ref(false);
+const recordSession = ref(true);
 const exitReason = ref<string | null>(null);
 const errorMessage = ref<string | null>(null);
 const connectedAtMs = ref<number | null>(null);
@@ -218,6 +223,7 @@ function handleServerTextMessage(raw: string): void {
   if (msg.type === 'hello') {
     shellId.value = msg.shell_id;
     sandbox.value = msg.sandbox;
+    isRecording.value = Boolean(msg.recording);
     connState.value = 'connected';
     startDurationTimer();
     fitTerminal();
@@ -257,6 +263,7 @@ async function connect(): Promise<void> {
   connState.value = 'connecting';
   sandbox.value = null;
   shellId.value = null;
+  isRecording.value = false;
   exitReason.value = null;
   errorMessage.value = null;
   connectedAtMs.value = null;
@@ -272,6 +279,7 @@ async function connect(): Promise<void> {
     const ticket = await requestWorkerShellTicket(props.workerId, {
       cols: initialTicketCols,
       rows: initialTicketRows,
+      record: session.shellRecording === 'optional' ? recordSession.value : undefined,
     });
     wsPath = ticket.ws_path;
   } catch (err) {
@@ -331,6 +339,7 @@ async function connect(): Promise<void> {
     if (connectedAtMs.value !== null) {
       nowMs.value = Date.now();
     }
+    isRecording.value = false;
     connState.value = 'disconnected';
 
     if (!explicitExitReceived && !userDisconnected) {
@@ -350,6 +359,7 @@ function disconnect(): void {
   userDisconnected = true;
   connectGeneration += 1;
   closeSocket(true);
+  isRecording.value = false;
   connState.value = 'disconnected';
   exitReason.value = 'Disconnected by user';
 }
@@ -485,6 +495,15 @@ onBeforeUnmount(() => {
             sandbox: {{ sandbox }}
           </span>
           <span
+            v-if="isRecording"
+            class="badge-rose rec-badge"
+            title="This session is being recorded on the server"
+            data-testid="shell-rec-badge"
+          >
+            <span class="rec-dot"></span>
+            REC
+          </span>
+          <span
             class="badge-subtle mono"
             title="Session duration"
             data-testid="shell-duration"
@@ -500,6 +519,19 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="console-header-actions">
+          <label
+            v-if="session.shellRecording === 'optional'"
+            class="shell-record-toggle"
+            :title="
+              isConnected
+                ? 'Applies on next connection / reconnect'
+                : 'Record this shell session on the server'
+            "
+            data-testid="shell-record-toggle"
+          >
+            <input v-model="recordSession" type="checkbox" :disabled="isConnecting" />
+            <span>Record this session</span>
+          </label>
           <button
             v-if="isConnected || isConnecting"
             type="button"
@@ -608,6 +640,38 @@ onBeforeUnmount(() => {
 
 .shell-terminal-host :deep(.xterm) {
   height: 100%;
+}
+
+.rec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--rose-500, #f43f5e);
+  box-shadow: 0 0 0 2px rgba(244, 63, 94, 0.25);
+}
+
+.shell-record-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  margin-right: 4px;
+}
+
+.shell-record-toggle input {
+  accent-color: var(--rose-500, #f43f5e);
+  cursor: pointer;
 }
 
 @media (max-width: 780px) {
