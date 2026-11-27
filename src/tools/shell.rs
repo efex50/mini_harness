@@ -388,6 +388,7 @@ enum ShellProgram<'a> {
     /// `sh -c <command>` with a C locale (tool / exec semantics).
     Command(&'a str),
     /// An interactive login-less shell for a PTY (`bash`/`sh -i`, minimal clean environment).
+    #[cfg_attr(not(all(unix, feature = "shell-pty")), allow(dead_code))]
     Interactive,
 }
 
@@ -395,7 +396,7 @@ enum ShellProgram<'a> {
 /// confined workers (no `--allow-outside-workspace`) run it inside bwrap and FAIL CLOSED when
 /// bwrap is unavailable (`None`), since an env-only "sandbox" would expose the host fs.
 /// The environment is cleared except for a minimal PATH/HOME/TERM/LANG.
-#[cfg_attr(not(feature = "worker"), allow(dead_code))]
+#[cfg_attr(not(all(unix, feature = "shell-pty")), allow(dead_code))]
 pub(crate) async fn build_interactive_shell_command(
     guard: &WorkspaceGuard,
 ) -> Option<(Command, &'static str)> {
