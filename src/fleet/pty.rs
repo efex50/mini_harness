@@ -86,7 +86,10 @@ fn kill_session(sid: i32) {
             let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
                 continue;
             };
-            let session = rest.split_whitespace().nth(3).and_then(|v| v.parse::<i32>().ok());
+            let session = rest
+                .split_whitespace()
+                .nth(3)
+                .and_then(|v| v.parse::<i32>().ok());
             if session == Some(sid) {
                 // SAFETY: the process belongs to the session we created.
                 unsafe {
@@ -176,11 +179,7 @@ impl PtyProcess {
             let res = guard.try_io(|fd| {
                 // SAFETY: buf is valid for buf.len() bytes; fd is our open master.
                 let n = unsafe {
-                    libc::read(
-                        fd.get_ref().as_raw_fd(),
-                        buf.as_mut_ptr().cast(),
-                        buf.len(),
-                    )
+                    libc::read(fd.get_ref().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
                 };
                 if n < 0 {
                     Err(io::Error::last_os_error())
@@ -228,7 +227,13 @@ impl PtyProcess {
         let ws = winsize(cols, rows);
         // SAFETY: TIOCSWINSZ with a valid winsize pointer on our master fd.
         #[allow(clippy::useless_conversion)]
-        cvt(unsafe { libc::ioctl(self.master.get_ref().as_raw_fd(), libc::TIOCSWINSZ.into(), &ws) })?;
+        cvt(unsafe {
+            libc::ioctl(
+                self.master.get_ref().as_raw_fd(),
+                libc::TIOCSWINSZ.into(),
+                &ws,
+            )
+        })?;
         Ok(())
     }
 
@@ -242,18 +247,16 @@ impl PtyProcess {
         unsafe {
             libc::killpg(self.pgid, libc::SIGHUP);
         }
-        let code = match tokio::time::timeout(
-            std::time::Duration::from_millis(300),
-            self.child.wait(),
-        )
-        .await
-        {
-            Ok(Ok(status)) => status.code(),
-            _ => {
-                let _ = self.child.start_kill();
-                self.child.wait().await.ok().and_then(|s| s.code())
-            }
-        };
+        let code =
+            match tokio::time::timeout(std::time::Duration::from_millis(300), self.child.wait())
+                .await
+            {
+                Ok(Ok(status)) => status.code(),
+                _ => {
+                    let _ = self.child.start_kill();
+                    self.child.wait().await.ok().and_then(|s| s.code())
+                }
+            };
         // The leader is reaped but its pid cannot be reused before every session member that
         // still carries it as session id is gone, so sweeping right now is safe.
         kill_session(self.pgid);
@@ -313,7 +316,9 @@ mod tests {
         // allow_outside=true so the test does not depend on bwrap being installed.
         let guard = WorkspaceGuard::new(dir.path().to_path_buf(), true).unwrap();
         let mut p = PtyProcess::spawn(&guard, 80, 24).await.unwrap();
-        p.write_all(b"stty size; echo MARK_$((40+2))\n").await.unwrap();
+        p.write_all(b"stty size; echo MARK_$((40+2))\n")
+            .await
+            .unwrap();
         let out = read_until(&p, "MARK_42", Duration::from_secs(10)).await;
         assert!(out.contains("MARK_42"), "{out}");
         assert!(out.contains("24 80"), "{out}");
@@ -324,7 +329,9 @@ mod tests {
         assert!(out.contains("30 100"), "{out}");
 
         // A background job in the same session dies with the group.
-        p.write_all(b"sleep 300 & echo \"B\"\"G_$!_E\"\"ND\"\n").await.unwrap();
+        p.write_all(b"sleep 300 & echo \"B\"\"G_$!_E\"\"ND\"\n")
+            .await
+            .unwrap();
         let out = read_until(&p, "_END", Duration::from_secs(10)).await;
         let bg_pid: i32 = out
             .rsplit("BG_")

@@ -416,7 +416,10 @@ fn interactive_shell_argv() -> Vec<&'static str> {
 
 fn apply_interactive_env(c: &mut Command, home: &Path) {
     c.env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin")
+        .env(
+            "PATH",
+            "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+        )
         .env("HOME", home)
         .env("TERM", "xterm-256color")
         .env("LANG", "C.UTF-8")
