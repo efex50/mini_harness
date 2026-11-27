@@ -52,6 +52,8 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["enroll"]) => AdminLevel::Admin,
         ("POST", ["workers", _, "approve" | "reject"]) => AdminLevel::Admin,
+        ("POST", ["workers", _, "shell", "ticket"]) => AdminLevel::Admin,
+        ("GET", ["workers", _, "shell"]) => AdminLevel::Admin,
         ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke"]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
     }
@@ -113,6 +115,8 @@ mod tests {
             ("POST", "/api/enroll", Admin),
             ("POST", "/api/workers/w1/approve", Admin),
             ("POST", "/api/workers/w1/reject", Admin),
+            ("POST", "/api/workers/w1/shell/ticket", Admin),
+            ("GET", "/api/workers/w1/shell", Admin),
             ("PUT", "/api/workers/w1", Admin),
             ("GET", "/api/workers/w1", Admin),
             ("POST", "/api/workers", Admin),

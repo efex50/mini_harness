@@ -723,7 +723,7 @@ pub fn normalize_fleet_event(mut ev: Value) -> Value {
     ev
 }
 
-fn map_fleet_error(code: i64) -> u16 {
+pub(crate) fn map_fleet_error(code: i64) -> u16 {
     match code {
         ERR_NO_WORKERS => 404,
         ERR_DENIED => 403,

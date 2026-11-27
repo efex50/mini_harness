@@ -4,6 +4,7 @@ pub mod auth;
 pub mod bulk;
 pub mod http;
 pub mod rbac;
+pub mod shell;
 pub mod tools;
 pub mod workers;
 

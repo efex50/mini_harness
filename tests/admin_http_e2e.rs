@@ -191,6 +191,19 @@ async fn connect_worker(
     BufReader<tokio::net::tcp::OwnedReadHalf>,
     tokio::net::tcp::OwnedWriteHalf,
 ) {
+    connect_worker_with_shell(fleet_addr, id, token, false).await
+}
+
+async fn connect_worker_with_shell(
+    fleet_addr: SocketAddr,
+    id: &str,
+    token: &str,
+    shell_pty: bool,
+) -> (
+    Welcome,
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
     let stream = TcpStream::connect(fleet_addr).await.unwrap();
     let (r, mut w) = stream.into_split();
     let hello = WorkerHello {
@@ -214,7 +227,7 @@ async fn connect_worker(
             max_inflight: 4,
             control: false,
             exec_stream: false,
-            shell_pty: false,
+            shell_pty,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();
@@ -246,7 +259,10 @@ async fn serves_html_with_csp_nonce_and_blocks_wrong_host() {
     assert!(csp.contains("script-src 'nonce-"));
     assert!(csp.contains("style-src 'nonce-"));
     assert!(csp.contains("img-src 'self' data:"));
-    assert!(csp.contains("connect-src 'self'"));
+    assert!(csp.contains(&format!(
+        "connect-src 'self' ws://{} wss://{}",
+        h.admin_addr, h.admin_addr
+    )));
     assert!(csp.contains("base-uri 'none'"));
     assert!(csp.contains("form-action 'none'"));
     assert!(csp.contains("frame-ancestors 'none'"));
@@ -2950,4 +2966,513 @@ async fn pending_approval_admin_endpoints_and_rbac() {
 
     admin_task.abort();
     fleet_task.abort();
+}
+
+#[tokio::test]
+async fn remote_shell_ticket_auth_ws_echo_acks_and_revocation() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio_tungstenite::client_async;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let h = spawn_harness_with(Some(Duration::from_millis(400))).await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+
+    let op_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+    )
+    .await;
+    let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
+
+    let adm2_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "adm2", "role": "admin", "admin_level": "admin" }).to_string()),
+    )
+    .await;
+    let adm2_id = adm2_tok.json()["token"]["id"].as_str().unwrap().to_string();
+    let adm2_bearer = format!("Bearer {}", adm2_tok.json()["secret"].as_str().unwrap());
+
+    let wk_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+    )
+    .await;
+    let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
+
+    // Worker A has shell_pty = true; Worker B has shell_pty = false.
+    let (w_a, reader_a, mut writer_a) =
+        connect_worker_with_shell(h.fleet_addr, "w-shell-a", &wk_secret, true).await;
+    assert!(w_a.ok);
+    let (w_b, reader_b, mut writer_b) =
+        connect_worker_with_shell(h.fleet_addr, "w-shell-b", &wk_secret, false).await;
+    assert!(w_b.ok);
+
+    let ack_bytes = Arc::new(AtomicU64::new(0));
+    let resize_events: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed_shells: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let ack_c = Arc::clone(&ack_bytes);
+    let resize_c = Arc::clone(&resize_events);
+    let closed_c = Arc::clone(&closed_shells);
+    let fake_worker_a = tokio::spawn(async move {
+        let mut lines = reader_a.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let method = msg.get("method").and_then(Value::as_str);
+            let id = msg.get("id").cloned();
+            match method {
+                Some("ping") if id.is_some() => {
+                    let mut s = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "ok": true },
+                    }))
+                    .unwrap();
+                    s.push('\n');
+                    if writer_a.write_all(s.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer_a.flush().await;
+                }
+                Some("shell/open") => {
+                    let mut s = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sandbox": "bwrap", "pid": 1234 },
+                    }))
+                    .unwrap();
+                    s.push('\n');
+                    if writer_a.write_all(s.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer_a.flush().await;
+                }
+                Some("shell/close") => {
+                    if let Some(sid) = msg.pointer("/params/shell_id").and_then(Value::as_str) {
+                        closed_c.lock().unwrap().push(sid.to_string());
+                    }
+                    let mut s = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "ok": true },
+                    }))
+                    .unwrap();
+                    s.push('\n');
+                    if writer_a.write_all(s.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer_a.flush().await;
+                }
+                Some("shell/input") => {
+                    let sid = msg["params"]["shell_id"].as_str().unwrap();
+                    let b64 = msg["params"]["b64"].as_str().unwrap();
+                    let mut out = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "shell/output",
+                        "params": { "shell_id": sid, "b64": b64 },
+                    }))
+                    .unwrap();
+                    out.push('\n');
+                    if writer_a.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer_a.flush().await;
+                }
+                Some("shell/ack") => {
+                    if let Some(n) = msg.pointer("/params/bytes").and_then(Value::as_u64) {
+                        ack_c.fetch_add(n, Ordering::SeqCst);
+                    }
+                }
+                Some("shell/resize") => {
+                    if let (Some(c), Some(r)) = (
+                        msg.pointer("/params/cols").and_then(Value::as_u64),
+                        msg.pointer("/params/rows").and_then(Value::as_u64),
+                    ) {
+                        resize_c.lock().unwrap().push((c, r));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let fake_worker_b = tokio::spawn(async move {
+        let mut lines = reader_b.lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("ping") {
+                let mut s = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": { "ok": true },
+                }))
+                .unwrap();
+                s.push('\n');
+                if writer_b.write_all(s.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = writer_b.flush().await;
+            }
+        }
+    });
+
+    let _ = poll_worker_status(h.admin_addr, &admin, "w-shell-a", "online")
+        .await
+        .unwrap();
+    let _ = poll_worker_status(h.admin_addr, &admin, "w-shell-b", "online")
+        .await
+        .unwrap();
+
+    // Inventory exposes shell_pty accurately.
+    let inv = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(inv.status, 200);
+    let workers_arr = inv.json()["workers"].as_array().unwrap().clone();
+    let view_a = workers_arr.iter().find(|w| w["id"] == "w-shell-a").unwrap();
+    let view_b = workers_arr.iter().find(|w| w["id"] == "w-shell-b").unwrap();
+    assert_eq!(view_a["shell_pty"], true);
+    assert_eq!(view_b["shell_pty"], false);
+
+    // Ticket requires admin (operator -> 403).
+    let op_ticket = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-shell-a/shell/ticket",
+        &[("Authorization", &operator)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(op_ticket.status, 403);
+
+    // Ticket requires worker with shell_pty (worker B -> 409).
+    let no_pty = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-shell-b/shell/ticket",
+        &[("Authorization", &admin)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(no_pty.status, 409);
+
+    // Ticket requires fresh step-up for cookie sessions.
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&json!({ "token": ADMIN_TOKEN }).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 200);
+    let csrf = login.json()["csrf"].as_str().unwrap().to_string();
+    let cookie_kv = login
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let origin = format!("http://{}", h.admin_addr);
+    let cookie_hdrs = [
+        ("Cookie", cookie_kv.as_str()),
+        ("Origin", origin.as_str()),
+        ("X-MH-CSRF", csrf.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let stale_ticket = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-shell-a/shell/ticket",
+        &cookie_hdrs,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(stale_ticket.status, 403);
+    assert_eq!(stale_ticket.json()["step_up_required"], true);
+
+    // Reauth restores step-up -> ticket succeeds.
+    let reauth = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/reauth",
+        &cookie_hdrs,
+        Some(&json!({ "token": ADMIN_TOKEN }).to_string()),
+    )
+    .await;
+    assert_eq!(reauth.status, 200);
+
+    let ticket_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-shell-a/shell/ticket",
+        &cookie_hdrs,
+        Some(&json!({ "cols": 90, "rows": 30 }).to_string()),
+    )
+    .await;
+    assert_eq!(ticket_resp.status, 200, "{}", ticket_resp.body);
+    let tjson = ticket_resp.json();
+    let ticket_1 = tjson["ticket"].as_str().unwrap().to_string();
+    let ws_path_1 = tjson["ws_path"].as_str().unwrap().to_string();
+    assert_eq!(tjson["expires_in"], 30);
+    assert_eq!(
+        ws_path_1,
+        format!("/api/workers/w-shell-a/shell?ticket={ticket_1}")
+    );
+
+    // Helper to attempt a raw WS upgrade via tokio-tungstenite.
+    let ws_connect = |path: &str,
+                      origin_hdr: Option<&str>,
+                      bearer_hdr: Option<&str>,
+                      cookie_hdr: Option<&str>| {
+        let addr = h.admin_addr;
+        let url = format!("ws://{addr}{path}");
+        let origin_s = origin_hdr.map(ToString::to_string);
+        let bearer_s = bearer_hdr.map(ToString::to_string);
+        let cookie_s = cookie_hdr.map(ToString::to_string);
+        async move {
+            let mut req = url.into_client_request().unwrap();
+            if let Some(o) = origin_s {
+                req.headers_mut().insert("Origin", o.parse().unwrap());
+            }
+            if let Some(b) = bearer_s {
+                req.headers_mut()
+                    .insert("Authorization", b.parse().unwrap());
+            }
+            if let Some(c) = cookie_s {
+                req.headers_mut().insert("Cookie", c.parse().unwrap());
+            }
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            client_async(req, tcp).await
+        }
+    };
+
+    // WS without ticket and without bearer (even with cookie!) -> 401.
+    let no_cred = ws_connect(
+        "/api/workers/w-shell-a/shell",
+        Some(&origin),
+        None,
+        Some(&cookie_kv),
+    )
+    .await;
+    match no_cred {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
+            assert!(
+                matches!(r.status().as_u16(), 401 | 403),
+                "got {}",
+                r.status()
+            );
+        }
+        other => panic!("expected HTTP rejection, got {other:?}"),
+    }
+
+    // WS with ticket but missing Origin -> 403.
+    let no_origin = ws_connect(&ws_path_1, None, None, None).await;
+    match no_origin {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 403),
+        other => panic!("expected 403, got {other:?}"),
+    }
+
+    // WS with ticket and wrong Origin -> 403.
+    let bad_origin = ws_connect(&ws_path_1, Some("http://evil.example:9999"), None, None).await;
+    match bad_origin {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 403),
+        other => panic!("expected 403, got {other:?}"),
+    }
+
+    // Ticket issued for worker A used on worker B -> 403 AND burns ticket.
+    let wrong_worker_path = format!("/api/workers/w-shell-b/shell?ticket={ticket_1}");
+    let wrong_worker = ws_connect(&wrong_worker_path, Some(&origin), None, None).await;
+    match wrong_worker {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 403),
+        other => panic!("expected 403, got {other:?}"),
+    }
+    // Burned ticket cannot be used on worker A now either.
+    let burned = ws_connect(&ws_path_1, Some(&origin), None, None).await;
+    match burned {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 403),
+        other => panic!("expected 403, got {other:?}"),
+    }
+
+    // Fresh ticket for happy path.
+    let ticket_resp_2 = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-shell-a/shell/ticket",
+        &cookie_hdrs,
+        Some(&json!({ "cols": 80, "rows": 24 }).to_string()),
+    )
+    .await;
+    assert_eq!(ticket_resp_2.status, 200);
+    let ticket_2 = ticket_resp_2.json()["ticket"].as_str().unwrap().to_string();
+    let ws_path_2 = ticket_resp_2.json()["ws_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (mut ws, resp) = ws_connect(&ws_path_2, Some(&origin), None, None)
+        .await
+        .expect("happy-path WS upgrade");
+    assert_eq!(resp.status().as_u16(), 101);
+
+    // Replay of ticket_2 must fail with 403.
+    let replay = ws_connect(&ws_path_2, Some(&origin), None, None).await;
+    match replay {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 403),
+        other => panic!("expected 403 on replay, got {other:?}"),
+    }
+
+    // Receive hello text frame.
+    let hello_frame = ws.next().await.unwrap().unwrap();
+    let Message::Text(hello_txt) = hello_frame else {
+        panic!("expected hello text frame, got {hello_frame:?}");
+    };
+    let hello_json: Value = serde_json::from_str(&hello_txt).unwrap();
+    assert_eq!(hello_json["type"], "hello");
+    assert_eq!(hello_json["worker"], "w-shell-a");
+    assert_eq!(hello_json["sandbox"], "bwrap");
+    let shell_id = hello_json["shell_id"].as_str().unwrap().to_string();
+
+    // Send resize + binary "hi", receive binary "hi" back, fake worker records ack.
+    ws.send(Message::Text(
+        json!({ "type": "resize", "cols": 120, "rows": 45 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Binary(b"hi".to_vec().into()))
+        .await
+        .unwrap();
+
+    let echo = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo, Message::Binary(b"hi".to_vec().into()));
+
+    // Wait briefly for shell_ack to reach fake_worker_a.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while ack_bytes.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ack_bytes.load(Ordering::SeqCst), 2);
+    assert!(resize_events.lock().unwrap().contains(&(120, 45)));
+
+    // Close via control JSON.
+    ws.send(Message::Text(json!({ "type": "close" }).to_string().into()))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !closed_shells.lock().unwrap().contains(&shell_id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Bearer mode WS + token revocation closes the socket within ~6s.
+    let (mut ws_bearer, _) = ws_connect(
+        "/api/workers/w-shell-a/shell?cols=100&rows=40",
+        None,
+        Some(&adm2_bearer),
+        None,
+    )
+    .await
+    .expect("bearer WS upgrade");
+    let bearer_hello = ws_bearer.next().await.unwrap().unwrap();
+    assert!(matches!(bearer_hello, Message::Text(_)));
+
+    let rev = send_http(
+        h.admin_addr,
+        "POST",
+        &format!("/api/tokens/{adm2_id}/revoke"),
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(rev.status, 200);
+
+    let revoked_msg = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match ws_bearer.next().await {
+                Some(Ok(Message::Text(t))) => break Some(t.to_string()),
+                Some(Ok(Message::Close(_))) | None => break None,
+                Some(Ok(_)) => continue,
+                Some(Err(_)) => break None,
+            }
+        }
+    })
+    .await
+    .expect("bearer WS should close within 6s after revocation");
+    if let Some(txt) = revoked_msg {
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(v["type"], "exit");
+        assert_eq!(v["reason"], "credential revoked");
+    }
+
+    // Verify audit records: shell.ticket, shell.open, shell.close with byte counts, and NO tickets leaked!
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?limit=200",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, 200);
+    assert!(
+        !audit.body.contains(&ticket_1) && !audit.body.contains(&ticket_2),
+        "audit leaked shell ticket: {}",
+        audit.body
+    );
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    assert!(recs.iter().any(|r| r["action"] == "shell.ticket"
+        && r["target"] == "w-shell-a"
+        && r["outcome"] == "ok"));
+    assert!(recs.iter().any(|r| {
+        r["action"] == "shell.open"
+            && r["outcome"] == "ok"
+            && r["detail"]["shell_id"] == shell_id
+            && r["detail"]["auth"] == "ticket"
+    }));
+    assert!(recs.iter().any(|r| {
+        r["action"] == "shell.open" && r["outcome"] == "denied" && r["target"] == "w-shell-a"
+    }));
+    assert!(recs.iter().any(|r| {
+        r["action"] == "shell.close"
+            && r["detail"]["shell_id"] == shell_id
+            && r["detail"]["bytes_in"] == 2
+            && r["detail"]["bytes_out"] == 2
+    }));
+
+    fake_worker_a.abort();
+    fake_worker_b.abort();
+    drop(h);
 }

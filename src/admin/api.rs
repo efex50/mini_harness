@@ -1,22 +1,26 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast};
 use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{Role as WsRole, WebSocketConfig};
 
 use crate::admin::agent::{
     AdminAgent, AdminAgentConfig, AdminAgentEvent, AdminAgentStatus, ApproveOutcome,
 };
 use crate::admin::auth::{
     AdminAuth, AdminIdentity, AdminPrincipal, AuthFailure, AuthKind, LoginError, ReauthError,
-    SESSION_COOKIE_NAME, extract_session_cookie,
+    SESSION_COOKIE_NAME, extract_bearer_token, extract_session_cookie,
 };
 use crate::admin::bulk::{BulkExecBody, BulkExecManager, BulkStreamEvent};
 use crate::admin::http::{
@@ -24,8 +28,14 @@ use crate::admin::http::{
     read_http_request, write_sse_headers,
 };
 use crate::admin::rbac::required_level;
+use crate::admin::shell::{
+    DEFAULT_SHELL_COLS, DEFAULT_SHELL_ROWS, MAX_WS_FRAME_BYTES, ShellTicketStore, TicketGrant,
+    TicketIssueError, clamp_shell_dim, clamp_shell_dim_u64, compute_websocket_accept,
+    validate_ws_upgrade_headers,
+};
 use crate::admin::workers::{
     AdminWorkerHub, WorkerCancelBody, WorkerExecBody, WorkerPromptBody, WorkerStreamEvent,
+    map_fleet_error,
 };
 use crate::config::BackendPreset;
 use crate::fleet::AdminCore;
@@ -42,6 +52,8 @@ const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// How often an open SSE stream re-validates the credential behind it.
 const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_HTTP_CONNS: usize = 256;
+const MAX_CONCURRENT_SHELL_WS: usize = 16;
+const SHELL_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct AdminServerConfig {
@@ -113,6 +125,14 @@ struct RunRunbookBody {
     selector: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+struct ShellTicketBody {
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
 #[derive(Deserialize)]
 struct PatchWorkerBody {
     #[serde(default)]
@@ -171,6 +191,8 @@ struct AdminAppState {
     workers: Arc<AdminWorkerHub>,
     bulk: Arc<BulkExecManager>,
     auth: AdminAuth,
+    shell_tickets: ShellTicketStore,
+    shell_limit: Arc<Semaphore>,
     tls_enabled: bool,
     scheme: &'static str,
     fleet_addr: String,
@@ -252,6 +274,8 @@ pub async fn serve_admin_with_listener(
         workers,
         bulk,
         auth,
+        shell_tickets: ShellTicketStore::new(),
+        shell_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_WS)),
         tls_enabled,
         scheme,
         fleet_addr,
@@ -321,6 +345,12 @@ pub async fn serve_admin_with_listener(
                 handle_bulk_sse(&app_clone, &req, peer, bulk_id, &mut writer_half).await;
                 return;
             }
+            if req.method == "GET"
+                && let Some(worker_id) = strip_segment(&req.path, "/api/workers/", "/shell")
+            {
+                handle_worker_shell(&app_clone, &req, peer, worker_id, reader, writer_half).await;
+                return;
+            }
 
             let resp = dispatch_request(&app_clone, &req, peer).await;
             let _ = resp.write_to(&mut writer_half).await;
@@ -338,7 +368,8 @@ async fn dispatch_request(
 
     // Public endpoints.
     if method == "GET" && path == "/" {
-        return serve_admin_html();
+        let host = req.header("host").unwrap_or("").trim();
+        return serve_admin_html(host);
     }
     if method == "GET" && path == "/api/session" {
         let (principal, csrf) = app.auth.session_status(req, peer);
@@ -421,7 +452,7 @@ async fn dispatch_request(
         return resp;
     }
 
-    let resp = dispatch_authenticated(app, req, &identity, &actor).await;
+    let resp = dispatch_authenticated(app, req, peer, &identity, &actor).await;
     if method != "GET" {
         audit_admin_request(app, req, actor, &resp);
     }
@@ -550,6 +581,9 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["enroll"] if method == "POST" => ("token.enroll".to_string(), None),
         ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
+        ["workers", id, "shell", "ticket"] if method == "POST" => {
+            ("shell.ticket".to_string(), Some((*id).to_string()))
+        }
         [
             "workers",
             id,
@@ -924,6 +958,7 @@ async fn handle_task_rerun(
 async fn dispatch_authenticated(
     app: &AdminAppState,
     req: &HttpRequest,
+    peer: SocketAddr,
     identity: &AdminIdentity,
     actor: &AuditActor,
 ) -> HttpResponse {
@@ -1026,6 +1061,12 @@ async fn dispatch_authenticated(
                 Ok(()) => HttpResponse::json(200, &json!({ "rejected": true })),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/shell/ticket") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/shell/ticket") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            handle_shell_ticket(app, req, peer, id, identity)
         }
         ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/prompt") => {
             let Some(id) = strip_segment(p, "/api/workers/", "/prompt") else {
@@ -1511,16 +1552,566 @@ fn map_runbook_err(err: RunbookError) -> HttpResponse {
     }
 }
 
-fn serve_admin_html() -> HttpResponse {
+fn serve_admin_html(host: &str) -> HttpResponse {
     let nonce = match random_hex_secure(16) {
         Ok(n) => n,
         Err(err) => return HttpResponse::error_json(500, &format!("nonce error: {err:#}")),
     };
     let html = ADMIN_HTML.replace("__CSP_NONCE__", &nonce);
     let csp = format!(
-        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' data:; connect-src 'self' ws://{host} wss://{host}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     HttpResponse::html(200, html).header("Content-Security-Policy", csp)
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    for pair in query.unwrap_or("").split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn handle_shell_ticket(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    worker_id: &str,
+    identity: &AdminIdentity,
+) -> HttpResponse {
+    if let Err(err) = validate_worker_id(worker_id) {
+        return HttpResponse::error_json(400, &format!("invalid worker id: {err}"));
+    }
+    let body: ShellTicketBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+        ShellTicketBody::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+        }
+    };
+    let cols = clamp_shell_dim(body.cols.unwrap_or(DEFAULT_SHELL_COLS));
+    let rows = clamp_shell_dim(body.rows.unwrap_or(DEFAULT_SHELL_ROWS));
+
+    let Some(worker) = app.core.fleet.worker(worker_id) else {
+        return HttpResponse::error_json(404, &format!("worker `{worker_id}` is not connected"));
+    };
+    if !worker.info.caps.shell_pty {
+        return HttpResponse::error_json(
+            409,
+            "worker does not allow remote shells (--allow-remote-shell)",
+        );
+    }
+
+    let session_sid = match &identity.kind {
+        AuthKind::Cookie { sid, .. } => Some(sid.clone()),
+        AuthKind::Bearer => None,
+    };
+    match app.shell_tickets.issue(
+        worker_id,
+        &identity.principal,
+        session_sid,
+        peer.ip(),
+        cols,
+        rows,
+    ) {
+        Ok(ticket) => {
+            let ws_path = format!("/api/workers/{worker_id}/shell?ticket={ticket}");
+            HttpResponse::json(
+                200,
+                &json!({
+                    "ticket": ticket,
+                    "expires_in": app.shell_tickets.ttl_secs(),
+                    "ws_path": ws_path,
+                }),
+            )
+        }
+        Err(TicketIssueError::CapacityReached) => {
+            HttpResponse::error_json(429, "too many outstanding shell tickets; try again shortly")
+        }
+        Err(TicketIssueError::RandomFailed(msg)) => {
+            HttpResponse::error_json(500, &format!("ticket generation failed: {msg}"))
+        }
+    }
+}
+
+enum ShellAuthContext {
+    Bearer(AdminIdentity),
+    Ticket(TicketGrant),
+}
+
+fn shell_auth_still_valid(auth: &AdminAuth, ctx: &ShellAuthContext) -> bool {
+    match ctx {
+        ShellAuthContext::Bearer(ident) => auth.identity_still_valid(ident),
+        ShellAuthContext::Ticket(grant) => match &grant.session_sid {
+            Some(sid) => auth.session_principal(sid).is_some_and(|p| {
+                p.token_id == grant.principal_token_id && p.level >= AdminLevel::Admin
+            }),
+            None => {
+                auth.is_token_id_active(&grant.principal_token_id)
+                    && grant.principal_level >= AdminLevel::Admin
+            }
+        },
+    }
+}
+
+async fn reject_shell_open<W: AsyncWrite + Unpin>(
+    app: &AdminAppState,
+    writer: &mut W,
+    worker_id: &str,
+    actor: AuditActor,
+    status: u16,
+    reason: &str,
+    is_denial: bool,
+) {
+    let detail = json!({ "reason": reason, "status": status });
+    if is_denial {
+        app.core.audit.denied(
+            "shell.open",
+            actor,
+            Some(worker_id.to_string()),
+            detail,
+            reason.to_string(),
+        );
+    } else {
+        app.core.audit.error(
+            "shell.open",
+            actor,
+            Some(worker_id.to_string()),
+            detail,
+            reason.to_string(),
+        );
+    }
+    let _ = HttpResponse::error_json(status, reason)
+        .write_to(writer)
+        .await;
+}
+
+async fn handle_worker_shell<R, W>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    worker_id: &str,
+    reader: BufReader<R>,
+    mut writer: W,
+) where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    if let Err(err) = validate_worker_id(worker_id) {
+        let _ = HttpResponse::error_json(400, &format!("invalid worker id: {err}"))
+            .write_to(&mut writer)
+            .await;
+        return;
+    }
+
+    let ws_key = match validate_ws_upgrade_headers(req) {
+        Ok(k) => k,
+        Err(msg) => {
+            let _ = HttpResponse::error_json(400, msg)
+                .write_to(&mut writer)
+                .await;
+            return;
+        }
+    };
+
+    let (auth_ctx, actor, cols, rows, auth_mode) = if extract_bearer_token(req).is_some() {
+        let identity = match app.auth.authenticate_request(req, app.scheme, peer) {
+            Ok(i) => i,
+            Err(AuthFailure::Unauthorized(m)) => {
+                reject_shell_open(
+                    app,
+                    &mut writer,
+                    worker_id,
+                    AuditActor::new("admin_bearer").peer(peer),
+                    401,
+                    m,
+                    true,
+                )
+                .await;
+                return;
+            }
+            Err(AuthFailure::Forbidden(m)) => {
+                reject_shell_open(
+                    app,
+                    &mut writer,
+                    worker_id,
+                    AuditActor::new("admin_bearer").peer(peer),
+                    403,
+                    m,
+                    true,
+                )
+                .await;
+                return;
+            }
+            Err(AuthFailure::RateLimited) => {
+                reject_shell_open(
+                    app,
+                    &mut writer,
+                    worker_id,
+                    AuditActor::new("admin_bearer").peer(peer),
+                    429,
+                    "too many attempts",
+                    true,
+                )
+                .await;
+                return;
+            }
+        };
+        let actor = admin_actor(&identity, peer);
+        if identity.principal.level < AdminLevel::Admin {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                actor,
+                403,
+                "insufficient role: requires admin",
+                true,
+            )
+            .await;
+            return;
+        }
+        let cols = query_param(req.query.as_deref(), "cols")
+            .and_then(|v| v.parse::<u16>().ok())
+            .map(clamp_shell_dim)
+            .unwrap_or(DEFAULT_SHELL_COLS);
+        let rows = query_param(req.query.as_deref(), "rows")
+            .and_then(|v| v.parse::<u16>().ok())
+            .map(clamp_shell_dim)
+            .unwrap_or(DEFAULT_SHELL_ROWS);
+        (
+            ShellAuthContext::Bearer(identity),
+            actor,
+            cols,
+            rows,
+            "bearer",
+        )
+    } else {
+        let anon_actor = AuditActor::new("admin_web").peer(peer);
+        let Some(ticket) = query_param(req.query.as_deref(), "ticket").filter(|t| !t.is_empty())
+        else {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                401,
+                "authentication required: missing shell ticket",
+                true,
+            )
+            .await;
+            return;
+        };
+
+        let host = req.header("host").unwrap_or("");
+        let Some(origin) = req.header("origin") else {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                403,
+                "missing Origin header",
+                true,
+            )
+            .await;
+            return;
+        };
+        if !app.auth.check_origin(Some(origin), app.scheme, host) {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                403,
+                "invalid Origin header",
+                true,
+            )
+            .await;
+            return;
+        }
+
+        let Some(grant) = app.shell_tickets.redeem(&ticket, worker_id) else {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                403,
+                "invalid or expired shell ticket",
+                true,
+            )
+            .await;
+            return;
+        };
+
+        let principal = AdminPrincipal {
+            level: grant.principal_level,
+            token_id: grant.principal_token_id.clone(),
+            token_name: grant.principal_token_name.clone(),
+        };
+        let role = if grant.session_sid.is_some() {
+            "admin_web"
+        } else {
+            "admin_bearer"
+        };
+        let actor = principal_actor(role, &principal, peer);
+        let ctx = ShellAuthContext::Ticket(grant.clone());
+        if !shell_auth_still_valid(&app.auth, &ctx) {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                actor,
+                403,
+                "credential expired or revoked",
+                true,
+            )
+            .await;
+            return;
+        }
+        let cols = grant.cols;
+        let rows = grant.rows;
+        (ctx, actor, cols, rows, "ticket")
+    };
+
+    let Ok(_shell_permit) = app.shell_limit.clone().try_acquire_owned() else {
+        reject_shell_open(
+            app,
+            &mut writer,
+            worker_id,
+            actor,
+            503,
+            "maximum concurrent admin shells reached",
+            false,
+        )
+        .await;
+        return;
+    };
+
+    let Some(worker) = app.core.fleet.worker(worker_id) else {
+        reject_shell_open(
+            app,
+            &mut writer,
+            worker_id,
+            actor,
+            404,
+            &format!("worker `{worker_id}` is not connected"),
+            false,
+        )
+        .await;
+        return;
+    };
+
+    let mut shell = match app.core.fleet.open_shell(&worker, cols, rows).await {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            let status = map_fleet_error(code);
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                actor,
+                status,
+                &msg,
+                status == 403,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let accept = compute_websocket_accept(&ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if writer.write_all(handshake.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+        app.core.fleet.close_shell(&shell.shell_id).await;
+        return;
+    }
+
+    app.core.audit.ok(
+        "shell.open",
+        actor.clone(),
+        Some(worker_id.to_string()),
+        json!({
+            "worker": worker_id,
+            "shell_id": shell.shell_id,
+            "sandbox": shell.sandbox,
+            "auth": auth_mode,
+        }),
+    );
+
+    let io = tokio::io::join(reader, writer);
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_WS_FRAME_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+    let mut ws = WebSocketStream::from_raw_socket(io, WsRole::Server, Some(ws_cfg)).await;
+
+    let started_at = Instant::now();
+    let mut bytes_in: u64 = 0;
+    let mut bytes_out: u64 = 0;
+
+    let hello_msg = json!({
+        "type": "hello",
+        "shell_id": shell.shell_id,
+        "sandbox": shell.sandbox,
+        "worker": shell.worker_id,
+    })
+    .to_string();
+    if ws.send(Message::Text(hello_msg.into())).await.is_err() {
+        app.core.fleet.close_shell(&shell.shell_id).await;
+        app.core.audit.ok(
+            "shell.close",
+            actor,
+            Some(worker_id.to_string()),
+            json!({
+                "worker": worker_id,
+                "shell_id": shell.shell_id,
+                "duration_ms": started_at.elapsed().as_millis() as u64,
+                "bytes_in": bytes_in,
+                "bytes_out": bytes_out,
+                "reason": "hello_send_failed",
+            }),
+        );
+        return;
+    }
+
+    let mut auth_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + SHELL_REVALIDATE_INTERVAL,
+        SHELL_REVALIDATE_INTERVAL,
+    );
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut fleet_rx = app.core.subscribe_events();
+
+    let close_reason: String = loop {
+        tokio::select! {
+            ev = shell.events.recv() => {
+                match ev {
+                    Some(crate::fleet::server::ShellEvent::Output(data)) => {
+                        let len = data.len() as u64;
+                        if ws.send(Message::Binary(data.into())).await.is_err() {
+                            app.core.fleet.close_shell(&shell.shell_id).await;
+                            break "socket_error".to_string();
+                        }
+                        bytes_out = bytes_out.saturating_add(len);
+                        let _ = app.core.fleet.shell_ack(&shell.shell_id, len).await;
+                    }
+                    Some(crate::fleet::server::ShellEvent::Exit { code, reason }) => {
+                        let exit_msg = json!({
+                            "type": "exit",
+                            "code": code,
+                            "reason": reason,
+                        })
+                        .to_string();
+                        let _ = ws.send(Message::Text(exit_msg.into())).await;
+                        let _ = ws.close(None).await;
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break reason;
+                    }
+                    None => {
+                        let _ = ws.close(None).await;
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break "worker_disconnected".to_string();
+                    }
+                }
+            }
+            ws_msg = ws.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        bytes_in = bytes_in.saturating_add(data.len() as u64);
+                        let _ = app.core.fleet.shell_input(&shell.shell_id, &data).await;
+                    }
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            match val.get("type").and_then(Value::as_str) {
+                                Some("resize") => {
+                                    if let (Some(c), Some(r)) = (
+                                        val.get("cols").and_then(Value::as_u64),
+                                        val.get("rows").and_then(Value::as_u64),
+                                    ) {
+                                        let cols = clamp_shell_dim_u64(c);
+                                        let rows = clamp_shell_dim_u64(r);
+                                        let _ = app.core.fleet.shell_resize(&shell.shell_id, cols, rows).await;
+                                    }
+                                }
+                                Some("close") => {
+                                    app.core.fleet.close_shell(&shell.shell_id).await;
+                                    let _ = ws.close(None).await;
+                                    break "client_close".to_string();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break "client_close".to_string();
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                    Some(Err(_)) => {
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break "socket_error".to_string();
+                    }
+                    None => {
+                        app.core.fleet.close_shell(&shell.shell_id).await;
+                        break "client_eof".to_string();
+                    }
+                }
+            }
+            fleet_ev = fleet_rx.recv() => {
+                let should_check = matches!(
+                    fleet_ev,
+                    Ok(ConnEvent::TokenChanged { .. })
+                        | Err(broadcast::error::RecvError::Lagged(_))
+                );
+                if should_check && !shell_auth_still_valid(&app.auth, &auth_ctx) {
+                    let exit_msg = json!({
+                        "type": "exit",
+                        "reason": "credential revoked",
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(exit_msg.into())).await;
+                    let _ = ws.close(None).await;
+                    app.core.fleet.close_shell(&shell.shell_id).await;
+                    break "credential revoked".to_string();
+                }
+            }
+            _ = auth_tick.tick() => {
+                if !shell_auth_still_valid(&app.auth, &auth_ctx) {
+                    let exit_msg = json!({
+                        "type": "exit",
+                        "reason": "credential revoked",
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(exit_msg.into())).await;
+                    let _ = ws.close(None).await;
+                    app.core.fleet.close_shell(&shell.shell_id).await;
+                    break "credential revoked".to_string();
+                }
+            }
+        }
+    };
+
+    app.core.audit.ok(
+        "shell.close",
+        actor,
+        Some(worker_id.to_string()),
+        json!({
+            "worker": worker_id,
+            "shell_id": shell.shell_id,
+            "duration_ms": started_at.elapsed().as_millis() as u64,
+            "bytes_in": bytes_in,
+            "bytes_out": bytes_out,
+            "reason": close_reason,
+        }),
+    );
 }
 
 fn handle_login(app: &AdminAppState, req: &HttpRequest, peer: SocketAddr) -> HttpResponse {
@@ -2256,6 +2847,10 @@ mod audit_helper_tests {
             ("worker.approve".to_string(), Some("w1".to_string()))
         );
         assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/shell/ticket"),
+            ("shell.ticket".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
             admin_audit_action("POST", "/api/workers/w1/reject"),
             ("worker.reject".to_string(), Some("w1".to_string()))
         );
@@ -2354,6 +2949,46 @@ mod audit_helper_tests {
         assert!(
             recs[0].detail.get("secret").is_none() && recs[0].detail.get("command").is_none(),
             "detail should not contain secret or command: {}",
+            recs[0].detail
+        );
+    }
+
+    #[test]
+    fn audit_admin_request_for_shell_ticket_never_logs_ticket_or_ws_path() {
+        let audit = crate::fleet::audit::AuditLog::memory();
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            raw_target: "/api/workers/w1/shell/ticket".to_string(),
+            path: "/api/workers/w1/shell/ticket".to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({ "cols": 100, "rows": 30 })).unwrap(),
+        };
+        let secret_ticket = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef";
+        let resp = HttpResponse::json(
+            200,
+            &json!({
+                "ticket": secret_ticket,
+                "expires_in": 30,
+                "ws_path": format!("/api/workers/w1/shell?ticket={secret_ticket}"),
+            }),
+        );
+        let actor = AuditActor::new("admin_web");
+        record_admin_audit(&audit, &req, actor, &resp);
+
+        let recs = audit.recent(&AuditQuery::default());
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].action, "shell.ticket");
+        assert_eq!(recs[0].target.as_deref(), Some("w1"));
+        let serialized = serde_json::to_string(&recs[0]).unwrap();
+        assert!(
+            !serialized.contains(secret_ticket),
+            "audit record leaked shell ticket: {serialized}"
+        );
+        assert!(
+            recs[0].detail.get("ticket").is_none() && recs[0].detail.get("ws_path").is_none(),
+            "detail should not contain ticket or ws_path: {}",
             recs[0].detail
         );
     }

@@ -802,6 +802,7 @@ fn build_inventory_view(
         draining: false,
         control: false,
         prompt: false,
+        shell_pty: false,
         permission: None,
         cwd: None,
         token_name: None,
@@ -826,6 +827,7 @@ fn build_inventory_view(
         view.draining = w.is_draining();
         view.control = w.info.caps.control;
         view.prompt = w.info.caps.prompt;
+        view.shell_pty = w.info.caps.shell_pty;
         view.permission = Some(w.info.permission.clone());
         view.cwd = Some(w.info.cwd.clone());
         view.token_name = Some(w.token_name.clone());

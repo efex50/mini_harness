@@ -20,7 +20,7 @@ tui = [
     "dep:futures-util",
 ]
 server = ["dep:rcgen", "dep:futures-util"]
-admin-web = ["server"]
+admin-web = ["server", "dep:tokio-tungstenite"]
 
 [dependencies]
 anyhow = "1"
@@ -46,6 +46,7 @@ tokio = { version = "1", features = [
     "time",
 ] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-tungstenite = { version = "0.26", optional = true, default-features = false }
 unicode-segmentation = { version = "1", optional = true }
 unicode-width = { version = "0.2", optional = true }
 webpki-roots = "0.26"
@@ -55,6 +56,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 
 [[test]]
 name = "admin_agent"

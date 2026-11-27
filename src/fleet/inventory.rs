@@ -477,6 +477,8 @@ pub struct WorkerInventoryView {
     /// Worker advertises (and has opted in to) remote lifecycle control.
     pub control: bool,
     pub prompt: bool,
+    #[serde(default)]
+    pub shell_pty: bool,
     pub permission: Option<String>,
     pub cwd: Option<String>,
     pub token_name: Option<String>,

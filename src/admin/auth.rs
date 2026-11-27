@@ -455,14 +455,22 @@ impl AdminAuth {
     pub fn identity_still_valid(&self, identity: &AdminIdentity) -> bool {
         match &identity.kind {
             AuthKind::Cookie { sid, .. } => self.touch_session(sid).is_some(),
-            AuthKind::Bearer => {
-                identity.principal.token_id == CLI_ADMIN_TOKEN_ID
-                    || self
-                        .tokens
-                        .as_ref()
-                        .is_some_and(|t| t.is_token_active(&identity.principal.token_id))
-            }
+            AuthKind::Bearer => self.is_token_id_active(&identity.principal.token_id),
         }
+    }
+
+    /// Returns the active principal for cookie session `sid`, refreshing `last_seen`.
+    pub fn session_principal(&self, sid: &str) -> Option<AdminPrincipal> {
+        self.touch_session(sid).map(|(_, principal)| principal)
+    }
+
+    /// Returns `true` if `token_id` is the CLI `--admin-token` or an active managed admin token.
+    pub fn is_token_id_active(&self, token_id: &str) -> bool {
+        token_id == CLI_ADMIN_TOKEN_ID
+            || self
+                .tokens
+                .as_ref()
+                .is_some_and(|t| t.is_token_active(token_id))
     }
 
     fn touch_session(&self, sid: &str) -> Option<(String, AdminPrincipal)> {
@@ -501,7 +509,7 @@ pub fn extract_session_cookie(req: &HttpRequest) -> Option<&str> {
     None
 }
 
-fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
+pub fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
     let auth = req.header("authorization")?.trim();
     let (scheme, token) = auth.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("bearer") {
