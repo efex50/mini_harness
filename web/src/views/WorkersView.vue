@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import EnrollWorkerModal from '@/components/EnrollWorkerModal.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import WorkerConsoleDrawer from '@/components/WorkerConsoleDrawer.vue';
+import WorkerShellDrawer from '@/components/WorkerShellDrawer.vue';
 import { formatDuration, formatRelativeTime, formatTimestamp } from '@/lib/format';
 import { evaluateWorkerHealth, type EvaluatedWorkerHealth } from '@/lib/workerHealth';
 import { useFleetStore } from '@/stores/fleet';
@@ -25,6 +26,7 @@ const editExtra = ref('');
 const editRemoved = ref('');
 const editNotes = ref('');
 const enrollModalOpen = ref(false);
+const shellWorkerId = ref<string | null>(null);
 
 onMounted(() => {
   void fleet.refreshWorkers();
@@ -36,6 +38,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (ticker !== null) window.clearInterval(ticker);
   consoleStore.close();
+  closeShell();
 });
 
 const activeConsoleWorker = computed(() =>
@@ -44,9 +47,25 @@ const activeConsoleWorker = computed(() =>
     : null
 );
 
+const activeShellWorker = computed(() =>
+  shellWorkerId.value
+    ? fleet.workers.find((w) => w.id === shellWorkerId.value) ?? null
+    : null
+);
+
 function openConsole(w: WorkerInventoryView): void {
   if (!w.online || !session.canOperate) return;
   consoleStore.open(w.id);
+}
+
+function openShell(w: WorkerInventoryView): void {
+  if (!w.online || w.shell_pty !== true || !session.isAdmin) return;
+  consoleStore.close();
+  shellWorkerId.value = w.id;
+}
+
+function closeShell(): void {
+  shellWorkerId.value = null;
 }
 
 const pendingWorkers = computed(() =>
@@ -451,6 +470,15 @@ async function reject(w: WorkerInventoryView): Promise<void> {
                       Console
                     </button>
                     <button
+                      v-if="w.online && w.shell_pty === true && session.isAdmin"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      :data-testid="`worker-shell-${w.id}`"
+                      @click="openShell(w)"
+                    >
+                      Shell
+                    </button>
+                    <button
                       v-if="session.canOperate"
                       type="button"
                       class="btn btn-secondary btn-xs"
@@ -543,6 +571,14 @@ async function reject(w: WorkerInventoryView): Promise<void> {
       v-if="consoleStore.workerId"
       :worker="activeConsoleWorker"
       @close="consoleStore.close()"
+    />
+
+    <WorkerShellDrawer
+      v-if="shellWorkerId"
+      :key="shellWorkerId"
+      :worker-id="shellWorkerId"
+      :worker="activeShellWorker"
+      @close="closeShell()"
     />
 
     <EnrollWorkerModal

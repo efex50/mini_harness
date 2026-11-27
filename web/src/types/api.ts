@@ -342,6 +342,7 @@ export interface WorkerInventoryView {
   cwd: string | null;
   token_name: string | null;
   allow_outside_workspace?: boolean;
+  shell_pty?: boolean;
   health?: WorkerHealth | null;
   health_level?: WorkerHealthLevel | null;
   health_age_secs?: number | null;
@@ -375,6 +376,34 @@ export interface WorkerApproveResponse {
 export interface WorkerRejectResponse {
   rejected: boolean;
 }
+
+export interface WorkerShellTicketRequest {
+  cols: number;
+  rows: number;
+}
+
+export interface WorkerShellTicketResponse {
+  ticket: string;
+  expires_in: number;
+  ws_path: string;
+}
+
+export type WorkerShellServerMessage =
+  | {
+      type: 'hello';
+      shell_id: string;
+      sandbox: string;
+      worker: string;
+    }
+  | {
+      type: 'exit';
+      code?: number | null;
+      reason?: string | null;
+    }
+  | {
+      type: 'error';
+      error: string;
+    };
 
 export type WorkerExecStreamKind = 'stdout' | 'stderr';
 

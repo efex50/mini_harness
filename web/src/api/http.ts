@@ -21,6 +21,8 @@ import type {
   TasksResponse,
   WorkerApproveResponse,
   WorkerRejectResponse,
+  WorkerShellTicketRequest,
+  WorkerShellTicketResponse,
 } from '@/types/api';
 
 export class ApiError extends Error {
@@ -307,4 +309,14 @@ export async function approveWorker(id: string): Promise<WorkerApproveResponse> 
 
 export async function rejectWorker(id: string): Promise<WorkerRejectResponse> {
   return apiPost<WorkerRejectResponse>(`/api/workers/${encodeURIComponent(id)}/reject`, {});
+}
+
+export async function requestWorkerShellTicket(
+  id: string,
+  payload: WorkerShellTicketRequest
+): Promise<WorkerShellTicketResponse> {
+  return apiPost<WorkerShellTicketResponse>(
+    `/api/workers/${encodeURIComponent(id)}/shell/ticket`,
+    payload
+  );
 }
