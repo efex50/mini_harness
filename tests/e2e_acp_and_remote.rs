@@ -430,8 +430,7 @@ async fn e2e_remote_server_executes_tools_on_client_and_enforces_auth() {
     let custom_cmd = format!("python3 {}", script_path.display());
 
     let iso = IsolatedEnv::new();
-    let (mut server_child, addr) =
-        spawn_test_serve(&custom_cmd, "super-secret-token", &iso).await;
+    let (mut server_child, addr) = spawn_test_serve(&custom_cmd, "super-secret-token", &iso).await;
 
     let client_ws = tempfile::tempdir().unwrap();
     fs::write(
@@ -488,9 +487,9 @@ async fn e2e_remote_server_executes_tools_on_client_and_enforces_auth() {
 
     // Drain events with a deadline so async notification tasks can flush under CPU load
     let events = drain_events_until(&mut rx, Duration::from_secs(10), |evs| {
-        let has_blocked = evs.iter().any(|ev| {
-            matches!(ev, HarnessEvent::BlockedBuiltinTool { title } if title == "Bash")
-        });
+        let has_blocked = evs
+            .iter()
+            .any(|ev| matches!(ev, HarnessEvent::BlockedBuiltinTool { title } if title == "Bash"));
         let tool_count = evs
             .iter()
             .filter(|ev| matches!(ev, HarnessEvent::HarnessToolExecuted { .. }))
@@ -1015,11 +1014,7 @@ async fn e2e_history_persistence_and_resume_native_and_replay() {
     // 2. `mini_harness history` lists the saved session
     let mut c_list = tokio::process::Command::new(&bin);
     iso.apply(&mut c_list);
-    let hist_list = c_list
-        .args(["history"])
-        .output()
-        .await
-        .unwrap();
+    let hist_list = c_list.args(["history"]).output().await.unwrap();
     assert!(hist_list.status.success());
     let hist_stdout = String::from_utf8_lossy(&hist_list.stdout);
     assert!(
