@@ -287,6 +287,7 @@ async function handleTokenAction(
               <td>
                 <span class="badge-subtle">{{ tok.role }}</span>
                 <span v-if="tok.admin_level" class="badge-subtle role-badge">{{ tok.admin_level }}</span>
+                <span v-if="tok.enroll" class="badge-subtle badge-amber role-badge">enrollment</span>
                 <div class="cell-sub">{{ tok.source }}</div>
               </td>
               <td>
@@ -301,12 +302,18 @@ async function handleTokenAction(
                 </span>
               </td>
               <td>
+                <div v-if="tok.enroll" class="cell-sub enroll-binding">
+                  <span v-if="tok.bound_worker">
+                    bound to <span class="mono">{{ tok.bound_worker }}</span>
+                  </span>
+                  <span v-else class="text-muted">unused</span>
+                </div>
                 <div v-if="tok.connected_ids.length > 0" class="tag-list">
                   <span v-for="cid in tok.connected_ids" :key="cid" class="tag-chip mono">
                     {{ cid }}
                   </span>
                 </div>
-                <span v-else class="text-muted text-xs">
+                <span v-else-if="!tok.enroll || tok.active_connections > 0" class="text-muted text-xs">
                   {{ tok.active_connections > 0 ? `${tok.active_connections} active` : 'Idle' }}
                 </span>
               </td>

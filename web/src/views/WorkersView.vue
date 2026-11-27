@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import EnrollWorkerModal from '@/components/EnrollWorkerModal.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import WorkerConsoleDrawer from '@/components/WorkerConsoleDrawer.vue';
-import { formatDuration, formatTimestamp } from '@/lib/format';
+import { formatDuration, formatRelativeTime, formatTimestamp } from '@/lib/format';
+import { evaluateWorkerHealth, type EvaluatedWorkerHealth } from '@/lib/workerHealth';
 import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
 import { useWorkerConsoleStore } from '@/stores/workerConsole';
@@ -22,6 +24,7 @@ const editingId = ref<string | null>(null);
 const editExtra = ref('');
 const editRemoved = ref('');
 const editNotes = ref('');
+const enrollModalOpen = ref(false);
 
 onMounted(() => {
   void fleet.refreshWorkers();
@@ -44,6 +47,22 @@ const activeConsoleWorker = computed(() =>
 function openConsole(w: WorkerInventoryView): void {
   if (!w.online || !session.canOperate) return;
   consoleStore.open(w.id);
+}
+
+const pendingWorkers = computed(() =>
+  fleet.workers.filter((w) => w.approved === false)
+);
+
+const healthById = computed(() => {
+  const map = new Map<string, EvaluatedWorkerHealth>();
+  for (const w of fleet.workers) {
+    map.set(w.id, evaluateWorkerHealth(w));
+  }
+  return map;
+});
+
+function healthFor(w: WorkerInventoryView): EvaluatedWorkerHealth {
+  return healthById.value.get(w.id) ?? evaluateWorkerHealth(w);
 }
 
 const counts = computed(() => {
@@ -137,6 +156,19 @@ async function forget(w: WorkerInventoryView): Promise<void> {
   }
   await withBusy(w.id, () => fleet.forgetWorker(w.id));
 }
+
+async function approve(w: WorkerInventoryView): Promise<void> {
+  if (!session.isAdmin) return;
+  await withBusy(w.id, () => fleet.approveWorker(w.id));
+}
+
+async function reject(w: WorkerInventoryView): Promise<void> {
+  if (!session.isAdmin) return;
+  if (!window.confirm(`Reject pending worker ${w.id}? It will be disconnected and removed.`)) {
+    return;
+  }
+  await withBusy(w.id, () => fleet.rejectWorker(w.id));
+}
 </script>
 
 <template>
@@ -159,6 +191,15 @@ async function forget(w: WorkerInventoryView): Promise<void> {
       </div>
       <div class="page-actions">
         <button
+          v-if="session.isAdmin"
+          type="button"
+          class="btn btn-primary btn-sm"
+          data-testid="add-worker-btn"
+          @click="enrollModalOpen = true"
+        >
+          Add worker
+        </button>
+        <button
           type="button"
           class="btn btn-secondary btn-sm"
           :disabled="fleet.loading"
@@ -168,6 +209,63 @@ async function forget(w: WorkerInventoryView): Promise<void> {
         </button>
       </div>
     </header>
+
+    <section
+      v-if="pendingWorkers.length > 0"
+      class="card pending-approval-card"
+      data-testid="pending-approval-section"
+    >
+      <div class="card-head">
+        <div class="pending-head-title">
+          <h2 class="card-title">Pending approval</h2>
+          <span class="badge-amber">{{ pendingWorkers.length }}</span>
+        </div>
+        <span class="text-xs text-muted">Enrolled workers awaiting administrator approval.</span>
+      </div>
+      <div class="pending-list">
+        <div
+          v-for="pw in pendingWorkers"
+          :key="pw.id"
+          class="pending-row"
+          :data-testid="`pending-worker-${pw.id}`"
+        >
+          <div class="pending-info">
+            <div class="pending-id-line">
+              <strong class="mono">{{ pw.id }}</strong>
+              <span class="badge-subtle badge-amber">pending approval</span>
+              <span v-if="pw.hostname" class="text-xs text-muted">{{ pw.hostname }}</span>
+            </div>
+            <div class="text-xs text-muted">
+              <span v-if="pw.os || pw.arch">{{ [pw.os, pw.arch].filter(Boolean).join('/') }} · </span>
+              <span v-if="pw.last_peer" class="mono">{{ pw.last_peer }} · </span>
+              <span>pending {{ formatRelativeTime(pw.pending_since ?? pw.first_seen) }}</span>
+            </div>
+            <div v-if="pw.tags.length > 0" class="tag-list pending-tags">
+              <span v-for="tag in pw.tags" :key="tag" class="tag-chip">{{ tag }}</span>
+            </div>
+          </div>
+          <div v-if="session.isAdmin" class="action-row">
+            <button
+              type="button"
+              class="btn btn-emerald btn-xs"
+              :disabled="busyIds.has(pw.id)"
+              @click="approve(pw)"
+            >
+              Approve
+            </button>
+            <button
+              type="button"
+              class="btn btn-rose btn-xs"
+              :disabled="busyIds.has(pw.id)"
+              @click="reject(pw)"
+            >
+              Reject
+            </button>
+          </div>
+          <span v-else class="text-xs text-muted">Admin only</span>
+        </div>
+      </div>
+    </section>
 
     <div class="toolbar-row">
       <div class="filter-tabs" role="tablist" aria-label="Filter workers by status">
@@ -220,6 +318,7 @@ async function forget(w: WorkerInventoryView): Promise<void> {
             <tr>
               <th>Worker</th>
               <th>Status</th>
+              <th>Health</th>
               <th>Version</th>
               <th>Tags</th>
               <th>Notes</th>
@@ -237,6 +336,9 @@ async function forget(w: WorkerInventoryView): Promise<void> {
                 </td>
                 <td>
                   <StatusPill :status="w.status" />
+                  <div v-if="w.approved === false" class="cell-sub">
+                    <span class="badge-subtle badge-amber">pending approval</span>
+                  </div>
                   <div v-if="w.draining" class="cell-sub">
                     <span class="badge-subtle badge-amber">draining</span>
                   </div>
@@ -250,6 +352,44 @@ async function forget(w: WorkerInventoryView): Promise<void> {
                   <div v-else class="cell-sub mono">
                     {{ w.rtt_ms !== null ? `${w.rtt_ms}ms` : '—' }} · tasks {{ w.active_tasks }}
                   </div>
+                </td>
+                <td class="health-cell">
+                  <template v-if="healthFor(w).level">
+                    <div class="health-head">
+                      <span
+                        class="health-badge"
+                        :class="`health-${healthFor(w).level}`"
+                        :title="healthFor(w).tooltip"
+                        :data-testid="`worker-health-${w.id}`"
+                      >{{ healthFor(w).level }}</span>
+                      <span v-if="healthFor(w).loadLabel" class="mono text-xs" title="Load (1m) / CPUs">
+                        {{ healthFor(w).loadLabel }}
+                      </span>
+                    </div>
+                    <div
+                      v-if="healthFor(w).memUsedPct !== null"
+                      class="health-mem-row"
+                      :title="healthFor(w).memDetail ?? undefined"
+                    >
+                      <div class="health-bar-track">
+                        <div
+                          class="health-bar-fill"
+                          :class="`health-fill-${healthFor(w).level}`"
+                          :style="{ width: `${healthFor(w).memUsedPct}%` }"
+                        ></div>
+                      </div>
+                      <span class="mono text-xs text-muted">{{ healthFor(w).memUsedPct }}%</span>
+                    </div>
+                    <div
+                      v-if="healthFor(w).diskFreeLabel || healthFor(w).uptimeLabel"
+                      class="cell-sub mono health-meta"
+                    >
+                      <span v-if="healthFor(w).diskFreeLabel" title="Disk free">{{ healthFor(w).diskFreeLabel }}</span>
+                      <span v-if="healthFor(w).diskFreeLabel && healthFor(w).uptimeLabel"> · </span>
+                      <span v-if="healthFor(w).uptimeLabel" title="Uptime">up {{ healthFor(w).uptimeLabel }}</span>
+                    </div>
+                  </template>
+                  <span v-else class="text-muted text-xs">—</span>
                 </td>
                 <td>
                   <div class="mono text-sm">{{ w.version || '—' }}</div>
@@ -287,6 +427,20 @@ async function forget(w: WorkerInventoryView): Promise<void> {
                 </td>
                 <td class="col-actions">
                   <div class="action-stack">
+                    <template v-if="w.approved === false && session.isAdmin">
+                      <button
+                        type="button"
+                        class="btn btn-emerald btn-xs"
+                        :disabled="busyIds.has(w.id)"
+                        @click="approve(w)"
+                      >Approve</button>
+                      <button
+                        type="button"
+                        class="btn btn-rose btn-xs"
+                        :disabled="busyIds.has(w.id)"
+                        @click="reject(w)"
+                      >Reject</button>
+                    </template>
                     <button
                       v-if="w.online && session.canOperate"
                       type="button"
@@ -352,7 +506,7 @@ async function forget(w: WorkerInventoryView): Promise<void> {
                 </td>
               </tr>
               <tr v-if="editingId === w.id" class="edit-row">
-                <td colspan="7">
+                <td colspan="8">
                   <form class="worker-edit-form" @submit.prevent="saveEdit(w)">
                     <div v-if="session.isAdmin" class="field-group">
                       <label class="field-label" :for="`extra-${w.id}`">Extra tags</label>
@@ -389,6 +543,11 @@ async function forget(w: WorkerInventoryView): Promise<void> {
       v-if="consoleStore.workerId"
       :worker="activeConsoleWorker"
       @close="consoleStore.close()"
+    />
+
+    <EnrollWorkerModal
+      v-if="enrollModalOpen"
+      @close="enrollModalOpen = false"
     />
   </div>
 </template>

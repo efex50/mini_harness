@@ -13,6 +13,7 @@ export const useSessionStore = defineStore('session', () => {
   const loginError = ref('');
   const level = ref<AdminLevel | null>(null);
   const tokenName = ref('');
+  const stepUpExpiresAtMs = ref(0);
 
   /** Whether the signed-in credential is at least `min`. */
   function atLeast(min: AdminLevel): boolean {
@@ -21,11 +22,25 @@ export const useSessionStore = defineStore('session', () => {
   const canOperate = computed(() => atLeast('operator'));
   const isAdmin = computed(() => atLeast('admin'));
 
+  function setStepUpRemainingSecs(secs: number | null | undefined): void {
+    if (typeof secs === 'number' && secs > 0) {
+      stepUpExpiresAtMs.value = Date.now() + secs * 1000;
+    } else {
+      stepUpExpiresAtMs.value = 0;
+    }
+  }
+
+  function stepUpRemainingSecs(nowMs = Date.now()): number {
+    if (stepUpExpiresAtMs.value <= nowMs) return 0;
+    return Math.ceil((stepUpExpiresAtMs.value - nowMs) / 1000);
+  }
+
   function markUnauthenticated(): void {
     authenticated.value = false;
     csrf.value = '';
     level.value = null;
     tokenName.value = '';
+    stepUpExpiresAtMs.value = 0;
     setCsrfToken('');
   }
 
@@ -41,6 +56,7 @@ export const useSessionStore = defineStore('session', () => {
       level.value = res.level ?? null;
       tokenName.value = res.token_name ?? '';
       csrf.value = res.csrf ?? '';
+      setStepUpRemainingSecs(res.step_up_remaining_secs);
       setCsrfToken(csrf.value);
       return authenticated.value;
     } catch {
@@ -59,6 +75,7 @@ export const useSessionStore = defineStore('session', () => {
       authenticated.value = Boolean(res.ok);
       level.value = res.level ?? null;
       csrf.value = res.csrf ?? '';
+      setStepUpRemainingSecs(res.step_up_remaining_secs);
       setCsrfToken(csrf.value);
       return authenticated.value;
     } catch (err) {
@@ -92,6 +109,9 @@ export const useSessionStore = defineStore('session', () => {
     loginError,
     level,
     tokenName,
+    stepUpExpiresAtMs,
+    setStepUpRemainingSecs,
+    stepUpRemainingSecs,
     atLeast,
     canOperate,
     isAdmin,

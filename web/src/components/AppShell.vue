@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { useAgentStore } from '@/stores/agent';
 import { useBulkExecStore } from '@/stores/bulkExec';
@@ -13,6 +13,24 @@ const agent = useAgentStore();
 const bulkExec = useBulkExecStore();
 
 const mobileMenuOpen = ref(false);
+const nowMs = ref(Date.now());
+let verifiedTimer: number | null = null;
+
+onMounted(() => {
+  verifiedTimer = window.setInterval(() => {
+    nowMs.value = Date.now();
+  }, 15_000);
+});
+
+onBeforeUnmount(() => {
+  if (verifiedTimer !== null) window.clearInterval(verifiedTimer);
+});
+
+const verifiedLabel = computed(() => {
+  const secs = session.stepUpRemainingSecs(nowMs.value);
+  if (secs <= 0) return '';
+  return `${Math.max(1, Math.ceil(secs / 60))}m`;
+});
 
 const totalTokens = computed(
   () => fleet.overview.tokens_active + fleet.overview.tokens_frozen
@@ -47,6 +65,12 @@ async function handleLogout(): Promise<void> {
               :title="session.tokenName ? `Signed in as ${session.tokenName}` : 'Admin level'"
               data-testid="admin-level"
             >{{ session.level }}</span>
+            <span
+              v-if="verifiedLabel"
+              class="badge-subtle verified-badge"
+              title="Step-up verification active"
+              data-testid="step-up-verified"
+            >verified {{ verifiedLabel }}</span>
           </span>
         </div>
         <button
@@ -236,6 +260,7 @@ async function handleLogout(): Promise<void> {
         </button>
         <span class="mobile-page-title">{{ route.meta.title ?? 'mini-harness' }}</span>
         <span v-if="session.level" class="badge-subtle role-badge">{{ session.level }}</span>
+        <span v-if="verifiedLabel" class="badge-subtle verified-badge">verified {{ verifiedLabel }}</span>
         <span v-if="agent.busy" class="pulse-dot" title="Agent running"></span>
       </header>
 

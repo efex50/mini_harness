@@ -75,7 +75,14 @@ export function formatJson(value: unknown): string {
 }
 
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  const safe = Math.max(0, bytes);
+  if (safe < 1024) return `${safe} B`;
+  const kib = safe / 1024;
+  if (kib < 1024) return `${kib.toFixed(1)} KiB`;
+  const mib = kib / 1024;
+  if (mib < 1024) return `${mib.toFixed(1)} MiB`;
+  const gib = mib / 1024;
+  if (gib < 1024) return `${gib.toFixed(1)} GiB`;
+  const tib = gib / 1024;
+  return `${tib.toFixed(1)} TiB`;
 }

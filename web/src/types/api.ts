@@ -5,12 +5,19 @@ export interface SessionResponse {
   csrf?: string;
   level?: AdminLevel | null;
   token_name?: string | null;
+  step_up_remaining_secs?: number;
 }
 
 export interface LoginResponse {
   ok: boolean;
   csrf: string;
   level?: AdminLevel | null;
+  step_up_remaining_secs?: number;
+}
+
+export interface ReauthResponse {
+  ok: boolean;
+  step_up_remaining_secs: number;
 }
 
 export interface Overview {
@@ -83,6 +90,8 @@ export interface TokenView {
   expired?: boolean;
   scope?: TokenScope | null;
   admin_level?: AdminLevel | null;
+  enroll?: boolean;
+  bound_worker?: string | null;
 }
 
 export interface CreateTokenResponse {
@@ -285,6 +294,21 @@ export interface AuditQueryParams {
 
 export type WorkerControlAction = 'drain' | 'undrain' | 'shutdown' | 'restart';
 
+export type WorkerHealthLevel = 'ok' | 'warn' | 'crit';
+
+export interface WorkerHealth {
+  load?: [number, number, number];
+  cpus?: number;
+  mem_total_bytes?: number;
+  mem_available_bytes?: number;
+  disk_free_bytes?: number;
+  disk_total_bytes?: number;
+  uptime_secs?: number;
+  worker_uptime_secs?: number;
+  acp_tasks?: number;
+  execs?: number;
+}
+
 export interface WorkerInventoryView {
   id: string;
   /** online | busy | degraded | offline */
@@ -318,12 +342,38 @@ export interface WorkerInventoryView {
   cwd: string | null;
   token_name: string | null;
   allow_outside_workspace?: boolean;
+  health?: WorkerHealth | null;
+  health_level?: WorkerHealthLevel | null;
+  health_age_secs?: number | null;
+  approved?: boolean;
+  pending_since?: number | null;
 }
 
 export interface WorkersResponse {
   server_version: string;
   persistent: boolean;
   workers: WorkerInventoryView[];
+}
+
+export interface EnrollWorkerRequest {
+  name?: string;
+  ttl_secs?: number;
+  tags?: string[];
+}
+
+export interface EnrollWorkerResponse {
+  token: TokenView;
+  secret: string;
+  command: string;
+  expires_at: number;
+}
+
+export interface WorkerApproveResponse {
+  worker: WorkerInventoryView;
+}
+
+export interface WorkerRejectResponse {
+  rejected: boolean;
 }
 
 export type WorkerExecStreamKind = 'stdout' | 'stderr';

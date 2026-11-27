@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import StatusPill from '@/components/StatusPill.vue';
 import { formatDuration, formatRelativeTime } from '@/lib/format';
+import { evaluateWorkerHealth } from '@/lib/workerHealth';
 import { useAgentStore } from '@/stores/agent';
 import { useFleetStore } from '@/stores/fleet';
 
@@ -19,6 +20,19 @@ const previewConnections = computed(() => fleet.connections.slice(0, 6));
 const activeTokens = computed(() =>
   fleet.tokens.filter((t) => t.status === 'active').slice(0, 6)
 );
+
+const healthSummary = computed(() => {
+  let warn = 0;
+  let crit = 0;
+  let pending = 0;
+  for (const w of fleet.workers) {
+    if (w.approved === false) pending += 1;
+    const level = evaluateWorkerHealth(w).level;
+    if (level === 'warn') warn += 1;
+    else if (level === 'crit') crit += 1;
+  }
+  return { warn, crit, alerts: warn + crit, pending };
+});
 </script>
 
 <template>
@@ -50,6 +64,26 @@ const activeTokens = computed(() =>
         <span class="kpi-label">Workers</span>
         <strong class="kpi-value text-emerald">{{ fleet.overview.workers }}</strong>
         <span class="kpi-meta">Connected execution nodes</span>
+      </div>
+
+      <div class="kpi-card" data-testid="kpi-worker-health">
+        <span class="kpi-label">Worker Health</span>
+        <strong
+          class="kpi-value"
+          :class="
+            healthSummary.crit > 0
+              ? 'text-rose'
+              : healthSummary.warn > 0
+                ? 'text-amber'
+                : 'text-emerald'
+          "
+        >
+          {{ healthSummary.alerts }}
+        </strong>
+        <span class="kpi-meta">
+          {{ healthSummary.warn }} warn · {{ healthSummary.crit }} crit
+          <template v-if="healthSummary.pending > 0"> · {{ healthSummary.pending }} pending</template>
+        </span>
       </div>
 
       <div class="kpi-card">

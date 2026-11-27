@@ -6,6 +6,9 @@ import type {
   BulkExecResponse,
   BulkListResponse,
   BulkSnapshotResponse,
+  EnrollWorkerRequest,
+  EnrollWorkerResponse,
+  ReauthResponse,
   RunbookDeleteResponse,
   RunbookPayload,
   RunbookResponse,
@@ -16,6 +19,8 @@ import type {
   TaskRerunResponse,
   TasksQueryParams,
   TasksResponse,
+  WorkerApproveResponse,
+  WorkerRejectResponse,
 } from '@/types/api';
 
 export class ApiError extends Error {
@@ -32,6 +37,8 @@ export class ApiError extends Error {
 
 let csrfToken = '';
 let onUnauthorized: (() => void) | null = null;
+let stepUpHandler: ((reason: string) => Promise<void>) | null = null;
+let pendingStepUp: Promise<void> | null = null;
 
 export function setCsrfToken(token: string | undefined | null): void {
   csrfToken = token ?? '';
@@ -43,6 +50,10 @@ export function getCsrfToken(): string {
 
 export function registerUnauthorizedHandler(handler: () => void): void {
   onUnauthorized = handler;
+}
+
+export function registerStepUpHandler(handler: ((reason: string) => Promise<void>) | null): void {
+  stepUpHandler = handler;
 }
 
 async function parseBody(resp: Response): Promise<unknown> {
@@ -65,51 +76,112 @@ function extractErrorMessage(status: number, body: unknown): string {
   return `Request failed with status ${status}`;
 }
 
-export async function apiGet<T>(url: string): Promise<T> {
-  const resp = await fetch(url, {
-    method: 'GET',
-    credentials: 'same-origin',
-    headers: {
-      Accept: 'application/json',
-    },
-  });
+function isStepUpRequired(status: number, body: unknown): boolean {
+  if (status !== 403 || !body || typeof body !== 'object') return false;
+  return (body as Record<string, unknown>).step_up_required === true;
+}
 
-  if (resp.status === 401 && url !== '/api/session') {
-    onUnauthorized?.();
+async function waitForStepUp(status: number, body: unknown): Promise<void> {
+  const message = extractErrorMessage(status, body);
+  if (!stepUpHandler) {
+    throw new ApiError(status, message, body);
   }
+  if (!pendingStepUp) {
+    pendingStepUp = stepUpHandler(message).finally(() => {
+      pendingStepUp = null;
+    });
+  }
+  try {
+    await pendingStepUp;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError(status, 'Step-up verification cancelled', body);
+  }
+}
+
+interface RequestOptions {
+  skipUnauthorized?: boolean;
+  skipStepUp?: boolean;
+}
+
+async function executeWithStepUp(
+  url: string,
+  buildInit: () => RequestInit,
+  opts: RequestOptions = {}
+): Promise<{ resp: Response; errorBody?: unknown }> {
+  const attempt = async (): Promise<Response> => {
+    const resp = await fetch(url, buildInit());
+    if (resp.status === 401 && !opts.skipUnauthorized) {
+      onUnauthorized?.();
+    }
+    return resp;
+  };
+
+  let resp = await attempt();
+  if (resp.ok) return { resp };
 
   const body = await parseBody(resp);
-  if (!resp.ok) {
-    throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
+  if (!opts.skipStepUp && isStepUpRequired(resp.status, body)) {
+    await waitForStepUp(resp.status, body);
+    resp = await attempt();
+    if (resp.ok) return { resp };
+    return { resp, errorBody: await parseBody(resp) };
   }
-  return body as T;
+
+  return { resp, errorBody: body };
+}
+
+async function requestJson<T>(
+  url: string,
+  buildInit: () => RequestInit,
+  opts: RequestOptions = {}
+): Promise<T> {
+  const { resp, errorBody } = await executeWithStepUp(url, buildInit, opts);
+  if (!resp.ok) {
+    throw new ApiError(resp.status, extractErrorMessage(resp.status, errorBody), errorBody);
+  }
+  return (await parseBody(resp)) as T;
+}
+
+export async function apiGet<T>(url: string): Promise<T> {
+  return requestJson<T>(
+    url,
+    () => ({
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        Accept: 'application/json',
+      },
+    }),
+    { skipUnauthorized: url === '/api/session', skipStepUp: url === '/api/session' }
+  );
 }
 
 export async function apiPost<T>(url: string, payload: unknown = {}): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-  };
-  if (csrfToken) {
-    headers['X-MH-CSRF'] = csrfToken;
-  }
+  const isAuthEndpoint = url === '/api/login' || url === '/api/reauth';
+  return requestJson<T>(
+    url,
+    () => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      };
+      if (csrfToken) {
+        headers['X-MH-CSRF'] = csrfToken;
+      }
+      return {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify(payload),
+      };
+    },
+    { skipUnauthorized: isAuthEndpoint, skipStepUp: isAuthEndpoint }
+  );
+}
 
-  const resp = await fetch(url, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers,
-    body: JSON.stringify(payload),
-  });
-
-  if (resp.status === 401 && url !== '/api/login') {
-    onUnauthorized?.();
-  }
-
-  const body = await parseBody(resp);
-  if (!resp.ok) {
-    throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
-  }
-  return body as T;
+export async function apiReauth(token: string): Promise<ReauthResponse> {
+  return apiPost<ReauthResponse>('/api/reauth', { token });
 }
 
 async function apiMutate<T>(
@@ -117,26 +189,17 @@ async function apiMutate<T>(
   url: string,
   payload?: unknown
 ): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (payload !== undefined) headers['Content-Type'] = 'application/json';
-  if (csrfToken) headers['X-MH-CSRF'] = csrfToken;
-
-  const resp = await fetch(url, {
-    method,
-    credentials: 'same-origin',
-    headers,
-    body: payload === undefined ? undefined : JSON.stringify(payload),
+  return requestJson<T>(url, () => {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (payload !== undefined) headers['Content-Type'] = 'application/json';
+    if (csrfToken) headers['X-MH-CSRF'] = csrfToken;
+    return {
+      method,
+      credentials: 'same-origin',
+      headers,
+      body: payload === undefined ? undefined : JSON.stringify(payload),
+    };
   });
-
-  if (resp.status === 401) {
-    onUnauthorized?.();
-  }
-
-  const body = await parseBody(resp);
-  if (!resp.ok) {
-    throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
-  }
-  return body as T;
 }
 
 export function apiPut<T>(url: string, payload: unknown): Promise<T> {
@@ -180,15 +243,12 @@ export async function fetchTask(id: string): Promise<TaskDetailResponse> {
 
 export async function fetchTaskOutput(id: string): Promise<string> {
   const url = `/api/tasks/${encodeURIComponent(id)}/output`;
-  const resp = await fetch(url, { credentials: 'same-origin' });
-
-  if (resp.status === 401) {
-    onUnauthorized?.();
-  }
+  const { resp, errorBody } = await executeWithStepUp(url, () => ({
+    credentials: 'same-origin',
+  }));
 
   if (!resp.ok) {
-    const body = await parseBody(resp);
-    throw new ApiError(resp.status, extractErrorMessage(resp.status, body), body);
+    throw new ApiError(resp.status, extractErrorMessage(resp.status, errorBody), errorBody);
   }
 
   return resp.text();
@@ -235,4 +295,16 @@ export async function runRunbook(
   payload: RunbookRunRequest
 ): Promise<RunbookRunResponse> {
   return apiPost<RunbookRunResponse>(`/api/runbooks/${encodeURIComponent(id)}/run`, payload);
+}
+
+export async function enrollWorker(payload: EnrollWorkerRequest): Promise<EnrollWorkerResponse> {
+  return apiPost<EnrollWorkerResponse>('/api/enroll', payload);
+}
+
+export async function approveWorker(id: string): Promise<WorkerApproveResponse> {
+  return apiPost<WorkerApproveResponse>(`/api/workers/${encodeURIComponent(id)}/approve`, {});
+}
+
+export async function rejectWorker(id: string): Promise<WorkerRejectResponse> {
+  return apiPost<WorkerRejectResponse>(`/api/workers/${encodeURIComponent(id)}/reject`, {});
 }
