@@ -1851,6 +1851,20 @@ async fn handle_worker_shell<R, W>(
             return;
         };
 
+        if grant.peer_ip != peer.ip() {
+            reject_shell_open(
+                app,
+                &mut writer,
+                worker_id,
+                anon_actor,
+                403,
+                "shell ticket was issued to a different client address",
+                true,
+            )
+            .await;
+            return;
+        }
+
         let principal = AdminPrincipal {
             level: grant.principal_level,
             token_id: grant.principal_token_id.clone(),
