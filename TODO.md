@@ -64,6 +64,9 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 ### Diğer eksikler (cache dışı)
 - [ ] **D1 — Backend değişiminde bağlam kayboluyor.** `switch_repl_backend` / TUI backend switch yeni session açıyor ama eski konuşmayı replay etmiyor (`format_replay_context` kullanılmıyor). En azından opsiyonel replay veya otomatik compact-and-carry.
 - [ ] **D2 — Replay bütçeleri sabit.** `12_000` (resume) ve `REPLAY_MAX_CHARS` (subagent) settings'ten ayarlanabilir olmalı; char yerine yaklaşık token bazlı olmalı.
+- [ ] **D4 — Worktree içinden cargo/git çalışmıyor (shell sandbox).** Harness bir git worktree'de çalışınca bwrap sandbox ana repodaki `.git/worktrees/...` dizinini ve `~/.cargo`/`~/.rustup`'ı gizliyor; ajanlar `--allow-outside-workspace` olmadan derleyemiyor/commitleyemiyor. Worktree'nin ortak git dizini ve toolchain dizinleri sandbox'a salt-okunur (git dizini için gerekli alt yollar yazılabilir) eklenmeli.
+- [ ] **D5 — Runbook: tanımlanmış ama komutta kullanılmayan parametre kabul ediliyor.** `{who}` gibi tek süslü yazımda placeholder sessizce literal kalıyor; oluşturmada kullanılmayan parametre ve `{name}` benzeri yazımlar için uyarı/ret.
+- [ ] **D6 — `fleet/exec_stream` çıktı kaybı (2026-11-27 canlı testte bulundu).** RPC yanıtı `fleet/exec_out` bildirimlerinden önce işlenince exec kaydı silinip çıktı düşüyor (art arda bulk exec'lerde ~%30 boş stdout). Düzeltme `fix/exec-out-race` branch'inde.
 - [ ] **D3 — Tool çıktısı boyut limitleri farklı.** read 64 KiB, shell 20 KiB/stream, search satır 200 char; tek bir context bütçesi/ayar dosyası altında toplanmalı ve dokümante edilmeli.
 
 ---
