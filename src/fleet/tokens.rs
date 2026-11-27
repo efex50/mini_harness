@@ -1194,7 +1194,7 @@ impl TokenStore {
         )
     }
 
-    /// Marks an existing managed worker token as `debug_unlimited = true` and persists.
+    /// Marks an existing managed token (any role) as `debug_unlimited = true` and persists.
     pub fn set_debug_unlimited(&self, token_id: &str) -> anyhow::Result<TokenView> {
         let mut inner = self.inner.lock().expect("token store lock poisoned");
         let prev = {
@@ -1204,9 +1204,6 @@ impl TokenStore {
                 .ok_or_else(|| anyhow::anyhow!("token `{token_id}` not found"))?;
             if rec.status == TokenStatus::Revoked {
                 bail!("token `{token_id}` is revoked (terminal state)");
-            }
-            if rec.role != Role::Worker {
-                bail!("debug_unlimited is only supported for worker tokens");
             }
             if rec.reactivate_worker_id.is_some() {
                 bail!("reactivation tokens cannot be marked debug_unlimited");

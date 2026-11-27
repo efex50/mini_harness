@@ -5912,6 +5912,44 @@ async fn g16_unlimited_debug_token_requires_explicit_flag_and_audit() {
             && r["detail"]["debug_unlimited"] == true
     }));
 
+    // 3b. Human-created unlimited non-worker token carries the DEBUG flag too.
+    let ctl_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "name": "dbg-ctl", "role": "ctl", "debug_unlimited": true }).to_string()),
+    )
+    .await;
+    assert_eq!(ctl_resp.status, 201, "{}", ctl_resp.body);
+    let ctl_json = ctl_resp.json();
+    let ctl_id = ctl_json["token"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ctl_json["token"]["debug_unlimited"], true);
+    assert!(ctl_json["token"]["expires_at"].is_null());
+    let listed = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let listed_json = listed.json();
+    let arr = listed_json
+        .get("tokens")
+        .and_then(|t| t.as_array())
+        .or_else(|| listed_json.as_array())
+        .expect("tokens list");
+    let entry = arr
+        .iter()
+        .find(|t| t["id"] == ctl_id)
+        .expect("ctl token listed");
+    assert_eq!(entry["debug_unlimited"], true);
+
     // 4. Cookie session without fresh step-up calling POST /api/tokens with debug_unlimited: true -> 403 step_up_required.
     let login = send_http(
         h.admin_addr,

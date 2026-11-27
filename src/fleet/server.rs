@@ -498,7 +498,7 @@ impl AdminCore {
         Ok(created)
     }
 
-    /// Creates an explicit debug-unlimited token (sets `debug_unlimited = true` for worker role)
+    /// Creates an explicit debug-unlimited token (always sets `debug_unlimited = true`)
     /// and notifies live event subscribers.
     pub fn create_debug_token(
         &self,
@@ -507,9 +507,7 @@ impl AdminCore {
         opts: CreateTokenOpts,
     ) -> Result<CreatedToken> {
         let mut created = self.tokens.create_with(name, role, opts)?;
-        if role == Role::Worker {
-            created.view = self.tokens.set_debug_unlimited(&created.view.id)?;
-        }
+        created.view = self.tokens.set_debug_unlimited(&created.view.id)?;
         self.registry
             .notify_token_changed(&created.view.id, "active");
         Ok(created)
@@ -2100,6 +2098,19 @@ where
                 return Ok(());
             }
 
+            // Pending workers must not rotate: the worker only persists the new key on `ok`,
+            // so rotating here would lock it out.
+            if !rec.approved {
+                write_welcome_err(
+                    &mut writer,
+                    Some(hello.id.clone()),
+                    "pending_approval",
+                    "worker is waiting for admin approval",
+                )
+                .await;
+                return Ok(());
+            }
+
             if let Some(ref new_pk) = new_pk_opt {
                 if let Err(err) = state
                     .inventory
@@ -2125,17 +2136,6 @@ where
                     Some(hello.id.clone()),
                     json!({ "worker": hello.id }),
                 );
-            }
-
-            if !rec.approved {
-                write_welcome_err(
-                    &mut writer,
-                    Some(hello.id.clone()),
-                    "pending_approval",
-                    "worker is waiting for admin approval",
-                )
-                .await;
-                return Ok(());
             }
 
             (principal_id, principal_name)
@@ -8721,5 +8721,61 @@ mod tests {
         assert!(!welcome.ok);
         assert_eq!(welcome.error.as_deref(), Some("unauthorized"));
         h.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn g13_rotate_while_pending_keeps_key_and_returns_pending_approval() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+        let peer: SocketAddr = "127.0.0.1:50611".parse().unwrap();
+        let act = core
+            .create_activation_token(
+                "pend-box",
+                ActivationTokenOpts {
+                    ttl_secs: Some(600),
+                    max_uses: Some(1),
+                    require_approval: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (pkcs8, pubkey) = identity::generate_ed25519_keypair().unwrap();
+        let pkcs8_b64 = b64_encode(&pkcs8);
+        let pub_b64 = b64_encode(&pubkey);
+        let mut hello = test_worker_hello("temp", "n-pa", Some(&act.secret));
+        hello.auth_mode = Some(WORKER_AUTH_ACTIVATE.to_string());
+        hello.pubkey = Some(pub_b64.clone());
+        let (w0, _) = run_ed25519_handshake(
+            Arc::clone(&state),
+            peer,
+            hello,
+            Some("__activate__"),
+            &pkcs8_b64,
+            false,
+        )
+        .await;
+        assert!(!w0.ok);
+        assert_eq!(w0.error.as_deref(), Some("pending_approval"));
+        let wid = core.list_workers().pop().unwrap().id;
+        assert!(!state.inventory.get(&wid).unwrap().approved);
+
+        let (_pkcs8_2, pub_2) = identity::generate_ed25519_keypair().unwrap();
+        let mut rot = test_worker_hello(&wid, "n-pr", None);
+        rot.auth_mode = Some(WORKER_AUTH_ROTATE.to_string());
+        rot.pubkey = Some(pub_b64.clone());
+        rot.new_pubkey = Some(b64_encode(&pub_2));
+        let (w_rot, _) =
+            run_ed25519_handshake(Arc::clone(&state), peer, rot, None, &pkcs8_b64, false).await;
+        assert!(!w_rot.ok);
+        assert_eq!(w_rot.error.as_deref(), Some("pending_approval"));
+        assert_eq!(
+            state
+                .inventory
+                .get(&wid)
+                .unwrap()
+                .identity_pubkey
+                .as_deref(),
+            Some(pub_b64.as_str())
+        );
     }
 }
