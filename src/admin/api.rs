@@ -73,6 +73,16 @@ struct CreateTokenBody {
     admin_level: Option<AdminLevel>,
 }
 
+#[derive(Default, Deserialize)]
+struct EnrollBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
 #[derive(Deserialize)]
 struct PromptBody {
     text: String,
@@ -117,28 +127,33 @@ const MAX_TAGS: usize = 32;
 const MAX_TAG_LEN: usize = 64;
 const MAX_NOTES_LEN: usize = 2000;
 
+fn validate_tag_list(label: &str, list: &[String]) -> Result<(), String> {
+    if list.len() > MAX_TAGS {
+        return Err(format!("{label}: at most {MAX_TAGS} tags"));
+    }
+    for tag in list {
+        let t = tag.trim();
+        if t.is_empty()
+            || t.chars().count() > MAX_TAG_LEN
+            || !t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        {
+            return Err(format!(
+                "{label}: invalid tag `{tag}` (1-{MAX_TAG_LEN} chars of [A-Za-z0-9._:-])"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_patch_body(body: &PatchWorkerBody) -> Result<(), String> {
     for (label, list) in [
         ("extra_tags", &body.extra_tags),
         ("removed_tags", &body.removed_tags),
     ] {
         let Some(list) = list else { continue };
-        if list.len() > MAX_TAGS {
-            return Err(format!("{label}: at most {MAX_TAGS} tags"));
-        }
-        for tag in list {
-            let t = tag.trim();
-            if t.is_empty()
-                || t.chars().count() > MAX_TAG_LEN
-                || !t
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
-            {
-                return Err(format!(
-                    "{label}: invalid tag `{tag}` (1-{MAX_TAG_LEN} chars of [A-Za-z0-9._:-])"
-                ));
-            }
-        }
+        validate_tag_list(label, list)?;
     }
     if body
         .notes
@@ -158,6 +173,8 @@ struct AdminAppState {
     auth: AdminAuth,
     tls_enabled: bool,
     scheme: &'static str,
+    fleet_addr: String,
+    fleet_tls: bool,
 }
 
 /// Binds to `cfg.listen` and serves the admin HTTP/HTTPS + SSE server.
@@ -223,6 +240,12 @@ pub async fn serve_admin_with_listener(
 
     let workers = AdminWorkerHub::new(core.clone());
     let bulk = BulkExecManager::new(core.clone());
+    let fleet_addr = cfg.agent_cfg.fleet_addr.clone();
+    let fleet_tls = cfg
+        .agent_cfg
+        .fleet_tls
+        .as_ref()
+        .is_some_and(|t| t.is_enabled());
     let app = Arc::new(AdminAppState {
         core,
         agent,
@@ -231,6 +254,8 @@ pub async fn serve_admin_with_listener(
         auth,
         tls_enabled,
         scheme,
+        fleet_addr,
+        fleet_tls,
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
 
@@ -522,12 +547,13 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         .collect();
     match segs.as_slice() {
         ["tokens"] if method == "POST" => ("token.create".to_string(), None),
+        ["enroll"] if method == "POST" => ("token.enroll".to_string(), None),
         ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
         [
             "workers",
             id,
-            op @ ("control" | "prompt" | "exec" | "cancel"),
+            op @ ("control" | "prompt" | "exec" | "cancel" | "approve" | "reject"),
         ] => (format!("worker.{op}"), Some((*id).to_string())),
         ["workers", id] if method == "PATCH" => {
             ("worker.update".to_string(), Some((*id).to_string()))
@@ -567,6 +593,15 @@ fn audit_admin_request(
     actor: AuditActor,
     resp: &HttpResponse,
 ) {
+    record_admin_audit(&app.core.audit, req, actor, resp);
+}
+
+fn record_admin_audit(
+    audit: &crate::fleet::audit::AuditLog,
+    req: &HttpRequest,
+    actor: AuditActor,
+    resp: &HttpResponse,
+) {
     let (action, mut target) = admin_audit_action(&req.method, &req.path);
     let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
     let mut detail = serde_json::Map::new();
@@ -594,9 +629,15 @@ fn audit_admin_request(
             detail.insert(key.to_string(), v.clone());
         }
     }
-    for key in ["notes", "text", "command", "cwd", "selector"] {
-        if let Some(val) = body.get(key).and_then(Value::as_str) {
-            detail.insert(key.to_string(), Value::String(truncate_detail(val)));
+    if action == "token.enroll" {
+        if let Some(tags) = body.get("tags").filter(|v| v.is_array()) {
+            detail.insert("tags".to_string(), tags.clone());
+        }
+    } else {
+        for key in ["notes", "text", "command", "cwd", "selector"] {
+            if let Some(val) = body.get(key).and_then(Value::as_str) {
+                detail.insert(key.to_string(), Value::String(truncate_detail(val)));
+            }
         }
     }
     if action == "runbook.run"
@@ -610,7 +651,7 @@ fn audit_admin_request(
         }
         detail.insert("params".to_string(), Value::Object(logged_params));
     }
-    // Response fields worth keeping (never the created token secret).
+    // Response fields worth keeping (never the created token secret or enroll command).
     if let Ok(resp_body) = serde_json::from_slice::<Value>(&resp.body) {
         for key in [
             "kicked",
@@ -620,12 +661,13 @@ fn audit_admin_request(
             "task_id",
             "exec_id",
             "bulk_id",
+            "rejected",
         ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());
             }
         }
-        if action == "token.create"
+        if (action == "token.create" || action == "token.enroll")
             && let Some(id) = resp_body.pointer("/token/id").and_then(Value::as_str)
         {
             detail.insert("token_id".to_string(), Value::String(id.to_string()));
@@ -661,15 +703,9 @@ fn audit_admin_request(
             .unwrap_or_else(|| format!("HTTP {}", resp.status))
     };
     match resp.status {
-        200..=299 => app.core.audit.ok(&action, actor, target, detail),
-        401 | 403 | 429 => app
-            .core
-            .audit
-            .denied(&action, actor, target, detail, err_msg()),
-        _ => app
-            .core
-            .audit
-            .error(&action, actor, target, detail, err_msg()),
+        200..=299 => audit.ok(&action, actor, target, detail),
+        401 | 403 | 429 => audit.denied(&action, actor, target, detail, err_msg()),
+        _ => audit.error(&action, actor, target, detail, err_msg()),
     }
 }
 
@@ -973,6 +1009,24 @@ async fn dispatch_authenticated(
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
         }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/approve") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/approve") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.approve_worker(id) {
+                Ok(view) => HttpResponse::json(200, &json!({ "worker": view })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/reject") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/reject") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            match app.core.reject_worker(id) {
+                Ok(()) => HttpResponse::json(200, &json!({ "rejected": true })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
         ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/prompt") => {
             let Some(id) = strip_segment(p, "/api/workers/", "/prompt") else {
                 return HttpResponse::error_json(404, "not found");
@@ -1245,6 +1299,59 @@ async fn dispatch_authenticated(
         ("GET", "/api/tokens") => {
             HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))
         }
+        ("POST", "/api/enroll") => {
+            let body: EnrollBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+                EnrollBody::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+                }
+            };
+            if let Some(tags) = &body.tags
+                && let Err(msg) = validate_tag_list("tags", tags)
+            {
+                return HttpResponse::error_json(400, &msg);
+            }
+            let name = body.name.as_deref().unwrap_or("enroll");
+            let ttl_secs = body.ttl_secs.unwrap_or(900).clamp(60, 86_400);
+            match app.core.create_token_with(
+                name,
+                Role::Worker,
+                CreateTokenOpts {
+                    ttl_secs: Some(ttl_secs),
+                    scope: None,
+                    admin_level: None,
+                    enroll: true,
+                },
+            ) {
+                Ok(created) => {
+                    let mut command = format!(
+                        "mini_harness worker --server {} --token {}",
+                        app.fleet_addr, created.secret
+                    );
+                    if let Some(tags) = &body.tags {
+                        for tag in tags {
+                            command.push_str(" --tag ");
+                            command.push_str(tag.trim());
+                        }
+                    }
+                    if app.fleet_tls {
+                        command.push_str(" --tls");
+                    }
+                    HttpResponse::json(
+                        201,
+                        &json!({
+                            "token": created.view,
+                            "secret": created.secret,
+                            "command": command,
+                            "expires_at": created.view.expires_at,
+                        }),
+                    )
+                }
+                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+            }
+        }
         ("POST", "/api/tokens") => {
             let body: CreateTokenBody = match serde_json::from_slice(&req.body) {
                 Ok(b) => b,
@@ -1270,6 +1377,7 @@ async fn dispatch_authenticated(
                     ttl_secs: body.ttl_secs,
                     scope: body.scope,
                     admin_level: body.admin_level,
+                    enroll: false,
                 },
             ) {
                 Ok(created) => HttpResponse::json(
@@ -2140,6 +2248,18 @@ mod audit_helper_tests {
             ("token.create".to_string(), None)
         );
         assert_eq!(
+            admin_audit_action("POST", "/api/enroll"),
+            ("token.enroll".to_string(), None)
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/approve"),
+            ("worker.approve".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/reject"),
+            ("worker.reject".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
             admin_audit_action("POST", "/api/tokens/tok_1/revoke"),
             ("token.revoke".to_string(), Some("tok_1".to_string()))
         );
@@ -2182,6 +2302,59 @@ mod audit_helper_tests {
         assert_eq!(
             admin_audit_action("POST", "/api/other/x").0,
             "admin.other.x"
+        );
+    }
+
+    #[test]
+    fn audit_admin_request_for_enroll_never_logs_secret_or_command() {
+        let audit = crate::fleet::audit::AuditLog::memory();
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            raw_target: "/api/enroll".to_string(),
+            path: "/api/enroll".to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({
+                "name": "gpu-box",
+                "ttl_secs": 900,
+                "tags": ["gpu"],
+                "command": "mht_should_not_be_logged"
+            }))
+            .unwrap(),
+        };
+        let resp = HttpResponse::json(
+            201,
+            &json!({
+                "token": {
+                    "id": "tk_deadbeef",
+                    "name": "gpu-box",
+                    "expires_at": 1_700_000_900u64,
+                    "enroll": true,
+                },
+                "secret": "mht_tk_deadbeef_0123456789abcdef",
+                "command": "mini_harness worker --server 127.0.0.1:7878 --token mht_tk_deadbeef_0123456789abcdef --tag gpu",
+                "expires_at": 1_700_000_900u64,
+            }),
+        );
+        let actor = AuditActor::new("admin_bearer");
+        record_admin_audit(&audit, &req, actor, &resp);
+
+        let recs = audit.recent(&AuditQuery::default());
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].action, "token.enroll");
+        assert_eq!(recs[0].detail["token_id"], "tk_deadbeef");
+        assert_eq!(recs[0].detail["expires_at"], 1_700_000_900u64);
+        assert_eq!(recs[0].detail["name"], "gpu-box");
+        let serialized = serde_json::to_string(&recs[0]).unwrap();
+        assert!(
+            !serialized.contains("mht_"),
+            "audit record leaked token secret: {serialized}"
+        );
+        assert!(
+            recs[0].detail.get("secret").is_none() && recs[0].detail.get("command").is_none(),
+            "detail should not contain secret or command: {}",
+            recs[0].detail
         );
     }
 }

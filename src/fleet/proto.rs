@@ -37,6 +37,8 @@ pub struct FleetServerConfig {
     pub max_parallel: usize,
     /// How often expired tokens are swept and their live connections kicked.
     pub token_sweep_interval: Duration,
+    /// Require admin approval before unknown worker IDs can join the fleet.
+    pub require_worker_approval: bool,
 }
 
 impl Default for FleetServerConfig {
@@ -54,6 +56,7 @@ impl Default for FleetServerConfig {
             max_frame_bytes: 4 * 1024 * 1024,
             max_parallel: 128,
             token_sweep_interval: Duration::from_secs(30),
+            require_worker_approval: false,
         }
     }
 }

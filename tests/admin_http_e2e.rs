@@ -2659,3 +2659,294 @@ async fn step_up_reauth_gates_sensitive_actions_for_cookie_sessions() {
     assert!(!audit.body.contains(ADMIN_TOKEN));
     assert!(!audit.body.contains("\"wrong\""));
 }
+
+#[tokio::test]
+async fn enroll_endpoint_rbac_command_binding_and_no_secret_in_audit() {
+    let h = spawn_harness().await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+
+    let op_tok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+    )
+    .await;
+    assert_eq!(op_tok.status, 201);
+    let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
+
+    // Operator cannot create enrollment tokens.
+    let forbidden = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/enroll",
+        &[("Authorization", &operator)],
+        Some(&json!({ "name": "edge-1", "tags": ["edge", "gpu"] }).to_string()),
+    )
+    .await;
+    assert_eq!(forbidden.status, 403, "{}", forbidden.body);
+
+    // Invalid tag is rejected like PATCH /api/workers/:id.
+    let bad_tag = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/enroll",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "bad-tag", "tags": ["bad tag"] }).to_string()),
+    )
+    .await;
+    assert_eq!(bad_tag.status, 400, "{}", bad_tag.body);
+
+    // Admin creates enrollment token -> 201 with secret, one-line command, expires_at.
+    let created = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/enroll",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "edge-1", "ttl_secs": 300, "tags": ["edge", "gpu"] }).to_string()),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let body = created.json();
+    let token_id = body["token"]["id"].as_str().unwrap().to_string();
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let command = body["command"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("mht_"), "{secret}");
+    assert_eq!(body["token"]["enroll"], true);
+    assert!(body["token"]["bound_worker"].is_null());
+    assert!(body["expires_at"].is_u64());
+    assert_eq!(body["expires_at"], body["token"]["expires_at"]);
+    assert!(
+        command.starts_with(&format!(
+            "mini_harness worker --server {} --token {secret}",
+            h.fleet_addr
+        )),
+        "{command}"
+    );
+    assert!(command.contains(" --tag edge --tag gpu"), "{command}");
+    assert!(!command.contains('\n'), "{command}");
+
+    // Worker connects using the enrollment secret -> binds bound_worker and clears expires_at.
+    let (welcome, _r, _w) = connect_worker(h.fleet_addr, "edge-node-1", &secret).await;
+    assert!(welcome.ok, "{welcome:?}");
+
+    let tokens = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(tokens.status, 200);
+    let tok_entry = tokens.json()["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == token_id)
+        .unwrap()
+        .clone();
+    assert_eq!(tok_entry["enroll"], true);
+    assert_eq!(tok_entry["bound_worker"], "edge-node-1");
+    assert!(tok_entry["expires_at"].is_null());
+
+    // A second worker id using the same enrollment token is rejected.
+    let (welcome2, _r2, _w2) = connect_worker(h.fleet_addr, "edge-node-2", &secret).await;
+    assert!(!welcome2.ok);
+    assert_eq!(welcome2.error.as_deref(), Some("unauthorized"));
+
+    // Audit contains token.enroll and worker.enrolled, and NEVER the secret.
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?limit=100",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, 200);
+    assert!(
+        !audit.body.contains(&secret),
+        "secret leaked in audit: {}",
+        audit.body
+    );
+    assert!(
+        !audit.body.contains("mht_"),
+        "mht_ prefix leaked in audit: {}",
+        audit.body
+    );
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "token.enroll" && r["detail"]["token_id"] == token_id)
+    );
+    assert!(recs.iter().any(|r| {
+        r["action"] == "worker.enrolled"
+            && r["detail"]["token_id"] == token_id
+            && r["detail"]["worker"] == "edge-node-1"
+    }));
+}
+
+#[tokio::test]
+async fn pending_approval_admin_endpoints_and_rbac() {
+    let tempdir = TempDir::new().unwrap();
+    let token_path = tempdir.path().join("tokens.json");
+    let fleet_cfg = FleetServerConfig {
+        token_store_path: Some(token_path),
+        heartbeat: Duration::from_secs(30),
+        ping_timeout: Duration::from_secs(5),
+        require_worker_approval: true,
+        ..Default::default()
+    };
+    let state = Arc::new(FleetState::try_new(fleet_cfg.clone(), None).unwrap());
+    let core: AdminCore = state.admin_core();
+
+    let fleet_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fleet_addr = fleet_listener.local_addr().unwrap();
+    let srv_cfg = ServerConfig {
+        listen: fleet_addr.to_string(),
+        token: None,
+        default_backend: BackendPreset::Custom,
+        custom_cmd: Some("cat".to_string()),
+        allow_agent_tools: false,
+        fleet: fleet_cfg,
+        tls: None,
+    };
+    let fleet_task = tokio::spawn(async move {
+        let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;
+    });
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let admin_cfg = AdminServerConfig {
+        listen: admin_addr.to_string(),
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        extra_hosts: Vec::new(),
+        tls: None,
+        insecure_non_loopback: false,
+        step_up_window: None,
+        agent_cfg: AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("cat".to_string()),
+            fleet_addr: fleet_addr.to_string(),
+            fleet_tls: None,
+            autoapprove: false,
+        },
+    };
+    let agent = AdminAgent::new(core.clone(), admin_cfg.agent_cfg.clone());
+    let admin_task = tokio::spawn(async move {
+        let _ = serve_admin_with_listener(admin_listener, admin_cfg, core, agent).await;
+    });
+
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+    let op_tok = send_http(
+        admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "op", "role": "admin", "admin_level": "operator" }).to_string()),
+    )
+    .await;
+    let operator = format!("Bearer {}", op_tok.json()["secret"].as_str().unwrap());
+    let wk_tok = send_http(
+        admin_addr,
+        "POST",
+        "/api/tokens",
+        &[("Authorization", &admin)],
+        Some(&json!({ "name": "wk", "role": "worker" }).to_string()),
+    )
+    .await;
+    let wk_secret = wk_tok.json()["secret"].as_str().unwrap().to_string();
+
+    // Unknown worker gets pending_approval.
+    let (w1, _r1, _w1) = connect_worker(fleet_addr, "pend-1", &wk_secret).await;
+    assert!(!w1.ok);
+    assert_eq!(w1.error.as_deref(), Some("pending_approval"));
+
+    // Operator cannot approve or reject.
+    let op_app = send_http(
+        admin_addr,
+        "POST",
+        "/api/workers/pend-1/approve",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(op_app.status, 403);
+    let op_rej = send_http(
+        admin_addr,
+        "POST",
+        "/api/workers/pend-1/reject",
+        &[("Authorization", &operator)],
+        None,
+    )
+    .await;
+    assert_eq!(op_rej.status, 403);
+
+    // Admin approves pend-1 -> worker connects.
+    let app_resp = send_http(
+        admin_addr,
+        "POST",
+        "/api/workers/pend-1/approve",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(app_resp.status, 200, "{}", app_resp.body);
+    assert_eq!(app_resp.json()["worker"]["approved"], true);
+    let (w1_ok, _r1b, _w1b) = connect_worker(fleet_addr, "pend-1", &wk_secret).await;
+    assert!(w1_ok.ok, "{w1_ok:?}");
+
+    // Another pending worker -> admin rejects it -> removed from inventory.
+    let (w2, _r2, _w2) = connect_worker(fleet_addr, "pend-2", &wk_secret).await;
+    assert_eq!(w2.error.as_deref(), Some("pending_approval"));
+    let rej_resp = send_http(
+        admin_addr,
+        "POST",
+        "/api/workers/pend-2/reject",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(rej_resp.status, 200, "{}", rej_resp.body);
+    assert_eq!(rej_resp.json()["rejected"], true);
+
+    let workers_resp = send_http(
+        admin_addr,
+        "GET",
+        "/api/workers",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let ids: Vec<String> = workers_resp.json()["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(ids.contains(&"pend-1".to_string()));
+    assert!(!ids.contains(&"pend-2".to_string()));
+
+    let audit = send_http(
+        admin_addr,
+        "GET",
+        "/api/audit?action=worker.",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "worker.approve" && r["target"] == "pend-1")
+    );
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "worker.reject" && r["target"] == "pend-2")
+    );
+
+    admin_task.abort();
+    fleet_task.abort();
+}

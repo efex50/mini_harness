@@ -1361,6 +1361,7 @@ impl AdminAgent {
                         ttl_secs,
                         scope,
                         admin_level: None,
+                        enroll: false,
                     },
                 )
             }

@@ -32,12 +32,14 @@ use crate::fleet::task_history::{
     push_tail_chars, summarize_output,
 };
 use crate::fleet::tokens::{
-    CreateTokenOpts, CreatedToken, Role, TokenScope, TokenStatus, TokenStore, TokenView,
+    BindError, BindOutcome, CreateTokenOpts, CreatedToken, Role, TokenScope, TokenStatus,
+    TokenStore, TokenView,
 };
 use crate::rpc::{IncomingRequest, RpcClient};
 
 const RTT_UNSET: u32 = u32::MAX;
 const EVENT_CHANNEL_BOUND: usize = 512;
+const PENDING_AUDIT_COALESCE: Duration = Duration::from_secs(600);
 
 /// Shared server-side registry for fleet workers, active prompt tasks, tokens, connections, and ACP capacity.
 pub struct FleetState {
@@ -54,6 +56,7 @@ pub struct FleetState {
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
+    pending_audit_last: std::sync::Mutex<HashMap<String, Instant>>,
     acp_slots: Arc<Semaphore>,
     conn_seq: AtomicU64,
     task_seq: AtomicU64,
@@ -206,6 +209,7 @@ impl FleetState {
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
             execs: std::sync::Mutex::new(HashMap::new()),
+            pending_audit_last: std::sync::Mutex::new(HashMap::new()),
             acp_slots: Arc::new(Semaphore::new(max_acp)),
             conn_seq: AtomicU64::new(1),
             task_seq: AtomicU64::new(now_ms().max(1)),
@@ -362,6 +366,23 @@ impl FleetState {
     fn remove_task(&self, task_id: &str) -> Option<TaskEntry> {
         let mut tasks = self.tasks.lock().expect("tasks lock poisoned");
         tasks.remove(task_id)
+    }
+
+    fn should_audit_pending(&self, worker_id: &str, now: Instant) -> bool {
+        let mut map = self
+            .pending_audit_last
+            .lock()
+            .expect("pending_audit_last lock poisoned");
+        if let Some(last) = map.get(worker_id)
+            && now.saturating_duration_since(*last) < PENDING_AUDIT_COALESCE
+        {
+            return false;
+        }
+        if map.len() >= 4096 && !map.contains_key(worker_id) {
+            map.retain(|_, t| now.saturating_duration_since(*t) < PENDING_AUDIT_COALESCE);
+        }
+        map.insert(worker_id.to_string(), now);
+        true
     }
 }
 
@@ -547,7 +568,8 @@ impl AdminCore {
         let (active_acp, max_acp) = self.fleet.acp_counts();
         let known = self.list_workers();
         let workers_known = known.len();
-        let workers_offline = known.iter().filter(|w| !w.online).count();
+        let workers_pending = known.iter().filter(|w| !w.approved).count();
+        let workers_offline = known.iter().filter(|w| w.approved && !w.online).count();
         // TODO(F8 follow-up): self-update with signed binaries (checksum + ed25519 + rollback);
         // for now a version mismatch is only reported, never fixed.
         let workers_version_mismatch = known.iter().filter(|w| w.version_mismatch).count();
@@ -555,6 +577,7 @@ impl AdminCore {
             "workers": workers,
             "workers_known": workers_known,
             "workers_offline": workers_offline,
+            "workers_pending": workers_pending,
             "workers_version_mismatch": workers_version_mismatch,
             "server_version": env!("CARGO_PKG_VERSION"),
             "clients": clients,
@@ -640,6 +663,48 @@ impl AdminCore {
         }
     }
 
+    /// Approves a pending worker record. `Err` carries `(http_status, message)`.
+    pub fn approve_worker(
+        &self,
+        id: &str,
+    ) -> std::result::Result<WorkerInventoryView, (u16, String)> {
+        let Some(rec) = self.fleet.inventory.approve(id) else {
+            return Err((404, format!("worker `{id}` not found")));
+        };
+        let live = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned();
+        Ok(build_inventory_view(&rec, live.as_ref(), now_unix_secs()))
+    }
+
+    /// Rejects a pending worker by removing its pending inventory record. `Err` carries `(http_status, message)`.
+    pub fn reject_worker(&self, id: &str) -> std::result::Result<(), (u16, String)> {
+        if self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .contains_key(id)
+        {
+            return Err((
+                409,
+                "worker is online; cannot reject an active worker".into(),
+            ));
+        }
+        let Some(rec) = self.fleet.inventory.get(id) else {
+            return Err((404, format!("worker `{id}` not found")));
+        };
+        if rec.approved {
+            return Err((409, format!("worker `{id}` is already approved")));
+        }
+        self.fleet.inventory.forget(id);
+        Ok(())
+    }
+
     /// Sends `worker/control` to a live worker. `Err` carries `(http_status, message)`.
     pub async fn worker_control(
         &self,
@@ -702,7 +767,11 @@ fn build_inventory_view(
     let server_version = env!("CARGO_PKG_VERSION");
     let mut view = WorkerInventoryView {
         id: rec.id.clone(),
-        status: "offline".to_string(),
+        status: if rec.approved {
+            "offline".to_string()
+        } else {
+            "pending".to_string()
+        },
         online: false,
         hostname: rec.hostname.clone(),
         os: rec.os.clone(),
@@ -717,7 +786,11 @@ fn build_inventory_view(
         last_peer: rec.last_peer.clone(),
         first_seen: rec.first_seen,
         last_seen: rec.last_seen,
-        offline_secs: Some(now.saturating_sub(rec.last_seen)),
+        offline_secs: if rec.approved {
+            Some(now.saturating_sub(rec.last_seen))
+        } else {
+            None
+        },
         total_connected_secs: WorkerInventory::live_total_secs(rec, now),
         last_disconnect_reason: rec.last_disconnect_reason.clone(),
         connected_secs: None,
@@ -730,6 +803,8 @@ fn build_inventory_view(
         permission: None,
         cwd: None,
         token_name: None,
+        approved: rec.approved,
+        pending_since: rec.pending_since,
         health: None,
         health_level: None,
         health_age_secs: None,
@@ -949,6 +1024,115 @@ where
         )
         .await;
         return Ok(());
+    }
+
+    let mut enrolled_first_bind = false;
+    if auth.enroll {
+        match state
+            .tokens
+            .bind_enrollment_checked(&auth.token_id, &hello.id)
+        {
+            Ok(BindOutcome::NewlyBound) => {
+                enrolled_first_bind = true;
+                state.audit.ok(
+                    "worker.enrolled",
+                    AuditActor::new("worker")
+                        .token(auth.token_id.clone(), auth.token_name.clone())
+                        .peer(peer),
+                    Some(hello.id.clone()),
+                    json!({ "token_id": auth.token_id, "worker": hello.id }),
+                );
+                state
+                    .registry
+                    .notify_token_changed(&auth.token_id, "enrolled");
+            }
+            Ok(BindOutcome::AlreadyBound) => {}
+            Err(bind_err) => {
+                let (err_code, audit_reason, message) = match bind_err {
+                    BindError::AlreadyBound { .. } => (
+                        "unauthorized",
+                        "enroll_token_bound",
+                        "enrollment token is already bound to another worker",
+                    ),
+                    BindError::Expired => {
+                        ("token_expired", "token_expired", "worker token has expired")
+                    }
+                    _ => (
+                        "unauthorized",
+                        "unauthorized",
+                        "worker authentication failed",
+                    ),
+                };
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker")
+                        .token(auth.token_id.clone(), auth.token_name.clone())
+                        .peer(peer),
+                    peer.ip(),
+                    json!({ "token_id": auth.token_id, "worker": hello.id }),
+                    audit_reason,
+                );
+                let _ = write_welcome(
+                    &mut writer,
+                    Welcome {
+                        msg_type: "welcome".to_string(),
+                        ok: false,
+                        proto: Some(FLEET_PROTO_VERSION),
+                        role: None,
+                        worker_id: None,
+                        heartbeat_secs: None,
+                        server: None,
+                        error: Some(err_code.to_string()),
+                        message: Some(message.to_string()),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    }
+
+    if state.cfg.require_worker_approval
+        && !enrolled_first_bind
+        && !state.inventory.is_approved(&hello.id)
+    {
+        let pending_info = WorkerInfo::from_hello(&hello, peer.to_string());
+        let rec = state
+            .inventory
+            .record_pending(&pending_info, now_unix_secs());
+        if !rec.approved {
+            if state.should_audit_pending(&hello.id, Instant::now()) {
+                state.audit.ok(
+                    "worker.pending",
+                    AuditActor::new("worker")
+                        .token(auth.token_id.clone(), auth.token_name.clone())
+                        .peer(peer),
+                    Some(hello.id.clone()),
+                    json!({
+                        "worker": hello.id,
+                        "hostname": hello.hostname,
+                        "version": hello.version,
+                        "tags": hello.tags,
+                    }),
+                );
+            }
+            let _ = write_welcome(
+                &mut writer,
+                Welcome {
+                    msg_type: "welcome".to_string(),
+                    ok: false,
+                    proto: Some(FLEET_PROTO_VERSION),
+                    role: None,
+                    worker_id: None,
+                    heartbeat_secs: None,
+                    server: None,
+                    error: Some("pending_approval".to_string()),
+                    message: Some("worker is waiting for admin approval".to_string()),
+                },
+            )
+            .await;
+            return Ok(());
+        }
     }
 
     // Conflict resolution: newest wins only with same nonce or proof old worker is unreachable.
@@ -4207,5 +4391,230 @@ mod tests {
 
         hw.abort();
         ws.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_approval_flow_blocks_until_approved_and_coalesces_audit() {
+        use crate::fleet::audit::AuditQuery;
+
+        let state = Arc::new(FleetState::new(
+            FleetServerConfig {
+                require_worker_approval: true,
+                ..Default::default()
+            },
+            None,
+        ));
+        let core = state.admin_core();
+        let peer: SocketAddr = "127.0.0.1:50420".parse().unwrap();
+
+        // First connection from unknown worker -> pending_approval.
+        for attempt in 0..2 {
+            let (srv, cli) = duplex(8192);
+            let (r, w) = tokio::io::split(srv);
+            let (cli_r, _cli_w) = tokio::io::split(cli);
+            let mut lines = BufReader::new(cli_r).lines();
+
+            let h = tokio::spawn(handle_worker(
+                r,
+                w,
+                peer,
+                Arc::clone(&state),
+                test_worker_hello("w-pend", "n-pend", None),
+            ));
+            let welcome: Welcome =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(!welcome.ok, "attempt {attempt}");
+            assert_eq!(welcome.error.as_deref(), Some("pending_approval"));
+            assert_eq!(
+                welcome.message.as_deref(),
+                Some("worker is waiting for admin approval")
+            );
+            h.await.unwrap().unwrap();
+        }
+
+        // Appears in inventory with approved=false, status="pending".
+        let listed = core.list_workers();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "w-pend");
+        assert_eq!(listed[0].status, "pending");
+        assert!(!listed[0].approved);
+        assert!(listed[0].pending_since.is_some());
+
+        // worker.pending audit was coalesced to 1 record within 10 minutes.
+        let pending_audits = state.audit.recent(&AuditQuery {
+            action_prefix: Some("worker.pending".into()),
+            ..Default::default()
+        });
+        assert_eq!(pending_audits.len(), 1);
+
+        // Approve and reconnect -> succeeds.
+        let approved_view = core.approve_worker("w-pend").unwrap();
+        assert!(approved_view.approved);
+        assert_eq!(approved_view.pending_since, None);
+
+        let (srv, cli) = duplex(8192);
+        let (r, w) = tokio::io::split(srv);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r).lines();
+        let h = tokio::spawn(handle_worker(
+            r,
+            w,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-pend", "n-pend", None),
+        ));
+        let welcome: Welcome =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome.ok, "{welcome:?}");
+        assert!(core.list_workers()[0].approved);
+
+        drop(cli_w);
+        drop(lines);
+        h.await.unwrap().unwrap();
+
+        // Another unknown worker can be rejected (forgotten from pending queue).
+        let (srv2, cli2) = duplex(8192);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli_r2, _cli_w2) = tokio::io::split(cli2);
+        let mut lines2 = BufReader::new(cli_r2).lines();
+        let h2 = tokio::spawn(handle_worker(
+            r2,
+            w2,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-rej", "n-rej", None),
+        ));
+        let w2_welcome: Welcome =
+            serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(w2_welcome.error.as_deref(), Some("pending_approval"));
+        h2.await.unwrap().unwrap();
+
+        core.reject_worker("w-rej").unwrap();
+        assert!(!core.list_workers().iter().any(|w| w.id == "w-rej"));
+    }
+
+    #[tokio::test]
+    async fn enrollment_token_binds_auto_approves_and_rejects_other_worker_id() {
+        use crate::fleet::audit::{AuditOutcome, AuditQuery};
+
+        let state = Arc::new(FleetState::new(
+            FleetServerConfig {
+                require_worker_approval: true,
+                ..Default::default()
+            },
+            None,
+        ));
+        let core = state.admin_core();
+        let peer: SocketAddr = "127.0.0.1:50421".parse().unwrap();
+
+        let enr = core
+            .create_token_with(
+                "enroll-w1",
+                Role::Worker,
+                CreateTokenOpts {
+                    ttl_secs: Some(900),
+                    enroll: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // First worker connects with enrollment token: auto-approved and bound.
+        let (srv1, cli1) = duplex(8192);
+        let (r1, w1) = tokio::io::split(srv1);
+        let (cli_r1, cli_w1) = tokio::io::split(cli1);
+        let mut lines1 = BufReader::new(cli_r1).lines();
+        let h1 = tokio::spawn(handle_worker(
+            r1,
+            w1,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-enrolled", "n-1", Some(&enr.secret)),
+        ));
+        let welcome1: Welcome =
+            serde_json::from_str(&lines1.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome1.ok, "{welcome1:?}");
+
+        let tok_view = core
+            .list_tokens()
+            .into_iter()
+            .find(|t| t.id == enr.view.id)
+            .unwrap();
+        assert!(tok_view.enroll);
+        assert_eq!(tok_view.bound_worker.as_deref(), Some("w-enrolled"));
+        assert_eq!(tok_view.expires_at, None);
+
+        let inv_w = core
+            .list_workers()
+            .into_iter()
+            .find(|w| w.id == "w-enrolled")
+            .unwrap();
+        assert!(inv_w.approved);
+
+        let enrolled_audits = state.audit.recent(&AuditQuery {
+            action_prefix: Some("worker.enrolled".into()),
+            ..Default::default()
+        });
+        assert_eq!(enrolled_audits.len(), 1);
+        assert_eq!(enrolled_audits[0].outcome, AuditOutcome::Ok);
+        assert_eq!(enrolled_audits[0].detail["token_id"], enr.view.id);
+        assert_eq!(enrolled_audits[0].detail["worker"], "w-enrolled");
+
+        // A different worker id using the same bound token is rejected as unauthorized.
+        let (srv2, cli2) = duplex(8192);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli_r2, _cli_w2) = tokio::io::split(cli2);
+        let mut lines2 = BufReader::new(cli_r2).lines();
+        let h2 = tokio::spawn(handle_worker(
+            r2,
+            w2,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-impostor", "n-2", Some(&enr.secret)),
+        ));
+        let welcome2: Welcome =
+            serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(!welcome2.ok);
+        assert_eq!(welcome2.error.as_deref(), Some("unauthorized"));
+        h2.await.unwrap().unwrap();
+
+        let denied = state.audit.recent(&AuditQuery {
+            action_prefix: Some("auth.worker".into()),
+            outcome: Some(AuditOutcome::Denied),
+            ..Default::default()
+        });
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].error.as_deref(), Some("enroll_token_bound"));
+
+        // Disconnect w-enrolled and reconnect with the same id -> succeeds.
+        drop(cli_w1);
+        drop(lines1);
+        h1.await.unwrap().unwrap();
+
+        let (srv3, cli3) = duplex(8192);
+        let (r3, w3) = tokio::io::split(srv3);
+        let (cli_r3, cli_w3) = tokio::io::split(cli3);
+        let mut lines3 = BufReader::new(cli_r3).lines();
+        let h3 = tokio::spawn(handle_worker(
+            r3,
+            w3,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-enrolled", "n-1", Some(&enr.secret)),
+        ));
+        let welcome3: Welcome =
+            serde_json::from_str(&lines3.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome3.ok, "{welcome3:?}");
+
+        // Second connect did NOT emit a duplicate worker.enrolled audit.
+        let enrolled_audits_after = state.audit.recent(&AuditQuery {
+            action_prefix: Some("worker.enrolled".into()),
+            ..Default::default()
+        });
+        assert_eq!(enrolled_audits_after.len(), 1);
+
+        drop(cli_w3);
+        drop(lines3);
+        h3.await.unwrap().unwrap();
     }
 }

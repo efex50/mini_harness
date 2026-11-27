@@ -358,6 +358,10 @@ enum Commands {
         /// Auto-approve admin agent actions (except token revocation)
         #[arg(long = "admin-agent-autoapprove", default_value_t = false)]
         admin_agent_autoapprove: bool,
+
+        /// Require admin approval before unknown workers can join the fleet
+        #[arg(long = "require-worker-approval", default_value_t = false)]
+        require_worker_approval: bool,
     },
 
     /// Connect to a remote mini_harness server
@@ -768,6 +772,7 @@ async fn main() -> anyhow::Result<()> {
             audit_log,
             no_audit_log,
             admin_agent_autoapprove,
+            require_worker_approval,
         }) => {
             let tls = match (tls_cert, tls_key) {
                 (Some(cert_path), Some(key_path)) => Some(TlsServerOptions {
@@ -806,6 +811,7 @@ async fn main() -> anyhow::Result<()> {
                 token_store_path: resolved_token_store,
                 audit_log_path,
                 max_acp,
+                require_worker_approval,
                 ..FleetServerConfig::default()
             };
             if let Some(secs) = heartbeat_secs {

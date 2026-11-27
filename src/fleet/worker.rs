@@ -869,7 +869,7 @@ pub async fn run_worker(cfg: WorkerConfig) -> anyhow::Result<i32> {
             }
         }
 
-        let delay = backoff_delay(attempt);
+        let delay = backoff_delay(attempt).min(Duration::from_secs(60));
         attempt = attempt.saturating_add(1);
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
@@ -957,6 +957,18 @@ async fn run_worker_connection(
                 reason: "worker id conflict; retrying".to_string(),
                 healthy_uptime: false,
             }),
+            Some("pending_approval") => {
+                eprintln!(
+                    "[worker] waiting for admin approval (worker id `{}` is pending); retrying",
+                    cfg.id
+                );
+                Ok(ConnectionExit::Disconnected {
+                    reason: welcome
+                        .message
+                        .unwrap_or_else(|| "worker is waiting for admin approval".to_string()),
+                    healthy_uptime: false,
+                })
+            }
             other => Ok(ConnectionExit::Disconnected {
                 reason: format!("handshake rejected: {}", other.unwrap_or("unknown error")),
                 healthy_uptime: false,
