@@ -379,6 +379,56 @@ async fn build_shell_command(
     command: &str,
     sandbox: Option<bool>,
 ) -> (Command, &'static str) {
+    build_sandboxed_command(guard, cwd, ShellProgram::Command(command), sandbox).await
+}
+
+/// What [`build_sandboxed_command`] runs inside the (optional) sandbox.
+#[derive(Clone, Copy)]
+enum ShellProgram<'a> {
+    /// `sh -c <command>` with a C locale (tool / exec semantics).
+    Command(&'a str),
+    /// An interactive login-less shell for a PTY (`bash`/`sh -i`, minimal clean environment).
+    Interactive,
+}
+
+/// Interactive shell for a remote PTY session, under the same sandbox policy as the shell tool:
+/// confined workers (no `--allow-outside-workspace`) run it inside bwrap and FAIL CLOSED when
+/// bwrap is unavailable (`None`), since an env-only "sandbox" would expose the host fs.
+/// The environment is cleared except for a minimal PATH/HOME/TERM/LANG.
+#[cfg_attr(not(feature = "worker"), allow(dead_code))]
+pub(crate) async fn build_interactive_shell_command(
+    guard: &WorkspaceGuard,
+) -> Option<(Command, &'static str)> {
+    let cwd = guard.root().to_path_buf();
+    if !guard.allow_outside() && !bwrap_caps().await.available {
+        return None;
+    }
+    Some(build_sandboxed_command(guard, &cwd, ShellProgram::Interactive, None).await)
+}
+
+fn interactive_shell_argv() -> Vec<&'static str> {
+    if Path::new("/bin/bash").exists() || Path::new("/usr/bin/bash").exists() {
+        vec!["bash", "--noprofile", "--norc", "-i"]
+    } else {
+        vec!["sh", "-i"]
+    }
+}
+
+fn apply_interactive_env(c: &mut Command, home: &Path) {
+    c.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin")
+        .env("HOME", home)
+        .env("TERM", "xterm-256color")
+        .env("LANG", "C.UTF-8")
+        .env("PS1", "\\u@\\h:\\w\\$ ");
+}
+
+async fn build_sandboxed_command(
+    guard: &WorkspaceGuard,
+    cwd: &Path,
+    program: ShellProgram<'_>,
+    sandbox: Option<bool>,
+) -> (Command, &'static str) {
     let confine = !guard.allow_outside() || sandbox == Some(true);
     let caps = if confine {
         bwrap_caps().await
@@ -440,14 +490,20 @@ async fn build_shell_command(
                 c.arg("--ro-bind").arg(&protected).arg(&protected);
             }
         }
-        c.arg("--chdir")
-            .arg(cwd)
-            .args(["--", "sh", "-c"])
-            .arg(command)
-            .current_dir(cwd)
-            .env("HOME", guard.root())
-            .env("LC_ALL", "C")
-            .env("LANG", "C");
+        c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
+        match program {
+            ShellProgram::Command(command) => {
+                c.args(["sh", "-c"])
+                    .arg(command)
+                    .env("HOME", guard.root())
+                    .env("LC_ALL", "C")
+                    .env("LANG", "C");
+            }
+            ShellProgram::Interactive => {
+                c.args(interactive_shell_argv());
+                apply_interactive_env(&mut c, guard.root());
+            }
+        }
         let label = if caps.unshare_net {
             "bwrap (net=off)"
         } else {
@@ -456,6 +512,16 @@ async fn build_shell_command(
         return (c, label);
     }
 
+    let command = match program {
+        ShellProgram::Command(command) => command,
+        ShellProgram::Interactive => {
+            let argv = interactive_shell_argv();
+            let mut c = Command::new(argv[0]);
+            c.args(&argv[1..]).current_dir(cwd);
+            apply_interactive_env(&mut c, guard.root());
+            return (c, if confine { "env-only" } else { "off" });
+        }
+    };
     #[cfg(windows)]
     let mut c = {
         let mut cmd = Command::new("cmd");

@@ -6,8 +6,10 @@ description = "Minimal ACP CLI harness for agy acp and claude acp with ls, read,
 
 [features]
 default = ["full"]
-full = ["server", "admin-web", "tui", "worker", "client"]
+full = ["server", "admin-web", "tui", "worker", "client", "shell-pty"]
 worker = []
+# Interactive remote PTY shell on workers (needs libc; Unix only, opt-in at runtime).
+shell-pty = ["worker"]
 client = []
 tui = [
     "client",
