@@ -256,6 +256,7 @@ async fn connect_worker_with_shell_reattach(
             shell_reattach: true,
             introspect: false,
             remote_approval: false,
+            sessions: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();
@@ -308,6 +309,7 @@ async fn connect_worker_with_caps(
             shell_reattach: false,
             introspect,
             remote_approval: false,
+            sessions: false,
         },
     };
     let mut line = serde_json::to_string(&hello).unwrap();
@@ -4706,5 +4708,296 @@ async fn shell_reattach_shadow_and_shells_listing_e2e() {
 
     re_task.abort();
     old_task.abort();
+    drop(h);
+}
+
+#[tokio::test]
+async fn worker_sessions_http_endpoints_step_up_and_audit() {
+    let h = spawn_harness_with(Some(Duration::ZERO)).await;
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+
+    let tok_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/tokens",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "name": "sess-worker", "role": "worker" }).to_string()),
+    )
+    .await;
+    assert_eq!(tok_resp.status, 201);
+    let w_secret = tok_resp.json()["secret"].as_str().unwrap().to_string();
+
+    // Connect a worker with sessions=true (using RpcClient after handshake).
+    let stream = TcpStream::connect(h.fleet_addr).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let hello = WorkerHello {
+        msg_type: "worker_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token: Some(w_secret),
+        id: "w-sess-e2e".to_string(),
+        nonce: "n-sess-e2e".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        hostname: "h".to_string(),
+        cwd: "/tmp".to_string(),
+        tags: vec![],
+        permission: "auto-read".to_string(),
+        allow_outside_workspace: true,
+        caps: WorkerCaps {
+            tools: vec!["read".to_string()],
+            prompt: true,
+            max_tasks: 2,
+            max_inflight: 4,
+            control: false,
+            exec_stream: false,
+            shell_pty: false,
+            shell_reattach: false,
+            introspect: false,
+            remote_approval: false,
+            sessions: true,
+        },
+    };
+    let mut line = serde_json::to_string(&hello).unwrap();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    let mut reader = BufReader::new(r);
+    let mut welcome_line = String::new();
+    reader.read_line(&mut welcome_line).await.unwrap();
+    let welcome: Welcome = serde_json::from_str(welcome_line.trim()).unwrap();
+    assert!(welcome.ok);
+
+    let active_tid = Arc::new(std::sync::Mutex::new(Option::<String>::None));
+    let active_tid_clone = Arc::clone(&active_tid);
+    let cancelled_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_clone = Arc::clone(&cancelled_flag);
+    let (rpc, mut req_rx, _notif_rx) =
+        mini_harness::rpc::RpcClient::spawn_with_limit(reader, w, 4 * 1024 * 1024);
+    let rpc_clone = rpc.clone();
+    let worker_task = tokio::spawn(async move {
+        while let Some(req) = req_rx.recv().await {
+            match req.method.as_str() {
+                "sessions/list" => {
+                    let tid = active_tid_clone.lock().unwrap().clone();
+                    let _ = req
+                        .responder
+                        .ok(json!({
+                            "sessions": [{
+                                "session_id": "sess:abc",
+                                "backend": "agy",
+                                "agent_name": "Agy",
+                                "model": "gemini-4",
+                                "updated_at_secs": 1700000000u64,
+                                "turn_count": 2,
+                                "preview": "hello",
+                                "active_task_id": tid,
+                            }]
+                        }))
+                        .await;
+                }
+                "sessions/history" => {
+                    let _ = req
+                        .responder
+                        .ok(json!({
+                            "session_id": "sess:abc",
+                            "entries": [
+                                { "kind": "meta", "backend": "agy", "agent_name": "Agy", "model": "gemini-4", "created_at_secs": 1 },
+                                { "kind": "turn", "role": "user", "text": "SECRET_SENTINEL_DO_NOT_AUDIT", "ts_secs": 2 }
+                            ],
+                            "truncated": false,
+                            "total_entries": 2
+                        }))
+                        .await;
+                }
+                "fleet/run_task" => {
+                    let tid = req.params["task_id"].as_str().unwrap().to_string();
+                    *active_tid_clone.lock().unwrap() = Some(tid);
+                    let _ = req.responder.ok(json!({ "accepted": true })).await;
+                }
+                "fleet/cancel" => {
+                    cancelled_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let tid = req.params["task_id"].as_str().unwrap().to_string();
+                    *active_tid_clone.lock().unwrap() = None;
+                    let _ = req.responder.ok(json!({})).await;
+                    let _ = rpc_clone
+                        .notify(
+                            "fleet/task_done",
+                            json!({
+                                "task_id": tid,
+                                "stop_reason": "cancelled",
+                                "error": "task cancelled",
+                                "duration_ms": 5
+                            }),
+                        )
+                        .await;
+                }
+                _ => {
+                    let _ = req.responder.ok(json!({})).await;
+                }
+            }
+        }
+    });
+
+    // Inventory exposes sessions: true.
+    let inv = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(inv.status, 200);
+    let w_view = inv.json()["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "w-sess-e2e")
+        .unwrap()
+        .clone();
+    assert_eq!(w_view["sessions"], true);
+
+    // GET /api/workers/:id/sessions
+    let list = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-sess-e2e/sessions",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(list.status, 200);
+    assert_eq!(list.json()["sessions"][0]["session_id"], "sess:abc");
+
+    // GET /api/workers/:id/sessions/:sid (percent-decoded, invalid rejected with 400)
+    let bad = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-sess-e2e/sessions/a..b",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(bad.status, 400);
+
+    let hist = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-sess-e2e/sessions/sess%3Aabc",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    assert_eq!(hist.status, 200);
+    assert_eq!(hist.json()["entries"].as_array().unwrap().len(), 2);
+
+    // Cookie session hits step-up on terminate (always) and on resume (worker allows outside).
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&json!({ "token": ADMIN_TOKEN }).to_string()),
+    )
+    .await;
+    let csrf = login.json()["csrf"].as_str().unwrap().to_string();
+    let cookie = login
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let origin = format!("http://{}", h.admin_addr);
+
+    let step_term = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-sess-e2e/sessions/sess%3Aabc/terminate",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-MH-CSRF", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(step_term.status, 403);
+    assert_eq!(step_term.json()["step_up_required"], true);
+
+    // Bearer terminate before resume -> 404 session is not running.
+    let term_404 = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-sess-e2e/sessions/sess%3Aabc/terminate",
+        &[("Authorization", &admin)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(term_404.status, 404);
+
+    // Resume via bearer -> 202 task_id, then terminate -> 200 cancelled=true.
+    let resumed = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-sess-e2e/sessions/sess%3Aabc/resume",
+        &[
+            ("Authorization", &admin),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "text": "continue work" }).to_string()),
+    )
+    .await;
+    assert_eq!(resumed.status, 202);
+    let task_id = resumed.json()["task_id"].as_str().unwrap().to_string();
+
+    let terminated = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/w-sess-e2e/sessions/sess%3Aabc/terminate",
+        &[("Authorization", &admin)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(terminated.status, 200);
+    assert_eq!(terminated.json()["cancelled"], true);
+    assert_eq!(terminated.json()["task_id"], task_id);
+
+    // Audit includes session.history.view (without transcript contents), session.resume, session.terminate.
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?limit=50",
+        &[("Authorization", &admin)],
+        None,
+    )
+    .await;
+    let audit_str = serde_json::to_string(&audit.json()).unwrap();
+    assert!(!audit_str.contains("SECRET_SENTINEL_DO_NOT_AUDIT"));
+    let recs = audit.json()["records"].as_array().unwrap().clone();
+    let hv = recs
+        .iter()
+        .find(|r| r["action"] == "session.history.view" && r["outcome"] == "ok")
+        .expect("session.history.view audit");
+    assert_eq!(hv["target"], "w-sess-e2e");
+    assert_eq!(hv["detail"]["session_id"], "sess:abc");
+    assert_eq!(hv["detail"]["entries"], 2);
+    assert_eq!(hv["detail"]["truncated"], false);
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "session.resume" && r["detail"]["session_id"] == "sess:abc")
+    );
+    assert!(
+        recs.iter()
+            .any(|r| r["action"] == "session.terminate" && r["detail"]["session_id"] == "sess:abc")
+    );
+
+    worker_task.abort();
+    drop(rpc);
     drop(h);
 }

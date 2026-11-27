@@ -485,6 +485,8 @@ pub struct WorkerInventoryView {
     pub shell_reattach: bool,
     #[serde(default)]
     pub remote_approval: bool,
+    #[serde(default)]
+    pub sessions: bool,
     pub permission: Option<String>,
     pub cwd: Option<String>,
     pub token_name: Option<String>,

@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader as StdBufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,9 +23,11 @@ use crate::fleet::proto::{
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
     EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
     FLEET_PROTO_VERSION, FleetTicket, LogLine, PermissionRequestParams, RunTaskParams,
-    ShellCloseParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello,
-    WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_encode, backoff_delay, event_to_json,
-    random_hex, read_line_capped, validate_worker_id,
+    SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES,
+    SESSIONS_LIST_MAX, ShellCloseParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome,
+    WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_encode,
+    backoff_delay, event_to_json, random_hex, read_line_capped, validate_session_id,
+    validate_worker_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::proto::{
@@ -34,6 +37,8 @@ use crate::fleet::proto::{
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::pty::PtyProcess;
+use crate::fleet::redact::redact_secrets;
+use crate::history::{HistoryEntry, HistoryStore, cwd_matches};
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 use crate::tools::shell::{ShellArgs, ShellChunk, run_shell_streaming};
 use crate::tools::{HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard};
@@ -281,6 +286,9 @@ struct ActiveTaskEntry {
     cancel_tx: watch::Sender<bool>,
     started_ms: u64,
     summary: String,
+    backend: String,
+    model: Option<String>,
+    session_id: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -503,6 +511,12 @@ impl WorkerRuntime {
             }
             "worker/kill" => {
                 self.handle_kill(req).await;
+            }
+            "sessions/list" => {
+                self.handle_sessions_list(req).await;
+            }
+            "sessions/history" => {
+                self.handle_sessions_history(req).await;
             }
             "harness/tool_call" => {
                 self.handle_tool_call(req).await;
@@ -759,6 +773,124 @@ impl WorkerRuntime {
             );
         }
         let _ = req.responder.ok(json!({ "killed": killed })).await;
+    }
+
+    async fn running_session_snapshots(&self) -> Vec<RunningSessionInfo> {
+        let tasks = self.active_tasks.lock().await;
+        let mut out = Vec::new();
+        for (task_id, entry) in tasks.iter() {
+            let sid = entry.session_id.lock().ok().and_then(|g| g.clone());
+            if let Some(session_id) = sid {
+                out.push(RunningSessionInfo {
+                    task_id: task_id.clone(),
+                    session_id,
+                    started_ms: entry.started_ms,
+                    summary: entry.summary.clone(),
+                    backend: entry.backend.clone(),
+                    model: entry.model.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    async fn handle_sessions_list(&self, req: IncomingRequest) {
+        let limit = if req.params.is_null() {
+            SESSIONS_LIST_MAX
+        } else {
+            let params: SessionsListParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                        .await;
+                    return;
+                }
+            };
+            params
+                .limit
+                .unwrap_or(SESSIONS_LIST_MAX)
+                .clamp(1, SESSIONS_LIST_MAX)
+        };
+        let running = self.running_session_snapshots().await;
+        let cwd = self.guard.root().to_path_buf();
+        let res = tokio::task::spawn_blocking(move || {
+            let store = HistoryStore::default_store();
+            list_worker_sessions(&store, &cwd, &running, limit)
+        })
+        .await;
+        match res {
+            Ok(Ok(val)) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err(err)) => {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("failed to list sessions: {err:#}"),
+                    )
+                    .await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("sessions/list task failed: {err}"),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_sessions_history(&self, req: IncomingRequest) {
+        let params: SessionHistoryParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if let Err(err) = validate_session_id(&params.session_id) {
+            let _ = req
+                .responder
+                .err(ERR_INVALID_PARAMS, format!("invalid session_id: {err}"))
+                .await;
+            return;
+        }
+        let max_bytes = params
+            .max_bytes
+            .unwrap_or(SESSION_HISTORY_MAX_BYTES)
+            .min(SESSION_HISTORY_MAX_BYTES);
+        let cwd = self.guard.root().to_path_buf();
+        let sid = params.session_id;
+        let res = tokio::task::spawn_blocking(move || {
+            let store = HistoryStore::default_store();
+            get_worker_session_history(&store, &cwd, &sid, max_bytes)
+        })
+        .await;
+        match res {
+            Ok(Ok(val)) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Ok(Err((code, msg))) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("sessions/history task failed: {err}"),
+                    )
+                    .await;
+            }
+        }
     }
 
     async fn handle_tool_call(&self, req: IncomingRequest) {
@@ -1404,6 +1536,15 @@ impl WorkerRuntime {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let task_summary = truncate_chars(&params.prompt, PROCESS_SUMMARY_MAX_CHARS);
+        let task_backend = params
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agy")
+            .to_string();
+        let task_model = params.model.clone();
+        let active_session_id = Arc::new(std::sync::Mutex::new(None));
         {
             let mut tasks = self.active_tasks.lock().await;
             if tasks.len() >= self.cfg.max_tasks {
@@ -1429,6 +1570,9 @@ impl WorkerRuntime {
                     cancel_tx,
                     started_ms: now_ms(),
                     summary: task_summary,
+                    backend: task_backend,
+                    model: task_model,
+                    session_id: Arc::clone(&active_session_id),
                 },
             );
         }
@@ -1442,7 +1586,7 @@ impl WorkerRuntime {
 
         let rt = Arc::clone(self);
         tokio::spawn(async move {
-            run_fleet_task(rt, params, cancel_rx).await;
+            run_fleet_task(rt, params, cancel_rx, active_session_id).await;
         });
     }
 
@@ -1726,14 +1870,270 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RunningSessionInfo {
+    task_id: String,
+    session_id: String,
+    started_ms: u64,
+    summary: String,
+    backend: String,
+    model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct SessionsListParams {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SessionHistoryParams {
+    session_id: String,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+fn sanitize_session_text(s: &str, max_chars: usize) -> String {
+    truncate_chars(&redact_secrets(s), max_chars)
+}
+
+fn session_in_worker_cwd(
+    store: &HistoryStore,
+    cwd: &Path,
+    session_id: &str,
+) -> anyhow::Result<bool> {
+    let sessions = store.list_sessions(Some(cwd), usize::MAX)?;
+    Ok(sessions.iter().any(|s| s.session_id == session_id))
+}
+
+fn file_meta_matches_cwd(path: &Path, cwd: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let canonical_filter = std::fs::canonicalize(cwd).ok();
+    let reader = StdBufReader::new(file.take(64 * 1024));
+    for line in reader.lines().take(16) {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(HistoryEntry::Meta {
+            cwd: stored_cwd, ..
+        }) = serde_json::from_str::<HistoryEntry>(trimmed)
+        {
+            return cwd_matches(&stored_cwd, cwd, canonical_filter.as_deref());
+        }
+    }
+    false
+}
+
+fn list_worker_sessions(
+    store: &HistoryStore,
+    cwd: &Path,
+    running: &[RunningSessionInfo],
+    limit: usize,
+) -> anyhow::Result<Value> {
+    let limit = limit.clamp(1, SESSIONS_LIST_MAX);
+    let mut active_by_sid: HashMap<&str, &RunningSessionInfo> = HashMap::new();
+    for r in running {
+        active_by_sid.entry(r.session_id.as_str()).or_insert(r);
+    }
+
+    let mut seen_sids: HashSet<String> = HashSet::new();
+    let mut items: Vec<(u64, Value)> = Vec::new();
+    for s in store.list_sessions(Some(cwd), usize::MAX)? {
+        let active_task_id = active_by_sid
+            .get(s.session_id.as_str())
+            .map(|r| r.task_id.clone());
+        let preview = sanitize_session_text(&s.preview, 200);
+        let updated_at_secs = s.updated_at_secs;
+        seen_sids.insert(s.session_id.clone());
+        items.push((
+            updated_at_secs,
+            json!({
+                "session_id": s.session_id,
+                "backend": s.backend,
+                "agent_name": s.agent_name,
+                "model": s.model,
+                "updated_at_secs": updated_at_secs,
+                "turn_count": s.turn_count,
+                "preview": preview,
+                "active_task_id": active_task_id,
+            }),
+        ));
+    }
+
+    for r in running {
+        if seen_sids.contains(&r.session_id) {
+            continue;
+        }
+        let updated_at_secs = r.started_ms / 1000;
+        let preview = sanitize_session_text(&r.summary, 200);
+        items.push((
+            updated_at_secs,
+            json!({
+                "session_id": r.session_id,
+                "backend": r.backend,
+                "agent_name": r.backend,
+                "model": r.model,
+                "updated_at_secs": updated_at_secs,
+                "turn_count": 0usize,
+                "preview": preview,
+                "active_task_id": r.task_id,
+            }),
+        ));
+    }
+
+    items.sort_by(|(a_ts, a_val), (b_ts, b_val)| {
+        b_ts.cmp(a_ts).then_with(|| {
+            a_val["session_id"]
+                .as_str()
+                .cmp(&b_val["session_id"].as_str())
+        })
+    });
+    items.truncate(limit);
+    let sessions: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+    Ok(json!({ "sessions": sessions }))
+}
+
+fn get_worker_session_history(
+    store: &HistoryStore,
+    cwd: &Path,
+    session_id: &str,
+    max_bytes: usize,
+) -> std::result::Result<Value, (i64, String)> {
+    validate_session_id(session_id)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid session_id: {e}")))?;
+    let budget = max_bytes.min(SESSION_HISTORY_MAX_BYTES);
+
+    let path = store.session_path(session_id);
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > SESSION_HISTORY_FILE_MAX_BYTES
+    {
+        if file_meta_matches_cwd(&path, cwd) {
+            return Err((ERR_INVALID_PARAMS, "history too large".to_string()));
+        }
+        return Err((
+            ERR_DENIED,
+            "session not in this worker's workspace".to_string(),
+        ));
+    }
+
+    let in_cwd = session_in_worker_cwd(store, cwd, session_id).map_err(|e| {
+        (
+            ERR_INVALID_PARAMS,
+            format!("failed to list sessions: {e:#}"),
+        )
+    })?;
+    if !in_cwd {
+        return Err((
+            ERR_DENIED,
+            "session not in this worker's workspace".to_string(),
+        ));
+    }
+
+    let entries = store
+        .load_entries(session_id)
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to load history: {e:#}")))?;
+
+    let sanitized: Vec<Value> = entries
+        .into_iter()
+        .map(|entry| match entry {
+            HistoryEntry::Meta {
+                backend,
+                agent_name,
+                model,
+                created_at_secs,
+                ..
+            } => json!({
+                "kind": "meta",
+                "backend": sanitize_session_text(&backend, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "agent_name": sanitize_session_text(&agent_name, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "model": model
+                    .as_deref()
+                    .map(|m| sanitize_session_text(m, SESSION_HISTORY_ENTRY_MAX_CHARS)),
+                "created_at_secs": created_at_secs,
+            }),
+            HistoryEntry::Turn {
+                role,
+                text,
+                ts_secs,
+                ..
+            } => json!({
+                "kind": "turn",
+                "role": sanitize_session_text(&role, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "text": sanitize_session_text(&text, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "ts_secs": ts_secs,
+            }),
+            HistoryEntry::Tool {
+                name,
+                summary,
+                is_error,
+                ts_secs,
+            } => json!({
+                "kind": "tool",
+                "name": sanitize_session_text(&name, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "summary": sanitize_session_text(&summary, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "is_error": is_error,
+                "ts_secs": ts_secs,
+            }),
+            HistoryEntry::Subagent {
+                session_id,
+                backend,
+                model,
+                task_summary,
+                status,
+                ts_secs,
+                ..
+            } => json!({
+                "kind": "subagent",
+                "session_id": sanitize_session_text(&session_id, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "backend": sanitize_session_text(&backend, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "model": model
+                    .as_deref()
+                    .map(|m| sanitize_session_text(m, SESSION_HISTORY_ENTRY_MAX_CHARS)),
+                "task_summary": sanitize_session_text(&task_summary, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "status": sanitize_session_text(&status, SESSION_HISTORY_ENTRY_MAX_CHARS),
+                "ts_secs": ts_secs,
+            }),
+        })
+        .collect();
+
+    let total_entries = sanitized.len();
+    let mut kept_rev = Vec::new();
+    let mut used_bytes = 2usize; // JSON array `[]`
+    for item in sanitized.into_iter().rev() {
+        let item_bytes = serde_json::to_vec(&item).map(|b| b.len()).unwrap_or(0);
+        let sep = if kept_rev.is_empty() { 0 } else { 1 };
+        if used_bytes + sep + item_bytes > budget {
+            break;
+        }
+        used_bytes += sep + item_bytes;
+        kept_rev.push(item);
+    }
+    kept_rev.reverse();
+    let truncated = kept_rev.len() < total_entries;
+
+    Ok(json!({
+        "session_id": session_id,
+        "entries": kept_rev,
+        "truncated": truncated,
+        "total_entries": total_entries,
+    }))
+}
+
 async fn run_fleet_task(
     rt: Arc<WorkerRuntime>,
     params: RunTaskParams,
     cancel_rx: watch::Receiver<bool>,
+    active_session_id: Arc<std::sync::Mutex<Option<String>>>,
 ) {
     let started = Instant::now();
     let task_id = params.task_id.clone();
-    let (stop_reason, error) = execute_fleet_task(&rt, params, cancel_rx).await;
+    let (stop_reason, error) = execute_fleet_task(&rt, params, cancel_rx, active_session_id).await;
     let duration_ms = started.elapsed().as_millis() as u64;
     if let Some(ref err) = error {
         wlog!(
@@ -1775,6 +2175,7 @@ async fn execute_fleet_task(
     rt: &WorkerRuntime,
     params: RunTaskParams,
     mut cancel_rx: watch::Receiver<bool>,
+    active_session_id: Arc<std::sync::Mutex<Option<String>>>,
 ) -> (Option<String>, Option<String>) {
     if *cancel_rx.borrow() {
         return (
@@ -1782,6 +2183,47 @@ async fn execute_fleet_task(
             Some("task cancelled".to_string()),
         );
     }
+
+    let resume_session = if let Some(ref sid) = params.resume_session {
+        if let Err(err) = validate_session_id(sid) {
+            return (None, Some(format!("invalid resume_session id: {err}")));
+        }
+        if !rt.cfg.persist_history {
+            return (
+                None,
+                Some(
+                    "session resume requires --history (persist_history) on the worker".to_string(),
+                ),
+            );
+        }
+        let cwd = rt.guard.root().to_path_buf();
+        let sid_owned = sid.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            let store = HistoryStore::default_store();
+            session_in_worker_cwd(&store, &cwd, &sid_owned)
+        })
+        .await;
+        match check {
+            Ok(Ok(true)) => Some(sid.clone()),
+            Ok(Ok(false)) => {
+                return (
+                    None,
+                    Some(format!(
+                        "session `{sid}` not found in this worker's workspace"
+                    )),
+                );
+            }
+            Ok(Err(err)) => {
+                return (
+                    None,
+                    Some(format!("failed to check session history: {err:#}")),
+                );
+            }
+            Err(err) => return (None, Some(format!("session check task failed: {err}"))),
+        }
+    } else {
+        None
+    };
 
     let backend = match params
         .backend
@@ -1807,7 +2249,7 @@ async fn execute_fleet_task(
         disable_mcp: false,
         model: params.model.clone(),
         reasoning: params.reasoning.clone(),
-        resume_session: None,
+        resume_session,
         persist_history: rt.cfg.persist_history,
     };
 
@@ -1897,6 +2339,9 @@ async fn execute_fleet_task(
             return (Some("cancelled".to_string()), Some("task cancelled".to_string()));
         }
     };
+    if let Ok(mut guard) = active_session_id.lock() {
+        *guard = Some(session.session_id().to_string());
+    }
 
     let effective_prompt = if let Some(ref pol) = advisor {
         format!(
@@ -2144,6 +2589,7 @@ async fn run_worker_connection(
             shell_reattach: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
             introspect: true,
             remote_approval: cfg.permission == PermissionMode::Ask && cfg.allow_prompt,
+            sessions: cfg.persist_history,
         },
     };
     let mut hello_line = serde_json::to_string(&hello)?;
@@ -3406,5 +3852,291 @@ mod tests {
             select_remote_permission_decision(false, &opts),
             PermissionDecision::Reject
         ));
+    }
+
+    #[test]
+    fn worker_sessions_list_filters_cwd_redacts_and_includes_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(dir.path().join("hist"));
+        let ws1 = dir.path().join("ws1");
+        let ws2 = dir.path().join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        store
+            .init_session("sess-ws1", "agy", "Agy", &ws1, Some("gemini-4"))
+            .unwrap();
+        store
+            .append_turn(
+                "sess-ws1",
+                "user",
+                "debug token=sk-0123456789abcdef please",
+                Some("gemini-4"),
+            )
+            .unwrap();
+        store
+            .init_session("sess-ws2", "claude", "Claude", &ws2, None)
+            .unwrap();
+        store
+            .append_turn("sess-ws2", "user", "other workspace", None)
+            .unwrap();
+
+        let running = vec![
+            RunningSessionInfo {
+                task_id: "t-1".to_string(),
+                session_id: "sess-ws1".to_string(),
+                started_ms: 1_700_000_000_000,
+                summary: "running".to_string(),
+                backend: "agy".to_string(),
+                model: Some("gemini-4".to_string()),
+            },
+            RunningSessionInfo {
+                task_id: "t-2".to_string(),
+                session_id: "sess-live-only".to_string(),
+                started_ms: 1_700_000_100_000,
+                summary: "live prompt with mht_0123456789abcdef secret".to_string(),
+                backend: "claude".to_string(),
+                model: None,
+            },
+        ];
+
+        let listed = list_worker_sessions(&store, &ws1, &running, 50).unwrap();
+        let sessions = listed["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(
+            sessions
+                .iter()
+                .all(|s| s["session_id"].as_str() != Some("sess-ws2")),
+            "other cwd session should be excluded: {sessions:?}"
+        );
+
+        let live_only = sessions
+            .iter()
+            .find(|s| s["session_id"] == "sess-live-only")
+            .unwrap();
+        assert_eq!(live_only["active_task_id"], "t-2");
+        let live_preview = live_only["preview"].as_str().unwrap();
+        assert!(!live_preview.contains("mht_0123456789abcdef"));
+        assert!(live_preview.contains("[REDACTED]"));
+
+        let hist_row = sessions
+            .iter()
+            .find(|s| s["session_id"] == "sess-ws1")
+            .unwrap();
+        assert_eq!(hist_row["active_task_id"], "t-1");
+        assert_eq!(hist_row["turn_count"], 1);
+        let hist_preview = hist_row["preview"].as_str().unwrap();
+        assert!(!hist_preview.contains("sk-0123456789abcdef"));
+        assert!(hist_preview.contains("[REDACTED]"));
+
+        // Limit = 1 returns at most 1 item.
+        let one = list_worker_sessions(&store, &ws1, &running, 1).unwrap();
+        assert_eq!(one["sessions"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn worker_session_history_sanitizes_redacts_budgets_and_enforces_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(dir.path().join("hist"));
+        let ws1 = dir.path().join("ws1");
+        let ws2 = dir.path().join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+
+        // Session in ws2 is denied when queried for ws1.
+        store
+            .init_session("sess-other", "agy", "Agy", &ws2, None)
+            .unwrap();
+        let err = get_worker_session_history(&store, &ws1, "sess-other", SESSION_HISTORY_MAX_BYTES)
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+
+        // Invalid session ids are rejected.
+        for bad in ["", ".dot", "a..b", "a/b", &"x".repeat(129)] {
+            let err = get_worker_session_history(&store, &ws1, bad, SESSION_HISTORY_MAX_BYTES)
+                .unwrap_err();
+            assert_eq!(err.0, ERR_INVALID_PARAMS, "bad id `{bad}`");
+        }
+
+        // Session in ws1 with secrets and long text.
+        store
+            .init_session("sess-ok", "agy", "Agy", &ws1, Some("m1"))
+            .unwrap();
+        store
+            .append_entry(
+                "sess-ok",
+                &HistoryEntry::Turn {
+                    role: "user".to_string(),
+                    text: format!(
+                        "Authorization: Bearer secret_tok_999 {}",
+                        "z".repeat(SESSION_HISTORY_ENTRY_MAX_CHARS + 200)
+                    ),
+                    model: None,
+                    ts_secs: 10,
+                },
+            )
+            .unwrap();
+        store
+            .append_entry(
+                "sess-ok",
+                &HistoryEntry::Tool {
+                    name: "shell".to_string(),
+                    summary: "DB_PASSWORD=hunter2 ok".to_string(),
+                    is_error: false,
+                    ts_secs: 11,
+                },
+            )
+            .unwrap();
+        store
+            .append_entry(
+                "sess-ok",
+                &HistoryEntry::Subagent {
+                    session_id: "sub-1".to_string(),
+                    backend: "claude".to_string(),
+                    model: Some("sonnet".to_string()),
+                    worker: Some("w1".to_string()),
+                    task_summary: "check ghp_0123456789abcdef".to_string(),
+                    status: "done".to_string(),
+                    ts_secs: 12,
+                    role: Some("coder".to_string()),
+                },
+            )
+            .unwrap();
+
+        let full =
+            get_worker_session_history(&store, &ws1, "sess-ok", SESSION_HISTORY_MAX_BYTES).unwrap();
+        assert_eq!(full["truncated"], false);
+        assert_eq!(full["total_entries"], 4);
+        let entries = full["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["kind"], "meta");
+        assert!(entries[0].get("cwd").is_none());
+        assert_eq!(entries[1]["kind"], "turn");
+        let turn_text = entries[1]["text"].as_str().unwrap();
+        assert!(!turn_text.contains("secret_tok_999"));
+        assert!(turn_text.contains("Bearer [REDACTED]"));
+        assert_eq!(turn_text.chars().count(), SESSION_HISTORY_ENTRY_MAX_CHARS);
+        assert_eq!(entries[2]["kind"], "tool");
+        assert_eq!(entries[2]["summary"], "DB_PASSWORD=[REDACTED] ok");
+        assert_eq!(entries[3]["kind"], "subagent");
+        assert_eq!(entries[3]["task_summary"], "check [REDACTED]");
+        assert!(entries[3].get("worker").is_none());
+
+        // Budget truncation keeps newest entries that fit.
+        let one_entry_budget = serde_json::to_vec(&entries[3]).unwrap().len() + 20;
+        let budgeted =
+            get_worker_session_history(&store, &ws1, "sess-ok", one_entry_budget).unwrap();
+        assert_eq!(budgeted["truncated"], true);
+        assert_eq!(budgeted["total_entries"], 4);
+        let kept = budgeted["entries"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["kind"], "subagent");
+
+        // Oversized history file in worker cwd is refused.
+        store
+            .init_session("sess-huge", "agy", "Agy", &ws1, None)
+            .unwrap();
+        let huge_path = store.session_path("sess-huge");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&huge_path)
+            .unwrap();
+        f.set_len(SESSION_HISTORY_FILE_MAX_BYTES + 1).unwrap();
+        let err = get_worker_session_history(&store, &ws1, "sess-huge", SESSION_HISTORY_MAX_BYTES)
+            .unwrap_err();
+        assert_eq!(err.0, ERR_INVALID_PARAMS);
+        assert!(err.1.contains("history too large"));
+    }
+
+    #[tokio::test]
+    async fn worker_rpc_sessions_and_execute_resume_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.persist_history = false;
+        let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+
+        // Invalid session_id rejected by sessions/history RPC.
+        let err = peer
+            .request("sessions/history", json!({ "session_id": "../bad" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("-32602"));
+
+        // Unknown session returns denied.
+        let err = peer
+            .request(
+                "sessions/history",
+                json!({ "session_id": "nonexistent-sess-123" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("-32006"));
+
+        // Running task with an active session_id appears in sessions/list.
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        rt.active_tasks.lock().await.insert(
+            "t-live".to_string(),
+            ActiveTaskEntry {
+                cancel_tx,
+                started_ms: 1_700_000_500_000,
+                summary: "inspect token=mht_0123456789abcdef".to_string(),
+                backend: "agy".to_string(),
+                model: None,
+                session_id: Arc::new(std::sync::Mutex::new(Some("live-sess-1".to_string()))),
+            },
+        );
+        let listed = peer
+            .request("sessions/list", json!({ "limit": 10 }))
+            .await
+            .unwrap();
+        let arr = listed["sessions"].as_array().unwrap();
+        let row = arr
+            .iter()
+            .find(|s| s["session_id"] == "live-sess-1")
+            .expect("live session listed");
+        assert_eq!(row["active_task_id"], "t-live");
+        assert!(
+            !row["preview"]
+                .as_str()
+                .unwrap()
+                .contains("mht_0123456789abcdef")
+        );
+
+        // execute_fleet_task rejects invalid resume_session and missing persist_history.
+        let (_ctx, crx) = watch::channel(false);
+        let sid_slot = Arc::new(std::sync::Mutex::new(None));
+        let bad_params = RunTaskParams {
+            task_id: "t-bad".to_string(),
+            ticket: "tk".to_string(),
+            prompt: "hi".to_string(),
+            backend: None,
+            model: None,
+            reasoning: None,
+            timeout_secs: Some(5),
+            show_thoughts: false,
+            advisor: None,
+            resume_session: Some("..".to_string()),
+        };
+        let (sr, err_msg) = execute_fleet_task(&rt, bad_params, crx, Arc::clone(&sid_slot)).await;
+        assert!(sr.is_none());
+        assert!(err_msg.unwrap().contains("invalid resume_session id"));
+
+        let (_ctx2, crx2) = watch::channel(false);
+        let no_hist_params = RunTaskParams {
+            task_id: "t-nohist".to_string(),
+            ticket: "tk".to_string(),
+            prompt: "hi".to_string(),
+            backend: None,
+            model: None,
+            reasoning: None,
+            timeout_secs: Some(5),
+            show_thoughts: false,
+            advisor: None,
+            resume_session: Some("valid-sess-1".to_string()),
+        };
+        let (sr, err_msg) = execute_fleet_task(&rt, no_hist_params, crx2, sid_slot).await;
+        assert!(sr.is_none());
+        assert!(err_msg.unwrap().contains("persist_history"));
+
+        task.abort();
     }
 }

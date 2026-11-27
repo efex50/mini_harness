@@ -38,7 +38,9 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("PATCH", ["workers", _]) => AdminLevel::Operator,
         (
             "GET" | "HEAD" | "OPTIONS",
-            ["workers", _, "stream" | "logs" | "processes"] | ["tasks", _, "output"],
+            ["workers", _, "stream" | "logs" | "processes" | "sessions"]
+            | ["workers", _, "sessions", _]
+            | ["tasks", _, "output"],
         ) if path.starts_with("/api/") => AdminLevel::Operator,
         ("GET" | "HEAD" | "OPTIONS", ["exec"] | ["exec", _] | ["exec", _, "stream"])
             if path.starts_with("/api/") =>
@@ -46,6 +48,7 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             AdminLevel::Operator
         }
         ("POST", ["workers", _, "control" | "prompt" | "exec" | "cancel"]) => AdminLevel::Operator,
+        ("POST", ["workers", _, "sessions", _, "resume" | "terminate"]) => AdminLevel::Operator,
         ("POST", ["workers", _, "processes", "kill"]) => AdminLevel::Operator,
         ("POST", ["exec"] | ["exec", _, "cancel"]) => AdminLevel::Operator,
         ("POST", ["tasks", _, "rerun"]) => AdminLevel::Operator,
@@ -99,6 +102,14 @@ mod tests {
             ("GET", "/api/workers/w1/logs", Operator),
             ("GET", "/api/workers/w1/processes", Operator),
             ("POST", "/api/workers/w1/processes/kill", Operator),
+            ("GET", "/api/workers/w1/sessions", Operator),
+            ("GET", "/api/workers/w1/sessions/abc", Operator),
+            ("POST", "/api/workers/w1/sessions/abc/resume", Operator),
+            ("POST", "/api/workers/w1/sessions/abc/terminate", Operator),
+            ("POST", "/api/workers/w1/sessions", Admin),
+            ("DELETE", "/api/workers/w1/sessions/abc", Admin),
+            ("GET", "/api/workers/w1/sessions/abc/resume", Admin),
+            ("POST", "/api/workers/w1/sessions/abc/other", Admin),
             ("POST", "/api/workers/w1/logs", Admin),
             ("POST", "/api/workers/w1/processes", Admin),
             ("GET", "/api/workers/w1/processes/kill", Admin),

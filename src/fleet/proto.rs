@@ -97,6 +97,9 @@ pub struct WorkerCaps {
     /// Worker forwards permission requests of prompt tasks to the server (`fleet/permission_request`).
     #[serde(default)]
     pub remote_approval: bool,
+    /// Worker supports `sessions/list`, `sessions/history`, and `RunTaskParams.resume_session`.
+    #[serde(default)]
+    pub sessions: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +266,8 @@ pub struct RunTaskParams {
     pub show_thoughts: bool,
     #[serde(default)]
     pub advisor: Option<AdvisorPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session: Option<String>,
 }
 
 /// Server -> worker `fleet/exec_stream` request: run `command` in the shell sandbox and stream
@@ -391,6 +396,11 @@ pub const APPROVAL_MAX_PENDING: usize = 64;
 pub const APPROVAL_MAX_PENDING_PER_TASK: usize = 4;
 pub const APPROVAL_TITLE_MAX_CHARS: usize = 256;
 pub const APPROVAL_SUMMARY_MAX_CHARS: usize = 4000;
+
+pub const SESSIONS_LIST_MAX: usize = 200;
+pub const SESSION_HISTORY_MAX_BYTES: usize = 256 * 1024;
+pub const SESSION_HISTORY_ENTRY_MAX_CHARS: usize = 4000;
+pub const SESSION_HISTORY_FILE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Worker -> server `fleet/permission_request`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -575,6 +585,26 @@ pub fn validate_worker_id(id: &str) -> anyhow::Result<()> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         bail!("worker id `{id}` may only contain [A-Za-z0-9._-]");
+    }
+    Ok(())
+}
+
+/// Validates an ACP session ID (1..=128 bytes, `[A-Za-z0-9._:-]`, not starting with `.`, no `..`).
+pub fn validate_session_id(id: &str) -> anyhow::Result<()> {
+    if id.is_empty() || id.len() > 128 {
+        bail!("session id must be 1..=128 bytes");
+    }
+    if id.starts_with('.') {
+        bail!("session id cannot start with `.`");
+    }
+    if id.contains("..") {
+        bail!("session id cannot contain `..`");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        bail!("session id `{id}` may only contain [A-Za-z0-9._:-]");
     }
     Ok(())
 }
@@ -1141,5 +1171,22 @@ mod tests {
         .unwrap();
         assert!(!caps.remote_approval);
         assert!(!caps.shell_reattach);
+        assert!(!caps.sessions);
+    }
+
+    #[test]
+    fn validate_session_id_rules() {
+        assert!(validate_session_id("abc-123_XYZ:0.1").is_ok());
+        assert!(validate_session_id("a").is_ok());
+        assert!(validate_session_id(&"x".repeat(128)).is_ok());
+
+        assert!(validate_session_id("").is_err());
+        assert!(validate_session_id(&"x".repeat(129)).is_err());
+        assert!(validate_session_id(".hidden").is_err());
+        assert!(validate_session_id("..").is_err());
+        assert!(validate_session_id("a..b").is_err());
+        assert!(validate_session_id("a/b").is_err());
+        assert!(validate_session_id("a\\b").is_err());
+        assert!(validate_session_id("a b").is_err());
     }
 }

@@ -1116,6 +1116,7 @@ pub async fn run_fleet_prompt(
     show_thoughts: bool,
     json_out: bool,
     advisor: Option<AdvisorPolicy>,
+    resume_session: Option<String>,
 ) -> i32 {
     if let Err(err) = Selector::parse(&selector) {
         eprintln!("invalid selector `{selector}`: {err}");
@@ -1148,6 +1149,12 @@ pub async fn run_fleet_prompt(
     }
     if let Some(adv) = advisor {
         params["advisor"] = json!(adv);
+    }
+    if let Some(sid) = resume_session
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        params["resume_session"] = Value::String(sid);
     }
 
     let active_task_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));

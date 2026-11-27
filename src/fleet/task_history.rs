@@ -664,14 +664,21 @@ pub fn prompt_params_json(
     reasoning: Option<&str>,
     timeout_secs: u64,
     show_thoughts: bool,
+    resume_session: Option<&str>,
 ) -> Value {
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "backend": backend,
         "model": model,
         "reasoning": reasoning,
         "timeout_secs": timeout_secs,
         "show_thoughts": show_thoughts,
-    })
+    });
+    if let Some(sid) = resume_session
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("resume_session".to_string(), Value::String(sid.to_string()));
+    }
+    obj
 }
 
 /// Bounded in-memory byte buffer retaining at most `cap_per_side` head bytes and `cap_per_side`

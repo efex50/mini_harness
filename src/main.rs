@@ -710,6 +710,8 @@ enum FleetSubcommand {
         advisor_model: Option<String>,
         #[arg(long, value_name = "N", default_value_t = 3)]
         advisor_max_calls: usize,
+        #[arg(long, value_name = "SESSION_ID")]
+        resume_session: Option<String>,
     },
     /// Cancel an active fleet prompt task
     Cancel { task_id: String },
@@ -1637,6 +1639,7 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
             advisor,
             advisor_model,
             advisor_max_calls,
+            resume_session,
         } => {
             let prompt_text = match prompt {
                 Some(p) => p,
@@ -1704,6 +1707,7 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
                 show_thoughts,
                 json,
                 advisor_opt,
+                resume_session,
             )
             .await
         }

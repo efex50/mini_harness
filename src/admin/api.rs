@@ -43,10 +43,13 @@ use crate::admin::workers::{
 use crate::config::BackendPreset;
 use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
-use crate::fleet::proto::{ControlAction, ERR_DENIED, random_hex_secure, validate_worker_id};
+use crate::fleet::proto::{
+    ControlAction, ERR_DENIED, SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, random_hex_secure,
+    validate_session_id, validate_worker_id,
+};
 use crate::fleet::registry::ConnEvent;
 use crate::fleet::runbooks::{RunbookError, RunbookInput};
-use crate::fleet::server::{ApprovalAuthority, ShellEvent, ShellHandle};
+use crate::fleet::server::{ApprovalAuthority, CancelAuthority, ShellEvent, ShellHandle};
 use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
@@ -557,9 +560,10 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
             Some("shutdown" | "restart")
         )
         .then_some("worker shutdown/restart"),
-        ["workers", id, "exec" | "prompt"] => {
+        ["workers", id, "exec" | "prompt"] | ["workers", id, "sessions", _, "resume"] => {
             worker_outside(id).then_some("worker allows access outside its workspace")
         }
+        ["workers", _, "sessions", _, "terminate"] => Some("terminate agent session"),
         ["exec"] => body
             .get("selector")
             .and_then(Value::as_str)
@@ -626,6 +630,18 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         }
         ["workers", id, "processes", "kill"] if method == "POST" => {
             ("worker.process.kill".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id, "sessions"] if method == "GET" => {
+            ("session.list".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id, "sessions", _] if method == "GET" => {
+            ("session.history.view".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id, "sessions", _, "resume"] => {
+            ("session.resume".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id, "sessions", _, "terminate"] => {
+            ("session.terminate".to_string(), Some((*id).to_string()))
         }
         ["recordings"] if method == "GET" => ("recording.list".to_string(), None),
         ["recordings", id] if method == "GET" => {
@@ -731,6 +747,20 @@ fn record_admin_audit(
         }
         if let Some(id) = body.get("id").and_then(Value::as_str) {
             detail.insert("id".to_string(), Value::String(truncate_detail(id)));
+        }
+    }
+    if action.starts_with("session.") {
+        let segs: Vec<&str> = req
+            .path
+            .trim_start_matches("/api/")
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(raw_sid) = segs.get(3) {
+            let sid = percent_decode(raw_sid);
+            if !sid.is_empty() {
+                detail.insert("session_id".to_string(), Value::String(sid));
+            }
         }
     }
     if action == "runbook.run"
@@ -937,6 +967,11 @@ async fn handle_task_rerun(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             };
+            let resume_session = orig
+                .params
+                .get("resume_session")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             match app
                 .workers
                 .start_prompt(
@@ -945,6 +980,7 @@ async fn handle_task_rerun(
                     actor.clone(),
                     identity.principal.token_name.clone(),
                     Some(orig.id),
+                    resume_session,
                 )
                 .await
             {
@@ -1144,6 +1180,7 @@ async fn dispatch_authenticated(
                     actor.clone(),
                     identity.principal.token_name.clone(),
                     None,
+                    None,
                 )
                 .await
             {
@@ -1208,6 +1245,171 @@ async fn dispatch_authenticated(
             match app.core.worker_control(id, body.action).await {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/sessions") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/sessions") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            let limit = match query_param(req.query.as_deref(), "limit").filter(|s| !s.is_empty()) {
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) => Some(v.clamp(1, SESSIONS_LIST_MAX)),
+                    Err(_) => {
+                        return HttpResponse::error_json(400, "invalid `limit` query parameter");
+                    }
+                },
+                None => None,
+            };
+            match app.core.worker_sessions(id, limit).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", p) if parse_worker_session_id(p).is_some() => {
+            let (id, raw_sid) = parse_worker_session_id(p).expect("checked is_some");
+            let sid = percent_decode(raw_sid);
+            if let Err(err) = validate_session_id(&sid) {
+                app.core.audit.error(
+                    "session.history.view",
+                    actor.clone(),
+                    Some(id.to_string()),
+                    json!({ "status": 400 }),
+                    format!("invalid session id: {err}"),
+                );
+                return HttpResponse::error_json(400, &format!("invalid session id: {err}"));
+            }
+            let max_bytes =
+                match query_param(req.query.as_deref(), "max_bytes").filter(|s| !s.is_empty()) {
+                    Some(raw) => match raw.parse::<usize>() {
+                        Ok(v) => Some(v.min(SESSION_HISTORY_MAX_BYTES)),
+                        Err(_) => {
+                            app.core.audit.error(
+                                "session.history.view",
+                                actor.clone(),
+                                Some(id.to_string()),
+                                json!({ "session_id": sid, "status": 400 }),
+                                "invalid `max_bytes` query parameter".to_string(),
+                            );
+                            return HttpResponse::error_json(
+                                400,
+                                "invalid `max_bytes` query parameter",
+                            );
+                        }
+                    },
+                    None => None,
+                };
+            match app.core.worker_session_history(id, &sid, max_bytes).await {
+                Ok(v) => {
+                    let entries = v
+                        .get("entries")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                    app.core.audit.ok(
+                        "session.history.view",
+                        actor.clone(),
+                        Some(id.to_string()),
+                        json!({
+                            "session_id": sid,
+                            "entries": entries,
+                            "truncated": truncated,
+                            "status": 200,
+                        }),
+                    );
+                    HttpResponse::json(200, &v)
+                }
+                Err((status, msg)) => {
+                    let detail = json!({
+                        "session_id": sid,
+                        "status": status,
+                    });
+                    if status == 403 {
+                        app.core.audit.denied(
+                            "session.history.view",
+                            actor.clone(),
+                            Some(id.to_string()),
+                            detail,
+                            msg.clone(),
+                        );
+                    } else {
+                        app.core.audit.error(
+                            "session.history.view",
+                            actor.clone(),
+                            Some(id.to_string()),
+                            detail,
+                            msg.clone(),
+                        );
+                    }
+                    HttpResponse::error_json(status, &msg)
+                }
+            }
+        }
+        ("POST", p) if parse_worker_session_action(p, "resume").is_some() => {
+            let (id, raw_sid) = parse_worker_session_action(p, "resume").expect("checked is_some");
+            let sid = percent_decode(raw_sid);
+            if let Err(err) = validate_session_id(&sid) {
+                return HttpResponse::error_json(400, &format!("invalid session id: {err}"));
+            }
+            let body: WorkerPromptBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            match app
+                .workers
+                .start_prompt(
+                    id,
+                    body,
+                    actor.clone(),
+                    identity.principal.token_name.clone(),
+                    None,
+                    Some(sid),
+                )
+                .await
+            {
+                Ok(task_id) => HttpResponse::json(202, &json!({ "task_id": task_id })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if parse_worker_session_action(p, "terminate").is_some() => {
+            let (id, raw_sid) =
+                parse_worker_session_action(p, "terminate").expect("checked is_some");
+            let sid = percent_decode(raw_sid);
+            if let Err(err) = validate_session_id(&sid) {
+                return HttpResponse::error_json(400, &format!("invalid session id: {err}"));
+            }
+            let listed = match app.core.worker_sessions(id, Some(SESSIONS_LIST_MAX)).await {
+                Ok(v) => v,
+                Err((status, msg)) => return HttpResponse::error_json(status, &msg),
+            };
+            let Some(task_id) = listed
+                .get("sessions")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|item| {
+                        (item.get("session_id").and_then(Value::as_str) == Some(sid.as_str()))
+                            .then(|| item.get("active_task_id").and_then(Value::as_str))
+                            .flatten()
+                    })
+                })
+                .map(ToString::to_string)
+            else {
+                return HttpResponse::error_json(404, "session is not running");
+            };
+            let authority = if identity.principal.level >= AdminLevel::Admin {
+                CancelAuthority::AdminFull
+            } else {
+                CancelAuthority::AdminOperator
+            };
+            match app
+                .core
+                .fleet
+                .cancel_task(&task_id, authority, None, Some(id))
+            {
+                Ok(cancelled) => {
+                    HttpResponse::json(200, &json!({ "cancelled": cancelled, "task_id": task_id }))
+                }
+                Err((code, msg)) => HttpResponse::error_json(map_fleet_error(code), &msg),
             }
         }
         ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/logs") => {
@@ -3458,6 +3660,28 @@ fn strip_segment<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a st
     Some(mid)
 }
 
+fn parse_worker_session_id(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/api/workers/")?;
+    let (id, tail) = rest.split_once("/sessions/")?;
+    if id.is_empty() || id.contains('/') || tail.is_empty() || tail.contains('/') {
+        return None;
+    }
+    Some((id, tail))
+}
+
+fn parse_worker_session_action<'a>(path: &'a str, action: &str) -> Option<(&'a str, &'a str)> {
+    let rest = path.strip_prefix("/api/workers/")?;
+    let (id, tail) = rest.split_once("/sessions/")?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let sid = tail.strip_suffix(action)?.strip_suffix('/')?;
+    if sid.is_empty() || sid.contains('/') {
+        return None;
+    }
+    Some((id, sid))
+}
+
 fn map_token_err(err: &anyhow::Error) -> HttpResponse {
     let msg = format!("{err:#}");
     let status = if msg.to_ascii_lowercase().contains("not found") {
@@ -3762,6 +3986,22 @@ mod audit_helper_tests {
             ("approval.resolve".to_string(), Some("ap-1".to_string()))
         );
         assert_eq!(
+            admin_audit_action("GET", "/api/workers/w1/sessions"),
+            ("session.list".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("GET", "/api/workers/w1/sessions/sess-1"),
+            ("session.history.view".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/sessions/sess-1/resume"),
+            ("session.resume".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
+            admin_audit_action("POST", "/api/workers/w1/sessions/sess-1/terminate"),
+            ("session.terminate".to_string(), Some("w1".to_string()))
+        );
+        assert_eq!(
             admin_audit_action("POST", "/api/other/x").0,
             "admin.other.x"
         );
@@ -3858,5 +4098,28 @@ mod audit_helper_tests {
             "detail should not contain ticket or ws_path: {}",
             recs[0].detail
         );
+    }
+
+    #[test]
+    fn audit_admin_request_records_session_id_for_session_actions() {
+        let audit = crate::fleet::audit::AuditLog::memory();
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            raw_target: "/api/workers/w1/sessions/sess%3A1/resume".to_string(),
+            path: "/api/workers/w1/sessions/sess%3A1/resume".to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({ "text": "continue" })).unwrap(),
+        };
+        let resp = HttpResponse::json(202, &json!({ "task_id": "t-9" }));
+        record_admin_audit(&audit, &req, AuditActor::new("admin_web"), &resp);
+
+        let recs = audit.recent(&AuditQuery::default());
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].action, "session.resume");
+        assert_eq!(recs[0].target.as_deref(), Some("w1"));
+        assert_eq!(recs[0].detail["session_id"], "sess:1");
+        assert_eq!(recs[0].detail["task_id"], "t-9");
     }
 }

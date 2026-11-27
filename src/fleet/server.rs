@@ -23,9 +23,9 @@ use crate::fleet::proto::{
     APPROVAL_TITLE_MAX_CHARS, AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello,
     ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS,
     ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED, FLEET_PROTO_VERSION, FleetServerConfig,
-    PermissionRequestParams, RunTaskParams, Selector, ToolCallParams, Welcome, WorkerHello,
-    WorkerInfo, WorkerView, b64_encode, constant_time_eq, parse_shell_exit_code, random_hex,
-    validate_worker_id,
+    PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX, Selector, ToolCallParams, Welcome,
+    WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_encode, constant_time_eq,
+    parse_shell_exit_code, random_hex, validate_session_id, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
@@ -806,12 +806,17 @@ impl AdminCore {
         }
     }
 
-    async fn worker_introspect_rpc(
+    async fn worker_cap_rpc<F>(
         &self,
         id: &str,
         method: &str,
         params: Value,
-    ) -> std::result::Result<Value, (u16, String)> {
+        cap_check: F,
+        unsupported_msg: &str,
+    ) -> std::result::Result<Value, (u16, String)>
+    where
+        F: FnOnce(&WorkerCaps) -> bool,
+    {
         let handle = self
             .fleet
             .workers
@@ -820,12 +825,8 @@ impl AdminCore {
             .get(id)
             .cloned()
             .ok_or_else(|| (404, format!("worker `{id}` is not online")))?;
-        if !handle.info.caps.introspect {
-            return Err((
-                409,
-                "worker does not support process/log introspection (old worker version)"
-                    .to_string(),
-            ));
+        if !cap_check(&handle.info.caps) {
+            return Err((409, unsupported_msg.to_string()));
         }
         let res = tokio::time::timeout(Duration::from_secs(10), handle.rpc.request(method, params))
             .await
@@ -834,7 +835,10 @@ impl AdminCore {
             Ok(v) => Ok(v),
             Err(err) => {
                 let msg = format!("{err:#}");
-                let status = if is_denied_message(&msg) || msg.contains("disabled") {
+                let status = if is_denied_message(&msg)
+                    || msg.contains("disabled")
+                    || msg.contains("RPC error -32006:")
+                {
                     403
                 } else if msg.contains("RPC error -32602:") {
                     400
@@ -844,6 +848,64 @@ impl AdminCore {
                 Err((status, msg))
             }
         }
+    }
+
+    async fn worker_introspect_rpc(
+        &self,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, (u16, String)> {
+        self.worker_cap_rpc(
+            id,
+            method,
+            params,
+            |c| c.introspect,
+            "worker does not support process/log introspection (old worker version)",
+        )
+        .await
+    }
+
+    /// Lists saved and active ACP sessions on a live worker (`sessions/list`).
+    pub async fn worker_sessions(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+    ) -> std::result::Result<Value, (u16, String)> {
+        let limit = limit
+            .unwrap_or(SESSIONS_LIST_MAX)
+            .clamp(1, SESSIONS_LIST_MAX);
+        self.worker_cap_rpc(
+            id,
+            "sessions/list",
+            json!({ "limit": limit }),
+            |c| c.sessions,
+            "worker does not support session management (needs --history enabled and a newer worker)",
+        )
+        .await
+    }
+
+    /// Fetches sanitized transcript entries for `session_id` on a live worker (`sessions/history`).
+    pub async fn worker_session_history(
+        &self,
+        id: &str,
+        session_id: &str,
+        max_bytes: Option<usize>,
+    ) -> std::result::Result<Value, (u16, String)> {
+        if let Err(err) = validate_session_id(session_id) {
+            return Err((400, format!("invalid session id: {err}")));
+        }
+        self.worker_cap_rpc(
+            id,
+            "sessions/history",
+            json!({
+                "session_id": session_id,
+                "max_bytes": max_bytes,
+            }),
+            |c| c.sessions,
+            "worker does not support session management (needs --history enabled and a newer worker)",
+        )
+        .await
     }
 
     /// Queries a live worker's log ring buffer (`worker/logs`) with a 10 s timeout.
@@ -939,6 +1001,7 @@ fn build_inventory_view(
         introspect: false,
         shell_reattach: false,
         remote_approval: false,
+        sessions: false,
         permission: None,
         cwd: None,
         token_name: None,
@@ -967,6 +1030,7 @@ fn build_inventory_view(
         view.introspect = w.info.caps.introspect;
         view.shell_reattach = w.info.caps.shell_reattach;
         view.remote_approval = w.info.caps.remote_approval;
+        view.sessions = w.info.caps.sessions;
         view.permission = Some(w.info.permission.clone());
         view.cwd = Some(w.info.cwd.clone());
         view.token_name = Some(w.token_name.clone());
@@ -2479,6 +2543,7 @@ pub struct PromptRequest {
     pub queue_secs: u64,
     pub show_thoughts: bool,
     pub advisor: Option<AdvisorPolicy>,
+    pub resume_session: Option<String>,
 }
 
 impl PromptRequest {
@@ -2501,6 +2566,17 @@ impl PromptRequest {
                     .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid `advisor` policy: {e}")))?,
             ),
         };
+        let resume_session = match text("resume_session")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => {
+                validate_session_id(&sid)
+                    .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid `resume_session`: {e}")))?;
+                Some(sid)
+            }
+            None => None,
+        };
         Ok(Self {
             selector,
             prompt,
@@ -2520,6 +2596,7 @@ impl PromptRequest {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             advisor,
+            resume_session,
         })
     }
 }
@@ -2644,6 +2721,10 @@ impl FleetState {
         scope: Option<&TokenScope>,
         start_audit: Option<PromptStartAudit>,
     ) -> std::result::Result<TaskHandle, (i64, String)> {
+        if let Some(ref sid) = req.resume_session {
+            validate_session_id(sid)
+                .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid `resume_session`: {e}")))?;
+        }
         let raw_sel = req.selector.as_str();
         let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
         let matched = self.snapshot_workers(&selector);
@@ -2683,6 +2764,12 @@ impl FleetState {
             return Err((
                 ERR_DENIED,
                 format!("worker `{}` does not allow remote prompts", worker.info.id),
+            ));
+        }
+        if req.resume_session.is_some() && !worker.info.caps.sessions {
+            return Err((
+                ERR_WORKER_BUSY,
+                "worker does not support session resume".to_string(),
             ));
         }
 
@@ -2764,6 +2851,7 @@ impl FleetState {
             timeout_secs: Some(req.timeout_secs),
             show_thoughts: req.show_thoughts,
             advisor: req.advisor.clone(),
+            resume_session: req.resume_session.clone(),
         };
         let run_payload = serde_json::to_value(&run_params)
             .map_err(|e| (-32000, format!("failed to serialize run_task params: {e}")))?;
@@ -4233,6 +4321,7 @@ async fn handle_ctl_prompt(
             req.reasoning.as_deref(),
             req.timeout_secs,
             req.show_thoughts,
+            req.resume_session.as_deref(),
         ),
     );
     rec.workers = vec![handle.worker_id.clone()];
@@ -4419,6 +4508,7 @@ mod tests {
                 shell_reattach: false,
                 introspect: false,
                 remote_approval: false,
+                sessions: false,
             },
         }
     }
@@ -6325,6 +6415,7 @@ mod tests {
             queue_secs: 5,
             show_thoughts: false,
             advisor: None,
+            resume_session: None,
         };
         let mut task = state
             .start_prompt(&req, TaskOwner::Admin(1), None, None)
@@ -6638,5 +6729,113 @@ mod tests {
         assert_eq!(res_ev["decision"], "deny");
         assert_eq!(res_ev["reason"], "timeout");
         assert!(res_ev["by"].is_null());
+    }
+
+    #[tokio::test]
+    async fn worker_sessions_inventory_cap_and_resume_gate() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+
+        // Connect w-no-sess (sessions=false) and w-sess (sessions=true).
+        let mut h1 = test_worker_hello("w-no-sess", "n1", None);
+        h1.caps.sessions = false;
+        let (srv1, _cli1) = duplex(4096);
+        let (r1, w1) = tokio::io::split(srv1);
+        let t1 = tokio::spawn(handle_worker(
+            r1,
+            w1,
+            "127.0.0.1:50520".parse().unwrap(),
+            Arc::clone(&state),
+            h1,
+        ));
+
+        let mut h2 = test_worker_hello("w-sess", "n2", None);
+        h2.caps.sessions = true;
+        let (srv2, cli2) = duplex(8192);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli2_r, mut cli2_w) = tokio::io::split(cli2);
+        let t2 = tokio::spawn(handle_worker(
+            r2,
+            w2,
+            "127.0.0.1:50521".parse().unwrap(),
+            Arc::clone(&state),
+            h2,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.worker("w-no-sess").is_none() || state.worker("w-sess").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let workers = core.list_workers();
+        let no_sess_view = workers.iter().find(|w| w.id == "w-no-sess").unwrap();
+        let sess_view = workers.iter().find(|w| w.id == "w-sess").unwrap();
+        assert!(!no_sess_view.sessions);
+        assert!(sess_view.sessions);
+
+        // Unsupported worker -> 409 on worker_sessions and worker_session_history.
+        let (status, _) = core.worker_sessions("w-no-sess", None).await.unwrap_err();
+        assert_eq!(status, 409);
+        let (status, _) = core
+            .worker_session_history("w-no-sess", "abc", None)
+            .await
+            .unwrap_err();
+        assert_eq!(status, 409);
+
+        // PromptRequest::from_params validates resume_session.
+        assert!(
+            PromptRequest::from_params(&json!({
+                "selector": "w-sess",
+                "prompt": "hi",
+                "resume_session": "../evil"
+            }))
+            .is_err()
+        );
+        let req = PromptRequest::from_params(&json!({
+            "selector": "w-no-sess",
+            "prompt": "hi",
+            "resume_session": "sess-1"
+        }))
+        .unwrap();
+        assert_eq!(req.resume_session.as_deref(), Some("sess-1"));
+
+        // start_prompt rejects resume on worker without caps.sessions with ERR_WORKER_BUSY (409).
+        let (code, msg) = state
+            .start_prompt(&req, TaskOwner::Admin(1), None, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(code, ERR_WORKER_BUSY);
+        assert_eq!(msg, "worker does not support session resume");
+
+        // Supported worker forwards sessions/list and returns 200.
+        let responder = tokio::spawn(async move {
+            let mut lines = BufReader::new(cli2_r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("sessions/list") {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": { "sessions": [{ "session_id": "s-1" }] }
+                    });
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    cli2_w.write_all(out.as_bytes()).await.unwrap();
+                    cli2_w.flush().await.unwrap();
+                    break;
+                }
+            }
+        });
+
+        let listed = core.worker_sessions("w-sess", Some(10)).await.unwrap();
+        assert_eq!(listed["sessions"][0]["session_id"], "s-1");
+        responder.await.unwrap();
+
+        t1.abort();
+        t2.abort();
     }
 }
