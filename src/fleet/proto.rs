@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::acp::callbacks::HarnessEvent;
+use crate::fleet::health::WorkerHealth;
 
 pub const FLEET_PROTO_VERSION: u32 = 1;
 
@@ -195,6 +196,8 @@ pub struct WorkerView {
     pub token_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<WorkerHealth>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

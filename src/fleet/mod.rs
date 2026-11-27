@@ -1,6 +1,7 @@
 #[cfg(feature = "server")]
 pub mod audit;
 pub mod ctl;
+pub mod health;
 #[cfg(feature = "server")]
 pub mod inventory;
 pub mod proto;

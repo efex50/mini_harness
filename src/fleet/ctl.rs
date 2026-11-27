@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::fleet::health::WorkerHealth;
 use crate::fleet::proto::{
     AdvisorPolicy, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED,
@@ -371,50 +372,8 @@ pub async fn run_fleet_list(
     if workers.is_empty() {
         println!("No workers matched.");
     } else {
-        let headers = [
-            "ID", "OS/ARCH", "TAGS", "PERM", "CWD", "UP", "RTT", "STATUS", "TASKS",
-        ];
-        let rows: Vec<[String; 9]> = workers
-            .iter()
-            .map(|w| {
-                let tags = if w.tags.is_empty() {
-                    "-".to_string()
-                } else {
-                    w.tags.join(",")
-                };
-                let rtt = w
-                    .rtt_ms
-                    .map(|ms| format!("{ms}ms"))
-                    .unwrap_or_else(|| "-".to_string());
-                let tasks = format!("{}/{}", w.active_tasks, w.inflight);
-                [
-                    w.id.clone(),
-                    format!("{}/{}", w.os, w.arch),
-                    tags,
-                    w.permission.clone(),
-                    w.cwd.clone(),
-                    format_uptime(w.connected_secs),
-                    rtt,
-                    w.status.clone(),
-                    tasks,
-                ]
-            })
-            .collect();
-
-        let mut widths = [0usize; 9];
-        for (i, h) in headers.iter().enumerate() {
-            widths[i] = h.len();
-        }
-        for row in &rows {
-            for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(cell.len());
-            }
-        }
-
-        print_table_row(&headers, &widths);
-        for row in &rows {
-            let refs: [&str; 9] = std::array::from_fn(|i| row[i].as_str());
-            print_table_row(&refs, &widths);
+        for line in format_worker_table(&workers) {
+            println!("{line}");
         }
     }
 
@@ -425,7 +384,106 @@ pub async fn run_fleet_list(
     EXIT_OK
 }
 
-fn print_table_row(cols: &[&str; 9], widths: &[usize; 9]) {
+fn format_disk_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    const TIB: u64 = 1024 * GIB;
+    if bytes >= TIB {
+        format!("{:.1}T", bytes as f64 / TIB as f64)
+    } else if bytes >= GIB {
+        format!("{}G", ((bytes as f64) / (GIB as f64)).round() as u64)
+    } else if bytes >= MIB {
+        format!("{}M", ((bytes as f64) / (MIB as f64)).round() as u64)
+    } else if bytes >= KIB {
+        format!("{}K", ((bytes as f64) / (KIB as f64)).round() as u64)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_health_col(h: &WorkerHealth) -> String {
+    let load = h
+        .load
+        .map(|l| format!("{:.2}", l[0]))
+        .unwrap_or_else(|| "-".to_string());
+    let mem = match (h.mem_total_bytes, h.mem_available_bytes) {
+        (Some(total), Some(avail)) if total > 0 => {
+            let used = total.saturating_sub(avail);
+            let pct = ((used as f64 / total as f64) * 100.0).round() as u64;
+            format!("{pct}%")
+        }
+        _ => "-".to_string(),
+    };
+    let disk = h
+        .disk_free_bytes
+        .map(format_disk_bytes)
+        .unwrap_or_else(|| "-".to_string());
+    format!("{load} | {mem} | {disk}")
+}
+
+fn format_worker_table(workers: &[WorkerView]) -> Vec<String> {
+    let show_health = workers.iter().any(|w| w.health.is_some());
+    let mut headers = vec![
+        "ID", "OS/ARCH", "TAGS", "PERM", "CWD", "UP", "RTT", "STATUS", "TASKS",
+    ];
+    if show_health {
+        headers.push("LOAD/MEM/DISK");
+    }
+
+    let rows: Vec<Vec<String>> = workers
+        .iter()
+        .map(|w| {
+            let tags = if w.tags.is_empty() {
+                "-".to_string()
+            } else {
+                w.tags.join(",")
+            };
+            let rtt = w
+                .rtt_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "-".to_string());
+            let tasks = format!("{}/{}", w.active_tasks, w.inflight);
+            let mut row = vec![
+                w.id.clone(),
+                format!("{}/{}", w.os, w.arch),
+                tags,
+                w.permission.clone(),
+                w.cwd.clone(),
+                format_uptime(w.connected_secs),
+                rtt,
+                w.status.clone(),
+                tasks,
+            ];
+            if show_health {
+                row.push(
+                    w.health
+                        .as_ref()
+                        .map(format_health_col)
+                        .unwrap_or_else(|| "-".to_string()),
+                );
+            }
+            row
+        })
+        .collect();
+
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(format_table_row(&headers, &widths));
+    for row in &rows {
+        let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+        lines.push(format_table_row(&refs, &widths));
+    }
+    lines
+}
+
+fn format_table_row(cols: &[&str], widths: &[usize]) -> String {
     let mut line = String::new();
     for (i, (col, width)) in cols.iter().zip(widths.iter()).enumerate() {
         if i > 0 {
@@ -437,7 +495,7 @@ fn print_table_row(cols: &[&str; 9], widths: &[usize; 9]) {
             line.push_str(&format!("{col:<width$}"));
         }
     }
-    println!("{line}");
+    line
 }
 
 #[derive(Default)]
@@ -1577,5 +1635,48 @@ mod tests {
             counts.summary_line(),
             "1/1 ok · 0 failed · 0 timeout · 0 offline"
         );
+    }
+
+    #[test]
+    fn worker_table_renders_health_column_when_present() {
+        let base = WorkerView {
+            id: "w1".to_string(),
+            hostname: "h1".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            version: "0.1.0".to_string(),
+            cwd: "/repo".to_string(),
+            tags: vec![],
+            permission: "auto-read".to_string(),
+            allow_outside_workspace: false,
+            prompt: true,
+            peer: "127.0.0.1:4000".to_string(),
+            connected_secs: 60,
+            rtt_ms: Some(2),
+            status: "online".to_string(),
+            active_tasks: 0,
+            inflight: 0,
+            draining: false,
+            token_id: None,
+            token_name: None,
+            health: None,
+        };
+
+        let no_health = format_worker_table(std::slice::from_ref(&base));
+        assert!(!no_health[0].contains("LOAD/MEM/DISK"));
+
+        let mut with_health = base;
+        with_health.health = Some(WorkerHealth {
+            load: Some([0.52, 0.40, 0.30]),
+            cpus: Some(4),
+            mem_total_bytes: Some(100 << 30),
+            mem_available_bytes: Some(57 << 30),
+            disk_free_bytes: Some(120 << 30),
+            disk_total_bytes: Some(500 << 30),
+            ..Default::default()
+        });
+        let lines = format_worker_table(&[with_health]);
+        assert!(lines[0].contains("LOAD/MEM/DISK"), "{}", lines[0]);
+        assert!(lines[1].contains("0.52 | 43% | 120G"), "{}", lines[1]);
     }
 }

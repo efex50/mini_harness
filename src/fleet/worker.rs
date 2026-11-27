@@ -13,6 +13,7 @@ use crate::acp::AcpSession;
 use crate::acp::callbacks::{CallbackHandler, HarnessEvent};
 use crate::acp::types::SessionModels;
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
+use crate::fleet::health::{self, WorkerHealth};
 use crate::fleet::proto::{
     CancelTaskParams, ControlAction, ControlParams, ERR_DENIED, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES,
@@ -104,7 +105,9 @@ struct WorkerRuntime {
     guard: WorkspaceGuard,
     direct_handler: Arc<CallbackHandler>,
     rpc: RpcClient,
+    started_at: Instant,
     last_ping: Arc<Mutex<Instant>>,
+    health_cache: Mutex<Option<(Instant, WorkerHealth)>>,
     draining: Arc<AtomicBool>,
     inflight_sem: Arc<Semaphore>,
     active_tasks: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -147,7 +150,9 @@ impl WorkerRuntime {
             guard,
             direct_handler,
             rpc,
+            started_at: Instant::now(),
             last_ping: Arc::new(Mutex::new(Instant::now())),
+            health_cache: Mutex::new(None),
             draining: Arc::new(AtomicBool::new(false)),
             inflight_sem: Arc::new(Semaphore::new(max_inflight)),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -157,15 +162,36 @@ impl WorkerRuntime {
         })
     }
 
+    async fn collect_health(&self) -> WorkerHealth {
+        const HEALTH_CACHE_TTL: Duration = Duration::from_secs(10);
+        let mut h = {
+            let mut cache = self.health_cache.lock().await;
+            if let Some((at, cached)) = cache.as_ref()
+                && at.elapsed() < HEALTH_CACHE_TTL
+            {
+                cached.clone()
+            } else {
+                let collected = health::collect(self.guard.root());
+                *cache = Some((Instant::now(), collected.clone()));
+                collected
+            }
+        };
+        h.worker_uptime_secs = Some(self.started_at.elapsed().as_secs());
+        h.acp_tasks = u32::try_from(self.active_tasks.lock().await.len()).ok();
+        h.execs = u32::try_from(self.active_execs.lock().await.len()).ok();
+        h
+    }
+
     async fn handle_request(self: Arc<Self>, req: IncomingRequest) {
         match req.method.as_str() {
             "ping" => {
                 *self.last_ping.lock().await = Instant::now();
                 let ts = req.params.get("ts").cloned().unwrap_or(Value::Null);
                 let draining = self.draining.load(Ordering::SeqCst);
+                let health = self.collect_health().await;
                 let _ = req
                     .responder
-                    .ok(json!({ "pong": ts, "draining": draining }))
+                    .ok(json!({ "pong": ts, "draining": draining, "health": health }))
                     .await;
             }
             "worker/control" => {
@@ -1194,6 +1220,10 @@ mod tests {
 
         let pong = peer.request("ping", json!({ "ts": 1 })).await.unwrap();
         assert_eq!(pong["draining"], false);
+        assert!(pong["health"]["cpus"].as_u64().is_some());
+        assert!(pong["health"]["worker_uptime_secs"].as_u64().is_some());
+        assert_eq!(pong["health"]["acp_tasks"], 0);
+        assert_eq!(pong["health"]["execs"], 0);
 
         let r = peer
             .request("worker/control", json!({ "action": "drain" }))

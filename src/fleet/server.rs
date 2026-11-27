@@ -15,6 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, wat
 use tokio::task::JoinSet;
 
 use crate::fleet::audit::{AuditActor, AuditLog, truncate_detail};
+use crate::fleet::health::{WorkerHealth, health_level};
 use crate::fleet::inventory::{WorkerInventory, WorkerInventoryView, default_inventory_path_for};
 use crate::fleet::proto::{
     AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED,
@@ -89,6 +90,7 @@ pub struct WorkerHandle {
     /// Worker reported (heartbeat / control reply) that it is draining.
     draining: AtomicBool,
     disc_reason: std::sync::Mutex<Option<String>>,
+    health: std::sync::Mutex<Option<(WorkerHealth, u64)>>,
 }
 
 impl WorkerHandle {
@@ -117,6 +119,18 @@ impl WorkerHandle {
         if g.is_none() {
             *g = Some(reason.to_string());
         }
+    }
+
+    fn update_health_from_pong(&self, pong: &Value, received_ms: u64) {
+        if let Some(raw) = pong.get("health")
+            && let Ok(h) = serde_json::from_value::<WorkerHealth>(raw.clone())
+        {
+            *self.health.lock().expect("health lock poisoned") = Some((h, received_ms));
+        }
+    }
+
+    fn health_snapshot(&self) -> Option<(WorkerHealth, u64)> {
+        self.health.lock().expect("health lock poisoned").clone()
     }
 }
 
@@ -716,6 +730,9 @@ fn build_inventory_view(
         permission: None,
         cwd: None,
         token_name: None,
+        health: None,
+        health_level: None,
+        health_age_secs: None,
     };
     if let Some(w) = live {
         let (status, rtt_ms, active_tasks, inflight) = worker_metrics(w);
@@ -736,6 +753,11 @@ fn build_inventory_view(
         view.cwd = Some(w.info.cwd.clone());
         view.token_name = Some(w.token_name.clone());
         view.last_peer = w.info.peer.clone();
+        if let Some((h, received_ms)) = w.health_snapshot() {
+            view.health_level = Some(health_level(&h).to_string());
+            view.health_age_secs = Some(now.saturating_sub(received_ms / 1000));
+            view.health = Some(h);
+        }
     }
     view
 }
@@ -1073,6 +1095,7 @@ where
         tags: std::sync::RwLock::new(effective_tags),
         draining: AtomicBool::new(false),
         disc_reason: std::sync::Mutex::new(None),
+        health: std::sync::Mutex::new(None),
     });
 
     {
@@ -1175,6 +1198,7 @@ where
                     if let Some(d) = pong.get("draining").and_then(Value::as_bool) {
                         hb_handle.draining.store(d, Ordering::Relaxed);
                     }
+                    hb_handle.update_health_from_pong(&pong, now_ms());
                     hb_inventory.touch(&hb_worker_id, now_unix_secs());
                     let rtt = sent_at.elapsed().as_millis().min((RTT_UNSET - 1) as u128) as u32;
                     hb_handle.rtt_ms.store(rtt, Ordering::Relaxed);
@@ -1703,6 +1727,7 @@ fn handle_ctl_list(
                 draining: w.is_draining(),
                 token_id: Some(w.token_id.clone()),
                 token_name: Some(w.token_name.clone()),
+                health: w.health_snapshot().map(|(h, _)| h),
             }
         })
         .collect();
@@ -4129,5 +4154,58 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].detail["count"], 1);
         assert_eq!(recs[0].actor.role.as_deref(), Some("system"));
+    }
+
+    #[tokio::test]
+    async fn pong_health_parsing_and_inventory_view() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let (hw, ws) = spawn_test_worker(&state, "w-health", "gpu", 50410).await;
+
+        let handle = state
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get("w-health")
+            .cloned()
+            .unwrap();
+
+        // Missing or malformed health in pong is ignored cleanly.
+        handle.update_health_from_pong(&json!({ "pong": 1 }), 1_000_000);
+        assert!(handle.health_snapshot().is_none());
+        handle.update_health_from_pong(&json!({ "pong": 2, "health": "bad" }), 1_001_000);
+        assert!(handle.health_snapshot().is_none());
+
+        let sample = WorkerHealth {
+            load: Some([3.0, 1.5, 1.0]),
+            cpus: Some(2),
+            mem_total_bytes: Some(100 << 30),
+            mem_available_bytes: Some(50 << 30),
+            disk_free_bytes: Some(80 << 30),
+            disk_total_bytes: Some(200 << 30),
+            uptime_secs: Some(3600),
+            worker_uptime_secs: Some(42),
+            acp_tasks: Some(1),
+            execs: Some(2),
+        };
+        handle.update_health_from_pong(&json!({ "pong": 3, "health": sample }), 1_000_000);
+
+        let rec = state.inventory.get("w-health").unwrap();
+        let online_view = build_inventory_view(&rec, Some(&handle), 1005);
+        assert_eq!(online_view.health, Some(sample.clone()));
+        assert_eq!(online_view.health_level.as_deref(), Some("warn"));
+        assert_eq!(online_view.health_age_secs, Some(5));
+
+        let offline_view = build_inventory_view(&rec, None, 1005);
+        assert!(offline_view.health.is_none());
+        assert!(offline_view.health_level.is_none());
+        assert!(offline_view.health_age_secs.is_none());
+
+        let list_res = handle_ctl_list(&json!({ "selector": "all" }), &state, None).unwrap();
+        let views: Vec<WorkerView> = serde_json::from_value(list_res["workers"].clone()).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].health, Some(sample));
+
+        hw.abort();
+        ws.abort();
     }
 }

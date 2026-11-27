@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::fleet::health::WorkerHealth;
 use crate::fleet::proto::WorkerInfo;
 
 const INVENTORY_FORMAT: u32 = 1;
@@ -406,6 +407,12 @@ pub struct WorkerInventoryView {
     pub permission: Option<String>,
     pub cwd: Option<String>,
     pub token_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<WorkerHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_age_secs: Option<u64>,
 }
 
 #[cfg(test)]
