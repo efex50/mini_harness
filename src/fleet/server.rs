@@ -26,7 +26,8 @@ use crate::fleet::proto::{
     FILE_DOWNLOAD_MAX_BYTES, FLEET_PROTO_VERSION, FileWriteParams, FleetServerConfig,
     PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX, Selector, ToolCallParams, Welcome,
     WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_decode, b64_encode, constant_time_eq,
-    digest_hex, parse_shell_exit_code, random_hex, validate_session_id, validate_worker_id,
+    digest_hex, parse_shell_exit_code, random_hex, validate_session_id, validate_upload_id,
+    validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
@@ -2166,6 +2167,7 @@ async fn handle_ctl_request(
     scope: Option<TokenScope>,
 ) {
     let action_denied = scope_check_action(scope.as_ref(), &req.method, &req.params);
+    let is_files = req.method.starts_with("fleet/files_");
     let audited = matches!(
         req.method.as_str(),
         "fleet/exec" | "fleet/tool" | "fleet/prompt" | "fleet/cancel"
@@ -2182,10 +2184,13 @@ async fn handle_ctl_request(
         Value::Null
     };
     let started = Instant::now();
-    let result = if let Some(denied) = action_denied {
+    let result = if let (Some(denied), false) = (action_denied.clone(), is_files) {
         Err(denied)
     } else {
         match req.method.as_str() {
+            "fleet/files_list" | "fleet/files_stat" | "fleet/files_read" | "fleet/files_write" => {
+                handle_ctl_files(&req, &state, scope.as_ref(), &actor, action_denied).await
+            }
             "fleet/list" => handle_ctl_list(&req.params, &state, scope.as_ref()),
             "fleet/exec" | "fleet/tool" => {
                 handle_ctl_tool_fanout(
@@ -2279,10 +2284,11 @@ fn scope_check_action(
 ) -> Option<(i64, String)> {
     let scope = scope?;
     let raw_action = method.strip_prefix("fleet/")?;
-    let action = if raw_action == "approve" {
-        "prompt"
-    } else {
-        raw_action
+    let action = match raw_action {
+        "approve" => "prompt",
+        "files_list" | "files_stat" | "files_read" => "files",
+        "files_write" => "files.write",
+        other => other,
     };
     if !scope.allows_action(action) {
         return Some((
@@ -2332,6 +2338,210 @@ fn scope_check_workers(
             outside.join(", ")
         ),
     ))
+}
+
+/// Largest accepted remote path length for ctl file methods.
+const CTL_FILE_PATH_MAX_BYTES: usize = 4096;
+const ERR_CTL_INTERNAL: i64 = -32603;
+
+/// Maps the HTTP-style status the shared worker file helpers return onto a ctl RPC code.
+fn ctl_file_err_code(status: u16) -> i64 {
+    match status {
+        404 => ERR_NO_WORKERS,
+        403 => ERR_DENIED,
+        // 409: worker lacks the capability (old worker / uploads not allowed) or conflict.
+        409 => ERR_WORKER_BUSY,
+        504 => ERR_TIMEOUT,
+        400 | 413 => ERR_INVALID_PARAMS,
+        _ => ERR_CTL_INTERNAL,
+    }
+}
+
+/// Decoded byte length of a standard padded base64 string (no decoding performed).
+fn b64_decoded_len(b64: &str) -> u64 {
+    let n = b64.len() as u64;
+    let pad = b64.bytes().rev().take(2).filter(|b| *b == b'=').count() as u64;
+    (n / 4 * 3).saturating_sub(pad)
+}
+
+/// `fleet/files_list|stat|read|write`: single-worker file access reusing the admin file
+/// helpers. Audits list/stat/read/write (path + worker + sizes, never contents).
+async fn handle_ctl_files(
+    req: &IncomingRequest,
+    state: &Arc<FleetState>,
+    scope: Option<&TokenScope>,
+    actor: &AuditActor,
+    action_denied: Option<(i64, String)>,
+) -> std::result::Result<Value, (i64, String)> {
+    let params = &req.params;
+    let op = req.method.trim_start_matches("fleet/files_").to_string();
+    let audit_action = format!("fleet.files.{}", if op == "write" { "write" } else { &op });
+    let worker_id = params
+        .get("worker")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let mut detail = json!({ "worker": worker_id, "path": path });
+    let target = (!worker_id.is_empty()).then(|| worker_id.clone());
+
+    let (result, bytes, record_ok): (std::result::Result<Value, (i64, String)>, u64, bool) =
+        async {
+            if let Some(denied) = action_denied {
+                return (Err(denied), 0, false);
+            }
+            if worker_id.is_empty() {
+                return (
+                    Err((ERR_INVALID_PARAMS, "`worker` is required".to_string())),
+                    0,
+                    false,
+                );
+            }
+            if path.len() > CTL_FILE_PATH_MAX_BYTES {
+                return (
+                    Err((
+                        ERR_INVALID_PARAMS,
+                        "path exceeds maximum length".to_string(),
+                    )),
+                    0,
+                    false,
+                );
+            }
+            let handle = state
+                .workers
+                .lock()
+                .expect("workers lock poisoned")
+                .get(&worker_id)
+                .cloned();
+            let Some(handle) = handle else {
+                return (
+                    Err((
+                        ERR_NO_WORKERS,
+                        format!("worker `{worker_id}` is not online"),
+                    )),
+                    0,
+                    false,
+                );
+            };
+            if let Err(e) = scope_check_workers(scope, std::slice::from_ref(&handle)) {
+                return (Err(e), 0, false);
+            }
+            let core = state.admin_core();
+            let to_rpc = |e: (u16, String)| (ctl_file_err_code(e.0), e.1);
+            match op.as_str() {
+                "list" => {
+                    let r = core
+                        .worker_file_list(&worker_id, &path)
+                        .await
+                        .map_err(to_rpc);
+                    (r, 0, true)
+                }
+                "stat" => {
+                    let r = core
+                        .worker_file_stat(&worker_id, &path)
+                        .await
+                        .map_err(to_rpc);
+                    (r, 0, true)
+                }
+                "read" => {
+                    let len = params
+                        .get("len")
+                        .and_then(Value::as_u64)
+                        .map_or(FILE_CHUNK_BYTES, |l| {
+                            usize::try_from(l).unwrap_or(FILE_CHUNK_BYTES)
+                        })
+                        .clamp(1, FILE_CHUNK_BYTES);
+                    let r = core
+                        .worker_file_read(&worker_id, &path, offset, len)
+                        .await
+                        .map_err(to_rpc);
+                    let (bytes, size) = match &r {
+                        Ok(v) => (
+                            v.get("len").and_then(Value::as_u64).unwrap_or(0),
+                            v.get("size").and_then(Value::as_u64),
+                        ),
+                        Err(_) => (0, None),
+                    };
+                    if let Some(obj) = detail.as_object_mut() {
+                        obj.insert("offset".into(), json!(offset));
+                        if let Some(size) = size {
+                            obj.insert("size".into(), json!(size));
+                        }
+                    }
+                    // One audit record per file: the first chunk (offset 0) or any failure.
+                    (r, bytes, offset == 0)
+                }
+                _ => {
+                    let fw: FileWriteParams = match serde_json::from_value(params.clone()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return (
+                                Err((ERR_INVALID_PARAMS, format!("invalid write params: {e}"))),
+                                0,
+                                false,
+                            );
+                        }
+                    };
+                    if let Err(e) = validate_upload_id(&fw.upload_id) {
+                        return (Err((ERR_INVALID_PARAMS, e.to_string())), 0, false);
+                    }
+                    let chunk_bytes = b64_decoded_len(&fw.b64);
+                    let total = fw.offset.saturating_add(chunk_bytes);
+                    if let Some(obj) = detail.as_object_mut() {
+                        obj.insert("upload_id".into(), json!(fw.upload_id));
+                        obj.insert("offset".into(), json!(fw.offset));
+                        obj.insert("overwrite".into(), json!(fw.overwrite));
+                        obj.insert("final".into(), json!(fw.final_chunk));
+                    }
+                    let fin = fw.final_chunk;
+                    let r = core.worker_file_write(&worker_id, fw).await.map_err(to_rpc);
+                    (r, total, fin)
+                }
+            }
+        }
+        .await;
+
+    // Reads: first chunk or any failure; writes: final chunk or any failure; list/stat: always.
+    let is_err = result.is_err();
+    if record_ok || is_err {
+        if let Some(obj) = detail.as_object_mut() {
+            if op == "read" || op == "write" {
+                obj.insert("bytes".into(), json!(bytes));
+            }
+            if let Ok(v) = &result
+                && op == "list"
+                && let Some(n) = v.get("entries").and_then(Value::as_array).map(Vec::len)
+            {
+                obj.insert("entries".into(), json!(n));
+            }
+            if let Ok(v) = &result
+                && op == "write"
+                && let Some(sz) = v.get("size").and_then(Value::as_u64)
+            {
+                obj.insert("size".into(), json!(sz));
+            }
+        }
+        match &result {
+            Ok(_) => state.audit.ok(&audit_action, actor.clone(), target, detail),
+            Err((code, msg)) if *code == ERR_DENIED => {
+                state
+                    .audit
+                    .denied(&audit_action, actor.clone(), target, detail, msg.clone())
+            }
+            Err((_, msg)) => {
+                state
+                    .audit
+                    .error(&audit_action, actor.clone(), target, detail, msg.clone())
+            }
+        }
+    }
+    result
 }
 
 fn handle_ctl_list(
@@ -4678,6 +4888,56 @@ mod tests {
     use super::*;
     use crate::fleet::proto::WorkerCaps;
     use tokio::io::{AsyncBufReadExt, BufReader, duplex};
+
+    #[test]
+    fn scope_files_actions_are_separate_and_empty_is_allow_all() {
+        let scope = |actions: &[&str]| TokenScope {
+            actions: actions.iter().map(ToString::to_string).collect(),
+            ..TokenScope::default()
+        };
+        let p = json!({});
+        let read = ["fleet/files_list", "fleet/files_stat", "fleet/files_read"];
+        let files = scope(&["files"]);
+        for m in read {
+            assert!(scope_check_action(Some(&files), m, &p).is_none(), "{m}");
+        }
+        let denied = scope_check_action(Some(&files), "fleet/files_write", &p).unwrap();
+        assert_eq!(denied.0, ERR_DENIED);
+        assert!(denied.1.contains("files.write"));
+
+        let write = scope(&["files.write"]);
+        assert!(scope_check_action(Some(&write), "fleet/files_write", &p).is_none());
+        for m in read {
+            assert!(scope_check_action(Some(&write), m, &p).is_some(), "{m}");
+        }
+        // Existing scoped tokens (no file actions) gain nothing.
+        let legacy = scope(&["list", "exec", "tool", "prompt", "cancel"]);
+        assert!(scope_check_action(Some(&legacy), "fleet/files_read", &p).is_some());
+        assert!(scope_check_action(Some(&legacy), "fleet/files_write", &p).is_some());
+        // Unrestricted (empty actions / no scope) stays allow-all.
+        assert!(scope_check_action(Some(&scope(&[])), "fleet/files_write", &p).is_none());
+        assert!(scope_check_action(None, "fleet/files_write", &p).is_none());
+    }
+
+    #[test]
+    fn scope_files_actions_validate_in_tokens() {
+        let ok = TokenScope {
+            actions: vec!["Files".into(), "files.write".into()],
+            ..TokenScope::default()
+        }
+        .normalized()
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.actions, vec!["files", "files.write"]);
+    }
+
+    #[test]
+    fn b64_decoded_len_matches_decoder() {
+        for n in 0..40usize {
+            let data = vec![7u8; n];
+            assert_eq!(b64_decoded_len(&b64_encode(&data)), n as u64);
+        }
+    }
 
     fn test_worker_hello(id: &str, nonce: &str, token: Option<&str>) -> WorkerHello {
         WorkerHello {

@@ -31,7 +31,7 @@ use mini_harness::config::PermissionMode;
 #[cfg(feature = "client")]
 use mini_harness::fleet::ctl::{
     EXIT_CTL_ERR, OutputFormat, parse_duration_arg, run_fleet_cancel, run_fleet_exec,
-    run_fleet_list, run_fleet_prompt, run_fleet_tool,
+    run_fleet_list, run_fleet_ls, run_fleet_prompt, run_fleet_pull, run_fleet_push, run_fleet_tool,
 };
 #[cfg(feature = "client")]
 use mini_harness::fleet::proto::AdvisorPolicy;
@@ -720,6 +720,29 @@ enum FleetSubcommand {
     },
     /// Cancel an active fleet prompt task
     Cancel { task_id: String },
+    /// List a directory in one worker's workspace
+    Ls {
+        worker: String,
+        path: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Download a file from a worker: <worker>:<remote_path> [local_path]
+    Pull {
+        remote: String,
+        local: Option<PathBuf>,
+        /// Overwrite an existing local file
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Upload a file to a worker (needs worker --allow-remote-upload): <local_path> <worker>:<remote_path>
+    Push {
+        local: PathBuf,
+        remote: String,
+        /// Overwrite an existing remote file
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1719,6 +1742,19 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
             .await
         }
         FleetSubcommand::Cancel { task_id } => run_fleet_cancel(&server, token, tls, task_id).await,
+        FleetSubcommand::Ls { worker, path, json } => {
+            run_fleet_ls(&server, token, tls, worker, path, json).await
+        }
+        FleetSubcommand::Pull {
+            remote,
+            local,
+            force,
+        } => run_fleet_pull(&server, token, tls, remote, local, force).await,
+        FleetSubcommand::Push {
+            local,
+            remote,
+            overwrite,
+        } => run_fleet_push(&server, token, tls, local, remote, overwrite).await,
     }
 }
 

@@ -26,7 +26,7 @@ const scopeWorkers = ref('');
 const scopeActions = ref<string[]>([]);
 const scopeTools = ref<string[]>([]);
 const adminLevel = ref<AdminLevel>('viewer');
-const SCOPE_ACTIONS = ['list', 'exec', 'tool', 'prompt', 'cancel'];
+const SCOPE_ACTIONS = ['list', 'exec', 'tool', 'prompt', 'cancel', 'files', 'files.write'];
 const SCOPE_TOOLS = ['ls', 'read', 'edit', 'shell', 'search', 'subagent', 'fleet'];
 const TTL_OPTIONS: { label: string; secs: number }[] = [
   { label: 'No expiry', secs: 0 },

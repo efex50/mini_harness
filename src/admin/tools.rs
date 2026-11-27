@@ -51,7 +51,7 @@ pub fn admin_tool_schemas() -> Vec<Value> {
                             },
                             "actions": {
                                 "type": "array",
-                                "items": { "type": "string", "enum": ["list", "exec", "tool", "prompt", "cancel"] },
+                                "items": { "type": "string", "enum": ["list", "exec", "tool", "prompt", "cancel", "files", "files.write"] },
                                 "description": "Permitted fleet actions. NOTE: 'prompt' lets the worker's agent use shell/edit tools, so it effectively implies exec-level power."
                             },
                             "tools": {
