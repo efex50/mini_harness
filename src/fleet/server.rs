@@ -21,7 +21,7 @@ use crate::fleet::proto::{
     AdvisorPolicy, CancelTaskParams, ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED,
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY,
     ERR_WORKER_DISCONNECTED, FLEET_PROTO_VERSION, FleetServerConfig, RunTaskParams, Selector,
-    ToolCallParams, Welcome, WorkerHello, WorkerInfo, WorkerView, constant_time_eq,
+    ToolCallParams, Welcome, WorkerHello, WorkerInfo, WorkerView, b64_encode, constant_time_eq,
     parse_shell_exit_code, random_hex, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
@@ -56,6 +56,7 @@ pub struct FleetState {
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
+    shells: std::sync::Mutex<HashMap<String, ShellEntry>>,
     pending_audit_last: std::sync::Mutex<HashMap<String, Instant>>,
     acp_slots: Arc<Semaphore>,
     conn_seq: AtomicU64,
@@ -209,6 +210,7 @@ impl FleetState {
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
             execs: std::sync::Mutex::new(HashMap::new()),
+            shells: std::sync::Mutex::new(HashMap::new()),
             pending_audit_last: std::sync::Mutex::new(HashMap::new()),
             acp_slots: Arc::new(Semaphore::new(max_acp)),
             conn_seq: AtomicU64::new(1),
@@ -1325,6 +1327,12 @@ where
                 "fleet/exec_out" => {
                     notif_state.route_exec_out(&notif_worker_id, conn_id, &notif.params);
                 }
+                "shell/output" => {
+                    notif_state.route_shell_output(&notif_worker_id, conn_id, &notif.params);
+                }
+                "shell/exit" => {
+                    notif_state.route_shell_exit(&notif_worker_id, conn_id, &notif.params);
+                }
                 "fleet/task_done" => {
                     let Some(task_id) = notif.params.get("task_id").and_then(Value::as_str) else {
                         continue;
@@ -1471,6 +1479,25 @@ where
                 }
             }
         }
+    }
+
+    // Close any interactive shells bound to this disconnected worker connection.
+    let dead_shells: Vec<ShellEntry> = {
+        let mut shells = state.shells.lock().expect("shells lock poisoned");
+        let ids: Vec<String> = shells
+            .iter()
+            .filter(|(_, e)| e.worker_id == hello.id && e.worker_conn_id == conn_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| shells.remove(&id))
+            .collect()
+    };
+    for entry in dead_shells {
+        let _ = entry.tx.try_send(ShellEvent::Exit {
+            code: None,
+            reason: "worker disconnected".to_string(),
+        });
     }
 
     Ok(())
@@ -3021,6 +3048,328 @@ impl FleetState {
     }
 }
 
+/// Server-side routing entry for an open interactive PTY shell.
+struct ShellEntry {
+    worker_id: String,
+    worker_conn_id: u64,
+    tx: mpsc::Sender<ShellEvent>,
+}
+
+/// Events streamed from a remote PTY shell on a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellEvent {
+    Output(Vec<u8>),
+    Exit { code: Option<i32>, reason: String },
+}
+
+/// Handle to an open interactive PTY shell on a connected worker.
+pub struct ShellHandle {
+    pub shell_id: String,
+    pub worker_id: String,
+    pub sandbox: String,
+    pub pid: Option<i64>,
+    pub events: mpsc::Receiver<ShellEvent>,
+}
+
+const MAX_SERVER_SHELLS: usize = 32;
+const SHELL_EVENT_BOUND: usize = 64;
+const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const SHELL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn parse_rpc_error(err: &anyhow::Error) -> (i64, String) {
+    let msg = err.to_string();
+    if let Some(rest) = msg.strip_prefix("RPC error ")
+        && let Some((code_str, reason)) = rest.split_once(": ")
+        && let Ok(code) = code_str.parse::<i64>()
+    {
+        return (code, reason.to_string());
+    }
+    if msg.contains("EOF") || msg.contains("closed") {
+        (ERR_WORKER_DISCONNECTED, msg)
+    } else {
+        (-32000, msg)
+    }
+}
+
+impl FleetState {
+    fn shell_worker(&self, shell_id: &str) -> Option<(Arc<WorkerHandle>, u64)> {
+        let (worker_id, conn_id) = {
+            let shells = self.shells.lock().expect("shells lock poisoned");
+            let entry = shells.get(shell_id)?;
+            (entry.worker_id.clone(), entry.worker_conn_id)
+        };
+        let worker = self.worker(&worker_id)?;
+        if worker.conn_id != conn_id {
+            return None;
+        }
+        Some((worker, conn_id))
+    }
+
+    /// Opens an interactive PTY shell on `worker`.
+    pub async fn open_shell(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<ShellHandle, (i64, String)> {
+        if !worker.info.caps.shell_pty {
+            return Err((
+                ERR_DENIED,
+                "remote shell is disabled on this worker (start it with --allow-remote-shell)"
+                    .to_string(),
+            ));
+        }
+        let shell_id = format!("s-{}", self.task_seq.fetch_add(1, Ordering::Relaxed));
+        let (tx, events) = mpsc::channel(SHELL_EVENT_BOUND);
+        {
+            let mut shells = self.shells.lock().expect("shells lock poisoned");
+            if shells.len() >= MAX_SERVER_SHELLS {
+                return Err((
+                    ERR_WORKER_BUSY,
+                    format!("server max open shells ({MAX_SERVER_SHELLS}) reached"),
+                ));
+            }
+            shells.insert(
+                shell_id.clone(),
+                ShellEntry {
+                    worker_id: worker.info.id.clone(),
+                    worker_conn_id: worker.conn_id,
+                    tx,
+                },
+            );
+        }
+
+        let res = tokio::time::timeout(
+            SHELL_OPEN_TIMEOUT,
+            worker.rpc.request(
+                "shell/open",
+                json!({
+                    "shell_id": shell_id,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            ),
+        )
+        .await;
+
+        match res {
+            Ok(Ok(val)) => {
+                let sandbox = val
+                    .get("sandbox")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let pid = val.get("pid").and_then(Value::as_i64);
+                Ok(ShellHandle {
+                    shell_id,
+                    worker_id: worker.info.id.clone(),
+                    sandbox,
+                    pid,
+                    events,
+                })
+            }
+            Ok(Err(err)) => {
+                self.shells
+                    .lock()
+                    .expect("shells lock poisoned")
+                    .remove(&shell_id);
+                Err(parse_rpc_error(&err))
+            }
+            Err(_) => {
+                self.shells
+                    .lock()
+                    .expect("shells lock poisoned")
+                    .remove(&shell_id);
+                let w = Arc::clone(worker);
+                let sid = shell_id.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        SHELL_CLOSE_TIMEOUT,
+                        w.rpc.request("shell/close", json!({ "shell_id": sid })),
+                    )
+                    .await;
+                });
+                Err((ERR_TIMEOUT, "shell/open timed out".to_string()))
+            }
+        }
+    }
+
+    /// Sends raw keyboard input bytes to an open shell.
+    pub async fn shell_input(&self, shell_id: &str, data: &[u8]) -> bool {
+        let Some((worker, _)) = self.shell_worker(shell_id) else {
+            return false;
+        };
+        if data.is_empty() {
+            return true;
+        }
+        for chunk in data.chunks(crate::fleet::proto::SHELL_INPUT_MAX_BYTES) {
+            if worker
+                .rpc
+                .notify(
+                    "shell/input",
+                    json!({
+                        "shell_id": shell_id,
+                        "b64": b64_encode(chunk),
+                    }),
+                )
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Sends a terminal resize notification to an open shell.
+    pub async fn shell_resize(&self, shell_id: &str, cols: u16, rows: u16) -> bool {
+        let Some((worker, _)) = self.shell_worker(shell_id) else {
+            return false;
+        };
+        worker
+            .rpc
+            .notify(
+                "shell/resize",
+                json!({
+                    "shell_id": shell_id,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// Acknowledges `bytes` of shell output consumed, advancing the worker's credit window.
+    pub async fn shell_ack(&self, shell_id: &str, bytes: u64) -> bool {
+        let Some((worker, _)) = self.shell_worker(shell_id) else {
+            return false;
+        };
+        if bytes == 0 {
+            return true;
+        }
+        worker
+            .rpc
+            .notify(
+                "shell/ack",
+                json!({
+                    "shell_id": shell_id,
+                    "bytes": bytes,
+                }),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// Requests the worker to close `shell_id` (5s timeout), then unregisters it.
+    pub async fn close_shell(&self, shell_id: &str) {
+        if let Some((worker, _)) = self.shell_worker(shell_id) {
+            let _ = tokio::time::timeout(
+                SHELL_CLOSE_TIMEOUT,
+                worker
+                    .rpc
+                    .request("shell/close", json!({ "shell_id": shell_id })),
+            )
+            .await;
+        }
+        self.shells
+            .lock()
+            .expect("shells lock poisoned")
+            .remove(shell_id);
+    }
+
+    async fn close_shell_on_conn(&self, shell_id: &str, worker_id: &str, conn_id: u64) {
+        if let Some(worker) = self.worker(worker_id)
+            && worker.conn_id == conn_id
+        {
+            let _ = tokio::time::timeout(
+                SHELL_CLOSE_TIMEOUT,
+                worker
+                    .rpc
+                    .request("shell/close", json!({ "shell_id": shell_id })),
+            )
+            .await;
+        }
+        self.shells
+            .lock()
+            .expect("shells lock poisoned")
+            .remove(shell_id);
+    }
+
+    /// Routes a worker `shell/output` notification to the shell consumer.
+    fn route_shell_output(self: &Arc<Self>, worker_id: &str, conn_id: u64, params: &Value) {
+        let Some(shell_id) = params.get("shell_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(data) = params
+            .get("b64")
+            .and_then(Value::as_str)
+            .and_then(crate::fleet::proto::b64_decode)
+        else {
+            return;
+        };
+        let overflow_tx = {
+            let mut shells = self.shells.lock().expect("shells lock poisoned");
+            let Some(entry) = shells.get(shell_id) else {
+                return;
+            };
+            if entry.worker_id != worker_id || entry.worker_conn_id != conn_id {
+                return;
+            }
+            match entry.tx.try_send(ShellEvent::Output(data)) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    let _ = shells.remove(shell_id);
+                    None
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => shells.remove(shell_id).map(|e| e.tx),
+            }
+        };
+        if let Some(tx) = overflow_tx {
+            let _ = tx.try_send(ShellEvent::Exit {
+                code: None,
+                reason: "server buffer overflow".to_string(),
+            });
+        }
+        let state = Arc::clone(self);
+        let sid = shell_id.to_string();
+        let wid = worker_id.to_string();
+        tokio::spawn(async move {
+            state.close_shell_on_conn(&sid, &wid, conn_id).await;
+        });
+    }
+
+    /// Routes a worker `shell/exit` notification and removes the shell entry.
+    fn route_shell_exit(&self, worker_id: &str, conn_id: u64, params: &Value) {
+        let Some(shell_id) = params.get("shell_id").and_then(Value::as_str) else {
+            return;
+        };
+        let entry = {
+            let mut shells = self.shells.lock().expect("shells lock poisoned");
+            let Some(existing) = shells.get(shell_id) else {
+                return;
+            };
+            if existing.worker_id != worker_id || existing.worker_conn_id != conn_id {
+                return;
+            }
+            shells.remove(shell_id)
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        let code = params
+            .get("code")
+            .and_then(Value::as_i64)
+            .and_then(|c| i32::try_from(c).ok());
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("exited")
+            .to_string();
+        let _ = entry.tx.try_send(ShellEvent::Exit { code, reason });
+    }
+}
+
 async fn handle_ctl_prompt(
     params: &Value,
     state: Arc<FleetState>,
@@ -3203,6 +3552,7 @@ mod tests {
                 max_inflight: 4,
                 control: false,
                 exec_stream: false,
+                shell_pty: false,
             },
         }
     }
@@ -4616,5 +4966,137 @@ mod tests {
         drop(cli_w3);
         drop(lines3);
         h3.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_shell_denied_without_cap_and_routing_checks_conn() {
+        use crate::fleet::proto::b64_encode;
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let peer: SocketAddr = "127.0.0.1:50500".parse().unwrap();
+
+        // 1. Worker without caps.shell_pty is denied.
+        let (srv_no, cli_no) = duplex(8192);
+        let (r_no, w_no) = tokio::io::split(srv_no);
+        let (cli_r_no, cli_w_no) = tokio::io::split(cli_no);
+        let mut lines_no = BufReader::new(cli_r_no).lines();
+        let h_no = tokio::spawn(handle_worker(
+            r_no,
+            w_no,
+            peer,
+            Arc::clone(&state),
+            test_worker_hello("w-noshell", "n-no", None),
+        ));
+        let w_no_welcome: Welcome =
+            serde_json::from_str(&lines_no.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(w_no_welcome.ok);
+        let no_handle = state.worker("w-noshell").unwrap();
+        let err = state.open_shell(&no_handle, 80, 24).await.err().unwrap();
+        assert_eq!(err.0, ERR_DENIED);
+        drop(cli_w_no);
+        drop(lines_no);
+        h_no.await.unwrap().unwrap();
+
+        // 2. Two workers with caps.shell_pty=true: w2 cannot inject output/exit into w1's shell.
+        let mut h1_hello = test_worker_hello("w-shell-1", "n-s1", None);
+        h1_hello.caps.shell_pty = true;
+        let (srv1, cli1) = duplex(16 * 1024);
+        let (r1, w1) = tokio::io::split(srv1);
+        let (cli_r1, mut cli_w1) = tokio::io::split(cli1);
+        let mut lines1 = BufReader::new(cli_r1).lines();
+        let h1 = tokio::spawn(handle_worker(r1, w1, peer, Arc::clone(&state), h1_hello));
+        let welcome1: Welcome =
+            serde_json::from_str(&lines1.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome1.ok);
+
+        let mut h2_hello = test_worker_hello("w-shell-2", "n-s2", None);
+        h2_hello.caps.shell_pty = true;
+        let (srv2, cli2) = duplex(16 * 1024);
+        let (r2, w2) = tokio::io::split(srv2);
+        let (cli_r2, mut cli_w2) = tokio::io::split(cli2);
+        let mut lines2 = BufReader::new(cli_r2).lines();
+        let h2 = tokio::spawn(handle_worker(r2, w2, peer, Arc::clone(&state), h2_hello));
+        let welcome2: Welcome =
+            serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome2.ok);
+
+        // Spawn responder for w1's shell/open RPC request.
+        let responder1 = tokio::spawn(async move {
+            let line = lines1.next_line().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "shell/open");
+            let sid = req["params"]["shell_id"].as_str().unwrap().to_string();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "shell_id": sid, "sandbox": "off", "pid": 4242 }
+            });
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            cli_w1.write_all(out.as_bytes()).await.unwrap();
+            cli_w1.flush().await.unwrap();
+            (lines1, cli_w1)
+        });
+
+        let w1_handle = state.worker("w-shell-1").unwrap();
+        let mut shell = state.open_shell(&w1_handle, 80, 24).await.ok().unwrap();
+        assert_eq!(shell.sandbox, "off");
+        assert_eq!(shell.pid, Some(4242));
+        let (lines1, mut cli_w1) = responder1.await.unwrap();
+
+        // Spoofed output and exit from w2 must be ignored.
+        for notif in [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "shell/output",
+                "params": { "shell_id": shell.shell_id, "b64": b64_encode(b"spoofed") }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "shell/exit",
+                "params": { "shell_id": shell.shell_id, "code": 0, "reason": "spoofed" }
+            }),
+        ] {
+            let mut s = serde_json::to_string(&notif).unwrap();
+            s.push('\n');
+            cli_w2.write_all(s.as_bytes()).await.unwrap();
+        }
+        cli_w2.flush().await.unwrap();
+
+        // Legitimate output from w1 arrives intact.
+        let legit = json!({
+            "jsonrpc": "2.0",
+            "method": "shell/output",
+            "params": { "shell_id": shell.shell_id, "b64": b64_encode(b"legit") }
+        });
+        let mut s = serde_json::to_string(&legit).unwrap();
+        s.push('\n');
+        cli_w1.write_all(s.as_bytes()).await.unwrap();
+        cli_w1.flush().await.unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), shell.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev, ShellEvent::Output(b"legit".to_vec()));
+
+        // Worker disconnect cleanup emits Exit { code: None, reason: "worker disconnected" }.
+        drop(cli_w1);
+        drop(lines1);
+        h1.await.unwrap().unwrap();
+        let exit_ev = tokio::time::timeout(Duration::from_secs(3), shell.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            exit_ev,
+            ShellEvent::Exit {
+                code: None,
+                reason: "worker disconnected".to_string(),
+            }
+        );
+
+        drop(cli_w2);
+        drop(lines2);
+        h2.await.unwrap().unwrap();
     }
 }

@@ -85,6 +85,9 @@ pub struct WorkerCaps {
     /// Worker supports `fleet/exec_stream` (chunked exec output via `fleet/exec_out`).
     #[serde(default)]
     pub exec_stream: bool,
+    /// Worker supports interactive PTY shells (`shell/open`, `shell/input`, ...).
+    #[serde(default)]
+    pub shell_pty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,11 +277,52 @@ pub struct ExecCancelParams {
     pub exec_id: String,
 }
 
-/// Maximum bytes per `fleet/exec_out` chunk (before base64).
+/// Maximum bytes per `fleet/exec_out` (and `shell/output`) chunk (before base64).
 pub const EXEC_CHUNK_BYTES: usize = 16 * 1024;
 /// Default / hard cap of streamed exec output per command.
 pub const EXEC_DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const EXEC_HARD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Unacked byte window per remote shell before the worker pauses PTY reads (256 KiB).
+pub const SHELL_CREDIT_WINDOW: u64 = 256 * 1024;
+/// Maximum decoded payload bytes accepted per `shell/input` notification (64 KiB).
+pub const SHELL_INPUT_MAX_BYTES: usize = 64 * 1024;
+
+/// Server -> worker `shell/open`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellOpenParams {
+    pub shell_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Server -> worker `shell/close`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellCloseParams {
+    pub shell_id: String,
+}
+
+/// Server -> worker `shell/input`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellInputParams {
+    pub shell_id: String,
+    pub b64: String,
+}
+
+/// Server -> worker `shell/resize`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellResizeParams {
+    pub shell_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Server -> worker `shell/ack`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellAckParams {
+    pub shell_id: String,
+    pub bytes: u64,
+}
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -991,6 +1035,6 @@ mod tests {
             "tools": [], "prompt": true, "max_tasks": 1, "max_inflight": 1
         }))
         .unwrap();
-        assert!(!caps.exec_stream && !caps.control);
+        assert!(!caps.exec_stream && !caps.control && !caps.shell_pty);
     }
 }

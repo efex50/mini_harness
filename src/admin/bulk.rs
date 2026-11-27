@@ -1273,6 +1273,7 @@ mod tests {
                     max_inflight: 2,
                     control: false,
                     exec_stream: false,
+                    shell_pty: false,
                 },
             };
             let mut s = serde_json::to_string(&hello).unwrap();

@@ -18,10 +18,18 @@ use crate::fleet::proto::{
     CancelTaskParams, ControlAction, ControlParams, ERR_DENIED, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES,
     EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams, FLEET_PROTO_VERSION, FleetTicket,
-    RunTaskParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello,
-    b64_encode, backoff_delay, event_to_json, random_hex, read_line_capped, validate_worker_id,
+    RunTaskParams, ShellCloseParams, ToolCallParams, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps,
+    WorkerHello, b64_encode, backoff_delay, event_to_json, random_hex, read_line_capped,
+    validate_worker_id,
 };
-use crate::rpc::{IncomingRequest, RpcClient};
+#[cfg(all(unix, feature = "shell-pty"))]
+use crate::fleet::proto::{
+    SHELL_CREDIT_WINDOW, SHELL_INPUT_MAX_BYTES, ShellAckParams, ShellInputParams, ShellOpenParams,
+    ShellResizeParams, b64_decode,
+};
+#[cfg(all(unix, feature = "shell-pty"))]
+use crate::fleet::pty::PtyProcess;
+use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 use crate::tools::shell::{ShellArgs, ShellChunk, run_shell_streaming};
 use crate::tools::{HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard};
 
@@ -43,6 +51,11 @@ pub struct WorkerConfig {
     pub persist_history: bool,
     /// Accept `worker/control` (drain/undrain/shutdown/restart) from the fleet server.
     pub allow_remote_control: bool,
+    /// Accept interactive PTY shells (`shell/open`, ...) from the fleet server.
+    pub allow_remote_shell: bool,
+    pub max_shells: usize,
+    pub shell_idle_secs: u64,
+    pub shell_max_secs: u64,
 }
 
 fn read_hostname_raw() -> String {
@@ -113,9 +126,78 @@ struct WorkerRuntime {
     active_tasks: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     /// Running `fleet/exec_stream` commands by exec id (cancel senders).
     active_execs: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    #[cfg(all(unix, feature = "shell-pty"))]
+    active_shells: Arc<Mutex<HashMap<String, ShellControl>>>,
+    #[cfg(all(unix, feature = "shell-pty"))]
+    shells_finished: Arc<Notify>,
     tasks_finished: Arc<Notify>,
     /// `Some(code)` once a remote `shutdown`/`restart` asks the daemon to exit with `code`.
     exit_tx: watch::Sender<Option<i32>>,
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+struct CreditState {
+    sent: u64,
+    acked: u64,
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+struct ShellCredit {
+    state: std::sync::Mutex<CreditState>,
+    acked_tx: watch::Sender<u64>,
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+impl ShellCredit {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CreditState { sent: 0, acked: 0 }),
+            acked_tx: watch::channel(0).0,
+        }
+    }
+
+    fn has_credit(&self) -> bool {
+        let st = self.state.lock().expect("credit lock poisoned");
+        st.sent.saturating_sub(st.acked) < SHELL_CREDIT_WINDOW
+    }
+
+    fn add_sent(&self, bytes: u64) {
+        let mut st = self.state.lock().expect("credit lock poisoned");
+        st.sent = st.sent.saturating_add(bytes);
+    }
+
+    fn add_ack(&self, bytes: u64) {
+        let new_acked = {
+            let mut st = self.state.lock().expect("credit lock poisoned");
+            st.acked = st.acked.saturating_add(bytes).min(st.sent);
+            st.acked
+        };
+        let _ = self.acked_tx.send(new_acked);
+    }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+#[derive(Clone)]
+struct ShellControl {
+    input_tx: mpsc::Sender<Vec<u8>>,
+    resize_tx: watch::Sender<(u16, u16)>,
+    close_tx: watch::Sender<Option<&'static str>>,
+    credit: Arc<ShellCredit>,
+    done_tx: watch::Sender<bool>,
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+impl ShellControl {
+    fn request_close(&self, reason: &'static str) {
+        let _ = self.close_tx.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 impl WorkerRuntime {
@@ -157,6 +239,10 @@ impl WorkerRuntime {
             inflight_sem: Arc::new(Semaphore::new(max_inflight)),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             active_execs: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(all(unix, feature = "shell-pty"))]
+            active_shells: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(all(unix, feature = "shell-pty"))]
+            shells_finished: Arc::new(Notify::new()),
             tasks_finished: Arc::new(Notify::new()),
             exit_tx: watch::channel(None).0,
         })
@@ -211,6 +297,12 @@ impl WorkerRuntime {
             }
             "fleet/exec_cancel" => {
                 self.handle_exec_cancel(req).await;
+            }
+            "shell/open" => {
+                self.handle_shell_open(req).await;
+            }
+            "shell/close" => {
+                self.handle_shell_close(req).await;
             }
             other => {
                 let _ = req
@@ -500,6 +592,253 @@ impl WorkerRuntime {
         let _ = req.responder.ok(json!({ "cancelled": found })).await;
     }
 
+    async fn handle_notification(&self, notif: IncomingNotification) {
+        #[cfg(all(unix, feature = "shell-pty"))]
+        match notif.method.as_str() {
+            "shell/input" => {
+                let Ok(params) = serde_json::from_value::<ShellInputParams>(notif.params) else {
+                    return;
+                };
+                let Some(ctrl) = self
+                    .active_shells
+                    .lock()
+                    .await
+                    .get(&params.shell_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                let max_b64 = SHELL_INPUT_MAX_BYTES.div_ceil(3) * 4 + 4;
+                if params.b64.len() > max_b64 {
+                    ctrl.request_close("input overflow");
+                    return;
+                }
+                let Some(data) = b64_decode(&params.b64) else {
+                    return;
+                };
+                if data.len() > SHELL_INPUT_MAX_BYTES {
+                    ctrl.request_close("input overflow");
+                    return;
+                }
+                if let Err(mpsc::error::TrySendError::Full(_)) = ctrl.input_tx.try_send(data) {
+                    ctrl.request_close("input overflow");
+                }
+            }
+            "shell/resize" => {
+                let Ok(params) = serde_json::from_value::<ShellResizeParams>(notif.params) else {
+                    return;
+                };
+                if let Some(ctrl) = self
+                    .active_shells
+                    .lock()
+                    .await
+                    .get(&params.shell_id)
+                    .cloned()
+                {
+                    let _ = ctrl.resize_tx.send((params.cols, params.rows));
+                }
+            }
+            "shell/ack" => {
+                let Ok(params) = serde_json::from_value::<ShellAckParams>(notif.params) else {
+                    return;
+                };
+                if let Some(ctrl) = self
+                    .active_shells
+                    .lock()
+                    .await
+                    .get(&params.shell_id)
+                    .cloned()
+                {
+                    ctrl.credit.add_ack(params.bytes);
+                }
+            }
+            _ => {}
+        }
+        #[cfg(not(all(unix, feature = "shell-pty")))]
+        let _ = notif;
+    }
+
+    async fn handle_shell_open(self: &Arc<Self>, req: IncomingRequest) {
+        #[cfg(not(all(unix, feature = "shell-pty")))]
+        {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "remote shell is disabled on this worker (start it with --allow-remote-shell)",
+                )
+                .await;
+        }
+        #[cfg(all(unix, feature = "shell-pty"))]
+        {
+            if !self.cfg.allow_remote_shell {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_DENIED,
+                        "remote shell is disabled on this worker (start it with --allow-remote-shell)",
+                    )
+                    .await;
+                return;
+            }
+            if self.draining.load(Ordering::SeqCst) {
+                let _ = req
+                    .responder
+                    .err(ERR_WORKER_BUSY, "worker is draining")
+                    .await;
+                return;
+            }
+            let params: ShellOpenParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = req
+                        .responder
+                        .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                        .await;
+                    return;
+                }
+            };
+            if params.shell_id.trim().is_empty() || params.shell_id.len() > 128 {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, "shell_id must be 1..=128 bytes")
+                    .await;
+                return;
+            }
+
+            let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (resize_tx, resize_rx) = watch::channel((params.cols, params.rows));
+            let (close_tx, close_rx) = watch::channel(None);
+            let (done_tx, _done_rx) = watch::channel(false);
+            let credit = Arc::new(ShellCredit::new());
+
+            {
+                let mut shells = self.active_shells.lock().await;
+                if shells.contains_key(&params.shell_id) {
+                    let _ = req
+                        .responder
+                        .err(
+                            ERR_INVALID_PARAMS,
+                            format!("duplicate shell_id `{}`", params.shell_id),
+                        )
+                        .await;
+                    return;
+                }
+                if shells.len() >= self.cfg.max_shells {
+                    let _ = req
+                        .responder
+                        .err(ERR_WORKER_BUSY, "worker max_shells capacity reached")
+                        .await;
+                    return;
+                }
+                shells.insert(
+                    params.shell_id.clone(),
+                    ShellControl {
+                        input_tx,
+                        resize_tx,
+                        close_tx,
+                        credit: Arc::clone(&credit),
+                        done_tx: done_tx.clone(),
+                    },
+                );
+            }
+
+            let mut pty = match PtyProcess::spawn(&self.guard, params.cols, params.rows).await {
+                Ok(p) => p,
+                Err(err) => {
+                    self.active_shells.lock().await.remove(&params.shell_id);
+                    self.shells_finished.notify_waiters();
+                    let _ = req.responder.err(-32000, format!("{err:#}")).await;
+                    return;
+                }
+            };
+
+            if self.draining.load(Ordering::SeqCst) || close_rx.borrow().is_some() {
+                self.active_shells.lock().await.remove(&params.shell_id);
+                self.shells_finished.notify_waiters();
+                let _ = pty.kill().await;
+                let _ = req
+                    .responder
+                    .err(ERR_WORKER_BUSY, "worker is draining")
+                    .await;
+                return;
+            }
+
+            let pid = pty.pid();
+            let sandbox = pty.sandbox;
+            if req
+                .responder
+                .ok(json!({
+                    "shell_id": params.shell_id,
+                    "sandbox": sandbox,
+                    "pid": pid,
+                }))
+                .await
+                .is_err()
+            {
+                self.active_shells.lock().await.remove(&params.shell_id);
+                self.shells_finished.notify_waiters();
+                let _ = pty.kill().await;
+                return;
+            }
+
+            eprintln!(
+                "[worker] shell open id={} pid={} sandbox={}",
+                params.shell_id, pid, sandbox
+            );
+            let rt = Arc::clone(self);
+            tokio::spawn(async move {
+                run_pty_shell(
+                    rt,
+                    params.shell_id,
+                    pty,
+                    input_rx,
+                    resize_rx,
+                    close_rx,
+                    credit,
+                    done_tx,
+                )
+                .await;
+            });
+        }
+    }
+
+    async fn handle_shell_close(&self, req: IncomingRequest) {
+        let params: ShellCloseParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        #[cfg(not(all(unix, feature = "shell-pty")))]
+        {
+            let _ = params;
+            let _ = req.responder.ok(json!({ "closed": false })).await;
+        }
+        #[cfg(all(unix, feature = "shell-pty"))]
+        {
+            let ctrl = self
+                .active_shells
+                .lock()
+                .await
+                .get(&params.shell_id)
+                .cloned();
+            let Some(ctrl) = ctrl else {
+                let _ = req.responder.ok(json!({ "closed": false })).await;
+                return;
+            };
+            let mut done_rx = ctrl.done_tx.subscribe();
+            ctrl.request_close("closed");
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), done_rx.wait_for(|&done| done)).await;
+            let _ = req.responder.ok(json!({ "closed": true })).await;
+        }
+    }
+
     async fn handle_run_task(self: &Arc<Self>, req: IncomingRequest) {
         if self.draining.load(Ordering::SeqCst) || !self.cfg.allow_prompt {
             let _ = req
@@ -592,19 +931,188 @@ impl WorkerRuntime {
         for tx in senders {
             let _ = tx.send(true);
         }
+        #[cfg(all(unix, feature = "shell-pty"))]
+        {
+            let shells: Vec<ShellControl> = {
+                let guard = self.active_shells.lock().await;
+                guard.values().cloned().collect()
+            };
+            for ctrl in shells {
+                ctrl.request_close("drain");
+            }
+        }
 
         let deadline = tokio::time::Instant::now() + grace;
         loop {
-            if self.active_tasks.lock().await.is_empty() {
+            let tasks_empty = self.active_tasks.lock().await.is_empty();
+            #[cfg(all(unix, feature = "shell-pty"))]
+            let shells_empty = self.active_shells.lock().await.is_empty();
+            #[cfg(not(all(unix, feature = "shell-pty")))]
+            let shells_empty = true;
+            if tasks_empty && shells_empty {
                 break;
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
             }
-            let _ = tokio::time::timeout(deadline - now, self.tasks_finished.notified()).await;
+            #[cfg(all(unix, feature = "shell-pty"))]
+            {
+                let _ = tokio::time::timeout(deadline - now, async {
+                    if !tasks_empty {
+                        self.tasks_finished.notified().await;
+                    } else {
+                        self.shells_finished.notified().await;
+                    }
+                })
+                .await;
+            }
+            #[cfg(not(all(unix, feature = "shell-pty")))]
+            {
+                let _ = tokio::time::timeout(deadline - now, self.tasks_finished.notified()).await;
+            }
         }
     }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+async fn wait_for_credit(credit: &ShellCredit, acked_rx: &mut watch::Receiver<u64>) {
+    loop {
+        let _ = acked_rx.borrow_and_update();
+        if credit.has_credit() {
+            return;
+        }
+        if acked_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+async fn sleep_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+#[allow(clippy::too_many_arguments)]
+async fn run_pty_shell(
+    rt: Arc<WorkerRuntime>,
+    shell_id: String,
+    mut pty: PtyProcess,
+    mut input_rx: mpsc::Receiver<Vec<u8>>,
+    mut resize_rx: watch::Receiver<(u16, u16)>,
+    mut close_rx: watch::Receiver<Option<&'static str>>,
+    credit: Arc<ShellCredit>,
+    done_tx: watch::Sender<bool>,
+) {
+    let started = Instant::now();
+    let pid = pty.pid();
+    let mut acked_rx = credit.acked_tx.subscribe();
+    let mut read_buf = [0u8; EXEC_CHUNK_BYTES];
+    let mut idle_deadline = (rt.cfg.shell_idle_secs > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(rt.cfg.shell_idle_secs));
+    let max_deadline = (rt.cfg.shell_max_secs > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(rt.cfg.shell_max_secs));
+    let _ = resize_rx.borrow_and_update();
+
+    let (reason, natural_exit) = if let Some(reason) = *close_rx.borrow_and_update() {
+        (reason.to_string(), false)
+    } else {
+        loop {
+            tokio::select! {
+                read_res = async {
+                    wait_for_credit(&credit, &mut acked_rx).await;
+                    pty.read(&mut read_buf).await
+                } => {
+                    match read_res {
+                        Ok(0) => break ("exited".to_string(), true),
+                        Ok(n) => {
+                            credit.add_sent(n as u64);
+                            let payload = json!({
+                                "shell_id": shell_id,
+                                "b64": b64_encode(&read_buf[..n]),
+                            });
+                            if rt.rpc.notify("shell/output", payload).await.is_err() {
+                                break ("error: rpc closed".to_string(), false);
+                            }
+                        }
+                        Err(err) => break (format!("error: {err}"), false),
+                    }
+                }
+                maybe_input = input_rx.recv() => {
+                    let Some(data) = maybe_input else {
+                        break ("closed".to_string(), false);
+                    };
+                    if rt.cfg.shell_idle_secs > 0 {
+                        idle_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_secs(rt.cfg.shell_idle_secs),
+                        );
+                    }
+                    if !data.is_empty()
+                        && let Err(err) = pty.write_all(&data).await
+                    {
+                        if err.raw_os_error() == Some(libc::EIO)
+                            || err.kind() == std::io::ErrorKind::BrokenPipe
+                        {
+                            break ("exited".to_string(), true);
+                        }
+                        break (format!("error: {err}"), false);
+                    }
+                }
+                res = resize_rx.changed() => {
+                    if res.is_ok() {
+                        let (cols, rows) = *resize_rx.borrow_and_update();
+                        let _ = pty.resize(cols, rows);
+                    }
+                }
+                res = close_rx.changed() => {
+                    if res.is_err() {
+                        break ("closed".to_string(), false);
+                    }
+                    if let Some(reason) = *close_rx.borrow_and_update() {
+                        break (reason.to_string(), false);
+                    }
+                }
+                _ = sleep_opt(idle_deadline) => {
+                    break ("idle timeout".to_string(), false);
+                }
+                _ = sleep_opt(max_deadline) => {
+                    break ("max duration".to_string(), false);
+                }
+            }
+        }
+    };
+
+    let code = if natural_exit {
+        pty.wait().await
+    } else {
+        pty.kill().await
+    };
+    rt.active_shells.lock().await.remove(&shell_id);
+    rt.shells_finished.notify_waiters();
+    eprintln!(
+        "[worker] shell close id={} pid={} reason={} duration_ms={}",
+        shell_id,
+        pid,
+        reason,
+        started.elapsed().as_millis()
+    );
+    let _ = rt
+        .rpc
+        .notify(
+            "shell/exit",
+            json!({
+                "shell_id": shell_id,
+                "code": code,
+                "reason": reason,
+            }),
+        )
+        .await;
+    let _ = done_tx.send(true);
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
@@ -916,6 +1424,7 @@ async fn run_worker_connection(
             max_inflight: cfg.max_inflight,
             control: cfg.allow_remote_control,
             exec_stream: true,
+            shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
         },
     };
     let mut hello_line = serde_json::to_string(&hello)?;
@@ -1003,9 +1512,10 @@ async fn run_worker_connection(
                 });
             }
             maybe_notif = notif_rx.recv() => {
-                if maybe_notif.is_none() {
+                let Some(notif) = maybe_notif else {
                     break "RPC notification channel closed".to_string();
-                }
+                };
+                runtime.handle_notification(notif).await;
             }
             _ = tokio::time::sleep(remaining) => {
                 if runtime.last_ping.lock().await.elapsed() >= watchdog_timeout {
@@ -1065,6 +1575,10 @@ mod tests {
             max_task_secs: 60,
             persist_history: false,
             allow_remote_control: false,
+            allow_remote_shell: false,
+            max_shells: 2,
+            shell_idle_secs: 900,
+            shell_max_secs: 0,
         }
     }
 
@@ -1081,7 +1595,7 @@ mod tests {
         let (w_read, w_write) = tokio::io::split(worker_stream);
         let (p_read, p_write) = tokio::io::split(peer_stream);
 
-        let (worker_rpc, mut worker_req_rx, _worker_notif_rx) =
+        let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
             RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
         let (peer_rpc, _peer_req_rx, _peer_notif_rx) =
             RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
@@ -1089,11 +1603,20 @@ mod tests {
         let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
         let rt_out = Arc::clone(&rt);
         let loop_task = tokio::spawn(async move {
-            while let Some(req) = worker_req_rx.recv().await {
-                let r = Arc::clone(&rt);
-                tokio::spawn(async move {
-                    r.handle_request(req).await;
-                });
+            loop {
+                tokio::select! {
+                    maybe_req = worker_req_rx.recv() => {
+                        let Some(req) = maybe_req else { break; };
+                        let r = Arc::clone(&rt);
+                        tokio::spawn(async move {
+                            r.handle_request(req).await;
+                        });
+                    }
+                    maybe_notif = worker_notif_rx.recv() => {
+                        let Some(notif) = maybe_notif else { break; };
+                        rt.handle_notification(notif).await;
+                    }
+                }
             }
         });
         (peer_rpc, loop_task, rt_out)
@@ -1476,5 +1999,287 @@ mod tests {
         assert_eq!(parsed_run.task_id, "t1");
 
         task.abort();
+    }
+
+    #[cfg(all(unix, feature = "shell-pty"))]
+    #[tokio::test]
+    async fn remote_shell_requires_opt_in_and_enforces_limits_and_credit() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let spawn_shell_rt = |cfg: WorkerConfig| {
+            let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+            let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+            let (w_read, w_write) = tokio::io::split(worker_stream);
+            let (p_read, p_write) = tokio::io::split(peer_stream);
+            let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+                RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+            let (peer_rpc, _peer_req_rx, peer_notif_rx) =
+                RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+            let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+            let rt_clone = Arc::clone(&rt);
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        maybe_req = worker_req_rx.recv() => {
+                            let Some(req) = maybe_req else { break; };
+                            let r = Arc::clone(&rt_clone);
+                            tokio::spawn(async move { r.handle_request(req).await; });
+                        }
+                        maybe_notif = worker_notif_rx.recv() => {
+                            let Some(notif) = maybe_notif else { break; };
+                            rt_clone.handle_notification(notif).await;
+                        }
+                    }
+                }
+            });
+            (peer_rpc, peer_notif_rx, task, rt)
+        };
+
+        // 1. Denied when allow_remote_shell=false.
+        let mut denied_cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        denied_cfg.allow_outside_workspace = true;
+        let (peer, _notifs, task, _rt) = spawn_shell_rt(denied_cfg);
+        let err = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("remote shell is disabled"),
+            "{err:#}"
+        );
+        task.abort();
+
+        // 2. Opted in: open, interactive input/output, max_shells, close -> single shell/exit.
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.allow_outside_workspace = true;
+        cfg.allow_remote_shell = true;
+        cfg.max_shells = 1;
+        let (peer, mut notifs, task, _rt) = spawn_shell_rt(cfg);
+
+        let err = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("RPC error -32602:"), "{err:#}");
+
+        let opened = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened["shell_id"], "s1");
+        assert!(opened["pid"].as_i64().is_some());
+
+        // Duplicate shell_id and max_shells=1 enforcement.
+        let dup_err = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{dup_err:#}").contains("duplicate shell_id"),
+            "{dup_err:#}"
+        );
+        let busy_err = peer
+            .request(
+                "shell/open",
+                json!({ "shell_id": "s2", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{busy_err:#}").contains("max_shells"),
+            "{busy_err:#}"
+        );
+
+        peer.notify(
+            "shell/input",
+            json!({ "shell_id": "s1", "b64": b64_encode(b"echo hi_$((1+1))\n") }),
+        )
+        .await
+        .unwrap();
+
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !collected.contains("hi_2") {
+            let n = tokio::time::timeout_at(deadline, notifs.recv())
+                .await
+                .expect("timed out waiting for shell/output")
+                .expect("notif channel closed");
+            if n.method == "shell/output" && n.params["shell_id"] == "s1" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                peer.notify(
+                    "shell/ack",
+                    json!({ "shell_id": "s1", "bytes": raw.len() as u64 }),
+                )
+                .await
+                .unwrap();
+                collected.push_str(&String::from_utf8_lossy(&raw));
+            }
+        }
+        assert!(collected.contains("hi_2"), "{collected}");
+
+        let closed = peer
+            .request("shell/close", json!({ "shell_id": "s1" }))
+            .await
+            .unwrap();
+        assert_eq!(closed["closed"], true);
+
+        // Drain any trailing output and confirm exactly one shell/exit with reason "closed".
+        let mut exits = Vec::new();
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match tokio::time::timeout_at(exit_deadline, notifs.recv()).await {
+                Ok(Some(n)) if n.method == "shell/exit" && n.params["shell_id"] == "s1" => {
+                    exits.push(n.params);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        // Make sure no second shell/exit arrives.
+        if let Ok(Some(extra)) =
+            tokio::time::timeout(Duration::from_millis(100), notifs.recv()).await
+            && extra.method == "shell/exit"
+        {
+            exits.push(extra.params);
+        }
+        assert_eq!(exits.len(), 1, "exits={exits:?}");
+        assert_eq!(exits[0]["reason"], "closed");
+        task.abort();
+    }
+
+    #[cfg(all(unix, feature = "shell-pty"))]
+    #[tokio::test]
+    async fn remote_shell_credit_window_and_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let spawn_shell_rt = |cfg: WorkerConfig| {
+            let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+            let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+            let (w_read, w_write) = tokio::io::split(worker_stream);
+            let (p_read, p_write) = tokio::io::split(peer_stream);
+            let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+                RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+            let (peer_rpc, _peer_req_rx, peer_notif_rx) =
+                RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+            let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+            let rt_clone = Arc::clone(&rt);
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        maybe_req = worker_req_rx.recv() => {
+                            let Some(req) = maybe_req else { break; };
+                            let r = Arc::clone(&rt_clone);
+                            tokio::spawn(async move { r.handle_request(req).await; });
+                        }
+                        maybe_notif = worker_notif_rx.recv() => {
+                            let Some(notif) = maybe_notif else { break; };
+                            rt_clone.handle_notification(notif).await;
+                        }
+                    }
+                }
+            });
+            (peer_rpc, peer_notif_rx, task)
+        };
+
+        // 1. Credit window pauses without acks after ~256 KiB and resumes on ack.
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.allow_outside_workspace = true;
+        cfg.allow_remote_shell = true;
+        let (peer, mut notifs, task) = spawn_shell_rt(cfg);
+        peer.request(
+            "shell/open",
+            json!({ "shell_id": "cw", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap();
+        peer.notify(
+            "shell/input",
+            json!({ "shell_id": "cw", "b64": b64_encode(b"yes\n") }),
+        )
+        .await
+        .unwrap();
+
+        let mut total_received = 0usize;
+        while let Ok(Some(n)) =
+            tokio::time::timeout(Duration::from_millis(300), notifs.recv()).await
+        {
+            if n.method == "shell/output" && n.params["shell_id"] == "cw" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                total_received += raw.len();
+            }
+        }
+        assert!(
+            total_received >= SHELL_CREDIT_WINDOW as usize,
+            "expected at least 256 KiB before pausing, got {total_received}"
+        );
+        assert!(
+            total_received < SHELL_CREDIT_WINDOW as usize + EXEC_CHUNK_BYTES,
+            "exceeded credit window + 1 chunk: {total_received}"
+        );
+
+        // Send an ack (even larger than sent is clamped, and unblocks reading).
+        peer.notify(
+            "shell/ack",
+            json!({ "shell_id": "cw", "bytes": (total_received as u64) + 10_000_000 }),
+        )
+        .await
+        .unwrap();
+
+        let mut more_received = 0usize;
+        let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while more_received == 0 {
+            let n = tokio::time::timeout_at(resume_deadline, notifs.recv())
+                .await
+                .expect("credit ack did not resume output")
+                .expect("notif channel closed");
+            if n.method == "shell/output" && n.params["shell_id"] == "cw" {
+                let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+                more_received += raw.len();
+            }
+        }
+        assert!(more_received > 0);
+        peer.request("shell/close", json!({ "shell_id": "cw" }))
+            .await
+            .unwrap();
+        task.abort();
+
+        // 2. Idle timeout (1s) kills the shell with reason "idle timeout".
+        let mut idle_cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        idle_cfg.allow_outside_workspace = true;
+        idle_cfg.allow_remote_shell = true;
+        idle_cfg.shell_idle_secs = 1;
+        let (peer2, mut notifs2, task2) = spawn_shell_rt(idle_cfg);
+        peer2
+            .request(
+                "shell/open",
+                json!({ "shell_id": "idle1", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap();
+
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let exit_reason = loop {
+            let n = tokio::time::timeout_at(exit_deadline, notifs2.recv())
+                .await
+                .expect("timed out waiting for idle timeout exit")
+                .expect("notif channel closed");
+            if n.method == "shell/exit" && n.params["shell_id"] == "idle1" {
+                break n.params["reason"].as_str().map(ToString::to_string);
+            }
+        };
+        assert_eq!(exit_reason.as_deref(), Some("idle timeout"));
+        task2.abort();
     }
 }

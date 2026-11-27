@@ -521,6 +521,23 @@ enum Commands {
         #[arg(long = "allow-remote-control", default_value_t = false)]
         allow_remote_control: bool,
 
+        /// Allow the fleet admin to open interactive PTY shells (sandboxed like the shell tool);
+        /// separate from --allow-remote-control
+        #[arg(long = "allow-remote-shell", default_value_t = false)]
+        allow_remote_shell: bool,
+
+        /// Maximum concurrent interactive PTY shells on this worker
+        #[arg(long = "max-shells", default_value_t = 2)]
+        max_shells: usize,
+
+        /// Kill an idle interactive PTY shell after this many seconds without input (0 = disabled)
+        #[arg(long = "shell-idle-secs", default_value_t = 900)]
+        shell_idle_secs: u64,
+
+        /// Hard maximum lifetime in seconds for an interactive PTY shell (0 = disabled)
+        #[arg(long = "shell-max-secs", default_value_t = 0)]
+        shell_max_secs: u64,
+
         #[arg(long, default_value_t = 1)]
         max_tasks: usize,
 
@@ -992,6 +1009,10 @@ async fn main() -> anyhow::Result<()> {
             allow_tools,
             no_prompt,
             allow_remote_control,
+            allow_remote_shell,
+            max_shells,
+            shell_idle_secs,
+            shell_max_secs,
             max_tasks,
             max_inflight,
             max_task_secs,
@@ -1026,6 +1047,10 @@ async fn main() -> anyhow::Result<()> {
                 max_task_secs,
                 persist_history: !no_history,
                 allow_remote_control,
+                allow_remote_shell,
+                max_shells,
+                shell_idle_secs,
+                shell_max_secs,
             };
             let code = run_worker(cfg).await?;
             if code != 0 {
