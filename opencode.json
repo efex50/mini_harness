@@ -1,0 +1,15 @@
+{
+  "mcp": {
+    "servers": {
+      "graphify": {
+        "type": "local",
+        "command": [
+          "/home/efe/.local/share/uv/tools/graphifyy/bin/python",
+          "-m",
+          "graphify.serve",
+          "/home/efe/projeler/mini_harness/graphify-out/graph.json"
+        ]
+      }
+    }
+  }
+}
