@@ -20,6 +20,28 @@ const PERIODIC_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 pub const MAX_NOTES_LEN: usize = 2000;
 pub const MAX_TAGS: usize = 32;
 pub const MAX_TAG_LEN: usize = 64;
+/// G10: maximum number of workers waiting in the pending-approval queue.
+pub const MAX_PENDING_WORKERS: usize = 200;
+/// G10: maximum number of total worker records kept in the inventory.
+pub const MAX_INVENTORY_RECORDS: usize = 1000;
+/// G10: maximum serialized size of `workers.json` (writes beyond this are refused).
+pub const MAX_INVENTORY_BYTES: usize = 4 * 1024 * 1024;
+/// G10: maximum length of a worker-reported hostname (longer hellos are clamped).
+pub const MAX_HOSTNAME_LEN: usize = 128;
+
+/// Clamps worker-reported metadata (`hostname`, `os`, `arch`, `version`) to
+/// [`MAX_HOSTNAME_LEN`] characters so a hostile hello cannot bloat `workers.json` (G10).
+fn clamp_field(s: &str) -> String {
+    s.chars().take(MAX_HOSTNAME_LEN).collect()
+}
+
+/// Clamps worker-reported hello tags to the same limits admin tags obey (G10).
+fn clamp_hello_tags(tags: &[String]) -> Vec<String> {
+    tags.iter()
+        .take(MAX_TAGS)
+        .map(|t| t.chars().take(MAX_TAG_LEN).collect::<String>())
+        .collect()
+}
 
 fn default_true() -> bool {
     true
@@ -231,7 +253,18 @@ impl WorkerInventory {
         };
         let res = serde_json::to_vec_pretty(&file)
             .map_err(anyhow::Error::from)
-            .and_then(|bytes| write_atomic(path, &bytes));
+            // G10: refuse to write an oversized workers.json (keeps the old file intact).
+            .and_then(|bytes| {
+                if bytes.len() > MAX_INVENTORY_BYTES {
+                    Err(anyhow::anyhow!(
+                        "serialized inventory is {} bytes (limit {MAX_INVENTORY_BYTES}); \
+                         forgetting workers or lowering the pending queue is required",
+                        bytes.len()
+                    ))
+                } else {
+                    write_atomic(path, &bytes)
+                }
+            });
         match res {
             Ok(()) => {
                 inner.dirty = false;
@@ -241,9 +274,45 @@ impl WorkerInventory {
         }
     }
 
+    /// Current number of records waiting for admin approval.
+    fn pending_count(inner: &Inner) -> usize {
+        inner.records.values().filter(|r| !r.approved).count()
+    }
+
+    /// G10: enforces the record / pending-queue caps for a *new* worker id.
+    fn check_capacity(&self, inner: &Inner, is_new: bool, will_be_pending: bool) -> anyhow::Result<()> {
+        if !is_new {
+            return Ok(());
+        }
+        if inner.records.len() >= MAX_INVENTORY_RECORDS {
+            bail!(
+                "worker inventory is full ({MAX_INVENTORY_RECORDS} records); forget old workers first"
+            );
+        }
+        if will_be_pending && Self::pending_count(inner) >= MAX_PENDING_WORKERS {
+            bail!(
+                "pending approval queue is full ({MAX_PENDING_WORKERS} workers); approve or reject pending workers first"
+            );
+        }
+        Ok(())
+    }
+
+    /// Pre-checks that a brand-new activation (and, when it will need approval, a pending
+    /// queue slot) would fit. Used before redeeming a single-use activation token so a
+    /// `capacity` refusal does not burn the token (neon review; the authoritative check
+    /// still runs inside `register_activated_worker` under the inventory lock).
+    pub fn ensure_activation_capacity(&self, will_be_pending: bool) -> anyhow::Result<()> {
+        let inner = self.lock();
+        self.check_capacity(&inner, true, will_be_pending)
+    }
+
     /// Records a (re)connection and returns the effective tags for the live worker.
-    pub fn record_connect(&self, info: &WorkerInfo, now: u64) -> Vec<String> {
+    ///
+    /// Fails (G10) when a brand-new worker id would exceed the inventory capacity.
+    pub fn record_connect(&self, info: &WorkerInfo, now: u64) -> anyhow::Result<Vec<String>> {
         let mut inner = self.lock();
+        let is_new = !inner.records.contains_key(&info.id);
+        self.check_capacity(&inner, is_new, false)?;
         let rec = inner
             .records
             .entry(info.id.clone())
@@ -275,11 +344,11 @@ impl WorkerInventory {
         if let Some(prev) = rec.last_tick.take() {
             rec.total_connected_secs += now.saturating_sub(prev);
         }
-        rec.hostname = info.hostname.clone();
-        rec.os = info.os.clone();
-        rec.arch = info.arch.clone();
-        rec.version = info.version.clone();
-        rec.tags = info.tags.clone();
+        rec.hostname = clamp_field(&info.hostname);
+        rec.os = clamp_field(&info.os);
+        rec.arch = clamp_field(&info.arch);
+        rec.version = clamp_field(&info.version);
+        rec.tags = clamp_hello_tags(&info.tags);
         rec.last_peer = info.peer.clone();
         rec.last_seen = now;
         rec.approved = true;
@@ -287,15 +356,23 @@ impl WorkerInventory {
         rec.last_tick = Some(now);
         let eff = rec.effective_tags();
         self.flush(&mut inner);
-        eff
+        Ok(eff)
     }
 
     /// Records or refreshes a pending-approval worker without marking it connected.
     ///
     /// If an admin concurrently approved the worker before this call took the lock, the
-    /// existing `approved = true` state is preserved.
-    pub fn record_pending(&self, info: &WorkerInfo, now: u64) -> WorkerRecord {
+    /// existing `approved = true` state is preserved. Fails (G10) when a brand-new pending
+    /// worker would exceed the pending-queue or inventory capacity.
+    pub fn record_pending(&self, info: &WorkerInfo, now: u64) -> anyhow::Result<WorkerRecord> {
         let mut inner = self.lock();
+        let is_new = !inner.records.contains_key(&info.id);
+        let will_be_pending = is_new
+            || inner
+                .records
+                .get(&info.id)
+                .is_some_and(|r| !r.approved);
+        self.check_capacity(&inner, is_new, will_be_pending)?;
         let rec = inner
             .records
             .entry(info.id.clone())
@@ -323,11 +400,11 @@ impl WorkerInventory {
                 approved_tags: None,
                 last_tick: None,
             });
-        rec.hostname = info.hostname.clone();
-        rec.os = info.os.clone();
-        rec.arch = info.arch.clone();
-        rec.version = info.version.clone();
-        rec.tags = info.tags.clone();
+        rec.hostname = clamp_field(&info.hostname);
+        rec.os = clamp_field(&info.os);
+        rec.arch = clamp_field(&info.arch);
+        rec.version = clamp_field(&info.version);
+        rec.tags = clamp_hello_tags(&info.tags);
         rec.last_peer = info.peer.clone();
         rec.last_seen = now;
         if !rec.approved {
@@ -335,7 +412,7 @@ impl WorkerInventory {
         }
         let out = rec.clone();
         self.flush(&mut inner);
-        out
+        Ok(out)
     }
 
     /// Returns `true` if `id` is present in the inventory and approved.
@@ -380,6 +457,8 @@ impl WorkerInventory {
         let normalized_approved = normalize_tags(&approved_tags)?;
 
         let mut inner = self.lock();
+        // G10: a brand-new activation must fit the inventory (and pending queue) caps.
+        self.check_capacity(&inner, true, !approved)?;
         let mut worker_id = None;
         for _ in 0..16 {
             let candidate =
@@ -393,11 +472,11 @@ impl WorkerInventory {
 
         let rec = WorkerRecord {
             id: id.clone(),
-            hostname: hostname.to_string(),
-            os: os.to_string(),
-            arch: arch.to_string(),
-            version: version.to_string(),
-            tags: hello_tags,
+            hostname: clamp_field(hostname),
+            os: clamp_field(os),
+            arch: clamp_field(arch),
+            version: clamp_field(version),
+            tags: clamp_hello_tags(&hello_tags),
             extra_tags: Vec::new(),
             removed_tags: Vec::new(),
             notes: String::new(),
@@ -778,7 +857,7 @@ mod tests {
         {
             let inv = WorkerInventory::open(&path).unwrap();
             assert!(inv.is_empty());
-            let eff = inv.record_connect(&info("w1", &["gpu", "linux"]), 1000);
+            let eff = inv.record_connect(&info("w1", &["gpu", "linux"]), 1000).unwrap();
             assert_eq!(eff, vec!["gpu".to_string(), "linux".to_string()]);
             inv.touch("w1", 1030);
             inv.patch(
@@ -808,7 +887,7 @@ mod tests {
         assert_eq!(WorkerInventory::live_total_secs(&rec, 9999), 100);
 
         // Reconnect keeps overrides, refreshes hello data, keeps first_seen.
-        let eff = inv.record_connect(&info("w1", &["gpu", "arm"]), 2000);
+        let eff = inv.record_connect(&info("w1", &["gpu", "arm"]), 2000).unwrap();
         assert_eq!(eff, vec!["arm".to_string(), "prod".to_string()]);
         assert_eq!(inv.get("w1").unwrap().first_seen, 1000);
         assert!(inv.forget("w1"));
@@ -820,7 +899,7 @@ mod tests {
     fn patch_unknown_and_invalid() {
         let inv = WorkerInventory::memory();
         assert!(inv.patch("nope", None, None, Some("x")).unwrap().is_none());
-        inv.record_connect(&info("w", &[]), 1);
+        inv.record_connect(&info("w", &[]), 1).unwrap();
         assert!(
             inv.patch("w", Some(&["a b".to_string()]), None, None)
                 .is_err()
@@ -829,6 +908,56 @@ mod tests {
             inv.patch("w", None, None, Some(&"x".repeat(MAX_NOTES_LEN + 1)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pending_queue_and_inventory_capacity_limits_g10() {
+        let inv = WorkerInventory::memory();
+        // Fill the pending queue to the cap.
+        for i in 0..MAX_PENDING_WORKERS {
+            let rec = inv
+                .record_pending(&info(&format!("w-pending-{i}"), &[]), 1000 + i as u64)
+                .unwrap();
+            assert!(!rec.approved);
+        }
+        // One more pending worker is refused with a clear error.
+        let err = inv.record_pending(&info("w-overflow", &[]), 9999).unwrap_err();
+        assert!(err.to_string().contains("pending approval queue is full"));
+
+        // Approving frees queue slots again.
+        inv.approve("w-pending-0").unwrap();
+        assert!(inv.record_pending(&info("w-overflow", &[]), 10_000).is_ok());
+
+        // The total record cap is enforced for new ids too.
+        let inv2 = WorkerInventory::memory();
+        for i in 0..MAX_INVENTORY_RECORDS {
+            inv2.record_connect(&info(&format!("w-{i}"), &[]), 1).unwrap();
+        }
+        let err = inv2.record_connect(&info("w-extra", &[]), 2).unwrap_err();
+        assert!(err.to_string().contains("inventory is full"));
+        // Known ids keep connecting fine at the cap.
+        assert!(inv2.record_connect(&info("w-0", &[]), 3).is_ok());
+    }
+
+    #[test]
+    fn worker_reported_fields_are_clamped_g10() {
+        let inv = WorkerInventory::memory();
+        let mut hi = info("w-big", &[]);
+        hi.hostname = "h".repeat(5000);
+        hi.os = "o".repeat(5000);
+        hi.tags = (0..100).map(|i| format!("tag-{i}-{}", "x".repeat(100))).collect();
+        inv.record_connect(&hi, 1).unwrap();
+        let rec = inv.get("w-big").unwrap();
+        assert_eq!(rec.hostname.chars().count(), MAX_HOSTNAME_LEN);
+        assert_eq!(rec.os.chars().count(), MAX_HOSTNAME_LEN);
+        assert!(rec.tags.len() <= MAX_TAGS);
+        assert!(rec.tags.iter().all(|t| t.chars().count() <= MAX_TAG_LEN));
+
+        // Pending records are clamped too.
+        let mut hp = info("w-big-pending", &[]);
+        hp.hostname = "h".repeat(5000);
+        let rec = inv.record_pending(&hp, 2).unwrap();
+        assert_eq!(rec.hostname.chars().count(), MAX_HOSTNAME_LEN);
     }
 
     #[test]
@@ -865,13 +994,13 @@ mod tests {
         assert!(inv.is_approved("legacy-w"));
 
         // Unknown worker recorded as pending stays unapproved until approve().
-        let p = inv.record_pending(&info("new-w", &["cpu"]), 500);
+        let p = inv.record_pending(&info("new-w", &["cpu"]), 500).unwrap();
         assert!(!p.approved);
         assert_eq!(p.pending_since, Some(500));
         assert!(!inv.is_approved("new-w"));
 
         // Refreshing preserves the original pending_since timestamp.
-        let p2 = inv.record_pending(&info("new-w", &["cpu", "fast"]), 600);
+        let p2 = inv.record_pending(&info("new-w", &["cpu", "fast"]), 600).unwrap();
         assert!(!p2.approved);
         assert_eq!(p2.pending_since, Some(500));
         assert_eq!(p2.last_seen, 600);
@@ -932,7 +1061,9 @@ mod tests {
         inv.patch(&rec.id, Some(&["admin-added".into()]), None, Some("notes"))
             .unwrap()
             .unwrap();
-        let eff = inv.record_connect(&info(&rec.id, &["gpu", "linux", "rogue"]), 1010);
+        let eff = inv
+            .record_connect(&info(&rec.id, &["gpu", "linux", "rogue"]), 1010)
+            .unwrap();
         assert_eq!(
             eff,
             vec![

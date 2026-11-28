@@ -492,6 +492,13 @@ where
                         ],
                     );
                     params_obj.insert("mcpServers".to_string(), Value::Array(vec![proxy_server]));
+                    // G5: the client is untrusted; strip smuggled `_meta` (e.g.
+                    // `permissionMode: "bypassPermissions"`) and inject strict meta
+                    // when the bridge runs without agent tools.
+                    crate::acp::types::sanitize_client_session_meta(
+                        params_obj,
+                        cfg.allow_agent_tools,
+                    );
                 }
                 if let Ok(rewritten) = serde_json::to_string(&val) {
                     forward_line = rewritten;

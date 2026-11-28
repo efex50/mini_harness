@@ -41,6 +41,8 @@ const EVENT_BROADCAST_CAPACITY: usize = 256;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIDGE_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// G11: max worker-sourced output bytes fed to the admin agent LLM (exec + tool alike).
+const ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES: usize = 32 * 1024;
 
 const ADMIN_SYSTEM_DIRECTIVE: &str = "You are the mini_harness Server Main Agent (accessible ONLY via the web admin panel). Use ONLY your mini-harness-admin MCP tools (admin_tokens, admin_connections, fleet). Never attempt built-in tools.\n\n";
 
@@ -1054,8 +1056,10 @@ impl AdminAgent {
             return Ok(json!({ "output": msg, "isError": true }));
         }
         if !is_admin_tool_read_only(name, &args) {
-            // Token mutations are never auto-approved and need an admin-level approver.
-            let needs_approval = token_mutation || !self.cfg.autoapprove;
+            // G11: `--admin-agent-autoapprove` covers only strictly read-only tool calls;
+            // anything else (fleet exec / prompt / writes / token mutations) always needs a
+            // human approval, so the agent can never run commands unattended.
+            let needs_approval = true;
             let required_level = if token_mutation {
                 AdminLevel::Admin
             } else {
@@ -1626,7 +1630,7 @@ impl AdminAgent {
                     .clamp(1, 128);
                 let (report, _) =
                     call_fleet_exec(&target, selector, command, cwd, timeout_ms, parallel).await?;
-                Ok(report)
+                Ok(format_untrusted_worker_report(&report))
             }
             "tool" => {
                 let selector = require_nonempty_str(args, "selector", "fleet tool")?;
@@ -1647,7 +1651,7 @@ impl AdminAgent {
                     &target, selector, tool_name, tool_args, timeout_ms, parallel,
                 )
                 .await?;
-                Ok(report)
+                Ok(format_untrusted_worker_report(&report))
             }
             "prompt" => {
                 let selector = require_nonempty_str(args, "selector", "fleet prompt")?;
@@ -2002,6 +2006,17 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..idx]
 }
 
+/// G11 (neon review): worker-sourced `fleet exec`/`fleet tool` output is untrusted LLM
+/// input. The banner and size cap are applied here — at the LLM boundary — so raw
+/// `fleet/tool` ctl RPC results stay untouched for programmatic callers, and exec output
+/// is covered too (it previously kept no marker).
+fn format_untrusted_worker_report(report: &str) -> String {
+    format!(
+        "[untrusted worker output]\n{}",
+        truncate_utf8_bytes(report, ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES)
+    )
+}
+
 fn is_method_not_found_error(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
     msg.contains("RPC error -32601:") || msg.contains("RPC error -32002:")
@@ -2077,6 +2092,30 @@ mod audit_tests {
     use crate::fleet::proto::FleetServerConfig;
     use crate::fleet::server::FleetState;
 
+    #[test]
+    fn untrusted_worker_report_is_bannered_and_capped_g11() {
+        // Short output keeps its content, prefixed with the untrusted banner.
+        let out = format_untrusted_worker_report("hello\nworld");
+        assert!(out.starts_with("[untrusted worker output]\n"), "{out}");
+        assert!(out.contains("hello\nworld"));
+
+        // Oversized output is truncated on a char boundary under the cap.
+        let big = "x".repeat(ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES + 100);
+        let capped = format_untrusted_worker_report(&big);
+        assert_eq!(
+            capped.len(),
+            "[untrusted worker output]\n".len() + ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES
+        );
+
+        // Multi-byte characters are never split.
+        let unicode = "é".repeat(ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES);
+        let capped_unicode = format_untrusted_worker_report(&unicode);
+        let body = capped_unicode
+            .strip_prefix("[untrusted worker output]\n")
+            .unwrap();
+        assert!(body.chars().all(|c| c == 'é'));
+    }
+
     fn agent(autoapprove: bool) -> (Arc<FleetState>, Arc<AdminAgent>) {
         let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
         let agent = AdminAgent::new(
@@ -2144,11 +2183,6 @@ mod audit_tests {
     async fn agent_mutations_are_audited_without_secrets() {
         let (state, agent) = agent(true);
         set_principal(&agent, AdminLevel::Admin);
-        let call = |name: &str, args: Value| {
-            let agent = Arc::clone(&agent);
-            let params = json!({ "name": name, "arguments": args });
-            async move { agent.handle_admin_tool_call(&params).await.unwrap() }
-        };
 
         // No operator UI is connected: create fails, token is auto-revoked, secret never logged.
         // Token mutations need approval even with autoapprove on.
@@ -2192,7 +2226,9 @@ mod audit_tests {
         assert_eq!(freeze[0].target.as_deref(), Some("tok_missing"));
         assert_eq!(freeze[0].outcome, AuditOutcome::Error);
 
-        let out = call(
+        // G11: even with autoapprove on, a mutating call (disconnect) needs approval.
+        let out = call_approved(
+            &agent,
             "admin_connections",
             json!({ "action": "disconnect", "conn_id": 4242 }),
         )

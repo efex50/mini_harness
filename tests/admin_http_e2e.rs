@@ -1745,10 +1745,9 @@ async fn task_history_exec_output_rbac_filter_and_rerun() {
     }
     assert_eq!(finished_rec["status"], "ok", "{finished_rec}");
     assert_eq!(finished_rec["exit_code"], 0, "{finished_rec}");
-    assert_eq!(
-        finished_rec["summary"], "hist-output-line\n",
-        "{finished_rec}"
-    );
+    // G9: the Viewer must not see command output summaries.
+    assert_eq!(finished_rec["summary"], "[redacted: viewer]", "{finished_rec}");
+    assert_eq!(finished_rec["text"], "[redacted: viewer]", "{finished_rec}");
     assert_eq!(finished_rec["workers"], json!(["w-hist"]), "{finished_rec}");
     assert_eq!(finished_rec["actor"]["channel"], "admin");
     assert_eq!(finished_rec["actor"]["token_name"], "oncall-op");
@@ -1872,8 +1871,46 @@ async fn task_history_exec_output_rbac_filter_and_rerun() {
     }
     assert_eq!(rerun_rec["status"], "ok", "{rerun_rec}");
     assert_eq!(rerun_rec["rerun_of"], exec_id, "{rerun_rec}");
-    assert_eq!(rerun_rec["text"], "echo hist-output-line", "{rerun_rec}");
-    assert_eq!(rerun_rec["params"]["cwd"], "/work", "{rerun_rec}");
+    // G9: the Viewer must not see the command text.
+    assert_eq!(rerun_rec["text"], "[redacted: viewer]", "{rerun_rec}");
+    // G9 (neon review): `params` can carry cwd/tool arguments — hidden from Viewers…
+    assert_eq!(rerun_rec["params"], json!({ "redacted": true }), "{rerun_rec}");
+    // …but still recorded for admins.
+    let rerun_rec_admin = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{rerun_id}"),
+        &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(rerun_rec_admin.status, 200, "{}", rerun_rec_admin.body);
+    assert_eq!(
+        rerun_rec_admin.json()["task"]["params"]["cwd"],
+        "/work",
+        "{}",
+        rerun_rec_admin.body
+    );
+
+    // G9: audit records shown to a Viewer must not carry command detail or error text.
+    let au_v = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?action=worker.exec&limit=10",
+        &[("Authorization", &viewer)],
+        None,
+    )
+    .await;
+    assert_eq!(au_v.status, 200);
+    let au_recs_v = au_v.json()["records"].as_array().unwrap().clone();
+    assert!(
+        au_recs_v.iter().any(|r| r["target"] == "w-hist"),
+        "expected worker.exec audit records: {:?}",
+        au_recs_v
+    );
+    for r in &au_recs_v {
+        assert_eq!(r["detail"], json!({ "redacted": true }), "{r}");
+    }
 
     // Audit recorded task.rerun with target = old exec_id.
     let au = send_http(
@@ -2222,8 +2259,19 @@ async fn bulk_exec_grouping_rbac_sse_history_and_rerun() {
     let task = hist.json()["task"].clone();
     assert_eq!(task["status"], "partial");
     assert!(task["exit_code"].is_null());
-    assert_eq!(task["params"]["max_parallel"], 2);
-    assert_eq!(task["params"]["cwd"], "/srv");
+    // G9 (neon review): Viewer gets `params` redacted; admin still sees the recorded ones.
+    assert_eq!(task["params"], json!({ "redacted": true }), "{task}");
+    let task_admin = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{bulk_id}"),
+        &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(task_admin.status, 200, "{}", task_admin.body);
+    assert_eq!(task_admin.json()["task"]["params"]["max_parallel"], 2);
+    assert_eq!(task_admin.json()["task"]["params"]["cwd"], "/srv");
 
     let out = send_http(
         h.admin_addr,
@@ -2551,8 +2599,22 @@ async fn runbooks_crud_rbac_quoting_and_bulk_execution() {
     .await;
     assert_eq!(hist.status, 200, "{}", hist.body);
     let task = hist.json()["task"].clone();
-    assert_eq!(task["params"]["runbook_id"], rb_id);
-    assert_eq!(task["params"]["runbook_name"], "Echo greeting");
+    // G9 (neon review): Viewer gets `params` redacted; admin still sees the recorded ones.
+    assert_eq!(task["params"], json!({ "redacted": true }), "{task}");
+    let task_admin = send_http(
+        h.admin_addr,
+        "GET",
+        &format!("/api/tasks/{bulk_id}"),
+        &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))],
+        None,
+    )
+    .await;
+    assert_eq!(task_admin.status, 200, "{}", task_admin.body);
+    assert_eq!(task_admin.json()["task"]["params"]["runbook_id"], rb_id);
+    assert_eq!(
+        task_admin.json()["task"]["params"]["runbook_name"],
+        "Echo greeting"
+    );
 
     // Runbook recorded last_bulk_id & last_run_ms.
     let after_run = send_http(
@@ -2711,6 +2773,29 @@ async fn step_up_reauth_gates_sensitive_actions_for_cookie_sessions() {
     .await;
     assert_eq!(shut.json()["step_up_required"], true);
 
+    // G7 (neon review): agent prompt and approve ALWAYS require step-up — a stale
+    // cookie session is refused even though the agent would gate mutations itself.
+    let prompt = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/agent/prompt",
+        &hdrs,
+        Some(&json!({ "text": "list workers" }).to_string()),
+    )
+    .await;
+    assert_eq!(prompt.status, 403, "{}", prompt.body);
+    assert_eq!(prompt.json()["step_up_required"], true);
+    let approve = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/agent/approve",
+        &hdrs,
+        Some(&json!({ "req_id": "nonexistent", "allow": true }).to_string()),
+    )
+    .await;
+    assert_eq!(approve.status, 403, "{}", approve.body);
+    assert_eq!(approve.json()["step_up_required"], true);
+
     // Wrong token: 401, still stale.
     let bad = send_http(
         h.admin_addr,
@@ -2749,6 +2834,17 @@ async fn step_up_reauth_gates_sensitive_actions_for_cookie_sessions() {
     )
     .await;
     assert_eq!(ok2.status, 201);
+
+    // G7: after a fresh re-auth the agent prompt is no longer refused for step-up.
+    let prompt_ok = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/agent/prompt",
+        &hdrs,
+        Some(&json!({ "text": "list workers" }).to_string()),
+    )
+    .await;
+    assert_ne!(prompt_ok.status, 403, "{}", prompt_ok.body);
 
     // Bearer callers are never asked for step-up.
     let auth = format!("Bearer {ADMIN_TOKEN}");
@@ -5005,6 +5101,31 @@ async fn worker_sessions_http_endpoints_step_up_and_audit() {
         .trim()
         .to_string();
     let origin = format!("http://{}", h.admin_addr);
+
+    // G7: reading agent session history on an outside-workspace worker with a stale cookie
+    // session requires step-up too (previously it was reachable without re-auth).
+    let step_hist = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-sess-e2e/sessions/sess%3Aabc",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(step_hist.status, 403, "{}", step_hist.body);
+    assert_eq!(step_hist.json()["step_up_required"], true);
+
+    // G7: file listing on an outside-workspace worker requires step-up as well.
+    let step_files = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/workers/w-sess-e2e/files",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(step_files.status, 403, "{}", step_files.body);
+    assert_eq!(step_files.json()["step_up_required"], true);
 
     let step_term = send_http(
         h.admin_addr,

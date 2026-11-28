@@ -712,7 +712,7 @@ impl AdminWorkerHub {
                 };
                 self.core
                     .fleet
-                    .cancel_task(&tid, auth, None, Some(worker_id))
+                    .cancel_task(&tid, auth, None, Some(worker_id), None)
                     .map_err(|(code, msg)| {
                         let status = if code == ERR_DENIED { 403 } else { 502 };
                         (status, msg)

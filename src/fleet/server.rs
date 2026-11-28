@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -69,6 +69,8 @@ pub struct FleetState {
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
     shells: std::sync::Mutex<HashMap<String, ShellEntry>>,
     pending_audit_last: std::sync::Mutex<HashMap<String, Instant>>,
+    /// G10: per-IP sliding window for worker enrollment / activation attempts.
+    enroll_attempts: std::sync::Mutex<HashMap<IpAddr, (Instant, u32)>>,
     acp_slots: Arc<Semaphore>,
     conn_seq: AtomicU64,
     task_seq: AtomicU64,
@@ -263,6 +265,7 @@ impl FleetState {
             execs: std::sync::Mutex::new(HashMap::new()),
             shells: std::sync::Mutex::new(HashMap::new()),
             pending_audit_last: std::sync::Mutex::new(HashMap::new()),
+            enroll_attempts: std::sync::Mutex::new(HashMap::new()),
             acp_slots: Arc::new(Semaphore::new(max_acp)),
             conn_seq: AtomicU64::new(1),
             task_seq: AtomicU64::new(now_ms().max(1)),
@@ -338,6 +341,33 @@ impl FleetState {
     /// Attempts a non-blocking acquisition of a global ACP slot.
     pub fn try_acquire_acp_slot(&self) -> Option<OwnedSemaphorePermit> {
         self.acp_slots.clone().try_acquire_owned().ok()
+    }
+
+    /// G10: maximum enrollment/activation attempts per IP per minute.
+    pub const MAX_ENROLL_ATTEMPTS_PER_MIN: u32 = 30;
+
+    /// G10: whether `ip` may attempt another worker enrollment / activation now.
+    /// Records the attempt when allowed; prunes stale entries when the map grows.
+    pub fn check_enroll_rate(&self, ip: IpAddr) -> bool {
+        const WINDOW: Duration = Duration::from_secs(60);
+        let now = Instant::now();
+        let mut attempts = self
+            .enroll_attempts
+            .lock()
+            .expect("enroll rate lock poisoned");
+        if attempts.len() > 10_000 {
+            attempts.retain(|_, (start, _)| now.duration_since(*start) < WINDOW);
+        }
+        let entry = attempts.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= WINDOW {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= Self::MAX_ENROLL_ATTEMPTS_PER_MIN {
+            return false;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        true
     }
 
     /// Validates a fleet task ticket and claims an ACP slot plus a kill-signal receiver and token attribution.
@@ -519,6 +549,8 @@ impl AdminCore {
     pub fn sweep_expired_tokens(&self, now: u64) -> Vec<(String, usize)> {
         let mut out = Vec::new();
         for id in self.tokens.expired_active_ids(now) {
+            // G12: an expired token must also stop tasks it started.
+            self.fleet.cancel_tasks_of_token(&id);
             let kicked = self.registry.kick_token(&id);
             let first = self.tokens.mark_expiry_reported(&id);
             if !first && kicked == 0 {
@@ -550,9 +582,11 @@ impl AdminCore {
         })
     }
 
-    /// Freezes a token, immediately kicks all live connections using it, and returns `(view, kicked)`.
+    /// Freezes a token, immediately kicks all live connections using it, cancels running
+    /// tasks it started (G12), and returns `(view, kicked)`.
     pub fn freeze_token(&self, id: &str) -> Result<(TokenView, usize)> {
         self.tokens.set_status(id, TokenStatus::Frozen)?;
+        self.fleet.cancel_tasks_of_token(id);
         let kicked = self.registry.kick_token(id);
         self.registry.notify_token_changed(id, "frozen");
         let view = self
@@ -573,9 +607,11 @@ impl AdminCore {
             .ok_or_else(|| anyhow::anyhow!("token `{id}` not found after unfreeze"))
     }
 
-    /// Permanently revokes a managed token, kicks all live connections using it, and returns `(view, kicked)`.
+    /// Permanently revokes a managed token, kicks all live connections using it, cancels
+    /// running tasks it started (G12), and returns `(view, kicked)`.
     pub fn revoke_token(&self, id: &str) -> Result<(TokenView, usize)> {
         self.tokens.set_status(id, TokenStatus::Revoked)?;
+        self.fleet.cancel_tasks_of_token(id);
         let kicked = self.registry.kick_token(id);
         self.registry.notify_token_changed(id, "revoked");
         let view = self
@@ -1581,6 +1617,25 @@ where
 
     let (principal_token_id, principal_token_name) = match hello.auth_mode.as_deref() {
         Some(WORKER_AUTH_ACTIVATE) => {
+            // G10: per-IP rate limit on activation attempts. Already-approved workers
+            // reconnecting must not burn or hit the enrollment budget (neon review).
+            if !state.inventory.is_approved(&hello.id) && !state.check_enroll_rate(peer.ip()) {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "activate" }),
+                    "enroll_rate_limited",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "rate_limited",
+                    "too many activation attempts from this address; retry later",
+                )
+                .await;
+                return Ok(());
+            }
             let Some(secret) = hello
                 .token
                 .as_deref()
@@ -1731,6 +1786,32 @@ where
                 return Ok(());
             }
 
+            // G10 (neon review): refuse *before* redeeming the single-use activation
+            // token when the inventory/pending queue is full, so a capacity error does
+            // not burn a token use. The authoritative check re-runs under the lock.
+            let needs_approval_guess = act_info
+                .require_approval
+                .unwrap_or(state.cfg.require_worker_approval);
+            if let Err(err) = state.inventory.ensure_activation_capacity(needs_approval_guess) {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker")
+                        .token(act_info.token_id.clone(), act_info.token_name.clone())
+                        .peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "activate", "error": format!("{err:#}") }),
+                    "inventory_full",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "capacity",
+                    &format!("worker registration refused: {err:#}"),
+                )
+                .await;
+                return Ok(());
+            }
+
             let redeemed = match state.tokens.redeem_activation(&act_info.token_id, peer) {
                 Ok(info) => info,
                 Err(err) => {
@@ -1796,7 +1877,7 @@ where
                 } else {
                     normalize_tags(&hello.tags).unwrap_or_default()
                 };
-                let rec = state.inventory.register_activated_worker(
+                let rec = match state.inventory.register_activated_worker(
                     requested_name,
                     &hello.hostname,
                     &hello.os,
@@ -1810,7 +1891,29 @@ where
                     hello.tags.clone(),
                     !needs_approval,
                     now_unix_secs(),
-                )?;
+                ) {
+                    Ok(rec) => rec,
+                    // G10: enrollment refused when the inventory / pending queue is full.
+                    Err(err) => {
+                        state.audit.denied_coalesced(
+                            "auth.worker",
+                            AuditActor::new("worker")
+                                .token(redeemed.token_id.clone(), redeemed.token_name.clone())
+                                .peer(peer),
+                            peer.ip(),
+                            json!({ "auth_mode": "activate", "error": format!("{err:#}") }),
+                            "inventory_full",
+                        );
+                        write_welcome_err(
+                            &mut writer,
+                            None,
+                            "capacity",
+                            &format!("worker registration refused: {err:#}"),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
                 let assigned_id = rec.id.clone();
                 state.audit.ok(
                     "worker.activated",
@@ -2141,6 +2244,26 @@ where
             (principal_id, principal_name)
         }
         None => {
+            // G10: per-IP rate limit on legacy/enrollment attempts. Already-approved
+            // workers reconnecting (e.g. after a server restart or NAT blip) must not
+            // burn or hit the enrollment budget (neon review).
+            if !state.inventory.is_approved(&hello.id) && !state.check_enroll_rate(peer.ip()) {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "legacy" }),
+                    "enroll_rate_limited",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "rate_limited",
+                    "too many enrollment attempts from this address; retry later",
+                )
+                .await;
+                return Ok(());
+            }
             if state.cfg.disable_legacy_worker_token {
                 state.audit.denied_coalesced(
                     "auth.worker",
@@ -2290,9 +2413,32 @@ where
                 && !state.inventory.is_approved(&hello.id)
             {
                 let pending_info = WorkerInfo::from_hello(&hello, peer.to_string());
-                let rec = state
+                let rec = match state
                     .inventory
-                    .record_pending(&pending_info, now_unix_secs());
+                    .record_pending(&pending_info, now_unix_secs())
+                {
+                    Ok(rec) => rec,
+                    // G10: the pending queue / inventory is full.
+                    Err(err) => {
+                        state.audit.denied_coalesced(
+                            "auth.worker",
+                            AuditActor::new("worker")
+                                .token(auth.token_id.clone(), auth.token_name.clone())
+                                .peer(peer),
+                            peer.ip(),
+                            json!({ "worker": hello.id, "error": format!("{err:#}") }),
+                            "inventory_full",
+                        );
+                        write_welcome_err(
+                            &mut writer,
+                            None,
+                            "capacity",
+                            &format!("worker registration refused: {err:#}"),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
                 if !rec.approved {
                     if state.should_audit_pending(&hello.id, Instant::now()) {
                         state.audit.ok(
@@ -2464,9 +2610,26 @@ where
     let max_inflight = hello.caps.max_inflight.clamp(1, 16);
 
     let worker_info = WorkerInfo::from_hello(&hello, peer.to_string());
-    let effective_tags = state
+    let effective_tags = match state
         .inventory
-        .record_connect(&worker_info, now_unix_secs());
+        .record_connect(&worker_info, now_unix_secs())
+    {
+        Ok(tags) => tags,
+        // G10: the inventory is full — reject the connection rather than growing forever.
+        Err(err) => {
+            eprintln!("[fleet] worker `{}` rejected: {err:#}", hello.id);
+            // Tell the worker why it is being dropped instead of a silent kill
+            // (neon review). Best effort: the RPC channel may already be gone.
+            let _ = rpc
+                .notify("worker/kicked", serde_json::json!({
+                    "code": "capacity",
+                    "message": format!("worker registration refused: {err:#}"),
+                }))
+                .await;
+            let _ = kill_tx.send(true);
+            return Ok(());
+        }
+    };
     let handle = Arc::new(WorkerHandle {
         info: worker_info,
         nonce: hello.nonce.clone(),
@@ -3016,7 +3179,12 @@ async fn handle_ctl_request(
                 )
                 .await
             }
-            "fleet/cancel" => handle_ctl_cancel(&req.params, &state, scope.as_ref()),
+            "fleet/cancel" => handle_ctl_cancel(
+                &req.params,
+                &state,
+                scope.as_ref(),
+                actor.token_id.as_deref(),
+            ),
             "fleet/approve" => handle_ctl_approve(&req.params, &state, ctl_conn_id, actor.clone()),
             other => Err((
                 ERR_METHOD_NOT_FOUND,
@@ -3074,8 +3242,10 @@ pub struct PromptStartAudit {
 }
 
 /// Denies `method` when the token scope does not list its action. `fleet/tool` is also
-/// checked against the tool allowlist, and the `shell` tool additionally requires `exec`
-/// (otherwise `fleet/tool {name: "shell"}` would bypass the `exec` action).
+/// checked against the tool allowlist, and each harness tool maps to its own action (G6):
+/// `shell` requires `exec`, `edit` requires `edit`, `subagent` requires `subagent`, and only
+/// the read-only tools (`ls`/`read`/`search`) are covered by the `tool` action, so a
+/// `tool`-scoped token can no longer write files or spawn subagents.
 fn scope_check_action(
     scope: Option<&TokenScope>,
     method: &str,
@@ -3083,6 +3253,29 @@ fn scope_check_action(
 ) -> Option<(i64, String)> {
     let scope = scope?;
     let raw_action = method.strip_prefix("fleet/")?;
+    if method == "fleet/tool" {
+        // G6: the required action is derived from the harness tool itself — `shell` needs
+        // `exec`, `edit` needs `edit`, `subagent` needs `subagent`, and only the read-only
+        // tools (`ls`/`read`/`search`) are covered by the `tool` action.
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        if !scope.allows_tool(name) {
+            return Some((
+                ERR_DENIED,
+                format!("token scope does not permit tool `{}`", name.trim()),
+            ));
+        }
+        let required = crate::fleet::tokens::action_for_tool(name);
+        if !scope.allows_action(required) {
+            return Some((
+                ERR_DENIED,
+                format!(
+                    "token scope does not permit tool `{}` (requires action `{required}`)",
+                    name.trim()
+                ),
+            ));
+        }
+        return None;
+    }
     let action = match raw_action {
         "approve" => "prompt",
         "files_list" | "files_stat" | "files_read" => "files",
@@ -3094,21 +3287,6 @@ fn scope_check_action(
             ERR_DENIED,
             format!("token scope does not permit action `{action}`"),
         ));
-    }
-    if method == "fleet/tool" {
-        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-        if !scope.allows_tool(name) {
-            return Some((
-                ERR_DENIED,
-                format!("token scope does not permit tool `{}`", name.trim()),
-            ));
-        }
-        if name.trim().eq_ignore_ascii_case("shell") && !scope.allows_action("exec") {
-            return Some((
-                ERR_DENIED,
-                "token scope does not permit tool `shell` (requires action `exec`)".to_string(),
-            ));
-        }
     }
     None
 }
@@ -3343,6 +3521,29 @@ async fn handle_ctl_files(
     result
 }
 
+/// G11: worker-reported metadata fields are truncated before they reach an LLM (the admin
+/// agent consumes `fleet list` / `fleet tool` output as tool results).
+const CTL_LIST_FIELD_MAX_BYTES: usize = 128;
+/// G11: maximum number of tags surfaced per worker in `fleet list`.
+const CTL_LIST_MAX_TAGS: usize = 32;
+// Note (G11, neon review): the 32 KiB worker-output cap + `[untrusted worker output]`
+// banner moved to the LLM boundary (`admin/agent.rs`,
+// `ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES` / `format_untrusted_worker_report`) so raw
+// `fleet/tool` ctl results stay faithful for programmatic callers and exec output is
+// covered as well.
+
+/// Byte-bounded truncation that never splits a UTF-8 character.
+fn truncate_utf8_bounded(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
 fn handle_ctl_list(
     params: &Value,
     state: &FleetState,
@@ -3358,19 +3559,27 @@ fn handle_ctl_list(
         matched.retain(|w| scope.allows_worker(&w.eff_info()));
     }
 
+    // G11: worker-reported strings are untrusted input for the LLM; bound their size.
+    let trunc = |s: &str| truncate_utf8_bounded(s, CTL_LIST_FIELD_MAX_BYTES);
     let mut views: Vec<WorkerView> = matched
         .into_iter()
         .map(|w| {
             let (status, rtt_ms, active_tasks, inflight) = worker_metrics(&w);
+            let tags: Vec<String> = w
+                .effective_tags()
+                .into_iter()
+                .take(CTL_LIST_MAX_TAGS)
+                .map(|t| trunc(&t))
+                .collect();
             WorkerView {
                 id: w.info.id.clone(),
-                hostname: w.info.hostname.clone(),
-                os: w.info.os.clone(),
-                arch: w.info.arch.clone(),
-                version: w.info.version.clone(),
-                cwd: w.info.cwd.clone(),
-                tags: w.effective_tags(),
-                permission: w.info.permission.clone(),
+                hostname: trunc(&w.info.hostname),
+                os: trunc(&w.info.os),
+                arch: trunc(&w.info.arch),
+                version: trunc(&w.info.version),
+                cwd: trunc(&w.info.cwd),
+                tags,
+                permission: trunc(&w.info.permission),
                 allow_outside_workspace: w.info.allow_outside_workspace,
                 prompt: w.info.caps.prompt,
                 peer: w.info.peer.clone(),
@@ -3394,7 +3603,9 @@ fn handle_ctl_list(
         "acp": {
             "active": active,
             "max": max,
-        }
+        },
+        // G11: tell the consuming LLM that worker-reported fields are untrusted.
+        "untrusted": "worker-reported fields (hostname/os/arch/version/cwd/tags/permission) are truncated and untrusted",
     }))
 }
 
@@ -3607,6 +3818,11 @@ async fn handle_ctl_tool_fanout(
                 }
                 Err(_) => ("timeout", "tool call timed out".to_string(), true, None),
             };
+
+            // G11 (neon review): the raw `fleet/tool` output stays unmodified here so
+            // programmatic ctl callers get faithful data (transport caps still apply);
+            // the untrusted banner + size cap are applied at the LLM boundary in
+            // admin/agent.rs, covering both tool and exec output.
 
             let duration_ms = started.elapsed().as_millis() as u64;
             let _ = ctl_rpc_clone
@@ -4092,20 +4308,27 @@ impl FleetState {
     /// Cancels a running prompt task after checking `scope` and ownership.
     ///
     /// `expected_worker` (admin API) additionally requires the task to run on that worker.
-    /// Returns `Ok(false)` when the task is unknown or already finished.
+    /// `caller_token_id` (G12, ctl authority) must match the token that started the task, so
+    /// one authorized ctl connection cannot cancel another controller's task by guessing the
+    /// sequential `t-N` ids. Returns `Ok(false)` when the task is unknown or already finished.
     pub fn cancel_task(
         &self,
         task_id: &str,
         authority: CancelAuthority,
         scope: Option<&TokenScope>,
         expected_worker: Option<&str>,
+        caller_token_id: Option<&str>,
     ) -> std::result::Result<bool, (i64, String)> {
-        let (worker_id, owner) = {
+        let (worker_id, owner, task_token_id) = {
             let tasks = self.tasks.lock().expect("tasks lock poisoned");
             let Some(entry) = tasks.get(task_id) else {
                 return Ok(false);
             };
-            (entry.worker_id.clone(), entry.owner)
+            (
+                entry.worker_id.clone(),
+                entry.owner,
+                Some(entry.token_id.clone()),
+            )
         };
         if expected_worker.is_some_and(|w| w != worker_id) {
             return Ok(false);
@@ -4123,6 +4346,19 @@ impl FleetState {
                     format!("token scope does not cover worker(s): {worker_id}"),
                 ));
             }
+        }
+        // G12 (neon review): fail closed — when the task was started by a specific ctl
+        // token, the caller must present that same token (a tokenless/unauthenticated ctl
+        // connection must not cancel another controller's task).
+        if authority == CancelAuthority::Ctl
+            && let Some(task_token) = task_token_id.as_deref()
+            && !task_token.is_empty()
+            && caller_token_id != Some(task_token)
+        {
+            return Err((
+                ERR_DENIED,
+                format!("task `{task_id}` belongs to another controller token"),
+            ));
         }
         match (authority, owner) {
             (CancelAuthority::AdminFull, _)
@@ -4161,6 +4397,29 @@ impl FleetState {
             send_worker_cancel(&w, task_id);
         }
         Ok(true)
+    }
+
+    /// G12: cancels every running task started by `token_id` (token freeze/revoke must stop
+    /// work it already started, not just future connections). Returns the number cancelled.
+    pub fn cancel_tasks_of_token(&self, token_id: &str) -> usize {
+        let ids: Vec<String> = {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            tasks
+                .iter()
+                .filter(|(_, e)| e.token_id == token_id)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut cancelled = 0usize;
+        for id in ids {
+            if self
+                .cancel_task(&id, CancelAuthority::AdminFull, None, None, None)
+                .unwrap_or(false)
+            {
+                cancelled += 1;
+            }
+        }
+        cancelled
     }
 
     /// Owner of a running task (`None` if unknown / finished).
@@ -5604,10 +5863,18 @@ fn handle_ctl_cancel(
     params: &Value,
     state: &FleetState,
     scope: Option<&TokenScope>,
+    caller_token_id: Option<&str>,
 ) -> std::result::Result<Value, (i64, String)> {
     let parsed: CancelTaskParams = serde_json::from_value(params.clone())
         .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid cancel params: {e}")))?;
-    let cancelled = state.cancel_task(&parsed.task_id, CancelAuthority::Ctl, scope, None)?;
+    // G12: a ctl token may only cancel tasks it (its token) started.
+    let cancelled = state.cancel_task(
+        &parsed.task_id,
+        CancelAuthority::Ctl,
+        scope,
+        None,
+        caller_token_id,
+    )?;
     Ok(json!({ "cancelled": cancelled }))
 }
 
@@ -5689,6 +5956,71 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, BufReader, duplex};
 
     #[test]
+    fn revoking_a_token_cancels_its_running_tasks_g12() {
+        let state = FleetState::new(FleetServerConfig::default(), None);
+        let insert_task = |id: &str, worker: &str, token_id: &str| {
+            let (events_tx, _events_rx) = mpsc::channel(4);
+            let (done_tx, _done_rx) = oneshot::channel();
+            let (kill_tx, kill_rx) = watch::channel(false);
+            state.tasks.lock().unwrap().insert(
+                id.to_string(),
+                TaskEntry {
+                    worker_id: worker.to_string(),
+                    worker_conn_id: 1,
+                    token_id: token_id.to_string(),
+                    token_name: token_id.to_string(),
+                    ticket: "t".to_string(),
+                    owner: TaskOwner::Ctl(1),
+                    first_slot: None,
+                    acp_count: 0,
+                    acp_kills: vec![kill_tx],
+                    events: events_tx,
+                    done: Some(done_tx),
+                    dropped: Arc::new(AtomicU64::new(0)),
+                },
+            );
+            kill_rx
+        };
+
+        let mine = insert_task("t-mine", "w1", "tok-a");
+        let other = insert_task("t-other", "w1", "tok-b");
+
+        let cancelled = state.cancel_tasks_of_token("tok-a");
+        assert_eq!(cancelled, 1);
+        assert!(*mine.borrow(), "own task must be killed");
+        assert!(!*other.borrow(), "other token's task must be untouched");
+
+        // Unknown token cancels nothing.
+        assert_eq!(state.cancel_tasks_of_token("tok-none"), 0);
+    }
+
+    #[test]
+    fn enroll_attempts_are_rate_limited_per_ip_g10() {
+        let state = FleetState::new(FleetServerConfig::default(), None);
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let other: IpAddr = "192.0.2.8".parse().unwrap();
+
+        for _ in 0..FleetState::MAX_ENROLL_ATTEMPTS_PER_MIN {
+            assert!(state.check_enroll_rate(ip));
+        }
+        assert!(!state.check_enroll_rate(ip), "budget must be exhausted");
+        // Another IP is unaffected.
+        assert!(state.check_enroll_rate(other));
+    }
+
+    #[test]
+    fn truncate_utf8_bounded_limits_bytes_and_keeps_chars_g11() {
+        assert_eq!(truncate_utf8_bounded("hello", 100), "hello");
+        assert_eq!(truncate_utf8_bounded("hello", 4), "hell…");
+        // Multi-byte characters are never split.
+        let s = "ääää";
+        let out = truncate_utf8_bounded(s, 3);
+        assert!(out.chars().count() <= 2);
+        assert!(out.ends_with('…'));
+        assert_eq!(truncate_utf8_bounded("", 10), "");
+    }
+
+    #[test]
     fn scope_files_actions_are_separate_and_empty_is_allow_all() {
         let scope = |actions: &[&str]| TokenScope {
             actions: actions.iter().map(ToString::to_string).collect(),
@@ -5716,6 +6048,51 @@ mod tests {
         // Unrestricted (empty actions / no scope) stays allow-all.
         assert!(scope_check_action(Some(&scope(&[])), "fleet/files_write", &p).is_none());
         assert!(scope_check_action(None, "fleet/files_write", &p).is_none());
+    }
+
+    #[test]
+    fn scope_tool_action_is_read_only_and_mutating_tools_have_own_actions_g6() {
+        let scope = |actions: &[&str]| TokenScope {
+            actions: actions.iter().map(ToString::to_string).collect(),
+            ..TokenScope::default()
+        };
+        let tool_req = |name: &str| json!({ "name": name });
+
+        // A `tool`-scoped token may call only the read-only tools...
+        let tool_only = scope(&["tool"]);
+        for name in ["ls", "read", "search"] {
+            assert!(
+                scope_check_action(Some(&tool_only), "fleet/tool", &tool_req(name)).is_none(),
+                "tool scope must allow read-only tool `{name}`"
+            );
+        }
+        // ...and must NOT reach the mutating tools that previously rode on `tool`.
+        for name in ["edit", "subagent", "shell"] {
+            let denied = scope_check_action(Some(&tool_only), "fleet/tool", &tool_req(name))
+                .unwrap_or_else(|| panic!("tool scope must deny `{name}`"));
+            assert_eq!(denied.0, ERR_DENIED, "{name}");
+        }
+
+        // The dedicated actions unlock exactly their tool.
+        let edit_only = scope(&["edit"]);
+        assert!(scope_check_action(Some(&edit_only), "fleet/tool", &tool_req("edit")).is_none());
+        assert!(scope_check_action(Some(&edit_only), "fleet/tool", &tool_req("shell")).is_some());
+        assert!(scope_check_action(Some(&edit_only), "fleet/tool", &tool_req("ls")).is_some());
+
+        let sub_only = scope(&["subagent"]);
+        assert!(
+            scope_check_action(Some(&sub_only), "fleet/tool", &tool_req("subagent")).is_none()
+        );
+        assert!(scope_check_action(Some(&sub_only), "fleet/tool", &tool_req("edit")).is_some());
+
+        // Empty actions (legacy allow-all tokens) keep working for every tool.
+        for name in ["ls", "read", "search", "edit", "subagent", "shell"] {
+            assert!(
+                scope_check_action(Some(&scope(&[])), "fleet/tool", &tool_req(name)).is_none(),
+                "allow-all scope must keep permitting `{name}`"
+            );
+            assert!(scope_check_action(None, "fleet/tool", &tool_req(name)).is_none());
+        }
     }
 
     #[test]
@@ -5795,7 +6172,8 @@ mod tests {
         assert!(worker_only.verify_worker_token(Some("wk-secret")));
         assert!(!worker_only.verify_worker_token(Some("wrong")));
         assert!(!worker_only.verify_worker_token(None));
-        assert!(worker_only.verify_legacy_token(Some("wk-secret")));
+        // G5: roles are disjoint — the worker token never doubles as a legacy client token.
+        assert!(!worker_only.verify_legacy_token(Some("wk-secret")));
         assert!(!worker_only.verify_legacy_token(None));
         assert!(!worker_only.verify_ctl_token(Some("wk-secret"), remote));
         assert!(!worker_only.verify_ctl_token(None, remote));
@@ -6232,16 +6610,39 @@ mod tests {
         let ctl_kill = insert_task("t-ctl", "w1", TaskOwner::Ctl(10));
         let adm_kill = insert_task("t-adm", "w2", TaskOwner::Admin(20));
 
+        // G12: a ctl caller with a *different* token cannot cancel the task.
+        let err = state
+            .cancel_task(
+                "t-ctl",
+                CancelAuthority::Ctl,
+                None,
+                None,
+                Some("other-token"),
+            )
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert!(err.1.contains("another controller token"));
+        assert!(!*ctl_kill.borrow());
+
+        // G12 (neon review): a tokenless (unauthenticated) ctl caller is denied too —
+        // the ownership check fails closed when the task was started by a specific token.
+        let err = state
+            .cancel_task("t-ctl", CancelAuthority::Ctl, None, None, None)
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert!(err.1.contains("another controller token"));
+        assert!(!*ctl_kill.borrow());
+
         // Ctl authority cannot cancel an Admin task -> ERR_DENIED.
         let err = state
-            .cancel_task("t-adm", CancelAuthority::Ctl, None, None)
+            .cancel_task("t-adm", CancelAuthority::Ctl, None, None, None)
             .unwrap_err();
         assert_eq!(err.0, ERR_DENIED);
         assert!(!*adm_kill.borrow());
 
         // AdminOperator cannot cancel a Ctl task -> ERR_DENIED.
         let err = state
-            .cancel_task("t-ctl", CancelAuthority::AdminOperator, None, Some("w1"))
+            .cancel_task("t-ctl", CancelAuthority::AdminOperator, None, Some("w1"), None)
             .unwrap_err();
         assert_eq!(err.0, ERR_DENIED);
         assert!(!*ctl_kill.borrow());
@@ -6249,7 +6650,7 @@ mod tests {
         // expected_worker mismatch returns Ok(false) without cancelling.
         assert!(
             !state
-                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w1"))
+                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w1"), None)
                 .unwrap()
         );
         assert!(!*adm_kill.borrow());
@@ -6257,7 +6658,7 @@ mod tests {
         // AdminOperator can cancel an Admin task when worker matches.
         assert!(
             state
-                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w2"))
+                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w2"), None)
                 .unwrap()
         );
         assert!(*adm_kill.borrow());
@@ -6265,15 +6666,22 @@ mod tests {
         // AdminFull can cancel a Ctl task.
         assert!(
             state
-                .cancel_task("t-ctl", CancelAuthority::AdminFull, None, Some("w1"))
+                .cancel_task("t-ctl", CancelAuthority::AdminFull, None, Some("w1"), None)
                 .unwrap()
         );
         assert!(*ctl_kill.borrow());
 
+        // ...and so can the owning controller token (entry stays until the task finishes).
+        assert!(
+            state
+                .cancel_task("t-ctl", CancelAuthority::Ctl, None, None, Some("tok"))
+                .unwrap()
+        );
+
         // Unknown task returns Ok(false).
         assert!(
             !state
-                .cancel_task("t-missing", CancelAuthority::AdminFull, None, None)
+                .cancel_task("t-missing", CancelAuthority::AdminFull, None, None, None)
                 .unwrap()
         );
     }

@@ -59,8 +59,12 @@ const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// How often an open SSE stream re-validates the credential behind it.
 const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_HTTP_CONNS: usize = 256;
+/// G12: separate (smaller) cap for connections that have not authenticated yet.
+const MAX_PREAUTH_HTTP_CONNS: usize = 64;
 const MAX_CONCURRENT_SHELL_WS: usize = 16;
 const SHELL_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
+/// Placeholder written instead of command/output text in Viewer-level responses (G9).
+const REDACTED_MARKER: &str = "[redacted: viewer]";
 
 #[derive(Debug, Clone)]
 pub struct AdminServerConfig {
@@ -347,18 +351,24 @@ pub async fn serve_admin_with_listener(
         fleet_tls,
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+    // G12: the *pre-authentication* window (TLS handshake + request read) is bound by its
+    // own smaller limit, so unauthenticated connections cannot starve the full pool that
+    // authenticated admin work (and SSE streams) needs.
+    let preauth_limit = Arc::new(Semaphore::new(MAX_PREAUTH_HTTP_CONNS));
 
     loop {
         let (stream, peer) = listener.accept().await?;
-        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+        let Ok(preauth) = preauth_limit.clone().try_acquire_owned() else {
             drop(stream);
+            eprintln!("admin: too many unauthenticated connections from {peer}");
             continue;
         };
         let app_clone = Arc::clone(&app);
         let acceptor_clone = acceptor.clone();
+        let conn_limit_clone = Arc::clone(&conn_limit);
 
         tokio::spawn(async move {
-            let _permit = permit;
+            let _preauth = preauth;
             let transport = match crate::tls::accept_stream(stream, acceptor_clone.as_deref()).await
             {
                 Ok(t) => t,
@@ -389,6 +399,16 @@ pub async fn serve_admin_with_listener(
                     .await;
                 return;
             }
+
+            // Request parsed: upgrade from the pre-auth slot to a full connection slot.
+            let Ok(permit) = conn_limit_clone.clone().try_acquire_owned() else {
+                let _ = HttpResponse::error_json(503, "server busy")
+                    .write_to(&mut writer_half)
+                    .await;
+                return;
+            };
+            drop(_preauth);
+            let _permit = permit;
 
             if req.method == "GET" && req.path == "/api/events" {
                 handle_fleet_sse(&app_clone, &req, peer, &mut writer_half).await;
@@ -494,7 +514,7 @@ async fn dispatch_request(
     }
 
     if method == "GET" && path == "/api/audit" {
-        return handle_audit_query(app, req);
+        return handle_audit_query(app, req, &identity);
     }
 
     if method == "POST" && path == "/api/reauth" {
@@ -560,9 +580,6 @@ fn handle_reauth(
 /// started with `--allow-outside-workspace`. Unknown targets are not treated as sensitive here
 /// (the handler rejects them anyway).
 fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str> {
-    if req.method != "POST" {
-        return None;
-    }
     let segs: Vec<&str> = req
         .path
         .trim_start_matches("/api/")
@@ -584,6 +601,36 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
                 .any(|w| w.info.allow_outside_workspace)
         })
     };
+
+    // G7: the admin agent is the strongest step-up surface — a prompt can reach any
+    // worker (including `fleet exec` to outside-workspace workers) and an approval can
+    // unlock a prompt; both always require a fresh re-authentication.
+    if req.method == "POST" {
+        if matches!(segs.as_slice(), ["agent", "prompt"]) {
+            return Some("agent prompt");
+        }
+        if matches!(segs.as_slice(), ["agent", "approve"]) {
+            return Some("agent approval");
+        }
+    }
+
+    // G7: reading worker-side data on workers that allow access outside their workspace
+    // (file listings/downloads and agent session history) requires a fresh re-auth too.
+    if req.method == "GET" {
+        match segs.as_slice() {
+            ["workers", id, "files"] | ["workers", id, "files", "download"] => {
+                return worker_outside(id).then_some("worker allows access outside its workspace");
+            }
+            ["workers", id, "sessions", _sid] => {
+                return worker_outside(id).then_some("worker allows access outside its workspace");
+            }
+            _ => {}
+        }
+    }
+
+    if req.method != "POST" {
+        return None;
+    }
     match segs.as_slice() {
         ["tokens"] => Some("token create"),
         ["enroll"] => Some("worker enrollment"),
@@ -948,7 +995,11 @@ fn record_admin_audit(
     }
 }
 
-fn handle_audit_query(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
+fn handle_audit_query(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+) -> HttpResponse {
     let mut q = AuditQuery {
         limit: 200,
         ..AuditQuery::default()
@@ -972,7 +1023,15 @@ fn handle_audit_query(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
             _ => {}
         }
     }
-    let records = app.core.audit.recent(&q);
+    let mut records = app.core.audit.recent(&q);
+    // G9: Viewer-level responses must not leak command text / worker output summaries,
+    // which live in audit `detail` and `error`.
+    if identity.principal.level == AdminLevel::Viewer {
+        for rec in &mut records {
+            rec.detail = json!({ "redacted": true });
+            rec.error = rec.error.as_ref().map(|_| REDACTED_MARKER.to_string());
+        }
+    }
     HttpResponse::json(
         200,
         &json!({
@@ -1008,7 +1067,11 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn handle_tasks_query(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
+fn handle_tasks_query(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+) -> HttpResponse {
     let mut q = TaskQuery {
         limit: 100,
         ..TaskQuery::default()
@@ -1037,7 +1100,21 @@ fn handle_tasks_query(app: &AdminAppState, req: &HttpRequest) -> HttpResponse {
             _ => {}
         }
     }
-    let tasks = app.core.history.query(&q);
+    let mut tasks = app.core.history.query(&q);
+    // G9: Viewer-level responses must not leak prompt/command text or output summaries.
+    if identity.principal.level == AdminLevel::Viewer {
+        for rec in &mut tasks {
+            rec.text = REDACTED_MARKER.to_string();
+            rec.summary = REDACTED_MARKER.to_string();
+            rec.error = rec.error.take().map(|_| REDACTED_MARKER.to_string());
+            // G9 (neon review): `params` can carry tool arguments / file paths / prompt
+            // parameters — hide it wholesale from Viewers.
+            rec.params = json!({ "redacted": true });
+            for res in &mut rec.results {
+                res.summary = REDACTED_MARKER.to_string();
+            }
+        }
+    }
     HttpResponse::json(200, &json!({ "tasks": tasks }))
 }
 
@@ -1615,7 +1692,7 @@ async fn dispatch_authenticated(
             match app
                 .core
                 .fleet
-                .cancel_task(&task_id, authority, None, Some(id))
+                .cancel_task(&task_id, authority, None, Some(id), None)
             {
                 Ok(cancelled) => {
                     HttpResponse::json(200, &json!({ "cancelled": cancelled, "task_id": task_id }))
@@ -1971,7 +2048,7 @@ async fn dispatch_authenticated(
                 Err(err) => map_runbook_err(err),
             }
         }
-        ("GET", "/api/tasks") => handle_tasks_query(app, req),
+        ("GET", "/api/tasks") => handle_tasks_query(app, req, identity),
         ("GET", p) if p.starts_with("/api/tasks/") && p.ends_with("/output") => {
             let Some(id) = strip_segment(p, "/api/tasks/", "/output") else {
                 return HttpResponse::error_json(404, "not found");
@@ -1992,7 +2069,21 @@ async fn dispatch_authenticated(
                 return HttpResponse::error_json(404, "not found");
             };
             match app.core.history.get(id) {
-                Some(task) => HttpResponse::json(200, &json!({ "task": task })),
+                Some(mut task) => {
+                    // G9: Viewer-level single-task view also hides command text/summaries.
+                    if identity.principal.level == AdminLevel::Viewer {
+                        task.text = REDACTED_MARKER.to_string();
+                        task.summary = REDACTED_MARKER.to_string();
+                        task.error = task.error.take().map(|_| REDACTED_MARKER.to_string());
+                        // G9 (neon review): `params` can carry tool arguments / file
+                        // paths / prompt parameters — hide it wholesale from Viewers.
+                        task.params = json!({ "redacted": true });
+                        for res in &mut task.results {
+                            res.summary = REDACTED_MARKER.to_string();
+                        }
+                    }
+                    HttpResponse::json(200, &json!({ "task": task }))
+                }
                 None => HttpResponse::error_json(404, &format!("task `{id}` not found")),
             }
         }
@@ -3673,7 +3764,7 @@ async fn handle_fleet_sse<W: AsyncWrite + Unpin>(
                 match recv_res {
                     Ok(ev) => {
                         if matches!(ev, ConnEvent::TokenChanged { .. })
-                            && !app.auth.identity_still_valid(&identity)
+                            && !app.auth.identity_still_valid_without_touch(&identity)
                         {
                             break;
                         }
@@ -3695,12 +3786,12 @@ async fn handle_fleet_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = auth_tick.tick() => {
-                if !app.auth.identity_still_valid(&identity) {
+                if !app.auth.identity_still_valid_without_touch(&identity) {
                     break;
                 }
             }
             _ = ping_tick.tick() => {
-                if !app.auth.identity_still_valid(&identity) {
+                if !app.auth.identity_still_valid_without_touch(&identity) {
                     break;
                 }
                 if writer.write_all(b": ping\n\n").await.is_err() {
@@ -3764,7 +3855,7 @@ async fn handle_agent_sse<W: AsyncWrite + Unpin>(
                 match fleet_ev {
                     Ok(ConnEvent::TokenChanged { .. })
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !app.auth.identity_still_valid(&identity) {
+                        if !app.auth.identity_still_valid_without_touch(&identity) {
                             break;
                         }
                     }
@@ -3773,7 +3864,7 @@ async fn handle_agent_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = auth_tick.tick() => {
-                if !app.auth.identity_still_valid(&identity) {
+                if !app.auth.identity_still_valid_without_touch(&identity) {
                     break;
                 }
             }
@@ -3795,7 +3886,7 @@ async fn handle_agent_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = ping_tick.tick() => {
-                if !app.auth.identity_still_valid(&identity) {
+                if !app.auth.identity_still_valid_without_touch(&identity) {
                     break;
                 }
                 if writer.write_all(b": ping\n\n").await.is_err() {
@@ -3814,18 +3905,49 @@ async fn write_agent_sse_event<W: AsyncWrite + Unpin>(
     ev: &AdminAgentEvent,
     level: AdminLevel,
 ) -> std::io::Result<()> {
-    let data = if level < AdminLevel::Admin
-        && ev.payload.get("kind").and_then(Value::as_str) == Some("token_secret")
+    let mut payload = ev.payload.clone();
+    // G1: the plaintext token secret is admin-only.
+    if level < AdminLevel::Admin
+        && payload.get("kind").and_then(Value::as_str) == Some("token_secret")
+        && let Some(obj) = payload.as_object_mut()
     {
-        let mut redacted = ev.clone();
-        if let Some(obj) = redacted.payload.as_object_mut() {
-            obj.remove("secret");
-            obj.insert("redacted".to_string(), Value::Bool(true));
+        obj.remove("secret");
+        obj.insert("redacted".to_string(), Value::Bool(true));
+    }
+    // G9: Viewer connections must not see command text / output summaries / approval args.
+    // Blocklist covers the keys used across AdminAgentEvent payload variants (neon
+    // review): streaming deltas, errors, prompts, tool arguments/titles and messages all
+    // can carry worker/agent content.
+    if level == AdminLevel::Viewer
+        && let Some(obj) = payload.as_object_mut()
+    {
+        for key in [
+            "summary",
+            "args",
+            "output",
+            "text",
+            "title",
+            "error",
+            "delta",
+            "prompt",
+            "arguments",
+            "message",
+            "detail",
+            "reason",
+            "command",
+        ] {
+            if obj.contains_key(key) {
+                obj.insert(key.to_string(), Value::String(REDACTED_MARKER.to_string()));
+            }
         }
-        serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".to_string())
-    } else {
-        serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string())
+    }
+    let redacted_ev = AdminAgentEvent {
+        id: ev.id,
+        ts_ms: ev.ts_ms,
+        turn: ev.turn,
+        payload,
     };
+    let data = serde_json::to_string(&redacted_ev).unwrap_or_else(|_| "{}".to_string());
     let frame = format_sse_event(Some(ev.id), None, &data);
     writer.write_all(frame.as_bytes()).await
 }
@@ -3888,7 +4010,7 @@ async fn handle_worker_sse<W: AsyncWrite + Unpin>(
                 match fleet_ev {
                     Ok(ConnEvent::TokenChanged { .. })
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !app.auth.identity_still_valid(&identity) {
+                        if !app.auth.identity_still_valid_without_touch(&identity) {
                             break;
                         }
                     }
@@ -3897,7 +4019,7 @@ async fn handle_worker_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = auth_tick.tick() => {
-                if !app.auth.identity_still_valid(&identity) {
+                if !app.auth.identity_still_valid_without_touch(&identity) {
                     break;
                 }
             }
@@ -3916,7 +4038,7 @@ async fn handle_worker_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = ping_tick.tick() => {
-                if !app.auth.identity_still_valid(&identity) {
+                if !app.auth.identity_still_valid_without_touch(&identity) {
                     break;
                 }
                 if writer.write_all(b": ping\n\n").await.is_err() {
@@ -3991,7 +4113,7 @@ async fn handle_bulk_sse<W: AsyncWrite + Unpin>(
                 match fleet_ev {
                     Ok(ConnEvent::TokenChanged { .. })
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !app.auth.identity_still_valid(&identity) {
+                        if !app.auth.identity_still_valid_without_touch(&identity) {
                             break;
                         }
                     }
@@ -4000,7 +4122,7 @@ async fn handle_bulk_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = auth_tick.tick() => {
-                if !app.auth.identity_still_valid(&identity) {
+                if !app.auth.identity_still_valid_without_touch(&identity) {
                     break;
                 }
             }
@@ -4019,7 +4141,7 @@ async fn handle_bulk_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = ping_tick.tick() => {
-                if !app.auth.identity_still_valid(&identity) {
+                if !app.auth.identity_still_valid_without_touch(&identity) {
                     break;
                 }
                 if writer.write_all(b": ping\n\n").await.is_err() {
@@ -4728,5 +4850,64 @@ mod audit_helper_tests {
             .unwrap();
         let admin_txt = String::from_utf8(admin_buf).unwrap();
         assert!(admin_txt.contains("mht_tk_12345678_secretvalue"));
+    }
+
+    #[tokio::test]
+    async fn write_agent_sse_event_redacts_content_keys_for_viewer_g9() {
+        // G9 (neon review): every payload key that can carry worker/agent content is
+        // redacted for Viewers, not just the original four.
+        let ev = AdminAgentEvent {
+            id: 9,
+            turn: 2,
+            ts_ms: 1_700_000_000_000,
+            payload: json!({
+                "kind": "tool",
+                "title": "Bash: cargo build",
+                "summary": "compiled 140 crates",
+                "output": "warning: unused import",
+                "text": "agent said something",
+                "error": "worker offline",
+                "delta": "partial chunk",
+                "prompt": "list workers",
+                "arguments": { "command": "id" },
+                "message": "hello",
+                "detail": "paths /etc/shadow",
+                "reason": "denied by scope",
+                "command": "fleet exec all -- id",
+                "req_id": "req-1",
+            }),
+        };
+
+        let mut buf = Vec::new();
+        write_agent_sse_event(&mut buf, &ev, AdminLevel::Viewer)
+            .await
+            .unwrap();
+        let txt = String::from_utf8(buf).unwrap();
+        for leak in [
+            "cargo build",
+            "compiled 140 crates",
+            "unused import",
+            "agent said something",
+            "worker offline",
+            "partial chunk",
+            "list workers",
+            "hello",
+            "/etc/shadow",
+            "denied by scope",
+            "fleet exec",
+        ] {
+            assert!(!txt.contains(leak), "viewer SSE leaked `{leak}`: {txt}");
+        }
+        // Non-content metadata stays visible.
+        assert!(txt.contains("\"req_id\":\"req-1\""), "{txt}");
+        assert!(txt.contains("\"kind\":\"tool\""), "{txt}");
+
+        // Operator and Admin still see the content.
+        let mut op_buf = Vec::new();
+        write_agent_sse_event(&mut op_buf, &ev, AdminLevel::Operator)
+            .await
+            .unwrap();
+        let op_txt = String::from_utf8(op_buf).unwrap();
+        assert!(op_txt.contains("cargo build"), "{op_txt}");
     }
 }

@@ -507,10 +507,8 @@ async fn e2e_remote_server_executes_tools_on_client_and_enforces_auth() {
     for ev in events {
         match ev {
             HarnessEvent::AgentChunk(s) => agent_text.push_str(&s),
-            HarnessEvent::BlockedBuiltinTool { title } => {
-                if title == "Bash" {
-                    saw_blocked = true;
-                }
+            HarnessEvent::BlockedBuiltinTool { title } if title == "Bash" => {
+                saw_blocked = true;
             }
             HarnessEvent::HarnessToolExecuted { name, .. } => executed_tools.push(name),
             _ => {}

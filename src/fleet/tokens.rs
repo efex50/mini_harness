@@ -19,6 +19,26 @@ use crate::fleet::proto::{constant_time_eq, random_hex_secure};
 const LAST_USED_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 static TEMP_SAVE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// CLI-provided shared secrets shorter than this are flagged as weak at startup (G8).
+pub const MIN_RECOMMENDED_SECRET_LEN: usize = 32;
+
+/// Warns (never logs the secret itself) when a CLI-provided shared secret looks weak:
+/// shorter than [`MIN_RECOMMENDED_SECRET_LEN`] characters, or with very little character
+/// diversity. Called when the server builds its token store / admin credentials (G8).
+pub fn warn_if_weak_secret(label: &str, secret: &str) {
+    let len = secret.trim().chars().count();
+    let distinct = secret.trim().chars().collect::<std::collections::HashSet<_>>().len();
+    let weak_len = len < MIN_RECOMMENDED_SECRET_LEN;
+    let weak_entropy = len >= MIN_RECOMMENDED_SECRET_LEN && distinct < 8;
+    if weak_len || weak_entropy {
+        eprintln!(
+            "[security] warning: {label} looks weak (length {len}, {distinct} distinct characters; \
+             recommend >= {MIN_RECOMMENDED_SECRET_LEN} random characters). \
+             The value itself is not logged."
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -132,15 +152,36 @@ pub const DEFAULT_ENROLL_TTL_SECS: u64 = 900;
 pub const MIN_ENROLL_TTL_SECS: u64 = 60;
 pub const MAX_ENROLL_TTL_SECS: u64 = 86_400;
 /// Actions a scoped ctl token may be limited to.
-pub const SCOPE_ACTIONS: [&str; 7] = [
+///
+/// `tool` covers only the read-only harness tools (`ls`, `read`, `search`); the mutating
+/// tools have their own actions (`edit`, `subagent`) and `shell` always requires `exec`
+/// (see `scope_check_action`), so a `tool`-scoped token can no longer write files or spawn
+/// subagents (G6).
+pub const SCOPE_ACTIONS: [&str; 9] = [
     "list",
     "exec",
     "tool",
+    "edit",
+    "subagent",
     "prompt",
     "cancel",
     "files",
     "files.write",
 ];
+
+/// Harness tool names considered read-only for the ctl `tool` action.
+pub const READ_ONLY_TOOL_NAMES: &[&str] = &["ls", "read", "search"];
+
+/// Maps a harness tool name to the scope action it requires via `fleet/tool`.
+pub fn action_for_tool(name: &str) -> &'static str {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "shell" => "exec",
+        "edit" => "edit",
+        "subagent" => "subagent",
+        t if READ_ONLY_TOOL_NAMES.contains(&t) => "tool",
+        _ => "exec",
+    }
+}
 const MAX_SCOPE_TERMS: usize = 64;
 
 /// Restricts what a ctl token may do. Empty lists mean "no restriction" on that axis.
@@ -576,6 +617,21 @@ impl TokenStore {
             }
         }
 
+        // G8: refuse empty CLI secrets up front (an empty secret would authenticate anyone
+        // presenting an empty token string) and warn about weak ones.
+        for (name, val) in [
+            ("CLI --token", &cli_legacy),
+            ("CLI --worker-token", &cli_worker),
+            ("CLI --ctl-token", &cli_ctl),
+        ] {
+            if let Some(raw) = val {
+                if raw.trim().is_empty() {
+                    bail!("{name} must not be empty (omit the flag instead of passing an empty value)");
+                }
+                warn_if_weak_secret(name, raw);
+            }
+        }
+
         let now = now_secs();
         let make_cli = |id: &'static str, name: &'static str, role: Role, val: Option<String>| {
             val.map(|raw| CliTokenEntry {
@@ -732,6 +788,10 @@ impl TokenStore {
                 authenticate_cli_entry(target, &presented_hash, Role::Worker, now, &peer_str)
             }
             Role::Client => {
+                // G5: roles are disjoint. Only the legacy `--token` (a client credential)
+                // may open a client (ACP) connection; the CLI worker token
+                // (`--worker-token`) is a worker credential and can never be reused as a
+                // legacy ACP client.
                 if let Some(ref mut legacy) = inner.cli_legacy
                     && constant_time_eq(legacy.secret_hash.as_bytes(), presented_hash.as_bytes())
                 {
@@ -743,27 +803,6 @@ impl TokenStore {
                     return Ok(AuthIdentity {
                         token_id: legacy.id.to_string(),
                         token_name: legacy.name.to_string(),
-                        role: Role::Client,
-                        source: TokenSource::Cli,
-                        scope: None,
-                        admin_level: None,
-                        enroll: false,
-                    });
-                }
-                if let Some(ref mut worker_cli) = inner.cli_worker
-                    && constant_time_eq(
-                        worker_cli.secret_hash.as_bytes(),
-                        presented_hash.as_bytes(),
-                    )
-                {
-                    if worker_cli.status != TokenStatus::Active {
-                        return Err("token_frozen");
-                    }
-                    worker_cli.last_used_at = Some(now);
-                    worker_cli.last_used_peer = Some(peer_str);
-                    return Ok(AuthIdentity {
-                        token_id: worker_cli.id.to_string(),
-                        token_name: worker_cli.name.to_string(),
                         role: Role::Client,
                         source: TokenSource::Cli,
                         scope: None,
@@ -806,7 +845,7 @@ impl TokenStore {
                 .as_ref()
                 .is_some_and(|e| e.status == TokenStatus::Active),
             other => inner.records.get(other).is_some_and(|r| {
-                r.status == TokenStatus::Active && !r.expires_at.is_some_and(|e| now_secs() >= e)
+                r.status == TokenStatus::Active && r.expires_at.is_none_or(|e| now_secs() < e)
             }),
         }
     }
@@ -1333,6 +1372,9 @@ impl TokenStoreInner {
     fn role_is_open(&self, role: Role, peer: SocketAddr) -> bool {
         let has_cli = match role {
             Role::Worker => self.cli_worker.is_some() || self.cli_legacy.is_some(),
+            // G5: the worker CLI token no longer *authenticates* as a client, but its
+            // presence still closes open (unauthenticated) client mode — the operator
+            // configured explicit credentials, so no anonymous ACP clients.
             Role::Client => self.cli_legacy.is_some() || self.cli_worker.is_some(),
             Role::Ctl => self.cli_ctl.is_some() || self.cli_legacy.is_some(),
             // Admin panel credentials are never "open".
@@ -2059,6 +2101,102 @@ mod tests {
             )
             .unwrap();
         assert_eq!(created.view.scope, None);
+
+        // G6: the new per-tool actions are accepted scope actions.
+        let mut sc = TokenScope::default();
+        for a in ["edit", "subagent"] {
+            sc.actions.push(a.into());
+        }
+        assert!(store
+            .create_with(
+                "x",
+                Role::Ctl,
+                CreateTokenOpts {
+                    ttl_secs: None,
+                    scope: Some(sc),
+                    ..Default::default()
+                }
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn worker_cli_token_never_authenticates_as_client_g5() {
+        // `--worker-token` is a worker credential; presenting it to a client (legacy ACP)
+        // connection must fail, with or without a separate legacy token configured.
+        let store = TokenStore::new(None, None, Some("worker-secret-0123456789abcdef".into()), None)
+            .unwrap();
+        let peer: SocketAddr = "127.0.0.1:6000".parse().unwrap();
+        assert_eq!(
+            store
+                .authenticate(Role::Worker, Some("worker-secret-0123456789abcdef"), peer)
+                .unwrap()
+                .token_id,
+            "cli:worker"
+        );
+        assert_eq!(
+            store
+                .authenticate(Role::Client, Some("worker-secret-0123456789abcdef"), peer)
+                .unwrap_err(),
+            "unauthorized"
+        );
+
+        // With both configured, only the legacy token opens client connections.
+        let store2 = TokenStore::new(
+            None,
+            Some("legacy-client-secret-0123456789".into()),
+            Some("worker-secret-0123456789abcdef".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            store2
+                .authenticate(Role::Client, Some("legacy-client-secret-0123456789"), peer)
+                .unwrap()
+                .token_id,
+            "cli:legacy"
+        );
+        assert_eq!(
+            store2
+                .authenticate(Role::Client, Some("worker-secret-0123456789abcdef"), peer)
+                .unwrap_err(),
+            "unauthorized"
+        );
+
+        // Open-mode client role is not granted just because a worker token exists.
+        let store3 = TokenStore::new(None, None, Some("worker-secret-0123456789abcdef".into()), None)
+            .unwrap();
+        // No client-role credential and no client records => open is allowed (loopback only
+        // matters for ctl); verify worker token does not satisfy the client role.
+        assert_eq!(
+            store3
+                .authenticate(Role::Client, Some("worker-secret-0123456789abcdef"), peer)
+                .unwrap_err(),
+            "unauthorized"
+        );
+    }
+
+    #[test]
+    fn scope_action_for_tool_maps_read_only_and_mutating_tools_g6() {
+        assert_eq!(crate::fleet::tokens::action_for_tool("ls"), "tool");
+        assert_eq!(crate::fleet::tokens::action_for_tool("read"), "tool");
+        assert_eq!(crate::fleet::tokens::action_for_tool("search"), "tool");
+        assert_eq!(crate::fleet::tokens::action_for_tool("shell"), "exec");
+        assert_eq!(crate::fleet::tokens::action_for_tool("edit"), "edit");
+        assert_eq!(crate::fleet::tokens::action_for_tool("subagent"), "subagent");
+        // Unknown tools fail closed: they require `exec`.
+        assert_eq!(crate::fleet::tokens::action_for_tool("mystery"), "exec");
+    }
+
+    #[test]
+    fn empty_cli_secrets_are_rejected_and_weak_ones_warned_g8() {
+        assert!(
+            TokenStore::new(None, Some("   ".into()), None, None).is_err(),
+            "empty CLI secret must be rejected"
+        );
+        // Weak-secret warning must not panic and must not contain the secret itself.
+        crate::fleet::tokens::warn_if_weak_secret("CLI --token", "short");
+        assert_eq!(MIN_RECOMMENDED_SECRET_LEN, 32);
     }
     #[test]
     fn admin_tokens_are_role_separated_and_need_a_level() {

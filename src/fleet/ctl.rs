@@ -424,6 +424,49 @@ fn format_health_col(h: &WorkerHealth) -> String {
     format!("{load} | {mem} | {disk}")
 }
 
+/// Strips ANSI escape sequences (CSI/OSC) and other C0 control characters from
+/// worker-reported strings before printing them to a terminal (G12): a hostile worker
+/// must not be able to inject terminal escapes through its hostname/tags/metadata.
+fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                // Skip a CSI sequence: ESC [ ... final-byte (@-~), or any single
+                // following byte for two-char escapes.
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for f in chars.by_ref() {
+                        if ('@'..='~').contains(&f) {
+                            break;
+                        }
+                    }
+                } else if chars.peek() == Some(&']') || chars.peek() == Some(&'P') {
+                    // OSC / DCS: skip the payload through its terminator (BEL or ST).
+                    chars.next();
+                    let mut prev = '\0';
+                    for f in chars.by_ref() {
+                        if f == '\x07' {
+                            break;
+                        }
+                        // ST = ESC \ (a two-byte terminator).
+                        if prev == '\x1b' && f == '\\' {
+                            break;
+                        }
+                        prev = f;
+                    }
+                } else if chars.peek().is_some() {
+                    chars.next();
+                }
+            }
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn format_worker_table(workers: &[WorkerView]) -> Vec<String> {
     let show_health = workers.iter().any(|w| w.health.is_some());
     let mut headers = vec![
@@ -439,7 +482,7 @@ fn format_worker_table(workers: &[WorkerView]) -> Vec<String> {
             let tags = if w.tags.is_empty() {
                 "-".to_string()
             } else {
-                w.tags.join(",")
+                sanitize_terminal(&w.tags.join(","))
             };
             let rtt = w
                 .rtt_ms
@@ -447,14 +490,14 @@ fn format_worker_table(workers: &[WorkerView]) -> Vec<String> {
                 .unwrap_or_else(|| "-".to_string());
             let tasks = format!("{}/{}", w.active_tasks, w.inflight);
             let mut row = vec![
-                w.id.clone(),
-                format!("{}/{}", w.os, w.arch),
+                sanitize_terminal(&w.id),
+                sanitize_terminal(&format!("{}/{}", w.os, w.arch)),
                 tags,
-                w.permission.clone(),
-                w.cwd.clone(),
+                sanitize_terminal(&w.permission),
+                sanitize_terminal(&w.cwd),
                 format_uptime(w.connected_secs),
                 rtt,
-                w.status.clone(),
+                sanitize_terminal(&w.status),
                 tasks,
             ];
             if show_health {
@@ -2043,6 +2086,52 @@ mod tests {
         );
         assert!(parse_worker_path("nocolon").is_err());
         assert!(parse_worker_path(":x").is_err());
+    }
+
+    #[test]
+    fn sanitize_terminal_strips_ansi_and_control_chars_g12() {
+        // CSI sequences are removed entirely.
+        assert_eq!(sanitize_terminal("\x1b[2J\x1b[1;31mhost\x1b[0m"), "host");
+        // Two-character escapes are removed.
+        assert_eq!(sanitize_terminal("\x1bcx"), "x");
+        // OSC-style and other control characters become spaces.
+        assert_eq!(sanitize_terminal("a\u{7}b\rc"), "a b c");
+        // OSC payloads are skipped through their terminator (BEL or ST), not left behind
+        // as literal text (neon review).
+        assert_eq!(sanitize_terminal("\x1b]0;pwned\x07host"), "host");
+        assert_eq!(sanitize_terminal("\x1b]8;;http://x\x1b\\host"), "host");
+        // Unterminated OSC still cannot inject: payload is dropped.
+        assert_eq!(sanitize_terminal("\x1b]0;pwned"), "");
+        // Regular text is untouched.
+        assert_eq!(sanitize_terminal("build-01/linux x86_64"), "build-01/linux x86_64");
+
+        // A hostile worker table cell cannot inject escapes into the terminal.
+        let w = WorkerView {
+            id: "w1".into(),
+            hostname: String::new(),
+            os: "\x1b[31m".into(),
+            arch: "x86".into(),
+            version: String::new(),
+            cwd: "/w".into(),
+            tags: vec!["\x1b]0;pwned\x07".into()],
+            permission: "auto-read".into(),
+            allow_outside_workspace: false,
+            prompt: false,
+            peer: String::new(),
+            connected_secs: 0,
+            rtt_ms: None,
+            status: "online".into(),
+            active_tasks: 0,
+            inflight: 0,
+            draining: false,
+            token_id: None,
+            token_name: None,
+            health: None,
+        };
+        let lines = format_worker_table(&[w]);
+        let joined = lines.join("\n");
+        assert!(!joined.contains('\x1b'), "escape byte leaked: {joined:?}");
+        assert!(!joined.contains('\u{7}'), "BEL leaked: {joined:?}");
     }
 
     #[test]

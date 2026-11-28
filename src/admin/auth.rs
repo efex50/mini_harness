@@ -14,6 +14,10 @@ const SESSION_ABSOLUTE_TTL: Duration = Duration::from_secs(12 * 3600);
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(3600);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_MAX_ATTEMPTS: u32 = 5;
+/// G8: IP-wide bearer failure budget across distinct tokens per window. Higher than the
+/// per-token budget so NAT'd clients with correct tokens are not locked out, while token
+/// rotation still cannot bypass the limiter.
+const BEARER_IP_MAX_FAILURES: u32 = 100;
 const MAX_ACTIVE_SESSIONS: usize = 1024;
 pub const SESSION_COOKIE_NAME: &str = "mh_admin";
 /// Sensitive actions require a (re-)authentication of the cookie session within this window.
@@ -90,6 +94,14 @@ pub struct AdminAuth {
     allowed_hosts: HashSet<String>,
     sessions: Mutex<HashMap<String, AdminSession>>,
     rate_limits: Mutex<HashMap<IpAddr, RateLimitEntry>>,
+    /// Per-`(IP, token hash)` failure counters for `Authorization: Bearer` attempts (G8),
+    /// so brute-forcing a weak `--admin-token` via the API is bounded like login.
+    bearer_rate_limits: Mutex<HashMap<(IpAddr, String), RateLimitEntry>>,
+    /// Per-IP aggregate failure counter across *distinct* bearer tokens (G8): rotating
+    /// candidate tokens gives each `(IP, token)` key a fresh budget, so the per-IP budget
+    /// is what actually bounds a brute force. Higher threshold than login to keep NAT'd
+    /// clients with correct tokens working.
+    bearer_ip_failures: Mutex<HashMap<IpAddr, RateLimitEntry>>,
     step_up_window: Duration,
 }
 
@@ -108,6 +120,8 @@ impl AdminAuth {
                 if tok.trim().is_empty() {
                     bail!("--admin-token must not be empty");
                 }
+                // G8: warn (never log the value) when the CLI admin token looks weak.
+                crate::fleet::tokens::warn_if_weak_secret("--admin-token", tok);
                 (tok.to_string(), None)
             }
             None => {
@@ -125,6 +139,8 @@ impl AdminAuth {
                 allowed_hosts,
                 sessions: Mutex::new(HashMap::new()),
                 rate_limits: Mutex::new(HashMap::new()),
+                bearer_rate_limits: Mutex::new(HashMap::new()),
+                bearer_ip_failures: Mutex::new(HashMap::new()),
                 step_up_window: STEP_UP_WINDOW,
             },
             generated,
@@ -356,6 +372,71 @@ impl AdminAuth {
         }
     }
 
+    /// G8: whether the `(IP, token)` bearer key has exhausted its attempt budget. Old
+    /// windows are reset lazily; the map is pruned when it grows very large.
+    fn is_bearer_rate_limited(&self, key: &(IpAddr, String), now: Instant) -> bool {
+        let mut limits = self.bearer_rate_limits.lock().expect("rate limit lock poisoned");
+        if limits.len() > 10_000 {
+            limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
+        }
+        match limits.get_mut(key) {
+            Some(entry) if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW => {
+                entry.window_start = now;
+                entry.failures = 0;
+                false
+            }
+            Some(entry) => entry.failures >= RATE_LIMIT_MAX_ATTEMPTS,
+            None => false,
+        }
+    }
+
+    /// G8: records a failed bearer attempt for the `(IP, token)` key.
+    fn note_bearer_failure(&self, key: &(IpAddr, String), now: Instant) {
+        let mut limits = self.bearer_rate_limits.lock().expect("rate limit lock poisoned");
+        let entry = limits.entry(key.clone()).or_insert(RateLimitEntry {
+            window_start: now,
+            failures: 0,
+        });
+        if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW {
+            entry.window_start = now;
+            entry.failures = 1;
+        } else {
+            entry.failures = entry.failures.saturating_add(1);
+        }
+        // Also count the failure against the IP-wide budget (distinct-token rotation).
+        let mut ip_limits = self.bearer_ip_failures.lock().expect("rate limit lock poisoned");
+        if ip_limits.len() > 10_000 {
+            ip_limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
+        }
+        let ip_entry = ip_limits.entry(key.0).or_insert(RateLimitEntry {
+            window_start: now,
+            failures: 0,
+        });
+        if now.duration_since(ip_entry.window_start) >= RATE_LIMIT_WINDOW {
+            ip_entry.window_start = now;
+            ip_entry.failures = 1;
+        } else {
+            ip_entry.failures = ip_entry.failures.saturating_add(1);
+        }
+    }
+
+    /// G8: whether the IP-wide bearer failure budget (across distinct tokens) is exhausted.
+    fn is_bearer_ip_limited(&self, ip: &IpAddr, now: Instant) -> bool {
+        let mut limits = self.bearer_ip_failures.lock().expect("rate limit lock poisoned");
+        if limits.len() > 10_000 {
+            limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
+        }
+        match limits.get_mut(ip) {
+            Some(entry) if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW => {
+                entry.window_start = now;
+                entry.failures = 0;
+                false
+            }
+            Some(entry) => entry.failures >= BEARER_IP_MAX_FAILURES,
+            None => false,
+        }
+    }
+
     #[cfg(test)]
     fn backdate_reauth(&self, sid: &str, by: Duration) {
         let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
@@ -407,12 +488,34 @@ impl AdminAuth {
             if !self.check_origin(req.header("origin"), expected_scheme, host) {
                 return Err(AuthFailure::Forbidden("origin mismatch"));
             }
+            // G8: bound bearer authentication attempts like the login rate limiter, so a
+            // weak `--admin-token` cannot be brute-forced over the API. Two budgets:
+            // per `(IP, token)` so unrelated/NAT'd clients stay independent, and per-IP
+            // across distinct tokens so rotating candidate tokens cannot bypass it.
+            let bearer_key = (peer.ip(), sha256_hex(bearer.as_bytes()));
+            let now = Instant::now();
+            if self.is_bearer_rate_limited(&bearer_key, now) || self.is_bearer_ip_limited(&peer.ip(), now) {
+                return Err(AuthFailure::RateLimited);
+            }
             return match self.verify_credential(bearer, peer) {
-                Some(principal) => Ok(AdminIdentity {
-                    kind: AuthKind::Bearer,
-                    principal,
-                }),
-                None => Err(AuthFailure::Unauthorized("invalid bearer token")),
+                Some(principal) => {
+                    self.bearer_rate_limits
+                        .lock()
+                        .expect("rate limit lock poisoned")
+                        .remove(&bearer_key);
+                    self.bearer_ip_failures
+                        .lock()
+                        .expect("rate limit lock poisoned")
+                        .remove(&peer.ip());
+                    Ok(AdminIdentity {
+                        kind: AuthKind::Bearer,
+                        principal,
+                    })
+                }
+                None => {
+                    self.note_bearer_failure(&bearer_key, now);
+                    Err(AuthFailure::Unauthorized("invalid bearer token"))
+                }
             };
         }
 
@@ -457,6 +560,33 @@ impl AdminAuth {
             AuthKind::Cookie { sid, .. } => self.touch_session(sid).is_some(),
             AuthKind::Bearer => self.is_token_id_active(&identity.principal.token_id),
         }
+    }
+
+    /// Like [`Self::identity_still_valid`] but does *not* refresh the cookie session's idle
+    /// timer (G12): SSE keepalive pings must not keep an otherwise idle session alive
+    /// forever. Cookie sessions expire on their idle TTL even while an SSE stream is open.
+    pub fn identity_still_valid_without_touch(&self, identity: &AdminIdentity) -> bool {
+        match &identity.kind {
+            AuthKind::Cookie { sid, .. } => self.peek_session(sid).is_some(),
+            AuthKind::Bearer => self.is_token_id_active(&identity.principal.token_id),
+        }
+    }
+
+    /// Checks a cookie session's validity (existence, idle/absolute TTL, token liveness)
+    /// without refreshing `last_seen`.
+    fn peek_session(&self, sid: &str) -> Option<AdminPrincipal> {
+        let now = Instant::now();
+        let sessions = self.sessions.lock().expect("sessions lock poisoned");
+        let session = sessions.get(sid)?;
+        let token_dead = session.principal.token_id != CLI_ADMIN_TOKEN_ID
+            && self
+                .tokens
+                .as_ref()
+                .is_none_or(|t| !t.is_token_active(&session.principal.token_id));
+        if is_session_expired(session, now) || token_dead {
+            return None;
+        }
+        Some(session.principal.clone())
     }
 
     /// Returns the active principal for cookie session `sid`, refreshing `last_seen`.
@@ -784,6 +914,142 @@ mod tests {
         // Different IP is unaffected.
         let other_ip: SocketAddr = "192.0.2.43:50000".parse().unwrap();
         assert!(auth.login(other_ip, "correct-token").is_ok());
+    }
+
+    #[test]
+    fn bearer_attempts_are_rate_limited_per_ip_and_token_g8() {
+        let bound: SocketAddr = "127.0.0.1:7879".parse().unwrap();
+        let (auth, _) =
+            AdminAuth::new(bound, "127.0.0.1:7879", Some("correct-token"), &[]).unwrap();
+        let ip: SocketAddr = "192.0.2.44:50000".parse().unwrap();
+
+        let req_with = |token: &str| {
+            make_req(
+                "GET",
+                "/api/overview",
+                vec![("Host", "127.0.0.1:7879"), ("Authorization", &format!("Bearer {token}"))],
+            )
+        };
+
+        // Five wrong attempts with the same token succeed in reaching "unauthorized"...
+        for _ in 0..RATE_LIMIT_MAX_ATTEMPTS {
+            assert_eq!(
+                auth.authenticate_request(&req_with("wrong"), "http", ip).unwrap_err(),
+                AuthFailure::Unauthorized("invalid bearer token")
+            );
+        }
+        // ...the sixth is rate limited (per (IP, token) budget).
+        assert_eq!(
+            auth.authenticate_request(&req_with("wrong"), "http", ip).unwrap_err(),
+            AuthFailure::RateLimited
+        );
+
+        // The correct token has its own budget and works right away.
+        assert!(
+            auth.authenticate_request(&req_with("correct-token"), "http", ip)
+                .is_ok()
+        );
+
+        // Another wrong token from the same IP has its own fresh budget.
+        assert_eq!(
+            auth.authenticate_request(&req_with("also-wrong"), "http", ip).unwrap_err(),
+            AuthFailure::Unauthorized("invalid bearer token")
+        );
+
+        // A different IP is unaffected for the same token.
+        let other_ip: SocketAddr = "192.0.2.45:50000".parse().unwrap();
+        assert!(
+            auth.authenticate_request(&req_with("correct-token"), "http", other_ip)
+                .is_ok()
+        );
+
+        // Success clears the budget again for that key.
+        assert!(
+            auth.authenticate_request(&req_with("correct-token"), "http", other_ip)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn bearer_token_rotation_is_bounded_per_ip_g8() {
+        let bound: SocketAddr = "127.0.0.1:7879".parse().unwrap();
+        let (auth, _) =
+            AdminAuth::new(bound, "127.0.0.1:7879", Some("cli-secret"), &[]).unwrap();
+        let ip: SocketAddr = "192.0.2.77:50001".parse().unwrap();
+        let make_req = |token: String| {
+            make_req(
+                "GET",
+                "/api/overview",
+                vec![("Host", "127.0.0.1:7879"), ("Authorization", &format!("Bearer {token}"))],
+            )
+        };
+
+        // Rotating *distinct* wrong tokens gives every (IP, token) key a fresh budget,
+        // but the IP-wide budget still bounds the brute force.
+        for i in 0..BEARER_IP_MAX_FAILURES {
+            assert_eq!(
+                auth.authenticate_request(&make_req(format!("guess-{i}")), "http", ip)
+                    .unwrap_err(),
+                AuthFailure::Unauthorized("invalid bearer token"),
+                "attempt {i} should not be rate limited yet"
+            );
+        }
+        // The next attempt (fresh token or not) is rate limited by the IP budget.
+        assert_eq!(
+            auth.authenticate_request(&make_req("one-more-guess".into()), "http", ip)
+                .unwrap_err(),
+            AuthFailure::RateLimited
+        );
+        // Even the *correct* token is refused while the IP budget is exhausted.
+        assert_eq!(
+            auth.authenticate_request(&make_req("cli-secret".into()), "http", ip)
+                .unwrap_err(),
+            AuthFailure::RateLimited
+        );
+        // A different IP is unaffected.
+        let other_ip: SocketAddr = "192.0.2.78:50002".parse().unwrap();
+        assert!(
+            auth.authenticate_request(&make_req("cli-secret".into()), "http", other_ip)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn sse_revalidation_does_not_refresh_idle_timer_g12() {
+        let bound: SocketAddr = "127.0.0.1:7879".parse().unwrap();
+        let (auth, _) =
+            AdminAuth::new(bound, "127.0.0.1:7879", Some("cli-secret"), &[]).unwrap();
+        let (sid, csrf, principal) = auth.login(PEER, "cli-secret").unwrap();
+        let ident = AdminIdentity {
+            kind: AuthKind::Cookie {
+                sid: sid.clone(),
+                csrf_token: csrf,
+            },
+            principal,
+        };
+
+        // Backdate `last_seen` to 1s before the idle TTL.
+        let stale_seen = Instant::now() - (SESSION_IDLE_TTL - Duration::from_secs(1));
+        auth.sessions
+            .lock()
+            .unwrap()
+            .get_mut(&sid)
+            .unwrap()
+            .last_seen = stale_seen;
+
+        // The no-touch check (used by SSE keepalive loops) must NOT refresh the timer.
+        assert!(auth.identity_still_valid_without_touch(&ident));
+        assert_eq!(
+            auth.sessions.lock().unwrap().get(&sid).unwrap().last_seen,
+            stale_seen
+        );
+
+        // The interactive check still refreshes it (regular API requests keep sessions alive).
+        assert!(auth.identity_still_valid(&ident));
+        assert!(
+            auth.sessions.lock().unwrap().get(&sid).unwrap().last_seen > stale_seen,
+            "identity_still_valid must refresh last_seen"
+        );
     }
 
     #[test]
