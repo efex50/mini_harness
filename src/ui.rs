@@ -1030,7 +1030,11 @@ const NOT_CONNECTED_MSG: &str =
 
 enum SwitchOutcome {
     InitialConnect(AcpSession),
-    Backend { session: AcpSession, label: String },
+    Backend {
+        session: AcpSession,
+        label: String,
+        replayed: bool,
+    },
     SessionNew { session: AcpSession, label: String },
     SessionResume { session: AcpSession, label: String },
     Compact(CompactResult),
@@ -1191,6 +1195,7 @@ pub async fn run_tui(
                     Ok(SwitchOutcome::Backend {
                         session: new_session,
                         label: new_label,
+                        replayed,
                     }) => {
                         let new_arc = Arc::new(new_session);
                         if let Some(old_session) = session.replace(Arc::clone(&new_arc))
@@ -1207,6 +1212,12 @@ pub async fn run_tui(
                                 app.backend_label, active_model
                             ),
                         );
+                        if replayed {
+                            app.push_entry(
+                                TranscriptKind::System,
+                                "Note: previous conversation replayed as context (disable: /settings replay backend-switch-replay off)".to_string(),
+                            );
+                        }
                     }
                     Ok(SwitchOutcome::SessionNew {
                         session: new_session,
@@ -1453,15 +1464,11 @@ async fn handle_key_event(
         KeyCode::Down if shift => app.scroll_down(1),
         KeyCode::Up => history_prev(app),
         KeyCode::Down => history_next(app),
-        KeyCode::Left => {
-            if app.cursor > 0 {
-                app.cursor = prev_grapheme_boundary(&app.input, app.cursor);
-            }
+        KeyCode::Left if app.cursor > 0 => {
+            app.cursor = prev_grapheme_boundary(&app.input, app.cursor);
         }
-        KeyCode::Right => {
-            if app.cursor < app.input.len() {
-                app.cursor = next_grapheme_boundary(&app.input, app.cursor);
-            }
+        KeyCode::Right if app.cursor < app.input.len() => {
+            app.cursor = next_grapheme_boundary(&app.input, app.cursor);
         }
         KeyCode::Home => app.cursor = 0,
         KeyCode::End => {
@@ -1471,20 +1478,16 @@ async fn handle_key_event(
                 app.cursor = app.input.len();
             }
         }
-        KeyCode::Backspace => {
-            if app.cursor > 0 {
-                let prev = prev_grapheme_boundary(&app.input, app.cursor);
-                app.input.drain(prev..app.cursor);
-                app.cursor = prev;
-                app.suggestion_idx = 0;
-            }
+        KeyCode::Backspace if app.cursor > 0 => {
+            let prev = prev_grapheme_boundary(&app.input, app.cursor);
+            app.input.drain(prev..app.cursor);
+            app.cursor = prev;
+            app.suggestion_idx = 0;
         }
-        KeyCode::Delete => {
-            if app.cursor < app.input.len() {
-                let next = next_grapheme_boundary(&app.input, app.cursor);
-                app.input.drain(app.cursor..next);
-                app.suggestion_idx = 0;
-            }
+        KeyCode::Delete if app.cursor < app.input.len() => {
+            let next = next_grapheme_boundary(&app.input, app.cursor);
+            app.input.drain(app.cursor..next);
+            app.suggestion_idx = 0;
         }
         KeyCode::Enter => {
             let submitted = std::mem::take(&mut app.input);
@@ -1541,9 +1544,6 @@ async fn handle_key_event(
                     let append_space = matches!(
                         fill.as_str(),
                         "/model"
-                            | "/reason"
-                            | "/reasoning"
-                            | "/effort"
                             | "/backend"
                             | "/subagent"
                             | "/mode"
@@ -1813,141 +1813,14 @@ fn spawn_set_model_and_reasoning(
     });
 }
 
-fn spawn_set_model(
-    app: &mut TuiApp,
-    session: &Arc<AcpSession>,
-    local_tx: &mpsc::UnboundedSender<(TranscriptKind, String)>,
-    target_id: String,
-) {
-    let s = Arc::clone(session);
-    let tx = local_tx.clone();
-    app.push_entry(
-        TranscriptKind::System,
-        format!("[model] switching to {target_id}..."),
-    );
-    tokio::spawn(async move {
-        let cur_model = {
-            let models_lock = s.models();
-            let guard = models_lock.read().await;
-            guard.current_model.clone()
-        };
-        let model_changed = setting_value_changed(cur_model.as_deref(), &target_id);
-        let has_turns = s.has_prior_turns();
-        match s.set_model(&target_id).await {
-            Ok(active) => {
-                let shown = if active.is_empty() { target_id } else { active };
-                let _ = tx.send((
-                    TranscriptKind::System,
-                    format!("[model] switched to {shown}"),
-                ));
-                if let Some(notice) = cache_change_notice(has_turns, model_changed, false) {
-                    let _ = tx.send((TranscriptKind::System, notice.to_string()));
-                }
-            }
-            Err(err) => {
-                let _ = tx.send((TranscriptKind::Error, format!("[model] {err}")));
-            }
-        }
-    });
-}
-
-fn spawn_set_reasoning(
-    _app: &mut TuiApp,
-    session: &Arc<AcpSession>,
-    local_tx: &mpsc::UnboundedSender<(TranscriptKind, String)>,
-    target_level: String,
-) {
-    let s = Arc::clone(session);
-    let tx = local_tx.clone();
-    tokio::spawn(async move {
-        let cur_reasoning = {
-            let models_lock = s.models();
-            let guard = models_lock.read().await;
-            guard.current_reasoning.clone()
-        };
-        let reasoning_changed = setting_value_changed(cur_reasoning.as_deref(), &target_level);
-        let has_turns = s.has_prior_turns();
-        match s.set_reasoning(&target_level).await {
-            Ok(resolved) => {
-                let shown = if resolved.is_empty() {
-                    target_level
-                } else {
-                    resolved
-                };
-                let _ = tx.send((
-                    TranscriptKind::System,
-                    format!("[reasoning] set to {shown}"),
-                ));
-                if let Some(notice) = cache_change_notice(has_turns, false, reasoning_changed) {
-                    let _ = tx.send((TranscriptKind::System, notice.to_string()));
-                }
-            }
-            Err(err) => {
-                let _ = tx.send((TranscriptKind::Error, format!("[reasoning] failed: {err}")));
-            }
-        }
-    });
-}
-
-async fn handle_reason_command(
-    app: &mut TuiApp,
-    session: Option<&Arc<AcpSession>>,
-    local_tx: &mpsc::UnboundedSender<(TranscriptKind, String)>,
-    rest: &str,
-) {
-    let Some(session) = session else {
-        app.push_entry(TranscriptKind::System, NOT_CONNECTED_MSG.to_string());
-        return;
-    };
-    if rest.is_empty() {
-        let (current_model, current_reasoning, available_reasoning, has_config_options) = {
-            let models_lock = session.models();
-            let models = models_lock.read().await;
-            (
-                models.current_model.clone(),
-                models.current_reasoning.clone(),
-                models.available_reasoning.clone(),
-                models.has_config_options,
-            )
-        };
-        let shown_current = current_reasoning
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("none (default)");
-        let levels = reasoning_levels_for_session(
-            session.backend_preset(),
-            current_model.as_deref(),
-            &available_reasoning,
-            has_config_options,
-        );
-        let mut lines = vec![format!("Current reasoning level: {shown_current}")];
-        if levels.is_empty() {
-            lines.push("This model does not expose configurable reasoning levels.".to_string());
-        } else {
-            if available_reasoning.is_empty() {
-                lines.push("Available levels (backend catalog):".to_string());
-            } else {
-                lines.push("Available levels:".to_string());
-            }
-            for lvl in levels {
-                let is_active = current_reasoning.as_deref() == Some(lvl.id.as_str());
-                let marker = if is_active { " *" } else { "" };
-                let detail = if lvl.name != lvl.id && !lvl.name.is_empty() {
-                    format!(" — {}", lvl.name)
-                } else if let Some(d) = lvl.description.as_deref().filter(|d| !d.is_empty()) {
-                    format!(" — {d}")
-                } else {
-                    String::new()
-                };
-                lines.push(format!("  {}{}{}", lvl.id, detail, marker));
-            }
-        }
-        lines.push("Usage: /reason <level> (aliases: /reasoning, /effort)".to_string());
-        app.push_entry(TranscriptKind::System, lines.join("\n"));
-        return;
+/// Splits `/model <id|backend/model> [reasoning]` arguments into `(model, reasoning)`.
+fn split_model_reasoning_args(rest: &str) -> Result<(String, Option<String>), String> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    match tokens.as_slice() {
+        [model] => Ok(((*model).to_string(), None)),
+        [model, reasoning] => Ok(((*model).to_string(), Some((*reasoning).to_string()))),
+        _ => Err("Usage: /model <id|backend/model> [reasoning]".to_string()),
     }
-
-    spawn_set_reasoning(app, session, local_tx, rest.to_string());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1999,6 +1872,10 @@ fn trigger_backend_switch(
     let perm = session
         .map(|s| read_permission_mode(Some(s.as_ref())))
         .unwrap_or(switcher.base_config.permission);
+    // D1: optionally replay the old session's history into the new session.
+    let replay_context = session.and_then(|s| {
+        crate::session::backend_switch_replay_context(s.as_ref())
+    });
     let selection_note = match (target_model.as_deref(), target_reasoning.as_deref()) {
         (Some(m), Some(r)) => format!(" (model: {m}, reasoning: {r})"),
         (Some(m), None) => format!(" (model: {m})"),
@@ -2027,13 +1904,28 @@ fn trigger_backend_switch(
                 target_reasoning,
                 perm,
             )
-            .await
-            .map(|sess| SwitchOutcome::Backend {
-                session: sess,
-                label,
-            })
-            .map_err(|err| ("[backend] switch failed", format!("{err:#}")));
-        let _ = tx.send(res);
+            .await;
+        match res {
+            Ok(sess) => {
+                let replayed = replay_context.is_some();
+                if let Some(ctx) = replay_context {
+                    let _ = sess.set_pending_replay_context(ctx).await;
+                    let _ = sess
+                        .record_system_note(
+                            "[Conversation context replayed after backend switch]",
+                        )
+                        .await;
+                }
+                let _ = tx.send(Ok(SwitchOutcome::Backend {
+                    session: sess,
+                    label,
+                    replayed,
+                }));
+            }
+            Err(err) => {
+                let _ = tx.send(Err(("[backend] switch failed", format!("{err:#}"))));
+            }
+        }
     }));
 }
 
@@ -2233,9 +2125,8 @@ async fn handle_slash_command(
                     "  /read <path> [offset] [limit] Read file locally",
                     "  /shell <cmd>                  Run shell command locally",
                     "  /backend [name] [--model M]   Open picker or live-switch backend",
-                    "  /model [id|backend/model]     Open picker or switch model/backend",
+                    "  /model [id|backend/model] [r] Open picker (model + reasoning) or switch model",
                     "  /reconnect                    Retry or reconnect the ACP session",
-                    "  /reason [level]               Show or change reasoning/effort level",
                     "  /subagent <backend> [--model M] <prompt> Run a one-shot subagent",
                     "  /workers [on|off|refresh]     Toggle live connected workers side panel",
                     "  /mode <auto-read|plan|ask|auto-all> Change permission mode live",
@@ -2393,79 +2284,106 @@ async fn handle_slash_command(
                     app.model_picker =
                         Some(ModelPicker::open(session.map(Arc::as_ref), switcher).await);
                 }
-            } else if let Some(sess) = session {
-                let cur_preset = sess.backend_preset();
-                let live_models = sess.models().read().await.available.clone();
-                if let Ok(idx) = rest.parse::<usize>() {
-                    let merged = merge_models(live_models, cur_preset);
-                    if idx >= 1 && idx <= merged.len() {
-                        spawn_set_model(app, sess, local_tx, merged[idx - 1].id.clone());
-                    } else {
-                        app.push_entry(
-                            TranscriptKind::Error,
-                            format!("[model] invalid model number: {idx} (1..={})", merged.len()),
-                        );
-                    }
-                } else {
-                    match resolve_model_target_by_name(rest, cur_preset, &live_models) {
-                        Ok((Some(target_backend), model_id)) => {
-                            trigger_backend_switch(
-                                app,
-                                session,
-                                switcher,
-                                guard,
-                                switch_tx,
-                                target_backend,
-                                Some(model_id),
-                                None,
-                            );
-                        }
-                        Ok((None, model_id)) => {
-                            spawn_set_model(app, sess, local_tx, model_id);
-                        }
-                        Err(err) => {
-                            app.push_entry(TranscriptKind::Error, format!("[model] {err}"));
-                        }
-                    }
-                }
             } else {
-                let cur_preset = switcher.base_config.backend;
-                let live_models = Vec::new();
-                if let Ok(idx) = rest.parse::<usize>() {
-                    let merged = merge_models(live_models, cur_preset);
-                    if idx >= 1 && idx <= merged.len() {
-                        trigger_backend_switch(
-                            app,
-                            session,
-                            switcher,
-                            guard,
-                            switch_tx,
-                            cur_preset,
-                            Some(merged[idx - 1].id.clone()),
-                            None,
-                        );
+                let (model_arg, reasoning_arg) = match split_model_reasoning_args(rest) {
+                    Ok(parsed) => parsed,
+                    Err(usage) => {
+                        app.push_entry(TranscriptKind::Error, usage);
+                        return;
+                    }
+                };
+                if let Some(sess) = session {
+                    let cur_preset = sess.backend_preset();
+                    let live_models = sess.models().read().await.available.clone();
+                    if let Ok(idx) = model_arg.parse::<usize>() {
+                        let merged = merge_models(live_models, cur_preset);
+                        if idx >= 1 && idx <= merged.len() {
+                            spawn_set_model_and_reasoning(
+                                app,
+                                sess,
+                                local_tx,
+                                Some(merged[idx - 1].id.clone()),
+                                reasoning_arg,
+                            );
+                        } else {
+                            app.push_entry(
+                                TranscriptKind::Error,
+                                format!(
+                                    "[model] invalid model number: {idx} (1..={})",
+                                    merged.len()
+                                ),
+                            );
+                        }
                     } else {
-                        app.push_entry(
-                            TranscriptKind::Error,
-                            format!("[model] invalid model number: {idx} (1..={})", merged.len()),
-                        );
+                        match resolve_model_target_by_name(&model_arg, cur_preset, &live_models) {
+                            Ok((Some(target_backend), model_id)) => {
+                                trigger_backend_switch(
+                                    app,
+                                    session,
+                                    switcher,
+                                    guard,
+                                    switch_tx,
+                                    target_backend,
+                                    Some(model_id),
+                                    reasoning_arg,
+                                );
+                            }
+                            Ok((None, model_id)) => {
+                                spawn_set_model_and_reasoning(
+                                    app,
+                                    sess,
+                                    local_tx,
+                                    Some(model_id),
+                                    reasoning_arg,
+                                );
+                            }
+                            Err(err) => {
+                                app.push_entry(TranscriptKind::Error, format!("[model] {err}"));
+                            }
+                        }
                     }
                 } else {
-                    match resolve_model_target_by_name(rest, cur_preset, &live_models) {
-                        Ok((target_backend, model_id)) => {
+                    let cur_preset = switcher.base_config.backend;
+                    let live_models = Vec::new();
+                    if let Ok(idx) = model_arg.parse::<usize>() {
+                        let merged = merge_models(live_models, cur_preset);
+                        if idx >= 1 && idx <= merged.len() {
                             trigger_backend_switch(
                                 app,
                                 session,
                                 switcher,
                                 guard,
                                 switch_tx,
-                                target_backend.unwrap_or(cur_preset),
-                                Some(model_id),
-                                None,
+                                cur_preset,
+                                Some(merged[idx - 1].id.clone()),
+                                reasoning_arg,
+                            );
+                        } else {
+                            app.push_entry(
+                                TranscriptKind::Error,
+                                format!(
+                                    "[model] invalid model number: {idx} (1..={})",
+                                    merged.len()
+                                ),
                             );
                         }
-                        Err(err) => {
-                            app.push_entry(TranscriptKind::Error, format!("[model] {err}"));
+                    } else {
+                        match resolve_model_target_by_name(&model_arg, cur_preset, &live_models) {
+                            Ok((target_backend, model_id)) => {
+                                trigger_backend_switch(
+                                    app,
+                                    session,
+                                    switcher,
+                                    guard,
+                                    switch_tx,
+                                    target_backend.unwrap_or(cur_preset),
+                                    Some(model_id),
+                                    reasoning_arg,
+                                );
+                            }
+                            Err(err) => {
+                                app.push_entry(TranscriptKind::Error, format!("[model] {err}"));
+                            }
                         }
                     }
                 }
@@ -2475,7 +2393,10 @@ async fn handle_slash_command(
             handle_reconnect_command(app, session, switcher, guard, switch_tx).await;
         }
         "/reason" | "/reasoning" | "/effort" => {
-            handle_reason_command(app, session, local_tx, rest).await;
+            app.push_entry(
+                TranscriptKind::System,
+                "Hint: /reason was merged into /model — use `/model <id|backend/model> [reasoning]` or Ctrl+P to pick model + reasoning together.".to_string(),
+            );
         }
         "/subagent" => {
             let (backend, model, prompt) = match parse_subagent_command(rest) {
@@ -3038,11 +2959,7 @@ fn compute_slash_suggestions(
     // Top-level slash command suggestions when no space has been typed yet.
     if !trimmed.chars().any(char::is_whitespace) {
         const COMMANDS: &[(&str, &str)] = &[
-            ("/model", "Open model picker or switch model"),
-            (
-                "/reason",
-                "Show or change reasoning/effort level (Tab+Space)",
-            ),
+            ("/model", "Open picker (model + reasoning) or switch model"),
             ("/backend", "Open backend picker or switch backend"),
             ("/reconnect", "Reconnect or retry ACP session"),
             ("/subagent", "Delegate task to another ACP backend"),
@@ -3082,60 +2999,6 @@ fn compute_slash_suggestions(
             }
         }
         return out;
-    }
-
-    for cmd in ["/reasoning", "/effort", "/reason"] {
-        if let Some(rest) = trimmed.strip_prefix(cmd)
-            && rest.starts_with(char::is_whitespace)
-        {
-            let query = rest.trim_start().to_ascii_lowercase();
-            let (preset, current_model, current_reasoning, available_reasoning, has_config_options) =
-                match session {
-                    Some(s) => {
-                        let models = s.models();
-                        let (cm, cr, ar, hco) = models
-                            .try_read()
-                            .map(|g| {
-                                (
-                                    g.current_model.clone(),
-                                    g.current_reasoning.clone(),
-                                    g.available_reasoning.clone(),
-                                    g.has_config_options,
-                                )
-                            })
-                            .unwrap_or_default();
-                        (s.backend_preset(), cm, cr, ar, hco)
-                    }
-                    None => (
-                        switcher.base_config.backend,
-                        switcher.base_config.model.clone(),
-                        switcher.base_config.reasoning.clone(),
-                        Vec::new(),
-                        false,
-                    ),
-                };
-            for lvl in reasoning_levels_for_session(
-                preset,
-                current_model.as_deref(),
-                &available_reasoning,
-                has_config_options,
-            ) {
-                if query.is_empty()
-                    || lvl.id.to_ascii_lowercase().contains(&query)
-                    || lvl.name.to_ascii_lowercase().contains(&query)
-                {
-                    let fill = format!("{cmd} {}", lvl.id);
-                    if seen.insert(fill.clone()) {
-                        let is_active = current_reasoning.as_deref() == Some(lvl.id.as_str());
-                        out.push((fill, format_reasoning_desc(&lvl, is_active)));
-                    }
-                    if out.len() >= MAX_SUGGESTIONS {
-                        return out;
-                    }
-                }
-            }
-            return out;
-        }
     }
 
     if let Some(rest) = trimmed.strip_prefix("/mode")
@@ -3338,6 +3201,10 @@ fn compute_slash_suggestions(
                     "advisor-model",
                     "Set advisor model (<model|backend/model|default>)",
                 ),
+                (
+                    "replay",
+                    "Replay budgets (<backend-switch-replay|resume-chars|subagent-chars|budget-tokens> <value|default>)",
+                ),
                 ("reset", "Reset all settings to defaults"),
             ] {
                 if query.is_empty() || sub.starts_with(&query) {
@@ -3375,6 +3242,75 @@ fn compute_slash_suggestions(
     if let Some(rest) = trimmed.strip_prefix("/model")
         && rest.starts_with(char::is_whitespace)
     {
+        let after = rest.trim_start();
+        // Second argument: reasoning level for `/model <model> [reasoning]`.
+        if split_first_token(after)
+            .map(|(_, tail)| !tail.trim_start().is_empty())
+            .unwrap_or(false)
+        {
+            if let Some(sess) = session
+                && let Ok(models) = sess.models().try_read()
+            {
+                let (model_tok, tail) = split_first_token(after).unwrap_or((after, ""));
+                let tail_query = tail.trim_start().to_ascii_lowercase();
+                // Resolve the first argument so second-arg suggestions match the
+                // *target* model/backend, not the currently active one.
+                let (target_preset, target_model) = match resolve_model_target_by_name(
+                    model_tok,
+                    sess.backend_preset(),
+                    &models.available,
+                ) {
+                    Ok((preset, id)) => (preset.unwrap_or(sess.backend_preset()), Some(id)),
+                    Err(_) => (sess.backend_preset(), models.current_model.clone()),
+                };
+                let same_backend =
+                    backends_equivalent(target_preset, sess.backend_preset());
+                let levels = reasoning_levels_for_session(
+                    target_preset,
+                    target_model.as_deref(),
+                    if same_backend {
+                        models.available_reasoning.as_slice()
+                    } else {
+                        &[]
+                    },
+                    same_backend && models.has_config_options,
+                );
+                for lvl in levels {
+                    if tail_query.is_empty()
+                        || lvl.id.to_ascii_lowercase().contains(&tail_query)
+                        || lvl.name.to_ascii_lowercase().contains(&tail_query)
+                    {
+                        let fill = format!("/model {model_tok} {}", lvl.id);
+                        if seen.insert(fill.clone()) {
+                            let is_active = same_backend
+                                && target_model.as_deref() == models.current_model.as_deref()
+                                && models.current_reasoning.as_deref() == Some(lvl.id.as_str());
+                            let base = if lvl.name != lvl.id && !lvl.name.is_empty() {
+                                if let Some(d) =
+                                    lvl.description.as_deref().filter(|s| !s.is_empty())
+                                {
+                                    format!("{} ({d})", lvl.name)
+                                } else {
+                                    lvl.name.clone()
+                                }
+                            } else if let Some(d) =
+                                lvl.description.as_deref().filter(|s| !s.is_empty())
+                            {
+                                d.to_string()
+                            } else {
+                                "effort level".to_string()
+                            };
+                            let desc = if is_active { format!("{base} *") } else { base };
+                            out.push((fill, desc));
+                            if out.len() >= MAX_SUGGESTIONS {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
         let query_lower = rest.trim_start().to_ascii_lowercase();
         push_model_suggestions(
             session,
@@ -4119,13 +4055,18 @@ fn handle_settings_command(app: &mut TuiApp, rest: &str) {
                         "  advisor_model        = {}",
                         format_advisor_model_setting(&settings)
                     ),
+                    &crate::settings::format_replay_settings(&settings)
+                        .iter()
+                        .map(|l| format!("  {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                     &crate::settings::format_subagent_settings(&settings)
                         .iter()
                         .map(|l| format!("  {l}"))
                         .collect::<Vec<_>>()
                         .join("\n"),
                     &format!("  settings_file        = {}", path.display()),
-                    "Commands: /settings show | /settings compact-model <model|backend/model|default> | /settings compact-reasoning <level|default> | /settings advisor-model <model|backend/model|default> | /settings reset",
+                    "Commands: /settings show | /settings compact-model <model|backend/model|default> | /settings compact-reasoning <level|default> | /settings advisor-model <model|backend/model|default> | /settings replay <backend-switch-replay|resume-chars|subagent-chars|budget-tokens> <value|default> | /settings reset",
                 ]
                 .join("\n"),
             );
@@ -4234,12 +4175,14 @@ fn handle_settings_command(app: &mut TuiApp, rest: &str) {
                 }
             }
         }
-        "role" | "subagent" => {
+        "role" | "subagent" | "replay" => {
             let mut settings = load_settings();
             let applied = if sub.eq_ignore_ascii_case("role") {
                 crate::settings::apply_role_command(&mut settings, arg)
-            } else {
+            } else if sub.eq_ignore_ascii_case("subagent") {
                 crate::settings::apply_subagent_setting(&mut settings, arg)
+            } else {
+                crate::settings::apply_replay_setting(&mut settings, arg)
             };
             match applied.and_then(|msg| save_settings(&settings).map(|p| (msg, p))) {
                 Ok((msg, path)) => app.push_entry(

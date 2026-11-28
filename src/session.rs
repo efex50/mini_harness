@@ -614,15 +614,13 @@ pub async fn run_oneshot(
                     print!("{chunk}");
                     let _ = io::stdout().flush();
                 }
-                HarnessEvent::ThoughtChunk(chunk) => {
-                    if show_thoughts {
-                        if !in_thought {
-                            eprint!("\x1b[2m[thought] ");
-                            in_thought = true;
-                        }
-                        eprint!("{chunk}");
-                        let _ = io::stderr().flush();
+                HarnessEvent::ThoughtChunk(chunk) if show_thoughts => {
+                    if !in_thought {
+                        eprint!("\x1b[2m[thought] ");
+                        in_thought = true;
                     }
+                    eprint!("{chunk}");
+                    let _ = io::stderr().flush();
                 }
                 HarnessEvent::ToolCall { title, status, .. } => {
                     if in_thought {
@@ -776,6 +774,33 @@ pub fn setting_value_changed(current: Option<&str>, requested: &str) -> bool {
     }
 }
 
+/// Builds the replay context carried from the old session into a fresh session opened by
+/// a backend switch (D1). Honors the `backend_switch_replay` setting (default on) and the
+/// resume replay budget (`replay_budget_tokens` / `replay_resume_chars`, D2).
+///
+/// Returns `None` when the feature is disabled or the session has no recorded turns
+/// (e.g. history persistence is off or the session is brand new).
+pub fn backend_switch_replay_from_entries(
+    entries: &[HistoryEntry],
+    settings: &HarnessSettings,
+) -> Option<String> {
+    if !settings.backend_switch_replay_enabled() {
+        return None;
+    }
+    let replay = HistoryStore::format_replay_context(entries, settings.replay_resume_chars());
+    (!replay.is_empty()).then_some(replay)
+}
+
+/// [`backend_switch_replay_from_entries`] for the currently active session: loads the
+/// session's persisted history and builds the replay context.
+pub fn backend_switch_replay_context(session: &AcpSession) -> Option<String> {
+    let entries = session
+        .history_store()
+        .load_entries(session.session_id())
+        .unwrap_or_default();
+    backend_switch_replay_from_entries(&entries, &load_settings())
+}
+
 #[cfg(test)]
 mod cache_notice_tests {
     use super::*;
@@ -821,5 +846,55 @@ mod cache_notice_tests {
         assert!(!setting_value_changed(Some("opus"), "opus"));
         assert!(!setting_value_changed(Some("  Opus "), "opus "));
         assert!(setting_value_changed(Some("opus"), "sonnet"));
+    }
+
+    #[test]
+    fn backend_switch_replay_honors_setting_and_budget() {
+        use crate::history::HistoryEntry;
+
+        let entries = vec![
+            HistoryEntry::Turn {
+                role: "user".to_string(),
+                text: "hello there".to_string(),
+                ts_secs: 1,
+                model: None,
+            },
+            HistoryEntry::Turn {
+                role: "assistant".to_string(),
+                text: "hi!".to_string(),
+                ts_secs: 2,
+                model: None,
+            },
+        ];
+
+        // Default: replay enabled, wrapped in the standard replay header.
+        let replay = backend_switch_replay_from_entries(&entries, &HarnessSettings::default())
+            .expect("replay context by default");
+        assert!(replay.starts_with("[Previous Conversation History]"));
+        assert!(replay.contains("User: hello there"));
+        assert!(replay.contains("Assistant: hi!"));
+
+        // Disabled via settings -> no context.
+        let disabled = HarnessSettings {
+            backend_switch_replay: Some(false),
+            ..Default::default()
+        };
+        assert!(backend_switch_replay_from_entries(&entries, &disabled).is_none());
+
+        // Token budget (D2): chars ≈ tokens * 4 bounds the produced context.
+        let tight = HarnessSettings {
+            replay_budget_tokens: Some(64),
+            ..Default::default()
+        };
+        let bounded = backend_switch_replay_from_entries(&entries, &tight)
+            .expect("budgeted replay");
+        assert!(bounded.chars().count() <= 64 * 4);
+        // Most recent turn is kept when the budget is tight.
+        assert!(bounded.contains("Assistant: hi!"));
+
+        // Empty history -> no context even when enabled.
+        assert!(
+            backend_switch_replay_from_entries(&[], &HarnessSettings::default()).is_none()
+        );
     }
 }

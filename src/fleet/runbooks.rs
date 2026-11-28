@@ -170,7 +170,11 @@ fn validate_param_value(name: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_placeholders(command: &str, declared: &HashSet<&str>) -> Result<(), String> {
+fn validate_placeholders(
+    command: &str,
+    declared: &HashSet<&str>,
+) -> Result<(HashSet<String>, Vec<String>), String> {
+    let mut used: HashSet<String> = HashSet::new();
     let mut rest = command;
     while let Some(start) = rest.find("{{") {
         let after_open = &rest[start + 2..];
@@ -190,9 +194,43 @@ fn validate_placeholders(command: &str, declared: &HashSet<&str>) -> Result<(), 
                 "placeholder `{{{{{name}}}}}` must not be inside quotes, backticks or after a backslash (values are shell-quoted automatically)"
             ));
         }
+        used.insert(name.to_string());
         rest = &after_open[end + 2..];
     }
-    Ok(())
+    let single_brace = find_single_brace_placeholders(command, declared);
+    Ok((used, single_brace))
+}
+
+/// Finds `{{...}}`-style mistakes written with single braces: `{name}` occurrences whose
+/// content matches a declared parameter name (they stay literal instead of being
+/// substituted; the correct syntax is `{{name}}`). Shell constructs such as `{a,b}` brace
+/// expansion or `awk '{print $1}'` are left alone.
+fn find_single_brace_placeholders(command: &str, declared: &HashSet<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    while let Some(pos) = command[i..].find('{') {
+        let abs = i + pos;
+        if bytes[abs..].starts_with(b"{{") {
+            // Skip the whole double-brace placeholder (already validated above).
+            match command[abs + 2..].find("}}") {
+                Some(end_rel) => i = abs + 2 + end_rel + 2,
+                None => break,
+            }
+            continue;
+        }
+        match command[abs + 1..].find('}') {
+            Some(end_rel) => {
+                let name = &command[abs + 1..abs + 1 + end_rel];
+                if is_valid_param_name(name) && declared.contains(name) {
+                    out.push(name.to_string());
+                }
+                i = abs + 1 + end_rel + 1;
+            }
+            None => break,
+        }
+    }
+    out
 }
 
 /// Whether the shell would read the text right after `prefix` outside any quoting.
@@ -294,7 +332,34 @@ fn validate_input(input: RunbookInput) -> Result<ValidatedInput, String> {
         }
     }
 
-    validate_placeholders(&input.command, &seen_names)?;
+    let (used_placeholders, single_brace) = validate_placeholders(&input.command, &seen_names)?;
+
+    // D5 (b) first: `{name}` stays literal; the correct placeholder syntax is `{{name}}`.
+    // (This must run before the unused-parameter check, which would otherwise shadow the
+    // single-brace mistake with a less precise error.)
+    if !single_brace.is_empty() {
+        let name = &single_brace[0];
+        return Err(format!(
+            "placeholder `{name}` is written with single braces `{{{name}}}` and would stay literal; use double braces `{{{{{name}}}}}`"
+        ));
+    }
+
+    // D5 (a): every declared parameter must be referenced by a `{{name}}` placeholder,
+    // otherwise the supplied values would silently never appear in the command.
+    let mut unused: Vec<&str> = seen_names
+        .iter()
+        .filter(|n| !used_placeholders.contains(**n))
+        .copied()
+        .collect();
+    if !unused.is_empty() {
+        // Deterministic message regardless of HashSet iteration order.
+        unused.sort_unstable();
+        return Err(format!(
+            "declared parameter(s) {} not referenced by any {{{{name}}}} placeholder in the command; remove them or use {{{{{}}}}} in the template",
+            unused.join(", "),
+            unused[0]
+        ));
+    }
 
     Ok(ValidatedInput {
         name,
@@ -701,7 +766,7 @@ mod tests {
         bad_sel.selector = "tag:".to_string();
         assert!(store.create(bad_sel, "admin").is_err());
 
-        // Unused declared parameter is allowed
+        // D5 (a): declared but unused parameter is rejected (value would never be substituted)
         let mut unused_param = basic_input();
         unused_param.params.push(RunbookParam {
             name: "unused_1".to_string(),
@@ -710,7 +775,43 @@ mod tests {
             required: false,
             choices: None,
         });
-        assert!(store.create(unused_param, "admin").is_ok());
+        let err = store.create(unused_param, "admin").unwrap_err().to_string();
+        assert!(err.contains("unused_1"), "{err}");
+        assert!(err.contains("not referenced"), "{err}");
+    }
+
+    #[test]
+    fn create_rejects_single_brace_placeholder_of_declared_param() {
+        let store = RunbookStore::memory();
+
+        // D5 (b): `{who}` stays literal; must be `{{who}}`.
+        let mut single_brace = basic_input();
+        single_brace.params[0].name = "who".to_string();
+        single_brace.command = "echo hello {who}".to_string();
+        let err = store.create(single_brace, "admin").unwrap_err().to_string();
+        // Must be the single-brace error specifically (not the shadowing
+        // unused-parameter error, which also mentions `{who}` and `{{who}}`).
+        assert!(err.contains("single braces"), "{err}");
+        assert!(err.contains("{who}"), "{err}");
+        assert!(err.contains("{{who}}"), "{err}");
+
+        // Correct syntax still works.
+        let mut double_brace = basic_input();
+        double_brace.params[0].name = "who".to_string();
+        double_brace.command = "echo hello {{who}}".to_string();
+        assert!(store.create(double_brace, "admin").is_ok());
+
+        // Shell constructs that only look like placeholders are fine when the name
+        // is not a declared parameter: brace expansion and awk-style scripts.
+        let mut shell_braces = basic_input();
+        shell_braces.params[0].name = "msg".to_string();
+        shell_braces.command = "echo {{msg}}; awk '{print $1}' <<< 'a b'; echo {a,b}".to_string();
+        assert!(store.create(shell_braces, "admin").is_ok());
+
+        // Undeclared single-brace names are left alone (literal shell syntax).
+        let mut literal = basic_input();
+        literal.command = "echo {{msg}} {undeclared_name}".to_string();
+        assert!(store.create(literal, "admin").is_ok());
     }
 
     #[test]

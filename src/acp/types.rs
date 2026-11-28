@@ -515,6 +515,45 @@ pub fn strict_session_meta() -> Value {
     })
 }
 
+/// Allowlisted top-level `_meta` keys a remote ACP client may set on `session/new` /
+/// `session/load` (G5). Client-supplied `_meta` is forwarded to the backend adapter, where
+/// namespaces like `claudeCode.options` carry execution semantics (e.g. a smuggled
+/// `permissionMode: "bypassPermissions"` would disable permission prompts). Nothing is
+/// currently needed from the client, so the allowlist is empty: every client-supplied key
+/// is stripped and the harness injects its own meta in strict mode.
+pub const CLIENT_SESSION_META_ALLOWED_KEYS: &[&str] = &[];
+
+/// Sanitizes the `_meta` of client `session/new` / `session/load` params in place (G5).
+///
+/// Removes every key that is not in [`CLIENT_SESSION_META_ALLOWED_KEYS`]; when
+/// Sanitizes the `_meta` of client `session/new` / `session/load` params in place (G5).
+///
+/// The `_meta` entry is filtered down to [`CLIENT_SESSION_META_ALLOWED_KEYS`] (currently
+/// empty: nothing from the client is trusted); when `allow_agent_tools == false` (strict
+/// mode) the harness's [`strict_session_meta`] is injected afterwards so the backend still
+/// receives the intended tool preset. Other params (`cwd`, `mcpServers`, …) are untouched.
+pub fn sanitize_client_session_meta(
+    params: &mut serde_json::Map<String, Value>,
+    allow_agent_tools: bool,
+) {
+    let filtered = params
+        .remove("_meta")
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter(|(k, _)| CLIENT_SESSION_META_ALLOWED_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<serde_json::Map<String, Value>>()
+        })
+        .unwrap_or_default();
+    if !allow_agent_tools {
+        params.insert("_meta".to_string(), strict_session_meta());
+    } else if !filtered.is_empty() {
+        params.insert("_meta".to_string(), Value::Object(filtered));
+    }
+}
+
 pub fn new_session_params(cwd: &str, mcp_servers: Vec<Value>) -> Value {
     new_session_params_with_meta(cwd, mcp_servers, None)
 }
@@ -618,33 +657,71 @@ impl SessionModes {
 }
 
 /// Parses `modes` from a `session/new` / `session/load` response (or a wrapped update).
+///
+/// OpenCode exposes session modes as a `configOptions` entry (id/category `mode`) with
+/// `build`/`plan` values instead of a `modes` object; that shape is used as a fallback.
 pub fn parse_session_modes(val: &Value) -> SessionModes {
     let mut parsed = SessionModes::default();
-    let Some(modes) = val
+    if let Some(modes) = val
         .get("modes")
         .or_else(|| val.get("update").and_then(|u| u.get("modes")))
-    else {
+    {
+        parsed.current = modes
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(items) = modes.get("availableModes").and_then(Value::as_array) {
+            for item in items {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    parsed.available.push(ModelInfo {
+                        id: id.to_string(),
+                        name: item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(id)
+                            .to_string(),
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    });
+                }
+            }
+        }
         return parsed;
-    };
-    parsed.current = modes
-        .get("currentModeId")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    if let Some(items) = modes.get("availableModes").and_then(Value::as_array) {
-        for item in items {
-            if let Some(id) = item.get("id").and_then(Value::as_str) {
-                parsed.available.push(ModelInfo {
-                    id: id.to_string(),
-                    name: item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(id)
-                        .to_string(),
-                    description: item
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
-                });
+    }
+
+    // OpenCode-style: mode as a session config option (`build`/`plan`).
+    let config_options = val
+        .get("configOptions")
+        .or_else(|| val.get("update").and_then(|u| u.get("configOptions")))
+        .and_then(Value::as_array);
+    if let Some(items) = config_options
+        && let Some(mode_opt) = items.iter().find(|item| {
+            item.get("category").and_then(Value::as_str) == Some("mode")
+                || item.get("id").and_then(Value::as_str) == Some("mode")
+        })
+    {
+        parsed.current = mode_opt
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(opts) = mode_opt.get("options").and_then(Value::as_array) {
+            for opt in opts {
+                if let Some(id) = opt.get("value").and_then(Value::as_str) {
+                    parsed.available.push(ModelInfo {
+                        id: id.to_string(),
+                        name: opt
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(id)
+                            .to_string(),
+                        description: opt
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    });
+                }
             }
         }
     }
@@ -1034,6 +1111,65 @@ mod tests {
             set_mode_params("s1", "plan"),
             json!({ "sessionId": "s1", "modeId": "plan" })
         );
+    }
+
+    #[test]
+    fn parses_session_modes_from_opencode_style_config_options() {
+        // OpenCode `session/new`: mode lives in configOptions, not a `modes` object.
+        let res = json!({
+            "sessionId": "s1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "opencode/big-pickle",
+                    "options": [{ "value": "opencode/big-pickle", "name": "Big Pickle" }]
+                },
+                {
+                    "id": "mode",
+                    "name": "Session Mode",
+                    "category": "mode",
+                    "currentValue": "build",
+                    "options": [
+                        {
+                            "value": "build",
+                            "name": "Build",
+                            "description": "The default agent."
+                        },
+                        {
+                            "value": "plan",
+                            "name": "Plan",
+                            "description": "Read-only agent for planning."
+                        }
+                    ]
+                }
+            ]
+        });
+        let m = parse_session_modes(&res);
+        assert_eq!(m.current.as_deref(), Some("build"));
+        assert!(m.has("build"));
+        assert!(m.has("plan"));
+        assert!(!m.has("bypass"));
+        assert_eq!(m.available[0].name, "Build");
+        assert_eq!(
+            m.available[1].description.as_deref(),
+            Some("Read-only agent for planning.")
+        );
+
+        // Explicit `modes` objects still win over configOptions.
+        let both = json!({
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [{ "id": "default", "name": "Default" }]
+            },
+            "configOptions": [
+                { "id": "mode", "category": "mode", "currentValue": "build",
+                  "options": [{ "value": "build", "name": "Build" }] }
+            ]
+        });
+        let m2 = parse_session_modes(&both);
+        assert_eq!(m2.current.as_deref(), Some("default"));
+        assert_eq!(m2.available.len(), 1);
     }
 
     #[test]
@@ -1813,5 +1949,37 @@ mod tests {
             load_meta["_meta"]["claudeCode"]["options"]["tools"],
             json!(["ToolSearch"])
         );
+    }
+
+    #[test]
+    fn client_session_meta_is_stripped_and_strict_injected_g5() {
+        // A client cannot smuggle execution semantics (permissionMode etc.) through `_meta`.
+        let mut params = serde_json::Map::new();
+        params.insert("cwd".to_string(), json!("/w"));
+        params.insert(
+            "_meta".to_string(),
+            json!({
+                "claudeCode": { "options": { "permissionMode": "bypassPermissions" } },
+                "evil": { "payload": true }
+            }),
+        );
+        sanitize_client_session_meta(&mut params, false);
+        assert!(params.get("evil").is_none(), "unknown keys must be stripped");
+        assert_eq!(
+            params["_meta"]["claudeCode"]["options"]["tools"],
+            json!(["ToolSearch"])
+        );
+        assert!(
+            params["_meta"]["claudeCode"]["options"].get("permissionMode").is_none(),
+            "client permissionMode must not survive"
+        );
+
+        // Non-strict mode: client meta stripped, no meta injected.
+        let mut params2 = serde_json::Map::new();
+        params2.insert("cwd".to_string(), json!("/w"));
+        params2.insert("_meta".to_string(), json!({ "a": 1 }));
+        sanitize_client_session_meta(&mut params2, true);
+        assert!(params2.get("_meta").is_none());
+        assert_eq!(params2["cwd"], json!("/w"));
     }
 }

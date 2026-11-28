@@ -97,6 +97,8 @@ enum CliBackend {
     Claude,
     #[value(name = "claude-adapter")]
     ClaudeAdapter,
+    #[value(name = "opencode")]
+    OpenCode,
     Custom,
 }
 
@@ -108,6 +110,7 @@ impl From<CliBackend> for BackendPreset {
             CliBackend::Gemini => BackendPreset::Gemini,
             CliBackend::Claude => BackendPreset::Claude,
             CliBackend::ClaudeAdapter => BackendPreset::ClaudeAdapter,
+            CliBackend::OpenCode => BackendPreset::OpenCode,
             CliBackend::Custom => BackendPreset::Custom,
         }
     }
@@ -121,6 +124,7 @@ impl CliBackend {
             CliBackend::Gemini => "gemini",
             CliBackend::Claude => "claude",
             CliBackend::ClaudeAdapter => "claude-adapter",
+            CliBackend::OpenCode => "opencode",
             CliBackend::Custom => "custom",
         }
     }
@@ -1868,6 +1872,9 @@ fn run_settings_command(action: Option<SettingsSubcommand>) -> anyhow::Result<()
                 "  advisor_model: {}",
                 format_advisor_model_setting(&settings)
             );
+            for line in mini_harness::settings::format_replay_settings(&settings) {
+                println!("  {line}");
+            }
             for line in mini_harness::settings::format_subagent_settings(&settings) {
                 println!("  {line}");
             }

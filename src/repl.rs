@@ -713,8 +713,7 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
         const COMMANDS: &[(&str, &str, bool)] = &[
             ("/help", "Show help", false),
             ("/backend", "Switch active backend", true),
-            ("/model", "List or switch model", true),
-            ("/reason", "Show or change reasoning/effort level", true),
+            ("/model", "List or switch model & reasoning", true),
             (
                 "/mode",
                 "Switch permission mode (auto-read|plan|ask|auto-all)",
@@ -812,37 +811,40 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
     if let Some(rest) = trimmed.strip_prefix("/model")
         && rest.starts_with(char::is_whitespace)
     {
-        push_grouped_model_suggestions(
-            &mut out,
-            &mut seen,
-            "/model ",
-            rest.trim_start(),
-            ctx,
-            true,
-        );
-        return out;
-    }
-
-    for cmd in ["/reasoning", "/effort", "/reason"] {
-        if let Some(rest) = trimmed.strip_prefix(cmd)
-            && rest.starts_with(char::is_whitespace)
+        let after = rest.trim_start();
+        // Second argument: reasoning level for `/model <model> <reasoning>`.
+        if let Some((model_tok, tail)) = split_first_token(after)
+            && !tail.is_empty()
         {
-            let query = rest.trim_start().to_ascii_lowercase();
+            let tail_query = tail.trim_start().to_ascii_lowercase();
+            // Resolve the first argument so second-arg suggestions match the *target*
+            // model/backend, not the currently active one.
+            let (target_preset, target_model) =
+                match resolve_model_target_by_name(model_tok, ctx.backend_preset, &ctx.models.available) {
+                    Ok((preset, id)) => (preset.unwrap_or(ctx.backend_preset), Some(id)),
+                    Err(_) => (ctx.backend_preset, ctx.models.current_model.clone()),
+                };
+            let same_backend = backends_equivalent(target_preset, ctx.backend_preset);
             let levels = reasoning_levels_for_session(
-                ctx.backend_preset,
-                ctx.models.current_model.as_deref(),
-                &ctx.models.available_reasoning,
-                ctx.models.has_config_options,
+                target_preset,
+                target_model.as_deref(),
+                if same_backend {
+                    &ctx.models.available_reasoning
+                } else {
+                    &[]
+                },
+                same_backend && ctx.models.has_config_options,
             );
             for lvl in levels {
-                if query.is_empty()
-                    || lvl.id.to_ascii_lowercase().contains(&query)
-                    || lvl.name.to_ascii_lowercase().contains(&query)
+                if tail_query.is_empty()
+                    || lvl.id.to_ascii_lowercase().contains(&tail_query)
+                    || lvl.name.to_ascii_lowercase().contains(&tail_query)
                 {
-                    let fill = format!("{cmd} {}", lvl.id);
+                    let fill = format!("/model {model_tok} {}", lvl.id);
                     if seen.insert(fill.clone()) {
-                        let is_active =
-                            ctx.models.current_reasoning.as_deref() == Some(lvl.id.as_str());
+                        let is_active = same_backend
+                            && target_model.as_deref() == ctx.models.current_model.as_deref()
+                            && ctx.models.current_reasoning.as_deref() == Some(lvl.id.as_str());
                         let base = if lvl.name != lvl.id && !lvl.name.is_empty() {
                             if let Some(d) = lvl.description.as_deref().filter(|s| !s.is_empty()) {
                                 format!("{} ({d})", lvl.name)
@@ -866,6 +868,15 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
             }
             return out;
         }
+        push_grouped_model_suggestions(
+            &mut out,
+            &mut seen,
+            "/model ",
+            rest.trim_start(),
+            ctx,
+            true,
+        );
+        return out;
     }
 
     if let Some(rest) = trimmed.strip_prefix("/mode")
@@ -1040,6 +1051,50 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
                 return out;
             }
 
+            if let Some(arg) = after_cmd.strip_prefix("replay")
+                && arg.starts_with(char::is_whitespace)
+            {
+                let query = arg.trim_start().to_ascii_lowercase();
+                for (key, desc) in [
+                    (
+                        "backend-switch-replay",
+                        "Replay old conversation after a backend switch (on|off)",
+                    ),
+                    ("resume-chars", "Char budget of resume replay context"),
+                    ("subagent-chars", "Char budget of subagent replay context"),
+                    (
+                        "budget-tokens",
+                        "Approx. token budget (overrides the char settings)",
+                    ),
+                ] {
+                    if query.is_empty() || key.starts_with(&query) || key.contains(&query) {
+                        let fill = format!("{cmd} replay {key}");
+                        if seen.insert(fill.clone()) {
+                            out.push(ReplSuggestion {
+                                fill,
+                                desc: desc.to_string(),
+                                takes_arg: true,
+                            });
+                        }
+                    }
+                }
+                let val_query = match split_first_token(arg.trim_start()) {
+                    Some((_, tail)) => tail.trim_start().to_ascii_lowercase(),
+                    None => String::new(),
+                };
+                if !val_query.is_empty() && "default".starts_with(val_query.as_str()) {
+                    let fill = format!("{cmd} replay {} default", arg.split_whitespace().next().unwrap_or(""));
+                    if seen.insert(fill.clone()) {
+                        out.push(ReplSuggestion {
+                            fill,
+                            desc: "Clear override (use default)".to_string(),
+                            takes_arg: false,
+                        });
+                    }
+                }
+                return out;
+            }
+
             let prefix = after_cmd.to_ascii_lowercase();
             for (sub, desc, takes_arg) in [
                 ("show", "Show current settings & file path", false),
@@ -1052,6 +1107,11 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
                 (
                     "advisor-model",
                     "Set advisor model (<backend/model|model|default>)",
+                    true,
+                ),
+                (
+                    "replay",
+                    "Replay budgets: <backend-switch-replay|resume-chars|subagent-chars|budget-tokens> <value>",
                     true,
                 ),
                 ("reset", "Reset all settings to defaults", false),
@@ -1412,40 +1472,34 @@ async fn read_interactive_line(
                                 KeyCode::Delete => {
                                     changed = editor.delete_char();
                                 }
-                                KeyCode::Esc => {
-                                    if popup_open {
-                                        editor.popup_dismissed = true;
-                                        editor.popup_touched = false;
-                                        changed = true;
-                                    }
+                                KeyCode::Esc if popup_open => {
+                                    editor.popup_dismissed = true;
+                                    editor.popup_touched = false;
+                                    changed = true;
                                 }
-                                KeyCode::Tab => {
-                                    if !suggestions.is_empty() {
-                                        if !popup_open {
-                                            editor.popup_dismissed = false;
-                                            editor.popup_selected = 0;
-                                        } else {
-                                            editor.popup_selected =
-                                                (editor.popup_selected + 1) % suggestions.len();
-                                        }
-                                        editor.popup_touched = true;
-                                        changed = true;
+                                KeyCode::Tab if !suggestions.is_empty() => {
+                                    if !popup_open {
+                                        editor.popup_dismissed = false;
+                                        editor.popup_selected = 0;
+                                    } else {
+                                        editor.popup_selected =
+                                            (editor.popup_selected + 1) % suggestions.len();
                                     }
+                                    editor.popup_touched = true;
+                                    changed = true;
                                 }
-                                KeyCode::BackTab => {
-                                    if !suggestions.is_empty() {
-                                        if !popup_open {
-                                            editor.popup_dismissed = false;
-                                            editor.popup_selected = suggestions.len() - 1;
-                                        } else {
-                                            editor.popup_selected = (editor.popup_selected
-                                                + suggestions.len()
-                                                - 1)
-                                                % suggestions.len();
-                                        }
-                                        editor.popup_touched = true;
-                                        changed = true;
+                                KeyCode::BackTab if !suggestions.is_empty() => {
+                                    if !popup_open {
+                                        editor.popup_dismissed = false;
+                                        editor.popup_selected = suggestions.len() - 1;
+                                    } else {
+                                        editor.popup_selected = (editor.popup_selected
+                                            + suggestions.len()
+                                            - 1)
+                                            % suggestions.len();
                                     }
+                                    editor.popup_touched = true;
+                                    changed = true;
                                 }
                                 KeyCode::Up => {
                                     if popup_open {
@@ -1943,7 +1997,7 @@ fn print_connecting_banner(
         guard.root().display()
     );
     println!(
-        "  {}commands:{} /help  /backend  /model  /reason  /session  /compact  /settings  /workers  !cmd  /exit",
+        "  {}commands:{} /help  /backend  /model  /session  /compact  /settings  /workers  !cmd  /exit",
         pal.dim(),
         pal.reset()
     );
@@ -2029,7 +2083,7 @@ async fn print_banner(
         guard.root().display()
     );
     println!(
-        "  {}commands:{} /help  /backend  /model  /reason  /mode  /session  /compact  /settings  /subagent  /workers  !cmd  /exit (or Ctrl+D)  {}│{}  Ctrl+C cancels turn",
+        "  {}commands:{} /help  /backend  /model  /mode  /session  /compact  /settings  /subagent  /workers  !cmd  /exit (or Ctrl+D)  {}│{}  Ctrl+C cancels turn",
         pal.dim(),
         pal.reset(),
         pal.dim(),
@@ -2227,7 +2281,12 @@ async fn handle_slash_command(
             .await;
         }
         "/reason" | "/reasoning" | "/effort" => {
-            handle_reason_command(session, rest, out_pal, err_pal).await;
+            println!(
+                "{}Hint: /reason was merged into /model — use `/model [model] [reasoning]` \
+                 (e.g. `/model sonnet high`) or pick model + reasoning together{}",
+                out_pal.yellow(),
+                out_pal.reset()
+            );
         }
         "/ls" => {
             let path = (!rest.is_empty()).then(|| rest.to_string());
@@ -2336,17 +2395,12 @@ fn print_help(pal: Palette) {
         pal.reset()
     );
     println!(
-        "  {}/model{}                               List grouped backends & models",
+        "  {}/model{}                               List grouped backends, models & reasoning",
         pal.cyan(),
         pal.reset()
     );
     println!(
-        "  {}/model <num|id|backend/model>{}        Switch model (and backend if needed) live",
-        pal.cyan(),
-        pal.reset()
-    );
-    println!(
-        "  {}/reason [level]{}                      Show or change reasoning/effort level",
+        "  {}/model <num|id|backend/model> [lvl]{}  Switch model (and backend if needed) + reasoning",
         pal.cyan(),
         pal.reset()
     );
@@ -2735,12 +2789,15 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
             "  advisor_model:     {}",
             format_advisor_model_setting(&settings)
         );
+        for line in crate::settings::format_replay_settings(&settings) {
+            println!("  {line}");
+        }
         for line in mini_harness_settings_subagent_lines(&settings) {
             println!("  {line}");
         }
         println!("  file:              {}", path.display());
         println!(
-            "{}Hint: /role <role> <backend> <model> [reasoning]  |  /settings subagent <key> <value>{}",
+            "{}Hint: /role <role> <backend> <model> [reasoning]  |  /settings subagent <key> <value>  |  /settings replay <key> <value>{}",
             out_pal.dim(),
             out_pal.reset()
         );
@@ -2843,12 +2900,17 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
         return;
     }
 
-    if subcmd.eq_ignore_ascii_case("role") || subcmd.eq_ignore_ascii_case("subagent") {
+    if subcmd.eq_ignore_ascii_case("role")
+        || subcmd.eq_ignore_ascii_case("subagent")
+        || subcmd.eq_ignore_ascii_case("replay")
+    {
         let mut settings = load_settings();
         let applied = if subcmd.eq_ignore_ascii_case("role") {
             crate::settings::apply_role_command(&mut settings, arg)
-        } else {
+        } else if subcmd.eq_ignore_ascii_case("subagent") {
             crate::settings::apply_subagent_setting(&mut settings, arg)
+        } else {
+            crate::settings::apply_replay_setting(&mut settings, arg)
         };
         match applied.and_then(|msg| save_settings(&settings).map(|p| (msg, p))) {
             Ok((msg, path)) => println!(
@@ -2881,7 +2943,7 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
     }
 
     println!(
-        "{}Usage: /settings [show | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | reset]{}",
+        "{}Usage: /settings [show | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
         out_pal.yellow(),
         out_pal.reset()
     );
@@ -3035,6 +3097,7 @@ async fn handle_backend_command(
                 backend_label,
                 target_preset,
                 model,
+                None,
                 out_pal,
                 err_pal,
             )
@@ -3056,14 +3119,28 @@ async fn handle_model_command(
     err_pal: Palette,
 ) {
     let current_preset = session.backend_preset();
-    let (current_model, live_models) = {
+    let (current_model, live_models, live_reasoning, has_config_options) = {
         let models_lock = session.models();
         let models = models_lock.read().await;
-        (models.current_model.clone(), models.available.clone())
+        (
+            models.current_model.clone(),
+            models.available.clone(),
+            models.available_reasoning.clone(),
+            models.has_config_options,
+        )
     };
     let groups = grouped_model_entries(current_preset, &live_models);
 
     if rest.is_empty() {
+        let (current_reasoning, available_reasoning, has_config_options) = {
+            let models_lock = session.models();
+            let models = models_lock.read().await;
+            (
+                models.current_reasoning.clone(),
+                models.available_reasoning.clone(),
+                models.has_config_options,
+            )
+        };
         let shown_current = current_model
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -3075,6 +3152,55 @@ async fn handle_model_command(
             backend_label,
             shown_current
         );
+        let shown_reasoning = current_reasoning
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none (default)");
+        println!(
+            "{}Current reasoning level:{} {}",
+            out_pal.bold(),
+            out_pal.reset(),
+            shown_reasoning
+        );
+        let levels = reasoning_levels_for_session(
+            current_preset,
+            current_model.as_deref(),
+            &available_reasoning,
+            has_config_options,
+        );
+        if levels.is_empty() {
+            println!(
+                "{}This model does not expose configurable reasoning levels.{}",
+                out_pal.dim(),
+                out_pal.reset()
+            );
+        } else {
+            if available_reasoning.is_empty() {
+                println!(
+                    "{}Available reasoning levels (backend catalog):{}",
+                    out_pal.bold(),
+                    out_pal.reset()
+                );
+            } else {
+                println!("{}Available reasoning levels:{}", out_pal.bold(), out_pal.reset());
+            }
+            for lvl in levels {
+                let is_active = current_reasoning.as_deref() == Some(lvl.id.as_str());
+                let marker = if is_active {
+                    format!(" {}*{}", out_pal.green(), out_pal.reset())
+                } else {
+                    String::new()
+                };
+                let detail = if lvl.name != lvl.id && !lvl.name.is_empty() {
+                    format!(" — {}", lvl.name)
+                } else if let Some(d) = lvl.description.as_deref().filter(|d| !d.is_empty()) {
+                    format!(" {}({d}){}", out_pal.dim(), out_pal.reset())
+                } else {
+                    String::new()
+                };
+                println!("  {}{}{}", lvl.id, detail, marker);
+            }
+        }
         let mut num = 1usize;
         for (preset, title, models) in &groups {
             let is_cur_backend = backends_equivalent(*preset, current_preset);
@@ -3108,15 +3234,27 @@ async fn handle_model_command(
             }
         }
         println!(
-            "{}Hint: /model <number|id|backend/model>  or  /backend <name>{}",
+            "{}Hint: /model <number|id|backend/model> [reasoning]  or  /backend <name>{}",
             out_pal.dim(),
             out_pal.reset()
         );
         return;
     }
 
+    // `/model <target> [reasoning]` — model and reasoning chosen together.
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() > 2 {
+        println!(
+            "{}Usage: /model <number|id|backend/model> [reasoning]{}",
+            out_pal.yellow(),
+            out_pal.reset()
+        );
+        return;
+    }
+    let (model_arg, reasoning_arg) = (tokens[0], tokens.get(1).copied());
+
     let resolved: Result<(Option<BackendPreset>, String), String> =
-        if let Ok(idx) = rest.parse::<usize>() {
+        if let Ok(idx) = model_arg.parse::<usize>() {
             let mut target = None;
             let mut cur = 1usize;
             'outer: for (preset, _, models) in &groups {
@@ -3132,8 +3270,37 @@ async fn handle_model_command(
             }
             target.ok_or_else(|| format!("invalid model number `{idx}` (1..={})", cur - 1))
         } else {
-            resolve_model_target_by_name(rest, current_preset, &live_models)
+            resolve_model_target_by_name(model_arg, current_preset, &live_models)
         };
+
+    let target_preset = match &resolved {
+        Ok((Some(preset), _)) => Some(*preset),
+        Ok((None, _)) => Some(current_preset),
+        Err(_) => None,
+    };
+    // Validate the reasoning argument only after the model resolved (an invalid model
+    // should surface its own error, not a misleading reasoning error), and check it
+    // against the live level list when we stay on the current backend.
+    if resolved.is_ok()
+        && let Some(reasoning) = reasoning_arg
+    {
+        let stays_on_current = matches!(&resolved, Ok((None, _)));
+        let (live_levels, live_has_cfg) = if stays_on_current {
+            (live_reasoning.clone(), has_config_options)
+        } else {
+            (Vec::new(), false)
+        };
+        if let Some(err) = validate_reasoning_level(
+            target_preset.unwrap_or(current_preset),
+            resolved.as_ref().ok().map(|(_, m)| m.as_str()),
+            reasoning,
+            &live_levels,
+            live_has_cfg,
+        ) {
+            eprintln!("{}✗ [model] {err}{}", err_pal.red(), err_pal.reset());
+            return;
+        }
+    }
 
     match resolved {
         Ok((Some(target_backend), model_id)) => {
@@ -3144,6 +3311,7 @@ async fn handle_model_command(
                 backend_label,
                 target_backend,
                 Some(model_id),
+                reasoning_arg,
                 out_pal,
                 err_pal,
             )
@@ -3151,9 +3319,82 @@ async fn handle_model_command(
         }
         Ok((None, model_id)) => {
             set_repl_model(session, &model_id, out_pal, err_pal).await;
+            if let Some(reasoning) = reasoning_arg {
+                apply_repl_reasoning(session, reasoning, out_pal, err_pal).await;
+            }
         }
         Err(err) => {
             eprintln!("{}✗ [model] {err}{}", err_pal.red(), err_pal.reset());
+        }
+    }
+}
+
+/// Validates an optional reasoning argument against the target backend's catalog levels.
+/// `live_available`/`live_has_config_options` carry the session's live level list when the
+/// target is the current backend (backend-advertised levels not in the static catalog are
+/// then accepted). Returns an error message, or `None` when the level is acceptable (or
+/// unknown to us, in which case the backend validates it).
+fn validate_reasoning_level(
+    target_preset: BackendPreset,
+    target_model: Option<&str>,
+    reasoning: &str,
+    live_available: &[ModelInfo],
+    live_has_config_options: bool,
+) -> Option<String> {
+    let levels = reasoning_levels_for_session(
+        target_preset,
+        target_model,
+        live_available,
+        live_has_config_options,
+    );
+    if levels.is_empty() {
+        return None; // backend will validate
+    }
+    let matched = levels
+        .iter()
+        .any(|l| l.id.eq_ignore_ascii_case(reasoning.trim()));
+    if matched {
+        None
+    } else {
+        Some(format!(
+            "unknown reasoning level `{}` for {} (available: {})",
+            reasoning.trim(),
+            target_model.unwrap_or("the target model"),
+            levels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
+}
+
+async fn apply_repl_reasoning(
+    session: &AcpSession,
+    reasoning: &str,
+    out_pal: Palette,
+    err_pal: Palette,
+) {
+    match session.set_reasoning(reasoning).await {
+        Ok(resolved) => {
+            let shown = if resolved.is_empty() {
+                reasoning.to_string()
+            } else {
+                resolved
+            };
+            println!(
+                "{}[reasoning] set to {}{}",
+                out_pal.green(),
+                shown,
+                out_pal.reset()
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "{}✗ [reasoning] failed: {err:#}{}",
+                err_pal.red(),
+                err_pal.reset()
+            );
         }
     }
 }
@@ -3195,120 +3436,6 @@ async fn set_repl_model(session: &AcpSession, target_id: &str, out_pal: Palette,
     }
 }
 
-async fn handle_reason_command(
-    session: &AcpSession,
-    rest: &str,
-    out_pal: Palette,
-    err_pal: Palette,
-) {
-    if rest.is_empty() {
-        let (current_model, current_reasoning, available_reasoning, has_config_options) = {
-            let models_lock = session.models();
-            let models = models_lock.read().await;
-            (
-                models.current_model.clone(),
-                models.current_reasoning.clone(),
-                models.available_reasoning.clone(),
-                models.has_config_options,
-            )
-        };
-        let shown_current = current_reasoning
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("none (default)");
-        let levels = reasoning_levels_for_session(
-            session.backend_preset(),
-            current_model.as_deref(),
-            &available_reasoning,
-            has_config_options,
-        );
-        println!(
-            "{}Current reasoning level:{} {}",
-            out_pal.bold(),
-            out_pal.reset(),
-            shown_current
-        );
-        if levels.is_empty() {
-            println!(
-                "{}This model does not expose configurable reasoning levels.{}",
-                out_pal.dim(),
-                out_pal.reset()
-            );
-        } else {
-            if available_reasoning.is_empty() {
-                println!(
-                    "{}Available levels (backend catalog):{}",
-                    out_pal.bold(),
-                    out_pal.reset()
-                );
-            } else {
-                println!("{}Available levels:{}", out_pal.bold(), out_pal.reset());
-            }
-            for lvl in levels {
-                let is_active = current_reasoning.as_deref() == Some(lvl.id.as_str());
-                let marker = if is_active {
-                    format!(" {}*{}", out_pal.green(), out_pal.reset())
-                } else {
-                    String::new()
-                };
-                let detail = if lvl.name != lvl.id && !lvl.name.is_empty() {
-                    format!(" — {}", lvl.name)
-                } else if let Some(d) = lvl.description.as_deref().filter(|d| !d.is_empty()) {
-                    format!(" {}({d}){}", out_pal.dim(), out_pal.reset())
-                } else {
-                    String::new()
-                };
-                println!("  {}{}{}", lvl.id, detail, marker);
-            }
-        }
-        println!(
-            "{}Hint: /reason <level>  (aliases: /reasoning, /effort){}",
-            out_pal.dim(),
-            out_pal.reset()
-        );
-        return;
-    }
-
-    let cur_reasoning = {
-        let models_lock = session.models();
-        let guard = models_lock.read().await;
-        guard.current_reasoning.clone()
-    };
-    let reasoning_changed = setting_value_changed(cur_reasoning.as_deref(), rest);
-    let has_turns = session.has_prior_turns();
-    match session.set_reasoning(rest).await {
-        Ok(resolved) => {
-            let shown = if resolved.is_empty() {
-                rest.to_string()
-            } else {
-                resolved
-            };
-            println!(
-                "{}[reasoning] set to {}{}",
-                out_pal.green(),
-                shown,
-                out_pal.reset()
-            );
-            if let Some(notice) = cache_change_notice(has_turns, false, reasoning_changed) {
-                println!(
-                    "{}{}{}{}",
-                    out_pal.dim(),
-                    out_pal.yellow(),
-                    notice,
-                    out_pal.reset()
-                );
-            }
-        }
-        Err(err) => {
-            eprintln!(
-                "{}✗ [reasoning] failed: {err:#}{}",
-                err_pal.red(),
-                err_pal.reset()
-            );
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn switch_repl_backend(
     session: &mut AcpSession,
@@ -3317,6 +3444,7 @@ async fn switch_repl_backend(
     backend_label: &mut String,
     target_backend: BackendPreset,
     model: Option<String>,
+    reasoning: Option<&str>,
     out_pal: Palette,
     err_pal: Palette,
 ) {
@@ -3332,6 +3460,9 @@ async fn switch_repl_backend(
         .map(|b| b.id().to_string())
         .unwrap_or_else(|| target_backend.to_string());
     let perm = *session.permission_mode().read().await;
+    // D1: optionally replay the old session's history into the new session so the
+    // conversation context survives the backend switch.
+    let replay_context = crate::session::backend_switch_replay_context(session);
     let model_note = model
         .as_deref()
         .map(|m| format!(" (model: {m})"))
@@ -3342,13 +3473,30 @@ async fn switch_repl_backend(
         out_pal.reset()
     );
     match switcher
-        .connect_backend(guard, target_backend, model, perm)
+        .connect_backend_with_reasoning(
+            guard,
+            target_backend,
+            model,
+            reasoning.map(str::to_string),
+            perm,
+        )
         .await
     {
         Ok(new_session) => {
             let mut old = std::mem::replace(session, new_session);
             old.shutdown().await;
             *backend_label = new_label;
+            if let Some(ctx) = replay_context {
+                let _ = session.set_pending_replay_context(ctx).await;
+                let _ = session.record_system_note(REPLAYED_AFTER_SWITCH_NOTE).await;
+                println!(
+                    "{}{}{}{}",
+                    out_pal.dim(),
+                    out_pal.yellow(),
+                    REPLAYED_AFTER_SWITCH_HINT,
+                    out_pal.reset()
+                );
+            }
             let active_model = current_model_label(session).await;
             println!(
                 "{}✓ [backend] switched to {} (model: {}){}",
@@ -3367,6 +3515,11 @@ async fn switch_repl_backend(
         }
     }
 }
+
+const REPLAYED_AFTER_SWITCH_NOTE: &str =
+    "[Conversation context replayed after backend switch]";
+const REPLAYED_AFTER_SWITCH_HINT: &str =
+    "Note: previous conversation replayed as context (disable: /settings replay backend-switch-replay off)";
 
 fn handle_read_command(guard: &WorkspaceGuard, rest: &str, out_pal: Palette, err_pal: Palette) {
     let args: Vec<&str> = rest.split_whitespace().collect();
@@ -4035,11 +4188,9 @@ async fn handle_permission_prompt(
                         println!();
                         return PermissionOutcome::Eof;
                     }
-                    KeyCode::Backspace => {
-                        if choice_buf.pop().is_some() {
-                            print!("\x08 \x08");
-                            let _ = io::stdout().flush();
-                        }
+                    KeyCode::Backspace if choice_buf.pop().is_some() => {
+                        print!("\x08 \x08");
+                        let _ = io::stdout().flush();
                     }
                     KeyCode::Enter => {
                         if let Some(decision) = parse_permission_choice(&choice_buf, &options) {
@@ -4506,13 +4657,39 @@ mod tests {
                 .any(|s| s.fill == "/model agy/gemini-4-neon")
         );
 
-        // /reason
-        let reason_sugs = compute_repl_suggestions("/reason ", &ctx);
-        let high = reason_sugs
-            .iter()
-            .find(|s| s.fill == "/reason high")
-            .unwrap();
-        assert!(high.desc.contains('*'));
+        // /model with a second argument: reasoning levels for the current model
+        let flash_models = SessionModels {
+            current_model: Some("gemini-3.8-flash".to_string()),
+            current_reasoning: Some("medium".to_string()),
+            ..Default::default()
+        };
+        let flash_ctx = ReplSuggestionCtx {
+            backend_preset: BackendPreset::Agy,
+            backend_label: "agy",
+            models: &flash_models,
+            settings: &default_settings,
+            active_session_id: "sess-flash",
+            recent_sessions: &[],
+        };
+        let model_reason: Vec<String> =
+            compute_repl_suggestions("/model gemini-3.8-flash ", &flash_ctx)
+                .into_iter()
+                .map(|s| s.fill)
+                .collect();
+        assert_eq!(
+            model_reason,
+            vec![
+                "/model gemini-3.8-flash low",
+                "/model gemini-3.8-flash medium",
+                "/model gemini-3.8-flash high",
+            ]
+        );
+        let model_reason_q: Vec<String> =
+            compute_repl_suggestions("/model gemini-3.8-flash h", &flash_ctx)
+                .into_iter()
+                .map(|s| s.fill)
+                .collect();
+        assert_eq!(model_reason_q, vec!["/model gemini-3.8-flash high"]);
 
         // /mode
         let modes: Vec<String> = compute_repl_suggestions("/mode a", &ctx)
@@ -4552,8 +4729,32 @@ mod tests {
                 "/settings compact-model",
                 "/settings compact-reasoning",
                 "/settings advisor-model",
+                "/settings replay",
                 "/settings reset",
             ]
+        );
+        let replay_keys: Vec<String> =
+            compute_repl_suggestions("/settings replay ", &ctx)
+                .into_iter()
+                .map(|s| s.fill)
+                .collect();
+        assert_eq!(
+            replay_keys,
+            vec![
+                "/settings replay backend-switch-replay",
+                "/settings replay resume-chars",
+                "/settings replay subagent-chars",
+                "/settings replay budget-tokens",
+            ]
+        );
+        let replay_default: Vec<String> =
+            compute_repl_suggestions("/settings replay resume-chars def", &ctx)
+                .into_iter()
+                .map(|s| s.fill)
+                .collect();
+        assert_eq!(
+            replay_default,
+            vec!["/settings replay resume-chars default"]
         );
         let cm_sugs = compute_repl_suggestions("/settings compact-model ", &ctx);
         assert!(
@@ -4606,27 +4807,6 @@ mod tests {
 
         // Backend/model-specific reasoning suggestions: agy gemini-3.8-flash omits xhigh/max,
         // while compact-reasoning follows compact_backend/compact_model override when configured.
-        let flash_models = SessionModels {
-            current_model: Some("gemini-3.8-flash".to_string()),
-            current_reasoning: Some("medium".to_string()),
-            ..Default::default()
-        };
-        let flash_ctx = ReplSuggestionCtx {
-            backend_preset: BackendPreset::Agy,
-            backend_label: "agy",
-            models: &flash_models,
-            settings: &default_settings,
-            active_session_id: "sess-flash",
-            recent_sessions: &[],
-        };
-        let flash_reason: Vec<String> = compute_repl_suggestions("/reason ", &flash_ctx)
-            .into_iter()
-            .map(|s| s.fill)
-            .collect();
-        assert_eq!(
-            flash_reason,
-            vec!["/reason low", "/reason medium", "/reason high"]
-        );
         let flash_cr: Vec<String> =
             compute_repl_suggestions("/settings compact-reasoning ", &flash_ctx)
                 .into_iter()

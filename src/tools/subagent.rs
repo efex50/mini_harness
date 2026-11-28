@@ -28,7 +28,6 @@ const ADVISOR_PROMPT_PREFIX: &str = "[Advisor enabled] You may call `subagent(ac
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MIN_TIMEOUT_MS: u64 = 1_000;
-const REPLAY_MAX_CHARS: usize = 12_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct RemoteSubagentTarget {
@@ -227,6 +226,7 @@ fn default_advisor_model_for(backend: Option<&str>) -> Option<String> {
     match parse_backend_name(raw).ok()? {
         BackendPreset::Claude | BackendPreset::ClaudeAdapter => Some("opus".to_string()),
         BackendPreset::Agy | BackendPreset::Gemini => Some("gemini-4-neon".to_string()),
+        BackendPreset::OpenCode => None,
         BackendPreset::Custom => None,
     }
 }
@@ -1061,7 +1061,8 @@ async fn execute_prepared_run(
         && session.resumed_mode() != Some("native session/load")
         && let Some(turns) = &prepared.prior_turns
     {
-        let replay = format_subagent_replay(turns, REPLAY_MAX_CHARS);
+        let replay =
+            format_subagent_replay(turns, crate::settings::load_settings().replay_subagent_chars());
         if replay.is_empty() {
             prepared.prompt.clone()
         } else {

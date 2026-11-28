@@ -926,14 +926,28 @@ impl AcpSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = modes.current.clone();
         }
-        match self
+        let attempt = self
             .rpc
             .request(
                 "session/set_mode",
                 types::set_mode_params(&self.session_id, &target),
             )
-            .await
-        {
+            .await;
+        let result = match attempt {
+            Ok(v) => Ok(v),
+            // OpenCode exposes session modes as a `configOptions` entry (id `mode`),
+            // so `session/set_mode` may not exist; set it via the config option instead.
+            Err(err) if is_method_not_found_error(&err) => {
+                self.rpc
+                    .request(
+                        "session/set_config_option",
+                        types::set_config_option_params(&self.session_id, "mode", &target),
+                    )
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        match result {
             Ok(_) => {
                 self.modes.lock().unwrap_or_else(|e| e.into_inner()).current = Some(target.clone());
                 let _ = self.events.send(HarnessEvent::Status(format!(
@@ -1239,7 +1253,9 @@ async fn open_or_resume_session(
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("session/new response missing sessionId"))?
             .to_string();
-        let replay = HistoryStore::format_replay_context(&restored_entries, 12_000);
+        // D2: budget configurable via settings (replay_budget_tokens / replay_resume_chars).
+        let replay_budget = crate::settings::load_settings().replay_resume_chars();
+        let replay = HistoryStore::format_replay_context(&restored_entries, replay_budget);
         return Ok(OpenedSession {
             session_id,
             sess_res,

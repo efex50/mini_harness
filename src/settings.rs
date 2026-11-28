@@ -56,6 +56,22 @@ pub struct HarnessSettings {
     /// Upper bound for subagent `timeout_ms` (default 3_600_000).
     #[serde(default)]
     pub subagent_max_timeout_ms: Option<u64>,
+    /// Replay the previous session's history into the fresh session after a backend
+    /// switch (`/backend`, `/model <backend>/...`, Ctrl+P) — default on.
+    #[serde(default)]
+    pub backend_switch_replay: Option<bool>,
+    /// Char budget of the JSONL replay context used when resuming a session without
+    /// native `session/load` (default [`DEFAULT_REPLAY_RESUME_CHARS`]).
+    #[serde(default)]
+    pub replay_resume_chars: Option<usize>,
+    /// Char budget of the replay context prepended when a subagent continues a prior
+    /// session (default [`DEFAULT_REPLAY_SUBAGENT_CHARS`]).
+    #[serde(default)]
+    pub replay_subagent_chars: Option<usize>,
+    /// Approximate token budget for replay contexts; when set (and > 0) it overrides the
+    /// `replay_*_chars` options using chars ≈ tokens * 4.
+    #[serde(default)]
+    pub replay_budget_tokens: Option<usize>,
 }
 
 /// Model + reasoning level a role resolves to on one backend.
@@ -72,6 +88,14 @@ pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "custom"];
 pub const ROLE_BACKENDS: &[&str] = &["agy", "claude"];
 pub const DEFAULT_SUBAGENT_SESSION_TTL_SECS: u64 = 300;
 pub const DEFAULT_SUBAGENT_MAX_TIMEOUT_MS: u64 = 3_600_000;
+/// Default char budget of the replay context used when resuming a session without
+/// native `session/load` (D2).
+pub const DEFAULT_REPLAY_RESUME_CHARS: usize = 12_000;
+/// Default char budget of the replay context prepended when a subagent continues a
+/// prior session (D2).
+pub const DEFAULT_REPLAY_SUBAGENT_CHARS: usize = 12_000;
+/// Rough chars-per-token factor used when `replay_budget_tokens` is set (D2).
+pub const REPLAY_CHARS_PER_TOKEN: usize = 4;
 
 /// Built-in role defaults. `backend` must be `agy` or `claude`.
 pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
@@ -116,6 +140,32 @@ impl HarnessSettings {
     pub fn max_timeout_ms(&self) -> u64 {
         self.subagent_max_timeout_ms
             .unwrap_or(DEFAULT_SUBAGENT_MAX_TIMEOUT_MS)
+    }
+
+    /// Whether a backend switch should replay the old session's history into the new
+    /// session (D1, default on).
+    pub fn backend_switch_replay_enabled(&self) -> bool {
+        self.backend_switch_replay.unwrap_or(true)
+    }
+
+    /// Effective char budget of the resume replay context (D2).
+    pub fn replay_resume_chars(&self) -> usize {
+        self.replay_chars(self.replay_resume_chars, DEFAULT_REPLAY_RESUME_CHARS)
+    }
+
+    /// Effective char budget of the subagent replay context (D2).
+    pub fn replay_subagent_chars(&self) -> usize {
+        self.replay_chars(self.replay_subagent_chars, DEFAULT_REPLAY_SUBAGENT_CHARS)
+    }
+
+    fn replay_chars(&self, direct: Option<usize>, default_chars: usize) -> usize {
+        if let Some(tokens) = self.replay_budget_tokens.filter(|t| *t > 0) {
+            return tokens.saturating_mul(REPLAY_CHARS_PER_TOKEN);
+        }
+        match direct {
+            Some(c) if c > 0 => c,
+            _ => default_chars,
+        }
     }
 }
 
@@ -286,6 +336,83 @@ pub fn format_subagent_settings(settings: &HarnessSettings) -> Vec<String> {
         lines.push(format!("role {l}"));
     }
     lines
+}
+
+/// Summary lines of replay-related settings (D1/D2) for `/settings` displays.
+pub fn format_replay_settings(settings: &HarnessSettings) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "backend_switch_replay = {}",
+            settings.backend_switch_replay_enabled()
+        ),
+        format!(
+            "replay_resume_chars = {} (default {})",
+            settings.replay_resume_chars(),
+            DEFAULT_REPLAY_RESUME_CHARS
+        ),
+        format!(
+            "replay_subagent_chars = {} (default {})",
+            settings.replay_subagent_chars(),
+            DEFAULT_REPLAY_SUBAGENT_CHARS
+        ),
+    ];
+    match settings.replay_budget_tokens {
+        Some(t) if t > 0 => lines.push(format!(
+            "replay_budget_tokens = {t} (token budget, overrides the char settings)"
+        )),
+        _ => lines.push("replay_budget_tokens = <unset> (char budgets apply)".to_string()),
+    }
+    lines
+}
+
+/// Applies `/settings replay <key> <value>`; keys: backend-switch-replay, resume-chars,
+/// subagent-chars, budget-tokens. `default`/`reset`/`clear` clears the override.
+pub fn apply_replay_setting(settings: &mut HarnessSettings, args: &str) -> Result<String> {
+    const USAGE: &str = "Usage: replay <backend-switch-replay on|off|default | resume-chars <n> | subagent-chars <n> | budget-tokens <n>>";
+    let mut it = args.split_whitespace();
+    let (Some(key), Some(val)) = (it.next(), it.next()) else {
+        anyhow::bail!(USAGE);
+    };
+    let is_default = matches!(
+        val.to_ascii_lowercase().as_str(),
+        "default" | "reset" | "clear" | "none"
+    );
+    let key_norm = key.to_ascii_lowercase();
+    match key_norm.as_str() {
+        "backend-switch-replay" => {
+            settings.backend_switch_replay = if is_default {
+                None
+            } else {
+                Some(parse_toggle(val)?)
+            };
+        }
+        "resume-chars" => {
+            settings.replay_resume_chars = if is_default {
+                None
+            } else {
+                Some(val.parse().context("resume-chars expects a char count")?)
+            };
+        }
+        "subagent-chars" => {
+            settings.replay_subagent_chars = if is_default {
+                None
+            } else {
+                Some(
+                    val.parse()
+                        .context("subagent-chars expects a char count")?,
+                )
+            };
+        }
+        "budget-tokens" => {
+            settings.replay_budget_tokens = if is_default {
+                None
+            } else {
+                Some(val.parse().context("budget-tokens expects a token count")?)
+            };
+        }
+        _ => anyhow::bail!(USAGE),
+    }
+    Ok(format!("replay {key} = {val}"))
 }
 
 /// Per-process scratch directory that unit tests use in place of the user's real
@@ -1022,5 +1149,104 @@ mod tests {
         assert_eq!(legacy.compact_backend.as_deref(), Some("claude"));
         assert_eq!(legacy.compact_model.as_deref(), Some("haiku"));
         assert_eq!(legacy.compact_timeout_secs, None);
+    }
+
+    #[test]
+    fn replay_settings_defaults_and_token_budget() {
+        let s = HarnessSettings::default();
+        assert!(s.backend_switch_replay_enabled());
+        assert_eq!(s.replay_resume_chars(), DEFAULT_REPLAY_RESUME_CHARS);
+        assert_eq!(s.replay_subagent_chars(), DEFAULT_REPLAY_SUBAGENT_CHARS);
+
+        // Token budget overrides both char budgets (chars ≈ tokens * 4).
+        let tokens = HarnessSettings {
+            replay_budget_tokens: Some(3_000),
+            ..Default::default()
+        };
+        assert_eq!(tokens.replay_resume_chars(), 12_000);
+        assert_eq!(tokens.replay_subagent_chars(), 12_000);
+
+        let tokens_small = HarnessSettings {
+            replay_budget_tokens: Some(1_024),
+            ..Default::default()
+        };
+        assert_eq!(tokens_small.replay_resume_chars(), 4_096);
+        assert_eq!(tokens_small.replay_subagent_chars(), 4_096);
+
+        // Char overrides apply when no token budget is set.
+        let chars = HarnessSettings {
+            replay_resume_chars: Some(2_000),
+            replay_subagent_chars: Some(3_000),
+            ..Default::default()
+        };
+        assert_eq!(chars.replay_resume_chars(), 2_000);
+        assert_eq!(chars.replay_subagent_chars(), 3_000);
+        let chars_and_tokens = HarnessSettings {
+            replay_resume_chars: Some(3_000),
+            replay_budget_tokens: Some(500),
+            ..Default::default()
+        };
+        // Token budget (500 * 4 = 2_000) wins over the distinct char override (3_000),
+        // so this assertion cannot pass by coincidence.
+        assert_eq!(chars_and_tokens.replay_resume_chars(), 2_000);
+    }
+
+    #[test]
+    fn apply_replay_setting_keys_and_defaults() {
+        let mut s = HarnessSettings::default();
+        apply_replay_setting(&mut s, "backend-switch-replay off").unwrap();
+        assert!(!s.backend_switch_replay_enabled());
+        apply_replay_setting(&mut s, "resume-chars 2048").unwrap();
+        apply_replay_setting(&mut s, "subagent-chars 4096").unwrap();
+        apply_replay_setting(&mut s, "budget-tokens 1500").unwrap();
+        assert_eq!(s.replay_resume_chars(), 6_000);
+        assert_eq!(s.replay_subagent_chars(), 6_000);
+        assert!(apply_replay_setting(&mut s, "budget-tokens default").is_ok());
+        assert_eq!(s.replay_resume_chars(), 2_048);
+        assert_eq!(s.replay_subagent_chars(), 4_096);
+        assert!(apply_replay_setting(&mut s, "backend-switch-replay default").is_ok());
+        assert!(s.backend_switch_replay_enabled());
+        assert!(apply_replay_setting(&mut s, "resume-chars abc").is_err());
+        assert!(apply_replay_setting(&mut s, "bogus 1").is_err());
+        assert!(apply_replay_setting(&mut s, "resume-chars").is_err());
+
+        let mut s2 = HarnessSettings::default();
+        apply_replay_setting(&mut s2, "backend-switch-replay off").unwrap();
+        apply_replay_setting(&mut s2, "budget-tokens 800").unwrap();
+        apply_replay_setting(&mut s2, "resume-chars default").unwrap();
+        assert!(!s2.backend_switch_replay_enabled());
+        assert_eq!(s2.replay_subagent_chars(), 3_200);
+        let lines = format_replay_settings(&s2);
+        assert!(lines.iter().any(|l| l.contains("backend_switch_replay = false")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("replay_budget_tokens = 800"))
+        );
+    }
+
+    #[test]
+    fn replay_settings_serde_roundtrip_and_backward_compat() {
+        let full: HarnessSettings = serde_json::from_str(
+            r#"{"backend_switch_replay": false, "replay_resume_chars": 4096,
+                "replay_subagent_chars": 8192, "replay_budget_tokens": 1000}"#,
+        )
+        .unwrap();
+        assert!(!full.backend_switch_replay_enabled());
+        // The token budget (1000 tokens ≈ 4000 chars) overrides the char fields.
+        assert_eq!(full.replay_resume_chars(), 4_000);
+        assert_eq!(full.replay_subagent_chars(), 4_000);
+        assert_eq!(full.replay_budget_tokens, Some(1_000));
+
+        let legacy: HarnessSettings =
+            serde_json::from_str(r#"{"compact_model": "haiku"}"#).unwrap();
+        assert_eq!(legacy.replay_resume_chars(), DEFAULT_REPLAY_RESUME_CHARS);
+        assert_eq!(legacy.replay_subagent_chars(), DEFAULT_REPLAY_SUBAGENT_CHARS);
+        assert!(legacy.backend_switch_replay_enabled());
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("replay_settings.json");
+        save_settings_to(&path, &full).unwrap();
+        assert_eq!(load_settings_from(&path), full);
     }
 }
