@@ -16,7 +16,7 @@ pub const ROLE_CUSTOM: &str = "custom";
 pub struct RoleSelection {
     /// `coder` | `designer` | `fast` | `custom`.
     pub role: String,
-    /// Backend name to launch (`agy` / `claude` for non-custom roles; the raw request for custom).
+    /// Backend name to launch (`agy` / `claude` / `opencode` for non-custom roles; the raw request for custom).
     pub backend: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
@@ -32,10 +32,26 @@ fn primary_backend_id(raw: &str) -> anyhow::Result<&'static str> {
     match parse_backend_name(raw)? {
         BackendPreset::Agy | BackendPreset::Gemini => Ok("agy"),
         BackendPreset::Claude | BackendPreset::ClaudeAdapter => Ok("claude"),
+        BackendPreset::OpenCode => Ok("opencode"),
         BackendPreset::Custom => bail!(
-            "role-based subagents need backend 'agy' or 'claude' (use role=custom with cmd for custom commands)"
+            "role-based subagents need backend 'agy', 'claude' or 'opencode' (use role=custom with cmd for custom commands)"
         ),
     }
+}
+
+/// Built-in role defaults for `opencode` (the settings role table only keys `agy`/`claude`;
+/// explicit `/role`-style settings overrides are not available for opencode yet).
+fn opencode_role_default(role: &str) -> Option<crate::settings::RoleModel> {
+    let (model, reasoning) = match role {
+        "coder" => ("opencode/big-pickle", "high"),
+        "designer" => ("opencode/nemotron-3.5-super-vl-free", "high"),
+        "fast" => ("opencode/deepseek-v4.1-flash-free", "medium"),
+        _ => return None,
+    };
+    Some(crate::settings::RoleModel {
+        model: model.to_string(),
+        reasoning: Some(reasoning.to_string()),
+    })
 }
 
 /// True when the primary backend's launch command is available on this machine.
@@ -159,6 +175,11 @@ pub fn resolve_role(
 
     let defaults = settings
         .role_model(&role_name, final_backend)
+        .or_else(|| {
+            (final_backend == "opencode")
+                .then(|| opencode_role_default(&role_name))
+                .flatten()
+        })
         .ok_or_else(|| {
             anyhow!("no model configured for role `{role_name}` on `{final_backend}`")
         })?;
@@ -308,6 +329,42 @@ mod tests {
         );
         crate::settings::apply_role_command(&mut settings, "coder claude default").unwrap();
         assert_eq!(settings, HarnessSettings::default());
+    }
+
+    #[test]
+    fn opencode_role_defaults_and_lookup() {
+        let s = res(Some("coder"), Some("opencode"), None, &all).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("opencode"));
+        assert_eq!(s.model.as_deref(), Some("opencode/big-pickle"));
+        assert_eq!(s.reasoning.as_deref(), Some("high"));
+
+        let s = res(Some("designer/opencode"), None, None, &all).unwrap();
+        assert_eq!(s.role, "designer");
+        assert_eq!(s.backend.as_deref(), Some("opencode"));
+        assert_eq!(
+            s.model.as_deref(),
+            Some("opencode/nemotron-3.5-super-vl-free")
+        );
+
+        let s = res(Some("fast"), Some("gemini"), None, &all).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("agy"));
+        let s = res(Some("fast"), Some("opencode"), None, &all).unwrap();
+        assert_eq!(s.model.as_deref(), Some("opencode/deepseek-v4.1-flash-free"));
+        assert_eq!(s.reasoning.as_deref(), Some("medium"));
+
+        // explicit model/reasoning still win over opencode defaults
+        let s = resolve_role(
+            Some("coder"),
+            Some("opencode"),
+            Some("opencode/beam-free"),
+            Some("low"),
+            false,
+            &HarnessSettings::default(),
+            &all,
+        )
+        .unwrap();
+        assert_eq!(s.model.as_deref(), Some("opencode/beam-free"));
+        assert_eq!(s.reasoning.as_deref(), Some("low"));
     }
 
     #[test]

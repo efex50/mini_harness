@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod gemini;
+pub mod opencode;
 
 use std::collections::HashSet;
 
@@ -41,6 +42,7 @@ pub fn all_backends() -> Vec<&'static dyn BackendProvider> {
         &gemini::GEMINI_BACKEND,
         &claude::CLAUDE_BACKEND,
         &claude::CLAUDE_ADAPTER_BACKEND,
+        &opencode::OPENCODE_BACKEND,
     ]
 }
 
@@ -54,6 +56,7 @@ pub fn provider_for(preset: BackendPreset) -> Option<&'static dyn BackendProvide
         BackendPreset::Gemini => Some(&gemini::GEMINI_BACKEND),
         BackendPreset::Claude => Some(&claude::CLAUDE_BACKEND),
         BackendPreset::ClaudeAdapter => Some(&claude::CLAUDE_ADAPTER_BACKEND),
+        BackendPreset::OpenCode => Some(&opencode::OPENCODE_BACKEND),
         BackendPreset::Custom => None,
     }
 }
@@ -129,7 +132,7 @@ mod tests {
 
     #[test]
     fn registry_lookup_and_picker_backends() {
-        assert_eq!(all_backends().len(), 4);
+        assert_eq!(all_backends().len(), 5);
 
         let picker_ids: Vec<&str> = picker_backends().iter().map(|b| b.id()).collect();
         assert_eq!(picker_ids, vec!["agy", "claude"]);
@@ -151,11 +154,27 @@ mod tests {
             find_backend("claude-agent-acp").unwrap().preset(),
             BackendPreset::ClaudeAdapter
         );
+        assert_eq!(
+            find_backend("opencode").unwrap().preset(),
+            BackendPreset::OpenCode
+        );
+        assert_eq!(
+            find_backend("OpenCode-ACP").unwrap().preset(),
+            BackendPreset::OpenCode
+        );
+        assert_eq!(
+            find_backend("opencode").unwrap().id(),
+            "opencode"
+        );
         assert!(find_backend("custom").is_none());
         assert!(find_backend("unknown").is_none());
 
         assert!(provider_for(BackendPreset::Custom).is_none());
         assert_eq!(provider_for(BackendPreset::Gemini).unwrap().id(), "gemini");
+        assert_eq!(
+            provider_for(BackendPreset::OpenCode).unwrap().id(),
+            "opencode"
+        );
     }
 
     #[test]
@@ -185,6 +204,15 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(claude_ids, adapter_ids);
+
+        let opencode_ids: Vec<String> = catalog_models_for(BackendPreset::OpenCode)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(opencode_ids.contains(&"opencode/big-pickle".to_string()));
+        assert!(opencode_ids
+            .iter()
+            .all(|id| id.starts_with("opencode/")));
 
         assert!(catalog_models_for(BackendPreset::Custom).is_empty());
     }
@@ -247,6 +275,10 @@ mod tests {
             vec!["default", "low", "medium", "high", "max"]
         );
         assert!(level_ids(BackendPreset::Claude, Some("claude-haiku-4-5-20251001")).is_empty());
+        assert_eq!(
+            level_ids(BackendPreset::OpenCode, Some("opencode/big-pickle")),
+            vec!["default", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
         assert!(level_ids(BackendPreset::Custom, Some("anything")).is_empty());
 
         let agy_defaults: Vec<String> = default_reasoning_levels_for(BackendPreset::Agy)
@@ -255,5 +287,15 @@ mod tests {
             .collect();
         assert_eq!(agy_defaults, vec!["low", "medium", "high"]);
         assert!(default_reasoning_levels_for(BackendPreset::Custom).is_empty());
+
+        let opencode_defaults: Vec<String> =
+            default_reasoning_levels_for(BackendPreset::OpenCode)
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+        assert_eq!(
+            opencode_defaults,
+            vec!["default", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
     }
 }

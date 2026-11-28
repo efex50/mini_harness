@@ -14,6 +14,7 @@ pub enum BackendPreset {
     Gemini,
     Claude,
     ClaudeAdapter,
+    OpenCode,
     Custom,
 }
 
@@ -24,6 +25,7 @@ impl fmt::Display for BackendPreset {
             Self::Gemini => "gemini",
             Self::Claude => "claude",
             Self::ClaudeAdapter => "claude-adapter",
+            Self::OpenCode => "opencode",
             Self::Custom => "custom",
         };
         f.write_str(s)
@@ -40,7 +42,7 @@ pub fn parse_backend_name(s: &str) -> anyhow::Result<BackendPreset> {
     }
     let other = trimmed.to_ascii_lowercase();
     bail!(
-        "unknown backend `{other}` (expected one of: agy, gemini, claude, claude-adapter, custom)"
+        "unknown backend `{other}` (expected one of: agy, gemini, claude, claude-adapter, opencode, custom)"
     )
 }
 
@@ -152,6 +154,7 @@ fn resolve_backend_command_with_env(
     gemini_acp_cmd: Option<&str>,
     claude_acp_cmd: Option<&str>,
     path_env: Option<&OsStr>,
+    opencode_acp_cmd: Option<&str>,
 ) -> anyhow::Result<(String, Vec<String>)> {
     use crate::backends::BackendProvider;
 
@@ -172,6 +175,14 @@ fn resolve_backend_command_with_env(
         }
         BackendPreset::ClaudeAdapter => {
             crate::backends::claude::resolve_claude_adapter_command_with_path(path_env, None)
+        }
+        BackendPreset::OpenCode => {
+            crate::backends::opencode::resolve_opencode_command_with_parts(
+                opencode_acp_cmd,
+                path_env,
+                // Deterministic: tests must not depend on a real `~/.opencode` install.
+                None,
+            )
         }
     }
 }
@@ -278,6 +289,7 @@ mod tests {
         assert_eq!(BackendPreset::Gemini.to_string(), "gemini");
         assert_eq!(BackendPreset::Claude.to_string(), "claude");
         assert_eq!(BackendPreset::ClaudeAdapter.to_string(), "claude-adapter");
+        assert_eq!(BackendPreset::OpenCode.to_string(), "opencode");
         assert_eq!(BackendPreset::Custom.to_string(), "custom");
 
         assert_eq!(PermissionMode::AutoRead.to_string(), "auto-read");
@@ -326,7 +338,19 @@ mod tests {
             BackendPreset::ClaudeAdapter
         );
         assert_eq!(parse_backend_name("custom").unwrap(), BackendPreset::Custom);
+        assert_eq!(
+            parse_backend_name("opencode").unwrap(),
+            BackendPreset::OpenCode
+        );
+        assert_eq!(
+            parse_backend_name("OpenCode-ACP").unwrap(),
+            BackendPreset::OpenCode
+        );
         assert!(parse_backend_name("unknown").is_err());
+        assert!(parse_backend_name("unknown")
+            .unwrap_err()
+            .to_string()
+            .contains("opencode"));
     }
 
     #[test]
@@ -360,12 +384,12 @@ mod tests {
     #[test]
     fn resolve_backend_commands() {
         let (p, a) =
-            resolve_backend_command_with_env(BackendPreset::Agy, None, None, None, None).unwrap();
+            resolve_backend_command_with_env(BackendPreset::Agy, None, None, None, None, None).unwrap();
         assert_eq!(p, "agy");
         assert_eq!(a, vec!["acp", "--stdio"]);
 
         let (p, a) =
-            resolve_backend_command_with_env(BackendPreset::Gemini, None, None, None, None)
+            resolve_backend_command_with_env(BackendPreset::Gemini, None, None, None, None, None)
                 .unwrap();
         assert_eq!(p, "agy");
         assert_eq!(a, vec!["acp", "--stdio"]);
@@ -375,20 +399,19 @@ mod tests {
             None,
             Some("gemini-cli --experimental-acp"),
             None,
-            None,
-        )
+            None, None)
         .unwrap();
         assert_eq!(p, "gemini-cli");
         assert_eq!(a, vec!["--experimental-acp"]);
 
         let (p, a) =
-            resolve_backend_command_with_env(BackendPreset::Gemini, None, Some("  "), None, None)
+            resolve_backend_command_with_env(BackendPreset::Gemini, None, Some("  "), None, None, None)
                 .unwrap();
         assert_eq!(p, "agy");
         assert_eq!(a, vec!["acp", "--stdio"]);
 
         let (p, a) =
-            resolve_backend_command_with_env(BackendPreset::Claude, None, None, None, None)
+            resolve_backend_command_with_env(BackendPreset::Claude, None, None, None, None, None)
                 .unwrap();
         assert_eq!(p, "npx");
         assert_eq!(a, vec!["-y", "@agentclientprotocol/claude-agent-acp"]);
@@ -398,14 +421,13 @@ mod tests {
             None,
             None,
             Some("custom-claude --acp --stdio"),
-            None,
-        )
+            None, None)
         .unwrap();
         assert_eq!(p, "custom-claude");
         assert_eq!(a, vec!["--acp", "--stdio"]);
 
         let (p, a) =
-            resolve_backend_command_with_env(BackendPreset::Claude, None, None, Some("   "), None)
+            resolve_backend_command_with_env(BackendPreset::Claude, None, None, Some("   "), None, None)
                 .unwrap();
         assert_eq!(p, "npx");
         assert_eq!(a, vec!["-y", "@agentclientprotocol/claude-agent-acp"]);
@@ -415,16 +437,36 @@ mod tests {
             Some("my-acp --stdio"),
             None,
             None,
-            None,
-        )
+            None, None)
         .unwrap();
         assert_eq!(p, "my-acp");
         assert_eq!(a, vec!["--stdio"]);
 
         assert!(
-            resolve_backend_command_with_env(BackendPreset::Custom, None, None, None, None)
+            resolve_backend_command_with_env(BackendPreset::Custom, None, None, None, None, None)
                 .is_err()
         );
+
+        let (p, a) = resolve_backend_command_with_env(
+            BackendPreset::OpenCode,
+            None,
+            None,
+            None,
+            None, None)
+        .unwrap();
+        assert_eq!(p, "opencode");
+        assert_eq!(a, vec!["acp"]);
+
+        // Custom command overrides preset.
+        let (p, a) = resolve_backend_command_with_env(
+            BackendPreset::OpenCode,
+            Some("opencode acp --log-level none"),
+            None,
+            None,
+            None, None)
+        .unwrap();
+        assert_eq!(p, "opencode");
+        assert_eq!(a, vec!["acp", "--log-level", "none"]);
 
         // Custom command overrides preset.
         let (p, a) = resolve_backend_command_with_env(
@@ -432,8 +474,7 @@ mod tests {
             Some("override-bin --flag"),
             None,
             None,
-            None,
-        )
+            None, None)
         .unwrap();
         assert_eq!(p, "override-bin");
         assert_eq!(a, vec!["--flag"]);
@@ -447,8 +488,7 @@ mod tests {
             None,
             None,
             None,
-            Some(dir.path().as_os_str()),
-        )
+            Some(dir.path().as_os_str()), None)
         .unwrap();
         assert_eq!(p, "npx");
         assert_eq!(a, vec!["-y", "@agentclientprotocol/claude-agent-acp"]);
@@ -468,8 +508,7 @@ mod tests {
             None,
             None,
             None,
-            Some(dir.path().as_os_str()),
-        )
+            Some(dir.path().as_os_str()), None)
         .unwrap();
         assert_eq!(p, "claude-agent-acp");
         assert!(a.is_empty());
