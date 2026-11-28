@@ -226,3 +226,9 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 - [x] **S5 — Tool şeması ve dokümantasyon.** `subagent` tool açıklaması rolleri ve ne zaman hangisinin kullanılacağını anlatsın (coder: kod yazma/düzeltme; designer: mimari, UI/UX, tasarım kararları; fast: kısa arama, özetleme, mekanik işler; custom: özel ihtiyaç). Açıklama metni sabit kalsın (prompt cache dostu, bkz. C1/C2). — ✅ tamamlandı (2026-11-27)
 - [x] **S6 — Geriye uyumluluk.** Rol verilmeden `backend`/`model`/`reasoning` ile yapılan eski çağrılar `custom` gibi çalışmaya devam etsin. Fleet `prompt` ve advisor politikası da rol kabul etsin. — ✅ tamamlandı (2026-11-27)
 - [x] **S7 — Görünürlük ve test.** TUI/REPL'de subagent listesinde rol etiketi (`coder/claude:sonnet-high` gibi); history kaydında rol alanı; rol → model çözümleme ve fallback için birim testleri. — ✅ tamamlandı (2026-11-27)
+
+---
+
+## Yeni Backend: OpenCode ACP (2026-11-28)
+
+- [ ] **O1 — `opencode` backend'i ekle.** Mini-harness'a yeni bir ACP backend'i olarak OpenCode eklenecek: `--backend opencode` `opencode acp` sürecini stdio üzerinden spawn eder. Gerekenler: `initialize`/`session/new`/`session/prompt`/`session/update` eşlemesi, model seçimi (OpenCode provider/model id'leri), reasoning seviyesi eşlemesi, izin modlarının (`auto-read`, `plan`, `ask`, `auto-all`) OpenCode izin ayarlarına çevrilmesi, usage/ctx telemetrisinin toplanması (C1 ile aynı yol), `session/load` desteğinin algılanması (yoksa replay), cwd parametresi ve TUI/REPL backend seçicisine eklenmesi. `agy`/`claude` backend'lerindeki hata/yeniden başlatma davranışı birebir; mock backend ile birim testleri + gerçek `opencode acp` ile smoke test.
