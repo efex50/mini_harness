@@ -2,7 +2,7 @@ use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 use client::config::{BackendPreset, HarnessConfig, parse_backend_name};
 use client::permission::PermissionMode;
@@ -17,12 +17,20 @@ const DEFAULT_SERVER_PORT: u16 = 7878;
 #[command(
     name = "client",
     version,
-    about = "REPL / one-shot client for the ACP bridge server"
+    about = "REPL / one-shot client for the ACP bridge server",
+    subcommand_negates_reqs = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
     /// Server address as host[:port] (port defaults to 7878)
-    #[arg(value_name = "HOST[:PORT]", env = "MINI_HARNESS_SERVER")]
-    server: String,
+    #[arg(
+        value_name = "HOST[:PORT]",
+        env = "MINI_HARNESS_SERVER",
+        required = true
+    )]
+    server: Option<String>,
 
     #[arg(long, env = "MINI_HARNESS_TOKEN")]
     token: Option<String>,
@@ -70,6 +78,28 @@ struct Cli {
     no_history: bool,
 }
 
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Open the isolated Neovim UI: `ui [bridge options] [-- nvim args]`
+    #[command(disable_help_flag = true)]
+    Ui {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// JSON-RPC stdio bridge used by the Neovim UI
+    #[command(name = "nvim-bridge", disable_help_flag = true)]
+    NvimBridge {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Internal: stdio MCP proxy spawned by local agent sessions
+    #[command(name = "mcp-proxy", hide = true)]
+    McpProxy {
+        #[arg(long)]
+        connect: String,
+    },
+}
+
 fn normalize_server_addr(raw: &str) -> String {
     let t = raw.trim();
     if t.starts_with('[') {
@@ -92,6 +122,16 @@ fn normalize_server_addr(raw: &str) -> String {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    match cli.command {
+        Some(Commands::Ui { args }) => return client::nvim_launcher::run_ui(&args),
+        Some(Commands::NvimBridge { args }) => {
+            return client::nvim_bridge::run_from_args(&args).await;
+        }
+        Some(Commands::McpProxy { connect }) => {
+            return client::mcp::run_mcp_proxy_stdio(&connect).await;
+        }
+        None => {}
+    }
     let permission = PermissionMode::parse(&cli.permission)
         .with_context(|| format!("invalid --permission `{}`", cli.permission))?;
     let preset: Option<BackendPreset> =
@@ -100,7 +140,11 @@ async fn main() -> anyhow::Result<()> {
         .backend
         .clone()
         .unwrap_or_else(|| "remote-default".to_string());
-    let server = normalize_server_addr(&cli.server);
+    let server = normalize_server_addr(
+        cli.server
+            .as_deref()
+            .context("missing server address HOST[:PORT]")?,
+    );
     let remote_tls = {
         let o = TlsClientOptions {
             enabled: cli.tls,

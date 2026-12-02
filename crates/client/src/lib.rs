@@ -1,3 +1,5 @@
+pub mod nvim_bridge;
+pub mod nvim_launcher;
 pub mod repl;
 pub mod session;
 

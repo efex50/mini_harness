@@ -15,7 +15,7 @@ futures-util.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 

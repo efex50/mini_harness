@@ -289,6 +289,22 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Open the isolated Neovim UI: `ui [bridge options] [-- nvim args]`
+    #[cfg(feature = "client")]
+    #[command(disable_help_flag = true)]
+    Ui {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// JSON-RPC stdio bridge used by the Neovim UI
+    #[cfg(feature = "client")]
+    #[command(name = "nvim-bridge", disable_help_flag = true)]
+    NvimBridge {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Start remote ACP bridge server
     #[cfg(feature = "server")]
     #[command(
@@ -1210,6 +1226,12 @@ async fn real_main() -> anyhow::Result<()> {
                 std::process::exit(code);
             }
             Ok(())
+        }
+        #[cfg(feature = "client")]
+        Some(Commands::Ui { args }) => mini_harness::nvim_launcher::run_ui(&args),
+        #[cfg(feature = "client")]
+        Some(Commands::NvimBridge { args }) => {
+            mini_harness::nvim_bridge::run_from_args(&args).await
         }
         #[cfg(feature = "server")]
         Some(Commands::TlsKeygen { out_dir, sans }) => run_tls_keygen(out_dir, sans),

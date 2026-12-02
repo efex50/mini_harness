@@ -23,7 +23,7 @@ use crate::tools::{
     AdvisorRuntime, HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard, execute_tool_full,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
     SelectOption(String),
     AllowAlways(String),
@@ -36,6 +36,9 @@ pub struct PendingPermission {
     pub kind: Option<String>,
     pub summary: String,
     pub options: Vec<PermissionOption>,
+    /// Raw tool input (the ACP `toolCall` object, or the local action's arguments) so
+    /// front-ends can render diffs. `Value::Null` when unavailable.
+    pub input: Value,
     pub reply: oneshot::Sender<PermissionDecision>,
 }
 
@@ -394,6 +397,7 @@ impl CallbackHandler {
             kind,
             summary,
             options: options.clone(),
+            input: tool_call.clone(),
             reply: tx,
         };
         if self
@@ -420,6 +424,7 @@ impl CallbackHandler {
         title: &str,
         kind: Option<&str>,
         summary: String,
+        input: &Value,
         is_read_only: bool,
     ) -> Result<(), (i64, String)> {
         let mode = *self.permission_mode.read().await;
@@ -457,6 +462,7 @@ impl CallbackHandler {
             kind: kind.map(ToString::to_string),
             summary,
             options,
+            input: input.clone(),
             reply: tx,
         };
         if self
@@ -521,6 +527,7 @@ impl CallbackHandler {
             &format!("fs/write_text_file: {path}"),
             Some("edit"),
             format!("Write {} bytes to {path}", content.len()),
+            params,
             false,
         )
         .await?;
@@ -573,6 +580,7 @@ impl CallbackHandler {
             &format!("terminal/create: {full_cmd}"),
             Some("execute"),
             full_cmd,
+            params,
             false,
         )
         .await?;
@@ -689,6 +697,7 @@ impl CallbackHandler {
                 &format!("mini-harness/{name}"),
                 Some(if is_read_only { "read" } else { "edit" }),
                 summary.clone(),
+                &arguments,
                 is_read_only,
             )
             .await
@@ -1136,7 +1145,6 @@ pub fn event_to_json(ev: &HarnessEvent) -> Option<Value> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
 
@@ -1210,6 +1218,7 @@ mod tests {
                 kind: None,
                 summary: "ls".into(),
                 options: vec![],
+                input: Value::Null,
                 reply: tx,
             }))
             .is_none()

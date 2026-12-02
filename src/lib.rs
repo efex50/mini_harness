@@ -4,7 +4,7 @@
 pub use server::{admin, remote};
 
 #[cfg(feature = "client")]
-pub use client::{repl, session};
+pub use client::{nvim_bridge, nvim_launcher, repl, session};
 
 pub use harness_agent::{acp, backends, config, history, mcp, settings, tools};
 pub use harness_core::{permission, rpc};

@@ -4089,6 +4089,7 @@ async fn handle_permission_prompt(
         summary,
         options,
         reply,
+        ..
     } = pending;
 
     let kind_suffix = kind
