@@ -7,7 +7,6 @@ use anyhow::{Context, bail};
 use super::WorkspaceGuard;
 
 const BINARY_CHECK_BYTES: usize = 8192;
-const TOOL_READ_MAX_BYTES: usize = 64 * 1024;
 const RAW_SLICE_MAX_BYTES: usize = 256 * 1024;
 const DEFAULT_MAX_LINE_CHARS: usize = 500;
 
@@ -38,6 +37,7 @@ pub fn run_read(guard: &WorkspaceGuard, args: ReadArgs) -> anyhow::Result<String
         .max_line_chars
         .unwrap_or(DEFAULT_MAX_LINE_CHARS)
         .clamp(40, 10_000);
+    let read_max_bytes = super::tool_output_limits().read_max_bytes;
 
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
@@ -89,11 +89,11 @@ pub fn run_read(guard: &WorkspaceGuard, args: ReadArgs) -> anyhow::Result<String
             let line_body = truncate_line_chars(trimmed, max_line_chars);
             let formatted = format!("{:>5} | {}", total_lines, line_body);
             let add_len = formatted.len() + usize::from(!selected.is_empty());
-            if used_bytes + add_len <= TOOL_READ_MAX_BYTES {
+            if used_bytes + add_len <= read_max_bytes {
                 used_bytes += add_len;
                 selected.push((total_lines, formatted));
             } else if selected.is_empty() {
-                let truncated_line = truncate_utf8_to(&formatted, TOOL_READ_MAX_BYTES);
+                let truncated_line = truncate_utf8_to(&formatted, read_max_bytes);
                 selected.push((total_lines, format!("{truncated_line}...")));
                 byte_capped = true;
             } else {
@@ -149,9 +149,9 @@ pub fn run_read(guard: &WorkspaceGuard, args: ReadArgs) -> anyhow::Result<String
 
     if end < total_lines {
         let reason = if byte_capped {
-            "64 KiB output cap reached"
+            read_cap_reason(read_max_bytes)
         } else {
-            "limit reached"
+            "limit reached".to_string()
         };
         out.push_str(&format!(
             "\n... ({} more lines; {reason})",
@@ -284,6 +284,14 @@ fn truncate_line_chars(s: &str, max_chars: usize) -> Cow<'_, str> {
             Cow::Owned(format!("{}... (+{extra} chars)", &s[..byte_idx]))
         }
         None => Cow::Borrowed(s),
+    }
+}
+
+fn read_cap_reason(max_bytes: usize) -> String {
+    if max_bytes > 0 && max_bytes % 1024 == 0 {
+        format!("{} KiB output cap reached", max_bytes / 1024)
+    } else {
+        format!("{max_bytes} byte output cap reached")
     }
 }
 

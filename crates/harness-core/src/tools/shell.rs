@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -12,7 +13,6 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
 use super::WorkspaceGuard;
 
-const DEFAULT_SHELL_OUTPUT_CAP: usize = 20_480;
 const MIN_SHELL_OUTPUT_CAP: usize = 1_024;
 const MAX_SHELL_OUTPUT_CAP: usize = 131_072;
 const DEFAULT_TERMINAL_OUTPUT_CAP: usize = 1024 * 1024;
@@ -54,7 +54,7 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
     let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
     let max_output = args
         .max_output
-        .unwrap_or(DEFAULT_SHELL_OUTPUT_CAP)
+        .unwrap_or_else(|| super::tool_output_limits().shell_max_bytes)
         .clamp(MIN_SHELL_OUTPUT_CAP, MAX_SHELL_OUTPUT_CAP);
     let started = Instant::now();
 
@@ -373,6 +373,83 @@ fn append_stream_sections(
     }
 }
 
+/// Resolve the git directories a linked worktree needs inside a sandbox.
+///
+/// A worktree's .git is a regular file containing "gitdir: <path>"; the linked gitdir
+/// often lives under the main repository's .git/worktrees/<name>, and its commondir
+/// file points back at the main .git directory. Both must be visible for git to work.
+pub fn resolve_worktree_git_dirs(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let dot_git = workspace_root.join(".git");
+    let Ok(metadata) = std::fs::symlink_metadata(&dot_git) else {
+        return dirs;
+    };
+    if !metadata.is_file() {
+        return dirs;
+    }
+    let Ok(contents) = std::fs::read_to_string(&dot_git) else {
+        return dirs;
+    };
+    let Some(raw_gitdir) = contents.trim().strip_prefix("gitdir:") else {
+        return dirs;
+    };
+    let raw_gitdir = raw_gitdir.trim();
+    if raw_gitdir.is_empty() {
+        return dirs;
+    }
+
+    let gitdir = resolve_git_path(workspace_root, raw_gitdir);
+    dirs.push(gitdir.clone());
+
+    let commondir_file = gitdir.join("commondir");
+    if let Ok(contents) = std::fs::read_to_string(&commondir_file) {
+        let raw_common = contents.trim();
+        if !raw_common.is_empty() {
+            let common = resolve_git_path(&gitdir, raw_common);
+            if !dirs.contains(&common) {
+                dirs.push(common);
+            }
+        }
+    }
+    dirs
+}
+
+fn resolve_git_path(base: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    std::fs::canonicalize(&joined).unwrap_or(joined)
+}
+
+fn worktree_git_bind_args(workspace_root: &Path) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for dir in resolve_worktree_git_dirs(workspace_root) {
+        args.push(OsString::from("--bind"));
+        args.push(dir.clone().into_os_string());
+        args.push(dir.into_os_string());
+    }
+    args
+}
+
+fn rust_toolchain_bind_args() -> Vec<OsString> {
+    let mut args = Vec::new();
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return args;
+    };
+    for name in [".cargo", ".rustup"] {
+        let dir = home.join(name);
+        if dir.is_dir() {
+            args.push(OsString::from("--ro-bind"));
+            args.push(dir.clone().into_os_string());
+            args.push(dir.into_os_string());
+        }
+    }
+    args
+}
+
 async fn build_shell_command(
     guard: &WorkspaceGuard,
     cwd: &Path,
@@ -492,6 +569,8 @@ async fn build_sandboxed_command(
                 c.arg("--ro-bind").arg(&protected).arg(&protected);
             }
         }
+        c.args(worktree_git_bind_args(guard.root()));
+        c.args(rust_toolchain_bind_args());
         c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
         match program {
             ShellProgram::Command(command) => {
@@ -1534,5 +1613,90 @@ mod tests {
         assert!(data.exit_status.is_some());
 
         mgr.release(&id).await.unwrap();
+    }
+
+    fn setup_worktree(root: &Path, base: &Path) -> (PathBuf, PathBuf) {
+        let common = base.join("main/.git");
+        let linked = common.join("worktrees/wt");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(linked.join("commondir"), "../..\n").unwrap();
+        std::fs::write(root.join(".git"), format!("gitdir: {}\n", linked.display())).unwrap();
+        (
+            std::fs::canonicalize(linked).unwrap(),
+            std::fs::canonicalize(common).unwrap(),
+        )
+    }
+
+    #[test]
+    fn resolve_worktree_git_dirs_reads_gitdir_and_commondir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worktree");
+        let (linked, common) = setup_worktree(&root, dir.path());
+        assert_eq!(resolve_worktree_git_dirs(&root), vec![linked, common]);
+    }
+
+    #[test]
+    fn resolve_worktree_git_dirs_handles_relative_gitdir_and_plain_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("trees/wt");
+        let common = dir.path().join("main/.git");
+        let linked = common.join("worktrees/wt2");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(linked.join("commondir"), "../..\n").unwrap();
+        std::fs::write(root.join(".git"), "gitdir: ../../main/.git/worktrees/wt2\n").unwrap();
+
+        assert_eq!(
+            resolve_worktree_git_dirs(&root),
+            vec![
+                std::fs::canonicalize(linked).unwrap(),
+                std::fs::canonicalize(common).unwrap()
+            ]
+        );
+
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(plain.join(".git")).unwrap();
+        assert!(resolve_worktree_git_dirs(&plain).is_empty());
+    }
+
+    #[test]
+    fn bwrap_args_include_worktree_git_binds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worktree");
+        let (linked, common) = setup_worktree(&root, dir.path());
+        let args = worktree_git_bind_args(&root);
+        let flag = OsString::from("--bind");
+        for expected in [&linked, &common] {
+            let path = expected.as_os_str();
+            assert!(
+                args.windows(3).any(|window| window[0] == flag
+                    && window[1].as_os_str() == path
+                    && window[2].as_os_str() == path),
+                "missing bind for {expected:?} in {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bwrap_args_include_rust_toolchain_when_present() {
+        let args = rust_toolchain_bind_args();
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let flag = OsString::from("--ro-bind");
+        for name in [".cargo", ".rustup"] {
+            let dir = home.join(name);
+            if !dir.is_dir() {
+                continue;
+            }
+            let path = dir.as_os_str();
+            assert!(
+                args.windows(3).any(|window| window[0] == flag
+                    && window[1].as_os_str() == path
+                    && window[2].as_os_str() == path),
+                "missing ro-bind for {dir:?} in {args:?}"
+            );
+        }
     }
 }

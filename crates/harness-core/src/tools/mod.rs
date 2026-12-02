@@ -7,12 +7,60 @@ pub mod shell;
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 use anyhow::{Context, bail};
 
 pub const HARNESS_MCP_SERVER_NAME: &str = "mini-harness";
 pub const HARNESS_TOOL_NAMES: &[&str] =
     &["ls", "read", "edit", "shell", "search", "subagent", "fleet"];
+
+/// Upper bounds shared by the core file-oriented tools.
+///
+/// The defaults match the historical per-tool constants; callers may raise or lower
+/// them through set_tool_output_limits to fit a single context budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolOutputLimits {
+    /// Maximum bytes returned by the read tool.
+    pub read_max_bytes: usize,
+    /// Default maximum captured bytes per stream for the shell tool.
+    pub shell_max_bytes: usize,
+    /// Maximum characters per matched line returned by the search tool.
+    pub search_max_line_chars: usize,
+    /// Maximum bytes returned by the search tool.
+    pub search_max_bytes: usize,
+}
+
+impl Default for ToolOutputLimits {
+    fn default() -> Self {
+        Self {
+            read_max_bytes: 65_536,
+            shell_max_bytes: 20_480,
+            search_max_line_chars: 200,
+            search_max_bytes: 65_536,
+        }
+    }
+}
+
+static TOOL_OUTPUT_LIMITS: OnceLock<RwLock<ToolOutputLimits>> = OnceLock::new();
+
+fn tool_output_limits_lock() -> &'static RwLock<ToolOutputLimits> {
+    TOOL_OUTPUT_LIMITS.get_or_init(|| RwLock::new(ToolOutputLimits::default()))
+}
+
+/// Current process-wide tool output limits.
+pub fn tool_output_limits() -> ToolOutputLimits {
+    *tool_output_limits_lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Replace the process-wide tool output limits.
+pub fn set_tool_output_limits(limits: ToolOutputLimits) {
+    *tool_output_limits_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = limits;
+}
 
 /// Alias kept for API clarity: result of executing a harness tool.
 pub type ToolOutput = ToolResult;

@@ -9,7 +9,6 @@ use super::ignore::{IgnoreMatcher, glob_match};
 
 const BINARY_CHECK_BYTES: usize = 8192;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_LINE_CHARS: usize = 200;
 const OMITTED_COUNT_CAP: usize = 10_000;
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -49,6 +48,9 @@ pub fn run_search(guard: &WorkspaceGuard, args: SearchArgs) -> anyhow::Result<St
     let files_only = args.files_only.unwrap_or(false);
     let max_results = args.max_results.unwrap_or(50).clamp(1, 500);
     let respect_ignore = args.respect_ignore.unwrap_or(true);
+    let limits = super::tool_output_limits();
+    let max_line_chars = limits.search_max_line_chars.max(1);
+    let max_bytes = limits.search_max_bytes;
 
     let compiled_regex = if let (true, Some(q)) = (use_regex, query) {
         Some(MiniRegex::compile(q, case_sensitive)?)
@@ -160,7 +162,7 @@ pub fn run_search(guard: &WorkspaceGuard, args: SearchArgs) -> anyhow::Result<St
                         compiled_regex.as_ref(),
                     ) {
                         if match_count_total < max_results {
-                            let snippet = truncate_chars(line, MAX_LINE_CHARS);
+                            let snippet = truncate_chars(line, max_line_chars);
                             results.push(format!("{rel}:{}: {snippet}", idx + 1));
                             match_count_total += 1;
                         } else {
@@ -223,7 +225,7 @@ pub fn run_search(guard: &WorkspaceGuard, args: SearchArgs) -> anyhow::Result<St
                 }
                 has_emitted_hunk = true;
                 for (idx, line) in lines.iter().enumerate().take(h_end + 1).skip(h_start) {
-                    let snippet = truncate_chars(line, MAX_LINE_CHARS);
+                    let snippet = truncate_chars(line, max_line_chars);
                     if line_matches(
                         line,
                         q,
@@ -240,7 +242,10 @@ pub fn run_search(guard: &WorkspaceGuard, args: SearchArgs) -> anyhow::Result<St
         }
 
         if results.is_empty() {
-            return Ok(format_no_match_message(q, use_regex, case_sensitive));
+            return Ok(enforce_output_limit(
+                format_no_match_message(q, use_regex, case_sensitive),
+                max_bytes,
+            ));
         }
 
         if omitted > 0 {
@@ -254,15 +259,18 @@ pub fn run_search(guard: &WorkspaceGuard, args: SearchArgs) -> anyhow::Result<St
             ));
         }
 
-        return Ok(results.join("\n"));
+        return Ok(enforce_output_limit(results.join("\n"), max_bytes));
     }
 
     // Glob-only mode.
     if files.is_empty() {
-        return Ok(format!(
-            "No files matched glob '{}' in {}",
-            glob.unwrap_or("*"),
-            guard.display_rel(&start_path)
+        return Ok(enforce_output_limit(
+            format!(
+                "No files matched glob '{}' in {}",
+                glob.unwrap_or("*"),
+                guard.display_rel(&start_path)
+            ),
+            max_bytes,
         ));
     }
 
@@ -280,7 +288,7 @@ pub fn run_search(guard: &WorkspaceGuard, args: SearchArgs) -> anyhow::Result<St
         ));
     }
 
-    Ok(lines.join("\n"))
+    Ok(enforce_output_limit(lines.join("\n"), max_bytes))
 }
 
 fn collect_files(
@@ -413,6 +421,22 @@ fn looks_like_regex(q: &str) -> bool {
             '^' | '$' | '|' | '\\' | '[' | '(' | '*' | '+' | '?' | '.'
         )
     })
+}
+
+fn enforce_output_limit(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    text.truncate(end);
+    text.push_str(&format!(
+        "\n... (output truncated at {max_bytes} bytes; {omitted} bytes omitted)"
+    ));
+    text
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

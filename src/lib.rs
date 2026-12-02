@@ -7,7 +7,7 @@ pub use server::{admin, remote};
 pub use client::{nvim_bridge, nvim_launcher, repl, session};
 
 pub use harness_agent::{acp, backends, config, history, mcp, settings, tools};
-pub use harness_core::{permission, rpc};
+pub use harness_core::{permission, proxy_proto, rpc};
 
 pub mod fleet {
     pub use harness_agent::fleet::*;
