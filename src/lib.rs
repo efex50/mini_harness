@@ -6,9 +6,10 @@ pub mod config;
 pub mod fleet;
 pub mod history;
 pub mod mcp;
+pub mod permission;
 #[cfg(feature = "server")]
 pub mod remote;
-#[cfg(feature = "tui")]
+#[cfg(feature = "client")]
 pub mod repl;
 pub mod rpc;
 #[cfg(feature = "client")]
@@ -16,5 +17,3 @@ pub mod session;
 pub mod settings;
 pub mod tls;
 pub mod tools;
-#[cfg(feature = "tui")]
-pub mod ui;

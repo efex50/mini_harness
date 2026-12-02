@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-use crate::acp::callbacks::HarnessEvent;
 use crate::fleet::health::WorkerHealth;
 
 pub const FLEET_PROTO_VERSION: u32 = 1;
@@ -782,75 +781,6 @@ pub fn validate_session_id(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut idx = max_bytes;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    &s[..idx]
-}
-
-/// Converts a `HarnessEvent` into a JSON notification payload for fleet streaming.
-pub fn event_to_json(ev: &HarnessEvent) -> Option<Value> {
-    match ev {
-        HarnessEvent::AgentChunk(text) => Some(json!({
-            "type": "agent",
-            "text": text,
-        })),
-        HarnessEvent::ThoughtChunk(text) => Some(json!({
-            "type": "thought",
-            "text": text,
-        })),
-        HarnessEvent::ToolCall { id, title, status } => Some(json!({
-            "type": "tool_call",
-            "id": id,
-            "title": title,
-            "status": status,
-        })),
-        HarnessEvent::ToolUpdate {
-            id,
-            title,
-            status,
-            output,
-        } => {
-            let capped_output = output.as_deref().map(|s| truncate_utf8_bytes(s, 4096));
-            Some(json!({
-                "type": "tool_update",
-                "id": id,
-                "title": title,
-                "status": status,
-                "output": capped_output,
-            }))
-        }
-        HarnessEvent::BlockedBuiltinTool { title } => Some(json!({
-            "type": "blocked",
-            "title": title,
-        })),
-        HarnessEvent::HarnessToolExecuted {
-            name,
-            summary,
-            is_error,
-        } => Some(json!({
-            "type": "tool",
-            "name": name,
-            "summary": summary,
-            "is_error": is_error,
-        })),
-        HarnessEvent::Status(text) => Some(json!({
-            "type": "status",
-            "text": text,
-        })),
-        HarnessEvent::Error(text) => Some(json!({
-            "type": "error",
-            "text": text,
-        })),
-        HarnessEvent::PermissionPrompt(_) => None,
-    }
-}
-
 /// Parses `"exit: code N"` from the shell tool output header.
 pub fn parse_shell_exit_code(output: &str) -> Option<i32> {
     let first_line = output.lines().next()?;
@@ -1135,82 +1065,6 @@ mod tests {
         let ctl_hello = r#"{"type":"ctl_hello","proto":1,"client":"cli"}"#;
         let first_c: FirstLine = serde_json::from_str(ctl_hello).unwrap();
         assert_eq!(first_c.msg_type, "ctl_hello");
-    }
-
-    #[test]
-    fn event_to_json_all_variants_and_truncation() {
-        assert_eq!(
-            event_to_json(&HarnessEvent::AgentChunk("hi".into())).unwrap(),
-            json!({ "type": "agent", "text": "hi" })
-        );
-        assert_eq!(
-            event_to_json(&HarnessEvent::ThoughtChunk("hmm".into())).unwrap(),
-            json!({ "type": "thought", "text": "hmm" })
-        );
-        assert_eq!(
-            event_to_json(&HarnessEvent::ToolCall {
-                id: "1".into(),
-                title: "read".into(),
-                status: "running".into(),
-            })
-            .unwrap(),
-            json!({ "type": "tool_call", "id": "1", "title": "read", "status": "running" })
-        );
-
-        // Multi-byte UTF-8 truncation at 4096 bytes boundary
-        // 'ğ' is 2 bytes in UTF-8; 2048 * 2 = 4096, plus an odd-byte prefix 'a' makes 4097 bytes
-        let mut long_out = String::from("a");
-        for _ in 0..2100 {
-            long_out.push('ğ');
-        }
-        let upd = event_to_json(&HarnessEvent::ToolUpdate {
-            id: "1".into(),
-            title: Some("read".into()),
-            status: Some("done".into()),
-            output: Some(long_out),
-        })
-        .unwrap();
-        assert_eq!(upd["type"], "tool_update");
-        let out_str = upd["output"].as_str().unwrap();
-        assert!(out_str.len() <= 4096);
-        assert_eq!(out_str.len(), 4095); // 'a' (1) + 2047 * 'ğ' (4094)
-
-        assert_eq!(
-            event_to_json(&HarnessEvent::BlockedBuiltinTool {
-                title: "Bash".into()
-            })
-            .unwrap(),
-            json!({ "type": "blocked", "title": "Bash" })
-        );
-        assert_eq!(
-            event_to_json(&HarnessEvent::HarnessToolExecuted {
-                name: "shell".into(),
-                summary: "ok".into(),
-                is_error: false,
-            })
-            .unwrap(),
-            json!({ "type": "tool", "name": "shell", "summary": "ok", "is_error": false })
-        );
-        assert_eq!(
-            event_to_json(&HarnessEvent::Status("connected".into())).unwrap(),
-            json!({ "type": "status", "text": "connected" })
-        );
-        assert_eq!(
-            event_to_json(&HarnessEvent::Error("boom".into())).unwrap(),
-            json!({ "type": "error", "text": "boom" })
-        );
-
-        let (tx, _rx) = oneshot::channel::<PermissionDecision>();
-        assert!(
-            event_to_json(&HarnessEvent::PermissionPrompt(PendingPermission {
-                title: "shell".into(),
-                kind: None,
-                summary: "ls".into(),
-                options: vec![],
-                reply: tx,
-            }))
-            .is_none()
-        );
     }
 
     #[test]

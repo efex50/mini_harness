@@ -41,7 +41,8 @@ use crate::tools::ls::{LsArgs, run_ls};
 use crate::tools::read::{ReadArgs, run_read};
 use crate::tools::shell::{ShellArgs, run_shell};
 use crate::tools::subagent::{SubagentArgs, run_subagent};
-use crate::ui::THINKING_EMOJIS;
+
+pub(crate) const THINKING_EMOJIS: &[&str] = &["🤔 💭", "🧠 ✨", "💡 ⚡", "🔮 💭", "✨ 🧠", "⚡ 💡"];
 
 const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const REPL_HISTORY_LIMIT: usize = 1000;

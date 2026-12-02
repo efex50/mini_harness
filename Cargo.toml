@@ -2,18 +2,15 @@
 name = "mini_harness"
 version = "0.1.0"
 edition = "2024"
-description = "Minimal ACP CLI harness for agy acp and claude acp with ls, read, edit, shell tools, ratatui TUI, and remote serve/connect bridge"
+description = "Minimal ACP CLI harness for agy acp and claude acp with ls, read, edit, shell tools, and remote serve/connect bridge"
 
 [features]
 default = ["full"]
-full = ["server", "admin-web", "tui", "worker", "client", "shell-pty"]
+full = ["server", "admin-web", "worker", "client", "shell-pty"]
 worker = []
 # Interactive remote PTY shell on workers (needs libc; Unix only, opt-in at runtime).
 shell-pty = ["worker"]
-client = []
-tui = [
-    "client",
-    "dep:ratatui",
+client = [
     "dep:crossterm",
     "dep:unicode-segmentation",
     "dep:unicode-width",
@@ -27,7 +24,6 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = { version = "0.29", features = ["event-stream"], optional = true }
 futures-util = { version = "0.3", optional = true }
-ratatui = { version = "0.29", optional = true }
 rcgen = { version = "0.13", optional = true }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

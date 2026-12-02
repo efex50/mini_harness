@@ -48,7 +48,7 @@ use mini_harness::history::HistoryStore;
 use mini_harness::mcp::{run_mcp_proxy_stdio, run_mcp_stdio_server};
 #[cfg(feature = "server")]
 use mini_harness::remote::{ServerConfig, run_server_with_state};
-#[cfg(feature = "tui")]
+#[cfg(feature = "client")]
 use mini_harness::repl::run_repl;
 #[cfg(feature = "client")]
 use mini_harness::session::{SessionSwitcher, run_oneshot};
@@ -67,8 +67,6 @@ use mini_harness::tools::read::{ReadArgs, run_read};
 use mini_harness::tools::search::{SearchArgs, run_search};
 use mini_harness::tools::shell::{ShellArgs, run_shell};
 use mini_harness::tools::subagent::{SubagentArgs, run_subagent};
-#[cfg(feature = "tui")]
-use mini_harness::ui::run_tui;
 
 #[cfg(feature = "server")]
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -268,7 +266,7 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_mcp: bool,
 
-    /// Use Antigravity-style fallback REPL instead of full-screen ratatui TUI
+    /// Use interactive REPL (now the default interactive mode; kept for compatibility)
     #[cfg(feature = "client")]
     #[arg(long, default_value_t = false)]
     repl: bool,
@@ -460,7 +458,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         show_thoughts: bool,
 
-        /// Use Antigravity-style fallback REPL instead of full-screen ratatui TUI
+        /// Use interactive REPL (now the default interactive mode; kept for compatibility)
         #[arg(long, default_value_t = false)]
         repl: bool,
 
@@ -1435,43 +1433,17 @@ async fn run_interactive_or_oneshot(
         return run_oneshot(session, events, prompt_text, show_thoughts).await;
     }
 
-    #[cfg(feature = "tui")]
-    {
-        if use_repl {
-            return run_repl(
-                initial_session,
-                switcher,
-                guard,
-                events,
-                backend_label,
-                remote_addr,
-                show_thoughts,
-            )
-            .await;
-        }
-
-        if io::stdout().is_terminal() && io::stdin().is_terminal() {
-            return run_tui(
-                initial_session,
-                switcher,
-                guard,
-                events,
-                backend_label,
-                remote_addr,
-                show_thoughts,
-            )
-            .await;
-        }
-    }
-
-    #[cfg(not(feature = "tui"))]
-    {
-        let _ = (&backend_label, &remote_addr);
-        if use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()) {
-            bail!(
-                "this slim client build was compiled without the `tui` feature; pass --prompt/-p or pipe stdin"
-            );
-        }
+    if use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()) {
+        return run_repl(
+            initial_session,
+            switcher,
+            guard,
+            events,
+            backend_label,
+            remote_addr,
+            show_thoughts,
+        )
+        .await;
     }
 
     let mut stdin_prompt = String::new();
@@ -1479,7 +1451,7 @@ async fn run_interactive_or_oneshot(
         .read_to_string(&mut stdin_prompt)
         .context("Failed to read prompt from stdin")?;
     if stdin_prompt.trim().is_empty() {
-        bail!("No prompt provided (use --prompt, --repl, pipe stdin, or run in a TTY for TUI)");
+        bail!("No prompt provided (use --prompt, --repl, pipe stdin, or run in a TTY)");
     }
     let session = match initial_session {
         Some(s) => s,

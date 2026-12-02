@@ -11,6 +11,58 @@ Son TODO güncellemesinden beri tamamlanan, ancak TODO maddesi olmayan işler:
 
 ---
 
+## Mimari Yeniden Yapılandırma: Multi-Crate Workspace & İzole Neovim Arayüzü (2026-12-02) — ÖNCELİKLİ
+
+> **Güncel UI & Mimari Planı** (eski `ratatui` tabanlı TUI planı `T1`–`T6` ve `docs/opencode_tui_plan.md` **iptal edilmiştir**).
+> Düşük RAM'li VM'lerde (ör. 3 GB) JS/Node ajan yükünü (~1 GB) hafif worker daemon'a ayırmak, derleme sürelerini düşürmek ve ~340 KB'lık TUI/REPL bakım yükünden kurtulmak için proje **multi-crate Cargo Workspace** yapısına bölünecek; `ratatui` TUI tamamen devre dışı bırakılıp ana etkileşimli istemci **izole Neovim (`NVIM_APPNAME`) + Rust state motoru** olarak kurulacaktır.
+
+### Kesin Mimari Kararlar
+- **Neovim forklanmayacak:** Sistemdeki mevcut `nvim` binary'si izole şekilde kullanılacak (C/LuaJIT/runtime bakım yükü yok).
+- **`ratatui` TUI (`src/ui.rs`, ~167 KB) emekliye ayrılacak:** Eski `T1`–`T6` maddeleri iptal; `ratatui`, `crossterm`, `pulldown-cmark`, `syntect` ve `nucleo-matcher` bağımlılıkları kod tabanından temizlenecek.
+- **REPL (`src/repl.rs`, ~173 KB) korunacak:** Neovim bulunmayan ortamlar, hızlı SSH oturumları ve `-p` (one-shot) otomasyon çağrıları için hafif yedek CLI olarak `client` crate'inde kalacak.
+- **Web Paneli korunacak:** Mevcut `admin/http.rs` ve `admin/api.rs` altyapısı tarayıcı tabanlı RMM işleri (ileride noVNC/RDP, ağır envanter tabloları) için tutulacak.
+- **Ana Etkileşimli İstemci → İzole Neovim (`NVIM_APPNAME=mini-harness`) + Rust State:** Hem yerel AI harness (chat, streaming, diff onayı) hem Fleet/Admin yönetimi (worker listesi, görevler, onay kuyruğu, uzak PTY shell) Neovim içine taşınacak.
+
+### Hedef Cargo Workspace ve Binary Yapısı (1 lib + 4 binary)
+| Crate / Binary | İçereceği Modüller | Amaç ve Özellikler |
+|---|---|---|
+| **`harness-core`** *(lib)* | `rpc.rs`, `tls.rs`, `fleet/{proto,identity,redact}.rs`, `tools/{mod,ls,read,edit,search,shell,ignore}.rs` | Ortak protokol, güvenlik (`WorkspaceGuard`, Ed25519) ve temel dosya/komut motoru. |
+| **`worker-lite`** *(bin)* | `harness-core` + `fleet/worker.rs` (ACP & PTY kapalı) + `fleet/health.rs` | Düşük RAM'li VM'ler için ultra hafif ajan: `exec`, `push`/`pull`, sağlık metrikleri ve envanter. |
+| **`worker`** *(bin)* | `worker-lite` + `fleet/pty.rs`, `acp/`, `backends/`, `mcp.rs` | Yerel ACP ajanları ve interaktif PTY shell (`shell-pty`) çalıştırabilen tam yetkili worker. |
+| **`server`** *(bin)* | `harness-core` + `fleet/{server,audit,inventory,registry,runbooks,task_history,tokens}.rs` + `admin/*` | Merkezi fleet koordinatörü, RBAC, onay kuyruğu, görev geçmişi ve Web/HTTP API. |
+| **`client`** *(bin)* | `harness-core` + `fleet/ctl.rs`, `acp/`, `backends/`, `session.rs`, `history.rs`, `settings.rs`, `tools/{subagent,subagent_pool,fleet,roles}.rs`, `repl.rs`, **`nvim_bridge.rs`** | Neovim ile stdio JSON-RPC konuşan headless harness + fleet istemcisi, `NVIM_APPNAME` launcher'ı ve yedek REPL. |
+
+### İzole Neovim + Rust State Tasarım Özeti
+- **Sıfır Çakışma (`NVIM_APPNAME`):** Minimal Lua dosyaları `include_str!` / `rust-embed` ile `client` binary'sine gömülür; sürüm/hash bazlı cache'e (`~/.cache/mini-harness/nvim-rt/`) çıkartılıp `NVIM_APPNAME=mini-harness nvim -u ~/.cache/mini-harness/nvim-rt/init.lua --cmd "set rtp^=~/.cache/mini-harness/nvim-rt"` ile başlatılır.
+- **İletişim (`nvim-oxi` yok):** Mevcut `rpc.rs` (JSON-RPC 2.0 / NDJSON) kullanılır; Lua `vim.fn.jobstart({ "<client_exe>", "nvim-bridge", ... }, { rpc = false, ... })` ile Rust backend'ini başlatır.
+- **Tek Yönlü State (Aptal View, Akıllı Backend):** Tüm state Rust'ta (`AppState`) yaşar. Lua yalnızca kullanıcı niyeti (`ui/action`) yollar; Rust hedef panellere satır + `extmark` highlight yamaları (`view/patch`, `view/toast`, `view/open_diff`, `view/open_term`) gönderir.
+- **Gizli Buffer Mimarisi:** Paneller (`chat`, `workers`, `approvals`, `settings`, `logs`, uzak PTY/REPL) `buflisted = false`, `bufhidden = "hide"`, `buftype = "nofile"` / `"terminal"` ile pencere kapansa da bellekte güncellenmeye devam eder.
+- **Native Neovim Yetenekleri:** Uzak PTY shell için `vim.fn.termopen({ "<client_exe>", "shell", worker_id })`, `edit` tool onayları için native `diffthis`, syntax highlighting için yerleşik Tree-sitter.
+
+### Faz 1 — Cargo Workspace Bölünmesi ve Ratatui TUI Temizliği
+- [ ] **M1 — Cargo Workspace yapısını kur.** Kök `Cargo.toml`'u workspace'e çevir; `crates/harness-core`, `crates/worker` (`worker-lite` ve tam `worker` binary/feature ayrımıyla), `crates/server` ve `crates/client` yapısını oluştur.
+- [ ] **M2 — `ratatui` TUI'yi devre dışı bırak ve temizle.** `src/ui.rs` dosyasını ve TUI bağımlılıklarını (`ratatui`, `crossterm`, `pulldown-cmark`, `syntect`, `nucleo-matcher`) kod tabanından kaldır.
+- [ ] **M3 — REPL'i `client` crate'ine taşı ve testleri doğrula.** `src/repl.rs`'yi `crates/client` altına taşı; `cargo build --workspace` ve mevcut tüm birim/entegrasyon testlerinin geçtiğini doğrula.
+- [ ] **M4 — `worker-lite` bağımlılık izolasyonu.** `worker-lite` binary'sinin ACP/PTY (ve TUI) bağımlılığı içermediğini `cargo tree` ile doğrula.
+
+### Faz 2 — `nvim_bridge` Protokolü ve Rust State Motoru
+- [ ] **N1 — `nvim_bridge.rs` state makinesi ve NDJSON döngüsü.** `crates/client/src/nvim_bridge.rs` altında tek yönlü `AppState` (aktif ACP oturumu, streaming geçmiş, worker envanteri, onay kuyruğu, model/reasoning, usage/cache, ayarlar) ve `rpc.rs` tabanlı stdio NDJSON RPC döngüsünü kur.
+- [ ] **N2 — RPC mesaj şemasını tanımla.** `Lua → Rust`: `ui/init`, `ui/action` (`send_prompt`, `cancel`, `approve`/`reject`, `switch_model`/role/mode, `drain_worker`/worker control, `open_shell`, panel toggle/refresh). `Rust → Lua`: `view/patch` (panel adı, satırlar, `extmark` highlight'ları), `view/toast`, `view/open_diff` (eski/yeni içerik + onay id), `view/open_term` (uzak PTY shell komutu).
+- [ ] **N3 — İstemci akışlarını `AppState`'e bağla.** Mevcut `session.rs`, `fleet/ctl.rs` ve `admin/api.rs` istemci akışlarını `AppState` olay/aksiyon döngüsüne entegre et.
+
+### Faz 3 — Gömülü Lua Runtime ve `NVIM_APPNAME` Launcher
+- [ ] **N4 — Minimal Lua runtime modülleri.** `crates/client/nvim/` altında `init.lua` (izole ayarlar, temel keymap'ler, `nvim-bridge` başlatıcı), `rpc.lua` (`jobstart` + NDJSON satır ayrıştırıcı/gönderici), `panels.lua` (`buflisted=false`, `bufhidden="hide"` gizli buffer yöneticisi: `chat`, `workers`, `approvals`, `settings`, `logs`, `term`) ve `diff.lua` (native `diffthis` onay görünümü) dosyalarını oluştur.
+- [ ] **N5 — Lua gömme ve `NVIM_APPNAME` launcher.** Lua dosyalarını `include_str!` / `rust-embed` ile `client` binary'sine göm; sürüm/hash bazlı `~/.cache/mini-harness/nvim-rt/` çıkarımı ve `NVIM_APPNAME=mini-harness` ile başlatan `client ui` (veya varsayılan etkileşimli) launcher alt komutunu ekle.
+
+### Faz 4 — Yeni Mimari Sonrası Öncelikli Devam Sırası (Aşağıdaki Bölümlere Referans)
+Yeni multi-crate + Neovim mimarisi oturduktan sonra sırayla ele alınacak kritik açık maddeler:
+- **Kullanılabilirlik & Pratik Güvenlik:** `U1`, `U4`, `U5`, `U6`, `U7`, `U8`, `U11`
+- **Kritik Hatalar / Pürüzler:** `D7`, `D4`, `D8`, `D3`
+- **Prompt Cache & Subagent Optimizasyonu:** `C11`, `C12`, `C13`, `C15`
+- **Güvenlik & RMM:** `G14`, `G15`, `R1–R12`
+
+---
+
 ## Kullanılabilirlik & Pratik Güvenlik (2026-11-27) — ÖNCELİKLİ
 
 Kullanıcı geri bildirimi: güvenlik katmanları projeyi kullanılmaz hale getirdi (çok bayrak, her şey varsayılan kapalı, sessiz `denied`/`unauthorized`, ayarlar sadece CLI'dan). Hedef: makul temel güvenlik + otomasyon/yardımcılar + web panelinden ayar yönetimi. G5–G15 bu maddelerden sonra, bu çerçeveye uydurularak yapılmalı.
@@ -62,6 +114,12 @@ Hedef: fleet'in şirket laptop/masaüstüleri için uzaktan yönetim aracı (RMM
 
 - [x] TUI ve REPL tarafında `/model` ve `/reason` komutları birleştirilecek **veya** TUI'deki `Ctrl+P` model + reasoning seçicisi (sağ/sol yön tuşlarıyla reasoning seçimi) tek standart akış haline getirilip `/model` ve `/reason` komutları kaldırılacak. — ✅ tamamlandı (2026-11-28): `/model <num|id|backend/model> [reasoning]` tek komut (argümansız çağrı reasoning'i de gösterir); `/reason`/`/reasoning`/`/effort` komut listesinden kaldırıldı (yazılırsa göç ipucu verir); TUI'de Ctrl+P tek standart akış olarak korundu.
 - Etkilenecek yerler: `src/ui.rs`, `src/repl.rs` (yardım metinleri, slash komut listesi/autocomplete ve dokümantasyon dahil).
+
+---
+
+## ~~OpenCode Tarzı TUI Yeniden Tasarımı (2026-11-28)~~ — İPTAL EDİLDİ (2026-12-02)
+
+> **İptal edildi:** `ratatui` tabanlı TUI (`src/ui.rs`, `T1`–`T6` ve `docs/opencode_tui_plan.md`) emekliye ayrılmıştır. Güncel UI ve multi-crate mimari planı için yukarıdaki **"Mimari Yeniden Yapılandırma: Multi-Crate Workspace & İzole Neovim Arayüzü (2026-12-02)"** (`M1`–`M4`, `N1`–`N5`) bölümüne bakın.
 
 ---
 
@@ -130,7 +188,7 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 
 ## Fleet Manager & Konsol Erişimi — Eksikler / Öneriler (2026-11-26)
 
-> `ADMIN_TUI_PLAN.md`'deki Faz 2a (worker prompt + streaming exec) ve Faz 2b (WS + PTY shell, `--allow-remote-shell`, ticket + Origin, kredi penceresi) **burada tekrar edilmedi**; aşağıdakiler bunların üzerine eklenmesi önerilenler.
+> `docs/admin_tui_plan.md`'deki Faz 2a (worker prompt + streaming exec) ve Faz 2b (WS + PTY shell, `--allow-remote-shell`, ticket + Origin, kredi penceresi) **burada tekrar edilmedi**; aşağıdakiler bunların üzerine eklenmesi önerilenler.
 
 > **Durum (2026-11-27):** Faz 2a ✅ tamamlandı — admin'den worker'a prompt (`AdminWorkerHub`, SSE) ve akışlı exec (`fleet/exec_stream`, 16 KiB parçalar, gap sayımı, iptal; eski worker'lar için shell tool fallback). Faz 2b ✅ tamamlandı — `--allow-remote-shell` (feature `shell-pty`), PTY + bwrap sandbox (yoksa reddedilir), 256 KiB kredi penceresi, idle/max timeout, worker başına limit; tek kullanımlık 30 sn'lik ticket (principal/oturum/worker/IP'ye bağlı, step-up gerekli), WS'de katı Origin kontrolü, 64 KiB frame, admin RBAC, açılış/kapanış audit'i; web'de xterm.js terminali (CSP nonce).
 >

@@ -33,7 +33,7 @@ use crate::fleet::proto::{
     SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, ShellCloseParams,
     ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
     WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams,
-    WorkerProcess, b64_decode, b64_encode, backoff_delay, digest_hex, event_to_json, random_hex,
+    WorkerProcess, b64_decode, b64_encode, backoff_delay, digest_hex, random_hex,
     read_line_capped, validate_session_id, validate_upload_id, validate_worker_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
@@ -2639,7 +2639,7 @@ async fn execute_fleet_task(
                     });
                 }
                 other => {
-                    if let Some(ev_json) = event_to_json(&other) {
+                    if let Some(ev_json) = crate::acp::callbacks::event_to_json(&other) {
                         seq += 1;
                         let _ = pump_rpc
                             .notify(
