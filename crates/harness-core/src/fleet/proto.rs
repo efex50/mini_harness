@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::fleet::health::WorkerHealth;
@@ -930,9 +930,8 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::callbacks::{PendingPermission, PermissionDecision};
+    use serde_json::json;
     use tokio::io::BufReader;
-    use tokio::sync::oneshot;
 
     fn sample_worker(id: &str, tags: Vec<&str>) -> WorkerInfo {
         WorkerInfo {

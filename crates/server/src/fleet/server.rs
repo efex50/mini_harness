@@ -1792,7 +1792,10 @@ where
             let needs_approval_guess = act_info
                 .require_approval
                 .unwrap_or(state.cfg.require_worker_approval);
-            if let Err(err) = state.inventory.ensure_activation_capacity(needs_approval_guess) {
+            if let Err(err) = state
+                .inventory
+                .ensure_activation_capacity(needs_approval_guess)
+            {
                 state.audit.denied_coalesced(
                     "auth.worker",
                     AuditActor::new("worker")
@@ -2621,10 +2624,13 @@ where
             // Tell the worker why it is being dropped instead of a silent kill
             // (neon review). Best effort: the RPC channel may already be gone.
             let _ = rpc
-                .notify("worker/kicked", serde_json::json!({
-                    "code": "capacity",
-                    "message": format!("worker registration refused: {err:#}"),
-                }))
+                .notify(
+                    "worker/kicked",
+                    serde_json::json!({
+                        "code": "capacity",
+                        "message": format!("worker registration refused: {err:#}"),
+                    }),
+                )
                 .await;
             let _ = kill_tx.send(true);
             return Ok(());
@@ -6080,9 +6086,7 @@ mod tests {
         assert!(scope_check_action(Some(&edit_only), "fleet/tool", &tool_req("ls")).is_some());
 
         let sub_only = scope(&["subagent"]);
-        assert!(
-            scope_check_action(Some(&sub_only), "fleet/tool", &tool_req("subagent")).is_none()
-        );
+        assert!(scope_check_action(Some(&sub_only), "fleet/tool", &tool_req("subagent")).is_none());
         assert!(scope_check_action(Some(&sub_only), "fleet/tool", &tool_req("edit")).is_some());
 
         // Empty actions (legacy allow-all tokens) keep working for every tool.
@@ -6642,7 +6646,13 @@ mod tests {
 
         // AdminOperator cannot cancel a Ctl task -> ERR_DENIED.
         let err = state
-            .cancel_task("t-ctl", CancelAuthority::AdminOperator, None, Some("w1"), None)
+            .cancel_task(
+                "t-ctl",
+                CancelAuthority::AdminOperator,
+                None,
+                Some("w1"),
+                None,
+            )
             .unwrap_err();
         assert_eq!(err.0, ERR_DENIED);
         assert!(!*ctl_kill.borrow());
@@ -6650,7 +6660,13 @@ mod tests {
         // expected_worker mismatch returns Ok(false) without cancelling.
         assert!(
             !state
-                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w1"), None)
+                .cancel_task(
+                    "t-adm",
+                    CancelAuthority::AdminOperator,
+                    None,
+                    Some("w1"),
+                    None
+                )
                 .unwrap()
         );
         assert!(!*adm_kill.borrow());
@@ -6658,7 +6674,13 @@ mod tests {
         // AdminOperator can cancel an Admin task when worker matches.
         assert!(
             state
-                .cancel_task("t-adm", CancelAuthority::AdminOperator, None, Some("w2"), None)
+                .cancel_task(
+                    "t-adm",
+                    CancelAuthority::AdminOperator,
+                    None,
+                    Some("w2"),
+                    None
+                )
                 .unwrap()
         );
         assert!(*adm_kill.borrow());

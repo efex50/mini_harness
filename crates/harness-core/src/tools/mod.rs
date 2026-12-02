@@ -1,15 +1,9 @@
 pub mod edit;
-pub mod fleet;
 pub mod ignore;
 pub mod ls;
 pub mod read;
-pub mod roles;
 pub mod search;
 pub mod shell;
-pub mod subagent;
-pub mod subagent_pool;
-
-pub use subagent::{AdvisorRuntime, RemoteSubagentTarget};
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +13,9 @@ use anyhow::{Context, bail};
 pub const HARNESS_MCP_SERVER_NAME: &str = "mini-harness";
 pub const HARNESS_TOOL_NAMES: &[&str] =
     &["ls", "read", "edit", "shell", "search", "subagent", "fleet"];
+
+/// Alias kept for API clarity: result of executing a harness tool.
+pub type ToolOutput = ToolResult;
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceGuard {
@@ -231,7 +228,7 @@ pub fn content_hash(bytes: &[u8]) -> String {
     hasher.finish()
 }
 
-pub fn tool_schemas() -> Vec<serde_json::Value> {
+pub fn core_tool_schemas() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({
             "name": "ls",
@@ -441,231 +438,13 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                 "additionalProperties": false
             }
         }),
-        serde_json::json!({
-            "name": "subagent",
-            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "description": "Subagent action: 'run' (default), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', or 'cancel'."
-                    },
-                    "job_id": {
-                        "type": "string",
-                        "description": "Background subagent job ID for 'status', 'wait', or 'cancel' actions."
-                    },
-                    "role": {
-                        "type": "string",
-                        "description": "Subagent role, resolved to a backend-specific model and reasoning level from settings. 'coder': write or fix code. 'designer': architecture, UI/UX and design decisions. 'fast': quick searches, summaries, mechanical edits. 'custom' (default when role is omitted): special needs, you choose backend/model/reasoning freely. Short form 'role/backend' (e.g. 'coder/claude', 'fast/agy') is accepted. With a role, 'backend' is optional (settings default, falls back to the other backend if not installed; the result states the role, backend, model and reasoning actually used), and an explicit 'model' or 'reasoning' overrides that role's default. Unknown roles fail with an error."
-                    },
-                    "backend": {
-                        "type": "string",
-                        "description": "ACP backend preset: primary backends 'agy' (default) and 'claude', with aliases 'gemini'/'gemini-acp' (-> 'agy') and 'claude-adapter'/'claude-agent-acp' (-> 'claude'), or 'custom' (with cmd)."
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "Task prompt to send to the subagent (required for 'run' unless dry_run=true, and for 'advise')."
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "Optional model identifier to select on the subagent session (use dry_run=true to inspect available models). Passing an explicit model is recommended (e.g. 'haiku' or 'sonnet' on 'claude', 'gemini-4-hydrogen' on 'agy') to avoid running on a backend's default model; unknown model values fail with an error."
-                    },
-                    "reasoning": {
-                        "type": "string",
-                        "description": "Optional reasoning / thinking effort level (e.g. 'low', 'medium', 'high', 'xhigh', 'max', 'default')."
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Working directory relative to the workspace root (default '.')."
-                    },
-                    "permission": {
-                        "type": "string",
-                        "description": "Permission mode for the subagent: 'auto-read' (default), 'plan' (read-only, no edits or commands) or 'auto-all'."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 1000,
-                        "description": "Timeout in milliseconds (minimum 1000). Default 120000 for foreground runs; background runs have no timeout unless this is set. The upper bound is configurable (settings subagent_max_timeout_ms, default 3600000)."
-                    },
-                    "allow_agent_tools": {
-                        "type": "boolean",
-                        "description": "Allow the subagent's built-in tools instead of strictly enforcing mini-harness MCP tools (default false)."
-                    },
-                    "cmd": {
-                        "type": "string",
-                        "description": "Optional custom ACP command override."
-                    },
-                    "background": {
-                        "type": "boolean",
-                        "description": "Launch the subagent asynchronously and return a job_id immediately (default false)."
-                    },
-                    "resume_session": {
-                        "type": "string",
-                        "description": "Optional prior ACP session ID to resume for follow-up turns; unknown resume_session values fail with an error."
-                    },
-                    "dry_run": {
-                        "type": "boolean",
-                        "description": "Inspect installed backends, resolution details, and models without executing a prompt (default false)."
-                    },
-                    "worker": {
-                        "type": "string",
-                        "description": "Optional connected fleet worker ID to execute this subagent on remotely via the fleet server."
-                    },
-                    "advisor": {
-                        "type": "boolean",
-                        "description": "Opt-in to enable a senior technical advisor for this subagent via subagent(action=\"advise\") (default false)."
-                    },
-                    "advisor_backend": {
-                        "type": "string",
-                        "description": "Optional backend override for the subagent's advisor (e.g. 'claude', 'agy')."
-                    },
-                    "advisor_model": {
-                        "type": "string",
-                        "description": "Optional model override for the subagent's advisor (e.g. 'opus', 'gemini-4-neon')."
-                    },
-                    "advisor_role": {
-                        "type": "string",
-                        "description": "Optional role ('coder', 'designer', 'fast') to pick the advisor's backend, model and reasoning from the role table."
-                    },
-                    "advisor_max_calls": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 5,
-                        "description": "Maximum advisor calls allowed for this subagent (1..=5, default 3)."
-                    }
-                },
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "fleet",
-            "description": "Inspect connected fleet workers or run commands, harness tools, or agent prompts across remote fleet workers via the fleet server.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "description": "Fleet action: 'list' (default), 'exec' (shell fan-out), 'tool' (harness tool fan-out), or 'prompt' (run agent prompt on a single worker)."
-                    },
-                    "selector": {
-                        "type": "string",
-                        "description": "Worker selector: 'all', 'tag:<name>', '<worker_id>', or comma-separated unions (required for 'exec', 'tool', and 'prompt'; optional filter for 'list')."
-                    },
-                    "command": {
-                        "type": "string",
-                        "description": "Shell command to execute when action='exec'."
-                    },
-                    "tool_name": {
-                        "type": "string",
-                        "description": "Harness tool name ('ls', 'read', 'edit', 'shell', 'search', etc.) when action='tool'."
-                    },
-                    "tool_args": {
-                        "type": "object",
-                        "description": "JSON arguments object for the target harness tool when action='tool'."
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "Task prompt to send to the matched worker when action='prompt'."
-                    },
-                    "backend": {
-                        "type": "string",
-                        "description": "Optional ACP backend preset for action='prompt' (e.g. 'agy', 'claude')."
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "Optional model identifier for action='prompt'."
-                    },
-                    "reasoning": {
-                        "type": "string",
-                        "description": "Optional reasoning / thinking effort level for action='prompt'."
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Optional working directory relative to each worker's workspace root for action='exec'."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 100,
-                        "description": "Timeout in milliseconds (default 30000 for 'exec'/'tool', or converted to seconds with 1800s default for 'prompt')."
-                    },
-                    "parallel": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 128,
-                        "description": "Maximum concurrent workers for 'exec'/'tool' fan-out (default 64)."
-                    },
-                    "server": {
-                        "type": "string",
-                        "description": "Optional fleet server address override (host[:port], defaults to MINI_HARNESS_SERVER or 127.0.0.1:7878)."
-                    },
-                    "advisor": {
-                        "type": "boolean",
-                        "description": "Opt-in to enable a senior technical advisor for action='prompt' via subagent(action=\"advise\") (default false)."
-                    },
-                    "advisor_backend": {
-                        "type": "string",
-                        "description": "Optional backend override for the remote prompt's advisor."
-                    },
-                    "advisor_model": {
-                        "type": "string",
-                        "description": "Optional model override for the remote prompt's advisor."
-                    },
-                    "role": {
-                        "type": "string",
-                        "description": "Optional role for action='prompt': 'coder', 'designer', 'fast' or 'custom' (also 'role/backend', e.g. 'coder/claude'). Resolved locally to backend/model/reasoning from settings; explicit model/reasoning override the role defaults."
-                    },
-                    "advisor_role": {
-                        "type": "string",
-                        "description": "Optional role ('coder', 'designer', 'fast') selecting the remote prompt's advisor backend/model/reasoning."
-                    },
-                    "advisor_max_calls": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 5,
-                        "description": "Maximum advisor calls allowed for action='prompt' (1..=5, default 3)."
-                    }
-                },
-                "additionalProperties": false
-            }
-        }),
     ]
 }
 
-pub async fn execute_tool(
+pub async fn execute_core_tool(
     guard: &WorkspaceGuard,
     name: &str,
     args: serde_json::Value,
-) -> ToolResult {
-    execute_tool_with_context(guard, name, args, subagent::current_depth_from_env(), None).await
-}
-
-pub async fn execute_tool_with_depth(
-    guard: &WorkspaceGuard,
-    name: &str,
-    args: serde_json::Value,
-    subagent_depth: usize,
-) -> ToolResult {
-    execute_tool_with_context(guard, name, args, subagent_depth, None).await
-}
-
-pub async fn execute_tool_with_context(
-    guard: &WorkspaceGuard,
-    name: &str,
-    args: serde_json::Value,
-    subagent_depth: usize,
-    remote: Option<RemoteSubagentTarget>,
-) -> ToolResult {
-    execute_tool_full(guard, name, args, subagent_depth, remote, None).await
-}
-
-pub async fn execute_tool_full(
-    guard: &WorkspaceGuard,
-    name: &str,
-    args: serde_json::Value,
-    subagent_depth: usize,
-    remote: Option<RemoteSubagentTarget>,
-    advisor_runtime: Option<std::sync::Arc<AdvisorRuntime>>,
 ) -> ToolResult {
     let result = match name {
         "ls" => {
@@ -706,33 +485,6 @@ pub async fn execute_tool_full(
                 Err(e) => return ToolResult::err(format!("invalid arguments for search: {e}")),
             };
             search::run_search(guard, parsed)
-        }
-        "subagent" => {
-            let parsed: subagent::SubagentArgs = match serde_json::from_value(args) {
-                Ok(v) => v,
-                Err(e) => {
-                    return ToolResult::err(format!("invalid arguments for subagent: {e}"));
-                }
-            };
-            subagent::run_subagent_with_full_context(
-                guard,
-                parsed,
-                subagent_depth,
-                remote,
-                advisor_runtime,
-            )
-            .await
-        }
-        "fleet" => {
-            let parsed: fleet::FleetToolArgs = if args.is_null() {
-                fleet::FleetToolArgs::default()
-            } else {
-                match serde_json::from_value(args) {
-                    Ok(v) => v,
-                    Err(e) => return ToolResult::err(format!("invalid arguments for fleet: {e}")),
-                }
-            };
-            fleet::run_fleet_tool_mcp(parsed, remote.as_ref()).await
         }
         _ => return ToolResult::err(format!("unknown tool: {name}")),
     };
@@ -830,91 +582,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_schemas_cover_all_tools() {
-        let schemas = tool_schemas();
+    fn core_tool_schemas_cover_core_tools() {
+        let schemas = core_tool_schemas();
         let names: Vec<&str> = schemas
             .iter()
             .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(names, HARNESS_TOOL_NAMES);
-
-        let edit_props =
-            schemas.iter().find(|s| s["name"] == "edit").unwrap()["inputSchema"]["properties"]
-                .as_object()
-                .unwrap();
-        assert!(edit_props.contains_key("expected_hash"));
-
-        let search_props =
-            schemas.iter().find(|s| s["name"] == "search").unwrap()["inputSchema"]["properties"]
-                .as_object()
-                .unwrap();
-        assert!(search_props.contains_key("regex"));
-        assert!(search_props.contains_key("context_lines"));
-        assert!(search_props.contains_key("files_only"));
-
-        let shell_schema = schemas.iter().find(|s| s["name"] == "shell").unwrap();
-        let shell_desc = shell_schema["description"].as_str().unwrap();
-        assert!(shell_desc.contains("--unshare-net"));
-        assert!(shell_desc.contains(".git/hooks"));
-        assert!(shell_desc.contains(".git/config"));
-        let max_out_desc = shell_schema["inputSchema"]["properties"]["max_output"]["description"]
-            .as_str()
-            .unwrap();
-        assert!(
-            max_out_desc.contains("stdout and stderr each capped up to max_output; default 20480")
-        );
-
-        let sub_props =
-            schemas.iter().find(|s| s["name"] == "subagent").unwrap()["inputSchema"]["properties"]
-                .as_object()
-                .unwrap();
-        let backend_desc = sub_props["backend"]["description"].as_str().unwrap();
-        assert!(backend_desc.contains("'agy' (default)"));
-        assert!(backend_desc.contains("'claude'"));
-        assert!(backend_desc.contains("'gemini-acp'"));
-        assert!(backend_desc.contains("'claude-agent-acp'"));
-        let model_desc = sub_props["model"]["description"].as_str().unwrap();
-        assert!(model_desc.contains("unknown model"));
-        let resume_desc = sub_props["resume_session"]["description"].as_str().unwrap();
-        assert!(resume_desc.contains("unknown resume_session"));
-        assert!(sub_props.contains_key("worker"));
-        let role_desc = sub_props["role"]["description"].as_str().unwrap();
-        for needle in [
-            "'coder'",
-            "'designer'",
-            "'fast'",
-            "'custom'",
-            "role/backend",
-            "overrides",
-        ] {
-            assert!(
-                role_desc.contains(needle),
-                "role description lacks {needle}"
-            );
-        }
-        assert!(sub_props["timeout_ms"].get("maximum").is_none());
-
-        let fleet_props =
-            schemas.iter().find(|s| s["name"] == "fleet").unwrap()["inputSchema"]["properties"]
-                .as_object()
-                .unwrap();
-        for key in [
-            "action",
-            "selector",
-            "command",
-            "tool_name",
-            "tool_args",
-            "prompt",
-            "backend",
-            "model",
-            "reasoning",
-            "cwd",
-            "timeout_ms",
-            "parallel",
-            "server",
-        ] {
-            assert!(fleet_props.contains_key(key), "missing fleet prop {key}");
-        }
+        assert_eq!(names, ["ls", "read", "edit", "shell", "search"]);
     }
 
     #[test]

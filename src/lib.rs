@@ -1,19 +1,29 @@
-pub mod acp;
-#[cfg(feature = "admin-web")]
-pub mod admin;
-pub mod backends;
-pub mod config;
-pub mod fleet;
-pub mod history;
-pub mod mcp;
-pub mod permission;
+//! Thin facade re-exporting the workspace crates under the historical `mini_harness::*` paths.
+
 #[cfg(feature = "server")]
-pub mod remote;
+pub use server::{admin, remote};
+
 #[cfg(feature = "client")]
-pub mod repl;
-pub mod rpc;
-#[cfg(feature = "client")]
-pub mod session;
-pub mod settings;
-pub mod tls;
-pub mod tools;
+pub use client::{repl, session};
+
+pub use harness_agent::{acp, backends, config, history, mcp, settings, tools};
+pub use harness_core::{permission, rpc};
+
+pub mod fleet {
+    pub use harness_agent::fleet::*;
+
+    #[cfg(feature = "server")]
+    pub use ::server::fleet::{
+        AdminCore, audit, inventory, registry, runbooks, server, task_history, tokens,
+    };
+    #[cfg(all(unix, feature = "shell-pty"))]
+    pub use ::worker::fleet::pty;
+    #[cfg(feature = "worker")]
+    pub use ::worker::fleet::worker;
+}
+
+pub mod tls {
+    pub use harness_core::tls::*;
+    #[cfg(feature = "server")]
+    pub use server::tls::generate_self_signed_cert;
+}

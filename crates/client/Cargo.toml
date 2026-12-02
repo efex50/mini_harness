@@ -1,0 +1,30 @@
+[package]
+name = "client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Interactive REPL and one-shot client for the ACP bridge"
+
+[dependencies]
+harness-core.workspace = true
+harness-agent.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "client"
+path = "src/main.rs"

@@ -27,7 +27,11 @@ pub const MIN_RECOMMENDED_SECRET_LEN: usize = 32;
 /// diversity. Called when the server builds its token store / admin credentials (G8).
 pub fn warn_if_weak_secret(label: &str, secret: &str) {
     let len = secret.trim().chars().count();
-    let distinct = secret.trim().chars().collect::<std::collections::HashSet<_>>().len();
+    let distinct = secret
+        .trim()
+        .chars()
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     let weak_len = len < MIN_RECOMMENDED_SECRET_LEN;
     let weak_entropy = len >= MIN_RECOMMENDED_SECRET_LEN && distinct < 8;
     if weak_len || weak_entropy {
@@ -626,7 +630,9 @@ impl TokenStore {
         ] {
             if let Some(raw) = val {
                 if raw.trim().is_empty() {
-                    bail!("{name} must not be empty (omit the flag instead of passing an empty value)");
+                    bail!(
+                        "{name} must not be empty (omit the flag instead of passing an empty value)"
+                    );
                 }
                 warn_if_weak_secret(name, raw);
             }
@@ -2107,25 +2113,32 @@ mod tests {
         for a in ["edit", "subagent"] {
             sc.actions.push(a.into());
         }
-        assert!(store
-            .create_with(
-                "x",
-                Role::Ctl,
-                CreateTokenOpts {
-                    ttl_secs: None,
-                    scope: Some(sc),
-                    ..Default::default()
-                }
-            )
-            .is_ok());
+        assert!(
+            store
+                .create_with(
+                    "x",
+                    Role::Ctl,
+                    CreateTokenOpts {
+                        ttl_secs: None,
+                        scope: Some(sc),
+                        ..Default::default()
+                    }
+                )
+                .is_ok()
+        );
     }
 
     #[test]
     fn worker_cli_token_never_authenticates_as_client_g5() {
         // `--worker-token` is a worker credential; presenting it to a client (legacy ACP)
         // connection must fail, with or without a separate legacy token configured.
-        let store = TokenStore::new(None, None, Some("worker-secret-0123456789abcdef".into()), None)
-            .unwrap();
+        let store = TokenStore::new(
+            None,
+            None,
+            Some("worker-secret-0123456789abcdef".into()),
+            None,
+        )
+        .unwrap();
         let peer: SocketAddr = "127.0.0.1:6000".parse().unwrap();
         assert_eq!(
             store
@@ -2164,8 +2177,13 @@ mod tests {
         );
 
         // Open-mode client role is not granted just because a worker token exists.
-        let store3 = TokenStore::new(None, None, Some("worker-secret-0123456789abcdef".into()), None)
-            .unwrap();
+        let store3 = TokenStore::new(
+            None,
+            None,
+            Some("worker-secret-0123456789abcdef".into()),
+            None,
+        )
+        .unwrap();
         // No client-role credential and no client records => open is allowed (loopback only
         // matters for ctl); verify worker token does not satisfy the client role.
         assert_eq!(
@@ -2183,7 +2201,10 @@ mod tests {
         assert_eq!(crate::fleet::tokens::action_for_tool("search"), "tool");
         assert_eq!(crate::fleet::tokens::action_for_tool("shell"), "exec");
         assert_eq!(crate::fleet::tokens::action_for_tool("edit"), "edit");
-        assert_eq!(crate::fleet::tokens::action_for_tool("subagent"), "subagent");
+        assert_eq!(
+            crate::fleet::tokens::action_for_tool("subagent"),
+            "subagent"
+        );
         // Unknown tools fail closed: they require `exec`.
         assert_eq!(crate::fleet::tokens::action_for_tool("mystery"), "exec");
     }

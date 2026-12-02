@@ -280,7 +280,12 @@ impl WorkerInventory {
     }
 
     /// G10: enforces the record / pending-queue caps for a *new* worker id.
-    fn check_capacity(&self, inner: &Inner, is_new: bool, will_be_pending: bool) -> anyhow::Result<()> {
+    fn check_capacity(
+        &self,
+        inner: &Inner,
+        is_new: bool,
+        will_be_pending: bool,
+    ) -> anyhow::Result<()> {
         if !is_new {
             return Ok(());
         }
@@ -367,11 +372,7 @@ impl WorkerInventory {
     pub fn record_pending(&self, info: &WorkerInfo, now: u64) -> anyhow::Result<WorkerRecord> {
         let mut inner = self.lock();
         let is_new = !inner.records.contains_key(&info.id);
-        let will_be_pending = is_new
-            || inner
-                .records
-                .get(&info.id)
-                .is_some_and(|r| !r.approved);
+        let will_be_pending = is_new || inner.records.get(&info.id).is_some_and(|r| !r.approved);
         self.check_capacity(&inner, is_new, will_be_pending)?;
         let rec = inner
             .records
@@ -857,7 +858,9 @@ mod tests {
         {
             let inv = WorkerInventory::open(&path).unwrap();
             assert!(inv.is_empty());
-            let eff = inv.record_connect(&info("w1", &["gpu", "linux"]), 1000).unwrap();
+            let eff = inv
+                .record_connect(&info("w1", &["gpu", "linux"]), 1000)
+                .unwrap();
             assert_eq!(eff, vec!["gpu".to_string(), "linux".to_string()]);
             inv.touch("w1", 1030);
             inv.patch(
@@ -887,7 +890,9 @@ mod tests {
         assert_eq!(WorkerInventory::live_total_secs(&rec, 9999), 100);
 
         // Reconnect keeps overrides, refreshes hello data, keeps first_seen.
-        let eff = inv.record_connect(&info("w1", &["gpu", "arm"]), 2000).unwrap();
+        let eff = inv
+            .record_connect(&info("w1", &["gpu", "arm"]), 2000)
+            .unwrap();
         assert_eq!(eff, vec!["arm".to_string(), "prod".to_string()]);
         assert_eq!(inv.get("w1").unwrap().first_seen, 1000);
         assert!(inv.forget("w1"));
@@ -921,7 +926,9 @@ mod tests {
             assert!(!rec.approved);
         }
         // One more pending worker is refused with a clear error.
-        let err = inv.record_pending(&info("w-overflow", &[]), 9999).unwrap_err();
+        let err = inv
+            .record_pending(&info("w-overflow", &[]), 9999)
+            .unwrap_err();
         assert!(err.to_string().contains("pending approval queue is full"));
 
         // Approving frees queue slots again.
@@ -931,7 +938,8 @@ mod tests {
         // The total record cap is enforced for new ids too.
         let inv2 = WorkerInventory::memory();
         for i in 0..MAX_INVENTORY_RECORDS {
-            inv2.record_connect(&info(&format!("w-{i}"), &[]), 1).unwrap();
+            inv2.record_connect(&info(&format!("w-{i}"), &[]), 1)
+                .unwrap();
         }
         let err = inv2.record_connect(&info("w-extra", &[]), 2).unwrap_err();
         assert!(err.to_string().contains("inventory is full"));
@@ -945,7 +953,9 @@ mod tests {
         let mut hi = info("w-big", &[]);
         hi.hostname = "h".repeat(5000);
         hi.os = "o".repeat(5000);
-        hi.tags = (0..100).map(|i| format!("tag-{i}-{}", "x".repeat(100))).collect();
+        hi.tags = (0..100)
+            .map(|i| format!("tag-{i}-{}", "x".repeat(100)))
+            .collect();
         inv.record_connect(&hi, 1).unwrap();
         let rec = inv.get("w-big").unwrap();
         assert_eq!(rec.hostname.chars().count(), MAX_HOSTNAME_LEN);
@@ -1000,7 +1010,9 @@ mod tests {
         assert!(!inv.is_approved("new-w"));
 
         // Refreshing preserves the original pending_since timestamp.
-        let p2 = inv.record_pending(&info("new-w", &["cpu", "fast"]), 600).unwrap();
+        let p2 = inv
+            .record_pending(&info("new-w", &["cpu", "fast"]), 600)
+            .unwrap();
         assert!(!p2.approved);
         assert_eq!(p2.pending_since, Some(500));
         assert_eq!(p2.last_seen, 600);

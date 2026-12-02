@@ -375,7 +375,10 @@ impl AdminAuth {
     /// G8: whether the `(IP, token)` bearer key has exhausted its attempt budget. Old
     /// windows are reset lazily; the map is pruned when it grows very large.
     fn is_bearer_rate_limited(&self, key: &(IpAddr, String), now: Instant) -> bool {
-        let mut limits = self.bearer_rate_limits.lock().expect("rate limit lock poisoned");
+        let mut limits = self
+            .bearer_rate_limits
+            .lock()
+            .expect("rate limit lock poisoned");
         if limits.len() > 10_000 {
             limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
         }
@@ -392,7 +395,10 @@ impl AdminAuth {
 
     /// G8: records a failed bearer attempt for the `(IP, token)` key.
     fn note_bearer_failure(&self, key: &(IpAddr, String), now: Instant) {
-        let mut limits = self.bearer_rate_limits.lock().expect("rate limit lock poisoned");
+        let mut limits = self
+            .bearer_rate_limits
+            .lock()
+            .expect("rate limit lock poisoned");
         let entry = limits.entry(key.clone()).or_insert(RateLimitEntry {
             window_start: now,
             failures: 0,
@@ -404,7 +410,10 @@ impl AdminAuth {
             entry.failures = entry.failures.saturating_add(1);
         }
         // Also count the failure against the IP-wide budget (distinct-token rotation).
-        let mut ip_limits = self.bearer_ip_failures.lock().expect("rate limit lock poisoned");
+        let mut ip_limits = self
+            .bearer_ip_failures
+            .lock()
+            .expect("rate limit lock poisoned");
         if ip_limits.len() > 10_000 {
             ip_limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
         }
@@ -422,7 +431,10 @@ impl AdminAuth {
 
     /// G8: whether the IP-wide bearer failure budget (across distinct tokens) is exhausted.
     fn is_bearer_ip_limited(&self, ip: &IpAddr, now: Instant) -> bool {
-        let mut limits = self.bearer_ip_failures.lock().expect("rate limit lock poisoned");
+        let mut limits = self
+            .bearer_ip_failures
+            .lock()
+            .expect("rate limit lock poisoned");
         if limits.len() > 10_000 {
             limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
         }
@@ -494,7 +506,9 @@ impl AdminAuth {
             // across distinct tokens so rotating candidate tokens cannot bypass it.
             let bearer_key = (peer.ip(), sha256_hex(bearer.as_bytes()));
             let now = Instant::now();
-            if self.is_bearer_rate_limited(&bearer_key, now) || self.is_bearer_ip_limited(&peer.ip(), now) {
+            if self.is_bearer_rate_limited(&bearer_key, now)
+                || self.is_bearer_ip_limited(&peer.ip(), now)
+            {
                 return Err(AuthFailure::RateLimited);
             }
             return match self.verify_credential(bearer, peer) {
@@ -927,20 +941,25 @@ mod tests {
             make_req(
                 "GET",
                 "/api/overview",
-                vec![("Host", "127.0.0.1:7879"), ("Authorization", &format!("Bearer {token}"))],
+                vec![
+                    ("Host", "127.0.0.1:7879"),
+                    ("Authorization", &format!("Bearer {token}")),
+                ],
             )
         };
 
         // Five wrong attempts with the same token succeed in reaching "unauthorized"...
         for _ in 0..RATE_LIMIT_MAX_ATTEMPTS {
             assert_eq!(
-                auth.authenticate_request(&req_with("wrong"), "http", ip).unwrap_err(),
+                auth.authenticate_request(&req_with("wrong"), "http", ip)
+                    .unwrap_err(),
                 AuthFailure::Unauthorized("invalid bearer token")
             );
         }
         // ...the sixth is rate limited (per (IP, token) budget).
         assert_eq!(
-            auth.authenticate_request(&req_with("wrong"), "http", ip).unwrap_err(),
+            auth.authenticate_request(&req_with("wrong"), "http", ip)
+                .unwrap_err(),
             AuthFailure::RateLimited
         );
 
@@ -952,7 +971,8 @@ mod tests {
 
         // Another wrong token from the same IP has its own fresh budget.
         assert_eq!(
-            auth.authenticate_request(&req_with("also-wrong"), "http", ip).unwrap_err(),
+            auth.authenticate_request(&req_with("also-wrong"), "http", ip)
+                .unwrap_err(),
             AuthFailure::Unauthorized("invalid bearer token")
         );
 
@@ -973,14 +993,16 @@ mod tests {
     #[test]
     fn bearer_token_rotation_is_bounded_per_ip_g8() {
         let bound: SocketAddr = "127.0.0.1:7879".parse().unwrap();
-        let (auth, _) =
-            AdminAuth::new(bound, "127.0.0.1:7879", Some("cli-secret"), &[]).unwrap();
+        let (auth, _) = AdminAuth::new(bound, "127.0.0.1:7879", Some("cli-secret"), &[]).unwrap();
         let ip: SocketAddr = "192.0.2.77:50001".parse().unwrap();
         let make_req = |token: String| {
             make_req(
                 "GET",
                 "/api/overview",
-                vec![("Host", "127.0.0.1:7879"), ("Authorization", &format!("Bearer {token}"))],
+                vec![
+                    ("Host", "127.0.0.1:7879"),
+                    ("Authorization", &format!("Bearer {token}")),
+                ],
             )
         };
 
@@ -1017,8 +1039,7 @@ mod tests {
     #[test]
     fn sse_revalidation_does_not_refresh_idle_timer_g12() {
         let bound: SocketAddr = "127.0.0.1:7879".parse().unwrap();
-        let (auth, _) =
-            AdminAuth::new(bound, "127.0.0.1:7879", Some("cli-secret"), &[]).unwrap();
+        let (auth, _) = AdminAuth::new(bound, "127.0.0.1:7879", Some("cli-secret"), &[]).unwrap();
         let (sid, csrf, principal) = auth.login(PEER, "cli-secret").unwrap();
         let ident = AdminIdentity {
             kind: AuthKind::Cookie {

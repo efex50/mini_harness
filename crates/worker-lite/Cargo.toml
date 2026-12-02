@@ -1,0 +1,18 @@
+[package]
+name = "worker-lite"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Minimal fleet worker daemon (exec, files, health, inventory; no ACP/PTY)"
+
+[dependencies]
+harness-core.workspace = true
+worker = { path = "../worker", default-features = false }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "worker-lite"
+path = "src/main.rs"

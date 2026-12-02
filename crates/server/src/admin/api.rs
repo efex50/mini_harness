@@ -54,7 +54,7 @@ use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars}
 use crate::fleet::tokens::{ActivationTokenOpts, AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::tls::TlsServerOptions;
 
-const ADMIN_HTML: &str = include_str!("../../web/dist/index.html");
+const ADMIN_HTML: &str = include_str!("../../../../web/dist/index.html");
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// How often an open SSE stream re-validates the credential behind it.
 const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);

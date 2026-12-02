@@ -1,5 +1,9 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom, Write};
+#[cfg(feature = "acp")]
+use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
+#[cfg(feature = "acp")]
+use std::io::{BufRead, BufReader as StdBufReader};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,33 +12,43 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, anyhow};
 use serde_json::{Value, json};
 use tokio::io::BufReader;
+#[cfg(feature = "acp")]
+use tokio::sync::RwLock;
 #[cfg(all(unix, feature = "shell-pty"))]
 use tokio::sync::oneshot;
-use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 
+#[cfg(feature = "acp")]
 use crate::acp::AcpSession;
+#[cfg(feature = "acp")]
 use crate::acp::callbacks::{CallbackHandler, HarnessEvent, PendingPermission, PermissionDecision};
+#[cfg(feature = "acp")]
 use crate::acp::types::{PermissionOption, SessionModels};
-use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
+#[cfg(feature = "acp")]
+use crate::config::{BackendPreset, HarnessConfig, parse_backend_name};
 use crate::fleet::health::{self, WorkerHealth};
 use crate::fleet::identity::{
     WORKER_CREDENTIAL_VERSION, WorkerCredentialFile, default_worker_identity_path,
     generate_ed25519_keypair, load_credential_file, save_credential_file, sign_auth_challenge,
 };
+#[cfg(feature = "acp")]
 use crate::fleet::proto::{
     APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
-    APPROVAL_TITLE_MAX_CHARS, AuthChallenge, AuthResponse, CancelTaskParams, ControlAction,
-    ControlParams, ERR_DENIED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY,
-    EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams,
-    ExecStreamParams, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES,
-    FILE_UPLOAD_IDLE_SECS, FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION,
-    FileListParams, FileReadParams, FileStatParams, FileWriteParams, FirstLine, FleetTicket,
-    LogLine, PermissionRequestParams, RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS,
-    SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, ShellCloseParams,
+    APPROVAL_TITLE_MAX_CHARS, FleetTicket, PermissionRequestParams, RunTaskParams,
+    SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES,
+    SESSIONS_LIST_MAX, validate_session_id,
+};
+use crate::fleet::proto::{
+    AuthChallenge, AuthResponse, CancelTaskParams, ControlAction, ControlParams, ERR_DENIED,
+    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
+    EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
+    FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS,
+    FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams,
+    FileReadParams, FileStatParams, FileWriteParams, FirstLine, LogLine, ShellCloseParams,
     ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
     WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams,
-    WorkerProcess, b64_decode, b64_encode, backoff_delay, digest_hex, random_hex,
-    read_line_capped, validate_session_id, validate_upload_id, validate_worker_id,
+    WorkerProcess, b64_decode, b64_encode, backoff_delay, digest_hex, random_hex, read_line_capped,
+    validate_upload_id, validate_worker_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::proto::{
@@ -43,11 +57,16 @@ use crate::fleet::proto::{
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::pty::PtyProcess;
+#[cfg(feature = "acp")]
 use crate::fleet::redact::redact_secrets;
+#[cfg(feature = "acp")]
 use crate::history::{HistoryEntry, HistoryStore, cwd_matches};
+use crate::permission::PermissionMode;
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
+#[cfg(feature = "acp")]
+use crate::tools::RemoteSubagentTarget;
 use crate::tools::shell::{ShellArgs, ShellChunk, run_shell_streaming};
-use crate::tools::{HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard};
+use crate::tools::{HARNESS_TOOL_NAMES, WorkspaceGuard};
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -124,17 +143,16 @@ pub fn default_worker_id() -> String {
 }
 
 fn advertised_tools(cfg: &WorkerConfig) -> Vec<String> {
-    match cfg.allow_tools {
-        Some(ref allowed) => HARNESS_TOOL_NAMES
-            .iter()
-            .filter(|name| allowed.iter().any(|a| a == *name))
-            .map(|name| (*name).to_string())
-            .collect(),
-        None => HARNESS_TOOL_NAMES
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect(),
-    }
+    HARNESS_TOOL_NAMES
+        .iter()
+        // worker-lite has no agent tools (subagent / fleet).
+        .filter(|name| cfg!(feature = "acp") || !matches!(**name, "subagent" | "fleet"))
+        .filter(|name| match cfg.allow_tools {
+            Some(ref allowed) => allowed.iter().any(|a| a == *name),
+            None => true,
+        })
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 pub const WORKER_LOG_MAX_LINES: usize = 1000;
@@ -314,6 +332,7 @@ struct ActiveExecEntry {
 struct WorkerRuntime {
     cfg: WorkerConfig,
     guard: WorkspaceGuard,
+    #[cfg(feature = "acp")]
     direct_handler: Arc<CallbackHandler>,
     rpc: RpcClient,
     log: WorkerLog,
@@ -451,9 +470,12 @@ impl WorkerRuntime {
         rpc: RpcClient,
         log: WorkerLog,
     ) -> Arc<Self> {
+        #[cfg(feature = "acp")]
         let (noop_tx, mut noop_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "acp")]
         tokio::spawn(async move { while noop_rx.recv().await.is_some() {} });
 
+        #[cfg(feature = "acp")]
         let direct_handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
@@ -479,6 +501,7 @@ impl WorkerRuntime {
         Arc::new(Self {
             cfg,
             guard,
+            #[cfg(feature = "acp")]
             direct_handler,
             rpc,
             log,
@@ -543,11 +566,20 @@ impl WorkerRuntime {
             "worker/kill" => {
                 self.handle_kill(req).await;
             }
+            #[cfg(feature = "acp")]
             "sessions/list" => {
                 self.handle_sessions_list(req).await;
             }
+            #[cfg(feature = "acp")]
             "sessions/history" => {
                 self.handle_sessions_history(req).await;
+            }
+            #[cfg(not(feature = "acp"))]
+            "sessions/list" | "sessions/history" | "fleet/run_task" => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, "not supported by worker-lite")
+                    .await;
             }
             "files/list" => {
                 self.handle_files_list(req).await;
@@ -564,6 +596,7 @@ impl WorkerRuntime {
             "harness/tool_call" => {
                 self.handle_tool_call(req).await;
             }
+            #[cfg(feature = "acp")]
             "fleet/run_task" => {
                 self.handle_run_task(req).await;
             }
@@ -818,6 +851,7 @@ impl WorkerRuntime {
         let _ = req.responder.ok(json!({ "killed": killed })).await;
     }
 
+    #[cfg(feature = "acp")]
     async fn running_session_snapshots(&self) -> Vec<RunningSessionInfo> {
         let tasks = self.active_tasks.lock().await;
         let mut out = Vec::new();
@@ -837,6 +871,7 @@ impl WorkerRuntime {
         out
     }
 
+    #[cfg(feature = "acp")]
     async fn handle_sessions_list(&self, req: IncomingRequest) {
         let limit = if req.params.is_null() {
             SESSIONS_LIST_MAX
@@ -888,6 +923,7 @@ impl WorkerRuntime {
         }
     }
 
+    #[cfg(feature = "acp")]
     async fn handle_sessions_history(&self, req: IncomingRequest) {
         let params: SessionHistoryParams = match serde_json::from_value(req.params) {
             Ok(p) => p,
@@ -1282,6 +1318,7 @@ impl WorkerRuntime {
             "name": params.name,
             "arguments": params.arguments,
         });
+        #[cfg(feature = "acp")]
         match self
             .direct_handler
             .handle_harness_tool_call(&forwarded)
@@ -1294,6 +1331,35 @@ impl WorkerRuntime {
                 let _ = req.responder.err(code, msg).await;
             }
         }
+        #[cfg(not(feature = "acp"))]
+        {
+            let _ = forwarded;
+            let res = self
+                .execute_core_tool_call(&params.name, params.arguments)
+                .await;
+            let _ = req.responder.ok(res).await;
+        }
+    }
+
+    /// worker-lite: run a core tool directly, applying the worker's `PermissionMode`.
+    #[cfg(not(feature = "acp"))]
+    async fn execute_core_tool_call(&self, name: &str, args: Value) -> Value {
+        let denied = |msg: String| json!({ "output": msg, "isError": true });
+        let allowed = match (self.cfg.permission, name) {
+            (_, "ls" | "read" | "search") => true,
+            (PermissionMode::AutoAll, _) => true,
+            (PermissionMode::AutoRead, _) => false,
+            (PermissionMode::Plan, _) => false,
+            (PermissionMode::Ask, _) => false,
+        };
+        if !allowed {
+            return denied(format!(
+                "tool '{name}' requires approval; denied in permission mode '{}' (worker-lite has no interactive approval)",
+                self.cfg.permission
+            ));
+        }
+        let res = harness_core::tools::execute_core_tool(&self.guard, name, args).await;
+        json!({ "output": res.output, "isError": res.is_error })
     }
 
     /// `fleet/exec_stream`: same gates as `harness/tool_call {name: "shell"}` (draining, inflight
@@ -1849,6 +1915,7 @@ impl WorkerRuntime {
         }
     }
 
+    #[cfg(feature = "acp")]
     async fn handle_run_task(self: &Arc<Self>, req: IncomingRequest) {
         if self.draining.load(Ordering::SeqCst) || !self.cfg.allow_prompt {
             let _ = req
@@ -2224,6 +2291,7 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+#[cfg(feature = "acp")]
 #[derive(Debug, Clone)]
 struct RunningSessionInfo {
     task_id: String,
@@ -2234,12 +2302,14 @@ struct RunningSessionInfo {
     model: Option<String>,
 }
 
+#[cfg(feature = "acp")]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct SessionsListParams {
     #[serde(default)]
     limit: Option<usize>,
 }
 
+#[cfg(feature = "acp")]
 #[derive(Debug, Clone, serde::Deserialize)]
 struct SessionHistoryParams {
     session_id: String,
@@ -2247,10 +2317,12 @@ struct SessionHistoryParams {
     max_bytes: Option<usize>,
 }
 
+#[cfg(feature = "acp")]
 fn sanitize_session_text(s: &str, max_chars: usize) -> String {
     truncate_chars(&redact_secrets(s), max_chars)
 }
 
+#[cfg(feature = "acp")]
 fn session_in_worker_cwd(
     store: &HistoryStore,
     cwd: &Path,
@@ -2260,6 +2332,7 @@ fn session_in_worker_cwd(
     Ok(sessions.iter().any(|s| s.session_id == session_id))
 }
 
+#[cfg(feature = "acp")]
 fn file_meta_matches_cwd(path: &Path, cwd: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -2284,6 +2357,7 @@ fn file_meta_matches_cwd(path: &Path, cwd: &Path) -> bool {
     false
 }
 
+#[cfg(feature = "acp")]
 fn list_worker_sessions(
     store: &HistoryStore,
     cwd: &Path,
@@ -2353,6 +2427,7 @@ fn list_worker_sessions(
     Ok(json!({ "sessions": sessions }))
 }
 
+#[cfg(feature = "acp")]
 fn get_worker_session_history(
     store: &HistoryStore,
     cwd: &Path,
@@ -2479,6 +2554,7 @@ fn get_worker_session_history(
     }))
 }
 
+#[cfg(feature = "acp")]
 async fn run_fleet_task(
     rt: Arc<WorkerRuntime>,
     params: RunTaskParams,
@@ -2525,6 +2601,7 @@ async fn run_fleet_task(
     rt.tasks_finished.notify_waiters();
 }
 
+#[cfg(feature = "acp")]
 async fn execute_fleet_task(
     rt: &WorkerRuntime,
     params: RunTaskParams,
@@ -2749,6 +2826,7 @@ async fn execute_fleet_task(
 ///
 /// Always selects from the worker's own `options` (never trusting server-supplied option IDs)
 /// and never produces `AllowAlways` for remote approvals.
+#[cfg(feature = "acp")]
 fn select_remote_permission_decision(
     allow: bool,
     options: &[PermissionOption],
@@ -2767,6 +2845,7 @@ fn select_remote_permission_decision(
     }
 }
 
+#[cfg(feature = "acp")]
 async fn handle_remote_permission_prompt(
     rpc: RpcClient,
     log: WorkerLog,
@@ -3468,7 +3547,7 @@ async fn run_worker_connection(
 
     let caps = WorkerCaps {
         tools: advertised_tools(cfg),
-        prompt: cfg.allow_prompt,
+        prompt: cfg!(feature = "acp") && cfg.allow_prompt,
         max_tasks: cfg.max_tasks,
         max_inflight: cfg.max_inflight,
         control: cfg.allow_remote_control,
@@ -3476,8 +3555,10 @@ async fn run_worker_connection(
         shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
         shell_reattach: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
         introspect: true,
-        remote_approval: cfg.permission == PermissionMode::Ask && cfg.allow_prompt,
-        sessions: cfg.persist_history,
+        remote_approval: cfg!(feature = "acp")
+            && cfg.permission == PermissionMode::Ask
+            && cfg.allow_prompt,
+        sessions: cfg!(feature = "acp") && cfg.persist_history,
         files: true,
         upload: cfg.allow_remote_upload,
         ed25519_auth: true,

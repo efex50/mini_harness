@@ -820,11 +820,14 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
             let tail_query = tail.trim_start().to_ascii_lowercase();
             // Resolve the first argument so second-arg suggestions match the *target*
             // model/backend, not the currently active one.
-            let (target_preset, target_model) =
-                match resolve_model_target_by_name(model_tok, ctx.backend_preset, &ctx.models.available) {
-                    Ok((preset, id)) => (preset.unwrap_or(ctx.backend_preset), Some(id)),
-                    Err(_) => (ctx.backend_preset, ctx.models.current_model.clone()),
-                };
+            let (target_preset, target_model) = match resolve_model_target_by_name(
+                model_tok,
+                ctx.backend_preset,
+                &ctx.models.available,
+            ) {
+                Ok((preset, id)) => (preset.unwrap_or(ctx.backend_preset), Some(id)),
+                Err(_) => (ctx.backend_preset, ctx.models.current_model.clone()),
+            };
             let same_backend = backends_equivalent(target_preset, ctx.backend_preset);
             let levels = reasoning_levels_for_session(
                 target_preset,
@@ -1084,7 +1087,10 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
                     None => String::new(),
                 };
                 if !val_query.is_empty() && "default".starts_with(val_query.as_str()) {
-                    let fill = format!("{cmd} replay {} default", arg.split_whitespace().next().unwrap_or(""));
+                    let fill = format!(
+                        "{cmd} replay {} default",
+                        arg.split_whitespace().next().unwrap_or("")
+                    );
                     if seen.insert(fill.clone()) {
                         out.push(ReplSuggestion {
                             fill,
@@ -3183,7 +3189,11 @@ async fn handle_model_command(
                     out_pal.reset()
                 );
             } else {
-                println!("{}Available reasoning levels:{}", out_pal.bold(), out_pal.reset());
+                println!(
+                    "{}Available reasoning levels:{}",
+                    out_pal.bold(),
+                    out_pal.reset()
+                );
             }
             for lvl in levels {
                 let is_active = current_reasoning.as_deref() == Some(lvl.id.as_str());
@@ -3517,10 +3527,8 @@ async fn switch_repl_backend(
     }
 }
 
-const REPLAYED_AFTER_SWITCH_NOTE: &str =
-    "[Conversation context replayed after backend switch]";
-const REPLAYED_AFTER_SWITCH_HINT: &str =
-    "Note: previous conversation replayed as context (disable: /settings replay backend-switch-replay off)";
+const REPLAYED_AFTER_SWITCH_NOTE: &str = "[Conversation context replayed after backend switch]";
+const REPLAYED_AFTER_SWITCH_HINT: &str = "Note: previous conversation replayed as context (disable: /settings replay backend-switch-replay off)";
 
 fn handle_read_command(guard: &WorkspaceGuard, rest: &str, out_pal: Palette, err_pal: Palette) {
     let args: Vec<&str> = rest.split_whitespace().collect();
@@ -4734,11 +4742,10 @@ mod tests {
                 "/settings reset",
             ]
         );
-        let replay_keys: Vec<String> =
-            compute_repl_suggestions("/settings replay ", &ctx)
-                .into_iter()
-                .map(|s| s.fill)
-                .collect();
+        let replay_keys: Vec<String> = compute_repl_suggestions("/settings replay ", &ctx)
+            .into_iter()
+            .map(|s| s.fill)
+            .collect();
         assert_eq!(
             replay_keys,
             vec![

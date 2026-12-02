@@ -724,7 +724,7 @@ fn summarize_entries(path: &Path, entries: &[HistoryEntry], mtime_secs: u64) -> 
     }
 }
 
-pub(crate) fn cwd_matches(
+pub fn cwd_matches(
     stored_cwd: &str,
     filter: &Path,
     canonical_filter: Option<&Path>,

@@ -40,10 +40,10 @@ Son TODO güncellemesinden beri tamamlanan, ancak TODO maddesi olmayan işler:
 - **Native Neovim Yetenekleri:** Uzak PTY shell için `vim.fn.termopen({ "<client_exe>", "shell", worker_id })`, `edit` tool onayları için native `diffthis`, syntax highlighting için yerleşik Tree-sitter.
 
 ### Faz 1 — Cargo Workspace Bölünmesi ve Ratatui TUI Temizliği
-- [ ] **M1 — Cargo Workspace yapısını kur.** Kök `Cargo.toml`'u workspace'e çevir; `crates/harness-core`, `crates/worker` (`worker-lite` ve tam `worker` binary/feature ayrımıyla), `crates/server` ve `crates/client` yapısını oluştur.
-- [ ] **M2 — `ratatui` TUI'yi devre dışı bırak ve temizle.** `src/ui.rs` dosyasını ve TUI bağımlılıklarını (`ratatui`, `crossterm`, `pulldown-cmark`, `syntect`, `nucleo-matcher`) kod tabanından kaldır.
-- [ ] **M3 — REPL'i `client` crate'ine taşı ve testleri doğrula.** `src/repl.rs`'yi `crates/client` altına taşı; `cargo build --workspace` ve mevcut tüm birim/entegrasyon testlerinin geçtiğini doğrula.
-- [ ] **M4 — `worker-lite` bağımlılık izolasyonu.** `worker-lite` binary'sinin ACP/PTY (ve TUI) bağımlılığı içermediğini `cargo tree` ile doğrula.
+- [x] **M1 — Cargo Workspace yapısını kur.** Kök `Cargo.toml`'u workspace'e çevir; `crates/harness-core`, `crates/worker` (`worker-lite` ve tam `worker` binary/feature ayrımıyla), `crates/server` ve `crates/client` yapısını oluştur. — ✅ tamamlandı (2026-12-03): 6 crate (`harness-core`, `harness-agent`, `worker`, `worker-lite`, `server`, `client`) + kök `mini_harness` facade.
+- [x] **M2 — `ratatui` TUI'yi devre dışı bırak ve temizle.** `src/ui.rs` dosyasını ve TUI bağımlılıklarını (`ratatui`, `crossterm`, `pulldown-cmark`, `syntect`, `nucleo-matcher`) kod tabanından kaldır. — ✅ tamamlandı (2026-12-03): `src/ui.rs` ve `ratatui` kaldırıldı (`crossterm` yalnızca `crates/client` REPL için tutuldu).
+- [x] **M3 — REPL'i `client` crate'ine taşı ve testleri doğrula.** `src/repl.rs`'yi `crates/client` altına taşı; `cargo build --workspace` ve mevcut tüm birim/entegrasyon testlerinin geçtiğini doğrula. — ✅ tamamlandı (2026-12-03): `crates/client/src/{repl,session}.rs` taşındı; 390 birim + 55 entegrasyon testi geçti.
+- [x] **M4 — `worker-lite` bağımlılık izolasyonu.** `worker-lite` binary'sinin ACP/PTY (ve TUI) bağımlılığı içermediğini `cargo tree` ile doğrula. — ✅ tamamlandı (2026-12-03): `cargo tree -p worker-lite -e normal` sıfır `harness-agent`/`ratatui`/`crossterm`/`rcgen`/`tokio-tungstenite`.
 
 ### Faz 2 — `nvim_bridge` Protokolü ve Rust State Motoru
 - [ ] **N1 — `nvim_bridge.rs` state makinesi ve NDJSON döngüsü.** `crates/client/src/nvim_bridge.rs` altında tek yönlü `AppState` (aktif ACP oturumu, streaming geçmiş, worker envanteri, onay kuyruğu, model/reasoning, usage/cache, ayarlar) ve `rpc.rs` tabanlı stdio NDJSON RPC döngüsünü kur.

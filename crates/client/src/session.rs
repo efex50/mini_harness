@@ -886,15 +886,13 @@ mod cache_notice_tests {
             replay_budget_tokens: Some(64),
             ..Default::default()
         };
-        let bounded = backend_switch_replay_from_entries(&entries, &tight)
-            .expect("budgeted replay");
+        let bounded =
+            backend_switch_replay_from_entries(&entries, &tight).expect("budgeted replay");
         assert!(bounded.chars().count() <= 64 * 4);
         // Most recent turn is kept when the budget is tight.
         assert!(bounded.contains("Assistant: hi!"));
 
         // Empty history -> no context even when enabled.
-        assert!(
-            backend_switch_replay_from_entries(&[], &HarnessSettings::default()).is_none()
-        );
+        assert!(backend_switch_replay_from_entries(&[], &HarnessSettings::default()).is_none());
     }
 }

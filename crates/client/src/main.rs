@@ -1,0 +1,169 @@
+use std::io::{self, IsTerminal, Read};
+use std::path::PathBuf;
+
+use anyhow::{Context, bail};
+use clap::Parser;
+
+use client::config::{BackendPreset, HarnessConfig, parse_backend_name};
+use client::permission::PermissionMode;
+use client::repl::run_repl;
+use client::session::{SessionSwitcher, run_oneshot};
+use client::tls::TlsClientOptions;
+use client::tools::WorkspaceGuard;
+
+const DEFAULT_SERVER_PORT: u16 = 7878;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "client",
+    version,
+    about = "REPL / one-shot client for the ACP bridge server"
+)]
+struct Cli {
+    /// Server address as host[:port] (port defaults to 7878)
+    #[arg(value_name = "HOST[:PORT]", env = "MINI_HARNESS_SERVER")]
+    server: String,
+
+    #[arg(long, env = "MINI_HARNESS_TOKEN")]
+    token: Option<String>,
+
+    #[arg(long, env = "MINI_HARNESS_TLS", default_value_t = false)]
+    tls: bool,
+    #[arg(long = "tls-ca", value_name = "PATH", env = "MINI_HARNESS_TLS_CA")]
+    tls_ca: Option<PathBuf>,
+    #[arg(
+        long = "tls-server-name",
+        value_name = "HOST",
+        env = "MINI_HARNESS_TLS_SERVER_NAME"
+    )]
+    tls_server_name: Option<String>,
+    #[arg(
+        long = "tls-insecure",
+        env = "MINI_HARNESS_TLS_INSECURE",
+        default_value_t = false
+    )]
+    tls_insecure: bool,
+
+    #[arg(long)]
+    backend: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    reasoning: Option<String>,
+    #[arg(long, default_value = ".")]
+    cwd: PathBuf,
+    /// One-shot prompt (omit for interactive REPL)
+    #[arg(short, long)]
+    prompt: Option<String>,
+    /// auto-read | plan | ask | auto-all
+    #[arg(long, default_value = "auto-read")]
+    permission: String,
+    #[arg(long, default_value_t = false)]
+    allow_agent_tools: bool,
+    #[arg(long, default_value_t = false)]
+    allow_outside_workspace: bool,
+    #[arg(long, default_value_t = false)]
+    show_thoughts: bool,
+    #[arg(long, default_value_t = false)]
+    repl: bool,
+    #[arg(long = "no-history", default_value_t = false)]
+    no_history: bool,
+}
+
+fn normalize_server_addr(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with('[') {
+        return if t.contains("]:") {
+            t.to_string()
+        } else {
+            format!("{t}:{DEFAULT_SERVER_PORT}")
+        };
+    }
+    if t.matches(':').count() > 1 {
+        return format!("[{t}]:{DEFAULT_SERVER_PORT}");
+    }
+    if t.contains(':') {
+        t.to_string()
+    } else {
+        format!("{t}:{DEFAULT_SERVER_PORT}")
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let permission = PermissionMode::parse(&cli.permission)
+        .with_context(|| format!("invalid --permission `{}`", cli.permission))?;
+    let preset: Option<BackendPreset> =
+        cli.backend.as_deref().map(parse_backend_name).transpose()?;
+    let backend_label = cli
+        .backend
+        .clone()
+        .unwrap_or_else(|| "remote-default".to_string());
+    let server = normalize_server_addr(&cli.server);
+    let remote_tls = {
+        let o = TlsClientOptions {
+            enabled: cli.tls,
+            ca_cert: cli.tls_ca,
+            server_name: cli.tls_server_name,
+            insecure_skip_verify: cli.tls_insecure,
+        };
+        if o.is_enabled() { Some(o) } else { None }
+    };
+    let guard = WorkspaceGuard::new(cli.cwd, cli.allow_outside_workspace)?;
+    let config = HarnessConfig {
+        backend: preset.unwrap_or(BackendPreset::Agy),
+        custom_cmd: None,
+        cwd: guard.root().to_path_buf(),
+        model: cli.model,
+        reasoning: cli.reasoning,
+        permission,
+        allow_agent_tools: cli.allow_agent_tools,
+        allow_outside_workspace: cli.allow_outside_workspace,
+        show_thoughts: cli.show_thoughts,
+        disable_mcp: false,
+        resume_session: None,
+        persist_history: !cli.no_history,
+    };
+    let interactive = cli.prompt.is_none()
+        && (cli.repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
+    let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let switcher = SessionSwitcher {
+        base_config: config,
+        remote_addr: Some(server.clone()),
+        remote_token: cli.token,
+        remote_tls,
+        remote_backend_override: preset,
+        events_tx,
+        interactive,
+    };
+
+    if interactive {
+        return run_repl(
+            None,
+            switcher,
+            guard,
+            events_rx,
+            backend_label,
+            Some(server),
+            cli.show_thoughts,
+        )
+        .await;
+    }
+    let prompt = match cli.prompt {
+        Some(p) => p,
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read prompt from stdin")?;
+            if buf.trim().is_empty() {
+                bail!("no prompt provided (use --prompt, --repl, pipe stdin, or run in a TTY)");
+            }
+            buf
+        }
+    };
+    let session = switcher.connect_initial(&guard).await?;
+    drop(switcher);
+    run_oneshot(session, events_rx, prompt, cli.show_thoughts).await
+}

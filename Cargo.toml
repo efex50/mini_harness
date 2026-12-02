@@ -1,57 +1,73 @@
-[package]
-name = "mini_harness"
-version = "0.1.0"
-edition = "2024"
-description = "Minimal ACP CLI harness for agy acp and claude acp with ls, read, edit, shell tools, and remote serve/connect bridge"
-
-[features]
-default = ["full"]
-full = ["server", "admin-web", "worker", "client", "shell-pty"]
-worker = []
-# Interactive remote PTY shell on workers (needs libc; Unix only, opt-in at runtime).
-shell-pty = ["worker"]
-client = [
-    "dep:crossterm",
-    "dep:unicode-segmentation",
-    "dep:unicode-width",
-    "dep:futures-util",
+[workspace]
+members = [
+    ".",
+    "crates/harness-core",
+    "crates/harness-agent",
+    "crates/worker",
+    "crates/worker-lite",
+    "crates/server",
+    "crates/client",
 ]
-server = ["dep:rcgen", "dep:futures-util"]
-admin-web = ["server", "dep:tokio-tungstenite"]
+resolver = "2"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-crossterm = { version = "0.29", features = ["event-stream"], optional = true }
-futures-util = { version = "0.3", optional = true }
-rcgen = { version = "0.13", optional = true }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = [
-    "io-std",
-    "io-util",
-    "macros",
-    "net",
-    "process",
-    "rt-multi-thread",
-    "signal",
-    "sync",
-    "time",
-] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
-tokio-tungstenite = { version = "0.26", optional = true, default-features = false }
-unicode-segmentation = { version = "1", optional = true }
-unicode-width = { version = "0.2", optional = true }
 webpki-roots = "0.26"
-
-[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+tempfile = "3"
+harness-core = { path = "crates/harness-core" }
+harness-agent = { path = "crates/harness-agent" }
+worker = { path = "crates/worker", default-features = false }
+server = { path = "crates/server" }
+client = { path = "crates/client" }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util = "0.3"
+rcgen = "0.13"
+tokio-tungstenite = { version = "0.26", default-features = false }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[package]
+name = "mini_harness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Minimal ACP CLI harness for agy acp and claude acp with ls, read, edit, shell tools, and remote serve/connect bridge"
+
+[features]
+default = ["full"]
+full = ["server", "admin-web", "worker", "client", "shell-pty"]
+worker = ["dep:worker", "worker/acp"]
+# Interactive remote PTY shell on workers (needs libc; Unix only, opt-in at runtime).
+shell-pty = ["worker", "worker/shell-pty"]
+client = ["dep:client"]
+server = ["dep:server"]
+admin-web = ["server"]
+
+[dependencies]
+harness-core.workspace = true
+harness-agent.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+worker = { workspace = true, optional = true }
+server = { workspace = true, optional = true }
+client = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile = "3"
+futures-util.workspace = true
+ring.workspace = true
+tempfile.workspace = true
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 
 [[test]]

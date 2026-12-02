@@ -1,0 +1,11 @@
+// worker-lite (no `acp`) intentionally leaves some shared plumbing unused.
+#![cfg_attr(not(feature = "acp"), allow(dead_code))]
+
+pub mod cli;
+pub mod fleet;
+
+#[cfg(feature = "acp")]
+pub use harness_agent::{acp, config, history, tools};
+#[cfg(not(feature = "acp"))]
+pub use harness_core::tools;
+pub use harness_core::{permission, rpc, tls};
