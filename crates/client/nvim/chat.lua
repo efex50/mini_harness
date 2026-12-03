@@ -6,7 +6,7 @@ local M = {}
 
 local ns = vim.api.nvim_create_namespace('mh_chat')
 local states = {}
-local config = { workspace_root = nil }
+local config = { workspace_root = nil, on_focus_prompt = nil }
 local MAX_FILE = 50 * 1024 * 1024
 
 local function uv()
@@ -41,6 +41,29 @@ local function current_state()
   return states[vim.api.nvim_get_current_tabpage()] or state_by_buf(vim.api.nvim_get_current_buf())
 end
 
+-- The chat buffer is read-only except inside this helper.
+local function write(buf, fn)
+  vim.bo[buf].modifiable = true
+  local ok, err = pcall(fn)
+  vim.bo[buf].modifiable = false
+  if not ok then
+    error(err, 0)
+  end
+end
+
+--- Display options for every window showing a chat buffer.
+function M.decorate(win)
+  pcall(function()
+    local wo = vim.wo[win][0]
+    wo.wrap = true
+    wo.linebreak = true
+    wo.breakindent = true
+    if vim.fn.has('nvim-0.10') == 1 then
+      wo.smoothscroll = true
+    end
+  end)
+end
+
 local function get_state(tab, create)
   tab = tab or vim.api.nvim_get_current_tabpage()
   local st = states[tab]
@@ -64,6 +87,7 @@ local function get_state(tab, create)
   }
   local buf = vim.api.nvim_create_buf(false, true)
   st.buf = buf
+  vim.bo[buf].modifiable = false
   vim.bo[buf].buftype = 'nofile'
   vim.bo[buf].bufhidden = 'hide'
   vim.bo[buf].swapfile = false
@@ -82,19 +106,45 @@ local function get_state(tab, create)
     buffer = buf,
     callback = function()
       pcall(function()
-        vim.wo.wrap = true
-        vim.wo.linebreak = true
-        vim.wo.conceallevel = 2
-        vim.wo.concealcursor = 'nc'
-        vim.wo.foldmethod = 'expr'
-        vim.wo.foldexpr = 'v:lua.MhChatFold(v:lnum)'
-        vim.wo.foldenable = true
-        vim.wo.foldlevel = 0
-        vim.wo.foldcolumn = '0'
+        local wo = vim.wo[0][0]
+        wo.conceallevel = 2
+        wo.concealcursor = 'nc'
+        wo.foldmethod = 'expr'
+        wo.foldexpr = 'v:lua.MhChatFold(v:lnum)'
+        wo.foldenable = true
+        wo.foldlevel = 0
+        wo.foldcolumn = '0'
       end)
     end,
     desc = 'mini-harness chat folding',
   })
+  vim.api.nvim_create_autocmd({ 'BufWinEnter', 'BufEnter' }, {
+    buffer = buf,
+    callback = function()
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        M.decorate(win)
+      end
+    end,
+    desc = 'mini-harness chat wrapping and scrolling',
+  })
+  for _, lhs in ipairs({ 'i', 'a', 'I', 'A', 'o', 'O' }) do
+    vim.keymap.set('n', lhs, function()
+      if config.on_focus_prompt then
+        config.on_focus_prompt(vim.api.nvim_get_current_tabpage())
+      end
+    end, { buffer = buf, silent = true, nowait = true, desc = 'write in the prompt' })
+  end
+  -- Move by screen line, so long wrapped messages scroll smoothly.
+  for lhs, rhs in pairs({
+    j = 'gj',
+    k = 'gk',
+    ['<Down>'] = 'g<Down>',
+    ['<Up>'] = 'g<Up>',
+    ['0'] = 'g0',
+    ['$'] = 'g$',
+  }) do
+    vim.keymap.set({ 'n', 'x' }, lhs, rhs, { buffer = buf, silent = true, desc = 'move by screen line' })
+  end
   vim.keymap.set('n', '<CR>', function()
     if M.fold_at_cursor(st) then
       vim.cmd('normal! za')
@@ -142,9 +192,9 @@ local function replace_block(st, block, text)
   end
   local follow = bottom_windows(st)
   local lines = split_lines(text)
-  vim.bo[st.buf].modifiable = true
-  vim.api.nvim_buf_set_text(st.buf, spos[1], spos[2], epos[1], epos[2], lines)
-  vim.bo[st.buf].modifiable = false
+  write(st.buf, function()
+    vim.api.nvim_buf_set_text(st.buf, spos[1], spos[2], epos[1], epos[2], lines)
+  end)
   st.stats.set_text = st.stats.set_text + 1
   pcall(vim.api.nvim_buf_del_extmark, st.buf, ns, block.end_mark)
   local erow = spos[1] + #lines - 1
@@ -229,6 +279,7 @@ end
 function M.setup(opts)
   opts = opts or {}
   config.workspace_root = opts.workspace_root or config.workspace_root
+  config.on_focus_prompt = opts.on_focus_prompt or config.on_focus_prompt
   for _, st in pairs(states) do
     st.workspace_root = config.workspace_root
   end
@@ -254,11 +305,12 @@ function M.begin_block(id, opts, tab)
   opts = opts or {}
   local st = get_state(tab, true)
   local buf = st.buf
-  vim.bo[buf].modifiable = true
   if st.has_content then
     local last = vim.api.nvim_buf_line_count(buf) - 1
     local line = vim.api.nvim_buf_get_lines(buf, last, last + 1, false)[1] or ''
-    vim.api.nvim_buf_set_text(buf, last, #line, last, #line, { '', '' })
+    write(buf, function()
+      vim.api.nvim_buf_set_text(buf, last, #line, last, #line, { '', '' })
+    end)
     st.stats.set_text = st.stats.set_text + 1
   end
   local row = vim.api.nvim_buf_line_count(buf) - 1
@@ -288,7 +340,6 @@ function M.begin_block(id, opts, tab)
     virt_lines_above = true,
     virt_lines = { { { header_text(opts), hl } } },
   })
-  vim.bo[buf].modifiable = false
   local block = {
     id = id,
     kind = kind,
@@ -328,9 +379,9 @@ function M.append(id, text, tab)
   end
   local follow = bottom_windows(st)
   local lines = split_lines(text)
-  vim.bo[st.buf].modifiable = true
-  vim.api.nvim_buf_set_text(st.buf, pos[1], pos[2], pos[1], pos[2], lines)
-  vim.bo[st.buf].modifiable = false
+  write(st.buf, function()
+    vim.api.nvim_buf_set_text(st.buf, pos[1], pos[2], pos[1], pos[2], lines)
+  end)
   st.stats.set_text = st.stats.set_text + 1
   st.stats.appends = st.stats.appends + 1
   st.fold_dirty = true
@@ -397,9 +448,9 @@ end
 function M.clear(tab)
   local st = get_state(tab, true)
   vim.api.nvim_buf_clear_namespace(st.buf, ns, 0, -1)
-  vim.bo[st.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, { '' })
-  vim.bo[st.buf].modifiable = false
+  write(st.buf, function()
+    vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, { '' })
+  end)
   st.blocks, st.order, st.fold_ids = {}, {}, {}
   st.fold_cache = {}
   st.fold_dirty = true

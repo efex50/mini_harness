@@ -7,6 +7,16 @@ local M = {}
 local states = {}
 local config = { submit_on_enter = false, on_submit = nil }
 local catalog = { commands = {}, args = {} }
+local WINBAR = '❯ Prompt · <C-CR> send · <CR> newline · <Tab> complete'
+
+--- Give a prompt window its own winbar. The window-local value wins over the
+--- global chat winbar, so later redraws cannot overwrite it; `[0]` keeps it
+--- from leaking to other buffers shown in the same window.
+function M.decorate(win)
+  pcall(function()
+    vim.wo[win][0].winbar = WINBAR
+  end)
+end
 
 local function notify(msg, level)
   vim.notify('mini-harness: ' .. msg, level or vim.log.levels.WARN)
@@ -70,6 +80,15 @@ local function get_state(tab, create)
       M.resize(buf)
     end,
     desc = 'mini-harness prompt window height',
+  })
+  vim.api.nvim_create_autocmd({ 'BufWinEnter', 'BufEnter' }, {
+    buffer = buf,
+    callback = function()
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        M.decorate(win)
+      end
+    end,
+    desc = 'mini-harness prompt winbar',
   })
 
   local function feed(keys)
@@ -147,7 +166,6 @@ function M.set_text(buf, text)
   end
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, split_lines(text or ''))
-  vim.bo[buf].modifiable = false
   local win = vim.fn.bufwinid(buf)
   if win ~= -1 then
     local count = vim.api.nvim_buf_line_count(buf)

@@ -70,6 +70,7 @@ local function load(name)
   return mod
 end
 
+local logger = load('logger')
 local rpc = load('rpc')
 local diff = load('diff')
 local chat = load('chat')
@@ -245,12 +246,12 @@ local function ensure_layout(tab)
     vim.api.nvim_win_set_buf(pwin, pbuf)
   end
 
+  chat.decorate(cwin)
+  prompt.decorate(pwin)
   prompt.resize(pbuf)
   pcall(function()
     vim.wo[cwin].number = false
     vim.wo[cwin].relativenumber = false
-    vim.wo[cwin].wrap = true
-    vim.wo[cwin].linebreak = true
     vim.wo[pwin].number = false
     vim.wo[pwin].relativenumber = false
     vim.wo[pwin].signcolumn = 'no'
@@ -263,15 +264,22 @@ local function ensure_layout(tab)
   return st
 end
 
-local function open_default_sidebar(tab)
-  if vim.o.columns < 100 then
-    return
+-- Return focus to this tab's prompt after a panel or menu closes.
+local function focus_prompt_window()
+  local win = vim.fn.bufwinid(prompt.get(current_tab()))
+  if win ~= -1 then
+    vim.api.nvim_set_current_win(win)
   end
-  local st = layouts[tab]
-  sidebar.open('workers', tab)
-  if st and valid_win(st.prompt, tab) then
-    vim.api.nvim_set_current_win(st.prompt)
+end
+
+-- Writing keys pressed in the chat: jump to the prompt, reopening it if closed.
+local function write_in_prompt(tab)
+  if vim.fn.bufwinid(prompt.get(tab)) == -1 then
+    layouts[tab] = nil
+    ensure_layout(tab)
   end
+  focus_prompt_window()
+  vim.cmd('startinsert')
 end
 
 -- Inbound bridge events -----------------------------------------------------
@@ -677,14 +685,17 @@ local handlers = {
 
 -- Wiring --------------------------------------------------------------------
 
+chat.setup({ on_focus_prompt = logger.wrap('chat keymap', write_in_prompt) })
+sidebar.setup({ on_dismiss = logger.wrap('sidebar keymap', focus_prompt_window) })
+
 prompt.setup({
-  on_submit = function(tab, text)
+  on_submit = logger.wrap('prompt submit', function(tab, text)
     rpc.repl_submit(tab_id(tab), text, function(err)
       if err then
         notify(err.message or tostring(err), vim.log.levels.ERROR)
       end
     end)
-  end,
+  end),
 })
 
 diff.setup({
@@ -714,12 +725,12 @@ shell.setup({
 })
 
 cast.setup({
-  on_action = function(name, value)
+  on_action = logger.wrap('cast keymap', function(name, value)
     rpc.cast_ctl(tab_id(current_tab()), { action = name, value = value })
-  end,
-  on_close = function(id)
+  end),
+  on_close = logger.wrap('cast close', function(id)
     rpc.cast_close(tab_id(current_tab()), { id = id })
-  end,
+  end),
 })
 
 health.setup()
@@ -727,19 +738,37 @@ health.setup()
 -- Keymaps -------------------------------------------------------------------
 
 local function map(lhs, fn, desc)
-  vim.keymap.set('n', lhs, fn, { desc = desc, silent = true })
+  vim.keymap.set('n', lhs, logger.wrap('keymap ' .. lhs, fn), { desc = desc, silent = true })
+end
+
+local function command(name, fn, desc)
+  local run = logger.wrap('command :' .. name, fn)
+  pcall(vim.api.nvim_create_user_command, name, function()
+    run()
+  end, { desc = desc })
 end
 
 local function toggle_sidebar()
   local tab = current_tab()
   if sidebar.visible(tab) then
     sidebar.close(tab)
-    local st = layouts[tab]
-    if st and valid_win(st.prompt, tab) then
-      vim.api.nvim_set_current_win(st.prompt)
-    end
+    focus_prompt_window()
   else
     sidebar.open(sidebar.current_panel(tab) or 'workers', tab)
+  end
+end
+
+-- Open (and focus) one panel; asking for the panel already shown closes it.
+local function toggle_panel(name)
+  local tab = current_tab()
+  if sidebar.visible(tab) and sidebar.current_panel(tab) == name then
+    sidebar.close(tab)
+    focus_prompt_window()
+    return
+  end
+  local win = sidebar.open(name, tab)
+  if win and vim.api.nvim_win_is_valid(win) then
+    vim.api.nvim_set_current_win(win)
   end
 end
 
@@ -748,7 +777,6 @@ local function new_tab()
   local tab = current_tab()
   remember_tab(tab, vim.api.nvim_tabpage_get_number(tab))
   ensure_layout(tab)
-  open_default_sidebar(tab)
   rpc.tab_open({ tab = tab_id(tab) }, function(err, result)
     if err then
       notify(err.message or tostring(err), vim.log.levels.ERROR)
@@ -783,17 +811,24 @@ end
 local HELP_LINES = {
   'mini-harness keymaps',
   '',
-  '  <Space>1..6  sidebar: workers / servers / approvals / recordings / debug / settings',
+  '  <Space>1  :MhWorkers     workers panel (again to close)',
+  '  <Space>2  :MhServers     servers panel',
+  '  <Space>3  :MhApprovals   approvals panel',
+  '  <Space>4  :MhRecordings  recordings panel',
+  '  <Space>5  :MhDebug       debug panel',
+  '  <Space>6  :MhSettings    settings panel',
+  '  <Space>?  :MhHelp        this help',
+  '            :MhUiLog       Neovim UI log (read-only)',
+  '            :MhClose       close the sidebar, menu, help or log',
   '  <Space>b     toggle sidebar',
   '  <Space>n     new tab',
   '  <Space>x     cancel current turn',
   '  <Space>r     refresh view and logs',
-  '  <Space>?     this help',
   '  gt / gT      next / previous tab',
   '',
   '  prompt: <C-CR> send, <CR> newline, <Tab> complete, <C-p>/<C-n> history',
   '  diff:   a allow once, s session, e edited, r deny, q close',
-  '  chat:   <CR> fold tool block, gf open file',
+  '  chat:   i/a/o write in prompt, <CR> fold tool block, gf open file',
   '  log:    1..5 level, T target, F follow, <CR> detail, C clear, E export',
   '  cast:   Space pause, arrows seek, <> speed, 0..9 percent, q quit',
   '',
@@ -818,8 +853,8 @@ local function show_help()
   vim.bo[help_buf].buftype = 'nofile'
   vim.bo[help_buf].bufhidden = 'wipe'
   vim.bo[help_buf].swapfile = false
-  vim.bo[help_buf].modifiable = false
   vim.api.nvim_buf_set_lines(help_buf, 0, -1, false, HELP_LINES)
+  vim.bo[help_buf].modifiable = false
   local width = math.max(40, math.min(vim.o.columns - 4, 78))
   local height = math.min(#HELP_LINES, math.max(6, vim.o.lines - 6))
   help_win = vim.api.nvim_open_win(help_buf, true, {
@@ -838,10 +873,84 @@ local function show_help()
   end
 end
 
+local ui_log_win
+
+local function close_ui_log()
+  if ui_log_win and vim.api.nvim_win_is_valid(ui_log_win) then
+    pcall(vim.api.nvim_win_close, ui_log_win, true)
+  end
+  ui_log_win = nil
+end
+
+-- A copy of the log in a scratch float, so the file itself cannot be edited.
+local function show_ui_log()
+  if ui_log_win and vim.api.nvim_win_is_valid(ui_log_win) then
+    close_ui_log()
+    return
+  end
+  local path = logger.path()
+  local lines = {}
+  local file = path and io.open(path, 'r')
+  if file then
+    for line in file:lines() do
+      lines[#lines + 1] = line
+    end
+    file:close()
+  end
+  if #lines == 0 then
+    lines = { path and '(no log entries yet)' or '(no log file: set HOME or XDG_STATE_HOME)' }
+  end
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].swapfile = false
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly = true
+  local width = math.max(20, math.floor(vim.o.columns * 0.8))
+  local height = math.max(6, math.floor(vim.o.lines * 0.8))
+  ui_log_win = vim.api.nvim_open_win(buf, true, {
+    relative = 'editor',
+    style = 'minimal',
+    border = 'rounded',
+    title = ' ' .. (path and vim.fn.fnamemodify(path, ':~') or 'UI log') .. ' ',
+    title_pos = 'center',
+    width = width,
+    height = height,
+    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.max(0, math.floor((vim.o.columns - width) / 2) - 1),
+  })
+  vim.api.nvim_win_set_cursor(ui_log_win, { #lines, 0 })
+  for _, lhs in ipairs({ 'q', '<Esc>' }) do
+    vim.keymap.set('n', lhs, close_ui_log, { buffer = buf, silent = true, nowait = true })
+  end
+end
+
+local function close_active()
+  for _, handle in pairs(active_pickers) do
+    picker.cancel(handle)
+  end
+  close_help()
+  close_ui_log()
+  sidebar.close(current_tab())
+  focus_prompt_window()
+end
+
+local PANEL_COMMANDS = {
+  workers = 'MhWorkers',
+  servers = 'MhServers',
+  approvals = 'MhApprovals',
+  recordings = 'MhRecordings',
+  debug = 'MhDebug',
+  settings = 'MhSettings',
+}
+
 for index, name in ipairs(sidebar.PANELS) do
-  map('<Space>' .. index, function()
-    sidebar.open(name, current_tab())
-  end, 'mini-harness ' .. name .. ' panel')
+  local function toggle()
+    toggle_panel(name)
+  end
+  map('<Space>' .. index, toggle, 'mini-harness ' .. name .. ' panel')
+  command(PANEL_COMMANDS[name], toggle, 'toggle the ' .. name .. ' panel')
 end
 map('<Space>b', toggle_sidebar, 'toggle sidebar')
 map('<Space>n', new_tab, 'new mini-harness tab')
@@ -856,11 +965,11 @@ map('gT', function()
 end, 'previous tab')
 
 vim.api.nvim_create_autocmd('TabEnter', {
-  callback = function()
+  callback = logger.wrap('TabEnter', function()
     if rpc.is_running() and layouts[current_tab()] then
       rpc.tab_focus(tab_id(current_tab()), {})
     end
-  end,
+  end),
   desc = 'mini-harness tab focus',
 })
 
@@ -870,8 +979,12 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
   end,
 })
 
-pcall(vim.api.nvim_create_user_command, 'MhHelp', show_help, { desc = 'mini-harness keymaps' })
-pcall(vim.api.nvim_create_user_command, 'MhNewTab', new_tab, { desc = 'open a new mini-harness tab' })
+command('MhHelp', show_help, 'mini-harness keymaps')
+command('MhNewTab', new_tab, 'open a new mini-harness tab')
+command('MhUiLog', show_ui_log, 'show the Neovim UI log')
+command('MhClose', close_active, 'close the sidebar, menu, help or log')
+-- Re-register so that its errors are logged like every other command.
+command('MhHealth', health.check, 'mini-harness health check')
 
 -- Start the bridge only outside headless tests. -----------------------------
 
@@ -881,10 +994,14 @@ local function start_bridge()
   end
   local bin = vim.env.MINI_HARNESS_BIN
   if not bin or bin == '' then
+    logger.error('init', 'MINI_HARNESS_BIN is not set')
     notify('MINI_HARNESS_BIN is not set; start the UI with mini_harness ui', vim.log.levels.ERROR)
     return
   end
   local ok, args = pcall(vim.json.decode, vim.env.MINI_HARNESS_BRIDGE_ARGS or '[]')
+  if not ok then
+    logger.warn('init', 'MINI_HARNESS_BRIDGE_ARGS is not valid JSON; starting without arguments')
+  end
   local initial = current_tab()
   rpc.start({
     bin = bin,
@@ -909,10 +1026,13 @@ local function start_bridge()
   })
 end
 
+local version = vim.version()
+logger.info('init', ('startup: nvim %d.%d.%d, %dx%d'):format(
+  version.major, version.minor, version.patch, vim.o.columns, vim.o.lines))
+
 local initial_tab = current_tab()
 remember_tab(initial_tab, vim.api.nvim_tabpage_get_number(initial_tab))
-ensure_layout(initial_tab)
-open_default_sidebar(initial_tab)
+logger.wrap('startup layout', ensure_layout)(initial_tab)
 
 _G.mini_harness = {
   chat = chat,
@@ -924,6 +1044,7 @@ _G.mini_harness = {
   shell = shell,
   diff = diff,
   rpc = rpc,
+  logger = logger,
   health = health,
   layout = ensure_layout,
   layouts = layouts,
@@ -938,14 +1059,14 @@ _G.mini_harness = {
 if vim.env.MINI_HARNESS_NO_AUTOSTART ~= '1' then
   vim.api.nvim_create_autocmd('VimEnter', {
     once = true,
-    callback = function()
+    callback = logger.wrap('startup', function()
       local st = ensure_layout(current_tab())
       if st and valid_win(st.prompt, current_tab()) then
         vim.api.nvim_set_current_win(st.prompt)
         pcall(vim.cmd, 'startinsert')
       end
       start_bridge()
-    end,
+    end),
   })
 end
 

@@ -9,6 +9,12 @@ local TIMEOUT_MS = 30000
 local MAX_LINE = 1024 * 1024
 local uv = vim.uv or vim.loop
 
+local log = package.loaded['mh.logger']
+if not log then
+  log = dofile(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)) .. '/logger.lua')
+  package.loaded['mh.logger'] = log
+end
+
 local job, next_id, partial = nil, 0, ''
 local pending, handlers = {}, {}
 M.session_id = 's1'
@@ -27,8 +33,12 @@ local function finish(id, err, result)
     pcall(entry.timer.stop, entry.timer)
     pcall(entry.timer.close, entry.timer)
   end
+  if err then
+    -- The server's message may echo request content, so only the code is logged.
+    log.warn('rpc', ('%s failed (code %s)'):format(entry.method, tostring(err.code)))
+  end
   if entry.cb then
-    entry.cb(err, result)
+    log.wrap('rpc ' .. entry.method .. ' callback', entry.cb)(err, result)
   elseif err then
     notify_error(err.message)
   end
@@ -53,6 +63,7 @@ function M.dispatch(line)
   end
   local ok, msg = pcall(vim.json.decode, line, { luanil = { object = true, array = true } })
   if not ok or type(msg) ~= 'table' then
+    log.error('rpc', ('unreadable message from bridge (%d bytes)'):format(#line))
     notify_error('unreadable message from bridge')
     return
   end
@@ -60,7 +71,10 @@ function M.dispatch(line)
     local params = normalize_params(msg)
     local handler = handlers[msg.method]
     if handler then
-      local success, err = pcall(handler, params)
+      local success, err = xpcall(handler, function(e)
+        log.error('rpc', tostring(msg.method) .. ' handler failed: ' .. debug.traceback(tostring(e), 2))
+        return e
+      end, params)
       if not success then
         notify_error(msg.method .. ' failed: ' .. tostring(err))
       end
@@ -68,6 +82,7 @@ function M.dispatch(line)
   elseif msg.id ~= nil then
     finish(msg.id, msg.error, msg.result)
   elseif msg.error then
+    log.error('rpc', ('bridge error without request id (code %s)'):format(tostring(msg.error.code)))
     notify_error(msg.error.message or tostring(msg.error))
   end
 end
@@ -122,6 +137,7 @@ end
 
 function M.request(method, params, cb)
   if not job then
+    log.warn('rpc', method .. ' not sent: bridge is not running')
     local err = { code = 0, message = 'bridge is not running; restart the UI' }
     if cb then
       cb(err)
@@ -139,11 +155,12 @@ function M.request(method, params, cb)
   local id = next_id
   local line = M.encode(method, params, id)
   if #line > MAX_LINE then
+    log.warn('rpc', method .. ' not sent: request too large')
     notify_error('request too large; shorten it')
     return
   end
   local timer = uv.new_timer()
-  pending[id] = { cb = cb, timer = timer }
+  pending[id] = { cb = cb, timer = timer, method = method }
   timer:start(TIMEOUT_MS, 0, vim.schedule_wrap(function()
     finish(id, { code = 0, message = method .. ' timed out' })
   end))
@@ -302,6 +319,8 @@ function M.start(opts)
     end,
     on_exit = function(_, code)
       job = nil
+      local report = code == 0 and log.info or log.error
+      report('rpc', ('bridge exited with code %d'):format(code))
       for request_id in pairs(pending) do
         finish(request_id, { code = 0, message = 'bridge exited' })
       end
@@ -311,10 +330,12 @@ function M.start(opts)
     end,
   })
   if id <= 0 then
+    log.error('rpc', 'cannot start bridge')
     notify_error('cannot start bridge: ' .. tostring(opts.bin))
     return
   end
   job = id
+  log.info('rpc', 'bridge started')
   local version = vim.version()
   M.ui_init({
     protocol = 1,

@@ -15,7 +15,7 @@ pub const APPNAME: &str = "mini-harness";
 /// Subdirectories of the runtime, parents first.
 const RUNTIME_DIRS: [&str; 2] = ["lua", "lua/mini_harness"];
 
-const RUNTIME_FILES: [(&str, &str); 13] = [
+const RUNTIME_FILES: [(&str, &str); 14] = [
     ("init.lua", include_str!("../nvim/init.lua")),
     ("rpc.lua", include_str!("../nvim/rpc.lua")),
     ("panels.lua", include_str!("../nvim/panels.lua")),
@@ -28,6 +28,7 @@ const RUNTIME_FILES: [(&str, &str); 13] = [
     ("cast.lua", include_str!("../nvim/cast.lua")),
     ("shell.lua", include_str!("../nvim/shell.lua")),
     ("health.lua", include_str!("../nvim/health.lua")),
+    ("logger.lua", include_str!("../nvim/logger.lua")),
     (
         "lua/mini_harness/health.lua",
         include_str!("../nvim/lua/mini_harness/health.lua"),
@@ -275,7 +276,7 @@ mod tests {
                 .map(|p| if p.is_dir() { count_files(&p) } else { 1 })
                 .sum()
         }
-        assert_eq!(RUNTIME_FILES.len(), 13);
+        assert_eq!(RUNTIME_FILES.len(), 14);
         assert_eq!(count_files(&dir), RUNTIME_FILES.len());
         #[cfg(unix)]
         {
@@ -350,6 +351,8 @@ mod tests {
         )
         .unwrap()
         .env("MINI_HARNESS_NO_BRIDGE", "1")
+        // Keep the UI log out of the real user's state directory.
+        .env("XDG_STATE_HOME", base.path())
         .output()
         .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);

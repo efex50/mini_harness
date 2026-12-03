@@ -5,6 +5,11 @@ local this = debug.getinfo(1, 'S').source:sub(2)
 local tests_dir = vim.fs.dirname(this)
 local root = vim.fs.dirname(tests_dir)
 
+-- The UI log must never touch the real user's state directory.
+local state_home = vim.fn.tempname()
+vim.fn.mkdir(state_home, 'p')
+vim.env.XDG_STATE_HOME = state_home
+
 local function load(name)
   local path = root .. '/' .. name .. '.lua'
   local chunk = assert(loadfile(path), 'missing module: ' .. path)
@@ -13,6 +18,7 @@ local function load(name)
   return mod
 end
 
+local logger = load('logger')
 local chat = load('chat')
 local prompt = load('prompt')
 local picker = load('picker')
@@ -169,6 +175,94 @@ test('prompt: submit callback and history reset', function()
   ok(prompt.submit(buf))
   eq(sent.text, 'hello\nworld')
   eq(prompt.text(buf), '')
+end)
+
+test('prompt: stays modifiable after submit and clear', function()
+  local buf = prompt.get(vim.api.nvim_get_current_tabpage())
+  prompt.set_text(buf, 'first')
+  ok(prompt.submit(buf))
+  eq(vim.bo[buf].modifiable, true)
+  prompt.clear(buf)
+  eq(vim.bo[buf].modifiable, true)
+end)
+
+test('chat: read-only from creation and after every write', function()
+  vim.cmd('tabnew')
+  local tab = vim.api.nvim_get_current_tabpage()
+  local buf = chat.get(tab)
+  eq(vim.bo[buf].modifiable, false)
+  eq(vim.bo[buf].readonly, false)
+  chat.begin_block('w1', { kind = 'tool' }, tab)
+  eq(vim.bo[buf].modifiable, false)
+  chat.append('w1', 'text', tab)
+  eq(vim.bo[buf].modifiable, false)
+  chat.set_text('w1', 'other', tab)
+  eq(vim.bo[buf].modifiable, false)
+  chat.finish('w1', tab)
+  chat.clear(tab)
+  eq(vim.bo[buf].modifiable, false)
+  vim.cmd('tabclose')
+  chat.close(tab)
+end)
+
+test('logger: timestamped lines, private modes, rotation, fast events', function()
+  local previous = vim.env.XDG_STATE_HOME
+  local dir = vim.fn.tempname()
+  vim.env.XDG_STATE_HOME = dir
+  local path = logger.path()
+  eq(path, dir .. '/mini_harness/nvim-ui.log')
+
+  logger.info('test', 'one')
+  logger.warn('test', 'two\nsecond line')
+  logger.error('test', 'three')
+  logger.debug('test', 'four')
+  local lines = vim.fn.readfile(path)
+  eq(#lines, 5)
+  local stamp = '^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ '
+  ok(lines[1]:match(stamp .. '%[INFO%] %[test%] one$'), lines[1])
+  ok(lines[2]:match(stamp .. '%[WARN%] %[test%] two$'), lines[2])
+  eq(lines[3], '    second line')
+  ok(lines[4]:match(stamp .. '%[ERROR%] %[test%] three$'), lines[4])
+  ok(lines[5]:match(stamp .. '%[DEBUG%] %[test%] four$'), lines[5])
+  eq(vim.uv.fs_stat(path).mode % 512, 384)
+  eq(vim.uv.fs_stat(dir .. '/mini_harness').mode % 512, 448)
+
+  local done, in_fast = false, nil
+  local timer = vim.uv.new_timer()
+  timer:start(0, 0, function()
+    in_fast = vim.in_fast_event()
+    logger.info('test', 'from a timer')
+    timer:close()
+    done = true
+  end)
+  ok(vim.wait(1000, function()
+    return done
+  end))
+  eq(in_fast, true)
+  ok(find(table.concat(vim.fn.readfile(path), '\n'), 'from a timer'))
+
+  vim.fn.writefile({ string.rep('x', 2 * 1024 * 1024) }, path)
+  logger.info('test', 'after rotation')
+  ok(vim.uv.fs_stat(path .. '.1'), 'no rotated file')
+  eq(#vim.fn.readfile(path), 1)
+
+  eq(logger.wrap('test', function(a, b)
+    return a + b
+  end)(2, 3), 5)
+  local crashed = pcall(logger.wrap('boom', function()
+    error('kaboom')
+  end))
+  ok(crashed, 'wrap must swallow errors')
+  local text = table.concat(vim.fn.readfile(path), '\n')
+  ok(find(text, '[ERROR] [boom]'), text)
+  ok(find(text, 'kaboom'), text)
+  ok(find(text, 'stack traceback'), text)
+
+  -- An unusable location must not raise.
+  vim.env.XDG_STATE_HOME = path
+  ok(pcall(logger.info, 'test', 'nowhere'))
+  vim.env.XDG_STATE_HOME = previous
+  vim.wait(20)
 end)
 
 test('picker: fuzzy filter and item cap', function()
@@ -552,6 +646,8 @@ test('rpc: dispatches tab-tagged notifications and buffered lines', function()
   rpc.set_handlers({})
 end)
 
+local sidebar_opens = 0
+
 test('init: loads isolated native layout without vim.ui.input', function()
   vim.env.MINI_HARNESS_NO_AUTOSTART = '1'
   vim.cmd('tabnew')
@@ -567,7 +663,15 @@ test('init: loads isolated native layout without vim.ui.input', function()
     legacy_used = true
     error('legacy vim.ui.select path must not be used')
   end
+  -- Record side panel opens. (Widening `columns` instead would trip a Neovim
+  -- draw_tabline assertion in headless -l mode.)
+  local open = sidebar.open
+  sidebar.open = function(...)
+    sidebar_opens = sidebar_opens + 1
+    return open(...)
+  end
   local loaded, err = pcall(load, 'init')
+  sidebar.open = open
   vim.ui.input, vim.ui.select = old_input, old_select
   ok(loaded, err)
   eq(legacy_used, false)
@@ -595,7 +699,7 @@ test('init: loads isolated native layout without vim.ui.input', function()
   eq(vim.g.mapleader, ' ')
 
   ok(find(vim.o.tabline, 'MhTabline'))
-  ok(find(vim.o.winbar, 'MhWinbar'))
+  ok(find(vim.go.winbar, 'MhWinbar'))
   ok(find(vim.o.statusline, 'MhStatusline'))
   ok(find(_G.MhTabline(), 'local'))
   mh.handlers['view/snapshot']({
@@ -612,8 +716,185 @@ test('init: loads isolated native layout without vim.ui.input', function()
   end
 end)
 
+-- The tests below share the layout created by the init test above.
+local function press(keys)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), 'xt', false)
+end
+
+local function layout()
+  local mh = _G.mini_harness
+  local tab = vim.api.nvim_get_current_tabpage()
+  local cbuf, pbuf = mh.chat.get(tab), mh.prompt.get(tab)
+  return mh, tab, vim.fn.bufwinid(cbuf), vim.fn.bufwinid(pbuf)
+end
+
+local function assert_chat_window(win)
+  eq(vim.wo[win].wrap, true)
+  eq(vim.wo[win].linebreak, true)
+  eq(vim.wo[win].breakindent, true)
+  if vim.fn.has('nvim-0.10') == 1 then
+    eq(vim.wo[win].smoothscroll, true)
+  end
+end
+
+local function assert_only_chat_and_prompt()
+  local mh, tab, cwin, pwin = layout()
+  ok(not mh.sidebar.visible(tab), 'sidebar must start hidden')
+  eq(#vim.api.nvim_tabpage_list_wins(tab), 2)
+  eq(vim.api.nvim_win_get_width(cwin), vim.o.columns)
+  eq(vim.api.nvim_win_get_width(pwin), vim.o.columns)
+  ok(vim.api.nvim_win_get_position(cwin)[1] < vim.api.nvim_win_get_position(pwin)[1])
+  ok(find(vim.wo[pwin].winbar, '❯ Prompt · <C-CR> send'), vim.wo[pwin].winbar)
+  ok(find(vim.wo[cwin].winbar, 'MhWinbar'), vim.wo[cwin].winbar)
+  assert_chat_window(cwin)
+end
+
+test('init: side panels hidden, prompt has its own winbar, also in new tabs', function()
+  eq(sidebar_opens, 0, 'startup opened a side panel')
+  assert_only_chat_and_prompt()
+  local mh, tab, _, pwin = layout()
+  mh.handlers['panel/update']({ tab = mh.tab_id(tab), panel = 'workers', lines = { 'w1' } })
+  mh.handlers['status/update']({ tab = mh.tab_id(tab), busy = false })
+  ok(not mh.sidebar.visible(tab), 'a panel update opened the sidebar')
+  ok(find(vim.wo[pwin].winbar, 'Prompt'), 'status refresh replaced the prompt winbar')
+
+  vim.api.nvim_set_current_win(pwin)
+  local open, opens = mh.sidebar.open, 0
+  mh.sidebar.open = function(...)
+    opens = opens + 1
+    return open(...)
+  end
+  mh.new_tab()
+  mh.sidebar.open = open
+  pcall(vim.cmd, 'stopinsert')
+  eq(opens, 0, 'a new tab opened a side panel')
+  assert_only_chat_and_prompt()
+  vim.cmd('tabclose')
+end)
+
+test('chat: writing keys jump to the prompt, motions use screen lines', function()
+  local _, _, cwin, pwin = layout()
+  for _, lhs in ipairs({ 'i', 'a', 'I', 'A', 'o', 'O' }) do
+    vim.api.nvim_set_current_win(cwin)
+    press(lhs)
+    eq(vim.api.nvim_get_current_win(), pwin, lhs .. ' did not focus the prompt')
+    pcall(vim.cmd, 'stopinsert')
+  end
+  vim.api.nvim_set_current_win(cwin)
+  for lhs, rhs in pairs({ j = 'gj', k = 'gk', ['<Down>'] = 'g<Down>', ['<Up>'] = 'g<Up>', ['0'] = 'g0', ['$'] = 'g$' }) do
+    for _, mode in ipairs({ 'n', 'x' }) do
+      eq(vim.fn.maparg(lhs, mode), rhs, mode .. ' ' .. lhs)
+    end
+  end
+
+  -- A re-shown window gets the display options again.
+  local cbuf = vim.api.nvim_win_get_buf(cwin)
+  vim.api.nvim_win_set_buf(cwin, vim.api.nvim_create_buf(false, true))
+  vim.wo[cwin].wrap = false
+  vim.api.nvim_win_set_buf(cwin, cbuf)
+  assert_chat_window(cwin)
+
+  -- The prompt is reopened if it was closed.
+  vim.api.nvim_win_close(pwin, true)
+  vim.api.nvim_set_current_win(cwin)
+  press('i')
+  eq(vim.api.nvim_get_current_buf(), _G.mini_harness.prompt.get(vim.api.nvim_get_current_tabpage()))
+  pcall(vim.cmd, 'stopinsert')
+end)
+
+test('init: help opens read-only without errors', function()
+  local before = #vim.api.nvim_list_wins()
+  for _, invoke in ipairs({
+    function()
+      press('<Space>?')
+    end,
+    function()
+      vim.cmd('MhHelp')
+    end,
+  }) do
+    vim.v.errmsg = ''
+    invoke()
+    eq(vim.v.errmsg, '')
+    eq(#vim.api.nvim_list_wins(), before + 1, 'help window did not open')
+    local buf = vim.api.nvim_get_current_buf()
+    eq(vim.bo[buf].modifiable, false)
+    local text = buffer_text(buf)
+    for _, name in ipairs({ 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close' }) do
+      ok(find(text, ':Mh' .. name), 'help is missing :Mh' .. name)
+    end
+    press('q')
+    eq(#vim.api.nvim_list_wins(), before)
+  end
+end)
+
+local function check_panels()
+  local mh, tab, _, pwin = layout()
+  local names = { 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings' }
+  for index, name in ipairs(names) do
+    local panel = mh.sidebar.PANELS[index]
+    vim.cmd('Mh' .. name)
+    ok(mh.sidebar.visible(tab), name .. ' did not open')
+    eq(mh.sidebar.current_panel(tab), panel)
+    local bar = vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true, maxwidth = 32 })
+    eq(bar.str, '[1]W [2]S [3]A [4]R [5]L [6]⚙')
+    ok(bar.width <= 32)
+    press('q')
+    ok(not mh.sidebar.visible(tab))
+    eq(vim.api.nvim_get_current_win(), pwin)
+
+    press('<Space>' .. index)
+    eq(mh.sidebar.current_panel(tab), panel)
+    press('<Space>' .. index)
+    ok(not mh.sidebar.visible(tab), name .. ' did not toggle off')
+    eq(vim.api.nvim_get_current_win(), pwin)
+  end
+
+  vim.cmd('MhWorkers')
+  vim.cmd('MhDebug')
+  eq(mh.sidebar.current_panel(tab), 'debug')
+  vim.cmd('MhClose')
+  ok(not mh.sidebar.visible(tab))
+  eq(vim.api.nvim_get_current_win(), pwin)
+end
+
+test('init: panel commands toggle, q returns to the prompt (overlay)', check_panels)
+
+test('init: panel commands toggle, q returns to the prompt (32-column split)', function()
+  local mode = sidebar.mode
+  sidebar.mode = function()
+    return 'narrow'
+  end
+  local passed, err = pcall(check_panels)
+  sidebar.mode = mode
+  ok(passed, err)
+end)
+
+test('init: UI log view is read-only and command errors are logged', function()
+  local mh = _G.mini_harness
+  ok(find(mh.logger.path(), state_home), 'tests must not use the real log')
+  vim.cmd('MhUiLog')
+  local buf = vim.api.nvim_get_current_buf()
+  eq(vim.bo[buf].modifiable, false)
+  ok(find(buffer_text(buf), '[INFO] [init] startup'))
+  vim.cmd('MhClose')
+  ok(not vim.api.nvim_buf_is_valid(buf))
+
+  local open = mh.sidebar.open
+  mh.sidebar.open = function()
+    error('panel exploded')
+  end
+  local ran = pcall(vim.cmd, 'MhServers')
+  mh.sidebar.open = open
+  ok(ran, 'command error reached the UI')
+  local text = table.concat(vim.fn.readfile(mh.logger.path()), '\n')
+  ok(find(text, '[ERROR] [command :MhServers]'), text)
+  ok(find(text, 'panel exploded'), text)
+  vim.wait(20)
+end)
+
 print(('\n%d tests, %d failed'):format(total, failed))
 io.stdout:flush()
+vim.fn.delete(state_home, 'rf')
 if failed > 0 then
   os.exit(1)
 end

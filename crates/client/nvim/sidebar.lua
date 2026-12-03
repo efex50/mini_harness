@@ -16,7 +16,8 @@ local LABELS = {
 }
 local WIDE_WIDTH = 42
 local NARROW_WIDTH = 32
-local WINBAR = '1:W 2:Srv 3:Apr 4:Rec 5:Log 6:Set'
+-- 29 display columns: fits the 32-column narrow sidebar without clipping.
+local TABS = { '[1]W', '[2]S', '[3]A', '[4]R', '[5]L', '[6]⚙' }
 
 local states = {}
 
@@ -71,6 +72,9 @@ local function scratch(name, tab)
   end
   vim.keymap.set('n', 'q', function()
     M.close(tab)
+    if M.on_dismiss then
+      M.on_dismiss(tab)
+    end
   end, { buffer = buf, silent = true, nowait = true, desc = 'close sidebar' })
   return buf
 end
@@ -92,8 +96,13 @@ function M.get(name, tab)
   return buf
 end
 
+-- The active panel is highlighted, which costs no columns.
 local function winbar(name)
-  return WINBAR .. '   ' .. (LABELS[name] or name)
+  local parts = {}
+  for i, label in ipairs(TABS) do
+    parts[i] = PANELS[i] == name and ('%#TabLineSel#' .. label .. '%*') or label
+  end
+  return table.concat(parts, ' ')
 end
 
 --- Point an existing window at a panel buffer without leaking another tab's state.
@@ -278,6 +287,7 @@ end
 function M.setup(opts)
   opts = opts or {}
   M.widths = { wide = opts.wide or WIDE_WIDTH, narrow = opts.narrow or NARROW_WIDTH }
+  M.on_dismiss = opts.on_dismiss or M.on_dismiss
 end
 
 vim.api.nvim_create_autocmd('VimResized', {
