@@ -1,0 +1,22 @@
+[package]
+name = "repl-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Sans-IO REPL core shared by the terminal and Neovim frontends"
+
+[dependencies]
+harness-core.workspace = true
+anyhow.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -9,6 +9,7 @@ description = "Interactive REPL and one-shot client for the ACP bridge"
 harness-core.workspace = true
 harness-agent.workspace = true
 harness-diag.workspace = true
+repl-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true

@@ -3,6 +3,7 @@ members = [
     ".",
     "crates/harness-core",
     "crates/harness-diag",
+    "crates/repl-core",
     "crates/harness-agent",
     "crates/worker",
     "crates/worker-lite",
@@ -27,6 +28,7 @@ tempfile = "3"
 harness-core = { path = "crates/harness-core" }
 harness-agent = { path = "crates/harness-agent" }
 harness-diag = { path = "crates/harness-diag" }
+repl-core = { path = "crates/repl-core" }
 worker = { path = "crates/worker", default-features = false }
 server = { path = "crates/server" }
 client = { path = "crates/client" }
