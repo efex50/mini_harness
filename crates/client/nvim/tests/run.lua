@@ -1851,6 +1851,115 @@ test('chat: WinResized keeps bottom-pinned chat scrolled and a/o/O append cleanl
   mh.chat.clear(tab)
 end)
 
+test('chat: regex markdown syntax highlights fenced languages under mh_chat', function()
+  local mh, tab, cwin = layout()
+  local cbuf = mh.chat.get(tab)
+  eq(vim.bo[cbuf].filetype, 'mh_chat')
+  eq(vim.bo[cbuf].syntax, 'markdown')
+  for _, lang in ipairs({ 'json', 'python', 'rust', 'bash=sh', 'diff' }) do
+    ok(vim.tbl_contains(vim.g.markdown_fenced_languages, lang), 'missing fenced language ' .. lang)
+  end
+
+  -- Earlier tests created this buffer before init.lua configured syntax.
+  vim.api.nvim_buf_call(cbuf, function()
+    vim.cmd('set syntax=OFF')
+    vim.cmd('set syntax=markdown')
+  end)
+  mh.chat.clear(tab)
+  mh.chat.begin_block('s1', { kind = 'assistant' }, tab)
+  mh.chat.append('s1', table.concat({
+    '```json', '{"key": true}', '```',
+    '```python', 'def f():', '    return 1', '```',
+    '```rust', 'fn main() {}', '```',
+    '```bash', 'if true; then echo hi; fi', '```',
+    '```diff', '+added', '```',
+  }, '\n'), tab)
+  mh.chat.finish('s1', tab)
+  local function groups(lnum, col)
+    return vim.api.nvim_win_call(cwin, function()
+      return vim.tbl_map(function(id)
+        return vim.fn.synIDattr(id, 'name')
+      end, vim.fn.synstack(lnum, col))
+    end)
+  end
+  for _, case in ipairs({
+    { 2, 3, 'markdownHighlight_json', '^json' },
+    { 5, 1, 'markdownHighlight_python', '^python' },
+    { 9, 1, 'markdownHighlight_rust', '^rust' },
+    { 12, 1, 'markdownHighlight_sh', '^sh' },
+    { 15, 1, 'markdownHighlight_diff', '^diff' },
+  }) do
+    local stack = groups(case[1], case[2])
+    eq(stack[1], case[3], vim.inspect(stack))
+    ok(stack[2] and stack[2]:match(case[4]), 'no language group: ' .. vim.inspect(stack))
+  end
+
+  local pills = {}
+  local ns = vim.api.nvim_get_namespaces().mh_chat_code
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(cbuf, ns, 0, -1, { details = true })) do
+    pills[#pills + 1] = vim.trim(mark[4].virt_text[1][1])
+  end
+  eq(pills, { 'json', 'python', 'rust', 'bash', 'diff' })
+  mh.chat.clear(tab)
+end)
+
+test('chat: <details> and fenced code fold, prose never does, <CR> toggles', function()
+  local mh, tab, cwin = layout()
+  mh.chat.clear(tab)
+  vim.api.nvim_set_current_win(cwin)
+  mh.chat.begin_block('f1', { kind = 'assistant' }, tab)
+  -- Stream line by line so closing markers arrive after their openers.
+  for i, line in ipairs({
+    'intro prose', -- 1
+    '<details>', -- 2
+    '<summary>Detaylar</summary>',
+    '```sh',
+    'echo </details>',
+    '```',
+    '</details>', -- 7
+    'middle prose', -- 8
+    '```python', -- 9
+    'print(1)',
+    '```', -- 11
+    'outro prose', -- 12
+  }) do
+    mh.chat.append('f1', (i > 1 and '\n' or '') .. line, tab)
+  end
+  mh.chat.finish('f1', tab)
+
+  local spans = vim.tbl_map(function(r)
+    return { r.start, r['end'], r.kind }
+  end, mh.chat.fold_ranges(tab))
+  eq(spans, { { 1, 6, 'details' }, { 8, 10, 'code' } })
+  ok(find(mh.chat.foldtext(2), 'Detaylar'), mh.chat.foldtext(2))
+  ok(find(mh.chat.foldtext(9), 'python'), mh.chat.foldtext(9))
+  for _, lnum in ipairs({ 1, 8, 12 }) do
+    eq(mh.chat.foldexpr(lnum), '0', 'prose line ' .. lnum)
+    eq(vim.fn.foldlevel(lnum), 0, 'prose line ' .. lnum)
+  end
+  eq(vim.fn.foldclosed(2), 2, 'details must start collapsed')
+  eq(vim.fn.foldclosedend(2), 7)
+  eq(vim.fn.foldlevel(9), 1)
+  eq(vim.fn.foldclosed(9), -1, 'code must start open')
+
+  vim.api.nvim_win_set_cursor(cwin, { 9, 0 })
+  press('<CR>')
+  eq(vim.fn.foldclosed(9), 9)
+  eq(vim.fn.foldclosedend(9), 11)
+  -- Later output must not undo the user's choice.
+  mh.chat.begin_block('f2', { kind = 'assistant' }, tab)
+  mh.chat.append('f2', 'next', tab)
+  eq(vim.fn.foldclosed(9), 9)
+  -- Auto-follow may have moved the cursor to the new output.
+  vim.api.nvim_win_set_cursor(cwin, { 9, 0 })
+  press('<CR>')
+  eq(vim.fn.foldclosed(9), -1)
+  vim.api.nvim_win_set_cursor(cwin, { 2, 0 })
+  press('<CR>')
+  eq(vim.fn.foldclosed(2), -1)
+  mh.chat.clear(tab)
+end)
+
 print(('\n%d tests, %d failed'):format(total, failed))
 io.stdout:flush()
 vim.fn.delete(state_home, 'rf')

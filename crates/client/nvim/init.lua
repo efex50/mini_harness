@@ -44,6 +44,17 @@ for name, value in pairs(options) do
 end
 vim.g.mapleader = ' '
 
+-- Highlight fenced code in the chat with the bundled regex syntax files; this
+-- must be set before syntax/markdown.vim is first sourced.
+vim.g.markdown_fenced_languages = {
+  'json', 'python', 'py=python', 'rust', 'rs=rust', 'bash=sh', 'sh', 'shell=sh', 'lua',
+  'javascript', 'js=javascript', 'typescript', 'ts=typescript', 'yaml', 'yml=yaml',
+  'toml', 'sql', 'diff', 'go', 'c', 'cpp', 'html', 'css',
+}
+-- Keep highlighting correct when scrolled into the middle of a long block.
+vim.g.markdown_minlines = 500
+pcall(vim.cmd, 'syntax enable')
+
 for group, link in pairs({
   MhUser = 'Title',
   MhAssistant = 'Function',
@@ -56,6 +67,8 @@ for group, link in pairs({
   MhDebug = 'Comment',
   MhTrace = 'Comment',
   MhDim = 'Comment',
+  MhCodeBlock = 'CursorLine',
+  MhCodeLang = 'Pmenu',
 }) do
   vim.api.nvim_set_hl(0, group, { link = link, default = true })
 end
@@ -1103,7 +1116,7 @@ local HELP_LINES = {
   '',
   '  prompt: <C-CR>/<M-CR>/<C-s> send (Insert) / <CR> (Normal), <Tab> complete, <C-p>/<C-n> history',
   '  diff:   a allow once, s session, e edited, r deny, q close',
-  '  chat:   i/a/o write in prompt, <CR> fold tool block, gf open file',
+  '  chat:   i/a/o write in prompt, <CR>/za toggle fold, gf open file',
   '  log:    1..5 level, T target, F follow, <CR> detail, C clear, E export',
   '  cast:   Space pause, arrows seek, <> speed, 0..9 percent, q quit',
   '',

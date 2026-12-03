@@ -6,6 +6,7 @@ local M = {}
 
 local ns = vim.api.nvim_create_namespace('mh_chat')
 local activity_ns = vim.api.nvim_create_namespace('mh_chat_activity')
+local code_ns = vim.api.nvim_create_namespace('mh_chat_code')
 local states = {}
 local config = { workspace_root = nil, on_focus_prompt = nil }
 local MAX_FILE = 50 * 1024 * 1024
@@ -79,8 +80,9 @@ local function get_state(tab, create)
     buf = nil,
     blocks = {},
     order = {},
-    fold_ids = {},
     fold_cache = {},
+    -- Per window: default-open folds that were already opened once.
+    opened = {},
     fold_dirty = true,
     has_content = false,
     workspace_root = config.workspace_root,
@@ -94,13 +96,14 @@ local function get_state(tab, create)
   vim.bo[buf].swapfile = false
   vim.bo[buf].undolevels = -1
   vim.bo[buf].modeline = false
-  -- Keep user markdown LSPs away while still getting markdown treesitter.
-  pcall(function()
-    vim.treesitter.language.register('markdown', 'mh_chat')
-  end)
+  -- A private filetype keeps user markdown LSPs away. Highlighting uses Vim's
+  -- regex syntax: `--clean` has no treesitter parsers for most fenced
+  -- languages, and vim.treesitter.start() would switch the regex engine off.
   vim.bo[buf].filetype = 'mh_chat'
-  pcall(function()
-    vim.treesitter.start(buf, 'markdown')
+  vim.bo[buf].syntax = 'markdown'
+  -- markdownError paints every snake_case word in prose as an error.
+  pcall(vim.api.nvim_buf_call, buf, function()
+    vim.cmd('silent! syntax clear markdownError')
   end)
   pcall(vim.api.nvim_buf_set_name, buf, ('mh://t%d/chat'):format(tab))
   vim.api.nvim_create_autocmd('BufWinEnter', {
@@ -112,10 +115,15 @@ local function get_state(tab, create)
         wo.concealcursor = 'nc'
         wo.foldmethod = 'expr'
         wo.foldexpr = 'v:lua.MhChatFold(v:lnum)'
+        wo.foldtext = 'v:lua.MhChatFoldText()'
+        wo.fillchars = 'fold: '
         wo.foldenable = true
         wo.foldlevel = 0
         wo.foldcolumn = '0'
       end)
+      local win = vim.api.nvim_get_current_win()
+      st.opened[win] = nil
+      M.open_default_folds(st, win)
     end,
     desc = 'mini-harness chat folding',
   })
@@ -148,9 +156,9 @@ local function get_state(tab, create)
   end
   vim.keymap.set('n', '<CR>', function()
     if M.fold_at_cursor(st) then
-      vim.cmd('normal! za')
+      pcall(vim.cmd, 'normal! za')
     end
-  end, { buffer = buf, silent = true, nowait = true, desc = 'toggle tool/thought block' })
+  end, { buffer = buf, silent = true, nowait = true, desc = 'toggle fold' })
   vim.keymap.set('n', 'gf', function()
     M.gf(nil, st)
   end, { buffer = buf, silent = true, nowait = true, desc = 'open workspace file' })
@@ -285,6 +293,185 @@ local function place_header(buf, row, col, virt_line, id)
   })
 end
 
+-- Opening fence: returns the fence run and its language ('' when unnamed).
+local function fence_open(line)
+  local run, info = line:match('^%s*(```+)([^`]*)$')
+  if not run then
+    run, info = line:match('^%s*(~~~+)(.*)$')
+  end
+  if run then
+    return run, info:match('^%s*{?%.?([%w_+#%.%-]+)') or ''
+  end
+end
+
+local function fence_closes(line, run)
+  local close = line:match('^%s*(' .. run:sub(1, 1) .. '+)%s*$')
+  return close ~= nil and #close >= #run
+end
+
+local function count_plain(text, pattern)
+  local _, n = text:gsub(pattern, '')
+  return n
+end
+
+local function summary_of(lines, first, last)
+  local text = table.concat(lines, ' ', first, last)
+  local summary = text:match('<[Ss][Uu][Mm][Mm][Aa][Rr][Yy][^>]*>(.-)</[Ss][Uu][Mm][Mm][Aa][Rr][Yy]>')
+  if summary then
+    summary = vim.trim((summary:gsub('<[^>]*>', ''):gsub('%s+', ' ')))
+  end
+  return (summary and summary ~= '') and summary or 'details'
+end
+
+-- Find <details> blocks and fenced code in a message. Rows are 0-based and
+-- relative to the block. Only closed constructs fold; they never overlap
+-- (the outermost one wins). `pills` lists every top-level or nested opening
+-- fence so it can be framed while still streaming.
+local function parse_regions(lines, code_folds)
+  local regions, pills = {}, {}
+  local fence, details
+  for i, line in ipairs(lines) do
+    if fence then
+      if fence_closes(line, fence.run) then
+        if code_folds and not details then
+          regions[#regions + 1] = { kind = 'code', start = fence.row, ['end'] = i - 1, label = fence.lang, open = true }
+        end
+        fence = nil
+      end
+    else
+      local run, lang = fence_open(line)
+      if run then
+        fence = { run = run, lang = lang, row = i - 1 }
+        pills[#pills + 1] = { row = i - 1, lang = lang }
+      else
+        local tags = line:gsub('`[^`]*`', ''):lower()
+        local first = tags:match('^%s*<details[%s>]') or tags:match('^%s*<details$')
+        if details or first then
+          if not details then
+            local attrs = tags:match('^%s*<details([^>]*)') or ''
+            details = { row = i - 1, depth = 0, open = (attrs .. ' '):match('%sopen[%s=]') ~= nil }
+          end
+          details.depth = details.depth
+            + count_plain(tags, '<details%f[^%w]')
+            - count_plain(tags, '</details%s*>')
+          if details.depth <= 0 then
+            if i - 1 > details.row then
+              regions[#regions + 1] = {
+                kind = 'details',
+                start = details.row,
+                ['end'] = i - 1,
+                label = summary_of(lines, details.row + 1, i),
+                open = details.open,
+              }
+            end
+            details = nil
+          end
+        end
+      end
+    end
+  end
+  return regions, pills
+end
+
+local function drop_pills(st, block)
+  for _, id in ipairs(block.pill_marks or {}) do
+    pcall(vim.api.nvim_buf_del_extmark, st.buf, code_ns, id)
+  end
+  block.pill_marks, block.pill_sig = {}, ''
+end
+
+-- Re-parse one message after its text changed. Returns true when folds may
+-- need to be re-evaluated.
+local function rescan(st, block, rewritten)
+  st.fold_dirty = true
+  if block.kind == 'tool' or block.kind == 'thought' then
+    return false
+  end
+  if block.kind ~= 'assistant' and block.kind ~= 'user' then
+    return false
+  end
+  local spos = mark_pos(st, block.start_mark)
+  local epos = mark_pos(st, block.end_mark)
+  if not spos or not epos or epos[1] < spos[1] then
+    return false
+  end
+  local lines = vim.api.nvim_buf_get_lines(st.buf, spos[1], epos[1] + 1, false)
+  local had = #(block.regions or {}) > 0
+  local regions, pills = parse_regions(lines, block.kind == 'assistant')
+  block.regions = regions
+
+  local sig = {}
+  for _, pill in ipairs(pills) do
+    sig[#sig + 1] = pill.row .. ':' .. pill.lang
+  end
+  sig = table.concat(sig, ',')
+  if rewritten or sig ~= block.pill_sig then
+    drop_pills(st, block)
+    for _, pill in ipairs(pills) do
+      local opts = { line_hl_group = 'MhCodeBlock' }
+      if pill.lang ~= '' then
+        opts.virt_text = { { ' ' .. pill.lang .. ' ', 'MhCodeLang' } }
+        opts.virt_text_pos = 'eol'
+      end
+      block.pill_marks[#block.pill_marks + 1] =
+        vim.api.nvim_buf_set_extmark(st.buf, code_ns, spos[1] + pill.row, 0, opts)
+    end
+    block.pill_sig = sig
+  end
+  return had or #regions > 0
+end
+
+--- Open code blocks (and `<details open>`) once per window; afterwards the
+--- user's own za/<CR> state is left alone.
+function M.open_default_folds(st, win)
+  if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= st.buf then
+    return
+  end
+  local seen = st.opened[win] or {}
+  st.opened[win] = seen
+  local pending = {}
+  for _, r in ipairs(M.fold_ranges(st.tab)) do
+    if r.open and not seen[r.key] then
+      pending[#pending + 1] = r
+    end
+  end
+  if #pending == 0 then
+    return
+  end
+  pcall(vim.api.nvim_win_call, win, function()
+    for _, r in ipairs(pending) do
+      local lnum = r.start + 1
+      -- Folds are not updated during Insert mode; retried on InsertLeave.
+      if vim.fn.foldlevel(lnum) > 0 then
+        if vim.fn.foldclosed(lnum) ~= -1 then
+          vim.cmd(lnum .. 'foldopen')
+        end
+        seen[r.key] = true
+      end
+    end
+  end)
+end
+
+-- Vim only re-evaluates foldexpr near edited lines, but a closing fence or
+-- </details> changes the level of earlier lines too.
+local function refresh_folds(st, block)
+  local spos = mark_pos(st, block.start_mark)
+  local epos = mark_pos(st, block.end_mark)
+  if not spos or not epos then
+    return
+  end
+  for _, win in ipairs(vim.fn.win_findbuf(st.buf)) do
+    if vim._foldupdate then
+      pcall(vim._foldupdate, win, spos[1], epos[1] + 1)
+    else
+      pcall(function()
+        vim.wo[win][0].foldmethod = 'expr'
+      end)
+    end
+    M.open_default_folds(st, win)
+  end
+end
+
 local function replace_block(st, block, text)
   local spos = mark_pos(st, block.start_mark)
   local epos = mark_pos(st, block.end_mark)
@@ -304,7 +491,9 @@ local function replace_block(st, block, text)
   block.end_mark = vim.api.nvim_buf_set_extmark(st.buf, ns, erow, ecol, {
     right_gravity = not block.finished,
   })
-  st.fold_dirty = true
+  if rescan(st, block, true) then
+    refresh_folds(st, block)
+  end
   follow_windows(st, follow)
   return true
 end
@@ -464,15 +653,10 @@ function M.begin_block(id, opts, tab)
     pcall(vim.api.nvim_buf_del_extmark, buf, ns, old.start_mark)
     pcall(vim.api.nvim_buf_del_extmark, buf, ns, old.end_mark)
     pcall(vim.api.nvim_buf_del_extmark, buf, ns, old.header_mark)
+    drop_pills(st, old)
     for i, value in ipairs(st.order) do
       if value == id then
         table.remove(st.order, i)
-        break
-      end
-    end
-    for i, value in ipairs(st.fold_ids) do
-      if value == id then
-        table.remove(st.fold_ids, i)
         break
       end
     end
@@ -490,12 +674,12 @@ function M.begin_block(id, opts, tab)
     header_mark = header_mark,
     header_line = virt_line,
     finished = false,
+    regions = {},
+    pill_marks = {},
+    pill_sig = '',
   }
   st.blocks[id] = block
   st.order[#st.order + 1] = id
-  if kind == 'tool' or kind == 'thought' then
-    st.fold_ids[#st.fold_ids + 1] = id
-  end
   st.has_content = true
   st.fold_dirty = true
   follow_windows(st, follow)
@@ -527,7 +711,9 @@ function M.append(id, text, tab)
   end)
   st.stats.set_text = st.stats.set_text + 1
   st.stats.appends = st.stats.appends + 1
-  st.fold_dirty = true
+  if rescan(st, block) then
+    refresh_folds(st, block)
+  end
   follow_windows(st, follow)
   return true
 end
@@ -539,11 +725,7 @@ function M.set_text(id, text, tab)
     return false
   end
   local healed = M.heal(text, block.kind)
-  local ok = replace_block(st, block, healed)
-  if ok then
-    st.fold_dirty = true
-  end
-  return ok
+  return replace_block(st, block, healed)
 end
 
 --- Finalize a block, healing an unbalanced fence (and wrapping tool/thought).
@@ -570,6 +752,9 @@ function M.finish(id, tab)
     end
   end
   st.fold_dirty = true
+  if healed == raw and rescan(st, block) then
+    refresh_folds(st, block)
+  end
   follow_windows(st, follow)
   return healed
 end
@@ -599,67 +784,71 @@ end
 function M.clear(tab)
   local st = get_state(tab, true)
   vim.api.nvim_buf_clear_namespace(st.buf, ns, 0, -1)
+  vim.api.nvim_buf_clear_namespace(st.buf, code_ns, 0, -1)
   write(st.buf, function()
     vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, { '' })
   end)
-  st.blocks, st.order, st.fold_ids = {}, {}, {}
+  st.blocks, st.order, st.opened = {}, {}, {}
   st.fold_cache = {}
   st.fold_dirty = true
   st.has_content = false
   st.stats.set_lines = st.stats.set_lines + 1
 end
 
---- Sorted 0-based fold spans for tool/thought blocks.
+--- Sorted, non-overlapping 0-based fold spans: whole tool/thought blocks, plus
+--- <details> and fenced code inside messages (cached per block by rescan).
 function M.fold_ranges(tab)
   local st = get_state(tab, true)
-  if st.fold_dirty or #st.fold_cache ~= #st.fold_ids then
-    local next_start = {}
-    local prev_id = nil
-    for _, bid in ipairs(st.order) do
-      local b = st.blocks[bid]
-      if b then
-        if prev_id then
-          local nspos = mark_pos(st, b.start_mark)
-          if nspos then
-            next_start[prev_id] = nspos[1]
-          end
-        end
-        prev_id = bid
-      end
-    end
-    local ranges = {}
-    for _, id in ipairs(st.fold_ids) do
-      local block = st.blocks[id]
-      if block and (block.kind == 'tool' or block.kind == 'thought') then
-        local spos = mark_pos(st, block.start_mark)
-        local epos = mark_pos(st, block.end_mark)
-        if spos and epos then
-          local erow = epos[1]
-          if next_start[id] ~= nil and erow >= next_start[id] then
-            erow = next_start[id] - 1
-          end
-          if erow >= spos[1] then
-            ranges[#ranges + 1] = { start = spos[1], ['end'] = erow, id = id }
-          end
-        end
-      end
-    end
-    table.sort(ranges, function(a, b)
-      return a.start < b.start
-    end)
-    st.fold_cache = ranges
-    st.fold_dirty = false
+  if not st.fold_dirty then
+    return st.fold_cache
   end
-  return st.fold_cache
+  local blocks, starts = {}, {}
+  for _, id in ipairs(st.order) do
+    local block = st.blocks[id]
+    local spos = block and mark_pos(st, block.start_mark)
+    if spos then
+      blocks[#blocks + 1] = block
+      starts[#blocks] = spos[1]
+    end
+  end
+  local ranges = {}
+  -- `st.order` is buffer order and regions are parsed top-down: already sorted.
+  for i, block in ipairs(blocks) do
+    local first = starts[i]
+    local whole = block.kind == 'tool' or block.kind == 'thought'
+    if whole or #block.regions > 0 then
+      local epos = mark_pos(st, block.end_mark)
+      local last = epos and epos[1] or -1
+      if starts[i + 1] and last >= starts[i + 1] then
+        last = starts[i + 1] - 1
+      end
+      if whole then
+        if last >= first then
+          ranges[#ranges + 1] = { start = first, ['end'] = last, id = block.id, kind = block.kind }
+        end
+      else
+        for _, r in ipairs(block.regions) do
+          if first + r['end'] <= last then
+            ranges[#ranges + 1] = {
+              start = first + r.start,
+              ['end'] = first + r['end'],
+              id = block.id,
+              kind = r.kind,
+              label = r.label,
+              open = r.open,
+              key = tostring(block) .. ':' .. r.start,
+            }
+          end
+        end
+      end
+    end
+  end
+  st.fold_cache = ranges
+  st.fold_dirty = false
+  return ranges
 end
 
-function M.foldexpr(lnum)
-  local st = current_state()
-  if not st then
-    return '0'
-  end
-  local row = lnum - 1
-  local ranges = M.fold_ranges(st.tab)
+local function range_at(ranges, row)
   local lo, hi, found = 1, #ranges, nil
   while lo <= hi do
     local mid = math.floor((lo + hi) / 2)
@@ -671,7 +860,19 @@ function M.foldexpr(lnum)
       hi = mid - 1
     end
   end
-  if not found or row > found['end'] then
+  if found and row <= found['end'] then
+    return found
+  end
+end
+
+function M.foldexpr(lnum)
+  local st = state_by_buf(vim.api.nvim_get_current_buf()) or current_state()
+  if not st then
+    return '0'
+  end
+  local row = lnum - 1
+  local found = range_at(M.fold_ranges(st.tab), row)
+  if not found then
     return '0'
   end
   if row == found.start then
@@ -680,18 +881,30 @@ function M.foldexpr(lnum)
   return '1'
 end
 
+function M.foldtext(lnum)
+  lnum = lnum or vim.v.foldstart
+  local st = state_by_buf(vim.api.nvim_get_current_buf()) or current_state()
+  local r = st and range_at(M.fold_ranges(st.tab), lnum - 1)
+  if not r then
+    return vim.fn.getline(lnum)
+  end
+  local label = r.kind
+  if r.kind == 'details' then
+    label = r.label
+  elseif r.kind == 'code' then
+    label = 'code [' .. (r.label ~= '' and r.label or 'text') .. ']'
+  end
+  local count = r['end'] - r.start + 1
+  return ('▸ %s (%d %s)'):format(label, count, count == 1 and 'line' or 'lines')
+end
+
 function M.fold_at_cursor(st)
   st = st or current_state()
   if not st then
     return false
   end
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
-  for _, r in ipairs(M.fold_ranges(st.tab)) do
-    if row >= r.start and row <= r['end'] then
-      return true
-    end
-  end
-  return false
+  return range_at(M.fold_ranges(st.tab), row) ~= nil
 end
 
 --- Open a workspace-confined file path (supports file:line[:col]).
@@ -788,5 +1001,27 @@ function M.close(tab)
 end
 
 _G.MhChatFold = M.foldexpr
+_G.MhChatFoldText = function()
+  return M.foldtext()
+end
+
+vim.api.nvim_create_autocmd('InsertLeave', {
+  group = vim.api.nvim_create_augroup('mh_chat_folds', { clear = true }),
+  callback = function()
+    vim.schedule(function()
+      for _, st in pairs(states) do
+        if st.buf and vim.api.nvim_buf_is_valid(st.buf) then
+          for _, id in ipairs(st.order) do
+            local block = st.blocks[id]
+            if block and #block.regions > 0 then
+              refresh_folds(st, block)
+            end
+          end
+        end
+      end
+    end)
+  end,
+  desc = 'mini-harness chat folds deferred by Insert mode',
+})
 
 return M
