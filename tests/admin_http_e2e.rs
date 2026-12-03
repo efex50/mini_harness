@@ -814,6 +814,7 @@ async fn admin_roles_viewer_operator_admin_are_enforced() {
     // Viewer: every GET works.
     for path in [
         "/api/overview",
+        "/api/stats",
         "/api/connections",
         "/api/tokens",
         "/api/audit",
@@ -1746,7 +1747,10 @@ async fn task_history_exec_output_rbac_filter_and_rerun() {
     assert_eq!(finished_rec["status"], "ok", "{finished_rec}");
     assert_eq!(finished_rec["exit_code"], 0, "{finished_rec}");
     // G9: the Viewer must not see command output summaries.
-    assert_eq!(finished_rec["summary"], "[redacted: viewer]", "{finished_rec}");
+    assert_eq!(
+        finished_rec["summary"], "[redacted: viewer]",
+        "{finished_rec}"
+    );
     assert_eq!(finished_rec["text"], "[redacted: viewer]", "{finished_rec}");
     assert_eq!(finished_rec["workers"], json!(["w-hist"]), "{finished_rec}");
     assert_eq!(finished_rec["actor"]["channel"], "admin");
@@ -1874,7 +1878,11 @@ async fn task_history_exec_output_rbac_filter_and_rerun() {
     // G9: the Viewer must not see the command text.
     assert_eq!(rerun_rec["text"], "[redacted: viewer]", "{rerun_rec}");
     // G9 (neon review): `params` can carry cwd/tool arguments — hidden from Viewers…
-    assert_eq!(rerun_rec["params"], json!({ "redacted": true }), "{rerun_rec}");
+    assert_eq!(
+        rerun_rec["params"],
+        json!({ "redacted": true }),
+        "{rerun_rec}"
+    );
     // …but still recorded for admins.
     let rerun_rec_admin = send_http(
         h.admin_addr,

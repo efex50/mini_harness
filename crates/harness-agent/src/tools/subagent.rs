@@ -12,6 +12,8 @@ use crate::acp::callbacks::HarnessEvent;
 use crate::config::{
     BackendPreset, HarnessConfig, PermissionMode, parse_backend_name, resolve_backend_command,
 };
+use crate::primer::{self, Primer};
+use crate::usage;
 
 use super::WorkspaceGuard;
 use super::roles::{self, RoleSelection};
@@ -161,6 +163,8 @@ struct BackgroundSubagentJob {
     abort_handle: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     live_tools: Mutex<Vec<String>>,
     live_output: Mutex<String>,
+    /// Completed turns of the worker session (0 until the first one finishes).
+    turns: AtomicUsize,
 }
 
 impl BackgroundSubagentJob {
@@ -206,6 +210,7 @@ struct PreparedRun {
     pool_ttl: Duration,
     stagger_enabled: bool,
     stagger_leader: Option<Arc<StaggerGate>>,
+    primer: Option<Primer>,
 }
 
 /// Role/reasoning facts reported in result headers.
@@ -334,6 +339,10 @@ pub async fn run_subagent_with_full_context(
 
     match action.as_str() {
         "list" => handle_background_list_jobs().await,
+        "primer" => match args.prompt.trim() {
+            arg @ ("" | "status" | "show" | "refresh") => primer::command(guard.root(), arg),
+            _ => bail!("action \"primer\" accepts prompt 'status', 'show' or 'refresh'"),
+        },
         "list_backends" => format_backend_catalog(guard, &args, remote.as_ref()),
         "status" => subagent_status(args.job_id.as_deref()).await,
         "wait" => subagent_wait(args.job_id.as_deref(), args.timeout_ms).await,
@@ -390,7 +399,7 @@ pub async fn run_subagent_with_full_context(
             execute_prepared_run(prepared, None).await
         }
         other => bail!(
-            "unknown subagent action `{other}` (expected 'run', 'advise', 'list', 'list_backends', 'status', 'wait', or 'cancel')"
+            "unknown subagent action `{other}` (expected 'run', 'advise', 'list', 'list_backends', 'status', 'wait', 'cancel', or 'primer')"
         ),
     }
 }
@@ -767,17 +776,21 @@ fn prepare_run(
     let advisor = build_advisor_policy_with(args, backend, advisor_sel.as_ref());
     // C10: the leading text is constant; the dynamic parts (limits, advisor backend/model)
     // go to a trailing line so the prefix is byte-identical across runs.
+    let task = args.prompt.replace("\r\n", "\n");
     let mut prompt = if let Some(ref adv) = advisor {
         let max_calls = adv.effective_max_calls();
         let adv_backend = adv.backend.as_deref().unwrap_or("default");
         let adv_model = adv.model.as_deref().unwrap_or("default");
         format!(
-            "{ADVISOR_PROMPT_PREFIX}\n\n{}\n\n[Advisor limits] up to {max_calls} advise call(s); advisor: {adv_backend}/{adv_model}.",
-            args.prompt
+            "{ADVISOR_PROMPT_PREFIX}\n\n{task}\n\n[Advisor limits] up to {max_calls} advise call(s); advisor: {adv_backend}/{adv_model}."
         )
     } else {
-        args.prompt.clone()
+        task
     };
+    // C14: constant role text in front of the task.
+    if let Some(directive) = roles::role_directive(&selection.role) {
+        prompt = format!("{directive}\n\n{prompt}");
+    }
     if let Some(rel) = &cwd_note {
         prompt.push_str(&format!(
             "\n\n[Working directory] Do this task in `{rel}` (relative to the workspace root, which is your current directory); resolve relative paths against it."
@@ -815,6 +828,7 @@ fn prepare_run(
         pool_ttl: Duration::from_secs(settings.session_ttl_secs()),
         stagger_enabled: settings.stagger_enabled(),
         stagger_leader: None,
+        primer: primer::for_prompt(guard.root(), settings.primer_enabled()),
     })
 }
 
@@ -963,6 +977,18 @@ async fn execute_prepared_run(
     } else {
         None
     };
+    // The process may be full by now; then resume through a fresh session instead.
+    let pooled = match pooled {
+        Some(mut p) => {
+            if p.session.unpark() {
+                Some(p)
+            } else {
+                p.session.shutdown().await;
+                None
+            }
+        }
+        None => None,
+    };
     let from_pool = pooled.is_some();
 
     let (sub_events_tx, fresh_rx) = mpsc::unbounded_channel();
@@ -991,13 +1017,14 @@ async fn execute_prepared_run(
             })?
         } else {
             let extra_env = [(DEPTH_ENV.to_string(), prepared.next_depth.to_string())];
-            AcpSession::connect_local_with_advisor(
+            // C11/C12: reuse a warm process when one has a free session slot.
+            AcpSession::connect_pooled(
                 &prepared.config,
                 prepared.sub_guard.clone(),
                 sub_events_tx,
-                false,
                 &extra_env,
                 prepared.advisor.clone(),
+                prepared.primer.as_ref(),
             )
             .await
             .with_context(|| format!("failed to launch `{}` subagent", prepared.backend_label))?
@@ -1039,6 +1066,17 @@ async fn execute_prepared_run(
         }
     }
 
+    session.mark_subagent();
+    // A pooled, forked or natively loaded session already carries the primer.
+    if !from_pool
+        && !session.forked()
+        && session.resumed_mode() != Some("native session/load")
+        && let Some(p) = &prepared.primer
+    {
+        session.set_primer(primer::prompt_block(p));
+    }
+    let usage_before = session.usage_stats().total;
+
     let agent_name = session.agent_name().to_string();
     let session_id = session.session_id().to_string();
     let active_model = session
@@ -1061,8 +1099,10 @@ async fn execute_prepared_run(
         && session.resumed_mode() != Some("native session/load")
         && let Some(turns) = &prepared.prior_turns
     {
-        let replay =
-            format_subagent_replay(turns, crate::settings::load_settings().replay_subagent_chars());
+        let replay = format_subagent_replay(
+            turns,
+            crate::settings::load_settings().replay_subagent_chars(),
+        );
         if replay.is_empty() {
             prepared.prompt.clone()
         } else {
@@ -1097,6 +1137,7 @@ async fn execute_prepared_run(
         Err(_) => {
             let _ = session.cancel().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
+            session.discard_process();
             session.shutdown().await;
             drop(session);
             let _ = finish_collector(stop_tx, collector_task).await;
@@ -1118,6 +1159,7 @@ async fn execute_prepared_run(
         }
         Ok(Err(err)) => {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            session.discard_process();
             session.shutdown().await;
             drop(session);
             let _ = finish_collector(stop_tx, collector_task).await;
@@ -1147,6 +1189,8 @@ async fn execute_prepared_run(
             let events = finish_collector(stop_tx, collector_task).await;
 
             let elapsed_ms = started.elapsed().as_millis();
+            let turn_usage = session.usage_stats().total.since(&usage_before);
+            usage::tracker().set_role(&session_id, &meta.role);
             let output = {
                 let snapshot = collected.lock().await;
                 record_subagent_turn(
@@ -1155,7 +1199,11 @@ async fn execute_prepared_run(
                     &prepared.prompt,
                     snapshot.agent_output.trim(),
                 );
-                format_subagent_output(
+                let turns = worker_turns(&session_id);
+                if let Some(job) = &bg_job {
+                    job.turns.store(turns, Ordering::Relaxed);
+                }
+                let formatted = format_subagent_output(
                     &prepared.backend_label,
                     &agent_name,
                     &active_model,
@@ -1164,12 +1212,14 @@ async fn execute_prepared_run(
                     elapsed_ms,
                     &meta,
                     &snapshot,
-                )
+                );
+                add_worker_stats(&formatted, turns, &turn_usage)
             };
 
             match events {
                 Some(events) if poolable && !session_id.is_empty() => {
                     session.shutdown_advisor().await;
+                    session.park();
                     subagent_pool::session_pool()
                         .put(
                             key_for(&session_id),
@@ -1231,6 +1281,7 @@ async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::Result<Strin
         abort_handle: std::sync::Mutex::new(None),
         live_tools: Mutex::new(Vec::new()),
         live_output: Mutex::new(String::new()),
+        turns: AtomicUsize::new(0),
     });
     let label = job.label();
     let note = prepared.selection.note.clone();
@@ -1303,8 +1354,16 @@ async fn handle_background_list_jobs() -> anyhow::Result<String> {
         let tools_count = job.live_tools.lock().await.len();
         let elapsed_ms = job.elapsed_ms();
         lines.push(format!(
-            "- job_id={} role={} backend={} model={} label={} status={} elapsed={}ms tools={}",
-            job.id, job.role, job.backend, model, label, status_label, elapsed_ms, tools_count
+            "- job_id={} role={} backend={} model={} label={} status={} elapsed={}ms tools={} turns={}",
+            job.id,
+            job.role,
+            job.backend,
+            model,
+            label,
+            status_label,
+            elapsed_ms,
+            tools_count,
+            job.turns.load(Ordering::Relaxed)
         ));
     }
     Ok(lines.join("\n"))
@@ -1771,6 +1830,26 @@ fn parse_permission_mode(raw: Option<&str>) -> anyhow::Result<PermissionMode> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Number of completed turns of a worker session (C14).
+fn worker_turns(session_id: &str) -> usize {
+    subagent_sessions()
+        .lock()
+        .unwrap()
+        .get(session_id.trim())
+        .map_or(0, Vec::len)
+}
+
+/// Inserts the per-worker turn count and this turn's usage right below the result header.
+fn add_worker_stats(output: &str, turns: usize, turn_usage: &crate::acp::TokenUsage) -> String {
+    let (header, rest) = output.split_once('\n').unwrap_or((output, ""));
+    let usage_line = if turn_usage.is_zero() {
+        "n/a".to_string()
+    } else {
+        usage::format_usage_line(turn_usage)
+    };
+    format!("{header}\nworker_turns: {turns}\nusage: {usage_line}\n{rest}")
+}
+
 fn format_subagent_output(
     backend: &str,
     agent_name: &str,
@@ -1824,6 +1903,26 @@ fn format_subagent_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_turns_are_counted_per_session_and_reported() {
+        let sid = "turn-count-test-session";
+        assert_eq!(worker_turns(sid), 0);
+        record_subagent_turn(sid, None, "one", "a");
+        let (_, prior) = lookup_subagent_session(sid);
+        record_subagent_turn(sid, prior, "two", "b");
+        assert_eq!(worker_turns(sid), 2);
+
+        let usage = crate::acp::TokenUsage {
+            input: 25,
+            cached_read: 75,
+            ..Default::default()
+        };
+        let out = add_worker_stats("[subagent x]\n\nbody", 2, &usage);
+        assert!(out.starts_with("[subagent x]\nworker_turns: 2\nusage: in 25"));
+        assert!(out.contains("cache hit 75%"));
+        assert!(out.ends_with("\n\nbody"));
+    }
 
     #[tokio::test]
     async fn rejects_empty_prompt_and_bad_permission() {
@@ -2037,6 +2136,7 @@ mod tests {
             abort_handle: std::sync::Mutex::new(None),
             live_tools: Mutex::new(Vec::new()),
             live_output: Mutex::new(String::new()),
+            turns: AtomicUsize::new(0),
         };
 
         assert!(job.elapsed_ms() >= 50);

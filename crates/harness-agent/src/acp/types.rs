@@ -616,6 +616,31 @@ pub fn agent_supports_load_session(init_result: &Value) -> bool {
             .is_some_and(Value::is_object)
 }
 
+/// True when `initialize` advertised the (unstable) ACP `session/fork` capability.
+pub fn agent_supports_fork_session(init_result: &Value) -> bool {
+    let Some(caps) = init_result.get("agentCapabilities") else {
+        return false;
+    };
+    let enabled = |v: &Value| v.is_object() || v.as_bool() == Some(true);
+    ["sessionCapabilities", "session_capabilities"]
+        .iter()
+        .filter_map(|k| caps.get(*k).and_then(|s| s.get("fork")))
+        .any(enabled)
+        || ["forkSession", "fork_session"]
+            .iter()
+            .filter_map(|k| caps.get(*k))
+            .any(enabled)
+}
+
+pub fn fork_session_params(
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: Vec<Value>,
+    meta: Option<Value>,
+) -> Value {
+    load_session_params_with_meta(session_id, cwd, mcp_servers, meta)
+}
+
 pub fn mcp_server_stdio(name: &str, command: &str, args: Vec<String>) -> Value {
     json!({
         "name": name,
@@ -760,6 +785,23 @@ impl TokenUsage {
         self.thought = self.thought.saturating_add(other.thought);
     }
 
+    /// Component-wise `self - earlier`, saturating at zero.
+    pub fn since(&self, earlier: &TokenUsage) -> TokenUsage {
+        TokenUsage {
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            cached_read: self.cached_read.saturating_sub(earlier.cached_read),
+            cached_write: self.cached_write.saturating_sub(earlier.cached_write),
+            thought: self.thought.saturating_sub(earlier.thought),
+        }
+    }
+
+    /// Share of prompt tokens served from the provider cache, in percent.
+    pub fn cache_hit_pct(&self) -> Option<f64> {
+        let denom = self.input + self.cached_read + self.cached_write;
+        (denom > 0).then(|| self.cached_read as f64 / denom as f64 * 100.0)
+    }
+
     pub fn is_zero(&self) -> bool {
         self.input == 0
             && self.output == 0
@@ -808,6 +850,77 @@ fn read_u64_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option
         .find_map(|k| obj.get(*k).and_then(parse_u64_tolerant))
 }
 
+struct CacheFields {
+    input: Option<u64>,
+    cached_read: Option<u64>,
+    cached_write: Option<u64>,
+}
+
+/// Normalizes provider usage shapes into *uncached* input, cache read and cache write.
+///
+/// * Claude-style names (`cache_read_input_tokens`, `cachedReadTokens`, ...) already report an
+///   input count that excludes cached tokens, so it is used as is.
+/// * DeepSeek (`prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`) and OpenAI-style
+///   (`cached_tokens`) report a prompt count that *includes* the cached tokens, so the cached
+///   part is subtracted to avoid counting it twice.
+fn parse_cache_fields(obj: &serde_json::Map<String, Value>) -> CacheFields {
+    let sub = |key: &str| obj.get(key).and_then(Value::as_object);
+    let prompt_input = read_u64_field(obj, &["promptTokens", "prompt_tokens"]);
+    let plain_input = read_u64_field(obj, &["inputTokens", "input_tokens", "input"]);
+    let mut input = plain_input.or(prompt_input);
+
+    // OpenCode shape: `{"input": n, "cache": {"read": n, "write": n}}`.
+    let mut cached_read = read_u64_field(
+        obj,
+        &[
+            "cachedReadTokens",
+            "cached_read_tokens",
+            "cacheReadInputTokens",
+            "cache_read_input_tokens",
+            "cacheReadTokens",
+            "cache_read_tokens",
+            "cachedInputTokens",
+            "cached_input_tokens",
+        ],
+    )
+    .or_else(|| sub("cache").and_then(|c| read_u64_field(c, &["read"])));
+    let cached_write = read_u64_field(
+        obj,
+        &[
+            "cachedWriteTokens",
+            "cached_write_tokens",
+            "cacheCreationInputTokens",
+            "cache_creation_input_tokens",
+            "cacheWriteTokens",
+            "cache_write_tokens",
+        ],
+    )
+    .or_else(|| sub("cache").and_then(|c| read_u64_field(c, &["write"])));
+
+    let hit = read_u64_field(obj, &["prompt_cache_hit_tokens", "promptCacheHitTokens"]);
+    let miss = read_u64_field(obj, &["prompt_cache_miss_tokens", "promptCacheMissTokens"]);
+    if hit.is_some() || miss.is_some() {
+        input = miss.or_else(|| input.map(|i| i.saturating_sub(hit.unwrap_or(0))));
+        cached_read = hit.or(cached_read);
+    } else if cached_read.is_none() {
+        let details = ["prompt_tokens_details", "input_tokens_details"]
+            .iter()
+            .find_map(|k| sub(k))
+            .and_then(|d| read_u64_field(d, &["cached_tokens", "cachedTokens"]));
+        let flat = read_u64_field(obj, &["cached_tokens", "cachedTokens"]);
+        if let Some(cached) = details.or(flat) {
+            cached_read = Some(cached);
+            input = input.map(|i| i.saturating_sub(cached));
+        }
+    }
+
+    CacheFields {
+        input,
+        cached_read,
+        cached_write,
+    }
+}
+
 pub fn parse_prompt_usage(result: &Value) -> Option<TokenUsage> {
     let usage_obj = result
         .get("usage")
@@ -826,15 +939,7 @@ pub fn parse_prompt_usage(result: &Value) -> Option<TokenUsage> {
                 .and_then(Value::as_object)
         })?;
 
-    let input = read_u64_field(
-        usage_obj,
-        &[
-            "inputTokens",
-            "input_tokens",
-            "promptTokens",
-            "prompt_tokens",
-        ],
-    );
+    let fields = parse_cache_fields(usage_obj);
     let output = read_u64_field(
         usage_obj,
         &[
@@ -842,28 +947,14 @@ pub fn parse_prompt_usage(result: &Value) -> Option<TokenUsage> {
             "output_tokens",
             "completionTokens",
             "completion_tokens",
+            "output",
         ],
     );
-    let cached_read = read_u64_field(
-        usage_obj,
-        &[
-            "cachedReadTokens",
-            "cached_read_tokens",
-            "cachedInputTokens",
-            "cached_input_tokens",
-            "cacheReadInputTokens",
-            "cache_read_input_tokens",
-        ],
-    );
-    let cached_write = read_u64_field(
-        usage_obj,
-        &[
-            "cachedWriteTokens",
-            "cached_write_tokens",
-            "cacheCreationInputTokens",
-            "cache_creation_input_tokens",
-        ],
-    );
+    let CacheFields {
+        input,
+        cached_read,
+        cached_write,
+    } = fields;
     let thought = read_u64_field(
         usage_obj,
         &[
@@ -983,12 +1074,7 @@ impl UsageStats {
     }
 
     pub fn cache_hit_pct(&self) -> Option<f64> {
-        let denom = self.total.input + self.total.cached_read + self.total.cached_write;
-        if denom == 0 {
-            None
-        } else {
-            Some((self.total.cached_read as f64) / (denom as f64) * 100.0)
-        }
+        self.total.cache_hit_pct()
     }
 
     pub fn status_fragment(&self) -> String {
@@ -1827,6 +1913,64 @@ mod tests {
     }
 
     #[test]
+    fn parses_deepseek_opencode_openai_and_claude_cache_fields() {
+        let usage = |v: Value| parse_prompt_usage(&json!({ "usage": v })).unwrap();
+
+        // DeepSeek: prompt_tokens = hit + miss.
+        let ds = usage(json!({
+            "prompt_tokens": 1000,
+            "prompt_cache_hit_tokens": 900,
+            "prompt_cache_miss_tokens": 100,
+            "completion_tokens": 50
+        }));
+        assert_eq!(
+            (ds.input, ds.cached_read, ds.cached_write, ds.output),
+            (100, 900, 0, 50)
+        );
+        assert_eq!(ds.cache_hit_pct(), Some(90.0));
+        let hit_only = usage(json!({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 640}));
+        assert_eq!((hit_only.input, hit_only.cached_read), (360, 640));
+        let miss_only = usage(json!({"prompt_cache_miss_tokens": 12}));
+        assert_eq!((miss_only.input, miss_only.cached_read), (12, 0));
+
+        // OpenAI-compatible: cached_tokens is part of prompt_tokens.
+        let flat = usage(json!({"prompt_tokens": 500, "cached_tokens": 400}));
+        assert_eq!((flat.input, flat.cached_read), (100, 400));
+        let nested = usage(json!({
+            "prompt_tokens": 500,
+            "prompt_tokens_details": {"cached_tokens": 200}
+        }));
+        assert_eq!((nested.input, nested.cached_read), (300, 200));
+
+        // Claude: input excludes cache reads/writes.
+        let claude = usage(json!({
+            "input_tokens": 5,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 120
+        }));
+        assert_eq!(
+            (claude.input, claude.cached_read, claude.cached_write),
+            (5, 800, 120)
+        );
+
+        let opencode = usage(json!({"input": 30, "output": 4, "cache": {"read": 70, "write": 2}}));
+        assert_eq!(
+            (opencode.input, opencode.cached_read, opencode.cached_write),
+            (30, 70, 2)
+        );
+        assert_eq!(usage(json!({"cachedInputTokens": 9})).cached_read, 9);
+    }
+
+    #[test]
+    fn fork_capability_detection() {
+        let yes = json!({"agentCapabilities": {"sessionCapabilities": {"fork": {}}}});
+        assert!(agent_supports_fork_session(&yes));
+        let no = json!({"agentCapabilities": {"loadSession": true}});
+        assert!(!agent_supports_fork_session(&no));
+    }
+
+    #[test]
     fn parses_usage_update_fixtures() {
         let claude_update = json!({
             "sessionId": "s",
@@ -1964,13 +2108,18 @@ mod tests {
             }),
         );
         sanitize_client_session_meta(&mut params, false);
-        assert!(params.get("evil").is_none(), "unknown keys must be stripped");
+        assert!(
+            params.get("evil").is_none(),
+            "unknown keys must be stripped"
+        );
         assert_eq!(
             params["_meta"]["claudeCode"]["options"]["tools"],
             json!(["ToolSearch"])
         );
         assert!(
-            params["_meta"]["claudeCode"]["options"].get("permissionMode").is_none(),
+            params["_meta"]["claudeCode"]["options"]
+                .get("permissionMode")
+                .is_none(),
             "client permissionMode must not survive"
         );
 

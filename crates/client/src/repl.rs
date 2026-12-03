@@ -729,6 +729,11 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
                 true,
             ),
             ("/subagent", "Run a one-shot subagent", true),
+            (
+                "/primer",
+                "Project primer: /primer [refresh|show|off|on]",
+                true,
+            ),
             ("/workers", "List connected fleet workers", true),
             (
                 "/fleet",
@@ -2372,6 +2377,10 @@ async fn handle_slash_command(
         "/stats" | "/usage" => {
             print_stats(session, out_pal);
         }
+        "/primer" => match harness_agent::primer::command(guard.root(), rest) {
+            Ok(text) => println!("{text}"),
+            Err(err) => eprintln!("{}✗ [primer] {err:#}{}", err_pal.red(), err_pal.reset()),
+        },
         other => {
             println!(
                 "{}Unknown command: {other} (type /help for commands){}",
@@ -2480,6 +2489,11 @@ fn print_help(pal: Palette) {
     );
     println!(
         "  {}/stats{}                               Show token usage & prompt-cache hit rate",
+        pal.cyan(),
+        pal.reset()
+    );
+    println!(
+        "  {}/primer [refresh|show|off|on]{}        Project primer shared by subagents",
         pal.cyan(),
         pal.reset()
     );
@@ -3809,6 +3823,19 @@ fn print_stats(session: &AcpSession, pal: Palette) {
     for line in stats.report_lines() {
         println!("  {line}");
     }
+    println!(
+        "{}All sessions & subagents (this process):{}",
+        pal.bold(),
+        pal.reset()
+    );
+    for line in harness_agent::usage::tracker().report_lines() {
+        println!("  {line}");
+    }
+    let pool = harness_agent::tools::subagent_pool::occupancy_json();
+    println!(
+        "  warm pool: {} process(es) · {} active session(s) · {} parked",
+        pool["processes"], pool["active_sessions"], pool["parked_sessions"]
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -23,7 +23,7 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             "GET" | "HEAD" | "OPTIONS",
             [
                 "session" | "overview" | "connections" | "tokens" | "audit" | "events" | "workers"
-                | "tasks" | "runbooks",
+                | "tasks" | "runbooks" | "stats",
             ]
             | ["tasks", _]
             | ["runbooks", _]

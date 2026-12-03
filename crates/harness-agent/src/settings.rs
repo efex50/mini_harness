@@ -72,6 +72,23 @@ pub struct HarnessSettings {
     /// `replay_*_chars` options using chars ≈ tokens * 4.
     #[serde(default)]
     pub replay_budget_tokens: Option<usize>,
+    /// Idle TTL (seconds) of warm ACP processes; unset follows `subagent_session_ttl_secs`,
+    /// `0` disables process reuse.
+    #[serde(default)]
+    pub subagent_idle_ttl_secs: Option<u64>,
+    /// Maximum warm ACP processes kept by the pool.
+    #[serde(default)]
+    pub subagent_max_pool_size: Option<usize>,
+    /// A warm process is recycled after serving this many sessions.
+    #[serde(default)]
+    pub subagent_max_sessions_served: Option<u32>,
+    /// Concurrent sessions per ACP process, keyed by backend (`claude`, `opencode`, `agy`,
+    /// `custom`).
+    #[serde(default)]
+    pub subagent_session_caps: BTreeMap<String, usize>,
+    /// Prepend the project primer to subagent prompts (default on).
+    #[serde(default)]
+    pub primer_enabled: Option<bool>,
 }
 
 /// Model + reasoning level a role resolves to on one backend.
@@ -88,6 +105,20 @@ pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "custom"];
 pub const ROLE_BACKENDS: &[&str] = &["agy", "claude"];
 pub const DEFAULT_SUBAGENT_SESSION_TTL_SECS: u64 = 300;
 pub const DEFAULT_SUBAGENT_MAX_TIMEOUT_MS: u64 = 3_600_000;
+pub const DEFAULT_SUBAGENT_MAX_POOL_SIZE: usize = 8;
+pub const DEFAULT_SUBAGENT_MAX_SESSIONS_SERVED: u32 = 32;
+/// Backends that can be given a per-process session cap.
+pub const SESSION_CAP_BACKENDS: &[&str] = &["claude", "opencode", "agy", "custom"];
+
+/// Normalizes backend aliases to the keys of `subagent_session_caps`.
+pub fn session_cap_backend(backend: &str) -> &'static str {
+    match backend.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-acp" | "claude-adapter" | "claude-agent-acp" => "claude",
+        "opencode" => "opencode",
+        "agy" | "gemini" | "gemini-acp" => "agy",
+        _ => "custom",
+    }
+}
 /// Default char budget of the replay context used when resuming a session without
 /// native `session/load` (D2).
 pub const DEFAULT_REPLAY_RESUME_CHARS: usize = 12_000;
@@ -127,6 +158,39 @@ impl HarnessSettings {
     pub fn session_ttl_secs(&self) -> u64 {
         self.subagent_session_ttl_secs
             .unwrap_or(DEFAULT_SUBAGENT_SESSION_TTL_SECS)
+    }
+
+    pub fn idle_ttl_secs(&self) -> u64 {
+        self.subagent_idle_ttl_secs
+            .unwrap_or_else(|| self.session_ttl_secs())
+    }
+
+    pub fn max_pool_size(&self) -> usize {
+        self.subagent_max_pool_size
+            .unwrap_or(DEFAULT_SUBAGENT_MAX_POOL_SIZE)
+    }
+
+    pub fn max_sessions_served(&self) -> u32 {
+        self.subagent_max_sessions_served
+            .unwrap_or(DEFAULT_SUBAGENT_MAX_SESSIONS_SERVED)
+            .max(1)
+    }
+
+    /// Concurrent session cap per ACP process for `backend` (at least 1).
+    pub fn session_cap(&self, backend: &str) -> usize {
+        let key = session_cap_backend(backend);
+        self.subagent_session_caps
+            .get(key)
+            .copied()
+            .unwrap_or(match key {
+                "claude" | "opencode" => 4,
+                _ => 1,
+            })
+            .max(1)
+    }
+
+    pub fn primer_enabled(&self) -> bool {
+        self.primer_enabled.unwrap_or(true)
     }
 
     pub fn stagger_enabled(&self) -> bool {
@@ -259,7 +323,7 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
 /// Applies `/settings subagent <key> <value>`; keys: default-backend, session-ttl,
 /// stagger, root-cwd, max-timeout.
 pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str = "Usage: subagent <default-backend agy|claude|default | session-ttl <secs> | stagger on|off | root-cwd on|off | max-timeout <ms>>";
+    const USAGE: &str = "Usage: subagent <default-backend agy|claude|default | session-ttl <secs> | idle-ttl <secs> | max-pool <n> | max-sessions <n> | cap-claude|cap-opencode|cap-agy|cap-custom <n> | primer on|off | stagger on|off | root-cwd on|off | max-timeout <ms>>";
     let mut it = args.split_whitespace();
     let (Some(key), Some(val)) = (it.next(), it.next()) else {
         anyhow::bail!(USAGE);
@@ -286,6 +350,46 @@ pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Res
                 None
             } else {
                 Some(val.parse().context("session-ttl expects seconds")?)
+            };
+        }
+        "idle-ttl" => {
+            settings.subagent_idle_ttl_secs = if is_default {
+                None
+            } else {
+                Some(val.parse().context("idle-ttl expects seconds")?)
+            };
+        }
+        "max-pool" => {
+            settings.subagent_max_pool_size = if is_default {
+                None
+            } else {
+                Some(val.parse().context("max-pool expects a count")?)
+            };
+        }
+        "max-sessions" => {
+            settings.subagent_max_sessions_served = if is_default {
+                None
+            } else {
+                Some(val.parse().context("max-sessions expects a count")?)
+            };
+        }
+        cap if cap
+            .strip_prefix("cap-")
+            .is_some_and(|b| SESSION_CAP_BACKENDS.contains(&b)) =>
+        {
+            let backend = cap.trim_start_matches("cap-").to_string();
+            if is_default {
+                settings.subagent_session_caps.remove(&backend);
+            } else {
+                let n: usize = val.parse().context("session cap expects a count")?;
+                settings.subagent_session_caps.insert(backend, n.max(1));
+            }
+        }
+        "primer" => {
+            settings.primer_enabled = if is_default {
+                None
+            } else {
+                Some(parse_toggle(val)?)
             };
         }
         "stagger" => {
@@ -331,6 +435,21 @@ pub fn format_subagent_settings(settings: &HarnessSettings) -> Vec<String> {
         format!("subagent_stagger = {}", settings.stagger_enabled()),
         format!("subagent_root_cwd = {}", settings.root_cwd_enabled()),
         format!("subagent_max_timeout_ms = {}", settings.max_timeout_ms()),
+        format!("subagent_idle_ttl_secs = {}", settings.idle_ttl_secs()),
+        format!("subagent_max_pool_size = {}", settings.max_pool_size()),
+        format!(
+            "subagent_max_sessions_served = {}",
+            settings.max_sessions_served()
+        ),
+        format!(
+            "subagent_session_caps = {}",
+            SESSION_CAP_BACKENDS
+                .iter()
+                .map(|b| format!("{b}:{}", settings.session_cap(b)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        format!("primer_enabled = {}", settings.primer_enabled()),
     ];
     for l in format_roles_setting(settings) {
         lines.push(format!("role {l}"));
@@ -397,10 +516,7 @@ pub fn apply_replay_setting(settings: &mut HarnessSettings, args: &str) -> Resul
             settings.replay_subagent_chars = if is_default {
                 None
             } else {
-                Some(
-                    val.parse()
-                        .context("subagent-chars expects a char count")?,
-                )
+                Some(val.parse().context("subagent-chars expects a char count")?)
             };
         }
         "budget-tokens" => {
@@ -1217,7 +1333,11 @@ mod tests {
         assert!(!s2.backend_switch_replay_enabled());
         assert_eq!(s2.replay_subagent_chars(), 3_200);
         let lines = format_replay_settings(&s2);
-        assert!(lines.iter().any(|l| l.contains("backend_switch_replay = false")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("backend_switch_replay = false"))
+        );
         assert!(
             lines
                 .iter()
@@ -1241,7 +1361,10 @@ mod tests {
         let legacy: HarnessSettings =
             serde_json::from_str(r#"{"compact_model": "haiku"}"#).unwrap();
         assert_eq!(legacy.replay_resume_chars(), DEFAULT_REPLAY_RESUME_CHARS);
-        assert_eq!(legacy.replay_subagent_chars(), DEFAULT_REPLAY_SUBAGENT_CHARS);
+        assert_eq!(
+            legacy.replay_subagent_chars(),
+            DEFAULT_REPLAY_SUBAGENT_CHARS
+        );
         assert!(legacy.backend_switch_replay_enabled());
 
         let dir = TempDir::new().unwrap();

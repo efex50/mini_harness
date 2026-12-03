@@ -1,0 +1,245 @@
+//! C11/C12/C14/C15 against a scripted ACP agent.
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use super::*;
+use crate::tools::subagent::{SubagentArgs, run_subagent};
+use crate::tools::subagent_pool::process_pool;
+
+const MOCK: &str = r#"
+import json, os, sys
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+count = 0
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid, params = req.get("method"), req.get("id"), req.get("params") or {}
+    if rid is None:
+        continue
+    ok = lambda result: send({"jsonrpc": "2.0", "id": rid, "result": result})
+    if method == "initialize":
+        caps = {"sessionCapabilities": {"fork": {}}} if mode.startswith("fork") else {}
+        ok({"protocolVersion": 1, "agentCapabilities": caps})
+    elif method == "session/new":
+        count += 1
+        ok({"sessionId": "%d-s%d" % (os.getpid(), count)})
+    elif method == "session/fork" and mode == "fork":
+        count += 1
+        ok({"sessionId": "%d-f%d" % (os.getpid(), count)})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = "pid=%d sid=%s\n%s" % (os.getpid(), sid, params["prompt"][0]["text"])
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
+              "update": {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": text}}}})
+        ok({"stopReason": "end_turn", "usage": {"prompt_tokens": 100,
+            "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 20,
+            "completion_tokens": 5}})
+    else:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "nope"}})
+"#;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    cmd: String,
+}
+
+impl Fixture {
+    fn new(mode: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock.py");
+        std::fs::write(&script, MOCK).unwrap();
+        std::fs::write(dir.path().join("README.md"), "# Fixture\n").unwrap();
+        let cmd = format!("python3 -I {} {mode}", script.display());
+        Self { dir, cmd }
+    }
+
+    fn guard(&self) -> WorkspaceGuard {
+        WorkspaceGuard::new(self.dir.path().to_path_buf(), false).unwrap()
+    }
+
+    /// `Claude` allows four sessions per process, `Custom` one.
+    async fn open(
+        &self,
+        backend: BackendPreset,
+        primer: Option<&Primer>,
+    ) -> (AcpSession, mpsc::UnboundedReceiver<HarnessEvent>) {
+        let config = HarnessConfig {
+            backend,
+            custom_cmd: Some(self.cmd.clone()),
+            cwd: self.dir.path().to_path_buf(),
+            permission: PermissionMode::AutoRead,
+            allow_agent_tools: false,
+            allow_outside_workspace: false,
+            show_thoughts: false,
+            disable_mcp: true,
+            model: None,
+            reasoning: None,
+            resume_session: None,
+            persist_history: false,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = AcpSession::connect_pooled(&config, self.guard(), tx, &[], None, primer)
+            .await
+            .unwrap();
+        (session, rx)
+    }
+}
+
+async fn echo(session: &AcpSession, rx: &mut mpsc::UnboundedReceiver<HarnessEvent>) -> String {
+    session.prompt("task-text").await.unwrap();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(HarnessEvent::AgentChunk(text))) => return text,
+            Ok(Some(_)) => {}
+            other => panic!("no agent chunk: {other:?}"),
+        }
+    }
+}
+
+fn pid_of(echoed: &str) -> &str {
+    echoed.split_whitespace().next().unwrap()
+}
+
+#[tokio::test]
+async fn warm_process_is_reused_and_shared_between_sessions() {
+    let fx = Fixture::new("plain");
+    let (mut first, mut rx1) = fx.open(BackendPreset::Claude, None).await;
+    let one = echo(&first, &mut rx1).await;
+    first.shutdown().await;
+
+    // New task after the first ended: same process, new session.
+    let (second, mut rx2) = fx.open(BackendPreset::Claude, None).await;
+    // A parallel worker shares it too, with messages routed per session.
+    let (third, mut rx3) = fx.open(BackendPreset::Claude, None).await;
+    let (two, three) = tokio::join!(echo(&second, &mut rx2), echo(&third, &mut rx3));
+    assert_eq!(pid_of(&one), pid_of(&two));
+    assert_eq!(pid_of(&two), pid_of(&three));
+    assert_ne!(second.session_id(), third.session_id());
+    assert!(two.contains(second.session_id()) && !two.contains(third.session_id()));
+    assert!(three.contains(third.session_id()));
+    assert_eq!(second.usage_stats().total.cached_read, 80);
+    assert_eq!(second.usage_stats().total.input, 20);
+
+    // Dropping (cancel) frees the slot and keeps the process warm.
+    drop(third);
+    let (fourth, mut rx4) = fx.open(BackendPreset::Claude, None).await;
+    assert_eq!(pid_of(&echo(&fourth, &mut rx4).await), pid_of(&one));
+}
+
+#[tokio::test]
+async fn session_cap_of_one_spawns_a_second_process() {
+    let fx = Fixture::new("capped");
+    let (first, mut rx1) = fx.open(BackendPreset::Custom, None).await;
+    let (mut second, mut rx2) = fx.open(BackendPreset::Custom, None).await;
+    let one = echo(&first, &mut rx1).await;
+    let two = echo(&second, &mut rx2).await;
+    assert_ne!(pid_of(&one), pid_of(&two));
+
+    second.shutdown().await;
+    let (third, mut rx3) = fx.open(BackendPreset::Custom, None).await;
+    assert_eq!(pid_of(&echo(&third, &mut rx3).await), pid_of(&two));
+    assert!(!process_pool().is_empty());
+}
+
+#[tokio::test]
+async fn parked_session_resumes_only_while_a_slot_is_free() {
+    let fx = Fixture::new("park");
+    let (mut first, mut rx1) = fx.open(BackendPreset::Custom, None).await;
+    let one = echo(&first, &mut rx1).await;
+    first.park();
+    // The parked session holds no slot: a new task reuses the process.
+    let (mut second, mut rx2) = fx.open(BackendPreset::Custom, None).await;
+    assert_eq!(pid_of(&echo(&second, &mut rx2).await), pid_of(&one));
+    second.park();
+    assert!(first.unpark());
+    assert!(echo(&first, &mut rx1).await.contains(first.session_id()));
+    assert!(!second.unpark(), "cap of one is taken");
+    second.shutdown().await;
+    assert!(echo(&first, &mut rx1).await.contains(pid_of(&one)));
+}
+
+#[tokio::test]
+async fn forks_from_a_primer_warmed_base_when_supported() {
+    let fx = Fixture::new("fork");
+    let primer = crate::primer::ensure(fx.dir.path(), false).unwrap();
+    let (session, mut rx) = fx.open(BackendPreset::Claude, Some(&primer)).await;
+    assert!(session.forked());
+    let text = echo(&session, &mut rx).await;
+    // The directive and primer live in the base conversation, not in the forked turn.
+    assert!(text.contains("-f"));
+    assert!(!text.contains("# Project primer"));
+    assert!(!text.contains("[System Constraint]"));
+}
+
+#[tokio::test]
+async fn fork_failure_falls_back_to_the_static_primer_prefix() {
+    let fx = Fixture::new("forkerr");
+    let primer = crate::primer::ensure(fx.dir.path(), false).unwrap();
+    let before = usage::tracker().fork_fallbacks();
+    let (session, mut rx) = fx.open(BackendPreset::Claude, Some(&primer)).await;
+    assert!(!session.forked());
+    assert!(usage::tracker().fork_fallbacks() > before);
+    session.set_primer(crate::primer::prompt_block(&primer));
+    let text = echo(&session, &mut rx).await;
+    let body = text.split_once('\n').unwrap().1;
+    let expected = format!("{STRICT_TOOLS_DIRECTIVE}{}\ntask-text", primer.text);
+    assert_eq!(body, expected);
+
+    // The failed capability is not retried on this process.
+    let (again, _rx) = fx.open(BackendPreset::Claude, Some(&primer)).await;
+    assert!(!again.forked());
+}
+
+#[tokio::test]
+async fn subagent_runs_reuse_processes_and_report_turns_and_cache_hits() {
+    let fx = Fixture::new("runner");
+    let run = |prompt: &str, resume: Option<String>| {
+        let args = SubagentArgs {
+            cmd: Some(fx.cmd.clone()),
+            prompt: prompt.to_string(),
+            resume_session: resume,
+            ..Default::default()
+        };
+        let guard = fx.guard();
+        async move { run_subagent(&guard, args).await.unwrap() }
+    };
+    let field = |out: &str, key: &str| -> String {
+        out.split(key)
+            .nth(1)
+            .unwrap()
+            .split(|c: char| c.is_whitespace() || c == ']')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+
+    let first = run("alpha", None).await;
+    let sid = field(&first, "session=");
+    assert!(first.contains("worker_turns: 1"), "{first}");
+    assert!(first.contains("cache hit 80%"), "{first}");
+    let primer_at = first.find("# Project primer").expect("primer prepended");
+    assert!(primer_at < first.find("alpha").unwrap());
+
+    let other = run("beta", None).await;
+    assert_eq!(field(&first, "pid="), field(&other, "pid="), "warm reuse");
+    assert_ne!(sid, field(&other, "session="));
+
+    // Custom commands resume by replay: new session on the warm process, turn count carried.
+    let resumed = run("gamma", Some(sid.clone())).await;
+    assert!(resumed.contains("worker_turns: 2"), "{resumed}");
+    assert_eq!(field(&resumed, "pid="), field(&first, "pid="));
+    let primer_at = resumed.find("# Project primer").unwrap();
+    assert!(
+        primer_at < resumed.find("alpha").unwrap(),
+        "primer before replay"
+    );
+
+    let entry = usage::tracker().entry(&sid).unwrap();
+    assert_eq!((entry.turns, entry.kind), (1, UsageKind::Subagent));
+    let doc: Value = usage::tracker().to_json();
+    assert!(doc["subagent_total"]["cache_read"].as_u64().unwrap() >= 240);
+}

@@ -65,6 +65,14 @@ pub fn backend_command_installed(id: &str) -> bool {
     }
 }
 
+/// Constant directive for the managing role (C14); constant text keeps the prefix cacheable.
+pub const MANAGER_DIRECTIVE: &str = "[Worker reuse] When you delegate with the `subagent` tool, reuse an existing worker for sequential tasks by passing its session id as `resume_session`; spawn a new worker only when tasks must run in parallel.";
+
+/// Extra system directive for a resolved role (`manager` is an alias of `designer`).
+pub fn role_directive(role: &str) -> Option<&'static str> {
+    (role == "designer").then_some(MANAGER_DIRECTIVE)
+}
+
 /// Splits `role/backend` short form. A spec without `/` is returned as the role only.
 pub fn split_role_spec(spec: &str) -> (String, Option<String>) {
     let t = spec.trim().to_ascii_lowercase();
@@ -119,7 +127,10 @@ pub fn resolve_role(
         }
     }
 
-    let role_name = role_name.unwrap_or_else(|| ROLE_CUSTOM.to_string());
+    let mut role_name = role_name.unwrap_or_else(|| ROLE_CUSTOM.to_string());
+    if role_name == "manager" {
+        role_name = "designer".to_string();
+    }
     if !is_role_name(&role_name) {
         bail!(
             "unknown subagent role `{role_name}` (expected one of: {})",
@@ -231,6 +242,15 @@ mod tests {
             &HarnessSettings::default(),
             inst,
         )
+    }
+
+    #[test]
+    fn manager_and_designer_get_the_worker_reuse_directive() {
+        let s = res(Some("manager"), None, None, &all).unwrap();
+        assert_eq!(s.role, "designer");
+        assert!(role_directive(&s.role).unwrap().contains("resume_session"));
+        assert_eq!(role_directive("coder"), None);
+        assert_eq!(role_directive(ROLE_CUSTOM), None);
     }
 
     #[test]
@@ -349,7 +369,10 @@ mod tests {
         let s = res(Some("fast"), Some("gemini"), None, &all).unwrap();
         assert_eq!(s.backend.as_deref(), Some("agy"));
         let s = res(Some("fast"), Some("opencode"), None, &all).unwrap();
-        assert_eq!(s.model.as_deref(), Some("opencode/deepseek-v4.1-flash-free"));
+        assert_eq!(
+            s.model.as_deref(),
+            Some("opencode/deepseek-v4.1-flash-free")
+        );
         assert_eq!(s.reasoning.as_deref(), Some("medium"));
 
         // explicit model/reasoning still win over opencode defaults

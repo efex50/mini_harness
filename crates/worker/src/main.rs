@@ -13,8 +13,9 @@ struct Cli {
 async fn main() -> anyhow::Result<()> {
     let cfg = Cli::parse().args.into_config()?;
     let code = run_worker(cfg).await?;
+    // Warm and parked ACP processes must not outlive the worker.
+    harness_agent::tools::subagent_pool::shutdown_session_pool().await;
     if code != 0 {
-        harness_agent::tools::subagent_pool::shutdown_session_pool().await;
         std::process::exit(code);
     }
     Ok(())

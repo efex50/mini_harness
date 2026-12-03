@@ -163,7 +163,7 @@ impl CallbackHandler {
         let _ = self.events.send(event);
     }
 
-    async fn handle_notification(&self, notif: IncomingNotification) {
+    pub(crate) async fn handle_notification(&self, notif: IncomingNotification) {
         if notif.method != "session/update" {
             return;
         }
@@ -297,7 +297,7 @@ impl CallbackHandler {
         }
     }
 
-    async fn handle_request(&self, req: IncomingRequest) {
+    pub(crate) async fn handle_request(&self, req: IncomingRequest) {
         let result = self.dispatch_client_request(&req.method, &req.params).await;
 
         match result {

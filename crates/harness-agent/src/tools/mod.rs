@@ -11,13 +11,13 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
     schemas.extend(vec![
         serde_json::json!({
             "name": "subagent",
-            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session.",
+            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session. Reuse a worker with resume_session for sequential tasks; spawn new workers only for parallel work.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Subagent action: 'run' (default), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', or 'cancel'."
+                        "description": "Subagent action: 'run' (default), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', 'cancel', or 'primer' (project primer; prompt is 'status', 'show' or 'refresh')."
                     },
                     "job_id": {
                         "type": "string",
@@ -276,6 +276,15 @@ pub async fn execute_tool_full(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_schemas_are_deterministic_and_free_of_volatile_values() {
+        let first = serde_json::to_string(&tool_schemas()).unwrap();
+        assert_eq!(first, serde_json::to_string(&tool_schemas()).unwrap());
+        let cwd = std::env::current_dir().unwrap();
+        assert!(!first.contains(&*cwd.to_string_lossy()));
+        assert!(!first.contains('\r'));
+    }
 
     #[test]
     fn tool_schemas_cover_all_tools() {

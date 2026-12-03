@@ -1,28 +1,31 @@
 pub mod callbacks;
+pub mod process;
 pub mod types;
 
 pub use types::{TokenUsage, UsageStats};
 
 use std::collections::VecDeque;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::acp::callbacks::{
     CallbackHandler, HarnessEvent, spawn_dispatcher, spawn_local_mcp_bridge,
 };
+use crate::acp::process::{AcpProcess, OpeningRoute};
 use crate::acp::types::{SessionModels, SessionModes};
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode};
 use crate::history::{HistoryEntry, HistoryStore};
+use crate::primer::Primer;
 use crate::rpc::RpcClient;
+use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
 use crate::tools::{HARNESS_MCP_SERVER_NAME, RemoteSubagentTarget, WorkspaceGuard};
+use crate::usage::{self, UsageKind};
 
 pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools.\n\n";
 
@@ -60,6 +63,19 @@ pub fn native_mode_target(
     }
 }
 
+/// Instruction closing the primer-only turn of a fork base session (C15).
+const FORK_BASE_PROMPT: &str = "[Primer loaded] Do not use any tools. Reply with exactly: OK";
+const FORK_BASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How a session occupies its ACP process.
+enum Slot {
+    /// The session owns the process (or is remote) and ends it on shutdown.
+    Private,
+    Leased(Lease<AcpProcess>),
+    /// Parked for resume: the process stays warm but no slot is held.
+    Parked(Parked<AcpProcess>),
+}
+
 pub struct AcpSession {
     rpc: RpcClient,
     session_id: String,
@@ -69,8 +85,16 @@ pub struct AcpSession {
     models: Arc<RwLock<SessionModels>>,
     allow_agent_tools: bool,
     first_turn: AtomicBool,
-    child: Option<Child>,
+    /// Local ACP process hosting this session (`None` for remote sessions).
+    process: Option<Arc<AcpProcess>>,
+    slot: Slot,
+    handler: Arc<CallbackHandler>,
     tasks: Vec<JoinHandle<()>>,
+    /// Primer to put in front of the first prompt (C15).
+    primer: std::sync::Mutex<Option<String>>,
+    forked: bool,
+    in_flight: AtomicBool,
+    subagent_usage: AtomicBool,
     history: HistoryStore,
     persist_history: bool,
     turn_assistant_buf: Arc<Mutex<String>>,
@@ -117,59 +141,197 @@ impl AcpSession {
         advisor: Option<crate::fleet::proto::AdvisorPolicy>,
     ) -> Result<Self> {
         let (program, args) = config.resolve_agent_command()?;
-
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
-            .current_dir(guard.root())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for (key, val) in extra_env {
-            cmd.env(key, val);
+        let process = AcpProcess::spawn(
+            program,
+            args,
+            guard.root(),
+            extra_env,
+            config.allow_agent_tools,
+            &events,
+        )
+        .await?;
+        let opened = Self::open_on(
+            &process,
+            config,
+            guard,
+            events,
+            interactive,
+            extra_env,
+            advisor,
+            None,
+        )
+        .await;
+        if opened.is_err() {
+            process.terminate().await;
         }
+        opened
+    }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn ACP agent `{program}`"))?;
+    /// Opens a session on a warm pooled process, spawning one only when none has a free slot
+    /// (C11/C12). With a primer and agent support, the session is forked from a primer-warmed
+    /// base session (C15).
+    pub async fn connect_pooled(
+        config: &HarnessConfig,
+        guard: WorkspaceGuard,
+        events: mpsc::UnboundedSender<HarnessEvent>,
+        extra_env: &[(String, String)],
+        advisor: Option<crate::fleet::proto::AdvisorPolicy>,
+        primer: Option<&Primer>,
+    ) -> Result<Self> {
+        let settings = crate::settings::load_settings();
+        let (program, args) = config.resolve_agent_command()?;
+        let backend = config.backend.to_string();
+        let limits = PoolLimits {
+            session_cap: settings.session_cap(&backend),
+            max_pool: settings.max_pool_size(),
+            max_served: settings.max_sessions_served(),
+            idle_ttl: std::time::Duration::from_secs(settings.idle_ttl_secs()),
+        };
+        if limits.idle_ttl.is_zero() || limits.max_pool == 0 {
+            return Self::connect_local_with_advisor(
+                config, guard, events, false, extra_env, advisor,
+            )
+            .await;
+        }
+        let key = pool_key_for(config, guard.root(), &program, &args, extra_env);
+        let pool = subagent_pool::process_pool();
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("failed to open child stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("failed to open child stdout"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow!("failed to open child stderr"))?;
-
-        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
-        let stderr_tail_clone = Arc::clone(&stderr_tail);
-        let starting_up = Arc::new(AtomicBool::new(true));
-        let starting_up_clone = Arc::clone(&starting_up);
-        let startup_events = events.clone();
-        let prog_tag = program.clone();
-        let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if starting_up_clone.load(Ordering::Relaxed) && !line.trim().is_empty() {
-                    let _ = startup_events.send(HarnessEvent::Status(format!(
-                        "[{prog_tag}] {}",
-                        line.trim()
-                    )));
+        let mut retried = false;
+        loop {
+            // Only multi-session processes are worth waiting for.
+            let lock = (limits.session_cap > 1).then(|| pool.key_lock(&key));
+            let spawn_guard = match &lock {
+                Some(l) => Some(l.lock().await),
+                None => None,
+            };
+            let (lease, reused) = match pool.acquire(&key) {
+                Some(lease) => (lease, true),
+                None => {
+                    let process = AcpProcess::spawn(
+                        program.clone(),
+                        args.clone(),
+                        guard.root(),
+                        extra_env,
+                        config.allow_agent_tools,
+                        &events,
+                    )
+                    .await?;
+                    (pool.insert(key.clone(), process, limits), false)
                 }
-                let mut tail = stderr_tail_clone.lock().await;
-                if tail.len() >= 32 {
-                    tail.pop_front();
+            };
+            drop(spawn_guard);
+
+            let process = Arc::clone(lease.proc());
+            let base = match primer {
+                Some(p) if config.resume_session.is_none() && process.can_fork() => {
+                    Self::ensure_fork_base(&process, config, &guard, extra_env, p).await
                 }
-                tail.push_back(line);
+                _ => None,
+            };
+            match Self::open_on(
+                &process,
+                config,
+                guard.clone(),
+                events.clone(),
+                false,
+                extra_env,
+                advisor.clone(),
+                base.as_deref(),
+            )
+            .await
+            {
+                Ok(mut session) => {
+                    session.slot = Slot::Leased(lease);
+                    return Ok(session);
+                }
+                Err(err) => {
+                    lease.discard();
+                    lease.release().await;
+                    // A stale warm process gets one retry on a fresh one.
+                    if !reused || retried {
+                        return Err(err);
+                    }
+                    retried = true;
+                }
             }
-        });
+        }
+    }
 
-        let (rpc, req_rx, notif_rx) = RpcClient::spawn(stdout, stdin);
+    /// Returns the id of this process' primer-only base session, creating it on first use.
+    /// Any failure disables forking for the process and returns `None` (static prefix fallback).
+    async fn ensure_fork_base(
+        process: &Arc<AcpProcess>,
+        config: &HarnessConfig,
+        guard: &WorkspaceGuard,
+        extra_env: &[(String, String)],
+        primer: &Primer,
+    ) -> Option<String> {
+        let mut slot = process.fork_base.lock().await;
+        if let Some((hash, sid)) = slot.as_ref()
+            && *hash == primer.hash
+        {
+            return Some(sid.clone());
+        }
+        let mut base_config = config.clone();
+        base_config.permission = PermissionMode::AutoRead;
+        base_config.persist_history = false;
+        let (events, _drop_events) = mpsc::unbounded_channel();
+        let warmed = async {
+            let base = Self::open_on(
+                process,
+                &base_config,
+                guard.clone(),
+                events,
+                false,
+                extra_env,
+                None,
+                None,
+            )
+            .await?;
+            base.mark_subagent();
+            base.set_primer(crate::primer::prompt_block(primer));
+            tokio::time::timeout(FORK_BASE_TIMEOUT, base.prompt(FORK_BASE_PROMPT))
+                .await
+                .map_err(|_| anyhow!("fork base prompt timed out"))??;
+            Ok::<_, anyhow::Error>(base)
+        }
+        .await;
+        match warmed {
+            Ok(base) => {
+                let sid = base.session_id.clone();
+                base.hand_over_to_process();
+                *slot = Some((primer.hash.clone(), sid.clone()));
+                Some(sid)
+            }
+            Err(err) => {
+                process.fork_disabled.store(true, Ordering::SeqCst);
+                usage::tracker().record_fork(false);
+                eprintln!("[primer] fork_fallback: base session failed: {err:#}");
+                None
+            }
+        }
+    }
+
+    /// Keeps the session routed and its MCP bridge alive for as long as the process lives.
+    fn hand_over_to_process(mut self) {
+        if let Some(process) = self.process.take() {
+            process.adopt_tasks(self.tasks.drain(..));
+        }
+    }
+
+    /// Opens (or resumes / forks) one session on an initialized ACP process.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_on(
+        process: &Arc<AcpProcess>,
+        config: &HarnessConfig,
+        guard: WorkspaceGuard,
+        events: mpsc::UnboundedSender<HarnessEvent>,
+        interactive: bool,
+        extra_env: &[(String, String)],
+        advisor: Option<crate::fleet::proto::AdvisorPolicy>,
+        fork_from: Option<&str>,
+    ) -> Result<Self> {
+        let rpc = process.rpc.clone();
         let permission_mode = Arc::new(RwLock::new(config.permission));
         let models = Arc::new(RwLock::new(SessionModels::default()));
         let history = HistoryStore::default_store();
@@ -206,41 +368,8 @@ impl AcpSession {
             .with_advisor_policy(advisor)
             .with_usage_stats(Arc::clone(&usage)),
         );
-        let mut tasks = spawn_dispatcher(Arc::clone(&handler), req_rx, notif_rx);
-        tasks.push(stderr_task);
 
-        let timeout_dur = startup_timeout(&program);
-        let init_res = match tokio::time::timeout(
-            timeout_dur,
-            rpc.request(
-                "initialize",
-                types::initialize_params_for(config.allow_agent_tools),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                let _ = child.kill().await;
-                return Err(format_startup_error(&program, &args, err, &stderr_tail).await);
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                let err = anyhow!(
-                    "timed out after {}s waiting for ACP initialize",
-                    timeout_dur.as_secs()
-                );
-                return Err(format_startup_error(&program, &args, err, &stderr_tail).await);
-            }
-        };
-
-        let agent_name = init_res
-            .get("agentInfo")
-            .and_then(|info| info.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("acp-agent")
-            .to_string();
-
+        let mut tasks = Vec::new();
         let mut mcp_servers = Vec::new();
         if !config.disable_mcp {
             let exe = std::env::current_exe()
@@ -273,32 +402,107 @@ impl AcpSession {
 
         let cwd_str = guard.root().to_string_lossy().into_owned();
         let session_meta = session_meta_for(config.backend, config.allow_agent_tools);
-        let opened = match tokio::time::timeout(
-            timeout_dur,
-            open_or_resume_session(
-                &rpc,
-                &history,
-                config.resume_session.as_deref(),
-                &init_res,
+        let timeout_dur = startup_timeout(&process.program);
+
+        let open_guard = process.open_lock.lock().await;
+        let mut route = OpeningRoute::begin(&process.router, &handler);
+        if let Some(resume) = config.resume_session.as_deref() {
+            route.expect(
+                history
+                    .resolve_session_id(resume)
+                    .unwrap_or_else(|_| resume.to_string()),
+            );
+        }
+        let mut forked = false;
+        let mut opened = None;
+        if let Some(base_sid) = fork_from {
+            let params = types::fork_session_params(
+                base_sid,
                 &cwd_str,
-                mcp_servers,
-                session_meta,
-            ),
-        )
-        .await
-        {
+                mcp_servers.clone(),
+                session_meta.clone(),
+            );
+            let attempt =
+                tokio::time::timeout(timeout_dur, rpc.request("session/fork", params)).await;
+            let failure = match attempt {
+                Ok(Ok(res)) => match res.get("sessionId").and_then(Value::as_str) {
+                    Some(sid) => {
+                        forked = true;
+                        opened = Some(Ok(Ok(OpenedSession {
+                            session_id: sid.to_string(),
+                            sess_res: res.clone(),
+                            restored_entries: Vec::new(),
+                            resumed_mode: None,
+                            pending_replay: None,
+                        })));
+                        None
+                    }
+                    None => Some("response missing sessionId".to_string()),
+                },
+                Ok(Err(err)) => Some(err.to_string()),
+                Err(_) => Some("timed out".to_string()),
+            };
+            usage::tracker().record_fork(forked);
+            if let Some(reason) = failure {
+                process.fork_disabled.store(true, Ordering::SeqCst);
+                let _ = events.send(HarnessEvent::Status(format!(
+                    "fork_fallback: session/fork failed ({reason}); using the static primer prefix"
+                )));
+            }
+        }
+        let opened = match opened {
+            Some(o) => o,
+            None => {
+                tokio::time::timeout(
+                    timeout_dur,
+                    open_or_resume_session(
+                        &rpc,
+                        &history,
+                        config.resume_session.as_deref(),
+                        &process.init_res,
+                        &cwd_str,
+                        mcp_servers,
+                        session_meta,
+                    ),
+                )
+                .await
+            }
+        };
+        match &opened {
+            Ok(Ok(o)) => route.keep(&o.session_id),
+            _ => drop(route),
+        }
+        drop(open_guard);
+
+        let opened = match opened {
             Ok(Ok(v)) => v,
             Ok(Err(err)) => {
-                let _ = child.kill().await;
-                return Err(format_startup_error(&program, &args, err, &stderr_tail).await);
+                for task in tasks {
+                    task.abort();
+                }
+                return Err(format_startup_error(
+                    &process.program,
+                    &process.args,
+                    err,
+                    &process.stderr_tail,
+                )
+                .await);
             }
             Err(_) => {
-                let _ = child.kill().await;
+                for task in tasks {
+                    task.abort();
+                }
                 let err = anyhow!(
                     "timed out after {}s waiting for ACP session/new",
                     timeout_dur.as_secs()
                 );
-                return Err(format_startup_error(&program, &args, err, &stderr_tail).await);
+                return Err(format_startup_error(
+                    &process.program,
+                    &process.args,
+                    err,
+                    &process.stderr_tail,
+                )
+                .await);
             }
         };
         if config.resume_session.is_some() {
@@ -308,7 +512,7 @@ impl AcpSession {
             }
             handler.set_suppress_replay(false);
         }
-        starting_up.store(false, Ordering::Relaxed);
+        process.starting_up.store(false, Ordering::Relaxed);
 
         *active_sid.write().await = opened.session_id.clone();
         let parsed_models = merge_backend_models(
@@ -320,14 +524,21 @@ impl AcpSession {
         let mut session = Self {
             rpc,
             session_id: opened.session_id,
-            agent_name,
+            agent_name: process.agent_name.clone(),
             backend: config.backend,
             permission_mode,
             models,
             allow_agent_tools: config.allow_agent_tools,
-            first_turn: AtomicBool::new(true),
-            child: Some(child),
+            // A fork inherits the base conversation, including the directive and primer.
+            first_turn: AtomicBool::new(!forked),
+            process: Some(Arc::clone(process)),
+            slot: Slot::Private,
+            handler: Arc::clone(&handler),
             tasks,
+            primer: std::sync::Mutex::new(None),
+            forked,
+            in_flight: AtomicBool::new(false),
+            subagent_usage: AtomicBool::new(false),
             history,
             persist_history: config.persist_history,
             turn_assistant_buf,
@@ -585,8 +796,14 @@ impl AcpSession {
             models,
             allow_agent_tools: config.allow_agent_tools,
             first_turn: AtomicBool::new(true),
-            child: None,
+            process: None,
+            slot: Slot::Private,
+            handler: Arc::clone(&handler),
             tasks,
+            primer: std::sync::Mutex::new(None),
+            forked: false,
+            in_flight: AtomicBool::new(false),
+            subagent_usage: AtomicBool::new(false),
             history,
             persist_history: config.persist_history,
             turn_assistant_buf,
@@ -683,6 +900,76 @@ impl AcpSession {
     /// (used to warn that model/reasoning switches invalidate the prompt cache).
     pub fn has_prior_turns(&self) -> bool {
         !self.first_turn.load(Ordering::SeqCst) || !self.restored_entries.is_empty()
+    }
+
+    /// Puts `block` in front of the next first-turn prompt (project primer, C15).
+    pub fn set_primer(&self, block: String) {
+        *self.primer.lock().unwrap_or_else(|e| e.into_inner()) = Some(block);
+    }
+
+    /// True when the session was created with `session/fork` from a primer-warmed base.
+    pub fn forked(&self) -> bool {
+        self.forked
+    }
+
+    /// Accounts this session's usage as subagent usage.
+    pub fn mark_subagent(&self) {
+        self.subagent_usage.store(true, Ordering::SeqCst);
+    }
+
+    /// Frees the process slot while the session waits for a possible resume.
+    pub fn park(&mut self) {
+        if matches!(self.slot, Slot::Leased(_))
+            && let Slot::Leased(lease) = std::mem::replace(&mut self.slot, Slot::Private)
+        {
+            self.slot = Slot::Parked(lease.park());
+        }
+    }
+
+    /// Re-takes a slot for a parked session; `false` means the session cannot be resumed here.
+    pub fn unpark(&mut self) -> bool {
+        match std::mem::replace(&mut self.slot, Slot::Private) {
+            Slot::Parked(parked) => match parked.unpark() {
+                Some(lease) => {
+                    self.slot = Slot::Leased(lease);
+                    true
+                }
+                None => {
+                    // The process is shared: `shutdown` must not kill it.
+                    self.detach();
+                    self.process = None;
+                    for task in self.tasks.drain(..) {
+                        task.abort();
+                    }
+                    false
+                }
+            },
+            other => {
+                self.slot = other;
+                self.process
+                    .as_ref()
+                    .is_none_or(|p| subagent_pool::Warm::is_alive(p.as_ref()))
+            }
+        }
+    }
+
+    /// Stops the pool from giving this session's process further work (after a failure).
+    pub fn discard_process(&self) {
+        if let Slot::Leased(lease) = &self.slot {
+            lease.discard();
+        }
+    }
+
+    /// Cancels a dropped in-flight turn and stops routing messages to this session.
+    fn detach(&mut self) {
+        if self.in_flight.swap(false, Ordering::SeqCst) {
+            let _ = self
+                .rpc
+                .notify_sync("session/cancel", json!({ "sessionId": self.session_id }));
+        }
+        if let Some(process) = &self.process {
+            process.router.unregister(&self.session_id, &self.handler);
+        }
     }
 
     pub async fn set_pending_replay_context(&self, replay: String) {
@@ -855,6 +1142,9 @@ impl AcpSession {
             if !self.allow_agent_tools {
                 prompt_text.push_str(STRICT_TOOLS_DIRECTIVE);
             }
+            if let Some(primer) = self.primer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                prompt_text.push_str(&primer);
+            }
             if let Some(ref client_ws) = self.remote_workspace
                 && self.resumed_mode != Some("native session/load")
             {
@@ -871,6 +1161,7 @@ impl AcpSession {
         }
         prompt_text.push_str(text);
 
+        self.in_flight.store(true, Ordering::SeqCst);
         let rpc_res = self
             .rpc
             .request(
@@ -878,6 +1169,7 @@ impl AcpSession {
                 types::prompt_params(&self.session_id, &prompt_text),
             )
             .await;
+        self.in_flight.store(false, Ordering::SeqCst);
 
         let assistant_text = self.turn_assistant_buf.lock().await.clone();
         if self.persist_history && !assistant_text.trim().is_empty() {
@@ -891,7 +1183,21 @@ impl AcpSession {
         }
 
         let res = rpc_res?;
-        if let Some(u) = types::parse_prompt_usage(&res) {
+        let turn_usage = types::parse_prompt_usage(&res);
+        let kind = if self.subagent_usage.load(Ordering::SeqCst) {
+            UsageKind::Subagent
+        } else {
+            UsageKind::Session
+        };
+        let model = self.models.read().await.current_model.clone();
+        usage::tracker().record_turn(
+            &self.session_id,
+            kind,
+            self.backend_id(),
+            model.as_deref().unwrap_or("default"),
+            turn_usage,
+        );
+        if let Some(u) = turn_usage {
             self.usage
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -975,15 +1281,67 @@ impl AcpSession {
         }
     }
 
+    /// Ends the session. A private process is killed; a pooled one stays warm.
     pub async fn shutdown(&mut self) {
         self.shutdown_advisor().await;
+        self.detach();
         for task in self.tasks.drain(..) {
             task.abort();
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        let process = self.process.take();
+        match std::mem::replace(&mut self.slot, Slot::Private) {
+            Slot::Leased(lease) => lease.release().await,
+            Slot::Parked(parked) => drop(parked),
+            Slot::Private => {
+                if let Some(process) = process {
+                    process.terminate().await;
+                }
+            }
         }
+    }
+}
+
+impl Drop for AcpSession {
+    /// Covers aborted runs: cancel the turn and free the slot, keeping a pooled process warm.
+    fn drop(&mut self) {
+        // A handed-over fork base session has no process and must stay routed.
+        if self.process.is_some() {
+            self.detach();
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+}
+
+/// Everything fixed when an ACP process is spawned or that must not differ between its sessions.
+fn pool_key_for(
+    config: &HarnessConfig,
+    cwd: &std::path::Path,
+    program: &str,
+    args: &[String],
+    extra_env: &[(String, String)],
+) -> PoolKey {
+    use std::hash::{Hash, Hasher};
+    let mut env = extra_env.to_vec();
+    env.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (
+        program,
+        args,
+        env,
+        config.allow_agent_tools,
+        config.allow_outside_workspace,
+        config.disable_mcp,
+    )
+        .hash(&mut hasher);
+    PoolKey {
+        backend: config.backend.to_string(),
+        model: config.model.clone().unwrap_or_default(),
+        reasoning: config.reasoning.clone(),
+        cwd: std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
+        permission: config.permission.to_string(),
+        cfg_hash: hasher.finish(),
     }
 }
 
@@ -1380,3 +1738,6 @@ mod plan_tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod pool_tests;

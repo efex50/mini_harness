@@ -443,6 +443,13 @@ pub async fn serve_admin_with_listener(
     }
 }
 
+/// Token usage, prompt-cache hit rate and warm-pool occupancy of this server process (C1).
+fn stats_document() -> Value {
+    let mut doc = harness_agent::usage::tracker().to_json();
+    doc["pool"] = harness_agent::tools::subagent_pool::occupancy_json();
+    doc
+}
+
 async fn dispatch_request(
     app: &AdminAppState,
     req: &HttpRequest,
@@ -1266,6 +1273,7 @@ async fn dispatch_authenticated(
 
     match (method, path) {
         ("GET", "/api/overview") => HttpResponse::json(200, &app.core.overview()),
+        ("GET", "/api/stats") => HttpResponse::json(200, &stats_document()),
         ("GET", "/api/connections") => {
             HttpResponse::json(200, &json!({ "connections": app.core.list_connections() }))
         }
