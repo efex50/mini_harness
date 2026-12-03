@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::acp::types::{is_harness_mcp_tool, mcp_server_stdio};
 use crate::config::{BackendPreset, resolve_backend_command};
@@ -20,6 +21,7 @@ use crate::fleet::proto::{CtlHello, FirstLine, FleetServerConfig, WorkerHello, r
 use crate::fleet::registry::{ConnEntry, ConnKind};
 use crate::fleet::server::{FleetState, handle_ctl, handle_worker};
 use crate::fleet::tokens::Role;
+use crate::remote_slot::{ConnState, SessionState, is_heartbeat};
 use crate::tools::HARNESS_MCP_SERVER_NAME;
 
 #[derive(Debug, Clone)]
@@ -31,7 +33,16 @@ pub struct ServerConfig {
     pub allow_agent_tools: bool,
     pub fleet: FleetServerConfig,
     pub tls: Option<crate::tls::TlsServerOptions>,
+    /// C16: an idle `connect` client gives its ACP slot back after this long; zero disables.
+    pub idle_release: Duration,
 }
+
+/// Default of `--remote-idle-release-secs`.
+pub const DEFAULT_IDLE_RELEASE_SECS: u64 = 300;
+/// How long a request queues for a free ACP slot before failing with `busy`.
+const SLOT_WAIT: Duration = Duration::from_secs(30);
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_BUFFERED: usize = 256;
 
 #[derive(Debug, Deserialize)]
 struct HelloMessage {
@@ -244,7 +255,7 @@ where
 
     let backend = hello.backend.unwrap_or(cfg.default_backend);
 
-    let (worker_scope, _acp_permit, mut kill_rx, mut ticket_kill_rx, _conn_guard) =
+    let (worker_scope, ticket_permit, mut kill_rx, mut ticket_kill_rx, _conn_guard) =
         match (hello.fleet_task.as_deref(), hello.ticket.as_deref()) {
             (Some(task_id), Some(ticket)) => match fleet.claim_fleet_ticket(task_id, ticket) {
                 Ok((scope, permit, ticket_rx, token_id, token_name)) => {
@@ -265,7 +276,7 @@ where
                     if !fleet.tokens.is_token_active(&token_id) {
                         return Ok(());
                     }
-                    (Some(scope), permit, kill_rx, Some(ticket_rx), guard)
+                    (Some(scope), Some(permit), kill_rx, Some(ticket_rx), guard)
                 }
                 Err(err_code) => {
                     let _ = write_json_line(
@@ -297,14 +308,6 @@ where
                             return Ok(());
                         }
                     };
-                let Some(permit) = fleet.try_acquire_acp_slot() else {
-                    let _ = write_json_line(
-                        &mut tcp_writer,
-                        &json!({ "type": "welcome", "ok": false, "error": "busy" }),
-                    )
-                    .await;
-                    return Ok(());
-                };
                 let conn_id = fleet.next_conn_id();
                 let (kill_tx, kill_rx) = watch::channel(false);
                 let guard = fleet.registry.register(ConnEntry {
@@ -322,7 +325,8 @@ where
                 if !fleet.tokens.is_token_active(&auth.token_id) {
                     return Ok(());
                 }
-                (None, permit, kill_rx, None, guard)
+                // C16: an interactive client takes an ACP slot only when it needs one.
+                (None, None, kill_rx, None, guard)
             }
         };
 
@@ -335,44 +339,10 @@ where
         .with_context(|| format!("failed to create neutral remote dir {:?}", neutral_dir))?;
     let neutral_dir_str = neutral_dir.to_string_lossy().into_owned();
 
-    let mut child = Command::new(&program)
-        .args(&args)
-        .current_dir(&neutral_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("failed to spawn ACP agent `{program}`"))?;
-
-    let mut agent_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("failed to open agent stdin"))?;
-    let agent_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("failed to open agent stdout"))?;
-    let agent_stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow!("failed to open agent stderr"))?;
-
-    let stderr_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(agent_stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if !line.trim().is_empty() {
-                eprintln!("[server agent stderr] {line}");
-            }
-        }
-    });
-
     let bridge_listener = TcpListener::bind("127.0.0.1:0").await?;
     let bridge_addr = bridge_listener.local_addr()?.to_string();
 
     let pending_bridge: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let blocked_perm_reqs: Arc<Mutex<HashMap<String, Option<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let bridge_seq = Arc::new(AtomicU64::new(1));
     let (client_writer_tx, mut client_writer_rx) = mpsc::unbounded_channel::<String>();
@@ -407,69 +377,371 @@ where
         })
     };
 
-    let agent_stdout_task = {
-        let client_writer_tx = client_writer_tx.clone();
-        let blocked_perm_reqs = Arc::clone(&blocked_perm_reqs);
-        let allow_agent_tools = cfg.allow_agent_tools;
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(agent_stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !allow_agent_tools
-                    && let Ok(val) = serde_json::from_str::<Value>(line.trim())
-                    && let Some((id_key, reject_opt)) = inspect_blocked_permission_request(&val)
-                {
-                    blocked_perm_reqs.lock().await.insert(id_key, reject_opt);
-                }
-                if client_writer_tx.send(line).is_err() {
-                    break;
-                }
-            }
-        })
-    };
-
     let exe_str = std::env::current_exe()
         .context("failed to resolve current mini_harness executable")?
         .to_string_lossy()
         .into_owned();
 
+    // `read_line_capped` is not cancel-safe, so it gets its own task.
     let max_frame_bytes = cfg.fleet.max_frame_bytes;
-    loop {
-        let read_res = tokio::select! {
-            res = read_line_capped(&mut client_reader, max_frame_bytes) => res,
-            _ = wait_for_kill(&mut kill_rx, ticket_kill_rx.as_mut()) => break,
-        };
-        let line = match read_res {
-            Ok(Some(l)) => l,
-            Ok(None) | Err(_) => break,
-        };
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
+    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
+        while let Ok(Some(line)) = read_line_capped(&mut client_reader, max_frame_bytes).await {
+            if line_tx.send(line).await.is_err() {
+                break;
+            }
         }
+    }));
 
-        let mut forward_line = trimmed.to_string();
-        if let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
-            && let Some(obj) = val.as_object_mut()
-        {
-            if let Some(id_str) = obj.get("id").and_then(Value::as_str)
-                && id_str.starts_with("harness-rpc-")
-                && (obj.contains_key("result") || obj.contains_key("error"))
-            {
-                if let Some(tx) = pending_bridge.lock().await.remove(id_str) {
-                    let _ = tx.send(val);
+    let (agent_tx, mut agent_rx) = mpsc::unbounded_channel();
+    let (timer_tx, mut timer_rx) = mpsc::unbounded_channel();
+    let mut bridge = Bridge {
+        launch: Arc::new(AgentLaunch {
+            program,
+            args,
+            neutral_dir,
+            fleet: ticket_permit.is_none().then(|| Arc::clone(&fleet)),
+        }),
+        // A fleet ticket owns its slot for the whole task: nothing to release.
+        idle_release: if ticket_permit.is_none() {
+            cfg.idle_release
+        } else {
+            Duration::ZERO
+        },
+        session_cwd: neutral_dir_str,
+        proxy_server: mcp_server_stdio(
+            HARNESS_MCP_SERVER_NAME,
+            &exe_str,
+            vec![
+                "mcp-proxy".to_string(),
+                "--connect".to_string(),
+                bridge_addr,
+            ],
+        ),
+        allow_agent_tools: cfg.allow_agent_tools,
+        state: ConnState::default(),
+        slot: SlotState::Idle,
+        blocked_perm_reqs: HashMap::new(),
+        pending_bridge,
+        to_client: client_writer_tx,
+        agent_tx,
+        timer_tx,
+        timer: None,
+        epoch: 0,
+    };
+
+    loop {
+        let keep_going = tokio::select! {
+            line = line_rx.recv() => match line {
+                Some(line) => bridge.client_line(&line).await,
+                None => false,
+            },
+            Some((epoch, line)) = agent_rx.recv() => bridge.agent_line(epoch, line).await,
+            acquired = bridge.slot.acquired() => bridge.activate(acquired).await,
+            Some(generation) = timer_rx.recv() => {
+                bridge.release_if_idle(generation).await;
+                true
+            }
+            _ = wait_for_kill(&mut kill_rx, ticket_kill_rx.as_mut()) => false,
+        };
+        if !keep_going {
+            break;
+        }
+    }
+
+    bridge_task.abort();
+    bridge.shutdown().await;
+    drop(ticket_permit);
+    writer_task.abort();
+    let _ = writer_task.await;
+
+    Ok(())
+}
+
+/// What is needed to start (or restart) the ACP agent of one connection.
+struct AgentLaunch {
+    program: String,
+    args: Vec<String>,
+    neutral_dir: PathBuf,
+    /// Where to take a slot from; `None` when the connection already holds one.
+    fleet: Option<Arc<FleetState>>,
+}
+
+struct AgentProc {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Option<Lines<BufReader<ChildStdout>>>,
+    tasks: Vec<AbortOnDrop>,
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+impl AgentProc {
+    async fn send(&mut self, line: &str) -> Result<()> {
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.write_all(b"\n").await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    /// Sends a request on a not-yet-forwarded process and waits for its response; replayed
+    /// notifications are dropped because the client already has them.
+    async fn request(&mut self, method: &str, params: &Value) -> Result<Value> {
+        let id = format!("harness-restore-{method}");
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.send(&msg.to_string()).await?;
+        loop {
+            let line = self
+                .stdout
+                .as_mut()
+                .context("agent stdout already taken")?
+                .next_line()
+                .await?
+                .context("ACP agent exited while restoring the session")?;
+            let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if val.get("method").is_some() {
+                if let Some(rid) = val.get("id") {
+                    let refusal = json!({ "jsonrpc": "2.0", "id": rid,
+                        "error": { "code": -32000, "message": "session is being restored" } });
+                    self.send(&refusal.to_string()).await?;
                 }
                 continue;
             }
+            if val.get("id").and_then(Value::as_str) == Some(id.as_str()) {
+                return match val.get("error") {
+                    Some(err) => Err(anyhow!("{method} failed: {err}")),
+                    None => Ok(val.get("result").cloned().unwrap_or(Value::Null)),
+                };
+            }
+        }
+    }
+}
 
-            if !cfg.allow_agent_tools
+/// Snapshot of what a new agent process must be brought up to.
+struct Restore {
+    init_params: Option<Value>,
+    supports_load: bool,
+    sessions: BTreeMap<String, SessionState>,
+}
+
+struct Acquired {
+    agent: AgentProc,
+    /// `(client sid, new backend sid, replay to inject)`.
+    restored: Vec<(String, String, Option<String>)>,
+}
+
+async fn acquire_agent(launch: Arc<AgentLaunch>, restore: Restore) -> Result<Acquired> {
+    let slot = match &launch.fleet {
+        Some(fleet) => Some(fleet.acquire_acp_slot(SLOT_WAIT).await.context(
+            "busy: all ACP slots are in use; retry later or raise --max-acp on the server",
+        )?),
+        None => None,
+    };
+
+    let program = &launch.program;
+    let mut child = Command::new(program)
+        .args(&launch.args)
+        .current_dir(&launch.neutral_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to spawn ACP agent `{program}`"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("failed to open agent stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("failed to open agent stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("failed to open agent stderr"))?;
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if !line.trim().is_empty() {
+                eprintln!("[server agent stderr] {line}");
+            }
+        }
+    });
+    let mut agent = AgentProc {
+        child,
+        stdin,
+        stdout: Some(BufReader::new(stdout).lines()),
+        tasks: vec![AbortOnDrop(stderr_task)],
+        _slot: slot,
+    };
+
+    let restored = tokio::time::timeout(RESTORE_TIMEOUT, restore_sessions(&mut agent, restore))
+        .await
+        .context("timed out restoring the session")??;
+    Ok(Acquired { agent, restored })
+}
+
+async fn restore_sessions(
+    agent: &mut AgentProc,
+    restore: Restore,
+) -> Result<Vec<(String, String, Option<String>)>> {
+    let mut restored = Vec::new();
+    let Some(init) = restore.init_params else {
+        return Ok(restored); // first acquire: the client initializes itself
+    };
+    agent.request("initialize", &init).await?;
+    for (client_sid, session) in restore.sessions {
+        let mut load = session.open_params.clone();
+        load["sessionId"] = json!(session.backend_sid);
+        let loaded = match restore.supports_load {
+            true => agent.request("session/load", &load).await.ok(),
+            false => None,
+        };
+        let (backend_sid, replay) = match loaded {
+            Some(res) => (
+                res.get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&session.backend_sid)
+                    .to_string(),
+                None,
+            ),
+            None => {
+                let res = agent.request("session/new", &session.open_params).await?;
+                let sid = res
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .context("session/new response missing sessionId")?;
+                (sid.to_string(), session.replay_text())
+            }
+        };
+        for (method, mut params) in session.settings.into_values() {
+            params["sessionId"] = json!(backend_sid);
+            if let Err(err) = agent.request(&method, &params).await {
+                eprintln!("remote session restore: {err:#}");
+            }
+        }
+        restored.push((client_sid, backend_sid, replay));
+    }
+    Ok(restored)
+}
+
+/// `Idle -> Acquiring -> Active -> Releasing -> Idle`.
+enum SlotState {
+    Idle,
+    Acquiring {
+        task: JoinHandle<Result<Acquired>>,
+        buffer: Vec<Value>,
+    },
+    Active(Box<AgentProc>),
+    Releasing,
+}
+
+impl SlotState {
+    /// Resolves when an acquisition finishes; pends in every other state.
+    async fn acquired(&mut self) -> Result<Acquired> {
+        match self {
+            Self::Acquiring { task, .. } => task
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("slot acquisition failed: {e}"))),
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+struct Bridge {
+    launch: Arc<AgentLaunch>,
+    idle_release: Duration,
+    session_cwd: String,
+    proxy_server: Value,
+    allow_agent_tools: bool,
+    state: ConnState,
+    slot: SlotState,
+    blocked_perm_reqs: HashMap<String, Option<String>>,
+    pending_bridge: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    to_client: mpsc::UnboundedSender<String>,
+    agent_tx: mpsc::UnboundedSender<(u64, Option<String>)>,
+    timer_tx: mpsc::UnboundedSender<u64>,
+    timer: Option<AbortOnDrop>,
+    /// Identifies the current agent process; output of earlier ones is ignored.
+    epoch: u64,
+}
+
+impl Bridge {
+    /// Handles one client line; `false` ends the connection.
+    async fn client_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let mut val = match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return match &mut self.slot {
+                    SlotState::Active(agent) => agent.send(trimmed).await.is_ok(),
+                    _ => true,
+                };
+            }
+        };
+
+        if let Some(id) = val.get("id").and_then(Value::as_str)
+            && id.starts_with("harness-rpc-")
+            && (val.get("result").is_some() || val.get("error").is_some())
+        {
+            if let Some(tx) = self.pending_bridge.lock().await.remove(id) {
+                let _ = tx.send(val);
+            }
+            self.arm_idle_timer();
+            return true;
+        }
+
+        if is_heartbeat(&val) {
+            if let Some(id) = val.get("id") {
+                let pong = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                let _ = self.to_client.send(pong.to_string());
+            }
+            return true;
+        }
+
+        let is_request = val.get("method").is_some() && val.get("id").is_some();
+        match &mut self.slot {
+            SlotState::Active(_) => return self.forward(val).await,
+            SlotState::Acquiring { buffer, .. } => {
+                if buffer.len() < MAX_BUFFERED {
+                    buffer.push(val);
+                } else if is_request {
+                    let id = val["id"].take();
+                    self.reply_error(id, "busy: too many requests while waiting for a slot");
+                }
+            }
+            // Without an agent there is nothing to notify or answer.
+            SlotState::Idle | SlotState::Releasing => {
+                if is_request {
+                    let restore = Restore {
+                        init_params: self.state.init_params.clone(),
+                        supports_load: self.state.supports_load,
+                        sessions: self.state.sessions.clone(),
+                    };
+                    self.slot = SlotState::Acquiring {
+                        task: tokio::spawn(acquire_agent(Arc::clone(&self.launch), restore)),
+                        buffer: vec![val],
+                    };
+                }
+            }
+        }
+        self.state.touch();
+        true
+    }
+
+    async fn forward(&mut self, mut val: Value) -> bool {
+        if let Some(obj) = val.as_object_mut() {
+            if !self.allow_agent_tools
                 && (obj.contains_key("result") || obj.contains_key("error"))
                 && let Some(id_key) = obj.get("id").and_then(jsonrpc_id_key)
-                && let Some(reject_opt) = blocked_perm_reqs.lock().await.remove(&id_key)
-                && rewrite_blocked_permission_response(obj, reject_opt.as_deref())
-                && let Ok(rewritten) = serde_json::to_string(obj)
+                && let Some(reject_opt) = self.blocked_perm_reqs.remove(&id_key)
             {
-                forward_line = rewritten;
+                rewrite_blocked_permission_response(obj, reject_opt.as_deref());
             }
 
             if matches!(
@@ -481,54 +753,153 @@ where
                     *params = json!({});
                 }
                 if let Some(params_obj) = params.as_object_mut() {
-                    params_obj.insert("cwd".to_string(), Value::String(neutral_dir_str.clone()));
-                    let proxy_server = mcp_server_stdio(
-                        HARNESS_MCP_SERVER_NAME,
-                        &exe_str,
-                        vec![
-                            "mcp-proxy".to_string(),
-                            "--connect".to_string(),
-                            bridge_addr.clone(),
-                        ],
+                    params_obj.insert("cwd".to_string(), Value::String(self.session_cwd.clone()));
+                    params_obj.insert(
+                        "mcpServers".to_string(),
+                        Value::Array(vec![self.proxy_server.clone()]),
                     );
-                    params_obj.insert("mcpServers".to_string(), Value::Array(vec![proxy_server]));
                     // G5: the client is untrusted; strip smuggled `_meta` (e.g.
                     // `permissionMode: "bypassPermissions"`) and inject strict meta
                     // when the bridge runs without agent tools.
                     crate::acp::types::sanitize_client_session_meta(
                         params_obj,
-                        cfg.allow_agent_tools,
+                        self.allow_agent_tools,
                     );
-                }
-                if let Ok(rewritten) = serde_json::to_string(&val) {
-                    forward_line = rewritten;
                 }
             }
         }
 
-        forward_line.push('\n');
-        if agent_stdin
-            .write_all(forward_line.as_bytes())
-            .await
-            .is_err()
-        {
-            break;
+        self.state.map_outbound(&mut val);
+        let SlotState::Active(agent) = &mut self.slot else {
+            return true;
+        };
+        if agent.send(&val.to_string()).await.is_err() {
+            return false;
         }
-        if agent_stdin.flush().await.is_err() {
-            break;
-        }
+        self.arm_idle_timer();
+        true
     }
 
-    bridge_task.abort();
-    agent_stdout_task.abort();
-    stderr_task.abort();
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    drop(client_writer_tx);
-    writer_task.abort();
-    let _ = writer_task.await;
+    async fn agent_line(&mut self, epoch: u64, line: Option<String>) -> bool {
+        if epoch != self.epoch {
+            return true;
+        }
+        let Some(mut line) = line else {
+            return false; // the agent died
+        };
+        if let Ok(mut val) = serde_json::from_str::<Value>(line.trim()) {
+            if !self.allow_agent_tools
+                && let Some((id_key, reject_opt)) = inspect_blocked_permission_request(&val)
+            {
+                self.blocked_perm_reqs.insert(id_key, reject_opt);
+            }
+            if self.state.map_inbound(&mut val) {
+                line = val.to_string();
+            }
+        }
+        let sent = self.to_client.send(line).is_ok();
+        self.arm_idle_timer();
+        sent
+    }
 
-    Ok(())
+    async fn activate(&mut self, acquired: Result<Acquired>) -> bool {
+        let buffer = match std::mem::replace(&mut self.slot, SlotState::Idle) {
+            SlotState::Acquiring { buffer, .. } => buffer,
+            _ => Vec::new(),
+        };
+        let Acquired {
+            mut agent,
+            restored,
+        } = match acquired {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("remote client: {err:#}");
+                for msg in buffer {
+                    if msg.get("method").is_some()
+                        && let Some(id) = msg.get("id")
+                    {
+                        self.reply_error(id.clone(), &format!("{err:#}"));
+                    }
+                }
+                return true;
+            }
+        };
+        for (client_sid, backend_sid, replay) in restored {
+            if let Some(s) = self.state.sessions.get_mut(&client_sid) {
+                s.backend_sid = backend_sid;
+                s.pending_replay = replay;
+            }
+        }
+        self.epoch += 1;
+        let epoch = self.epoch;
+        if let Some(mut lines) = agent.stdout.take() {
+            let tx = self.agent_tx.clone();
+            agent.tasks.push(AbortOnDrop(tokio::spawn(async move {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if tx.send((epoch, Some(line))).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send((epoch, None));
+            })));
+        }
+        self.slot = SlotState::Active(Box::new(agent));
+        for msg in buffer {
+            if !self.forward(msg).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reply_error(&self, id: Value, message: &str) {
+        let err = json!({ "jsonrpc": "2.0", "id": id,
+            "error": { "code": -32000, "message": message } });
+        let _ = self.to_client.send(err.to_string());
+    }
+
+    /// Records activity and, when nothing is outstanding, (re)starts the idle countdown.
+    fn arm_idle_timer(&mut self) {
+        let generation = self.state.touch();
+        self.timer = None;
+        if self.idle_release.is_zero() || !self.state.is_quiescent() {
+            return;
+        }
+        let (tx, after) = (self.timer_tx.clone(), self.idle_release);
+        self.timer = Some(AbortOnDrop(tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(generation);
+        })));
+    }
+
+    async fn release_if_idle(&mut self, generation: u64) {
+        if !matches!(self.slot, SlotState::Active(_))
+            || !self.state.may_release(generation)
+            || !self.pending_bridge.lock().await.is_empty()
+        {
+            return;
+        }
+        if let SlotState::Active(mut agent) =
+            std::mem::replace(&mut self.slot, SlotState::Releasing)
+        {
+            self.epoch += 1;
+            let _ = agent.child.kill().await;
+            drop(agent); // frees the slot
+        }
+        self.state.agent_gone();
+        self.blocked_perm_reqs.clear();
+        self.slot = SlotState::Idle;
+    }
+
+    async fn shutdown(self) {
+        match self.slot {
+            SlotState::Active(mut agent) => {
+                let _ = agent.child.kill().await;
+            }
+            SlotState::Acquiring { task, .. } => task.abort(),
+            SlotState::Idle | SlotState::Releasing => {}
+        }
+    }
 }
 
 async fn wait_for_kill(
@@ -777,6 +1148,9 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
+
+#[cfg(test)]
+mod idle_release_tests;
 
 #[cfg(test)]
 mod tests {

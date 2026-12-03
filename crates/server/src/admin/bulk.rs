@@ -1240,6 +1240,7 @@ mod tests {
             allow_agent_tools: false,
             fleet: fleet_cfg,
             tls: None,
+            idle_release: std::time::Duration::ZERO,
         };
         let accept_fleet = Arc::clone(&fleet);
         let accept_task = tokio::spawn(async move {

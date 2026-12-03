@@ -570,6 +570,7 @@ async fn server_config_can_be_constructed() {
         allow_agent_tools: false,
         fleet: Default::default(),
         tls: None,
+        idle_release: std::time::Duration::ZERO,
     };
     let _ = run_server;
 }

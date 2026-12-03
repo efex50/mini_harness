@@ -333,6 +333,10 @@ enum Commands {
         #[arg(long, default_value_t = 8usize)]
         max_acp: usize,
 
+        /// Idle seconds after which a `connect` client releases its ACP slot (0 = never)
+        #[arg(long, default_value_t = mini_harness::remote::DEFAULT_IDLE_RELEASE_SECS)]
+        remote_idle_release_secs: u64,
+
         #[arg(long, hide = true)]
         heartbeat_secs: Option<u64>,
 
@@ -904,6 +908,7 @@ async fn real_main() -> anyhow::Result<()> {
             worker_token,
             ctl_token,
             max_acp,
+            remote_idle_release_secs,
             heartbeat_secs,
             allow_agent_tools,
             tls_cert,
@@ -983,6 +988,7 @@ async fn real_main() -> anyhow::Result<()> {
                 allow_agent_tools,
                 fleet,
                 tls,
+                idle_release: std::time::Duration::from_secs(remote_idle_release_secs),
             };
             let state = Arc::new(FleetState::try_new(cfg.fleet.clone(), cfg.token.clone())?);
             if let Some(raw_admin_listen) = admin_listen {

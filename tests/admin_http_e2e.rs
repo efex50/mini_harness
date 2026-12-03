@@ -74,6 +74,7 @@ async fn spawn_harness_custom(
         allow_agent_tools: false,
         fleet: fleet_cfg,
         tls: None,
+        idle_release: std::time::Duration::ZERO,
     };
     let fleet_task = tokio::spawn(async move {
         let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;
@@ -3086,6 +3087,7 @@ async fn pending_approval_admin_endpoints_and_rbac() {
         allow_agent_tools: false,
         fleet: fleet_cfg,
         tls: None,
+        idle_release: std::time::Duration::ZERO,
     };
     let fleet_task = tokio::spawn(async move {
         let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;
@@ -5690,6 +5692,7 @@ async fn spawn_harness_with_agent_cmd(tempdir: TempDir, custom_cmd: String) -> H
         allow_agent_tools: false,
         fleet: fleet_cfg,
         tls: None,
+        idle_release: std::time::Duration::ZERO,
     };
     let fleet_task = tokio::spawn(async move {
         let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;

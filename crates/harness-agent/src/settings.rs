@@ -1,3 +1,4 @@
+use crate::config::BackendPreset;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
@@ -26,6 +27,9 @@ pub struct HarnessSettings {
     pub compact_reasoning: Option<String>,
     #[serde(default)]
     pub compact_timeout_secs: Option<u64>,
+    /// `/compact` uses the agent's own `/compact` on backends that have one (C9, default off).
+    #[serde(default)]
+    pub native_compact: bool,
     #[serde(default)]
     pub default_backend: Option<String>,
     #[serde(default)]
@@ -654,6 +658,27 @@ pub fn format_advisor_model_setting(settings: &HarnessSettings) -> String {
     )
 }
 
+/// Applies `/settings compact native on|off`.
+pub fn apply_compact_setting(settings: &mut HarnessSettings, args: &str) -> Result<String> {
+    let mut it = args.split_whitespace();
+    match (it.next(), it.next(), it.next()) {
+        (Some(key), Some(val), None) if key.eq_ignore_ascii_case("native") => {
+            settings.native_compact = parse_toggle(val)?;
+            Ok(format!("native_compact = {}", settings.native_compact))
+        }
+        _ => anyhow::bail!("Usage: /settings compact native on|off"),
+    }
+}
+
+/// Whether `/compact` should be sent to the agent itself (C9).
+pub fn use_native_compact(settings: &HarnessSettings, backend: BackendPreset) -> bool {
+    settings.native_compact
+        && matches!(
+            backend,
+            BackendPreset::Claude | BackendPreset::ClaudeAdapter
+        )
+}
+
 /// Returns the `/compact` summarizer timeout clamped to `10..=3600` seconds
 /// (`None` or `Some(0)` falls back to [`DEFAULT_COMPACT_TIMEOUT_SECS`]).
 pub fn compact_timeout(settings: &HarnessSettings) -> std::time::Duration {
@@ -1229,6 +1254,20 @@ mod tests {
                 .iter()
                 .any(|l| l == "coder/claude = sonnet reasoning=high")
         );
+    }
+
+    #[test]
+    fn native_compact_toggle_and_backend_gate() {
+        let mut s = HarnessSettings::default();
+        assert!(!use_native_compact(&s, BackendPreset::Claude));
+        apply_compact_setting(&mut s, "native on").unwrap();
+        assert!(use_native_compact(&s, BackendPreset::Claude));
+        assert!(use_native_compact(&s, BackendPreset::ClaudeAdapter));
+        assert!(!use_native_compact(&s, BackendPreset::Agy));
+        apply_compact_setting(&mut s, "native off").unwrap();
+        assert!(!s.native_compact);
+        assert!(apply_compact_setting(&mut s, "native").is_err());
+        assert!(apply_compact_setting(&mut s, "native maybe").is_err());
     }
 
     #[test]

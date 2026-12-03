@@ -99,6 +99,8 @@ pub struct CallbackHandler {
     advisor_runtime: Option<Arc<AdvisorRuntime>>,
     suppress_replay: Arc<AtomicBool>,
     usage: Option<Arc<std::sync::Mutex<UsageStats>>>,
+    /// Broker task of the session (0 = top level).
+    broker_task: std::sync::atomic::AtomicU64,
 }
 
 impl CallbackHandler {
@@ -131,6 +133,7 @@ impl CallbackHandler {
             advisor_runtime: None,
             suppress_replay: Arc::new(AtomicBool::new(false)),
             usage: None,
+            broker_task: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -153,6 +156,10 @@ impl CallbackHandler {
 
     pub fn advisor_runtime(&self) -> Option<Arc<AdvisorRuntime>> {
         self.advisor_runtime.clone()
+    }
+
+    pub fn set_broker_task(&self, id: u64) {
+        self.broker_task.store(id, Ordering::SeqCst);
     }
 
     pub fn set_suppress_replay(&self, suppress: bool) {
@@ -713,15 +720,20 @@ impl CallbackHandler {
             }));
         }
 
-        let res = Box::pin(execute_tool_full(
-            &self.guard,
-            &name,
-            arguments.clone(),
-            self.subagent_depth,
-            self.remote_target.clone(),
-            self.advisor_runtime.clone(),
-        ))
-        .await;
+        let task = Some(self.broker_task.load(Ordering::SeqCst)).filter(|t| *t != 0);
+        let res = crate::tools::subagent_broker::CURRENT_TASK
+            .scope(
+                task,
+                Box::pin(execute_tool_full(
+                    &self.guard,
+                    &name,
+                    arguments.clone(),
+                    self.subagent_depth,
+                    self.remote_target.clone(),
+                    self.advisor_runtime.clone(),
+                )),
+            )
+            .await;
         let exec_summary = if summary.is_empty() {
             truncate_chars(&res.output, 120)
         } else {

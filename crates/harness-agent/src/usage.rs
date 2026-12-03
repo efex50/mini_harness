@@ -40,6 +40,8 @@ struct Inner {
     fork_fallbacks: u64,
     forks: u64,
     next_order: u64,
+    /// Finished subagent trees by root task id: `(rolled-up usage, task count)` (C13).
+    task_trees: BTreeMap<u64, (TokenUsage, usize)>,
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +118,20 @@ impl UsageTracker {
         }
     }
 
+    /// Rolled-up usage of one subagent tree. Its turns are already counted per session, so
+    /// the totals are left alone.
+    pub fn record_task_tree(&self, root: u64, total: TokenUsage, tasks: usize) {
+        let mut inner = self.lock();
+        inner.task_trees.insert(root, (total, tasks));
+        while inner.task_trees.len() > MAX_ENTRIES {
+            inner.task_trees.pop_first();
+        }
+    }
+
+    pub fn task_tree(&self, root: u64) -> Option<(TokenUsage, usize)> {
+        self.lock().task_trees.get(&root).copied()
+    }
+
     pub fn set_role(&self, session_id: &str, role: &str) {
         if let Some(e) = self.lock().entries.get_mut(session_id) {
             e.role = role.to_string();
@@ -160,7 +176,18 @@ impl UsageTracker {
                 })
                 .collect()
         };
+        let trees: Vec<Value> = inner
+            .task_trees
+            .iter()
+            .map(|(id, (u, tasks))| {
+                let mut v = usage_json(u);
+                v["task_id"] = json!(id);
+                v["tasks"] = json!(tasks);
+                v
+            })
+            .collect();
         json!({
+            "task_trees": trees,
             "total": usage_json(&total),
             "session_total": usage_json(&inner.session_total),
             "subagent_total": usage_json(&inner.subagent_total),
@@ -196,6 +223,14 @@ impl UsageTracker {
                 e.turns,
                 format_usage_line(&e.total)
             ));
+        }
+        for (id, (u, tasks)) in inner.task_trees.iter().rev().take(5) {
+            if *tasks > 1 {
+                lines.push(format!(
+                    "  tree #{id}: {tasks} tasks, {}",
+                    format_usage_line(u)
+                ));
+            }
         }
         if inner.forks + inner.fork_fallbacks > 0 {
             lines.push(format!(

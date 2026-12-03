@@ -17,6 +17,7 @@ use crate::usage;
 
 use super::WorkspaceGuard;
 use super::roles::{self, RoleSelection};
+use super::subagent_broker::{self, BrokerClient, ForwardError, ForwardedRun};
 use super::subagent_pool::{self, GateGuard, PooledSession, StaggerGate, StaggerRole};
 
 pub const DEPTH_ENV: &str = "MINI_HARNESS_SUBAGENT_DEPTH";
@@ -77,7 +78,7 @@ impl AdvisorRuntime {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SubagentArgs {
     pub action: Option<String>,
     pub backend: Option<String>,
@@ -211,6 +212,17 @@ struct PreparedRun {
     stagger_enabled: bool,
     stagger_leader: Option<Arc<StaggerGate>>,
     primer: Option<Primer>,
+    /// Broker task that asked for this run (C13).
+    parent_task: Option<u64>,
+    /// Set in a nested harness: run on the root broker instead of locally.
+    forward: Option<Forward>,
+}
+
+struct Forward {
+    client: BrokerClient,
+    spec: SubagentArgs,
+    workspace_root: std::path::PathBuf,
+    allow_outside: bool,
 }
 
 /// Role/reasoning facts reported in result headers.
@@ -298,7 +310,9 @@ fn build_advisor_policy_with(
 }
 
 pub fn current_depth_from_env() -> usize {
-    parse_env_usize(DEPTH_ENV).unwrap_or(0)
+    parse_env_usize(DEPTH_ENV)
+        .unwrap_or(0)
+        .max(parse_env_usize(subagent_broker::BROKER_DEPTH_ENV).unwrap_or(0))
 }
 
 pub async fn run_subagent(guard: &WorkspaceGuard, args: SubagentArgs) -> anyhow::Result<String> {
@@ -392,7 +406,19 @@ pub async fn run_subagent_with_full_context(
                 )
                 .await;
             }
-            let prepared = prepare_run(guard, &args, current_depth, remote)?;
+            let mut prepared = prepare_run(guard, &args, current_depth, remote)?;
+            if prepared.remote.is_none()
+                && let Some(client) = BrokerClient::from_env()
+            {
+                // The root staggers and pools; this process only relays.
+                prepared.stagger_enabled = false;
+                prepared.forward = Some(Forward {
+                    client,
+                    spec: args.clone(),
+                    workspace_root: guard.root().to_path_buf(),
+                    allow_outside: guard.allow_outside(),
+                });
+            }
             if args.background == Some(true) {
                 return spawn_background_run(prepared).await;
             }
@@ -829,6 +855,8 @@ fn prepare_run(
         stagger_enabled: settings.stagger_enabled(),
         stagger_leader: None,
         primer: primer::for_prompt(guard.root(), settings.primer_enabled()),
+        parent_task: subagent_broker::current_task(),
+        forward: None,
     })
 }
 
@@ -937,9 +965,62 @@ async fn finish_collector(
     }
 }
 
+/// Runs a request received by the root broker, which has already admitted it.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) async fn run_forwarded(
+    run: ForwardedRun,
+) -> (anyhow::Result<String>, crate::acp::TokenUsage) {
+    let mut used = crate::acp::TokenUsage::default();
+    let prepared = WorkspaceGuard::new(run.workspace_root.clone(), run.allow_outside)
+        .and_then(|guard| prepare_run(&guard, &run.spec, run.depth, None));
+    let result = match prepared {
+        Ok(mut prepared) => {
+            prepared.parent_task = None;
+            execute_admitted(prepared, None, run.task_id, &mut used).await
+        }
+        Err(err) => Err(err),
+    };
+    (result, used)
+}
+
+/// Forwards to the root broker when nested, otherwise admits through the local one (C13).
 async fn execute_prepared_run(
+    mut prepared: PreparedRun,
+    bg_job: Option<Arc<BackgroundSubagentJob>>,
+) -> anyhow::Result<String> {
+    if let Some(fwd) = prepared.forward.take() {
+        let depth = prepared.next_depth - 1;
+        match fwd
+            .client
+            .run(&fwd.spec, &fwd.workspace_root, fwd.allow_outside, depth)
+            .await
+        {
+            Ok((output, _usage)) => return Ok(output),
+            Err(ForwardError::Failed(err)) => return Err(err),
+            Err(ForwardError::Unreachable(err)) => eprintln!(
+                "[broker] warning: {} unreachable ({err}); running the subagent locally",
+                fwd.client.sock.display()
+            ),
+        }
+    }
+    let ticket = subagent_broker::broker()
+        .admit(prepared.parent_task, prepared.next_depth - 1)
+        .await?;
+    let mut used = crate::acp::TokenUsage::default();
+    let cancelled = ticket.cancelled();
+    let result = tokio::select! {
+        result = execute_admitted(prepared, bg_job, ticket.id(), &mut used) => result,
+        _ = cancelled => bail!("subagent task was cancelled with its parent"),
+    };
+    ticket.finish(used).await;
+    result
+}
+
+async fn execute_admitted(
     prepared: PreparedRun,
     bg_job: Option<Arc<BackgroundSubagentJob>>,
+    task_id: u64,
+    used: &mut crate::acp::TokenUsage,
 ) -> anyhow::Result<String> {
     // Releases followers of a stagger gate when this run produced output, ended or was aborted.
     let stagger_gate = prepared.stagger_leader.clone();
@@ -1016,7 +1097,12 @@ async fn execute_prepared_run(
                 )
             })?
         } else {
-            let extra_env = [(DEPTH_ENV.to_string(), prepared.next_depth.to_string())];
+            let mut extra_env = vec![(DEPTH_ENV.to_string(), prepared.next_depth.to_string())];
+            extra_env.extend(subagent_broker::child_env(
+                &prepared.sub_guard,
+                Some(task_id),
+                prepared.next_depth,
+            ));
             // C11/C12: reuse a warm process when one has a free session slot.
             AcpSession::connect_pooled(
                 &prepared.config,
@@ -1067,6 +1153,7 @@ async fn execute_prepared_run(
     }
 
     session.mark_subagent();
+    session.set_broker_task(task_id);
     // A pooled, forked or natively loaded session already carries the primer.
     if !from_pool
         && !session.forked()
@@ -1135,6 +1222,7 @@ async fn execute_prepared_run(
 
     match prompt_result {
         Err(_) => {
+            *used = session.usage_stats().total.since(&usage_before);
             let _ = session.cancel().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
             session.discard_process();
@@ -1158,6 +1246,7 @@ async fn execute_prepared_run(
             bail!("subagent timed out after {timeout_ms} ms\n{formatted}");
         }
         Ok(Err(err)) => {
+            *used = session.usage_stats().total.since(&usage_before);
             tokio::time::sleep(Duration::from_millis(20)).await;
             session.discard_process();
             session.shutdown().await;
@@ -1190,6 +1279,7 @@ async fn execute_prepared_run(
 
             let elapsed_ms = started.elapsed().as_millis();
             let turn_usage = session.usage_stats().total.since(&usage_before);
+            *used = turn_usage;
             usage::tracker().set_role(&session_id, &meta.role);
             let output = {
                 let snapshot = collected.lock().await;
@@ -1922,6 +2012,62 @@ mod tests {
         assert!(out.starts_with("[subagent x]\nworker_turns: 2\nusage: in 25"));
         assert!(out.contains("cache hit 75%"));
         assert!(out.ends_with("\n\nbody"));
+    }
+
+    /// Real root broker and runner; the "agent" is a shell script speaking minimal ACP.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forwarded_runs_execute_on_the_root_and_fall_back_when_it_is_gone() {
+        use crate::tools::subagent_broker::{BrokerServer, Runner, broker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent.sh");
+        std::fs::write(
+            &script,
+            r#"while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) r='{"protocolVersion":1}' ;;
+    *'"session/new"'*) r='{"sessionId":"broker-e2e"}' ;;
+    *'"session/prompt"'*) r='{"stopReason":"end_turn"}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#,
+        )
+        .unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        // A private socket: the process-wide one dies with whichever test runtime bound it.
+        let runner: Runner = Arc::new(|run| Box::pin(run_forwarded(run)));
+        let server = BrokerServer::start(broker(), runner, &dir.path().join("b")).unwrap();
+        server.allow_root(guard.root(), false);
+        let args = SubagentArgs {
+            cmd: Some(format!("sh {}", script.display())),
+            prompt: "hi".to_string(),
+            ..Default::default()
+        };
+        let client = BrokerClient {
+            sock: server.path().to_path_buf(),
+            token: server.token().to_string(),
+            parent_task: None,
+            depth: 0,
+        };
+        let (out, _) = client.run(&args, guard.root(), false, 0).await.unwrap();
+        assert!(out.contains("session=broker-e2e"), "{out}");
+
+        let mut prepared = prepare_run(&guard, &args, 0, None).unwrap();
+        prepared.forward = Some(Forward {
+            client: BrokerClient {
+                sock: dir.path().join("gone.sock"),
+                ..client
+            },
+            spec: args.clone(),
+            workspace_root: guard.root().to_path_buf(),
+            allow_outside: false,
+        });
+        let local = execute_prepared_run(prepared, None).await.unwrap();
+        assert!(local.contains("session=broker-e2e"), "{local}");
     }
 
     #[tokio::test]

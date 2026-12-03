@@ -119,7 +119,13 @@ impl AcpSession {
         events: mpsc::UnboundedSender<HarnessEvent>,
         interactive: bool,
     ) -> Result<Self> {
-        Self::connect_local_with_env(config, guard, events, interactive, &[]).await
+        // C13: let nested mini-harness processes under this session reach our broker.
+        let env = crate::tools::subagent_broker::child_env(
+            &guard,
+            None,
+            crate::tools::subagent::current_depth_from_env(),
+        );
+        Self::connect_local_with_env(config, guard, events, interactive, &env).await
     }
 
     pub async fn connect_local_with_env(
@@ -193,7 +199,14 @@ impl AcpSession {
             )
             .await;
         }
-        let key = pool_key_for(config, guard.root(), &program, &args, extra_env);
+        // A pooled process outlives the task that spawned it, so the per-task id must not be
+        // baked into its environment (nor split the pool). Sessions still get it via MCP env.
+        let process_env: Vec<(String, String)> = extra_env
+            .iter()
+            .filter(|(k, _)| k != crate::tools::subagent_broker::PARENT_TASK_ENV)
+            .cloned()
+            .collect();
+        let key = pool_key_for(config, guard.root(), &program, &args, &process_env);
         let pool = subagent_pool::process_pool();
 
         let mut retried = false;
@@ -211,7 +224,7 @@ impl AcpSession {
                         program.clone(),
                         args.clone(),
                         guard.root(),
-                        extra_env,
+                        &process_env,
                         config.allow_agent_tools,
                         &events,
                     )
@@ -912,6 +925,11 @@ impl AcpSession {
         self.forked
     }
 
+    /// Attributes subagent calls made by this session to broker task `id` (C13).
+    pub fn set_broker_task(&self, id: u64) {
+        self.handler.set_broker_task(id);
+    }
+
     /// Accounts this session's usage as subagent usage.
     pub fn mark_subagent(&self) {
         self.subagent_usage.store(true, Ordering::SeqCst);
@@ -1160,13 +1178,27 @@ impl AcpSession {
             prompt_text.push_str(&replay);
         }
         prompt_text.push_str(text);
+        self.send_prompt(&prompt_text).await
+    }
 
+    /// Sends an agent slash command (e.g. `/compact`) byte-for-byte: nothing may precede it.
+    /// Fails when the session has no conversation of its own on the agent side yet.
+    pub async fn run_agent_command(&self, command: &str) -> Result<String> {
+        if !self.has_prior_turns() || self.pending_replay_context.lock().await.is_some() {
+            anyhow::bail!("the agent holds no conversation for this session yet");
+        }
+        *self.turn_assistant_buf.lock().await = String::new();
+        self.send_prompt(command).await
+    }
+
+    /// One `session/prompt` turn with history and usage accounting.
+    async fn send_prompt(&self, prompt_text: &str) -> Result<String> {
         self.in_flight.store(true, Ordering::SeqCst);
         let rpc_res = self
             .rpc
             .request(
                 "session/prompt",
-                types::prompt_params(&self.session_id, &prompt_text),
+                types::prompt_params(&self.session_id, prompt_text),
             )
             .await;
         self.in_flight.store(false, Ordering::SeqCst);

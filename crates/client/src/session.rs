@@ -13,6 +13,7 @@ use crate::history::{HistoryEntry, HistoryStore};
 use crate::settings::{
     DEFAULT_COMPACT_MAX_CHARS, HarnessSettings, build_compact_prompt,
     format_compacted_replay_context, format_transcript_for_compact, load_settings,
+    use_native_compact,
 };
 use crate::tls::TlsClientOptions;
 use crate::tools::WorkspaceGuard;
@@ -182,6 +183,39 @@ pub fn resolve_session_target(store: &HistoryStore, raw: &str) -> anyhow::Result
         return Ok(summary.session_id.clone());
     }
     store.resolve_session_id(trimmed)
+}
+
+/// C9: compacts in place with the agent's own `/compact`, keeping the cached system and tool
+/// prefix. `None` when disabled or unsupported; on `Some(Err)` the caller should fall back to
+/// [`compact_active_session`].
+pub async fn try_native_compact(
+    session: &AcpSession,
+    settings: &HarnessSettings,
+    focus: Option<&str>,
+) -> Option<anyhow::Result<()>> {
+    if !use_native_compact(settings, session.backend()) {
+        return None;
+    }
+    let command = match focus {
+        Some(f) => format!("/compact {f}"),
+        None => "/compact".to_string(),
+    };
+    let limit = crate::settings::compact_timeout(settings);
+    let outcome = match tokio::time::timeout(limit, session.run_agent_command(&command)).await {
+        Err(_) => {
+            let _ = session.cancel().await;
+            Err(anyhow::anyhow!("timed out after {}s", limit.as_secs()))
+        }
+        Ok(Err(err)) => Err(err),
+        Ok(Ok(stop)) if stop != "end_turn" => Err(anyhow::anyhow!("agent stopped with `{stop}`")),
+        Ok(Ok(_)) => {
+            session
+                .record_system_note("[Compacted with the agent's native /compact]")
+                .await;
+            Ok(())
+        }
+    };
+    Some(outcome)
 }
 
 /// Output produced by [`compact_active_session`].
@@ -354,9 +388,6 @@ pub async fn compact_active_session(
             ));
         }
     }
-    // TODO(C9): when the active backend is Claude and the agent exposes a native `/compact`
-    // slash command, sending that as the prompt would reuse the warm prompt cache instead of a
-    // cold summarizer session. Not implemented yet.
     let compact_prompt = build_compact_prompt(&transcript, focus);
 
     let compact_timeout = crate::settings::compact_timeout(&settings);
@@ -894,5 +925,115 @@ mod cache_notice_tests {
 
         // Empty history -> no context even when enabled.
         assert!(backend_switch_replay_from_entries(&[], &HarnessSettings::default()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_compact_tests {
+    use super::*;
+
+    const MOCK: &str = r#"
+import json, sys
+fail = sys.argv[1] == "fail"
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid, params = req.get("method"), req.get("id"), req.get("params") or {}
+    ok = lambda result: send({"jsonrpc": "2.0", "id": rid, "result": result})
+    if rid is None:
+        continue
+    if method == "initialize":
+        ok({"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new":
+        ok({"sessionId": "s1"})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if fail and text.startswith("/compact"):
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "no such command"}})
+            continue
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+              "update": {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": text}}}})
+        ok({"stopReason": "end_turn"})
+"#;
+
+    async fn open(
+        dir: &std::path::Path,
+        mode: &str,
+    ) -> (AcpSession, mpsc::UnboundedReceiver<HarnessEvent>) {
+        let script = dir.join("mock.py");
+        std::fs::write(&script, MOCK).unwrap();
+        let config = HarnessConfig {
+            backend: BackendPreset::Claude,
+            custom_cmd: Some(format!("python3 -I {} {mode}", script.display())),
+            cwd: dir.to_path_buf(),
+            permission: PermissionMode::AutoRead,
+            allow_agent_tools: false,
+            allow_outside_workspace: false,
+            show_thoughts: false,
+            disable_mcp: true,
+            model: None,
+            reasoning: None,
+            resume_session: None,
+            persist_history: false,
+        };
+        let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = AcpSession::connect_local(&config, guard, tx, false)
+            .await
+            .unwrap();
+        (session, rx)
+    }
+
+    async fn chunk(rx: &mut mpsc::UnboundedReceiver<HarnessEvent>) -> String {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(HarnessEvent::AgentChunk(text))) => return text,
+                Ok(Some(_)) => {}
+                other => panic!("no agent chunk: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_compact_is_sent_verbatim_on_the_active_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, mut rx) = open(dir.path(), "ok").await;
+        let on = HarnessSettings {
+            native_compact: true,
+            ..Default::default()
+        };
+        assert!(
+            try_native_compact(&session, &HarnessSettings::default(), None)
+                .await
+                .is_none(),
+            "disabled by default"
+        );
+        let fresh = try_native_compact(&session, &on, None).await.unwrap();
+        assert!(fresh.is_err(), "nothing to compact yet");
+
+        session.prompt("hello").await.unwrap();
+        chunk(&mut rx).await;
+        try_native_compact(&session, &on, Some("keep tests"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunk(&mut rx).await, "/compact keep tests");
+    }
+
+    #[tokio::test]
+    async fn native_compact_failure_asks_for_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, mut rx) = open(dir.path(), "fail").await;
+        session.prompt("hello").await.unwrap();
+        chunk(&mut rx).await;
+        let on = HarnessSettings {
+            native_compact: true,
+            ..Default::default()
+        };
+        let res = try_native_compact(&session, &on, None).await.unwrap();
+        assert!(res.unwrap_err().to_string().contains("no such command"));
     }
 }

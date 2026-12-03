@@ -343,6 +343,14 @@ impl FleetState {
         self.acp_slots.clone().try_acquire_owned().ok()
     }
 
+    /// Queues (FIFO) for an ACP slot; `None` if none frees up within `wait`.
+    pub async fn acquire_acp_slot(&self, wait: Duration) -> Option<OwnedSemaphorePermit> {
+        tokio::time::timeout(wait, self.acp_slots.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()
+    }
+
     /// G10: maximum enrollment/activation attempts per IP per minute.
     pub const MAX_ENROLL_ATTEMPTS_PER_MIN: u32 = 30;
 

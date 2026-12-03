@@ -166,6 +166,7 @@ pub fn session_pool() -> &'static Pool<PooledSession> {
 
 /// Closes all pooled subagent processes. Call once on harness exit.
 pub async fn shutdown_session_pool() {
+    super::subagent_broker::shutdown_root_broker();
     if let Some(pool) = SESSION_POOL.get() {
         pool.shutdown_all().await;
     }

@@ -55,6 +55,7 @@ async fn spawn_in_process_server() -> TestServer {
         allow_agent_tools: false,
         fleet: fleet_cfg,
         tls: None,
+        idle_release: std::time::Duration::ZERO,
     };
 
     let task = tokio::spawn(async move {
@@ -399,6 +400,7 @@ async fn run_server_with_state_shares_admin_core_and_disconnects_single_conn() {
         allow_agent_tools: false,
         fleet: fleet_cfg,
         tls: None,
+        idle_release: std::time::Duration::ZERO,
     };
 
     let task = tokio::spawn(async move {

@@ -1,6 +1,7 @@
 pub mod fleet;
 pub mod roles;
 pub mod subagent;
+pub mod subagent_broker;
 pub mod subagent_pool;
 
 pub use harness_core::tools::*;

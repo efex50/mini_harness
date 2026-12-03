@@ -29,7 +29,7 @@ use crate::session::{
     CompactResult, SessionSwitcher, backends_equivalent, cache_change_notice,
     compact_active_session, compact_reasoning_levels, parse_backend_switch_args,
     reasoning_levels_for_session, resolve_model_target_by_name, resolve_session_target,
-    setting_value_changed,
+    setting_value_changed, try_native_compact,
 };
 use crate::settings::{
     DEFAULT_COMPACT_TIMEOUT_SECS, HarnessSettings, default_settings_path,
@@ -2711,8 +2711,22 @@ async fn handle_compact_command(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut status_shown = false;
 
-    let result: Option<anyhow::Result<CompactResult>> = {
-        let compact_fut = compact_active_session(session, switcher, guard, session_turns, focus);
+    // `Ok(None)`: compacted in place by the agent itself.
+    let result: Option<anyhow::Result<Option<CompactResult>>> = {
+        let compact_fut = async {
+            match try_native_compact(session, &settings, focus).await {
+                Some(Ok(())) => return Ok(None),
+                Some(Err(err)) => eprintln!(
+                    "\r\x1b[2K{}[compact] native /compact failed ({err:#}); using the summarizer{}",
+                    err_pal.dim(),
+                    err_pal.reset()
+                ),
+                None => {}
+            }
+            compact_active_session(session, switcher, guard, session_turns, focus)
+                .await
+                .map(Some)
+        };
         tokio::pin!(compact_fut);
 
         loop {
@@ -2748,7 +2762,15 @@ async fn handle_compact_command(
     }
 
     match result {
-        Some(Ok(res)) => {
+        Some(Ok(None)) => {
+            println!(
+                "{}[compact] Compacted natively; session {} continues{}",
+                out_pal.green(),
+                session.session_id(),
+                out_pal.reset()
+            );
+        }
+        Some(Ok(Some(res))) => {
             let mut old = std::mem::replace(session, res.new_session);
             old.shutdown().await;
             session_turns.clear();
@@ -2772,6 +2794,8 @@ async fn handle_compact_command(
             eprintln!("{}✗ [compact] {err:#}{}", err_pal.red(), err_pal.reset());
         }
         None => {
+            // Stops a native turn that may still be running on the active session.
+            let _ = session.cancel().await;
             eprintln!("{}[compact cancelled]{}", err_pal.dim(), err_pal.reset());
         }
     }
@@ -2806,6 +2830,7 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("default ({DEFAULT_COMPACT_TIMEOUT_SECS})"))
         );
+        println!("  native_compact:    {}", settings.native_compact);
         println!(
             "  advisor_model:     {}",
             format_advisor_model_setting(&settings)
@@ -2823,7 +2848,7 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
             out_pal.reset()
         );
         println!(
-            "{}Hint: /settings compact-model <spec>  |  /settings compact-reasoning <level>  |  /settings advisor-model <spec>  |  /settings reset{}",
+            "{}Hint: /settings compact native on|off  |  /settings compact-model <spec>  |  /settings compact-reasoning <level>  |  /settings advisor-model <spec>  |  /settings reset{}",
             out_pal.dim(),
             out_pal.reset()
         );
@@ -2922,12 +2947,15 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
     }
 
     if subcmd.eq_ignore_ascii_case("role")
+        || subcmd.eq_ignore_ascii_case("compact")
         || subcmd.eq_ignore_ascii_case("subagent")
         || subcmd.eq_ignore_ascii_case("replay")
     {
         let mut settings = load_settings();
         let applied = if subcmd.eq_ignore_ascii_case("role") {
             crate::settings::apply_role_command(&mut settings, arg)
+        } else if subcmd.eq_ignore_ascii_case("compact") {
+            crate::settings::apply_compact_setting(&mut settings, arg)
         } else if subcmd.eq_ignore_ascii_case("subagent") {
             crate::settings::apply_subagent_setting(&mut settings, arg)
         } else {
@@ -2964,7 +2992,7 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
     }
 
     println!(
-        "{}Usage: /settings [show | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
+        "{}Usage: /settings [show | compact native on|off | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
         out_pal.yellow(),
         out_pal.reset()
     );

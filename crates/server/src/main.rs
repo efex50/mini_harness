@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::bail;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -12,7 +13,7 @@ use server::fleet::audit::default_audit_path_for;
 use server::fleet::proto::FleetServerConfig;
 use server::fleet::server::FleetState;
 use server::fleet::tokens::TokenStore;
-use server::remote::{ServerConfig, run_server_with_state};
+use server::remote::{DEFAULT_IDLE_RELEASE_SECS, ServerConfig, run_server_with_state};
 use server::tls::{TlsClientOptions, TlsServerOptions, generate_self_signed_cert};
 
 const DEFAULT_SERVER_PORT: u16 = 7878;
@@ -62,6 +63,9 @@ enum Command {
         ctl_token: Option<String>,
         #[arg(long, default_value_t = 8usize)]
         max_acp: usize,
+        /// Idle seconds after which a `connect` client releases its ACP slot (0 = never)
+        #[arg(long, default_value_t = DEFAULT_IDLE_RELEASE_SECS)]
+        remote_idle_release_secs: u64,
         #[arg(long, default_value_t = false)]
         allow_agent_tools: bool,
         #[arg(long = "tls-cert", value_name = "PATH", env = "MINI_HARNESS_TLS_CERT")]
@@ -169,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
             worker_token,
             ctl_token,
             max_acp,
+            remote_idle_release_secs,
             allow_agent_tools,
             tls_cert,
             tls_key,
@@ -229,6 +234,7 @@ async fn main() -> anyhow::Result<()> {
                 allow_agent_tools,
                 fleet,
                 tls,
+                idle_release: Duration::from_secs(remote_idle_release_secs),
             };
             let state = Arc::new(FleetState::try_new(cfg.fleet.clone(), cfg.token.clone())?);
             let Some(raw_admin) = admin_listen else {
