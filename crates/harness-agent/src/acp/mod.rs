@@ -319,7 +319,10 @@ impl AcpSession {
             Err(err) => {
                 process.fork_disabled.store(true, Ordering::SeqCst);
                 usage::tracker().record_fork(false);
-                eprintln!("[primer] fork_fallback: base session failed: {err:#}");
+                tracing::warn!(target: "mh::acp", "primer fork_fallback: base session failed: {err:#}");
+                if !harness_core::console::owned() {
+                    eprintln!("[primer] fork_fallback: base session failed: {err:#}");
+                }
                 None
             }
         }

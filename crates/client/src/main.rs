@@ -157,6 +157,7 @@ fn normalize_server_addr(raw: &str) -> String {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    client::diag::init_global();
     apply_rtk_preference(cli.rtk, cli.no_rtk);
     let output_filter = resolve_output_filter(cli.output_filter, cli.final_only, cli.quiet_tools);
     match cli.command {

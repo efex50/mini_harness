@@ -1,4 +1,5 @@
 pub mod cast;
+pub mod console;
 pub mod fleet;
 pub mod inventory_detail;
 pub mod kvkk;

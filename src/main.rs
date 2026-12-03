@@ -756,6 +756,8 @@ async fn main() -> anyhow::Result<()> {
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     #[cfg(feature = "client")]
+    mini_harness::diag::init_global();
+    #[cfg(feature = "client")]
     {
         apply_rtk_preference(cli.rtk, cli.no_rtk);
     }

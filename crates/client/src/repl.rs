@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::time::Duration;
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
     KeyModifiers,
@@ -10,7 +12,8 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use futures_util::StreamExt;
-use tokio::sync::mpsc;
+use harness_diag::{Diag, LogLevel, LogRecord};
+use tokio::sync::{broadcast, mpsc};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -21,6 +24,9 @@ use crate::backends::{
     all_backends, catalog_models_for, find_backend, merge_models, picker_backends,
 };
 use crate::config::{BackendPreset, PermissionMode};
+use crate::debug_cmd::{
+    ConsoleLine, ConsoleLogFilter, ConsoleThreshold, DebugCommand, console_line,
+};
 use crate::fleet::ctl::{
     FleetClientTarget, FleetListSnapshot, fetch_fleet_list, resolve_fleet_client_target,
 };
@@ -749,6 +755,7 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
             ("/history", "List saved conversation sessions", false),
             ("/status", "Show session & policy status", false),
             ("/stats", "Show token usage & prompt-cache hit rate", false),
+            ("/debug", "Inspect and export diagnostics logs", false),
             ("/clear", "Clear terminal screen", false),
             ("/exit", "Exit REPL", false),
             ("/quit", "Exit REPL", false),
@@ -1170,6 +1177,32 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
         return out;
     }
 
+    if let Some(rest) = trimmed.strip_prefix("/debug")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let prefix = rest.trim_start().to_ascii_lowercase();
+        for (sub, desc, takes_arg) in [
+            ("level", "Set capture level: level <level> [target]", true),
+            ("console", "Live console threshold (warn|error|off)", true),
+            ("console warn", "Print warnings and errors", false),
+            ("console error", "Print errors only", false),
+            ("console off", "Print no live logs", false),
+            ("tail", "Show the newest records", true),
+            ("grep", "Search records", true),
+            ("clear", "Empty the log ring", false),
+            ("export", "Write the redacted ring to a file", true),
+        ] {
+            if sub.starts_with(&prefix) {
+                out.push(ReplSuggestion {
+                    fill: format!("/debug {sub}"),
+                    desc: desc.to_string(),
+                    takes_arg,
+                });
+            }
+        }
+        return out;
+    }
+
     for cmd in ["/workers", "/fleet"] {
         if let Some(rest) = trimmed.strip_prefix(cmd)
             && rest.starts_with(char::is_whitespace)
@@ -1206,6 +1239,137 @@ fn compute_repl_suggestions(buf: &str, ctx: &ReplSuggestionCtx<'_>) -> Vec<ReplS
     }
 
     out
+}
+
+/// Prints captured warnings and errors for the REPL without disturbing the prompt.
+struct ConsoleLogPrinter {
+    diag: Option<Diag>,
+    rx: Option<broadcast::Receiver<Arc<LogRecord>>>,
+    threshold: ConsoleThreshold,
+    filter: ConsoleLogFilter,
+    lagged: u64,
+    pal: Palette,
+}
+
+impl ConsoleLogPrinter {
+    /// `live` is false without a terminal; warnings then stay on plain stderr.
+    fn new(diag: Option<Diag>, live: bool, pal: Palette) -> Self {
+        let rx = diag.as_ref().filter(|_| live).map(|d| d.store.subscribe());
+        if rx.is_some() {
+            harness_core::console::set_owned(true);
+        }
+        Self {
+            diag,
+            rx,
+            threshold: ConsoleThreshold::default(),
+            filter: ConsoleLogFilter::default(),
+            lagged: 0,
+            pal,
+        }
+    }
+
+    fn accept(&mut self, record: &LogRecord) -> Vec<ConsoleLine> {
+        // `mh::repl` events are already reported to the user where they happen, and the
+        // panic hook chains to the default hook which prints.
+        if !self.threshold.allows(record.level)
+            || record.target == "mh::repl"
+            || record.target == "mh::panic"
+        {
+            return Vec::new();
+        }
+        self.filter.push(console_line(record), Instant::now())
+    }
+
+    /// Waits until there is something to print. Cancel safe.
+    async fn next_lines(&mut self) -> Vec<ConsoleLine> {
+        loop {
+            let Some(rx) = self.rx.as_mut() else {
+                return std::future::pending().await;
+            };
+            let deadline = self.filter.next_deadline();
+            let flush_at = tokio::time::Instant::from_std(deadline.unwrap_or_else(Instant::now));
+            let lines = tokio::select! {
+                received = rx.recv() => match received {
+                    Ok(record) => self.accept(&record),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        self.lagged += n;
+                        Vec::new()
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        self.rx = None;
+                        Vec::new()
+                    }
+                },
+                _ = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
+                    self.filter.flush_due(Instant::now())
+                }
+            };
+            if !lines.is_empty() {
+                return lines;
+            }
+        }
+    }
+
+    /// Writes with explicit `\r\n` so output is correct in raw mode too.
+    fn print(&self, lines: &[ConsoleLine]) {
+        let mut err = io::stderr().lock();
+        for line in lines {
+            let color = if line.level == LogLevel::Error {
+                self.pal.red()
+            } else {
+                self.pal.yellow()
+            };
+            let _ = write!(err, "{color}{}{}\r\n", line.text, self.pal.reset());
+        }
+        let _ = err.flush();
+    }
+
+    fn run_debug(&mut self, rest: &str) -> anyhow::Result<String> {
+        let command = DebugCommand::parse(rest)?;
+        let diag = self.diag.as_ref().context(
+            "diagnostics unavailable: another tracing subscriber is installed in this process",
+        )?;
+        command.execute(
+            diag,
+            &mut self.threshold,
+            self.filter.suppressed_total() + self.lagged,
+        )
+    }
+}
+
+impl Drop for ConsoleLogPrinter {
+    /// Shows what is still queued (e.g. when connecting failed) and releases the console.
+    fn drop(&mut self) {
+        let Some(mut rx) = self.rx.take() else {
+            return;
+        };
+        let mut lines = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(record) => lines.extend(self.accept(&record)),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        lines.extend(self.filter.flush_all(Instant::now()));
+        self.print(&lines);
+        harness_core::console::set_owned(false);
+    }
+}
+
+/// Restores the terminal before a panic is reported, once per process.
+fn install_repl_panic_hook(diag: &Diag) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        harness_diag::install_panic_hook(diag.store.clone(), || {
+            if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+                let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), DisableBracketedPaste);
+                eprint!("\r\n");
+            }
+            eprintln!("mini_harness crashed; details follow.");
+        });
+    });
 }
 
 fn clear_editor_display(editor: &mut LineEditor) {
@@ -1346,6 +1510,7 @@ async fn read_interactive_line(
     events_open: &mut bool,
     idle_state: &mut StreamState,
     show_thoughts: bool,
+    printer: &mut ConsoleLogPrinter,
     out_pal: Palette,
     err_pal: Palette,
 ) -> anyhow::Result<ReadLineOutcome> {
@@ -1639,6 +1804,17 @@ async fn read_interactive_line(
                         }
                     }
                 }
+                lines = printer.next_lines() => {
+                    clear_editor_display(editor);
+                    printer.print(&lines);
+                    render_editor(
+                        editor,
+                        &plain_prompt,
+                        &styled_prompt,
+                        if popup_open { &suggestions } else { &[] },
+                        out_pal,
+                    );
+                }
                 maybe_ev = events.recv(), if *events_open => {
                     clear_editor_display(editor);
                     drop(ev_stream);
@@ -1682,6 +1858,12 @@ pub async fn run_repl(
     let out_pal = Palette::for_stdout();
     let err_pal = Palette::for_stderr();
     let mut events_open = true;
+    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let diag = crate::diag::global_diag();
+    if let Some(d) = diag.as_ref().filter(|_| is_tty) {
+        install_repl_panic_hook(d);
+    }
+    let mut printer = ConsoleLogPrinter::new(diag, is_tty, err_pal);
 
     let mut session = if let Some(sess) = initial_session {
         print_banner(
@@ -1754,13 +1936,20 @@ pub async fn run_repl(
             return Ok(());
         };
 
-        let sess = connect_res?;
+        let sess = connect_res.inspect_err(|err| {
+            tracing::error!(target: "mh::repl", "connect to {backend_label} failed: {err:#}");
+        })?;
+        tracing::info!(
+            target: "mh::repl",
+            backend = %backend_label,
+            elapsed_ms = connect_start.elapsed().as_millis() as u64,
+            "connected"
+        );
         print_connected_summary(&sess, out_pal).await;
         print_resumed_context(&sess, out_pal);
         sess
     };
 
-    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mut stdin_rx = if is_tty {
         None
     } else {
@@ -1842,6 +2031,7 @@ pub async fn run_repl(
                 &mut events_open,
                 &mut idle_state,
                 show_thoughts,
+                &mut printer,
                 out_pal,
                 err_pal,
             )
@@ -1875,6 +2065,7 @@ pub async fn run_repl(
                 remote_addr.as_deref(),
                 &mut show_thoughts,
                 &mut session_turns,
+                &mut printer,
                 out_pal,
                 err_pal,
             )
@@ -2192,6 +2383,7 @@ async fn handle_slash_command(
     remote_addr: Option<&str>,
     show_thoughts: &mut bool,
     session_turns: &mut Vec<(String, String)>,
+    printer: &mut ConsoleLogPrinter,
     out_pal: Palette,
     err_pal: Palette,
 ) -> SlashAction {
@@ -2376,6 +2568,10 @@ async fn handle_slash_command(
             )
             .await;
         }
+        "/debug" => match printer.run_debug(rest) {
+            Ok(text) => println!("{text}"),
+            Err(err) => eprintln!("{}✗ [debug] {err:#}{}", err_pal.red(), err_pal.reset()),
+        },
         "/stats" | "/usage" => {
             print_stats(session, out_pal);
         }
@@ -2496,6 +2692,11 @@ fn print_help(pal: Palette) {
     );
     println!(
         "  {}/primer [refresh|show|off|on]{}        Project primer shared by subagents",
+        pal.cyan(),
+        pal.reset()
+    );
+    println!(
+        "  {}/debug [level|console|tail|grep|...]{} Diagnostics status, logs and export",
         pal.cyan(),
         pal.reset()
     );
@@ -2718,11 +2919,14 @@ async fn handle_compact_command(
         let compact_fut = async {
             match try_native_compact(session, &settings, focus).await {
                 Some(Ok(())) => return Ok(None),
-                Some(Err(err)) => eprintln!(
-                    "\r\x1b[2K{}[compact] native /compact failed ({err:#}); using the summarizer{}",
-                    err_pal.dim(),
-                    err_pal.reset()
-                ),
+                Some(Err(err)) => {
+                    tracing::warn!(target: "mh::repl", "native compact failed, using summarizer: {err:#}");
+                    eprintln!(
+                        "\r\x1b[2K{}[compact] native /compact failed ({err:#}); using the summarizer{}",
+                        err_pal.dim(),
+                        err_pal.reset()
+                    );
+                }
                 None => {}
             }
             compact_active_session(session, switcher, guard, session_turns, focus)
@@ -3502,6 +3706,7 @@ async fn set_repl_model(session: &AcpSession, target_id: &str, out_pal: Palette,
             } else {
                 active
             };
+            tracing::info!(target: "mh::repl", model = %shown, "model switched");
             println!(
                 "{}Model switched to {}{}",
                 out_pal.green(),
@@ -3519,6 +3724,7 @@ async fn set_repl_model(session: &AcpSession, target_id: &str, out_pal: Palette,
             }
         }
         Err(err) => {
+            tracing::error!(target: "mh::repl", model = %target_id, "model switch failed: {err:#}");
             eprintln!("{}✗ [model] {err:#}{}", err_pal.red(), err_pal.reset());
         }
     }
@@ -3571,6 +3777,7 @@ async fn switch_repl_backend(
         .await
     {
         Ok(new_session) => {
+            tracing::info!(target: "mh::repl", backend = %new_label, "backend switched");
             let mut old = std::mem::replace(session, new_session);
             old.shutdown().await;
             *backend_label = new_label;
@@ -3595,6 +3802,7 @@ async fn switch_repl_backend(
             );
         }
         Err(err) => {
+            tracing::error!(target: "mh::repl", backend = %new_label, "backend switch failed: {err:#}");
             eprintln!(
                 "{}✗ [backend] switch failed: {err:#}{}",
                 err_pal.red(),
@@ -3712,6 +3920,7 @@ async fn handle_workers_command(
     match fetch_fleet_list(&target, selector).await {
         Ok(snapshot) => print_workers_snapshot(&snapshot, &target.server, out_pal),
         Err(err) => {
+            tracing::warn!(target: "mh::repl", server = %target.server, "workers list failed: {err:#}");
             eprintln!(
                 "{}✗ [workers] {err:#} (server: {}){}",
                 err_pal.red(),
@@ -3920,6 +4129,7 @@ async fn run_agent_turn(
     let mut tick = tokio::time::interval(Duration::from_millis(150));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    tracing::debug!(target: "mh::repl", prompt_bytes = prompt.len(), "turn started");
     let prompt_fut = session.prompt(prompt);
     tokio::pin!(prompt_fut);
 
@@ -4030,6 +4240,7 @@ async fn run_agent_turn(
             }
             Err(err) => {
                 if !cancelled {
+                    tracing::error!(target: "mh::repl", "turn failed: {err:#}");
                     eprintln!("{}✗ [error] {err:#}{}", err_pal.red(), err_pal.reset());
                 }
             }

@@ -1,3 +1,5 @@
+pub mod debug_cmd;
+pub mod diag;
 pub mod nvim_bridge;
 pub mod nvim_launcher;
 pub mod repl;

@@ -184,7 +184,10 @@ impl RpcClient {
                         let value: Value = match serde_json::from_str(trimmed) {
                             Ok(v) => v,
                             Err(err) => {
-                                eprintln!("[rpc] ignoring unparseable JSON line: {err}");
+                                tracing::warn!(target: "mh::rpc", "ignoring unparseable JSON line: {err}");
+                                if !crate::console::owned() {
+                                    eprintln!("[rpc] ignoring unparseable JSON line: {err}");
+                                }
                                 continue;
                             }
                         };
@@ -198,7 +201,10 @@ impl RpcClient {
                     }
                     Ok(None) => break,
                     Err(err) => {
-                        eprintln!("[rpc] reader error: {err}");
+                        tracing::error!(target: "mh::rpc", "reader error: {err}");
+                        if !crate::console::owned() {
+                            eprintln!("[rpc] reader error: {err}");
+                        }
                         break;
                     }
                 }
@@ -318,7 +324,10 @@ fn dispatch_incoming_value(
                     });
                 }
                 Err(err) => {
-                    eprintln!("[rpc] ignoring request with invalid id {id_val}: {err}");
+                    tracing::warn!(target: "mh::rpc", "ignoring request with invalid id {id_val}: {err}");
+                    if !crate::console::owned() {
+                        eprintln!("[rpc] ignoring request with invalid id {id_val}: {err}");
+                    }
                 }
             }
         } else {
@@ -336,7 +345,10 @@ fn dispatch_incoming_value(
     }
     if let Some(id_val) = value.get("id").filter(|id| !id.is_null()) {
         let Ok(id) = serde_json::from_value::<RpcId>(id_val.clone()) else {
-            eprintln!("[rpc] ignoring response with invalid id {id_val}");
+            tracing::warn!(target: "mh::rpc", "ignoring response with invalid id {id_val}");
+            if !crate::console::owned() {
+                eprintln!("[rpc] ignoring response with invalid id {id_val}");
+            }
             return;
         };
         let tx = {

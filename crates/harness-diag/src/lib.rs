@@ -25,6 +25,9 @@ pub use panic::install_panic_hook;
 pub use record::{ExportFmt, LogLevel, LogQuery, LogRecord, LogStats};
 pub use store::LogStore;
 
+/// Environment variable overriding the capture filter.
+pub const CAPTURE_ENV: &str = "MINI_HARNESS_LOG";
+
 /// Capture filter used when none is configured.
 pub const DEFAULT_CAPTURE: &str = "info,mh=debug";
 
@@ -51,6 +54,24 @@ impl Default for DiagConfig {
             msg_max: 8 * 1024,
             broadcast_cap: 1024,
         }
+    }
+}
+
+impl DiagConfig {
+    /// Defaults, with the capture spec taken from [`CAPTURE_ENV`] when it is valid.
+    pub fn from_env_or_default() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(spec) = std::env::var(CAPTURE_ENV)
+            && parse_capture(&spec).is_ok()
+        {
+            cfg.capture = spec;
+        }
+        cfg
+    }
+
+    /// Why `spec` would be rejected as a capture filter, if it would.
+    pub fn check_capture(spec: &str) -> anyhow::Result<()> {
+        parse_capture(spec).map(drop)
     }
 }
 

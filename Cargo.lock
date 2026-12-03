@@ -151,12 +151,15 @@ dependencies = [
  "futures-util",
  "harness-agent",
  "harness-core",
+ "harness-diag",
  "libc",
  "ring",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -401,6 +404,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "webpki-roots 0.26.11",
 ]
 

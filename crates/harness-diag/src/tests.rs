@@ -177,6 +177,27 @@ fn redacts_sensitive_keys_and_secret_text() {
 }
 
 #[test]
+fn keeps_token_counters_but_redacts_token_credentials() {
+    let (dispatch, diag) = setup(DiagConfig::default());
+    with_default(&dispatch, || {
+        tracing::info!(
+            max_tokens = 100,
+            prompt_tokens = 7,
+            output_tokens = 9,
+            access_token = "v-access",
+            auth_tokens = "v-list",
+            "usage"
+        );
+    });
+    let fields = &all(&diag)[0].fields;
+    assert_eq!(fields["max_tokens"], "100");
+    assert_eq!(fields["prompt_tokens"], "7");
+    assert_eq!(fields["output_tokens"], "9");
+    assert_eq!(fields["access_token"], "[REDACTED]");
+    assert_eq!(fields["auth_tokens"], "[REDACTED]");
+}
+
+#[test]
 fn caps_messages_and_strips_control_characters() {
     let (dispatch, diag) = setup(DiagConfig {
         msg_max: 32,

@@ -30,6 +30,19 @@ const SENSITIVE_KEYS: &[&str] = &[
     "cookie",
     "bearer",
 ];
+/// Usage counters that contain "token" but never carry a credential.
+const TOKEN_COUNT_KEYS: &[&str] = &[
+    "max_tokens",
+    "prompt_tokens",
+    "input_tokens",
+    "output_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "reasoning_tokens",
+    "cached_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+];
 /// Extra input formatted beyond `msg_max` so redaction sees secrets that straddle the cap.
 const REDACT_SLACK: usize = 4 * 1024;
 const TRUNCATED_SUFFIX: &str = "…";
@@ -163,7 +176,8 @@ pub(crate) fn sanitize(value: fmt::Arguments<'_>, msg_max: usize) -> String {
 
 fn is_sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    SENSITIVE_KEYS.iter().any(|needle| lower.contains(needle))
+    !TOKEN_COUNT_KEYS.contains(&lower.as_str())
+        && SENSITIVE_KEYS.iter().any(|needle| lower.contains(needle))
 }
 
 struct FieldVisitor {
