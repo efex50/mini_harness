@@ -841,6 +841,26 @@ local function cancel_turn()
   rpc.repl_cancel(tab_id(current_tab()), {})
 end
 
+local function submit_slash(cmd)
+  rpc.repl_submit(tab_id(current_tab()), cmd, function(err)
+    if err then
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+    end
+  end)
+end
+
+local function open_model_picker()
+  submit_slash('/model')
+end
+
+local function open_mode_picker()
+  submit_slash('/mode')
+end
+
+local function open_backend_picker()
+  submit_slash('/backend')
+end
+
 local function refresh()
   local tab = tab_id(current_tab())
   rpc.view_resync(tab, {})
@@ -849,6 +869,13 @@ end
 
 local HELP_LINES = {
   'mini-harness keymaps',
+  '',
+  '  <Space>m  :MhModel       switch model (/model)',
+  '  <Space>M  :MhMode        switch permission mode (/mode)',
+  '  <Space>B  :MhBackend     switch backend (/backend)',
+  '  <Space>n  :MhNewTab      new tab',
+  '  <C-CR> / <CR>            send prompt (Insert: <C-CR>, Normal: <CR>)',
+  '            :qa            quit mini-harness UI',
   '',
   '  <Space>1  :MhWorkers     workers panel (again to close)',
   '  <Space>2  :MhServers     servers panel',
@@ -860,12 +887,11 @@ local HELP_LINES = {
   '            :MhUiLog       Neovim UI log (read-only)',
   '            :MhClose       close the sidebar, menu, help or log',
   '  <Space>b     toggle sidebar',
-  '  <Space>n     new tab',
   '  <Space>x     cancel current turn',
   '  <Space>r     refresh view and logs',
   '  gt / gT      next / previous tab',
   '',
-  '  prompt: <C-CR> send, <CR> newline, <Tab> complete, <C-p>/<C-n> history',
+  '  prompt: <C-CR> send (Insert) / <CR> (Normal), <Tab> complete, <C-p>/<C-n> history',
   '  diff:   a allow once, s session, e edited, r deny, q close',
   '  chat:   i/a/o write in prompt, <CR> fold tool block, gf open file',
   '  log:    1..5 level, T target, F follow, <CR> detail, C clear, E export',
@@ -993,6 +1019,9 @@ for index, name in ipairs(sidebar.PANELS) do
 end
 map('<Space>b', toggle_sidebar, 'toggle sidebar')
 map('<Space>n', new_tab, 'new mini-harness tab')
+map('<Space>m', open_model_picker, 'switch model')
+map('<Space>M', open_mode_picker, 'switch permission mode')
+map('<Space>B', open_backend_picker, 'switch backend')
 map('<Space>x', cancel_turn, 'cancel current turn')
 map('<Space>r', refresh, 'refresh view and logs')
 map('<Space>?', show_help, 'keymap help')
@@ -1020,6 +1049,9 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
 
 command('MhHelp', show_help, 'mini-harness keymaps')
 command('MhNewTab', new_tab, 'open a new mini-harness tab')
+command('MhModel', open_model_picker, 'open the model picker')
+command('MhMode', open_mode_picker, 'open the permission mode picker')
+command('MhBackend', open_backend_picker, 'open the backend picker')
 command('MhUiLog', show_ui_log, 'show the Neovim UI log')
 command('MhClose', close_active, 'close the sidebar, menu, help or log')
 -- Re-register so that its errors are logged like every other command.

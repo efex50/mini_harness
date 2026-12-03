@@ -770,7 +770,7 @@ test('init: loads isolated native layout without vim.ui.input', function()
   ok(#vim.api.nvim_get_runtime_file('lua/mini_harness/health.lua', false) > 0,
     'runtime dir was not added to runtimepath')
 
-  for _, lhs in ipairs({ '<Space>1', '<Space>2', '<Space>3', '<Space>4', '<Space>5', '<Space>6', '<Space>b', '<Space>n', '<Space>x', '<Space>r', '<Space>?', 'gt', 'gT' }) do
+  for _, lhs in ipairs({ '<Space>1', '<Space>2', '<Space>3', '<Space>4', '<Space>5', '<Space>6', '<Space>b', '<Space>n', '<Space>m', '<Space>M', '<Space>B', '<Space>x', '<Space>r', '<Space>?', 'gt', 'gT' }) do
     ok(vim.fn.maparg(lhs, 'n') ~= '', 'missing keymap ' .. lhs)
   end
 end)
@@ -878,12 +878,47 @@ test('init: help opens read-only without errors', function()
     local buf = vim.api.nvim_get_current_buf()
     eq(vim.bo[buf].modifiable, false)
     local text = buffer_text(buf)
-    for _, name in ipairs({ 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close' }) do
+    for _, name in ipairs({ 'Model', 'Mode', 'Backend', 'NewTab', 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close' }) do
       ok(find(text, ':Mh' .. name), 'help is missing :Mh' .. name)
     end
+    ok(find(text, '<Space>m'), 'help is missing <Space>m')
+    ok(find(text, '<Space>M'), 'help is missing <Space>M')
+    ok(find(text, '<Space>B'), 'help is missing <Space>B')
+    ok(find(text, ':qa'), 'help is missing :qa')
     press('q')
     eq(#vim.api.nvim_list_wins(), before)
   end
+end)
+
+test('init: MhModel, MhMode, MhBackend commands and keymaps submit slash pickers', function()
+  local mh = _G.mini_harness
+  local cmds = vim.api.nvim_get_commands({})
+  for _, name in ipairs({ 'MhModel', 'MhMode', 'MhBackend' }) do
+    ok(cmds[name] ~= nil, 'missing command :' .. name)
+  end
+
+  local submitted = {}
+  local old_submit = mh.rpc.repl_submit
+  mh.rpc.repl_submit = function(tid, text, _cb)
+    submitted[#submitted + 1] = { tab = tid, text = text }
+  end
+  local ok_test, err = pcall(function()
+    vim.cmd('MhModel')
+    vim.cmd('MhMode')
+    vim.cmd('MhBackend')
+    press('<Space>m')
+    press('<Space>M')
+    press('<Space>B')
+    eq(#submitted, 6)
+    eq(submitted[1].text, '/model')
+    eq(submitted[2].text, '/mode')
+    eq(submitted[3].text, '/backend')
+    eq(submitted[4].text, '/model')
+    eq(submitted[5].text, '/mode')
+    eq(submitted[6].text, '/backend')
+  end)
+  mh.rpc.repl_submit = old_submit
+  ok(ok_test, err)
 end)
 
 local function check_panels()

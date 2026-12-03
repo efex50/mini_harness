@@ -414,6 +414,7 @@ struct TabState {
     connecting: bool,
     /// Ordinal of the latest `SendPrompt`, as the core counts turns.
     turn: u64,
+    turn_started_at: Option<Instant>,
     pending_prompt: Option<String>,
     done_tx: Option<mpsc::UnboundedSender<(u64, Result<String, String>)>>,
     tasks: Vec<JoinHandle<()>>,
@@ -443,6 +444,7 @@ impl TabState {
             },
             connecting: false,
             turn: 0,
+            turn_started_at: None,
             pending_prompt: None,
             done_tx: None,
             tasks: Vec::new(),
@@ -485,8 +487,17 @@ impl TabState {
                 .map(|v| CatalogItem::new(v.clone(), ""))
                 .collect()
         };
+        let backends = [
+            BackendPreset::Agy,
+            BackendPreset::Claude,
+            BackendPreset::OpenCode,
+        ]
+        .into_iter()
+        .filter_map(crate::backends::provider_for)
+        .map(|p| CatalogItem::new(p.id(), p.display_name()))
+        .collect();
         Catalog {
-            // `/backend` is not switchable in this frontend, so no picker is offered.
+            backends,
             models: owned(&self.info.models),
             reasoning: owned(&self.info.reasoning_levels),
             modes: items(&["auto-read", "plan", "ask", "auto-all"]),
@@ -2165,8 +2176,8 @@ impl UiActor {
                 self.notify_ui(
                     "ui/intent",
                     json!({"tab": id, "intent": "open_picker", "pick_id": pick_id,
-                           "picker_id": pick_id, "command": command, "title": command,
-                           "items": items}),
+                           "picker_id": pick_id, "kind": command, "command": command,
+                           "title": command, "items": items}),
                 );
             }
             UiIntent::Dismiss => {
@@ -2197,6 +2208,89 @@ impl UiActor {
         };
         match name {
             "shell" => self.slash_shell(id, Some(args)),
+            "backend" => {
+                if args.trim().is_empty() {
+                    self.tab_notice(
+                        id,
+                        NoticeLevel::Error,
+                        "usage: /backend <agy|claude|opencode>",
+                    );
+                    return;
+                }
+                let (preset, model) = match crate::session::parse_backend_switch_args(args) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        self.tab_notice(id, NoticeLevel::Error, format!("{err:#}"));
+                        return;
+                    }
+                };
+                let Some(spec) = tab.spec.as_mut() else {
+                    self.tab_notice(
+                        id,
+                        NoticeLevel::Warn,
+                        "no agent session; restart `ui` without --no-connect",
+                    );
+                    return;
+                };
+                if preset == BackendPreset::Custom
+                    && spec
+                        .config
+                        .custom_cmd
+                        .as_deref()
+                        .is_none_or(|c| c.trim().is_empty())
+                {
+                    self.tab_notice(
+                        id,
+                        NoticeLevel::Error,
+                        "cannot switch to `custom` backend without --cmd",
+                    );
+                    return;
+                }
+                spec.config.backend = preset;
+                if preset != BackendPreset::Custom {
+                    spec.config.custom_cmd = None;
+                }
+                spec.config.model = model.clone();
+                spec.config.reasoning = None;
+                spec.remote_backend_override = Some(preset);
+
+                tracing::info!(
+                    target: "mh::bridge",
+                    tab = %id,
+                    backend = %preset,
+                    model = model.as_deref().unwrap_or("default"),
+                    "switching backend"
+                );
+
+                drop(tab.lock.take());
+                tab.connecting = false;
+                tab.done_tx = None;
+                match tab.session.take() {
+                    Some(session) => {
+                        let busy = tab.status.busy;
+                        let tasks = std::mem::take(&mut tab.tasks);
+                        self.tasks
+                            .push(tokio::spawn(close_session(session, tasks, busy)));
+                    }
+                    None => {
+                        for task in tab.tasks.drain(..) {
+                            task.abort();
+                        }
+                    }
+                }
+                tab.info = SessionInfo {
+                    backend: preset.to_string(),
+                    model,
+                    ..SessionInfo::default()
+                };
+                self.sync_tab(id);
+                self.tab_notice(
+                    id,
+                    NoticeLevel::Info,
+                    format!("switching backend to {preset}..."),
+                );
+                self.connect_tab(id);
+            }
             "mode" => match PermissionMode::parse(args) {
                 Some(PermissionMode::AutoAll) if !allow_auto_all => self.tab_notice(
                     id,
@@ -2310,6 +2404,14 @@ impl UiActor {
         )));
         let mut config = spec.config.clone();
         config.permission = tab.permission;
+        tracing::info!(
+            target: "mh::bridge",
+            tab = %id,
+            backend = %config.backend,
+            model = config.model.as_deref().unwrap_or("default"),
+            remote = spec.remote_addr.as_deref().unwrap_or("local"),
+            "connecting agent session"
+        );
         let switcher = SessionSwitcher {
             base_config: config,
             remote_addr: spec.remote_addr,
@@ -2342,9 +2444,27 @@ impl UiActor {
             return;
         };
         let (turn, permission) = (tab.turn, tab.permission);
+        tab.turn_started_at = Some(Instant::now());
+        tracing::info!(
+            target: "mh::bridge",
+            tab = %id,
+            turn,
+            backend = %tab.info.backend,
+            model = tab.info.model.as_deref().unwrap_or("default"),
+            permission = %permission,
+            prompt_bytes = text.len(),
+            "starting turn"
+        );
         tab.tasks.retain(|t| !t.is_finished());
+        let tab_id = id.to_string();
         tab.tasks.push(tokio::spawn(async move {
             *session.permission_mode().write().await = permission;
+            tracing::info!(
+                target: "mh::bridge",
+                tab = %tab_id,
+                turn,
+                "sending session prompt"
+            );
             let result = session.prompt(&text).await.map_err(|e| format!("{e:#}"));
             let _ = done.send((turn, result));
         }));
@@ -2422,6 +2542,14 @@ impl UiActor {
                     }
                 }
                 let name = session.agent_name().to_string();
+                tracing::info!(
+                    target: "mh::bridge",
+                    tab = %id,
+                    backend = %info.backend,
+                    session_id = %info.session_id,
+                    model = info.model.as_deref().unwrap_or("default"),
+                    "agent session ready"
+                );
                 tab.session = Some(session);
                 tab.info = info;
                 let queued = tab.pending_prompt.take();
@@ -2437,6 +2565,12 @@ impl UiActor {
             TabEvent::Failed(err) => {
                 tab.connecting = false;
                 tab.pending_prompt = None;
+                tracing::error!(
+                    target: "mh::bridge",
+                    tab = %id,
+                    error = %err,
+                    "agent connection failed"
+                );
                 let message = format!("agent connection failed: {err} (send a prompt to retry)");
                 self.tab_notice(id, NoticeLevel::Error, message.clone());
                 self.feed(
@@ -2447,10 +2581,44 @@ impl UiActor {
             TabEvent::Harness(event) => self.tab_harness_event(id, event),
             TabEvent::Permission { pending, diff } => self.add_tab_approval(id, pending, diff),
             TabEvent::PromptDone { turn, result } => {
+                let elapsed_ms = tab
+                    .turn_started_at
+                    .take()
+                    .map_or(0, |started| started.elapsed().as_millis() as u64);
                 let event = match result {
-                    Ok(reason) if reason == "cancelled" => SessionEvent::Interrupted { turn },
-                    Ok(_) => SessionEvent::TurnEnd { turn },
-                    Err(message) => SessionEvent::Error { turn, message },
+                    Ok(reason) if reason == "cancelled" => {
+                        tracing::info!(
+                            target: "mh::bridge",
+                            tab = %id,
+                            turn,
+                            stop_reason = %reason,
+                            elapsed_ms,
+                            "turn finished"
+                        );
+                        SessionEvent::Interrupted { turn }
+                    }
+                    Ok(reason) => {
+                        tracing::info!(
+                            target: "mh::bridge",
+                            tab = %id,
+                            turn,
+                            stop_reason = %reason,
+                            elapsed_ms,
+                            "turn finished"
+                        );
+                        SessionEvent::TurnEnd { turn }
+                    }
+                    Err(message) => {
+                        tracing::error!(
+                            target: "mh::bridge",
+                            tab = %id,
+                            turn,
+                            elapsed_ms,
+                            error = %message,
+                            "turn failed"
+                        );
+                        SessionEvent::Error { turn, message }
+                    }
                 };
                 if let Some(session) = &tab.session {
                     tab.info.usage = session.usage_stats().report_lines();
@@ -5005,5 +5173,92 @@ mod tests {
         assert_eq!(opened["width"], 80);
         assert_eq!(opened["height"], 24);
         assert_eq!(opened["duration"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn catalog_backends_populated_and_backend_picker_switches_backend() {
+        let mut ui = Ui::new(BridgeConfig::default());
+        ui.init_native().await;
+
+        let res = ui.request("tab/open", json!({})).await;
+        assert_eq!(res["result"]["tab"], "t2");
+        let catalog = ui.next("catalog/update", "t2").await;
+        let backends = catalog["backends"].as_array().expect("backends array");
+        let ids: Vec<&str> = backends
+            .iter()
+            .filter_map(|b| b["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["agy", "claude", "opencode"]);
+        assert!(
+            backends
+                .iter()
+                .all(|b| b["description"].as_str().is_some_and(|d| !d.is_empty())),
+            "every backend catalog item should carry a description: {backends:?}"
+        );
+
+        let submit = ui
+            .request("repl/submit", json!({"tab": "t2", "text": "/backend"}))
+            .await;
+        assert_eq!(submit["result"]["accepted"], true);
+
+        let intent = ui.next("ui/intent", "t2").await;
+        assert_eq!(intent["intent"], "open_picker");
+        assert_eq!(intent["kind"], "backend");
+        assert_eq!(intent["command"], "backend");
+        let items = intent["items"].as_array().expect("picker items");
+        let item_ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+        assert_eq!(item_ids, vec!["agy", "claude", "opencode"]);
+
+        // Picking a backend routes through ReplCore and reaches run_slash("backend", "claude").
+        let pick_id = intent["pick_id"].as_u64().expect("pick_id");
+        let pick = ui
+            .request(
+                "ui/pick_result",
+                json!({"tab": "t2", "picker_id": pick_id, "selected": "claude"}),
+            )
+            .await;
+        assert_eq!(pick["result"]["ok"], true);
+        let notice = ui.next("notify", "t2").await;
+        assert!(
+            notice["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("no agent session")),
+            "expected --no-connect notice after picking backend: {notice}"
+        );
+
+        // Verify /backend switching updates spec.config.backend and clears session/lock.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let spec = SessionSpec {
+            config: HarnessConfig {
+                cwd: dir.path().to_path_buf(),
+                ..HarnessConfig::default()
+            },
+            guard,
+            remote_addr: None,
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: None,
+        };
+        let (inbound, _rx) = mpsc::channel(8);
+        let mut actor = UiActor::new(
+            BridgeConfig {
+                session: Some(spec),
+                ..BridgeConfig::default()
+            },
+            inbound,
+        )
+        .unwrap();
+        actor.state.initialized = true;
+        actor.run_slash(DEFAULT_TAB, "backend", "claude");
+        let tab = &actor.state.tabs[DEFAULT_TAB];
+        assert_eq!(
+            tab.spec.as_ref().unwrap().config.backend,
+            BackendPreset::Claude
+        );
+        assert_eq!(tab.info.backend, "claude");
+        assert!(tab.session.is_none());
+        assert!(tab.lock.is_none());
+        assert!(tab.connecting, "connect_tab should start reconnecting");
     }
 }
