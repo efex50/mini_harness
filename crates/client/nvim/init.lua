@@ -96,6 +96,8 @@ local shell = load('shell')
 local health = load('health')
 local store = load('store')
 local volt_dashboard = load('volt_dashboard')
+local float_term = load('float_term')
+local palette = load('palette')
 
 local function notify(msg, level)
   vim.notify('mini-harness: ' .. tostring(msg), level or vim.log.levels.INFO)
@@ -105,6 +107,10 @@ local layouts = {}
 local tab_ids = {}
 local tab_pages = {}
 local active_pickers = {}
+-- Last full bridge catalog per bridge tab id (prompt.lua keeps names only).
+local catalogs = {}
+local last_catalog
+local workspace_root
 
 local function key(value)
   return tostring(value)
@@ -143,6 +149,29 @@ end
 
 local function info_for(tab)
   return store.tab(tab or current_tab()) or {}
+end
+
+local function apply_catalog(catalog, id)
+  catalog = catalog or {}
+  prompt.apply_catalog(catalog)
+  last_catalog = catalog
+  if id ~= nil then
+    catalogs[key(id)] = catalog
+  end
+end
+
+local function current_catalog()
+  return catalogs[key(tab_id(current_tab()))] or last_catalog
+end
+
+local function apply_workspace_root(root)
+  if not root then
+    return
+  end
+  workspace_root = root
+  chat.setup({ workspace_root = root })
+  debug.setup({ workspace_root = root })
+  shell.setup({ workspace_root = root })
 end
 
 -- Dashboard snapshot: per-tab status plus global log/worker stats.
@@ -546,7 +575,7 @@ local function on_view_snapshot(params)
     prompt.apply_history({ snapshot = params.history }, tab)
   end
   if params.catalog ~= nil then
-    prompt.apply_catalog(params.catalog)
+    apply_catalog(params.catalog, params.tab)
   end
   if params.status ~= nil then
     on_status_update(params)
@@ -792,6 +821,7 @@ local function on_notify(params)
 end
 
 local function quit_ui(params)
+  float_term.close_and_kill()
   store.stop()
   rpc.stop()
   if _G.mini_harness and type(_G.mini_harness.on_quit) == 'function' then
@@ -820,7 +850,7 @@ local handlers = {
     }, resolve_tab(params.tab))
   end,
   ['catalog/update'] = function(params)
-    prompt.apply_catalog(params or {})
+    apply_catalog(params, (params or {}).tab)
   end,
   ['ui/intent'] = on_ui_intent,
   ['ui/dismiss'] = on_ui_dismiss,
@@ -1005,11 +1035,7 @@ local function new_tab()
     if id ~= nil then
       remember_tab(tab, id)
     end
-    if result.workspace_root then
-      chat.setup({ workspace_root = result.workspace_root })
-      debug.setup({ workspace_root = result.workspace_root })
-      shell.setup({ workspace_root = result.workspace_root })
-    end
+    apply_workspace_root(result.workspace_root)
   end)
   if vim.env.MINI_HARNESS_NO_AUTOSTART ~= '1' then
     pcall(vim.cmd, 'startinsert')
@@ -1089,6 +1115,176 @@ local function open_dashboard(initial_tab)
   })
 end
 
+local function toggle_terminal()
+  -- A remote or stale root is not a usable local cwd.
+  local cwd = workspace_root
+  if cwd and vim.fn.isdirectory(cwd) ~= 1 then
+    cwd = nil
+  end
+  float_term.toggle({ cwd = cwd })
+end
+
+local function open_palette()
+  palette.open({
+    catalog = current_catalog(),
+    on_execute = logger.wrap('palette execute', submit_slash),
+    on_edit = function(line)
+      -- Deferred: the palette's pending stopinsert must run first.
+      vim.schedule(logger.wrap('palette edit', function()
+        local tab = current_tab()
+        local buf = prompt.get(tab)
+        write_in_prompt(tab, 'A')
+        prompt.set_text(buf, line)
+        prompt.resize(buf)
+      end))
+    end,
+  })
+end
+
+local SESSION_PREVIEW_DELAY_MS = 120
+local sessions_view
+local sessions_request = 0
+
+local function close_sessions_view(view)
+  if view.timer then
+    view.timer:stop()
+    view.timer:close()
+    view.timer = nil
+  end
+  if sessions_view == view then
+    sessions_view = nil
+  end
+end
+
+local function resume_session(id, in_new_tab)
+  rpc.sessions_resume(tab_id(current_tab()), id, in_new_tab, logger.wrap('sessions resume', function(err, result)
+    if err then
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+      return
+    end
+    result = result or {}
+    if not in_new_tab or result.tab == nil then
+      return
+    end
+    -- The response precedes the new tab's notifications, so map the id now.
+    vim.cmd('tabnew')
+    local tab = current_tab()
+    remember_tab(tab, result.tab)
+    ensure_layout(tab)
+    apply_workspace_root(result.workspace_root)
+    rpc.tab_focus(result.tab, {})
+  end))
+end
+
+local function session_item(session)
+  local label = session.label or session.first_prompt or session.id
+  if session.locked and not vim.startswith(label, '🔒') then
+    label = '🔒 ' .. label
+  end
+  local detail = session.detail
+    or ('%s/%s · %s messages'):format(
+      session.backend or '?',
+      session.model or 'default',
+      tostring(session.message_count or 0)
+    )
+  return { id = session.id, label = label, detail = detail }
+end
+
+-- Fetch the highlighted session's preview once the selection settles.
+local function session_preview(view, item)
+  local id = item.id
+  if view.cache[id] then
+    return view.cache[id]
+  end
+  local loading = item.label .. '\n\nLoading preview…'
+  if view.wanted == id or view.inflight[id] then
+    return loading
+  end
+  view.wanted = id
+  view.timer = view.timer or (vim.uv or vim.loop).new_timer()
+  view.timer:stop()
+  view.timer:start(SESSION_PREVIEW_DELAY_MS, 0, vim.schedule_wrap(logger.wrap('sessions preview', function()
+    local handle = view.handle
+    if not handle or handle.closed or view.wanted ~= id then
+      return
+    end
+    view.wanted = nil
+    local entry = handle.full[handle.index]
+    if not entry or entry.item.id ~= id then
+      return
+    end
+    view.inflight[id] = true
+    rpc.sessions_preview(id, function(err, result)
+      view.inflight[id] = nil
+      if err then
+        view.cache[id] = 'preview unavailable: ' .. tostring(err.message or err)
+      else
+        view.cache[id] = table.concat((result or {}).lines or {}, '\n')
+      end
+      if not handle.closed then
+        picker.refresh_preview(handle)
+      end
+    end)
+  end)))
+  return loading
+end
+
+local function show_sessions(sessions)
+  if sessions_view then
+    picker.close(sessions_view.handle)
+    close_sessions_view(sessions_view)
+  end
+  local view = { cache = {}, inflight = {} }
+  view.handle = picker.open({
+    title = 'sessions — <CR> resume · <C-t> new tab',
+    items = vim.tbl_map(session_item, sessions),
+    preview = function(item)
+      return session_preview(view, item)
+    end,
+    on_select = function(item)
+      close_sessions_view(view)
+      resume_session(item.id, false)
+    end,
+    on_cancel = function()
+      close_sessions_view(view)
+    end,
+  })
+  sessions_view = view
+  vim.keymap.set('n', '<C-t>', logger.wrap('sessions new tab', function()
+    local handle = view.handle
+    local entry = not handle.closed and handle.full[handle.index]
+    if not entry then
+      return
+    end
+    picker.close(handle)
+    close_sessions_view(view)
+    -- Let the picker restore its origin window before a new tab is opened.
+    vim.schedule(function()
+      resume_session(entry.item.id, true)
+    end)
+  end), { buffer = view.handle.list_buf, silent = true, nowait = true, desc = 'resume in new tab' })
+end
+
+local function open_sessions()
+  sessions_request = sessions_request + 1
+  local serial = sessions_request
+  rpc.sessions_list(tab_id(current_tab()), { limit = 100 }, logger.wrap('sessions list', function(err, result)
+    if serial ~= sessions_request then
+      return
+    end
+    if err then
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+      return
+    end
+    local sessions = (result or {}).sessions or {}
+    if #sessions == 0 then
+      notify('no saved sessions found')
+      return
+    end
+    show_sessions(sessions)
+  end))
+end
+
 local HELP_LINES = {
   'mini-harness keymaps',
   '',
@@ -1097,6 +1293,9 @@ local HELP_LINES = {
   '  <Space>M  :MhMode        switch permission mode (/mode)',
   '  <Space>B  :MhBackend     switch backend (/backend)',
   '  <Space>n  :MhNewTab      new tab',
+  '  <Space>t  :MhTerm        floating terminal (hide keeps it running)',
+  '  <Space>c  :MhPalette     command palette (<C-e> edit in prompt)',
+  '  <Space>h  :MhSessions    saved sessions (<CR> resume, <C-t> new tab)',
   '  <C-CR> / <M-CR> / <CR>   send prompt (Insert: <C-CR>/<M-CR>/<C-s>, Normal: <CR>)',
   '            :MhQuit / :qa  quit mini-harness UI (/exit, /quit, :MhExit)',
   '',
@@ -1249,6 +1448,9 @@ map('<Space>B', open_backend_picker, 'switch backend')
 map('<Space>x', cancel_turn, 'cancel current turn')
 map('<Space>r', refresh, 'refresh view and logs')
 map('<Space>?', show_help, 'keymap help')
+map('<Space>t', toggle_terminal, 'toggle floating terminal')
+map('<Space>c', open_palette, 'command palette')
+map('<Space>h', open_sessions, 'saved sessions')
 map('gt', function()
   vim.cmd('tabnext')
 end, 'next tab')
@@ -1280,6 +1482,7 @@ vim.api.nvim_create_autocmd('TabClosed', {
 
 vim.api.nvim_create_autocmd('VimLeavePre', {
   callback = function()
+    float_term.close_and_kill()
     store.stop()
     rpc.stop()
   end,
@@ -1291,6 +1494,9 @@ command('MhModel', open_model_picker, 'open the model picker')
 command('MhMode', open_mode_picker, 'open the permission mode picker')
 command('MhBackend', open_backend_picker, 'open the backend picker')
 command('MhDashboard', open_dashboard, 'open the mini-harness dashboard')
+command('MhTerm', toggle_terminal, 'toggle the floating terminal')
+command('MhPalette', open_palette, 'open the command palette')
+command('MhSessions', open_sessions, 'browse saved sessions')
 command('MhUiLog', show_ui_log, 'show the Neovim UI log')
 command('MhClose', close_active, 'close the sidebar, menu, help or log')
 command('MhExit', quit_ui, 'quit the mini-harness UI')
@@ -1326,11 +1532,7 @@ local function start_bridge()
       if id ~= nil then
         remember_tab(initial, id)
       end
-      if result.workspace_root then
-        chat.setup({ workspace_root = result.workspace_root })
-        debug.setup({ workspace_root = result.workspace_root })
-        shell.setup({ workspace_root = result.workspace_root })
-      end
+      apply_workspace_root(result.workspace_root)
       ensure_log_subscribed(current_tab())
       if result.harness_bin then
         _G.mini_harness.harness_bin = result.harness_bin
@@ -1359,6 +1561,9 @@ _G.mini_harness = {
   health = health,
   store = store,
   dashboard = volt_dashboard,
+  float_term = float_term,
+  palette = palette,
+  open_sessions = open_sessions,
   open_dashboard = open_dashboard,
   layout = ensure_layout,
   layouts = layouts,

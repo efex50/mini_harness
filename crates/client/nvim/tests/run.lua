@@ -1077,7 +1077,7 @@ test('init: loads isolated native layout without vim.ui.input', function()
   ok(#vim.api.nvim_get_runtime_file('lua/mini_harness/health.lua', false) > 0,
     'runtime dir was not added to runtimepath')
 
-  for _, lhs in ipairs({ '<Space>1', '<Space>2', '<Space>3', '<Space>4', '<Space>5', '<Space>6', '<Space>b', '<Space>d', '<Space>n', '<Space>m', '<Space>M', '<Space>B', '<Space>x', '<Space>r', '<Space>?', 'gt', 'gT' }) do
+  for _, lhs in ipairs({ '<Space>1', '<Space>2', '<Space>3', '<Space>4', '<Space>5', '<Space>6', '<Space>b', '<Space>d', '<Space>n', '<Space>m', '<Space>M', '<Space>B', '<Space>x', '<Space>r', '<Space>?', '<Space>t', '<Space>c', '<Space>h', 'gt', 'gT' }) do
     ok(vim.fn.maparg(lhs, 'n') ~= '', 'missing keymap ' .. lhs)
   end
 end)
@@ -1181,7 +1181,7 @@ test('init: help opens read-only without errors', function()
     local buf = vim.api.nvim_get_current_buf()
     eq(vim.bo[buf].modifiable, false)
     local text = buffer_text(buf)
-    for _, name in ipairs({ 'Model', 'Mode', 'Backend', 'Dashboard', 'NewTab', 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close', 'Quit' }) do
+    for _, name in ipairs({ 'Model', 'Mode', 'Backend', 'Dashboard', 'NewTab', 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close', 'Quit', 'Term', 'Palette', 'Sessions' }) do
       ok(find(text, ':Mh' .. name), 'help is missing :Mh' .. name)
     end
     ok(find(text, '<Space>m'), 'help is missing <Space>m')
@@ -1958,6 +1958,223 @@ test('chat: <details> and fenced code fold, prose never does, <CR> toggles', fun
   press('<CR>')
   eq(vim.fn.foldclosed(2), -1)
   mh.chat.clear(tab)
+end)
+
+local function job_running(job)
+  return vim.fn.jobwait({ job }, 0)[1] == -1
+end
+
+test('init: MhTerm / <Space>t keep the terminal job alive across hide and close_and_kill ends it', function()
+  local mh = _G.mini_harness
+  local term = mh.float_term
+  ok(term, 'init did not expose float_term')
+  ok(vim.api.nvim_get_commands({}).MhTerm ~= nil, 'missing :MhTerm')
+  pcall(vim.cmd, 'stopinsert')
+  local origin = vim.api.nvim_get_current_tabpage()
+
+  local ok_test, err = pcall(function()
+    vim.cmd('MhTerm')
+    ok(term.is_open(), ':MhTerm did not open the terminal')
+    local buf = term.buf()
+    eq(vim.bo[buf].buftype, 'terminal')
+    local job = vim.b[buf].terminal_job_id
+    ok(job_running(job), 'terminal job is not running')
+
+    press('<Space>t')
+    ok(not term.is_open(), '<Space>t did not hide the terminal')
+    ok(vim.api.nvim_buf_is_valid(buf), 'hiding wiped the terminal buffer')
+    ok(job_running(job), 'hiding killed the job')
+
+    press('<Space>t')
+    ok(term.is_open(), '<Space>t did not reopen the terminal')
+    eq(term.buf(), buf)
+    eq(vim.b[buf].terminal_job_id, job)
+
+    -- Left open on another tab, one toggle brings it here.
+    vim.cmd('tabnew')
+    local other = vim.api.nvim_get_current_tabpage()
+    vim.cmd('MhTerm')
+    eq(vim.api.nvim_get_current_tabpage(), other)
+    ok(term.is_open(), 'toggle from another tab only hid the terminal')
+    eq(vim.api.nvim_get_current_buf(), buf)
+    term.hide()
+    vim.cmd('tabclose')
+
+    term.close_and_kill()
+    ok(not term.is_open())
+    eq(term.buf(), nil)
+    ok(not vim.api.nvim_buf_is_valid(buf), 'terminal buffer survived close_and_kill')
+    ok(vim.wait(2000, function()
+      return not job_running(job)
+    end), 'job survived close_and_kill')
+  end)
+  term.close_and_kill()
+  if vim.api.nvim_tabpage_is_valid(origin) then
+    vim.api.nvim_set_current_tabpage(origin)
+  end
+  ok(ok_test, err)
+end)
+
+test('init: MhPalette / <Space>c filter, take arguments, execute and edit in prompt', function()
+  local mh, tab = layout()
+  local palette = mh.palette
+  ok(palette, 'init did not expose palette')
+  ok(vim.api.nvim_get_commands({}).MhPalette ~= nil, 'missing :MhPalette')
+  pcall(vim.cmd, 'stopinsert')
+  mh.handlers['catalog/update']({
+    tab = mh.tab_id(tab),
+    commands = {
+      { name = '/model', aliases = {}, help = 'Switch model', busy_policy = 'reject', takes_arg = true },
+      { name = '/status', aliases = {}, help = 'Show status', busy_policy = 'immediate', takes_arg = false },
+      { name = '/catalogonly', aliases = {}, help = 'From the bridge', busy_policy = 'immediate', takes_arg = false },
+    },
+    models = { { value = 'opus-x' }, { value = 'sonnet-x' } },
+  })
+
+  local submitted = {}
+  local old_submit = mh.rpc.repl_submit
+  mh.rpc.repl_submit = function(_, text)
+    submitted[#submitted + 1] = text
+  end
+  local function palette_text()
+    local out = {}
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.w[win].mh_palette then
+        out[#out + 1] = buffer_text(vim.api.nvim_win_get_buf(win))
+      end
+    end
+    return table.concat(out, '\n')
+  end
+
+  local ok_test, err = pcall(function()
+    vim.cmd('MhPalette')
+    ok(palette.is_open(), ':MhPalette did not open the palette')
+    ok(find(palette_text(), '/catalogonly'), 'bridge catalog was not passed to the palette')
+    palette.set_query('/stat')
+    ok(find(palette_text(), '/status'))
+    ok(not find(palette_text(), '/catalogonly'), 'query did not filter')
+    press('<CR>')
+    ok(not palette.is_open())
+    eq(submitted, { '/status' })
+
+    press('<Space>c')
+    ok(palette.is_open(), '<Space>c did not open the palette')
+    palette.set_query('/model')
+    press('<CR>')
+    ok(palette.is_open(), 'a command with arguments must move to stage 2')
+    ok(find(palette_text(), 'opus-x'), 'argument candidates missing')
+    palette.set_query('/model son')
+    ok(not find(palette_text(), 'opus-x'), 'arguments were not filtered')
+    press('<Tab>')
+    press('<CR>')
+    ok(not palette.is_open())
+    eq(submitted, { '/status', '/model sonnet-x' })
+
+    press('<Space>c')
+    palette.set_query('/model opus')
+    press('<C-e>')
+    ok(not palette.is_open())
+    local pbuf = mh.prompt.get(tab)
+    ok(vim.wait(500, function()
+      return mh.prompt.text(pbuf) == '/model opus'
+    end), '<C-e> did not fill the prompt')
+    eq(vim.api.nvim_get_current_buf(), pbuf)
+    eq(#submitted, 2, '<C-e> must not submit')
+    mh.prompt.clear(pbuf)
+  end)
+  palette.close()
+  mh.rpc.repl_submit = old_submit
+  pcall(vim.cmd, 'stopinsert')
+  ok(ok_test, err)
+end)
+
+test('init: MhSessions / <Space>h list, preview, resume here and in a new tab', function()
+  local mh, tab = layout()
+  ok(vim.api.nvim_get_commands({}).MhSessions ~= nil, 'missing :MhSessions')
+  ok(type(mh.open_sessions) == 'function', 'init did not expose open_sessions')
+  pcall(vim.cmd, 'stopinsert')
+  local tid = mh.tab_id(tab)
+
+  local calls = {}
+  local old_request = mh.rpc.request
+  mh.rpc.request = function(method, params, cb)
+    calls[#calls + 1] = { method = method, params = params }
+    if method == 'sessions/list' then
+      cb(nil, { sessions = {
+        { id = 's-free', label = '1h ago  first', detail = 'agy/default · 2 messages · s-free', locked = false },
+        { id = 's-held', label = '2h ago  second', backend = 'claude', model = 'opus', message_count = 4, locked = true },
+      } })
+    elseif method == 'sessions/preview' then
+      cb(nil, { id = params.id, lines = { 'session  ' .. params.id, 'cwd      /tmp/work', 'user: hello' } })
+    elseif method == 'sessions/resume' then
+      cb(nil, { tab = params.new_tab and 't-new' or params.tab })
+    elseif cb then
+      cb(nil, {})
+    end
+  end
+  local function picker_text()
+    local out = {}
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_get_config(win).relative ~= '' then
+        out[#out + 1] = buffer_text(vim.api.nvim_win_get_buf(win))
+      end
+    end
+    return table.concat(out, '\n')
+  end
+  local function called(method)
+    return vim.tbl_filter(function(call)
+      return call.method == method
+    end, calls)
+  end
+  local function settle()
+    vim.wait(50, function()
+      return false
+    end)
+  end
+
+  local ok_test, err = pcall(function()
+    vim.cmd('MhSessions')
+    eq(calls[1].method, 'sessions/list')
+    eq(calls[1].params, { tab = tid, limit = 100 })
+    local text = picker_text()
+    ok(find(text, '1h ago  first'), text)
+    ok(find(text, '🔒 2h ago  second'), text)
+    ok(find(text, 'claude/opus · 4 messages'), text)
+    eq(#called('sessions/preview'), 0, 'preview must be debounced')
+    ok(vim.wait(1000, function()
+      return find(picker_text(), 'cwd      /tmp/work')
+    end), 'preview did not reach the preview pane')
+    eq(called('sessions/preview')[1].params, { id = 's-free' })
+    settle()
+    eq(#called('sessions/preview'), 1, 'a cached preview was requested again')
+
+    press('<CR>')
+    eq(called('sessions/resume')[1].params, { tab = tid, id = 's-free', new_tab = false })
+    settle()
+    eq(vim.api.nvim_get_current_tabpage(), tab)
+
+    press('<Space>h')
+    eq(#called('sessions/list'), 2, '<Space>h did not list sessions')
+    press('<Down>')
+    press('<C-t>')
+    ok(vim.wait(1000, function()
+      return vim.api.nvim_get_current_tabpage() ~= tab
+    end), '<C-t> did not open a new tab')
+    local resume = called('sessions/resume')[2].params
+    eq(resume.id, 's-held')
+    eq(resume.new_tab, true)
+    local new_page = vim.api.nvim_get_current_tabpage()
+    eq(mh.tab_id(new_page), 't-new')
+    eq(mh.resolve_tab('t-new'), new_page)
+    ok(vim.fn.bufwinid(mh.prompt.get(new_page)) ~= -1, 'new tab has no layout')
+    vim.cmd('tabclose')
+  end)
+  mh.rpc.request = old_request
+  pcall(vim.cmd, 'stopinsert')
+  if vim.api.nvim_tabpage_is_valid(tab) then
+    vim.api.nvim_set_current_tabpage(tab)
+  end
+  ok(ok_test, err)
 end)
 
 print(('\n%d tests, %d failed'):format(total, failed))

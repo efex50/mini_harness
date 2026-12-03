@@ -294,6 +294,20 @@ function M.shell_close(tab, params, cb)
   return M.request_tab('shell/close', tab, params, cb)
 end
 
+function M.sessions_list(tab, opts, cb)
+  return M.request_tab('sessions/list', tab, opts, cb)
+end
+
+-- Sessions are global history, so a preview carries no tab.
+function M.sessions_preview(id, cb)
+  return M.request('sessions/preview', { id = id }, cb)
+end
+
+--- `new_tab` makes the bridge open the session in a fresh tab and return its id.
+function M.sessions_resume(tab, id, new_tab, cb)
+  return M.request_tab('sessions/resume', tab, { id = id, new_tab = new_tab == true }, cb)
+end
+
 --- Backward-compatible single-session action helper.
 function M.ui_action(name, args, cb)
   if next(args or {}) == nil then
@@ -391,6 +405,9 @@ M.methods = {
   ['shell/input'] = M.shell_input,
   ['shell/resize'] = M.shell_resize,
   ['shell/close'] = M.shell_close,
+  ['sessions/list'] = M.sessions_list,
+  ['sessions/preview'] = M.sessions_preview,
+  ['sessions/resume'] = M.sessions_resume,
   ['ui/action'] = M.ui_action,
 }
 

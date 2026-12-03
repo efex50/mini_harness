@@ -22,7 +22,7 @@ const RUNTIME_DIRS: [&str; 5] = [
     "lua/volt/ui/graphs",
 ];
 
-const RUNTIME_FILES: [(&str, &str); 33] = [
+const RUNTIME_FILES: [(&str, &str); 35] = [
     ("init.lua", include_str!("../nvim/init.lua")),
     ("rpc.lua", include_str!("../nvim/rpc.lua")),
     ("store.lua", include_str!("../nvim/store.lua")),
@@ -31,6 +31,8 @@ const RUNTIME_FILES: [(&str, &str); 33] = [
     ("chat.lua", include_str!("../nvim/chat.lua")),
     ("prompt.lua", include_str!("../nvim/prompt.lua")),
     ("picker.lua", include_str!("../nvim/picker.lua")),
+    ("float_term.lua", include_str!("../nvim/float_term.lua")),
+    ("palette.lua", include_str!("../nvim/palette.lua")),
     ("debug.lua", include_str!("../nvim/debug.lua")),
     ("sidebar.lua", include_str!("../nvim/sidebar.lua")),
     ("cast.lua", include_str!("../nvim/cast.lua")),
@@ -924,7 +926,7 @@ mod tests {
                 .map(|p| if p.is_dir() { count_files(&p) } else { 1 })
                 .sum()
         }
-        assert_eq!(RUNTIME_FILES.len(), 33);
+        assert_eq!(RUNTIME_FILES.len(), 35);
         assert_eq!(count_files(&dir), RUNTIME_FILES.len());
         #[cfg(unix)]
         {
