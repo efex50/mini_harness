@@ -324,6 +324,24 @@ test('cast: open, frame and cleanup', function()
   ok(not vim.api.nvim_buf_is_valid(buf))
 end)
 
+test('cast: q notifies on_close with the cast id', function()
+  local closed
+  local st = cast.open({
+    id = 'c42',
+    width = 40,
+    height = 8,
+    on_close = function(id)
+      closed = id
+    end,
+  })
+  ok(st and not st.closed)
+  vim.api.nvim_buf_call(st.buf, function()
+    vim.cmd('normal q')
+  end)
+  eq(closed, 'c42')
+  ok(st.closed)
+end)
+
 test('shell: base64 round trip', function()
   eq(shell.base64_encode('hello'), 'aGVsbG8=')
   eq(shell.base64_decode('aGVsbG8='), 'hello')

@@ -634,6 +634,19 @@ local handlers = {
   ['log/append'] = on_log_append,
   ['log/dropped'] = on_log_dropped,
   ['log/stats'] = on_log_stats,
+  ['cast/opened'] = function(params)
+    params = params or {}
+    if params.id == nil then
+      return
+    end
+    cast.open({
+      id = params.id,
+      width = params.width,
+      height = params.height,
+      duration = params.duration,
+      title = params.title,
+    })
+  end,
   ['cast/frame'] = function(params)
     cast.on_frame(params or {})
   end,
@@ -703,6 +716,9 @@ shell.setup({
 cast.setup({
   on_action = function(name, value)
     rpc.cast_ctl(tab_id(current_tab()), { action = name, value = value })
+  end,
+  on_close = function(id)
+    rpc.cast_close(tab_id(current_tab()), { id = id })
   end,
 })
 

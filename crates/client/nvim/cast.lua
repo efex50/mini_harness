@@ -7,7 +7,7 @@ local M = {}
 local players = {}
 local last_player = nil
 local next_id = 0
-local config = { on_action = nil }
+local config = { on_action = nil, on_close = nil }
 
 local B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 local B64_MAP = {}
@@ -127,6 +127,7 @@ end
 function M.open(params)
   params = params or {}
   next_id = next_id + 1
+  local id = params.id or next_id
   local columns, lines = vim.o.columns, vim.o.lines
   local width = math.max(20, math.min(columns - 4, params.width or math.floor(columns * 0.8)))
   local height = math.max(6, math.min(lines - 4, params.height or math.floor(lines * 0.6)))
@@ -179,7 +180,7 @@ function M.open(params)
   })
 
   local st = {
-    id = next_id,
+    id = id,
     buf = buf,
     chan = chan,
     win = win,
@@ -194,6 +195,7 @@ function M.open(params)
     frames = 0,
     closed = false,
     on_action = params.on_action,
+    on_close = params.on_close,
   }
   players[st.id] = st
   last_player = st
@@ -399,12 +401,17 @@ function M.close(st)
   if last_player == st then
     last_player = nil
   end
+  local on_close = st.on_close or config.on_close
+  if on_close then
+    pcall(on_close, st.id, st)
+  end
   return true
 end
 
 function M.setup(opts)
   opts = opts or {}
   config.on_action = opts.on_action or config.on_action
+  config.on_close = opts.on_close or config.on_close
 end
 
 function M.active()

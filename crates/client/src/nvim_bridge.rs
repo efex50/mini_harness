@@ -2179,7 +2179,8 @@ impl UiActor {
                 self.tab_notice(id, NoticeLevel::Info, "press <Space>5 for the debug panel");
             }
             UiIntent::OpenShellTerm { command } => self.slash_shell(id, command.as_deref()),
-            UiIntent::OpenDiff { .. } | UiIntent::OpenFile { .. } | UiIntent::OpenReplay { .. } => {
+            UiIntent::OpenReplay { target } => self.slash_replay(id, target.as_deref()),
+            UiIntent::OpenDiff { .. } | UiIntent::OpenFile { .. } => {
                 self.tab_notice(
                     id,
                     NoticeLevel::Warn,
@@ -3402,6 +3403,11 @@ impl UiActor {
             ));
         }
         let path = self.resolve_cast(tab.as_deref().unwrap_or(&self.state.active_tab), &raw)?;
+        let title = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cast")
+            .to_string();
         let mut player = CastPlayer::load(&path).map_err(|e| invalid_params(format!("{e:#}")))?;
         let serial = self.next_media_serial();
         let id = requested.map_or_else(|| format!("c{serial}"), str::to_string);
@@ -3416,6 +3422,17 @@ impl UiActor {
             last_hud: now,
         };
         let hud = with_markers(cast_hud_json(&id, &entry), &entry.player);
+        // Before `cast/hud`/`cast/frame`, so the client has a player to route them to.
+        self.notify_ui(
+            "cast/opened",
+            json!({
+                "id": &id,
+                "width": hud["width"].clone(),
+                "height": hud["height"].clone(),
+                "duration": hud["duration"].clone(),
+                "title": title,
+            }),
+        );
         self.notify_ui("cast/hud", hud.clone());
         if let Some(frame) = first.filter(|f| !f.data.is_empty()) {
             self.notify_ui(
@@ -3714,6 +3731,18 @@ impl UiActor {
             // Queued ahead of any output, which arrives through the actor loop.
             Ok(opened) => self.notify_ui("shell/opened", opened),
             Err((_, msg)) => self.tab_notice(tab, NoticeLevel::Error, msg),
+        }
+    }
+
+    /// `/replay [path]`: open the recording through the same path as `cast/open`, which
+    /// announces it with `cast/opened`.
+    fn slash_replay(&mut self, tab: &str, target: Option<&str>) {
+        let Some(target) = target else {
+            self.tab_notice(tab, NoticeLevel::Warn, "usage: /replay <recording>");
+            return;
+        };
+        if let Err((_, msg)) = self.cast_open(&json!({"path": target, "tab": tab})) {
+            self.tab_notice(tab, NoticeLevel::Error, msg);
         }
     }
 
@@ -4949,5 +4978,32 @@ mod tests {
             .await;
         assert!(text.contains("slash_ok"), "{text}");
         assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn slash_replay_opens_a_cast_in_native_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recordings = dir.path().join("recordings");
+        std::fs::create_dir_all(&recordings).expect("mkdir");
+        std::fs::write(
+            recordings.join("demo.cast"),
+            "{\"version\":2,\"width\":80,\"height\":24}\n[0.0,\"o\",\"first\"]\n",
+        )
+        .expect("write cast");
+        let mut ui = media_ui(dir.path());
+        ui.init_native().await;
+        let res = ui
+            .request(
+                "repl/submit",
+                json!({"tab": "t1", "text": "/replay demo.cast"}),
+            )
+            .await;
+        assert_eq!(res["result"]["accepted"], true);
+        let opened = ui.method("cast/opened").await;
+        assert_eq!(opened["id"], "c1");
+        assert_eq!(opened["title"], "demo");
+        assert_eq!(opened["width"], 80);
+        assert_eq!(opened["height"], 24);
+        assert_eq!(opened["duration"], 0.0);
     }
 }
