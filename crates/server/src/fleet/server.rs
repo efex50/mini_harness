@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::fleet::audit::{AuditActor, AuditLog, truncate_detail};
 use crate::fleet::health::{WorkerHealth, health_level};
+use crate::fleet::hints::with_hint;
 use crate::fleet::identity;
 use crate::fleet::inventory::{
     IdentityStatus, WorkerInventory, WorkerInventoryView, WorkerRecord, default_inventory_path_for,
@@ -110,6 +111,9 @@ pub struct WorkerHandle {
     pub kill: watch::Sender<bool>,
     /// Effective tags: `(hello tags - removed) U extra`; updated on connect and on admin PATCH.
     tags: std::sync::RwLock<Vec<String>>,
+    /// Runtime capability bits; updated by `worker/configure` so opt-ins take effect without
+    /// reconnecting.
+    caps: std::sync::RwLock<WorkerCaps>,
     /// Worker reported (heartbeat / control reply) that it is draining.
     draining: AtomicBool,
     disc_reason: std::sync::Mutex<Option<String>>,
@@ -126,6 +130,15 @@ impl WorkerHandle {
 
     pub fn effective_tags(&self) -> Vec<String> {
         self.tags.read().expect("tags lock poisoned").clone()
+    }
+
+    /// Effective capability bits (hello defaults plus runtime `worker/configure` changes).
+    pub fn caps(&self) -> WorkerCaps {
+        self.caps.read().expect("caps lock poisoned").clone()
+    }
+
+    fn set_caps(&self, caps: WorkerCaps) {
+        *self.caps.write().expect("caps lock poisoned") = caps;
     }
 
     fn set_tags(&self, tags: Vec<String>) {
@@ -1018,7 +1031,7 @@ impl AdminCore {
             .get(id)
             .cloned()
             .ok_or_else(|| (404, format!("worker `{id}` is not online")))?;
-        if !handle.info.caps.control {
+        if !handle.caps().control {
             return Err((
                 409,
                 "worker does not accept remote control (old version, or started without --allow-remote-control)"
@@ -1043,6 +1056,73 @@ impl AdminCore {
             Err(err) => {
                 let msg = format!("{err:#}");
                 let status = if is_denied_message(&msg) || msg.contains("disabled") {
+                    403
+                } else {
+                    502
+                };
+                Err((status, msg))
+            }
+        }
+    }
+
+    /// Sends worker/configure to a live managed worker (U3) and applies the returned tags to
+    /// the server's selector view. Err carries (http_status, message).
+    pub async fn configure_worker(
+        &self,
+        id: &str,
+        params: Value,
+    ) -> std::result::Result<Value, (u16, String)> {
+        let handle = self
+            .fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| (404, format!("worker `{id}` is not online")))?;
+        if !handle.info.caps.configure {
+            return Err((
+                409,
+                "worker does not accept panel configuration (start it with --managed and a newer worker)"
+                    .to_string(),
+            ));
+        }
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle.rpc.request("worker/configure", params),
+        )
+        .await
+        .map_err(|_| (504, "worker did not answer in time".to_string()))?;
+        match res {
+            Ok(value) => {
+                if let Some(tags) = value.get("tags").and_then(Value::as_array) {
+                    let tags: Vec<String> = tags
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect();
+                    handle.set_tags(tags);
+                }
+                let mut caps = handle.caps();
+                if let Some(v) = value.get("allow_remote_shell").and_then(Value::as_bool) {
+                    caps.shell_pty = v;
+                    caps.shell_reattach = v;
+                }
+                if let Some(v) = value.get("allow_remote_upload").and_then(Value::as_bool) {
+                    caps.upload = v;
+                }
+                if let Some(v) = value.get("allow_remote_control").and_then(Value::as_bool) {
+                    caps.control = v;
+                }
+                if let Some(v) = value.get("max_tasks").and_then(Value::as_u64) {
+                    caps.max_tasks = usize::try_from(v).unwrap_or(caps.max_tasks);
+                }
+                handle.set_caps(caps);
+                Ok(value)
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let status = if is_denied_message(&msg) || msg.contains("not managed") {
                     403
                 } else {
                     502
@@ -1094,7 +1174,8 @@ impl AdminCore {
             .get(id)
             .cloned()
             .ok_or_else(|| (404, format!("worker `{id}` is not online")))?;
-        if !cap_check(&handle.info.caps) {
+        let caps = handle.caps();
+        if !cap_check(&caps) {
             return Err((409, unsupported_msg.to_string()));
         }
         let res = tokio::time::timeout(timeout, handle.rpc.request(method, params))
@@ -1469,15 +1550,16 @@ fn build_inventory_view(
         view.active_tasks = active_tasks;
         view.inflight = inflight;
         view.draining = w.is_draining();
-        view.control = w.info.caps.control;
-        view.prompt = w.info.caps.prompt;
-        view.shell_pty = w.info.caps.shell_pty;
-        view.introspect = w.info.caps.introspect;
-        view.shell_reattach = w.info.caps.shell_reattach;
-        view.remote_approval = w.info.caps.remote_approval;
-        view.sessions = w.info.caps.sessions;
-        view.files = w.info.caps.files;
-        view.upload = w.info.caps.upload;
+        let caps = w.caps();
+        view.control = caps.control;
+        view.prompt = caps.prompt;
+        view.shell_pty = caps.shell_pty;
+        view.introspect = caps.introspect;
+        view.shell_reattach = caps.shell_reattach;
+        view.remote_approval = caps.remote_approval;
+        view.sessions = caps.sessions;
+        view.files = caps.files;
+        view.upload = caps.upload;
         view.permission = Some(w.info.permission.clone());
         view.cwd = Some(w.info.cwd.clone());
         view.token_name = Some(w.token_name.clone());
@@ -1642,7 +1724,7 @@ async fn write_welcome_err<W: AsyncWrite + Unpin>(
             heartbeat_secs: None,
             server: None,
             error: Some(error.to_string()),
-            message: Some(message.to_string()),
+            message: Some(with_hint(message)),
         },
     )
     .await;
@@ -2694,6 +2776,7 @@ where
             return Ok(());
         }
     };
+    let initial_caps = worker_info.caps.clone();
     let handle = Arc::new(WorkerHandle {
         info: worker_info,
         nonce: hello.nonce.clone(),
@@ -2708,6 +2791,7 @@ where
         connected_at: Instant::now(),
         kill: kill_tx.clone(),
         tags: std::sync::RwLock::new(effective_tags),
+        caps: std::sync::RwLock::new(initial_caps),
         draining: AtomicBool::new(false),
         disc_reason: std::sync::Mutex::new(None),
         health: std::sync::Mutex::new(None),
@@ -4266,7 +4350,7 @@ impl FleetState {
             ));
         }
 
-        let max_tasks = worker.info.caps.max_tasks.max(1);
+        let max_tasks = worker.caps().max_tasks.max(1);
         if worker
             .active_tasks
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
@@ -4535,23 +4619,52 @@ impl FleetState {
             .token(worker.token_id.clone(), worker.token_name.clone())
             .peer_str(worker.info.peer.clone());
 
-        let (approval_id, expires_ms, events_tx, dropped, rx) = {
+        // Prompt tasks look up their existing TaskEntry; exec approvals use the task id
+        // "exec:<exec_id>" and resolve against the live exec registry. Exec approvals have no
+        // task event stream, so they are surfaced only through GET /api/approvals.
+        let (owner, event_stream) = {
             let tasks = self.tasks.lock().expect("tasks lock poisoned");
-            let Some(entry) = tasks.get(&req.task_id) else {
-                return json!({
-                    "decision": "deny",
-                    "approval_id": Value::Null,
-                    "reason": "unknown task",
-                });
-            };
-            if entry.worker_id != worker.info.id || entry.worker_conn_id != worker.conn_id {
-                return json!({
-                    "decision": "deny",
-                    "approval_id": Value::Null,
-                    "reason": "unknown task",
-                });
+            match tasks.get(&req.task_id) {
+                Some(entry) => {
+                    if entry.worker_id != worker.info.id || entry.worker_conn_id != worker.conn_id {
+                        return json!({
+                            "decision": "deny",
+                            "approval_id": Value::Null,
+                            "reason": "unknown task",
+                        });
+                    }
+                    (entry.owner, Some((entry.events.clone(), Arc::clone(&entry.dropped))))
+                }
+                None => {
+                    drop(tasks);
+                    let Some(exec_id) = req.task_id.strip_prefix("exec:").filter(|s| !s.is_empty())
+                    else {
+                        return json!({
+                            "decision": "deny",
+                            "approval_id": Value::Null,
+                            "reason": "unknown task",
+                        });
+                    };
+                    let execs = self.execs.lock().expect("execs lock poisoned");
+                    if let Some(exec) = execs.get(exec_id)
+                        && (exec.worker_id != worker.info.id
+                            || exec.worker_conn_id != worker.conn_id)
+                    {
+                        return json!({
+                            "decision": "deny",
+                            "approval_id": Value::Null,
+                            "reason": "unknown exec",
+                        });
+                    }
+                    // Streamed execs are registered in execs; controller exec fan-out uses
+                    // harness/tool_call and has no entry. In both cases the worker's
+                    // authenticated connection is the only authority needed to queue it.
+                    (TaskOwner::Admin(0), None)
+                }
             }
+        };
 
+        let (approval_id, expires_ms, rx) = {
             let mut approvals = self.approvals.lock().expect("approvals lock poisoned");
             let per_task = approvals
                 .values()
@@ -4560,7 +4673,6 @@ impl FleetState {
             if approvals.len() >= APPROVAL_MAX_PENDING || per_task >= APPROVAL_MAX_PENDING_PER_TASK
             {
                 drop(approvals);
-                drop(tasks);
                 self.audit.denied(
                     "fleet.approval.request",
                     worker_actor,
@@ -4591,7 +4703,7 @@ impl FleetState {
                     task_id: req.task_id.clone(),
                     worker_id: worker.info.id.clone(),
                     worker_conn_id: worker.conn_id,
-                    owner: entry.owner,
+                    owner,
                     title: title.clone(),
                     kind: req.kind.clone(),
                     summary: summary.clone(),
@@ -4600,13 +4712,7 @@ impl FleetState {
                     reply: tx,
                 },
             );
-            (
-                approval_id,
-                expires_ms,
-                entry.events.clone(),
-                Arc::clone(&entry.dropped),
-                rx,
-            )
+            (approval_id, expires_ms, rx)
         };
 
         let event = json!({
@@ -4619,7 +4725,9 @@ impl FleetState {
             "timeout_secs": timeout_secs,
             "expires_ms": expires_ms,
         });
-        if events_tx.try_send(event).is_err() {
+        if let Some((events_tx, dropped)) = event_stream
+            && events_tx.try_send(event).is_err()
+        {
             dropped.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -5327,7 +5435,7 @@ impl FleetState {
         owner_token_id: &str,
         owner_name: &str,
     ) -> Result<ShellHandle, (i64, String)> {
-        if !worker.info.caps.shell_pty {
+        if !worker.caps().shell_pty {
             return Err((
                 ERR_DENIED,
                 "remote shell is disabled on this worker (start it with --allow-remote-shell)"
@@ -5648,7 +5756,7 @@ impl FleetState {
         let Some((worker, conn_id)) = self.shell_worker(shell_id) else {
             return false;
         };
-        if !worker.info.caps.shell_reattach {
+        if !worker.caps().shell_reattach {
             return false;
         }
         let generation = {
@@ -6209,6 +6317,7 @@ mod tests {
                 shell_pty: false,
                 shell_reattach: false,
                 introspect: false,
+                configure: false,
                 remote_approval: false,
                 sessions: false,
                 files: false,
@@ -8434,6 +8543,7 @@ mod tests {
             connected_at: Instant::now(),
             kill: watch::channel(false).0,
             tags: std::sync::RwLock::new(vec![]),
+            caps: std::sync::RwLock::new(hello.caps.clone()),
             draining: AtomicBool::new(false),
             disc_reason: std::sync::Mutex::new(None),
             health: std::sync::Mutex::new(None),

@@ -36,7 +36,9 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         // Worker inventory: tag/notes editing and lifecycle actions are operator; shutdown and
         // restart are additionally gated to admin in the handler (action is in the body).
         // Forgetting a worker is admin.
+        ("PATCH", ["workers", _, "config"]) => AdminLevel::Admin,
         ("PATCH", ["workers", _]) => AdminLevel::Operator,
+        ("GET", ["workers", "install-command"]) => AdminLevel::Admin,
         (
             "GET" | "HEAD" | "OPTIONS",
             [

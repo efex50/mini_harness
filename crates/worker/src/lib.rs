@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod fleet;
+pub mod install;
 
 #[cfg(feature = "acp")]
 pub use harness_agent::{acp, config, history, tools};

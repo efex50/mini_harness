@@ -200,6 +200,9 @@ pub struct WorkerCaps {
     /// Worker supports G13 Ed25519 challenge-response authentication and key rotation.
     #[serde(default)]
     pub ed25519_auth: bool,
+    /// Worker was started with `--managed` and accepts runtime `worker/configure` updates.
+    #[serde(default)]
+    pub configure: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,6 +692,38 @@ impl ControlAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlParams {
     pub action: ControlAction,
+}
+
+/// Server -> worker `worker/configure`: runtime update of a managed worker's settings.
+///
+/// Omitted fields are left unchanged. The worker persists the accepted settings to its
+/// managed config JSON file and clamps `permission` to its local `--max-permission` ceiling.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerConfigureParams {
+    #[serde(default)]
+    pub permission: Option<String>,
+    #[serde(default)]
+    pub allow_remote_shell: Option<bool>,
+    #[serde(default)]
+    pub allow_remote_upload: Option<bool>,
+    #[serde(default)]
+    pub allow_remote_control: Option<bool>,
+    #[serde(default)]
+    pub max_tasks: Option<usize>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+}
+
+/// Worker -> server result of `worker/configure` (also returned by the admin API).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerConfigureResult {
+    pub permission: String,
+    pub max_permission: String,
+    pub allow_remote_shell: bool,
+    pub allow_remote_upload: bool,
+    pub allow_remote_control: bool,
+    pub max_tasks: usize,
+    pub tags: Vec<String>,
 }
 
 /// Process exit code a worker uses for `restart`; a supervisor (e.g. systemd

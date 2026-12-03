@@ -1277,6 +1277,7 @@ mod tests {
                     shell_pty: false,
                     shell_reattach: false,
                     introspect: false,
+                    configure: false,
                     remote_approval: false,
                     sessions: false,
                     files: false,

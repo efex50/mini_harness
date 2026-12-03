@@ -252,6 +252,22 @@ struct PatchWorkerBody {
     notes: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+struct PatchWorkerConfigBody {
+    #[serde(default)]
+    permission: Option<String>,
+    #[serde(default)]
+    allow_remote_shell: Option<bool>,
+    #[serde(default)]
+    allow_remote_upload: Option<bool>,
+    #[serde(default)]
+    allow_remote_control: Option<bool>,
+    #[serde(default)]
+    max_tasks: Option<usize>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
 const MAX_TAGS: usize = 32;
 const MAX_TAG_LEN: usize = 64;
 const MAX_NOTES_LEN: usize = 2000;
@@ -701,6 +717,89 @@ fn handle_token_renew(app: &AdminAppState, req: &HttpRequest, id: &str) -> HttpR
     }
 }
 
+/// GET /api/workers/install-command: mints short-lived activation tokens and returns
+/// copy-paste `worker install` commands for the restricted (worker-lite) and full profiles.
+fn handle_install_command(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    actor: &AuditActor,
+) -> HttpResponse {
+    use crate::fleet::tokens::{ActivationTokenOpts, Role};
+
+    let requested = query_param(req.query.as_deref(), "profile");
+    let profiles: Vec<(&str, bool)> = match requested.as_deref() {
+        None => vec![("restricted", false), ("full", true)],
+        Some("restricted") => vec![("restricted", false)],
+        Some("full") => vec![("full", true)],
+        Some(other) => {
+            return HttpResponse::error_json(
+                400,
+                &format!("invalid profile {other} (use restricted or full)"),
+            );
+        }
+    };
+
+    let mut out = serde_json::Map::new();
+    for (profile, full) in profiles {
+        let token_name = format!("install-{profile}");
+        let created = match app.core.create_activation_token(
+            &token_name,
+            ActivationTokenOpts {
+                ttl_secs: Some(900),
+                max_uses: Some(1),
+                debug_unlimited: false,
+                allowed_tags: Vec::new(),
+                reactivate_worker_id: None,
+                require_approval: None,
+                enroll_compat: false,
+            },
+        ) {
+            Ok(created) => created,
+            Err(err) => {
+                return HttpResponse::error_json(400, &format!("failed to mint token: {err:#}"));
+            }
+        };
+        let mut command = format!(
+            "sudo mini_harness worker install --server {} --activation-token {}",
+            app.fleet_addr, created.secret
+        );
+        if full {
+            command.push_str(" --full");
+        }
+        if app.fleet_tls {
+            command.push_str(" --tls");
+        }
+        app.core.audit.ok(
+            "worker.install_command",
+            actor.clone(),
+            None,
+            json!({
+                "profile": profile,
+                "token_id": created.view.id,
+                "server": app.fleet_addr,
+            }),
+        );
+        out.insert(
+            profile.to_string(),
+            json!({
+                "profile": profile,
+                "command": command,
+                "token": created.view,
+                "token_role": Role::Worker,
+                "expires_at": created.view.expires_at,
+            }),
+        );
+    }
+    HttpResponse::json(
+        200,
+        &json!({
+            "server": app.fleet_addr,
+            "tls": app.fleet_tls,
+            "profiles": Value::Object(out),
+        }),
+    )
+}
+
 /// `POST /api/reauth {token}`: refreshes the cookie session's step-up window.
 fn handle_reauth(
     app: &AdminAppState,
@@ -786,6 +885,11 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
             }
             _ => {}
         }
+    }
+
+    if req.method == "PATCH" {
+        return matches!(segs.as_slice(), ["workers", _, "config"])
+            .then_some("worker configuration");
     }
 
     if req.method != "POST" {
@@ -918,6 +1022,9 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
             id,
             op @ ("control" | "prompt" | "exec" | "cancel" | "approve" | "reject"),
         ] => (format!("worker.{op}"), Some((*id).to_string())),
+        ["workers", id, "config"] if method == "PATCH" => {
+            ("worker.configure".to_string(), Some((*id).to_string()))
+        }
         ["workers", id] if method == "PATCH" => {
             ("worker.update".to_string(), Some((*id).to_string()))
         }
@@ -1467,6 +1574,54 @@ async fn dispatch_authenticated(
                 "workers": app.core.list_workers(),
             }),
         ),
+        ("GET", "/api/workers/install-command") => {
+            handle_install_command(app, req, actor)
+        }
+        ("PATCH", p) if p.starts_with("/api/workers/") && p.ends_with("/config") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/config") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            if identity.principal.level < AdminLevel::Admin {
+                return HttpResponse::error_json(
+                    403,
+                    "insufficient role: changing worker configuration requires admin",
+                );
+            }
+            let body: PatchWorkerConfigBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+                PatchWorkerConfigBody::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+                }
+            };
+            if let Some(tags) = &body.tags
+                && let Err(msg) = validate_tag_list("tags", tags)
+            {
+                return HttpResponse::error_json(400, &msg);
+            }
+            if let Some(max_tasks) = body.max_tasks
+                && !(1..=64).contains(&max_tasks)
+            {
+                return HttpResponse::error_json(400, "max_tasks must be 1..=64");
+            }
+            let params = crate::fleet::proto::WorkerConfigureParams {
+                permission: body.permission,
+                allow_remote_shell: body.allow_remote_shell,
+                allow_remote_upload: body.allow_remote_upload,
+                allow_remote_control: body.allow_remote_control,
+                max_tasks: body.max_tasks,
+                tags: body.tags,
+            };
+            match app
+                .core
+                .configure_worker(id, serde_json::to_value(params).unwrap_or(Value::Null))
+                .await
+            {
+                Ok(config) => HttpResponse::json(200, &json!({ "worker": id, "config": config })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
         ("PATCH", p) if p.starts_with("/api/workers/") => {
             let Some(id) = p
                 .strip_prefix("/api/workers/")
@@ -2671,14 +2826,14 @@ fn handle_shell_ticket(
     let Some(worker) = app.core.fleet.worker(worker_id) else {
         return HttpResponse::error_json(404, &format!("worker `{worker_id}` is not connected"));
     };
-    if !worker.info.caps.shell_pty {
+    if !worker.caps().shell_pty {
         return HttpResponse::error_json(
             409,
             "worker does not allow remote shells (--allow-remote-shell)",
         );
     }
     if let ShellTicketMode::Reattach(ref id) | ShellTicketMode::Shadow(ref id) = mode {
-        if !worker.info.caps.shell_reattach {
+        if !worker.caps().shell_reattach {
             return HttpResponse::error_json(409, "worker does not support shell reattach");
         }
         if !app
@@ -3171,7 +3326,7 @@ async fn handle_worker_shell<R, W>(
             .await;
         }
         ShellTicketMode::Reattach(id) => {
-            if !worker.info.caps.shell_reattach {
+            if !worker.caps().shell_reattach {
                 reject_shell_open(
                     app,
                     &mut writer,
@@ -3226,7 +3381,7 @@ async fn handle_worker_shell<R, W>(
             .await;
         }
         ShellTicketMode::Shadow(id) => {
-            if !worker.info.caps.shell_reattach {
+            if !worker.caps().shell_reattach {
                 reject_shell_open(
                     app,
                     &mut writer,

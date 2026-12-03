@@ -10,13 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::BufReader;
-#[cfg(feature = "acp")]
-use tokio::sync::RwLock;
 #[cfg(all(unix, feature = "shell-pty"))]
 use tokio::sync::oneshot;
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, watch};
 
 #[cfg(feature = "acp")]
 use crate::acp::AcpSession;
@@ -33,14 +32,15 @@ use crate::fleet::identity::{
 };
 #[cfg(feature = "acp")]
 use crate::fleet::proto::{
-    APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
-    APPROVAL_TITLE_MAX_CHARS, FleetTicket, PermissionRequestParams, RunTaskParams,
-    SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES,
-    SESSIONS_LIST_MAX, validate_session_id,
+    FleetTicket, RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES,
+    SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, validate_session_id,
 };
 use crate::fleet::proto::{
-    AuthChallenge, AuthResponse, CancelTaskParams, ControlAction, ControlParams, ERR_DENIED,
+    APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
+    APPROVAL_TITLE_MAX_CHARS, AuthChallenge, AuthResponse, CancelTaskParams, ControlAction,
+    ControlParams, ERR_DENIED, PermissionRequestParams,
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_TARGET_EXISTS, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
+    WorkerConfigureParams, WorkerConfigureResult,
     EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
     FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS,
     FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams,
@@ -61,6 +61,7 @@ use crate::fleet::pty::PtyProcess;
 use crate::fleet::redact::redact_secrets;
 #[cfg(feature = "acp")]
 use crate::history::{HistoryEntry, HistoryStore, cwd_matches};
+use crate::fleet::hints::with_hint;
 use crate::permission::PermissionMode;
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 #[cfg(feature = "acp")]
@@ -73,6 +74,8 @@ pub struct WorkerConfig {
     pub server: String,
     pub token: Option<String>,
     pub activation_token: Option<String>,
+    /// Read once at startup and removed after the first successful activation.
+    pub activation_token_file: Option<PathBuf>,
     pub identity_file: Option<PathBuf>,
     pub worker_name: Option<String>,
     pub rotate_key: bool,
@@ -82,6 +85,12 @@ pub struct WorkerConfig {
     pub tags: Vec<String>,
     pub cwd: PathBuf,
     pub permission: PermissionMode,
+    /// Accept `worker/configure` updates from the fleet server (U3).
+    pub managed: bool,
+    /// Local ceiling for panel-managed permission changes.
+    pub max_permission: PermissionMode,
+    /// Persisted managed settings JSON (0600).
+    pub managed_config_file: Option<PathBuf>,
     pub allow_outside_workspace: bool,
     pub allow_tools: Option<Vec<String>>,
     pub allow_prompt: bool,
@@ -99,6 +108,195 @@ pub struct WorkerConfig {
     pub max_shells: usize,
     pub shell_idle_secs: u64,
     pub shell_max_secs: u64,
+}
+
+
+/// Runtime-mutable settings controlled by the admin panel for a managed worker (U3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedWorkerSettings {
+    #[serde(default = "managed_settings_version")]
+    pub version: u32,
+    pub permission: PermissionMode,
+    pub allow_remote_shell: bool,
+    pub allow_remote_upload: bool,
+    pub allow_remote_control: bool,
+    pub max_tasks: usize,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn managed_settings_version() -> u32 {
+    1
+}
+
+impl ManagedWorkerSettings {
+    pub fn from_config(cfg: &WorkerConfig) -> Self {
+        Self {
+            version: 1,
+            permission: cfg.permission,
+            allow_remote_shell: cfg.allow_remote_shell,
+            allow_remote_upload: cfg.allow_remote_upload,
+            allow_remote_control: cfg.allow_remote_control,
+            max_tasks: cfg.max_tasks,
+            tags: cfg.tags.clone(),
+        }
+    }
+
+    pub fn apply_to(&mut self, cfg: &mut WorkerConfig) {
+        self.permission = clamp_permission(self.permission, cfg.max_permission);
+        cfg.permission = self.permission;
+        cfg.allow_remote_shell = self.allow_remote_shell;
+        cfg.allow_remote_upload = self.allow_remote_upload;
+        cfg.allow_remote_control = self.allow_remote_control;
+        cfg.max_tasks = self.max_tasks.clamp(1, MAX_MANAGED_TASKS);
+        cfg.tags = self.tags.clone();
+    }
+}
+
+const MAX_MANAGED_TASKS: usize = 64;
+const MANAGED_MAX_TAGS: usize = 32;
+const MANAGED_MAX_TAG_LEN: usize = 64;
+
+fn permission_rank(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::AutoRead => 1,
+        PermissionMode::Plan => 2,
+        PermissionMode::Ask => 3,
+        PermissionMode::AutoAll => 4,
+    }
+}
+
+fn clamp_permission(mode: PermissionMode, ceiling: PermissionMode) -> PermissionMode {
+    if permission_rank(mode) > permission_rank(ceiling) {
+        ceiling
+    } else {
+        mode
+    }
+}
+
+fn validate_managed_tags(tags: &[String]) -> Result<(), String> {
+    if tags.len() > MANAGED_MAX_TAGS {
+        return Err(format!("at most {MANAGED_MAX_TAGS} tags are allowed"));
+    }
+    for tag in tags {
+        let tag = tag.trim();
+        if tag.is_empty()
+            || tag.chars().count() > MANAGED_MAX_TAG_LEN
+            || !tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        {
+            return Err(format!(
+                "invalid tag {tag} (1-{MANAGED_MAX_TAG_LEN} chars of [A-Za-z0-9._:-])"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn set_private_mode(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Loads a persisted managed settings file (a missing file yields None).
+pub fn load_managed_settings(path: &Path) -> anyhow::Result<Option<ManagedWorkerSettings>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let settings: ManagedWorkerSettings = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid managed settings JSON in {}", path.display()))?;
+    Ok(Some(settings))
+}
+
+/// Atomically writes managed settings with mode 0600 and a 0700 parent directory.
+pub fn save_managed_settings(path: &Path, settings: &ManagedWorkerSettings) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let json = serde_json::to_vec_pretty(settings)?;
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("worker-managed.json"),
+        std::process::id(),
+        random_hex(6)
+    ));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        set_private_mode(&tmp)?;
+        file.write_all(&json)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to replace {}", path.display()))?;
+    Ok(())
+}
+
+fn apply_managed_file(cfg: &mut WorkerConfig) {
+    let Some(path) = cfg.managed_config_file.clone() else {
+        return;
+    };
+    match load_managed_settings(&path) {
+        Ok(Some(mut settings)) => settings.apply_to(cfg),
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!(
+                "[worker] warning: ignoring managed config {}: {err:#}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn remove_activation_token_file(cfg: &WorkerConfig, log: &WorkerLog) {
+    let Some(path) = cfg.activation_token_file.as_deref() else {
+        return;
+    };
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            let msg = "deleted activation token file after successful enrollment".to_string();
+            eprintln!("[worker] {msg}");
+            log.push("info", msg);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            let msg = format!(
+                "failed to delete activation token file {}: {err}",
+                path.display()
+            );
+            eprintln!("[worker] {msg}");
+            log.push("warn", msg);
+        }
+    }
 }
 
 fn read_hostname_raw() -> String {
@@ -334,6 +532,11 @@ struct WorkerRuntime {
     guard: WorkspaceGuard,
     #[cfg(feature = "acp")]
     direct_handler: Arc<CallbackHandler>,
+    /// Effective permission mode, shared with the ACP direct handler so `worker/configure`
+    /// takes effect without a restart.
+    permission: Arc<RwLock<PermissionMode>>,
+    /// Runtime-mutable flags/tags/limits (U3).
+    managed: Arc<std::sync::RwLock<ManagedWorkerSettings>>,
     rpc: RpcClient,
     log: WorkerLog,
     started_at: Instant,
@@ -477,11 +680,16 @@ impl WorkerRuntime {
         #[cfg(feature = "acp")]
         tokio::spawn(async move { while noop_rx.recv().await.is_some() {} });
 
+        let permission = Arc::new(RwLock::new(cfg.permission));
+        let managed = Arc::new(std::sync::RwLock::new(ManagedWorkerSettings::from_config(
+            &cfg,
+        )));
+
         #[cfg(feature = "acp")]
         let direct_handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
-                Arc::new(RwLock::new(cfg.permission)),
+                Arc::clone(&permission),
                 Arc::new(RwLock::new(SessionModels::default())),
                 false,
                 noop_tx,
@@ -505,6 +713,8 @@ impl WorkerRuntime {
             guard,
             #[cfg(feature = "acp")]
             direct_handler,
+            permission,
+            managed,
             rpc,
             log,
             started_at: Instant::now(),
@@ -522,6 +732,140 @@ impl WorkerRuntime {
             active_uploads: Arc::new(Mutex::new(HashMap::new())),
             exit_tx: watch::channel(None).0,
         })
+    }
+
+    fn settings_snapshot(&self) -> ManagedWorkerSettings {
+        self.managed
+            .read()
+            .expect("managed settings lock poisoned")
+            .clone()
+    }
+
+    async fn permission_mode(&self) -> PermissionMode {
+        *self.permission.read().await
+    }
+
+    /// Handles worker/configure (U3): updates a managed worker at runtime and persists the result.
+    async fn handle_configure(&self, req: IncomingRequest) {
+        if !self.cfg.managed {
+            wlog!(self, warn: "worker/configure rejected (worker is not managed)");
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "this worker is not managed; restart it with --managed to allow panel configuration",
+                )
+                .await;
+            return;
+        }
+        let params: WorkerConfigureParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let mut next = self.settings_snapshot();
+        if let Some(raw) = params.permission {
+            let Some(permission) = PermissionMode::parse(&raw) else {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("invalid permission {raw} (use auto-read, plan, ask or auto-all)"),
+                    )
+                    .await;
+                return;
+            };
+            if permission_rank(permission) > permission_rank(self.cfg.max_permission) {
+                let msg = format!(
+                    "permission {} exceeds this worker's --max-permission {}",
+                    permission, self.cfg.max_permission
+                );
+                wlog!(self, warn: "{msg}");
+                let _ = req.responder.err(ERR_DENIED, msg).await;
+                return;
+            }
+            next.permission = permission;
+        }
+        if let Some(v) = params.allow_remote_shell {
+            next.allow_remote_shell = v;
+        }
+        if let Some(v) = params.allow_remote_upload {
+            next.allow_remote_upload = v;
+        }
+        if let Some(v) = params.allow_remote_control {
+            next.allow_remote_control = v;
+        }
+        if let Some(max_tasks) = params.max_tasks {
+            if !(1..=MAX_MANAGED_TASKS).contains(&max_tasks) {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("max_tasks must be 1..={MAX_MANAGED_TASKS}"),
+                    )
+                    .await;
+                return;
+            }
+            next.max_tasks = max_tasks;
+        }
+        if let Some(tags) = params.tags {
+            if let Err(msg) = validate_managed_tags(&tags) {
+                let _ = req.responder.err(ERR_INVALID_PARAMS, msg).await;
+                return;
+            }
+            next.tags = tags;
+        }
+        let Some(path) = self.cfg.managed_config_file.as_deref() else {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "worker has --managed but no --managed-config-file; cannot persist settings",
+                )
+                .await;
+            return;
+        };
+        if let Err(err) = save_managed_settings(path, &next) {
+            wlog!(self, error: "failed to persist managed settings: {err:#}");
+            let _ = req
+                .responder
+                .err(-32000, format!("failed to persist managed settings: {err:#}"))
+                .await;
+            return;
+        }
+        *self.permission.write().await = next.permission;
+        *self
+            .managed
+            .write()
+            .expect("managed settings lock poisoned") = next.clone();
+        wlog!(
+            self,
+            "configure permission={} shell={} upload={} control={} max_tasks={} tags={:?}",
+            next.permission,
+            next.allow_remote_shell,
+            next.allow_remote_upload,
+            next.allow_remote_control,
+            next.max_tasks,
+            next.tags
+        );
+        let result = WorkerConfigureResult {
+            permission: next.permission.to_string(),
+            max_permission: self.cfg.max_permission.to_string(),
+            allow_remote_shell: next.allow_remote_shell,
+            allow_remote_upload: next.allow_remote_upload,
+            allow_remote_control: next.allow_remote_control,
+            max_tasks: next.max_tasks,
+            tags: next.tags,
+        };
+        let _ = req
+            .responder
+            .ok(serde_json::to_value(result).unwrap_or(Value::Null))
+            .await;
     }
 
     async fn collect_health(&self) -> WorkerHealth {
@@ -558,6 +902,9 @@ impl WorkerRuntime {
             }
             "worker/control" => {
                 self.handle_control(req).await;
+            }
+            "worker/configure" => {
+                self.handle_configure(req).await;
             }
             "worker/logs" => {
                 self.handle_logs(req).await;
@@ -634,7 +981,7 @@ impl WorkerRuntime {
     /// `restart` exits with [`WORKER_RESTART_EXIT_CODE`]; a supervisor (systemd
     /// `Restart=on-failure` / `Restart=always`) is expected to start the worker again.
     async fn handle_control(&self, req: IncomingRequest) {
-        if !self.cfg.allow_remote_control {
+        if !self.settings_snapshot().allow_remote_control {
             wlog!(self, warn: "control action denied (remote control disabled)");
             let _ = req
                 .responder
@@ -793,7 +1140,7 @@ impl WorkerRuntime {
                 }
             }
             "shell" => {
-                if !self.cfg.allow_remote_shell {
+                if !self.settings_snapshot().allow_remote_shell {
                     wlog!(
                         self,
                         warn: "kill shell denied id={} (remote shell disabled)",
@@ -1098,7 +1445,7 @@ impl WorkerRuntime {
     }
 
     async fn handle_files_write(&self, req: IncomingRequest) {
-        if !self.cfg.allow_remote_upload {
+        if !self.settings_snapshot().allow_remote_upload {
             let _ = req
                 .responder
                 .err(
@@ -1112,7 +1459,7 @@ impl WorkerRuntime {
             let _ = req.responder.err(code, msg).await;
             return;
         }
-        if self.cfg.permission == PermissionMode::Plan {
+        if self.permission_mode().await == PermissionMode::Plan {
             let _ = req
                 .responder
                 .err(
@@ -1316,6 +1663,42 @@ impl WorkerRuntime {
             return;
         }
 
+        #[cfg(feature = "acp")]
+        if params.name == "shell" && self.permission_mode().await == PermissionMode::Ask {
+            let command = params
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("shell")
+                .to_string();
+            let approved = Self::request_remote_exec_approval(
+                &self.rpc,
+                format!("exec:tool-{}", random_hex(8)),
+                format!("exec: {}", truncate_chars(&command, APPROVAL_TITLE_MAX_CHARS)),
+                command,
+                self.cfg.approval_timeout_secs,
+            )
+            .await;
+            if !approved {
+                let _ = req
+                    .responder
+                    .ok(json!({
+                        "output": with_hint("permission denied for shell: remote approval was denied or timed out"),
+                        "isError": true
+                    }))
+                    .await;
+                return;
+            }
+            let res =
+                harness_core::tools::execute_core_tool(&self.guard, &params.name, params.arguments)
+                    .await;
+            let _ = req
+                .responder
+                .ok(json!({ "output": res.output, "isError": res.is_error }))
+                .await;
+            return;
+        }
+
         let forwarded = json!({
             "name": params.name,
             "arguments": params.arguments,
@@ -1347,7 +1730,35 @@ impl WorkerRuntime {
     #[cfg(not(feature = "acp"))]
     async fn execute_core_tool_call(&self, name: &str, args: Value) -> Value {
         let denied = |msg: String| json!({ "output": msg, "isError": true });
-        let allowed = match (self.cfg.permission, name) {
+        let permission = self.permission_mode().await;
+        if permission == PermissionMode::Ask {
+            if name != "shell" {
+                return denied(with_hint(format!(
+                    "tool '{name}' requires approval in ask mode (worker-lite only forwards exec approvals)"
+                )));
+            }
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("shell")
+                .to_string();
+            let approved = Self::request_remote_exec_approval(
+                &self.rpc,
+                format!("exec:tool-{}", random_hex(8)),
+                format!("exec: {}", truncate_chars(&command, APPROVAL_TITLE_MAX_CHARS)),
+                command,
+                self.cfg.approval_timeout_secs,
+            )
+            .await;
+            if !approved {
+                return denied(with_hint(
+                    "permission denied for shell: remote approval was denied or timed out",
+                ));
+            }
+            let res = harness_core::tools::execute_core_tool(&self.guard, name, args).await;
+            return json!({ "output": res.output, "isError": res.is_error });
+        }
+        let allowed = match (permission, name) {
             (_, "ls" | "read" | "search") => true,
             (PermissionMode::AutoAll, _) => true,
             (PermissionMode::AutoRead, _) => false,
@@ -1357,12 +1768,62 @@ impl WorkerRuntime {
         if !allowed {
             return denied(format!(
                 "tool '{name}' requires approval; denied in permission mode '{}' (worker-lite has no interactive approval)",
-                self.cfg.permission
+                permission
             ));
         }
         let res = harness_core::tools::execute_core_tool(&self.guard, name, args).await;
         json!({ "output": res.output, "isError": res.is_error })
     }
+
+/// Sends a fleet/permission_request and waits for the operator decision (default deny on
+/// timeout or transport failure). Task IDs for exec approvals are prefixed with exec:.
+async fn request_remote_exec_approval(
+    rpc: &RpcClient,
+    task_id: String,
+    title: String,
+    summary: String,
+    timeout_secs: u64,
+) -> bool {
+    let timeout_secs = timeout_secs.clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
+    let rpc_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
+    Self::request_remote_exec_approval_with_timeout(
+        rpc,
+        task_id,
+        title,
+        summary,
+        timeout_secs,
+        rpc_timeout,
+    )
+    .await
+}
+
+/// Testable form with an explicit transport timeout / approval timeout.
+async fn request_remote_exec_approval_with_timeout(
+    rpc: &RpcClient,
+    task_id: String,
+    title: String,
+    summary: String,
+    approval_timeout_secs: u64,
+    transport_timeout: Duration,
+) -> bool {
+    let params = PermissionRequestParams {
+        task_id,
+        title: truncate_chars(&title, APPROVAL_TITLE_MAX_CHARS),
+        kind: Some("exec".to_string()),
+        summary: truncate_chars(&summary, APPROVAL_SUMMARY_MAX_CHARS),
+        timeout_secs: Some(
+            approval_timeout_secs.clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS),
+        ),
+    };
+    let Ok(payload) = serde_json::to_value(&params) else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(transport_timeout, rpc.request("fleet/permission_request", payload))
+            .await,
+        Ok(Ok(ref value)) if value.get("decision").and_then(Value::as_str) == Some("allow")
+    )
+}
 
     /// `fleet/exec_stream`: same gates as `harness/tool_call {name: "shell"}` (draining, inflight
     /// capacity, tool allowlist, non-interactive permission policy, workspace guard + sandbox),
@@ -1408,16 +1869,39 @@ impl WorkerRuntime {
                 .await;
             return;
         }
-        // The worker's direct handler is non-interactive: only `auto-all` may run shell.
-        if self.cfg.permission != PermissionMode::AutoAll {
-            let _ = req
-                .responder
-                .err(
-                    ERR_DENIED,
-                    "permission denied for shell in non-interactive mode",
+        // auto-all runs directly; ask is routed to the F18 approval queue; everything else is
+        // denied immediately.
+        let permission = self.permission_mode().await;
+        if permission != PermissionMode::AutoAll {
+            if permission == PermissionMode::Ask {
+                let approved = Self::request_remote_exec_approval(
+                    &self.rpc,
+                    format!("exec:{}", params.exec_id),
+                    format!("exec: {}", truncate_chars(&params.command, APPROVAL_TITLE_MAX_CHARS)),
+                    params.command.clone(),
+                    self.cfg.approval_timeout_secs,
                 )
                 .await;
-            return;
+                if !approved {
+                    let _ = req
+                        .responder
+                        .err(
+                            ERR_DENIED,
+                            with_hint(
+                                "permission denied for shell: remote approval was denied or timed out",
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+                wlog!(self, "exec approved remotely id={}", params.exec_id);
+            } else {
+                let denial = format!(
+                    "permission denied for shell in permission mode {permission} (start the worker with --permission auto-all or ask)"
+                );
+                let _ = req.responder.err(ERR_DENIED, with_hint(denial)).await;
+                return;
+            }
         }
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1652,7 +2136,7 @@ impl WorkerRuntime {
         }
         #[cfg(all(unix, feature = "shell-pty"))]
         {
-            if !self.cfg.allow_remote_shell {
+            if !self.settings_snapshot().allow_remote_shell {
                 let _ = req
                     .responder
                     .err(
@@ -1811,7 +2295,7 @@ impl WorkerRuntime {
         }
         #[cfg(all(unix, feature = "shell-pty"))]
         {
-            if !self.cfg.allow_remote_shell {
+            if !self.settings_snapshot().allow_remote_shell {
                 let _ = req
                     .responder
                     .err(
@@ -1961,7 +2445,7 @@ impl WorkerRuntime {
         let active_session_id = Arc::new(std::sync::Mutex::new(None));
         {
             let mut tasks = self.active_tasks.lock().await;
-            if tasks.len() >= self.cfg.max_tasks {
+            if tasks.len() >= self.settings_snapshot().max_tasks {
                 let _ = req
                     .responder
                     .err(ERR_WORKER_BUSY, "worker max_tasks capacity reached")
@@ -2671,11 +3155,12 @@ async fn execute_fleet_task(
         None => BackendPreset::Agy,
     };
 
+    let permission = rt.permission_mode().await;
     let hcfg = HarnessConfig {
         backend,
         custom_cmd: None,
         cwd: rt.guard.root().to_path_buf(),
-        permission: rt.cfg.permission,
+        permission,
         allow_agent_tools: false,
         allow_outside_workspace: rt.cfg.allow_outside_workspace,
         show_thoughts: params.show_thoughts,
@@ -2748,7 +3233,7 @@ async fn execute_fleet_task(
         advisor: advisor.clone(),
     };
 
-    let interactive = rt.cfg.permission == PermissionMode::Ask;
+    let interactive = permission == PermissionMode::Ask;
     let connect_fut = AcpSession::connect_remote_target(
         &target,
         Some(backend),
@@ -3439,8 +3924,11 @@ async fn wait_shutdown_flag(rx: &mut watch::Receiver<bool>) {
 
 /// Runs the persistent fleet worker daemon with automatic reconnect, heartbeat watchdog,
 /// strict workspace/permission enforcement, and graceful signal shutdown.
-pub async fn run_worker(cfg: WorkerConfig) -> anyhow::Result<i32> {
+pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
     validate_worker_id(&cfg.id)?;
+    if cfg.managed {
+        apply_managed_file(&mut cfg);
+    }
     let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace)?;
     let nonce = random_hex(16);
     let log = WorkerLog::new();
@@ -3470,6 +3958,9 @@ pub async fn run_worker(cfg: WorkerConfig) -> anyhow::Result<i32> {
     let exit_code = loop {
         if *shutdown_rx.borrow() {
             break 0;
+        }
+        if cfg.managed {
+            apply_managed_file(&mut cfg);
         }
 
         match run_worker_connection(
@@ -3603,13 +4094,14 @@ async fn run_worker_connection(
         shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
         shell_reattach: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
         introspect: true,
-        remote_approval: cfg!(feature = "acp")
-            && cfg.permission == PermissionMode::Ask
-            && cfg.allow_prompt,
+        // Ask-mode exec approvals are forwarded to the F18 queue by both the full worker and
+        // worker-lite, so advertise the capability whenever the effective mode is ask.
+        remote_approval: cfg.permission == PermissionMode::Ask,
         sessions: cfg!(feature = "acp") && cfg.persist_history,
         files: true,
         upload: cfg.allow_remote_upload,
         ed25519_auth: true,
+        configure: cfg.managed,
     };
 
     let make_hello = |token: Option<String>,
@@ -3774,6 +4266,7 @@ async fn run_worker_connection(
                             created_at: now_ms() / 1000,
                         };
                         save_credential_file(id_path, &cred)?;
+                        remove_activation_token_file(cfg, log);
                         *pending_activation_token = None;
                         *pending_reactivate = false;
                         effective_worker_id = assigned_id.clone();
@@ -3794,8 +4287,11 @@ async fn run_worker_connection(
         } else {
             wlog!(
                 log,
-                error: "no worker identity file at {} and no --activation-token provided",
-                id_path.display()
+                error: "{}",
+                with_hint(format!(
+                    "no worker identity file at {} and no --activation-token provided",
+                    id_path.display()
+                ))
             );
             return Ok(ConnectionExit::Fatal(2));
         }
@@ -3821,7 +4317,14 @@ async fn run_worker_connection(
     if !welcome.ok {
         return match welcome.error.as_deref() {
             Some("unauthorized") => {
-                wlog!(log, error: "authentication failed (unauthorized)");
+                let msg = format!(
+                    "authentication failed (unauthorized): {}",
+                    welcome
+                        .message
+                        .as_deref()
+                        .unwrap_or("server rejected the credentials")
+                );
+                wlog!(log, error: "{}", with_hint(msg));
                 Ok(ConnectionExit::Fatal(2))
             }
             Some("invalid hello") | Some("proto_unsupported") => {
@@ -3862,13 +4365,21 @@ async fn run_worker_connection(
                     healthy_uptime: false,
                 })
             }
-            other => Ok(ConnectionExit::Disconnected {
-                reason: format!("handshake rejected: {}", other.unwrap_or("unknown error")),
-                healthy_uptime: false,
-            }),
+            other => {
+                let code = other.unwrap_or("unknown error");
+                let detail = welcome.message.as_deref().unwrap_or(code);
+                let reason = with_hint(format!("handshake rejected ({code}): {detail}"));
+                wlog!(log, error: "{reason}");
+                Ok(ConnectionExit::Disconnected {
+                    reason,
+                    healthy_uptime: false,
+                })
+            }
         };
     }
 
+    // The one-time token is no longer needed after a successful handshake.
+    remove_activation_token_file(cfg, log);
     let connected_id = welcome
         .worker_id
         .clone()
@@ -3954,6 +4465,7 @@ mod tests {
             server: "127.0.0.1:0".to_string(),
             token: None,
             activation_token: None,
+            activation_token_file: None,
             identity_file: None,
             worker_name: None,
             rotate_key: false,
@@ -3963,6 +4475,9 @@ mod tests {
             tags: vec![],
             cwd,
             permission,
+            managed: false,
+            max_permission: permission,
+            managed_config_file: None,
             allow_outside_workspace: false,
             allow_tools: None,
             allow_prompt: true,
@@ -5754,6 +6269,186 @@ mod tests {
             0o600
         );
 
+        task.abort();
+    }
+
+    async fn spawn_test_runtime_with_peer_requests(
+        cfg: WorkerConfig,
+    ) -> (
+        RpcClient,
+        mpsc::UnboundedReceiver<IncomingRequest>,
+        tokio::task::JoinHandle<()>,
+        Arc<WorkerRuntime>,
+    ) {
+        let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+        let (worker_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+        let (w_read, w_write) = tokio::io::split(worker_stream);
+        let (p_read, p_write) = tokio::io::split(peer_stream);
+        let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+            RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+        let (peer_rpc, peer_req_rx, _peer_notif_rx) =
+            RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+        let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+        let rt_out = Arc::clone(&rt);
+        let loop_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_req = worker_req_rx.recv() => {
+                        let Some(req) = maybe_req else { break; };
+                        let r = Arc::clone(&rt);
+                        tokio::spawn(async move { r.handle_request(req).await });
+                    }
+                    maybe_notif = worker_notif_rx.recv() => {
+                        let Some(notif) = maybe_notif else { break; };
+                        rt.handle_notification(notif).await;
+                    }
+                }
+            }
+        });
+        (peer_rpc, peer_req_rx, loop_task, rt_out)
+    }
+
+    #[tokio::test]
+    async fn configure_rejects_unmanaged_and_enforces_permission_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        assert!(!cfg.managed);
+        let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+        let err = peer
+            .request("worker/configure", json!({ "permission": "ask" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not managed"), "{err:#}");
+        task.abort();
+
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.managed = true;
+        cfg.max_permission = PermissionMode::AutoRead;
+        cfg.managed_config_file = Some(dir.path().join("worker-managed.json"));
+        let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+        let err = peer
+            .request("worker/configure", json!({ "permission": "auto-all" }))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+        assert_eq!(rt.permission_mode().await, PermissionMode::AutoRead);
+        // A change at/below the ceiling is accepted.
+        let res = peer
+            .request(
+                "worker/configure",
+                json!({ "permission": "auto-read", "max_tasks": 2 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["permission"], "auto-read");
+        assert_eq!(res["max_tasks"], 2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn configure_persists_runtime_settings_with_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("state").join("worker-managed.json");
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.managed = true;
+        cfg.max_permission = PermissionMode::AutoAll;
+        cfg.managed_config_file = Some(config_path.clone());
+        let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+        let res = peer
+            .request(
+                "worker/configure",
+                json!({
+                    "permission": "ask",
+                    "allow_remote_shell": true,
+                    "allow_remote_upload": true,
+                    "allow_remote_control": true,
+                    "max_tasks": 3,
+                    "tags": ["ci", "edge"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["permission"], "ask");
+        assert_eq!(res["max_permission"], "auto-all");
+        assert_eq!(res["tags"], json!(["ci", "edge"]));
+        assert_eq!(rt.permission_mode().await, PermissionMode::Ask);
+        let settings = rt.settings_snapshot();
+        assert!(settings.allow_remote_shell && settings.allow_remote_upload);
+        assert_eq!(settings.max_tasks, 3);
+
+        let persisted = load_managed_settings(&config_path).unwrap().unwrap();
+        assert_eq!(persisted.permission, PermissionMode::Ask);
+        assert_eq!(persisted.tags, vec!["ci", "edge"]);
+        assert_eq!(persisted.max_tasks, 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn ask_mode_exec_routes_to_remote_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Ask);
+        cfg.approval_timeout_secs = crate::fleet::proto::APPROVAL_MIN_TIMEOUT_SECS;
+        let (peer, mut peer_rx, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+        let approvals = tokio::spawn(async move {
+            while let Some(req) = peer_rx.recv().await {
+                if req.method == "fleet/permission_request" {
+                    let task_id = req.params["task_id"].as_str().unwrap_or_default();
+                    assert!(task_id.starts_with("exec:"), "{task_id}");
+                    assert_eq!(req.params["kind"], "exec");
+                    let _ = req
+                        .responder
+                        .ok(json!({ "decision": "allow", "approval_id": "ap-test" }))
+                        .await;
+                    return;
+                }
+            }
+        });
+        let res = peer
+            .request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "e-ask", "command": "echo approved" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "ok");
+        tokio::time::timeout(Duration::from_secs(2), approvals)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn exec_approval_times_out_to_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Ask);
+        let (peer, mut peer_rx, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+        // Hold the request without answering so the client-side timeout fires.
+        let holder = tokio::spawn(async move {
+            if let Some(req) = peer_rx.recv().await {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(req);
+            }
+        });
+        let approved = WorkerRuntime::request_remote_exec_approval_with_timeout(
+            &peer,
+            "exec:timeout".to_string(),
+            "exec: sleep".to_string(),
+            "sleep 1".to_string(),
+            crate::fleet::proto::APPROVAL_MIN_TIMEOUT_SECS,
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(!approved, "approval must default to deny on timeout");
+        let _ = tokio::time::timeout(Duration::from_secs(2), holder).await;
         task.abort();
     }
 }

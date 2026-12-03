@@ -29,7 +29,14 @@ use mini_harness::fleet::ctl::{
 #[cfg(feature = "client")]
 use mini_harness::fleet::proto::AdvisorPolicy;
 #[cfg(feature = "worker")]
-use mini_harness::fleet::worker::{WorkerConfig, default_worker_id, run_worker};
+use mini_harness::fleet::worker::run_worker;
+#[cfg(feature = "client")]
+use mini_harness::fleet::profiles::{
+    FleetProfile, default_profiles_path, load_profiles, remove_profile, resolve_connection,
+    upsert_profile,
+};
+#[cfg(feature = "worker")]
+use mini_harness::worker_cli::{WorkerArgs, WorkerSubcommand};
 #[cfg(feature = "client")]
 use mini_harness::history::HistoryStore;
 use mini_harness::mcp::{run_mcp_proxy_stdio, run_mcp_stdio_server};
@@ -142,16 +149,17 @@ impl From<CliOutputFormat> for OutputFormat {
 #[derive(Args, Debug, Clone, Default)]
 struct TlsClientArgs {
     /// Enable TLS for server connection
-    #[arg(long, env = "MINI_HARNESS_TLS", default_value_t = false)]
+    #[arg(long, global = true, env = "MINI_HARNESS_TLS", default_value_t = false)]
     tls: bool,
 
     /// Custom CA certificate PEM for self-signed/private servers
-    #[arg(long = "tls-ca", value_name = "PATH", env = "MINI_HARNESS_TLS_CA")]
+    #[arg(long = "tls-ca", global = true, value_name = "PATH", env = "MINI_HARNESS_TLS_CA")]
     tls_ca: Option<PathBuf>,
 
     /// Override TLS SNI hostname
     #[arg(
         long = "tls-server-name",
+        global = true,
         value_name = "HOST",
         env = "MINI_HARNESS_TLS_SERVER_NAME"
     )]
@@ -160,6 +168,7 @@ struct TlsClientArgs {
     /// Skip TLS certificate verification (dev/testing only)
     #[arg(
         long = "tls-insecure",
+        global = true,
         env = "MINI_HARNESS_TLS_INSECURE",
         default_value_t = false
     )]
@@ -436,113 +445,11 @@ enum Commands {
     /// Connect to a fleet server as a worker node
     #[cfg(feature = "worker")]
     Worker {
-        /// Server address as host[:port] (port defaults to 7878)
-        #[arg(value_name = "HOST[:PORT]", conflicts_with = "server_flag")]
-        server_pos: Option<String>,
-
-        /// Server address as host[:port] (alias for positional HOST[:PORT])
-        #[arg(
-            short = 's',
-            long = "server",
-            value_name = "HOST[:PORT]",
-            env = "MINI_HARNESS_SERVER"
-        )]
-        server_flag: Option<String>,
-
-        #[arg(long, env = "MINI_HARNESS_WORKER_TOKEN")]
-        token: Option<String>,
-
-        /// One-time or multi-use worker activation token (`mht_...`) for Ed25519 enrollment
-        #[arg(long = "activation-token", env = "MINI_HARNESS_ACTIVATION_TOKEN")]
-        activation_token: Option<String>,
-
-        /// Path to persisted Ed25519 worker identity file (`worker-identity.json`)
-        #[arg(
-            long = "identity-file",
-            value_name = "PATH",
-            env = "MINI_HARNESS_WORKER_IDENTITY"
-        )]
-        identity_file: Option<PathBuf>,
-
-        /// Human-readable worker name hint sent during activation
-        #[arg(long = "name")]
-        name: Option<String>,
-
-        /// Rotate the worker's Ed25519 keypair on connect using the existing identity
-        #[arg(long = "rotate-key", default_value_t = false)]
-        rotate_key: bool,
-
-        /// Re-activate this worker using a reactivation token
-        #[arg(long = "reactivate", default_value_t = false)]
-        reactivate: bool,
-
         #[command(flatten)]
-        tls: TlsClientArgs,
+        args: WorkerArgs,
 
-        #[arg(long)]
-        id: Option<String>,
-
-        #[arg(long = "tag")]
-        tag: Vec<String>,
-
-        #[arg(long, default_value = ".")]
-        cwd: PathBuf,
-
-        #[arg(long, value_enum, default_value_t = CliPermission::AutoRead)]
-        permission: CliPermission,
-
-        #[arg(long, default_value_t = false)]
-        allow_outside_workspace: bool,
-
-        #[arg(long)]
-        allow_tools: Option<String>,
-
-        #[arg(long, default_value_t = false)]
-        no_prompt: bool,
-
-        /// Let the fleet server drain/undrain/shutdown/restart this worker remotely
-        /// (`restart` exits with code 75; run under a supervisor such as systemd
-        /// `Restart=on-failure` or `Restart=always`)
-        #[arg(long = "allow-remote-control", default_value_t = false)]
-        allow_remote_control: bool,
-
-        /// Allow the fleet admin to open interactive PTY shells (sandboxed like the shell tool);
-        /// separate from --allow-remote-control
-        #[arg(long = "allow-remote-shell", default_value_t = false)]
-        allow_remote_shell: bool,
-
-        /// Allow the fleet admin to upload files into this worker's workspace
-        /// (separate from --allow-remote-shell; paths are limited by the workspace guard)
-        #[arg(long = "allow-remote-upload", default_value_t = false)]
-        allow_remote_upload: bool,
-
-        /// Maximum concurrent interactive PTY shells on this worker
-        #[arg(long = "max-shells", default_value_t = 2)]
-        max_shells: usize,
-
-        /// Kill an idle interactive PTY shell after this many seconds without input (0 = disabled)
-        #[arg(long = "shell-idle-secs", default_value_t = 900)]
-        shell_idle_secs: u64,
-
-        /// Hard maximum lifetime in seconds for an interactive PTY shell (0 = disabled)
-        #[arg(long = "shell-max-secs", default_value_t = 0)]
-        shell_max_secs: u64,
-
-        #[arg(long, default_value_t = 1)]
-        max_tasks: usize,
-
-        #[arg(long, default_value_t = 8)]
-        max_inflight: usize,
-
-        #[arg(long, default_value_t = 1800)]
-        max_task_secs: u64,
-
-        /// In --permission ask mode, how long a forwarded permission request waits for an operator decision before it is denied
-        #[arg(long = "approval-timeout-secs", default_value_t = 120)]
-        approval_timeout_secs: u64,
-
-        #[arg(long = "no-history", default_value_t = false)]
-        no_history: bool,
+        #[command(subcommand)]
+        action: Option<WorkerSubcommand>,
     },
 
     /// Control connected fleet workers
@@ -586,17 +493,22 @@ enum SettingsSubcommand {
 #[cfg(feature = "client")]
 #[derive(Args, Debug)]
 struct FleetCli {
+    /// Fleet server address as host[:port] (falls back to the selected profile)
     #[arg(
         short = 's',
         long = "server",
+        global = true,
         value_name = "HOST[:PORT]",
-        env = "MINI_HARNESS_SERVER",
-        default_value = "127.0.0.1:7878"
+        env = "MINI_HARNESS_SERVER"
     )]
-    server: String,
+    server: Option<String>,
 
-    #[arg(long, env = "MINI_HARNESS_CTL_TOKEN")]
+    #[arg(long, global = true, env = "MINI_HARNESS_CTL_TOKEN")]
     token: Option<String>,
+
+    /// Named login profile (default: the store's default profile)
+    #[arg(long, global = true)]
+    profile: Option<String>,
 
     #[command(flatten)]
     tls: TlsClientArgs,
@@ -608,6 +520,22 @@ struct FleetCli {
 #[cfg(feature = "client")]
 #[derive(Subcommand, Debug)]
 enum FleetSubcommand {
+    /// Save a fleet server/token as a named login profile
+    Login {
+        /// Read the controller token from a file instead of --token
+        #[arg(long = "token-file", value_name = "PATH")]
+        token_file: Option<PathBuf>,
+        /// CA certificate to remember for this profile (implies TLS)
+        #[arg(long = "ca-cert", value_name = "PATH")]
+        ca_cert: Option<PathBuf>,
+        /// Make this the default profile
+        #[arg(long = "set-default", default_value_t = false)]
+        set_default: bool,
+    },
+    /// List saved fleet login profiles
+    Profiles,
+    /// Forget a saved profile (default: the selected/default profile)
+    Logout,
     /// List connected workers
     List {
         selector: Option<String>,
@@ -925,76 +853,11 @@ async fn real_main() -> anyhow::Result<()> {
             mini_harness::admin::tools::run_admin_mcp_stdio(&connect).await
         }
         #[cfg(feature = "worker")]
-        Some(Commands::Worker {
-            server_pos,
-            server_flag,
-            token,
-            activation_token,
-            identity_file,
-            name,
-            rotate_key,
-            reactivate,
-            tls,
-            id,
-            tag,
-            cwd,
-            permission,
-            allow_outside_workspace,
-            allow_tools,
-            no_prompt,
-            allow_remote_control,
-            allow_remote_shell,
-            allow_remote_upload,
-            max_shells,
-            shell_idle_secs,
-            shell_max_secs,
-            max_tasks,
-            max_inflight,
-            max_task_secs,
-            approval_timeout_secs,
-            no_history,
-        }) => {
-            let raw_server = server_pos.or(server_flag).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "missing server address (usage: mini_harness worker <host[:port]> or --server <host[:port]>)"
-                )
-            })?;
-            let server = normalize_server_addr(&raw_server);
-            let parsed_tools = allow_tools.map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            });
-            let cfg = WorkerConfig {
-                server,
-                token,
-                activation_token,
-                identity_file,
-                worker_name: name,
-                rotate_key,
-                reactivate,
-                tls: tls.into_options(),
-                id: id.unwrap_or_else(default_worker_id),
-                tags: tag,
-                cwd,
-                permission: permission.into(),
-                allow_outside_workspace,
-                allow_tools: parsed_tools,
-                allow_prompt: !no_prompt,
-                max_tasks,
-                max_inflight,
-                max_task_secs,
-                approval_timeout_secs,
-                persist_history: !no_history,
-                allow_remote_control,
-                allow_remote_shell,
-                allow_remote_upload,
-                max_shells,
-                shell_idle_secs,
-                shell_max_secs,
-            };
+        Some(Commands::Worker { args, action }) => {
+            if let Some(action) = action {
+                return run_worker_action(action);
+            }
+            let cfg = args.into_config()?;
             let code = run_worker(cfg).await?;
             if code != 0 {
                 mini_harness::tools::subagent_pool::shutdown_session_pool().await;
@@ -1409,11 +1272,169 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "client")]
+fn run_fleet_login(
+    server: Option<String>,
+    token: Option<String>,
+    profile: Option<String>,
+    tls: Option<TlsClientOptions>,
+    token_file: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+    set_default: bool,
+) -> i32 {
+    let Some(server) = server.filter(|s| !s.trim().is_empty()) else {
+        eprintln!("fleet login requires --server <host[:port]>");
+        return EXIT_CTL_ERR;
+    };
+    let token = match token_file {
+        Some(path) => match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    eprintln!("token file {} is empty", path.display());
+                    return EXIT_CTL_ERR;
+                }
+                Some(trimmed)
+            }
+            Err(err) => {
+                eprintln!("failed to read token file {}: {err}", path.display());
+                return EXIT_CTL_ERR;
+            }
+        },
+        None => token,
+    };
+    let name = profile.unwrap_or_else(|| "default".to_string());
+    let mut saved = FleetProfile::new(normalize_server_addr(&server), token);
+    saved.ca_cert = ca_cert.or_else(|| tls.as_ref().and_then(|t| t.ca_cert.clone()));
+    saved.tls = tls.as_ref().is_some_and(TlsClientOptions::is_enabled) || saved.ca_cert.is_some();
+    saved.tls_insecure = tls.as_ref().is_some_and(|t| t.insecure_skip_verify);
+    match upsert_profile(&default_profiles_path(), &name, saved, set_default) {
+        Ok(store) => {
+            println!(
+                "logged in to {} as profile {} ({} profile{})",
+                normalize_server_addr(&server),
+                name,
+                store.profile_names().len(),
+                if store.profile_names().len() == 1 { "" } else { "s" }
+            );
+            if store.default.as_deref() == Some(name.as_str()) {
+                println!("default profile: {name}");
+            }
+            println!("saved to {}", default_profiles_path().display());
+            0
+        }
+        Err(err) => {
+            eprintln!("failed to save fleet profile: {err:#}");
+            EXIT_CTL_ERR
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+fn print_fleet_profiles() -> i32 {
+    match load_profiles(&default_profiles_path()) {
+        Ok(store) if store.profiles.is_empty() => {
+            println!("No fleet profiles saved.");
+            println!("Log in with: mini_harness fleet login --server <host[:port]> --token <ctl-token>");
+            0
+        }
+        Ok(store) => {
+            println!("Fleet profiles ({}):", default_profiles_path().display());
+            for (name, profile) in &store.profiles {
+                let marker = if store.default.as_deref() == Some(name.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                let tls = if profile.tls || profile.ca_cert.is_some() {
+                    " tls"
+                } else {
+                    ""
+                };
+                println!(
+                    " {marker} {name:<16} {}{} {}",
+                    profile.server,
+                    tls,
+                    if profile.token.is_some() { "token" } else { "no-token" }
+                );
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("failed to read fleet profiles: {err:#}");
+            EXIT_CTL_ERR
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+fn run_fleet_logout(profile: Option<String>) -> i32 {
+    let path = default_profiles_path();
+    let store = match load_profiles(&path) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("failed to read fleet profiles: {err:#}");
+            return EXIT_CTL_ERR;
+        }
+    };
+    let Some(name) = profile.or_else(|| store.default.clone()) else {
+        eprintln!("no fleet profile selected (pass --profile <name>)");
+        return EXIT_CTL_ERR;
+    };
+    match remove_profile(&path, &name) {
+        Ok(true) => {
+            println!("removed fleet profile {name}");
+            0
+        }
+        Ok(false) => {
+            eprintln!("unknown fleet profile {name}");
+            EXIT_CTL_ERR
+        }
+        Err(err) => {
+            eprintln!("failed to remove fleet profile: {err:#}");
+            EXIT_CTL_ERR
+        }
+    }
+}
+
+#[cfg(feature = "client")]
 async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
-    let server = normalize_server_addr(&fleet_cli.server);
-    let token = fleet_cli.token;
-    let tls = fleet_cli.tls.into_options();
-    match fleet_cli.subcommand {
+    let FleetCli {
+        server,
+        token,
+        profile,
+        tls,
+        subcommand,
+    } = fleet_cli;
+    let tls = tls.into_options();
+    let subcommand = match subcommand {
+        FleetSubcommand::Login {
+            token_file,
+            ca_cert,
+            set_default,
+        } => {
+            return run_fleet_login(server, token, profile, tls, token_file, ca_cert, set_default);
+        }
+        FleetSubcommand::Profiles => return print_fleet_profiles(),
+        FleetSubcommand::Logout => return run_fleet_logout(profile),
+        other => other,
+    };
+    let resolved = match resolve_connection(
+        &default_profiles_path(),
+        server,
+        token,
+        tls,
+        profile.as_deref(),
+    ) {
+        Ok(connection) => connection,
+        Err(err) => {
+            eprintln!("{err:#}");
+            return EXIT_CTL_ERR;
+        }
+    };
+    let server = normalize_server_addr(&resolved.server);
+    let token = resolved.token;
+    let tls = resolved.tls;
+    match subcommand {
         FleetSubcommand::List { selector, json } => {
             run_fleet_list(&server, token, tls, selector, json).await
         }
@@ -1603,6 +1624,46 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
             mkdir,
             mode,
         } => run_fleet_push(&server, token, tls, local, remote, overwrite, mkdir, mode).await,
+        FleetSubcommand::Login { .. } | FleetSubcommand::Profiles | FleetSubcommand::Logout => {
+            unreachable!("handled before connection resolution")
+        }
+    }
+}
+
+#[cfg(feature = "worker")]
+fn run_worker_action(action: WorkerSubcommand) -> anyhow::Result<()> {
+    match action {
+        WorkerSubcommand::Install(args) => {
+            let report = mini_harness::worker_install::install(args)?;
+            println!("mini_harness worker install ({})", report.profile);
+            println!("  binary: {}", report.binary_path.display());
+            println!("  unit:   {}", report.unit_path.display());
+            println!("  token:  {}", report.token_path.display());
+            println!("  identity: {}", report.identity_path.display());
+            println!();
+            print!("{}", report.unit);
+            println!();
+            for step in mini_harness::worker_install::post_install_steps(&report) {
+                println!("next: {step}");
+            }
+            if !report.wrote {
+                println!("(dry run: nothing was written)");
+            }
+            Ok(())
+        }
+        WorkerSubcommand::Uninstall(args) => {
+            let report = mini_harness::worker_install::uninstall(args)?;
+            for path in &report.removed {
+                println!("removed {}", path.display());
+            }
+            for path in &report.missing {
+                println!("missing {}", path.display());
+            }
+            if !report.wrote {
+                println!("(dry run: nothing was removed)");
+            }
+            Ok(())
+        }
     }
 }
 

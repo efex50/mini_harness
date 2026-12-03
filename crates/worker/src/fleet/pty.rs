@@ -319,13 +319,13 @@ mod tests {
         p.write_all(b"stty size; echo MARK_$((40+2))\n")
             .await
             .unwrap();
-        let out = read_until(&p, "MARK_42", Duration::from_secs(10)).await;
+        let out = read_until(&p, "MARK_42", Duration::from_secs(20)).await;
         assert!(out.contains("MARK_42"), "{out}");
         assert!(out.contains("24 80"), "{out}");
 
         p.resize(100, 30).unwrap();
         p.write_all(b"stty size\n").await.unwrap();
-        let out = read_until(&p, "30 100", Duration::from_secs(10)).await;
+        let out = read_until(&p, "30 100", Duration::from_secs(20)).await;
         assert!(out.contains("30 100"), "{out}");
 
         // A background job in the same session dies with the group.

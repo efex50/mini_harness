@@ -8,6 +8,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::fleet::health::WorkerHealth;
+use crate::fleet::hints::with_hint;
 use crate::fleet::proto::{
     AdvisorPolicy, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TARGET_EXISTS, ERR_TIMEOUT, ERR_WORKER_BUSY,
@@ -250,7 +251,10 @@ pub async fn connect_ctl(
             .message
             .as_deref()
             .unwrap_or("connection rejected by server");
-        bail!("fleet controller handshake failed ({code}): {msg}");
+        bail!(
+            "{}",
+            with_hint(format!("fleet controller handshake failed ({code}): {msg}"))
+        );
     }
 
     let server_info = welcome.server.unwrap_or(Value::Null);

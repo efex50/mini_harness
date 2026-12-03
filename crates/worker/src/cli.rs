@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 
+use crate::fleet::identity::default_worker_identity_path;
 use crate::fleet::worker::{WorkerConfig, default_worker_id};
 use crate::permission::PermissionMode;
 use crate::tls::TlsClientOptions;
@@ -75,6 +76,24 @@ pub struct WorkerArgs {
     /// One-time or multi-use worker activation token (`mht_...`)
     #[arg(long = "activation-token", env = "MINI_HARNESS_ACTIVATION_TOKEN")]
     pub activation_token: Option<String>,
+
+    /// Read the activation token from a file and delete that file after the first successful
+    /// activation (used by `worker install` systemd units so the secret never lives in the unit).
+    #[arg(long = "activation-token-file", value_name = "PATH")]
+    pub activation_token_file: Option<PathBuf>,
+
+    /// Accept runtime settings from the admin panel (`worker/configure`); settings persist in
+    /// the managed config JSON file and survive restarts.
+    #[arg(long = "managed", default_value_t = false)]
+    pub managed: bool,
+
+    /// Local ceiling for panel-managed permission changes (default: the worker's --permission).
+    #[arg(long = "max-permission", value_enum)]
+    pub max_permission: Option<CliPermission>,
+
+    /// Managed settings JSON persisted by `worker/configure` (0600).
+    #[arg(long = "managed-config-file", value_name = "PATH")]
+    pub managed_config_file: Option<PathBuf>,
 
     /// Path to persisted Ed25519 worker identity file
     #[arg(
@@ -176,6 +195,78 @@ pub struct WorkerArgs {
     pub no_history: bool,
 }
 
+
+/// One-command worker installation (U4).
+#[derive(Args, Debug, Clone)]
+pub struct InstallArgs {
+    /// Fleet server address as host[:port]
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub server: String,
+
+    /// One-time activation token created in the admin panel (`mht_...`)
+    #[arg(long = "activation-token", value_name = "TOKEN")]
+    pub activation_token: String,
+
+    /// Full-profile worker (remote shell/upload/control, permission ceiling auto-all)
+    #[arg(long, default_value_t = false)]
+    pub full: bool,
+
+    /// Print the planned actions and the generated unit without writing anything
+    #[arg(long = "dry-run", default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Where to copy the worker binary
+    #[arg(long = "bin-dir", default_value = "/usr/local/bin")]
+    pub bin_dir: PathBuf,
+
+    /// Where to write the systemd unit
+    #[arg(long = "systemd-dir", default_value = "/etc/systemd/system")]
+    pub systemd_dir: PathBuf,
+
+    /// State directory (identity, activation token, managed config)
+    #[arg(long = "state-dir", default_value = "/var/lib/mini_harness")]
+    pub state_dir: PathBuf,
+
+    /// Connect to the fleet server with TLS
+    #[arg(long, default_value_t = false)]
+    pub tls: bool,
+
+    /// Custom CA certificate PEM
+    #[arg(long = "tls-ca", value_name = "PATH")]
+    pub tls_ca: Option<PathBuf>,
+
+    /// Skip TLS certificate verification (dev/testing only)
+    #[arg(long = "tls-insecure", default_value_t = false)]
+    pub tls_insecure: bool,
+}
+
+/// Remove an installed worker (U4).
+#[derive(Args, Debug, Clone)]
+pub struct UninstallArgs {
+    /// Print the planned removals without deleting anything
+    #[arg(long = "dry-run", default_value_t = false)]
+    pub dry_run: bool,
+
+    #[arg(long = "bin-dir", default_value = "/usr/local/bin")]
+    pub bin_dir: PathBuf,
+
+    #[arg(long = "systemd-dir", default_value = "/etc/systemd/system")]
+    pub systemd_dir: PathBuf,
+
+    #[arg(long = "state-dir", default_value = "/var/lib/mini_harness")]
+    pub state_dir: PathBuf,
+}
+
+/// `worker install` / `worker uninstall` subcommands (both the standalone worker binaries and
+/// the `mini_harness worker ...` facade accept these).
+#[derive(Subcommand, Debug, Clone)]
+pub enum WorkerSubcommand {
+    /// Install this binary as a systemd worker service and enroll it
+    Install(InstallArgs),
+    /// Stop and remove the worker service, binary and state files
+    Uninstall(UninstallArgs),
+}
+
 impl WorkerArgs {
     pub fn into_config(self) -> anyhow::Result<WorkerConfig> {
         let raw_server = self.server_pos.or(self.server_flag).ok_or_else(|| {
@@ -199,10 +290,33 @@ impl WorkerArgs {
                 .map(ToString::to_string)
                 .collect()
         });
+        let permission: PermissionMode = self.permission.into();
+        let max_permission = self.max_permission.map(Into::into).unwrap_or(permission);
+        let managed_config_file = self.managed_config_file.or_else(|| {
+            self.managed.then(|| {
+                let base = self
+                    .identity_file
+                    .clone()
+                    .unwrap_or_else(default_worker_identity_path);
+                base.parent()
+                    .map(|p| p.join("worker-managed.json"))
+                    .unwrap_or_else(|| PathBuf::from("worker-managed.json"))
+            })
+        });
+        let activation_token = match self.activation_token {
+            Some(t) => Some(t),
+            None => self
+                .activation_token_file
+                .as_deref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+        };
         Ok(WorkerConfig {
             server: normalize_server_addr(&raw_server),
             token: self.token,
-            activation_token: self.activation_token,
+            activation_token,
+            activation_token_file: self.activation_token_file,
             identity_file: self.identity_file,
             worker_name: self.name,
             rotate_key: self.rotate_key,
@@ -211,7 +325,10 @@ impl WorkerArgs {
             id: self.id.unwrap_or_else(default_worker_id),
             tags: self.tag,
             cwd: self.cwd,
-            permission: self.permission.into(),
+            permission,
+            managed: self.managed,
+            max_permission,
+            managed_config_file,
             allow_outside_workspace: self.allow_outside_workspace,
             allow_tools,
             allow_prompt: !self.no_prompt,
