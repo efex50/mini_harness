@@ -1,5 +1,6 @@
 //! Extracts the embedded Neovim runtime and launches an isolated `nvim`.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -202,14 +203,582 @@ fn restore_separator(
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DebugCinemaTarget {
+    Default,
+    Explicit(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUiArgs {
+    debug_cinema: Option<DebugCinemaTarget>,
+    bridge_args: Vec<String>,
+    nvim_args: Vec<String>,
+}
+
+/// Splits `ui` arguments at `--`, extracting `--debug-cinema` / `--debug-cinema=<path>`
+/// before `--` so `nvim-bridge` does not reject an unknown flag.
+fn parse_ui_args(args: &[String]) -> anyhow::Result<ParsedUiArgs> {
+    let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let raw_bridge_args = &args[..split];
+    let nvim_args = args.get(split + 1..).unwrap_or_default().to_vec();
+
+    let mut debug_cinema = None;
+    let mut bridge_args = Vec::with_capacity(raw_bridge_args.len());
+    for arg in raw_bridge_args {
+        if arg == "--debug-cinema" {
+            debug_cinema = Some(DebugCinemaTarget::Default);
+        } else if let Some(path) = arg.strip_prefix("--debug-cinema=") {
+            if path.is_empty() {
+                bail!("--debug-cinema= requires a non-empty path");
+            }
+            debug_cinema = Some(DebugCinemaTarget::Explicit(PathBuf::from(path)));
+        } else {
+            bridge_args.push(arg.clone());
+        }
+    }
+
+    Ok(ParsedUiArgs {
+        debug_cinema,
+        bridge_args,
+        nvim_args,
+    })
+}
+
+#[cfg(unix)]
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(any(unix, test))]
+fn default_cinema_path_from(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    unix_secs: u64,
+) -> anyhow::Result<PathBuf> {
+    let filename = format!("debug-cinema-{unix_secs}.cast");
+    if let Some(dir) = xdg_state_home.map(PathBuf::from)
+        && dir.is_absolute()
+    {
+        return Ok(dir.join("mini_harness").join(filename));
+    }
+    let home = home
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .context("neither XDG_STATE_HOME nor HOME is set; set one or pass --debug-cinema=<path>")?;
+    Ok(home.join(".mini_harness").join("logs").join(filename))
+}
+
+#[cfg(unix)]
+fn resolve_cinema_path(target: &DebugCinemaTarget) -> anyhow::Result<PathBuf> {
+    match target {
+        DebugCinemaTarget::Default => {
+            let path = default_cinema_path_from(
+                std::env::var_os("XDG_STATE_HOME").as_deref(),
+                std::env::var_os("HOME").as_deref(),
+                unix_secs_now(),
+            )?;
+            if let Some(parent) = path.parent() {
+                if parent.file_name().is_some_and(|n| n == "logs") {
+                    if let Some(mh_dir) = parent.parent() {
+                        private_dir(mh_dir)?;
+                    }
+                    private_dir(parent)?;
+                } else {
+                    if let Some(xdg_base) = parent.parent() {
+                        fs::create_dir_all(xdg_base).with_context(|| {
+                            format!("cannot create {}", xdg_base.display())
+                        })?;
+                    }
+                    private_dir(parent)?;
+                }
+            }
+            Ok(path)
+        }
+        DebugCinemaTarget::Explicit(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.create(parent).with_context(|| {
+                    format!("cannot create parent directory {}", parent.display())
+                })?;
+            }
+            Ok(path.clone())
+        }
+    }
+}
+
+#[cfg(unix)]
+mod cinema {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{BufWriter, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::time::Instant;
+
+    use anyhow::Context;
+    use harness_core::cast::{
+        CastEventKind, CastHeader, CastWriter, DEFAULT_MAX_CAST_BYTES, Utf8ChunkDecoder,
+        round_elapsed,
+    };
+
+    static WINCH_NOTIFY_FD: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn handle_sigwinch(_sig: libc::c_int) {
+        let fd = WINCH_NOTIFY_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte = [1u8; 1];
+            // SAFETY: write(2) is async-signal-safe and fd is non-blocking.
+            unsafe {
+                libc::write(fd, byte.as_ptr().cast(), 1);
+            }
+        }
+    }
+
+    fn cvt(rc: libc::c_int) -> std::io::Result<libc::c_int> {
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc)
+        }
+    }
+
+    fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
+        // SAFETY: fd is an open descriptor.
+        let flags = cvt(unsafe { libc::fcntl(fd, libc::F_GETFD) })?;
+        cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) })?;
+        Ok(())
+    }
+
+    fn set_nonblock(fd: RawFd) -> std::io::Result<()> {
+        // SAFETY: fd is an open descriptor.
+        let flags = cvt(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+        cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+        Ok(())
+    }
+
+    fn write_all_fd(fd: RawFd, data: &[u8]) -> std::io::Result<()> {
+        let mut written = 0;
+        while written < data.len() {
+            // SAFETY: data slice is valid and fd is open.
+            let n = unsafe {
+                libc::write(fd, data[written..].as_ptr().cast(), data.len() - written)
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write returned zero bytes",
+                ));
+            }
+            written += n as usize;
+        }
+        Ok(())
+    }
+
+    fn query_terminal_size() -> libc::winsize {
+        for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
+            // SAFETY: zeroed winsize is overwritten by TIOCGWINSZ on success.
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            #[allow(clippy::useless_conversion)]
+            let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ.into(), &mut ws) };
+            if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+                return ws;
+            }
+        }
+        libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }
+    }
+
+    struct RawModeGuard {
+        fd: RawFd,
+        orig: Option<libc::termios>,
+    }
+
+    impl RawModeGuard {
+        fn enter(fd: RawFd) -> Self {
+            // SAFETY: zeroed termios is overwritten by tcgetattr on success.
+            let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+                return Self { fd, orig: None };
+            }
+            let mut raw = orig;
+            // SAFETY: raw is a valid termios struct.
+            unsafe {
+                libc::cfmakeraw(&mut raw);
+                if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
+                    return Self { fd, orig: None };
+                }
+            }
+            Self {
+                fd,
+                orig: Some(orig),
+            }
+        }
+
+        fn restore(&mut self) {
+            if let Some(orig) = self.orig.take() {
+                // SAFETY: orig was obtained from tcgetattr on fd.
+                unsafe {
+                    libc::tcsetattr(self.fd, libc::TCSANOW, &orig);
+                }
+            }
+        }
+    }
+
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
+    struct SigwinchGuard {
+        read_fd: Option<OwnedFd>,
+        _write_fd: Option<OwnedFd>,
+        old_action: Option<libc::sigaction>,
+    }
+
+    impl SigwinchGuard {
+        fn empty() -> Self {
+            Self {
+                read_fd: None,
+                _write_fd: None,
+                old_action: None,
+            }
+        }
+
+        fn install() -> Self {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: fds points to a 2-element array.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Self::empty();
+            }
+            // SAFETY: pipe succeeded so both descriptors are owned by us.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+                if set_cloexec(fd).is_err() || set_nonblock(fd).is_err() {
+                    return Self::empty();
+                }
+            }
+            if WINCH_NOTIFY_FD
+                .compare_exchange(-1, write_fd.as_raw_fd(), Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Self::empty();
+            }
+            // SAFETY: zeroed sigaction is initialized before calling sigaction(2).
+            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            sa.sa_sigaction = handle_sigwinch as *const () as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            // SAFETY: sa.sa_mask is a valid sigset_t.
+            unsafe { libc::sigemptyset(&mut sa.sa_mask) };
+            let mut old_action: libc::sigaction = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(libc::SIGWINCH, &sa, &mut old_action) } != 0 {
+                WINCH_NOTIFY_FD.store(-1, Ordering::SeqCst);
+                return Self::empty();
+            }
+            Self {
+                read_fd: Some(read_fd),
+                _write_fd: Some(write_fd),
+                old_action: Some(old_action),
+            }
+        }
+
+        fn read_fd(&self) -> Option<RawFd> {
+            self.read_fd.as_ref().map(AsRawFd::as_raw_fd)
+        }
+    }
+
+    impl Drop for SigwinchGuard {
+        fn drop(&mut self) {
+            WINCH_NOTIFY_FD.store(-1, Ordering::SeqCst);
+            if let Some(old) = self.old_action.take() {
+                // SAFETY: old was populated by sigaction(2).
+                unsafe {
+                    libc::sigaction(libc::SIGWINCH, &old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    /// Runs `cmd` inside a fresh PTY, relaying terminal I/O and recording an asciinema v2 `.cast`.
+    pub(super) fn record_pty_command(
+        mut cmd: Command,
+        cast_path: &Path,
+        forward_stdin: bool,
+        mut stdout_sink: impl Write,
+    ) -> anyhow::Result<ExitStatus> {
+        let initial_ws = query_terminal_size();
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        // SAFETY: out-pointers and initial_ws are valid; name/termios may be null.
+        cvt(unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &initial_ws,
+            )
+        })
+        .context("openpty failed")?;
+        // SAFETY: openpty succeeded, so both descriptors are owned by us.
+        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        set_cloexec(master.as_raw_fd()).context("failed to set PTY master CLOEXEC")?;
+        set_cloexec(slave.as_raw_fd()).context("failed to set PTY slave CLOEXEC")?;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true).mode(0o600);
+        let file = opts.open(cast_path).with_context(|| {
+            format!("failed to create debug cinema file {}", cast_path.display())
+        })?;
+        fs::set_permissions(cast_path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!("failed to set permissions on {}", cast_path.display())
+        })?;
+
+        let mut header = CastHeader::new(initial_ws.ws_col.max(1), initial_ws.ws_row.max(1));
+        header.timestamp = Some(super::unix_secs_now());
+        if let Ok(term) = std::env::var("TERM")
+            && !term.is_empty()
+        {
+            header.env = Some(BTreeMap::from([("TERM".into(), term)]));
+        }
+        let mut writer =
+            CastWriter::new(BufWriter::new(file), &header, DEFAULT_MAX_CAST_BYTES)
+                .context("failed to write asciicast header")?;
+
+        let slave_in = slave
+            .try_clone()
+            .context("failed to duplicate PTY slave for stdin")?;
+        let slave_out = slave
+            .try_clone()
+            .context("failed to duplicate PTY slave for stdout")?;
+        cmd.stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave));
+        // SAFETY: only async-signal-safe syscalls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[allow(clippy::useless_conversion)]
+                if libc::ioctl(0, libc::TIOCSCTTY.into(), 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd
+            .spawn()
+            .context("failed to spawn child process on PTY")?;
+        // Drop parent copies of the slave fd so master sees EOF/POLLHUP when the child exits.
+        drop(cmd);
+
+        let mut raw_guard = forward_stdin.then(|| RawModeGuard::enter(libc::STDIN_FILENO));
+        let sigwinch = if forward_stdin {
+            SigwinchGuard::install()
+        } else {
+            SigwinchGuard::empty()
+        };
+
+        let start = Instant::now();
+        let mut output_decoder = Utf8ChunkDecoder::new();
+        let mut input_decoder = Utf8ChunkDecoder::new();
+        let mut last_size = (initial_ws.ws_col, initial_ws.ws_row);
+        let mut stdin_open = forward_stdin;
+        let mut buf = [0u8; 8192];
+
+        loop {
+            let mut fds = Vec::with_capacity(3);
+            let master_idx = 0;
+            fds.push(libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let stdin_idx = if stdin_open {
+                let idx = fds.len();
+                fds.push(libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                Some(idx)
+            } else {
+                None
+            };
+            let winch_idx = sigwinch.read_fd().map(|fd| {
+                let idx = fds.len();
+                fds.push(libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                idx
+            });
+
+            // SAFETY: fds points to a valid slice of pollfd structs.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("poll failed in debug cinema PTY loop");
+            }
+
+            if let Some(idx) = winch_idx
+                && fds[idx].revents & libc::POLLIN != 0
+            {
+                let mut drain = [0u8; 64];
+                // SAFETY: drain buffer is valid and winch pipe fd is open and non-blocking.
+                while unsafe { libc::read(fds[idx].fd, drain.as_mut_ptr().cast(), drain.len()) }
+                    > 0
+                {}
+                let ws = query_terminal_size();
+                #[allow(clippy::useless_conversion)]
+                // SAFETY: master is an open PTY master fd and ws is a valid winsize.
+                let _ = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ.into(), &ws) };
+                if (ws.ws_col, ws.ws_row) != last_size && ws.ws_col > 0 && ws.ws_row > 0 {
+                    last_size = (ws.ws_col, ws.ws_row);
+                    writer.write_event(
+                        round_elapsed(start.elapsed()),
+                        CastEventKind::Resize,
+                        &format!("{}x{}", ws.ws_col, ws.ws_row),
+                    );
+                    writer.flush();
+                }
+            }
+
+            if let Some(idx) = stdin_idx {
+                let revents = fds[idx].revents;
+                if revents & libc::POLLIN != 0 {
+                    // SAFETY: buf is valid and STDIN_FILENO is open.
+                    let n = unsafe {
+                        libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len())
+                    };
+                    if n > 0 {
+                        let chunk = &buf[..n as usize];
+                        if write_all_fd(master.as_raw_fd(), chunk).is_err() {
+                            stdin_open = false;
+                        } else {
+                            let text = input_decoder.push(chunk);
+                            if !text.is_empty() {
+                                writer.write_event(
+                                    round_elapsed(start.elapsed()),
+                                    CastEventKind::Input,
+                                    &text,
+                                );
+                                writer.flush();
+                            }
+                        }
+                    } else if n == 0 {
+                        stdin_open = false;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::Interrupted {
+                            stdin_open = false;
+                        }
+                    }
+                } else if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    stdin_open = false;
+                }
+            }
+
+            let master_revents = fds[master_idx].revents;
+            if master_revents & libc::POLLIN != 0 {
+                // SAFETY: buf is valid and master is an open PTY descriptor.
+                let n = unsafe {
+                    libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
+                if n > 0 {
+                    let chunk = &buf[..n as usize];
+                    let _ = stdout_sink.write_all(chunk);
+                    let _ = stdout_sink.flush();
+                    let text = output_decoder.push(chunk);
+                    if !text.is_empty() {
+                        writer.write_event(
+                            round_elapsed(start.elapsed()),
+                            CastEventKind::Output,
+                            &text,
+                        );
+                        writer.flush();
+                    }
+                } else if n == 0 {
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.raw_os_error() == Some(libc::EIO) {
+                        break;
+                    }
+                    return Err(err).context("PTY master read failed");
+                }
+            } else if master_revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                break;
+            }
+        }
+
+        let in_tail = input_decoder.finish();
+        if !in_tail.is_empty() {
+            writer.write_event(
+                round_elapsed(start.elapsed()),
+                CastEventKind::Input,
+                &in_tail,
+            );
+        }
+        let out_tail = output_decoder.finish();
+        if !out_tail.is_empty() {
+            writer.write_event(
+                round_elapsed(start.elapsed()),
+                CastEventKind::Output,
+                &out_tail,
+            );
+        }
+        writer.flush();
+
+        drop(sigwinch);
+        if let Some(guard) = raw_guard.as_mut() {
+            guard.restore();
+        }
+        drop(raw_guard);
+
+        child.wait().context("failed to wait for child process")
+    }
+}
+
 /// Entry point of the `ui` subcommand: `ui [bridge options] [-- nvim args]`.
 pub fn run_ui(args: &[String]) -> anyhow::Result<()> {
     let args = restore_separator(args, std::env::args_os());
-    let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let bridge_args = &args[..split];
-    let nvim_args = args.get(split + 1..).unwrap_or_default();
+    let parsed_ui = parse_ui_args(&args)?;
     // Report bad options here rather than inside the editor.
-    let parsed = BridgeArgs::parse_args(bridge_args).unwrap_or_else(|e| e.exit());
+    let parsed = BridgeArgs::parse_args(&parsed_ui.bridge_args).unwrap_or_else(|e| e.exit());
     if parsed.shell.is_some() {
         bail!("--shell belongs to `nvim-bridge`, not `ui`");
     }
@@ -217,9 +786,30 @@ pub fn run_ui(args: &[String]) -> anyhow::Result<()> {
 
     let runtime = extract_runtime(&default_cache_base()?)?;
     let exe = std::env::current_exe().context("failed to resolve current executable")?;
-    let status = nvim_command(&runtime, &exe, bridge_args, nvim_args)?
-        .status()
-        .context("failed to start `nvim`; install Neovim 0.11+ and make sure it is on PATH")?;
+    let mut cmd = nvim_command(&runtime, &exe, &parsed_ui.bridge_args, &parsed_ui.nvim_args)?;
+
+    let status = match parsed_ui.debug_cinema {
+        None => cmd
+            .status()
+            .context("failed to start `nvim`; install Neovim 0.11+ and make sure it is on PATH")?,
+        Some(target) => {
+            #[cfg(not(unix))]
+            {
+                let _ = (target, &mut cmd);
+                bail!("--debug-cinema requires Unix PTY support");
+            }
+            #[cfg(unix)]
+            {
+                let cast_path = resolve_cinema_path(&target)?;
+                let status = cinema::record_pty_command(cmd, &cast_path, true, std::io::stdout())
+                    .context(
+                        "failed to start `nvim` with --debug-cinema; install Neovim 0.11+ and make sure it is on PATH",
+                    )?;
+                eprintln!("mini_harness: debug cinema saved to {}", cast_path.display());
+                status
+            }
+        }
+    };
     if !status.success() {
         bail!("nvim exited with {status}");
     }
@@ -360,5 +950,119 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).contains("MH-OK"),
             "stderr: {stderr}"
         );
+    }
+
+    #[test]
+    fn parses_and_strips_debug_cinema_flags() {
+        let bare = parse_ui_args(&[
+            "--backend".into(),
+            "codex".into(),
+            "--debug-cinema".into(),
+            "--model".into(),
+            "gpt-5".into(),
+            "--".into(),
+            "--headless".into(),
+            "-c".into(),
+            "qa!".into(),
+        ])
+        .unwrap();
+        assert_eq!(bare.debug_cinema, Some(DebugCinemaTarget::Default));
+        assert_eq!(
+            bare.bridge_args,
+            ["--backend", "codex", "--model", "gpt-5"]
+        );
+        assert_eq!(bare.nvim_args, ["--headless", "-c", "qa!"]);
+
+        let explicit = parse_ui_args(&[
+            "--debug-cinema=/tmp/foo.cast".into(),
+            "--backend".into(),
+            "claude".into(),
+            "--model".into(),
+            "sonnet".into(),
+            "--".into(),
+            "-u".into(),
+            "NONE".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            explicit.debug_cinema,
+            Some(DebugCinemaTarget::Explicit(PathBuf::from("/tmp/foo.cast")))
+        );
+        assert_eq!(
+            explicit.bridge_args,
+            ["--backend", "claude", "--model", "sonnet"]
+        );
+        assert_eq!(explicit.nvim_args, ["-u", "NONE"]);
+
+        // Flags after `--` belong to nvim and must not be stripped.
+        let after_sep = parse_ui_args(&[
+            "--backend".into(),
+            "codex".into(),
+            "--".into(),
+            "--debug-cinema".into(),
+        ])
+        .unwrap();
+        assert_eq!(after_sep.debug_cinema, None);
+        assert_eq!(after_sep.bridge_args, ["--backend", "codex"]);
+        assert_eq!(after_sep.nvim_args, ["--debug-cinema"]);
+
+        assert!(parse_ui_args(&["--debug-cinema=".into()]).is_err());
+    }
+
+    #[test]
+    fn default_cinema_path_prefers_xdg_state_home_else_home_logs() {
+        assert_eq!(
+            default_cinema_path_from(
+                Some(OsStr::new("/tmp/xdg-state")),
+                Some(OsStr::new("/home/user")),
+                1_700_000_000,
+            )
+            .unwrap(),
+            PathBuf::from("/tmp/xdg-state/mini_harness/debug-cinema-1700000000.cast")
+        );
+        assert_eq!(
+            default_cinema_path_from(None, Some(OsStr::new("/home/user")), 1_700_000_000)
+                .unwrap(),
+            PathBuf::from("/home/user/.mini_harness/logs/debug-cinema-1700000000.cast")
+        );
+        assert_eq!(
+            default_cinema_path_from(
+                Some(OsStr::new("relative/state")),
+                Some(OsStr::new("/home/user")),
+                42,
+            )
+            .unwrap(),
+            PathBuf::from("/home/user/.mini_harness/logs/debug-cinema-42.cast")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_recorder_writes_valid_v2_cast_with_0600_perms() {
+        use std::os::unix::fs::PermissionsExt;
+        use harness_core::cast::{CastEventKind, CastLimits, CastReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cast_path = dir.path().join("debug.cast");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("printf hi_cinema");
+
+        let status = cinema::record_pty_command(cmd, &cast_path, false, std::io::sink()).unwrap();
+        assert!(status.success(), "exit status: {status}");
+
+        let mode = fs::metadata(&cast_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let data = fs::read(&cast_path).unwrap();
+        let mut reader = CastReader::new(data.as_slice(), CastLimits::default()).unwrap();
+        assert_eq!(reader.header().version, 2);
+
+        let output: String = reader
+            .by_ref()
+            .map(Result::unwrap)
+            .filter(|e| e.kind == CastEventKind::Output)
+            .map(|e| e.data)
+            .collect();
+        assert!(output.contains("hi_cinema"), "output was: {output:?}");
     }
 }

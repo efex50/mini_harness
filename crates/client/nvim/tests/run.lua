@@ -205,25 +205,67 @@ test('chat: read-only from creation and after every write', function()
   chat.close(tab)
 end)
 
-test('logger: timestamped lines, private modes, rotation, fast events', function()
-  local previous = vim.env.XDG_STATE_HOME
+test('logger: structured JSONL, session_start, ctx, private modes, rotation, fast events', function()
+  local previous_state = vim.env.XDG_STATE_HOME
+  local previous_override = vim.env.MINI_HARNESS_NVIM_LOG
+  vim.env.MINI_HARNESS_NVIM_LOG = nil
   local dir = vim.fn.tempname()
   vim.env.XDG_STATE_HOME = dir
   local path = logger.path()
-  eq(path, dir .. '/mini_harness/nvim-ui.log')
+  eq(path, dir .. '/mini_harness/nvim-ui.jsonl')
 
+  logger.session_start({ custom = 'v1' })
   logger.info('test', 'one')
   logger.warn('test', 'two\nsecond line')
   logger.error('test', 'three')
   logger.debug('test', 'four')
   local lines = vim.fn.readfile(path)
   eq(#lines, 5)
-  local stamp = '^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ '
-  ok(lines[1]:match(stamp .. '%[INFO%] %[test%] one$'), lines[1])
-  ok(lines[2]:match(stamp .. '%[WARN%] %[test%] two$'), lines[2])
-  eq(lines[3], '    second line')
-  ok(lines[4]:match(stamp .. '%[ERROR%] %[test%] three$'), lines[4])
-  ok(lines[5]:match(stamp .. '%[DEBUG%] %[test%] four$'), lines[5])
+
+  local stamp = '^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$'
+  local records = {}
+  for i, line in ipairs(lines) do
+    local ok_dec, rec = pcall(vim.json.decode, line)
+    ok(ok_dec and type(rec) == 'table', 'line ' .. i .. ' is not valid JSON: ' .. line)
+    ok(tostring(rec.ts):match(stamp), 'bad timestamp on line ' .. i)
+    records[i] = rec
+  end
+
+  eq(records[1].level, 'INFO')
+  eq(records[1].mod, 'init')
+  eq(records[1].event, 'session_start')
+  ok(type(records[1].nvim_version) == 'string' and records[1].nvim_version ~= '')
+  ok(type(records[1].columns) == 'number')
+  ok(type(records[1].lines) == 'number')
+  ok(type(records[1].cwd) == 'string' and records[1].cwd ~= '')
+  ok(type(records[1].pid) == 'number')
+  eq(records[1].custom, 'v1')
+
+  eq(records[2].level, 'INFO')
+  eq(records[2].mod, 'test')
+  eq(records[2].msg, 'one')
+
+  eq(records[3].level, 'WARN')
+  eq(records[3].mod, 'test')
+  eq(records[3].msg, 'two\nsecond line')
+  ok(type(records[3].ctx) == 'table', 'WARN record missing ctx')
+  ok(type(records[3].ctx.mode) == 'string')
+  ok(type(records[3].ctx.tab) == 'number')
+  ok(type(records[3].ctx.win) == 'number')
+  ok(type(records[3].ctx.buf) == 'number')
+  ok(type(records[3].ctx.ft) == 'string')
+  ok(type(records[3].ctx.modifiable) == 'boolean')
+  ok(type(records[3].ctx.cursor) == 'table' and #records[3].ctx.cursor == 2)
+
+  eq(records[4].level, 'ERROR')
+  eq(records[4].mod, 'test')
+  eq(records[4].msg, 'three')
+  ok(type(records[4].ctx) == 'table', 'ERROR record missing ctx')
+
+  eq(records[5].level, 'DEBUG')
+  eq(records[5].mod, 'test')
+  eq(records[5].msg, 'four')
+
   eq(vim.uv.fs_stat(path).mode % 512, 384)
   eq(vim.uv.fs_stat(dir .. '/mini_harness').mode % 512, 448)
 
@@ -232,6 +274,7 @@ test('logger: timestamped lines, private modes, rotation, fast events', function
   timer:start(0, 0, function()
     in_fast = vim.in_fast_event()
     logger.info('test', 'from a timer')
+    logger.error('test', 'error from timer')
     timer:close()
     done = true
   end)
@@ -239,12 +282,16 @@ test('logger: timestamped lines, private modes, rotation, fast events', function
     return done
   end))
   eq(in_fast, true)
-  ok(find(table.concat(vim.fn.readfile(path), '\n'), 'from a timer'))
+  local timer_lines = vim.fn.readfile(path)
+  local last_rec = vim.json.decode(timer_lines[#timer_lines])
+  eq(last_rec.msg, 'error from timer')
 
   vim.fn.writefile({ string.rep('x', 2 * 1024 * 1024) }, path)
   logger.info('test', 'after rotation')
   ok(vim.uv.fs_stat(path .. '.1'), 'no rotated file')
-  eq(#vim.fn.readfile(path), 1)
+  local rotated_lines = vim.fn.readfile(path)
+  eq(#rotated_lines, 1)
+  eq(vim.json.decode(rotated_lines[1]).msg, 'after rotation')
 
   eq(logger.wrap('test', function(a, b)
     return a + b
@@ -253,15 +300,27 @@ test('logger: timestamped lines, private modes, rotation, fast events', function
     error('kaboom')
   end))
   ok(crashed, 'wrap must swallow errors')
-  local text = table.concat(vim.fn.readfile(path), '\n')
-  ok(find(text, '[ERROR] [boom]'), text)
-  ok(find(text, 'kaboom'), text)
-  ok(find(text, 'stack traceback'), text)
+  local after_wrap = vim.fn.readfile(path)
+  local wrap_rec = vim.json.decode(after_wrap[#after_wrap])
+  eq(wrap_rec.level, 'ERROR')
+  eq(wrap_rec.mod, 'boom')
+  ok(find(wrap_rec.msg, 'kaboom'), wrap_rec.msg)
+  ok(type(wrap_rec.traceback) == 'string' and find(wrap_rec.traceback, 'stack traceback'))
+  ok(type(wrap_rec.ctx) == 'table' and type(wrap_rec.ctx.buf) == 'number')
+
+  -- MINI_HARNESS_NVIM_LOG overrides the default path.
+  local custom_log = dir .. '/custom/override.jsonl'
+  vim.env.MINI_HARNESS_NVIM_LOG = custom_log
+  eq(logger.path(), custom_log)
+  logger.info('override', 'written to override')
+  eq(vim.json.decode(vim.fn.readfile(custom_log)[1]).msg, 'written to override')
+  vim.env.MINI_HARNESS_NVIM_LOG = nil
 
   -- An unusable location must not raise.
   vim.env.XDG_STATE_HOME = path
   ok(pcall(logger.info, 'test', 'nowhere'))
-  vim.env.XDG_STATE_HOME = previous
+  vim.env.XDG_STATE_HOME = previous_state
+  vim.env.MINI_HARNESS_NVIM_LOG = previous_override
   vim.wait(20)
 end)
 
@@ -869,13 +928,90 @@ test('init: panel commands toggle, q returns to the prompt (32-column split)', f
   ok(passed, err)
 end)
 
+test('init: MhDebug and <Space>5 show live mh_log buffer and trigger log/subscribe', function()
+  local mh, tab, _, pwin = layout()
+  local subscribed = {}
+  local old_running = mh.rpc.is_running
+  local old_subscribe = mh.rpc.log_subscribe
+  mh.rpc.is_running = function()
+    return true
+  end
+  mh.rpc.log_subscribe = function(tid, params, cb)
+    subscribed[#subscribed + 1] = { tab = tid, params = params }
+    if cb then
+      cb(nil, { ok = true })
+    end
+  end
+
+  vim.cmd('MhDebug')
+  local ok_test, err = pcall(function()
+    ok(mh.sidebar.visible(tab), 'debug panel did not open')
+    eq(mh.sidebar.current_panel(tab), 'debug')
+    local log_buf = mh.debug.get(tab)
+    eq(vim.api.nvim_get_current_buf(), log_buf, ':MhDebug must display mh_log buffer')
+    eq(vim.bo[log_buf].filetype, 'mh_log')
+    eq(#subscribed, 1, 'opening debug panel must trigger log/subscribe when unsubscribed')
+
+    local mapped = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_keymap(log_buf, 'n')) do
+      mapped[m.lhs] = true
+    end
+    for _, lhs in ipairs({ '1', '2', '3', '4', '5', 'T', '/', 'F', 'C', 'E', 'q' }) do
+      ok(mapped[lhs], 'mh_log missing keymap ' .. lhs)
+    end
+
+    mh.handlers['log/append']({
+      tab = mh.tab_id(tab),
+      records = {
+        { seq = 101, level = 'warn', target = 'client::test', message = 'warn line' },
+        { seq = 102, level = 'error', target = 'client::test', message = 'error line' },
+      },
+    })
+    local text = buffer_text(log_buf)
+    ok(find(text, 'warn line'), text)
+    ok(find(text, 'error line'), text)
+    local ns = vim.api.nvim_get_namespaces().mh_log
+    ok(ns and #vim.api.nvim_buf_get_extmarks(log_buf, ns, 0, -1, {}) > 0, 'missing mh_log highlights')
+
+    -- Pressing 5 filters to error only; 1 restores both.
+    press('5')
+    ok(not find(buffer_text(log_buf), 'warn line'))
+    ok(find(buffer_text(log_buf), 'error line'))
+    press('1')
+    ok(find(buffer_text(log_buf), 'warn line'))
+    mh.debug.clear(mh.debug.state(tab))
+
+    press('q')
+    ok(not mh.sidebar.visible(tab), 'q in debug panel did not close sidebar')
+    eq(vim.api.nvim_get_current_win(), pwin)
+
+    -- <Space>5 opens the same mh_log buffer and toggles off cleanly.
+    press('<Space>5')
+    eq(vim.api.nvim_get_current_buf(), log_buf)
+    eq(#subscribed, 1, 'already subscribed must not re-subscribe')
+    press('<Space>5')
+    ok(not mh.sidebar.visible(tab))
+    eq(vim.api.nvim_get_current_win(), pwin)
+  end)
+
+  mh.rpc.is_running = old_running
+  mh.rpc.log_subscribe = old_subscribe
+  if mh.sidebar.visible(tab) then
+    mh.sidebar.close(tab)
+  end
+  ok(ok_test, err)
+end)
+
 test('init: UI log view is read-only and command errors are logged', function()
   local mh = _G.mini_harness
   ok(find(mh.logger.path(), state_home), 'tests must not use the real log')
   vim.cmd('MhUiLog')
   local buf = vim.api.nvim_get_current_buf()
   eq(vim.bo[buf].modifiable, false)
-  ok(find(buffer_text(buf), '[INFO] [init] startup'))
+  local ui_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local first = vim.json.decode(ui_lines[1])
+  eq(first.event, 'session_start')
+  eq(first.mod, 'init')
   vim.cmd('MhClose')
   ok(not vim.api.nvim_buf_is_valid(buf))
 
@@ -886,9 +1022,13 @@ test('init: UI log view is read-only and command errors are logged', function()
   local ran = pcall(vim.cmd, 'MhServers')
   mh.sidebar.open = open
   ok(ran, 'command error reached the UI')
-  local text = table.concat(vim.fn.readfile(mh.logger.path()), '\n')
-  ok(find(text, '[ERROR] [command :MhServers]'), text)
-  ok(find(text, 'panel exploded'), text)
+  local file_lines = vim.fn.readfile(mh.logger.path())
+  local last = vim.json.decode(file_lines[#file_lines])
+  eq(last.level, 'ERROR')
+  eq(last.mod, 'command :MhServers')
+  ok(find(last.msg, 'panel exploded'), last.msg)
+  ok(type(last.traceback) == 'string' and find(last.traceback, 'stack traceback'))
+  ok(type(last.ctx) == 'table')
   vim.wait(20)
 end)
 

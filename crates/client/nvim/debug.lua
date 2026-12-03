@@ -7,7 +7,7 @@ local M = {}
 
 local ns = vim.api.nvim_create_namespace('mh_log')
 local states = {}
-local config = { workspace_root = nil, on_resync = nil, request = nil }
+local config = { workspace_root = nil, on_resync = nil, request = nil, on_close = nil }
 local MAX_LINES = 20000
 local MAX_FILE = 50 * 1024 * 1024
 local LEVELS = { trace = 1, debug = 2, info = 3, warn = 4, error = 5 }
@@ -310,11 +310,20 @@ function M.toggle_follow(st)
   return st.follow
 end
 
+local function set_win_winbar(win, text)
+  pcall(function()
+    local base = vim.w[win].mh_sidebar_winbar
+    if base and base ~= '' then
+      vim.wo[win].winbar = (text ~= '' and (base .. ' ' .. text)) or base
+    else
+      vim.wo[win].winbar = text
+    end
+  end)
+end
+
 local function set_winbar(st, text)
   for _, win in ipairs(vim.fn.win_findbuf(st.buf)) do
-    pcall(function()
-      vim.wo[win].winbar = text
-    end)
+    set_win_winbar(win, text)
   end
 end
 
@@ -334,9 +343,7 @@ function M.follow_new(st, appended)
       pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
     else
       st.pending = st.pending + appended
-      pcall(function()
-        vim.wo[win].winbar = ('▼ %d new'):format(st.pending)
-      end)
+      set_win_winbar(win, ('▼ %d new'):format(st.pending))
     end
   end
 end
@@ -350,9 +357,7 @@ function M.clear_badge(st)
     local ok, cur = pcall(vim.api.nvim_win_get_cursor, win)
     if ok and cur[1] >= last then
       st.pending = 0
-      pcall(function()
-        vim.wo[win].winbar = ''
-      end)
+      set_win_winbar(win, '')
     end
   end
 end
@@ -568,6 +573,12 @@ function M.export_prompt(st)
 end
 
 function M.close(st)
+  if config.on_close then
+    local ok, handled = pcall(config.on_close, st.tab, st)
+    if ok and handled then
+      return
+    end
+  end
   for _, win in ipairs(vim.fn.win_findbuf(st.buf)) do
     if #vim.api.nvim_tabpage_list_wins(0) > 1 then
       pcall(vim.api.nvim_win_close, win, false)
@@ -582,6 +593,7 @@ function M.setup(opts)
   config.workspace_root = opts.workspace_root or config.workspace_root
   config.on_resync = opts.on_resync or config.on_resync
   config.request = opts.request or config.request
+  config.on_close = opts.on_close or config.on_close
   for _, st in pairs(states) do
     st.workspace_root = config.workspace_root
   end

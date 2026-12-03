@@ -585,6 +585,25 @@ function on_panel_update(params)
   end
 end
 
+local log_subscribed = false
+
+local function ensure_log_subscribed(tab)
+  if not rpc.is_running() then
+    log_subscribed = false
+    return
+  end
+  if log_subscribed then
+    return
+  end
+  log_subscribed = true
+  rpc.log_subscribe(tab_id(tab), { min_level = 'info' }, function(err)
+    if err then
+      log_subscribed = false
+      logger.warn('init', 'log/subscribe failed: ' .. tostring(err.message or err.code or err))
+    end
+  end)
+end
+
 local function on_log_snapshot(params)
   params = params or {}
   debug.on_snapshot(params, resolve_tab(params.tab))
@@ -715,6 +734,26 @@ debug.setup({
   end,
   on_resync = function(tab)
     rpc.log_resync(tab_id(tab))
+  end,
+  on_close = function(tab)
+    if sidebar.visible(tab) and sidebar.current_panel(tab) == 'debug' then
+      sidebar.close(tab)
+      focus_prompt_window()
+      return true
+    end
+  end,
+})
+
+sidebar.set_panel('debug', {
+  get_buf = function(tab)
+    return debug.get(tab)
+  end,
+  on_open = function(tab)
+    ensure_log_subscribed(tab)
+    local st = debug.state(tab)
+    if st and st.follow then
+      debug.follow_bottom(st)
+    end
   end,
 })
 
@@ -1003,6 +1042,7 @@ local function start_bridge()
     logger.warn('init', 'MINI_HARNESS_BRIDGE_ARGS is not valid JSON; starting without arguments')
   end
   local initial = current_tab()
+  log_subscribed = false
   rpc.start({
     bin = bin,
     args = ok and args or {},
@@ -1018,7 +1058,7 @@ local function start_bridge()
         debug.setup({ workspace_root = result.workspace_root })
         shell.setup({ workspace_root = result.workspace_root })
       end
-      rpc.log_subscribe(tab_id(current_tab()), { min_level = 'info' })
+      ensure_log_subscribed(current_tab())
       if result.harness_bin then
         _G.mini_harness.harness_bin = result.harness_bin
       end
@@ -1026,9 +1066,7 @@ local function start_bridge()
   })
 end
 
-local version = vim.version()
-logger.info('init', ('startup: nvim %d.%d.%d, %dx%d'):format(
-  version.major, version.minor, version.patch, vim.o.columns, vim.o.lines))
+logger.session_start()
 
 local initial_tab = current_tab()
 remember_tab(initial_tab, vim.api.nvim_tabpage_get_number(initial_tab))

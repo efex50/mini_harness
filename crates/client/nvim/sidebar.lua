@@ -20,6 +20,7 @@ local NARROW_WIDTH = 32
 local TABS = { '[1]W', '[2]S', '[3]A', '[4]R', '[5]L', '[6]⚙' }
 
 local states = {}
+local panel_hooks = {}
 
 local function index_of(name)
   for i, panel in ipairs(PANELS) do
@@ -79,9 +80,21 @@ local function scratch(name, tab)
   return buf
 end
 
+function M.set_panel(name, opts)
+  assert(index_of(name), 'unknown sidebar panel ' .. tostring(name))
+  panel_hooks[name] = opts
+end
+
 function M.get(name, tab)
   assert(index_of(name), 'unknown sidebar panel ' .. tostring(name))
   tab = tab or vim.api.nvim_get_current_tabpage()
+  local hook = panel_hooks[name]
+  if hook and hook.get_buf then
+    local buf = hook.get_buf(tab)
+    if buf and vim.api.nvim_buf_is_valid(buf) then
+      return buf
+    end
+  end
   local st = state_for(tab)
   if not st then
     st = { tab = tab, bufs = {}, panel = 'workers', win = nil, overlay = false }
@@ -121,14 +134,20 @@ function M.show_in(win, name, tab)
   vim.api.nvim_win_set_buf(win, buf)
   st.win = win
   st.panel = name
+  local bar = winbar(name)
   pcall(function()
     vim.wo[win].number = false
     vim.wo[win].relativenumber = false
     vim.wo[win].signcolumn = 'no'
     vim.wo[win].wrap = false
     vim.wo[win].winfixwidth = true
-    vim.wo[win].winbar = winbar(name)
+    vim.w[win].mh_sidebar_winbar = bar
+    vim.wo[win].winbar = bar
   end)
+  local hook = panel_hooks[name]
+  if hook and hook.on_open then
+    pcall(hook.on_open, tab, win)
+  end
   return win
 end
 
@@ -173,11 +192,17 @@ function M.open(name, tab)
     st.overlay = true
     st.win = win
     st.panel = name
+    local bar = winbar(name)
     pcall(function()
-      vim.wo[win].winbar = winbar(name)
+      vim.w[win].mh_sidebar_winbar = bar
+      vim.wo[win].winbar = bar
       vim.wo[win].number = false
       vim.wo[win].wrap = false
     end)
+    local hook = panel_hooks[name]
+    if hook and hook.on_open then
+      pcall(hook.on_open, tab, win)
+    end
     return win
   end
 
