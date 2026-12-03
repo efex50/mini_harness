@@ -8,8 +8,8 @@
 
 harness-core is the shared library layer for the mini-harness workspace. Its Cargo description
 is explicit: "Core protocol, TLS, permission and workspace tools (no ACP/PTY/TUI/HTTP)".
-It is consumed by harness-agent, worker, worker-lite, server, client, and the root
-mini_harness binary (workspace dependencies in Cargo.toml).
+It is consumed by harness-agent, harness-diag, repl-core, worker, worker-lite, server, client,
+and the root mini_harness binary (workspace dependencies in Cargo.toml).
 
 It supplies the pieces that must behave identically on both sides of a connection:
 
@@ -24,6 +24,8 @@ It supplies the pieces that must behave identically on both sides of a connectio
 - PROXY protocol v1/v2 handling for trusted upstream proxies.
 - Workspace-confined file tools (ls, read, edit, search, shell), including sandboxing.
 - Telemetry/privacy helpers: health metrics, secret redaction, detailed inventory.
+- The asciinema v2 (.cast) format: types, bounded reader and size-capped writer.
+- The console-ownership flag that lets a frontend suppress raw stderr diagnostics.
 
 It is a library, not a daemon. Listener loops, ACP sessions, HTTP admin APIs, PTY transport,
 and TUI/presentation live in the other crates. Its direct effects are local filesystem state
@@ -43,16 +45,19 @@ Workspace-inherited dependencies:
 | webpki-roots | Default client root store when no custom CA is supplied. |
 | serde, serde_json | All wire, policy, credential, audit and inventory formats. |
 | tokio | Async RPC, TLS, process I/O, timers, channels, file streaming. |
+| tracing | Logging facade only; rpc.rs emits events under target mh::rpc. No subscriber is installed here. |
 | libc (Unix only) | statvfs, kill process groups, O_NOFOLLOW. |
 | tempfile (dev only) | Filesystem-backed tests. |
 
 Isolation boundaries are deliberate:
 
+- There is no tracing-subscriber dependency: collecting and rendering events is left to callers.
 - There are no ACP, PTY, TUI, HTTP-framework, or database dependencies. The crate defines
   protocol types and local mechanics; transport ownership stays with callers.
 - No global network listener or server state is created here. Process-wide mutable state is
   limited to the tool output-limit set (OnceLock of RwLock of ToolOutputLimits), small atomic
-  counters used for temp names/entropy, and cached capability probes (bwrap, rtk).
+  counters used for temp names/entropy, cached capability probes (bwrap, rtk), and the
+  console::OWNED atomic flag.
 - Persistent state is caller-supplied paths: worker-identity.json, policy files, policy public
   keys, audit JSONL, and access JSONL. The crate applies permission checks and atomic-write
   rules to those files, but does not choose deployment paths except for the identity default.
@@ -65,7 +70,9 @@ Isolation boundaries are deliberate:
 
 | File | Responsibility |
 |---|---|
-| src/lib.rs | Public module declarations: fleet, inventory_detail, kvkk, lease, permission, policy, proxy_proto, rpc, tls, tools, update. |
+| src/lib.rs | Public module declarations: cast, console, fleet, inventory_detail, kvkk, lease, permission, policy, proxy_proto, rpc, tls, tools, update. |
+| src/cast.rs | asciinema v2 (.cast) format: CastHeader, CastEvent/CastEventKind, event-line formatting, resize parsing, Utf8ChunkDecoder, bounded streaming CastReader (CastLimits) and size-capped CastWriter with a truncation marker. Generic over BufRead/Write; no filesystem or async code. |
+| src/console.rs | Process-wide set_owned()/owned() flag; while a frontend owns diagnostic output, raw stderr warnings are suppressed. |
 | src/inventory_detail.rs | DetailedInventory (hardware, OS, software, users), bound constants (MAX_SOFTWARE, MAX_DEVICES, MAX_USERS, MAX_FIELD_CHARS), sanitize() and volatile-field-insensitive content_hash(). |
 | src/kvkk.rs | KVKK (Law 6698) KvkkPolicy, default disclosure notice, retention validation, and the append-only hash-chained LocalAccessLog (AccessEntry, purge, verify_chain). |
 | src/lease.rs | TaskLease, LeaseRef, LeaseStore, ActiveLease, LeaseUse; also the private-mode, hash-chained AuditChain and verify_chain() for the worker audit log. |
@@ -120,6 +127,8 @@ Isolation boundaries are deliberate:
 - Responses and reverse requests are correlated by RpcId (Number or String). On EOF or reader
   failure, every pending request is failed with JSON-RPC error -32000 and later requests fail
   immediately.
+- Reader diagnostics (unparseable lines, read errors, invalid IDs) are emitted as tracing events
+  and also printed to stderr unless console::owned() is true.
 - format_rpc_error avoids duplicating an already-forwarded "RPC error -NNNNN:" prefix.
 
 ### 4.2 Fleet handshake and worker authentication
@@ -211,6 +220,8 @@ Policy/lease flow:
   LeaseRef, LeaseStore, LeaseUse.
 - Privacy/audit: KvkkPolicy, AccessEntry, LocalAccessLog, AuditChain.
 - Updates: UpdateManifest, UpdateArtifact, Version.
+- Recording: CastHeader, CastEvent, CastEventKind, CastLimits, CastReader, CastWriter,
+  Utf8ChunkDecoder.
 - Tools: WorkspaceGuard, ToolOutputLimits, ToolResult, ContentHasher, LsArgs, ReadArgs,
   EditArgs/TextEdit, SearchArgs, ShellArgs, ShellChunk, StreamedExit.
 
@@ -344,6 +355,14 @@ Policy/lease flow:
 - Optional rtk wrapping is controlled by MINI_HARNESS_RTK, MINI_HARNESS_RTK_BIN, or
   set_rtk_enabled; commands with shell syntax/builtins are not wrapped.
 
+### Recording format limits
+
+- Only asciicast version 2 with a non-zero terminal size is accepted.
+- CastReader defaults to 64 MiB per file and 1 MiB per line; it skips blank lines and unknown
+  event codes, rejects malformed events, and stops after the first error.
+- CastWriter appends a truncation marker when the size cap is reached and discards later events;
+  event write errors are ignored (best-effort recording).
+
 ### Privacy helpers and framing
 
 - redact_secrets removes PEM private-key blocks (including truncated/unclosed blocks), Bearer
@@ -363,10 +382,12 @@ Policy/lease flow:
 
 The crate is tested primarily with module-local unit tests and one integration test:
 
-- 126 #[test] / #[tokio::test] functions live under src/, plus 1 integration test.
+- 132 #[test] / #[tokio::test] functions live under src/, plus 1 integration test.
 - fleet/proto.rs (17), proxy_proto.rs (17), tools/shell.rs (21), policy.rs (8),
-  tools/edit.rs (8), rpc.rs (6), lease.rs (6), fleet/redact.rs (6), tools/read.rs (5),
+  tools/edit.rs (8), rpc.rs (6), cast.rs (6), lease.rs (6), fleet/redact.rs (6), tools/read.rs (5),
   update.rs (5), and the remaining modules cover their local invariants.
+- Cast tests cover header validation, event round trips, skipped/malformed lines, split UTF-8,
+  reader limits and writer truncation.
 - RPC tests use tokio::io::duplex to exercise concurrent/out-of-order responses, reverse
   requests, notifications, EOF failure, invalid-line skipping, and oversized-line closure.
 - TLS unit coverage is limited to host extraction; this crate's tests do not perform a real

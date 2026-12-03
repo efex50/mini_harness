@@ -1,8 +1,33 @@
 # Architecture Plan: `ReplCore` Abstraction, Dual Frontends (Terminal + Native Neovim Buffers) & `tracing` Diagnostics
 
+> **Status:** ✅ **Implemented** on `feat/nvim-repl-ui` (2026-12-03). Sections 1–8 are the original design; see the two sections below for what was added and where the code differs. Open follow-ups live in [`TODO.md`](../TODO.md).
 > **Branch:** `feat/nvim-repl-ui` (separate from `main`)
 > **Reviewed with:** `agy/opus` (architecture, IPC, `tracing` safety, migration strategy) & `deepseek/deepseek-flash` (line-by-line `repl.rs`/`nvim_bridge.rs` decomposition & Lua UX audit)
 > **Target:** Neovim `>= 0.10`, zero external Neovim plugins, pure embedded Lua + Rust (`crates/repl-core`, `crates/harness-diag`, `crates/client`, `crates/harness-core`)
+
+---
+
+## Implemented Additions Beyond Original Plan
+
+| Addition | Where (`crates/client/`) | Notes |
+|---|---|---|
+| Vendored `nvzone/volt` dashboard, `<Space>d` (`:MhDashboard`) | `nvim/lua/volt/`, `nvim/volt_dashboard.lua` | Tabs: Overview, Settings, Workers. |
+| OpenCode-style grouped model/reasoning picker, `<Space>m` | `nvim/picker.lua` | Grouped by backend; `←`/`→` picks reasoning, `<C-b>` switches backend. |
+| Keep-alive floating terminal, `<Space>t` | `nvim/float_term.lua` | A real Neovim terminal job (not the Rust `PtyRelay`); hiding (`<M-t>`, `q`/`<Esc>` in normal mode) keeps it running. |
+| Rofi-style 2-stage command palette, `<Space>c` | `nvim/palette.lua` | Command, then argument candidates; `<C-e>` edits in the prompt. |
+| Two-pane session resume picker, `<Space>h` | `nvim/init.lua`, `src/nvim_bridge.rs` | `sessions/list`, `sessions/preview`, `sessions/resume`; `<CR>` resumes, `<C-t>` opens in a new tab. |
+| Markdown fenced-code highlighting and `<details>` / code folding | `nvim/init.lua`, `nvim/chat.lua` | Uses Neovim's bundled regex syntax files. |
+| `ui --debug-cinema[=<path>]` recorder | `src/nvim_launcher.rs` | Native Unix PTY, writes an asciinema v2 `.cast` (`0600`). |
+| Auto-persisted diagnostics | `nvim/logger.lua`, `src/diag.rs` | `nvim-ui.jsonl` and `bridge-diag.jsonl` (`WARN`/`ERROR`; `MINI_HARNESS_NO_DIAG_FILE=1` disables) under `$XDG_STATE_HOME/mini_harness/`, falling back to `~/.mini_harness/logs/`. |
+
+Supporting modules: `nvim/store.lua` (Mini-Elm chrome store with a 16 ms dirty-bit coalescer, spinner and unread tab badges) and `nvim/logger.lua`.
+
+## Differences From the Original Design
+
+- The terminal REPL (`crates/client/src/repl.rs`) does **not** run on `ReplCore` yet; only `nvim-bridge` does. There is no `CoreDriver`, no `client/src/term/` module and no I/O-count ratchet, so the "both frontends share 100%" goal and parts of the §7 migration plan are not met.
+- `nvim_bridge` is a single file (`src/nvim_bridge.rs`), not a directory.
+- Chat highlighting uses regex `syntax=markdown` rather than Treesitter.
+- The crate boundaries are as planned: [`crates/repl-core`](../crates/repl-core/architecture.md) and [`crates/harness-diag`](../crates/harness-diag/architecture.md).
 
 ---
 

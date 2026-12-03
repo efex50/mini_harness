@@ -1,38 +1,67 @@
 # mini_harness Workspace Architecture
 
-> Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the six crate documents under
-> `crates/*/architecture.md`. This describes the workspace as implemented; it does not modify code.
+> Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the eight crate documents under
+> `crates/*/architecture.md`. This describes the workspace as implemented.
+>
+> Related: [docs/architecture_design.md](docs/architecture_design.md) (design summary and
+> rationale), [docs/nvim_repl_ui_plan.md](docs/nvim_repl_ui_plan.md) (Neovim UI / `repl-core`
+> design and status), [TODO.md](TODO.md) (open work).
 
 ## 1. Workspace Overview & Dependency Graph
 
-`mini_harness` is a Cargo workspace (resolver 2) with seven packages: the root facade/binary
-plus six crates. Dependency edges are acyclic and point toward `harness-core`, which has no
+`mini_harness` is a Cargo workspace (resolver 2) with nine packages: the root facade/binary
+plus eight crates. Dependency edges are acyclic and point toward `harness-core`, which has no
 workspace-crate dependencies.
 
-```text
-                          +--------------------------------------+
-                          | mini_harness (root ".", lib + bin)   |
-                          | thin facade + unified CLI            |
-                          +------------------+-------------------+
-         always      always        [server]     [client]      [worker]
-            |           |              |             |             |
-            v           v              v             v             v
-      harness-core  harness-agent    server        client       worker
-            ^           ^              |             |             |
-            |           |              v             v             v
-            |           +--------> harness-agent ---+-------> harness-core
-            +------------------------------------------------------+
+```mermaid
+flowchart TD
+    root["mini_harness (root facade: lib + bin)"]
+    server["server"]
+    client["client"]
+    worker["worker"]
+    agent["harness-agent"]
+    core["harness-core<br/>tracing facade only"]
 
-      separate workspace member (not a root feature):
-      worker-lite (bin) --> worker (default-features = false) --> harness-core
+    subgraph lite["worker-lite isolation: no harness-agent, harness-diag, repl-core, tracing-subscriber"]
+        wl["worker-lite (bin)"]
+    end
+    subgraph sansio["Sans-IO boundary: ReplCore; no crossterm, tokio, harness-agent"]
+        repl["repl-core"]
+    end
+    subgraph diagiso["tracing-subscriber isolation"]
+        diag["harness-diag"]
+    end
+
+    root --> core
+    root --> agent
+    root -. "feature server" .-> server
+    root -. "feature client" .-> client
+    root -. "feature worker" .-> worker
+
+    server --> core
+    server --> agent
+    client --> core
+    client --> agent
+    client --> diag
+    client --> repl
+    worker --> core
+    worker -. "feature acp" .-> agent
+    wl -- "default-features = false" --> worker
+    wl --> core
+    agent --> core
+    repl --> core
+    diag --> core
 ```
 
-| Consumer | Depends on | Notes |
+| Consumer | Workspace dependencies | Notes |
 |---|---|---|
 | root `mini_harness` | `harness-core`, `harness-agent` | Required. `worker`, `server`, `client` are optional per feature. |
+| `harness-core` | none | Uses the `tracing` facade only; installs no subscriber. |
+| `harness-diag` | `harness-core` | The only crate with a normal `tracing-subscriber` dependency (`client` uses it as a dev-dependency). |
+| `repl-core` | `harness-core` | `ReplCore` is Sans-IO; the crate has no `crossterm`, `tokio`, or `harness-agent`. |
 | `harness-agent` | `harness-core` | ACP runtime built on core RPC/TLS/tools. |
 | `server` | `harness-core`, `harness-agent` | Never depends on `worker`, `worker-lite`, or `client`; they connect over the wire. |
-| `client` | `harness-core`, `harness-agent` | No dependency on `server` or `worker`. |
+| `client` | `harness-core`, `harness-agent`, `harness-diag`, `repl-core` | No dependency on `server` or `worker`. |
 | `worker` | `harness-core`; optional `harness-agent` | `acp` feature enables `harness-agent`; defaults are `["acp", "shell-pty"]`. |
 | `worker-lite` | `worker` with `default-features = false`, `harness-core` | Reuses the worker daemon; excludes ACP and PTY. |
 
@@ -53,7 +82,7 @@ directly with `cargo build -p worker-lite`; it is not exposed as a root feature.
 | `permission, proxy_proto, rpc` | always | `harness-core` |
 | `update`, `tls` modules | always | `harness-core` (plus `server::tls::generate_self_signed_cert` under `server`) |
 | `admin, profile, remote, serve_cli, serve_config, server_settings` | `server` | `server` |
-| `nvim_bridge, nvim_launcher, repl, session` | `client` | `client` |
+| `diag, nvim_bridge, nvim_launcher, repl, session` | `client` | `client` |
 | `worker_cli, worker_install, worker_policy_cli` | `worker` | `worker` |
 | `fleet` | mixed | `harness-agent::fleet`; adds `server::fleet` under `server`, `worker::fleet` under `worker`, `pty` under `shell-pty` |
 
@@ -62,11 +91,13 @@ directly with `cargo build -p worker-lite`; it is not exposed as a root feature.
 `src/main.rs` starts with `compile_error!` unless at least one of `worker`, `client`, or
 `server` is enabled. With no subcommand it runs the local interactive client (REPL when
 interactive, otherwise one-shot); a slim build without `client` fails with a feature hint.
-On every exit path it shuts down the subagent session pool.
+It shuts down the subagent session pool before exiting. With
+`client` enabled it installs the diagnostics pipeline (`diag::init_global`) at startup.
+`harness-diag` and `repl-core` are not re-exported as crates; they are reached through `client`.
 
 | Subcommand | Feature | Purpose |
 |---|---|---|
-| `ui [-- nvim args]` | `client` | Isolated Neovim UI. |
+| `ui [bridge options] [-- nvim args]` | `client` | Isolated Neovim UI; `--debug-cinema[=<path>]` records the session (Unix). |
 | `nvim-bridge` | `client` | JSON-RPC stdio bridge spawned by the Lua UI. |
 | `connect HOST[:PORT]` | `client` | Remote ACP client; default port 7878. |
 | `history` | `client` | List saved conversation sessions. |
@@ -104,14 +135,33 @@ Global client flags cover backend selection (`--backend agy|gemini|claude|claude
 
 | Crate / type | Architecture doc | Role | Key responsibility |
 |---|---|---|---|
-| `harness-core` — lib | [crates/harness-core/architecture.md](crates/harness-core/architecture.md) | Shared foundation | Fleet wire types, NDJSON JSON-RPC, rustls TLS, Ed25519 identity, policy/leases/audit, KVKK, signed updates, PROXY protocol, workspace tools and `WorkspaceGuard`. |
-| `harness-agent` — lib | [crates/harness-agent/architecture.md](crates/harness-agent/architecture.md) | Agent runtime | Backend presets/catalogs, `AcpSession` and process/session pools, MCP server/proxy/bridge, subagent broker and roles, settings/history/primer/usage, fleet controller client and profiles. |
+| `harness-core` — lib | [crates/harness-core/architecture.md](crates/harness-core/architecture.md) | Shared foundation | Fleet wire types, NDJSON JSON-RPC, rustls TLS, Ed25519 identity, policy/leases/audit, KVKK, signed updates, PROXY protocol, workspace tools and `WorkspaceGuard`, asciicast v2 (`.cast`) format; `tracing` facade only. |
+| `harness-diag` — lib | [crates/harness-diag/architecture.md](crates/harness-diag/architecture.md) | Diagnostics | `tracing-subscriber` stack, redacting `LogLayer`, bounded `LogStore` (ring + broadcast), capture filter, panic hook, Unix `stdio_guard`. |
+| `repl-core` — lib | [crates/repl-core/architecture.md](crates/repl-core/architecture.md) | Frontend-independent REPL logic | Sans-IO `ReplCore`, `TranscriptReducer`, `SlashSpec` registry/completion, hash-bound `ApprovalQueue`; separate I/O helpers `SessionLock`, `PathConfiner`, `EventRecorder`. |
+| `harness-agent` — lib | [crates/harness-agent/architecture.md](crates/harness-agent/architecture.md) | Agent runtime | ACP v1 client, `agy`/`gemini`, `claude`, `opencode` and custom backend presets/catalogs, `AcpSession` and process/session pools, MCP server/proxy/bridge, subagent pool, broker and roles, settings/history, project primer, usage, fleet controller client and profiles. |
 | `worker` — lib + bin `worker` (bin requires `acp`) | [crates/worker/architecture.md](crates/worker/architecture.md) | Full fleet daemon | Outbound connect/authenticate, exec/files/health/inventory/introspection, optional ACP prompt tasks and PTY shells, local policy/lease/audit/KVKK, desktop consent, tunnels, signed self-update. |
 | `worker-lite` — bin only | [crates/worker-lite/architecture.md](crates/worker-lite/architecture.md) | Minimal fleet daemon | Reuses `worker` with ACP and PTY compiled out: exec, files, health, inventory, introspection, policy and updates for restricted machines. |
 | `server` — lib + bin `server` | [crates/server/architecture.md](crates/server/architecture.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, OIDC/RBAC; admin HTTP/SSE/WebSocket and embedded web UI. |
-| `client` — lib + bin `client` | [crates/client/architecture.md](crates/client/architecture.md) | Operator frontend | REPL and one-shot prompt, isolated Neovim launcher and NDJSON bridge, session switching/compaction, approvals, client-side file transfer, fleet presentation. |
+| `client` — lib + bin `client` | [crates/client/architecture.md](crates/client/architecture.md) | Operator frontend | Standalone terminal REPL and one-shot prompt, Neovim Native Buffer UI v2 with multi-tab `nvim-bridge`, session switching/compaction, approvals, client-side file transfer, fleet presentation. |
 
 The root package itself is a facade and unified CLI; its modules are described in section 2.
+
+### Client frontends
+
+- **Terminal REPL** (`crates/client/src/repl.rs`) remains standalone, with its own command
+  handling. It does **not** use `repl-core` yet.
+- **`nvim-bridge`** (`crates/client/src/nvim_bridge.rs`) drives `repl-core`, one `ReplCore` per
+  tab (at most 16). A legacy single-session `ui/action` protocol also remains in the bridge.
+- **Neovim UI** embeds 35 Lua files with `include_str!`, including the vendored `nvzone/volt`
+  runtime. It has a Mini-Elm chrome store (`store.lua`), a grouped model/reasoning picker, a
+  Rofi-style command palette, a keep-alive floating terminal, a Volt dashboard and a saved-session
+  picker.
+- **Diagnostics:** `ui --debug-cinema` records the UI as a `.cast` (it includes keystrokes and is
+  not redacted). Structured JSONL logs are `nvim-ui.jsonl` (Lua) and `bridge-diag.jsonl`
+  (redacted `WARN`/`ERROR`).
+
+Known gaps are listed in [crates/client/architecture.md](crates/client/architecture.md) and
+[TODO.md](TODO.md).
 
 ## 4. End-to-End System Topology
 
@@ -119,7 +169,8 @@ The root package itself is a facade and unified CLI; its modules are described i
 
 ```text
 mini_harness [ui | REPL | -p ...]
-   |-- ui: nvim --clean (embedded Lua) <--NDJSON--> nvim-bridge ----+
+   |-- ui: nvim --clean (embedded Lua) <--NDJSON--> nvim-bridge -----+
+   |                                              (uses repl-core)   |
    '-- REPL / one-shot ----------------------------------------------+
                                                                      v
                                                                AcpSession
@@ -190,7 +241,7 @@ allowlist and consent policy.
 
 | Boundary | Mechanism |
 |---|---|
-| **Worker-lite isolation** | `worker` is built with `default-features = false`: no `harness-agent`, no ACP prompt/session surface, no PTY code. Capabilities advertise `prompt = false`, `sessions = false`, `shell_pty = false`; `fleet/run_task`, `sessions/list`, and `sessions/history` return "not supported by worker-lite". It advertises only core tools (`ls`, `read`, `edit`, `shell`, `search`). The restricted install profile pins `auto-read`. Verify with a package-scoped build: a workspace-wide build can unify features and enable `worker/acp` through the root `full` feature. |
+| **Worker-lite isolation** | `worker` is built with `default-features = false`: no `harness-agent`, `harness-diag`, `repl-core` or `tracing-subscriber` (only the `tracing` facade via `harness-core`), no ACP prompt/session surface, no PTY code. Capabilities advertise `prompt = false`, `sessions = false`, `shell_pty = false`; `fleet/run_task`, `sessions/list`, and `sessions/history` return "not supported by worker-lite". It advertises only core tools (`ls`, `read`, `edit`, `shell`, `search`). The restricted install profile pins `auto-read`. Verify with a package-scoped build: a workspace-wide build can unify features and enable `worker/acp` through the root `full` feature. |
 | **TLS transport** | rustls + ring, TLS 1.2/1.3, 10-second handshake timeout. Optional plain TCP; custom CA, SNI override, and an explicit `--tls-insecure` skip-verify mode (dangerous, opt-in). PROXY v1/v2 is parsed only for trusted CIDRs and fails closed on malformed or spoofed headers. |
 | **Worker identity** | Ed25519 challenge-response over a domain-separated transcript binding worker ID, challenge, nonce, and (for rotation) the new key. Credentials are versioned, 0600, atomically saved; server modes are `activate`, `ed25519`, `rotate`, and `legacy`. Worker IDs are validated. Server tokens have disjoint `worker`/`client`/`ctl`/`admin` roles and constant-time checks. |
 | **Workspace & shell** | `WorkspaceGuard` canonicalizes the root and rejects traversal and symlink escapes. `edit` protects `.git/config` and `.git/hooks`. Confined shell uses `bwrap` with read-only system/CA/resolver mounts, a read-write workspace, protected Git files, a tmpfs `/tmp`, `--unshare-pid`, `--die-with-parent`, and `--unshare-net` when supported. Without `bwrap`, shell falls back to env-only mode; confined interactive shells fail closed. |
@@ -198,6 +249,7 @@ allowlist and consent policy.
 | **Privacy & desktop consent** | KVKK policy and an employee-viewable, hash-chained access log live on the worker. Desktop ports 5900/3389 require local consent via unattended opt-in, a hook command, or an interactive prompt; consent is never decided by the server. |
 | **Server/admin** | Token roles, RBAC levels (`viewer < operator < admin`), group-scope tags, Host/Origin/CSRF checks, login rate limits, step-up re-auth, and `dev`/`lan`/`internet` profiles. Webhooks enforce HTTPS and public-IP checks (SSRF guard); OIDC uses authorization code + PKCE with claim validation; audit records are redacted and rotated. |
 | **Client/UI & subagents** | Neovim runs `--clean` with `noexrc nomodeline`; the extracted runtime is 0700/0600 and refuses symlinks. The bridge accepts only bounded NDJSON JSON-RPC (1 MiB lines), approvals are one-shot, and file transfers are 32 MiB / 128 KiB chunks with SHA-256 and atomic rename. The subagent broker uses a 0700 directory, 0600 socket, and 128-bit token, with depth/task/token/concurrency budgets. |
+| **REPL core & diagnostics** | `ReplCore::handle` performs no I/O and returns effects. In bridge tabs an approval must match the SHA-256 of what was shown; `SessionLock` is an advisory `flock`; `PathConfiner` classifies paths and leaves the deny decision to its caller. `harness-diag` redacts records before they enter the ring or broadcast; redaction is pattern-based, not a guarantee. |
 | **Updates** | Self-update manifests are Ed25519-signed over exact bytes and verified against compiled-in keys, with version, target, expiry, size, and SHA-256 checks; installation stages `.new`/`.old` and rolls back on an unhealthy start. With the default compiled-in key set (currently placeholders) no update key is configured, so updates are rejected unless real release keys are embedded or `--update-pubkey` supplies one. |
 
 ## 6. Testing & Verification
@@ -212,10 +264,15 @@ cargo test --workspace
 
 # Per-crate unit tests.
 cargo test -p harness-core
+cargo test -p harness-diag
+cargo test -p repl-core
 cargo test -p harness-agent
 cargo test -p worker
 cargo test -p server
 cargo test -p client
+
+# Headless Neovim Lua suite (not run by cargo test).
+nvim --headless -u NONE -l crates/client/nvim/tests/run.lua
 ```
 
 `worker-lite` isolation checks (from `crates/worker-lite/architecture.md`):

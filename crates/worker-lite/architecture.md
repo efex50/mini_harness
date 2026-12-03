@@ -50,6 +50,8 @@ Because `worker-lite` sets `default-features = false` and enables neither featur
 
 The lite binary still contains the shared worker runtime: `fleet/worker.rs`, TLS and Ed25519 authentication, workspace guard, policy/audit, managed configuration, inventory, desktop consent, port tunnels, self-update, OS-update handling, `install`, `update`, `policy_cli`, and `platform`. It also links `harness-core`'s core tools and fleet protocol.
 
+`harness-core` also brings in the `tracing` facade (with `tracing-core`) transitively. No `tracing-subscriber`, `harness-diag` or `repl-core` is in the graph.
+
 `libc` is declared as a normal Unix target dependency in both `harness-core` and `worker`, so the `libc` crate remains in the graph even without `shell-pty`; what is excluded is the PTY code, not the `libc` dependency. Similarly, `worker-lite`'s direct manifest contains no TUI, HTTP-server, or WebSocket crate; those dependencies belong to the `server` and `client` crates.
 
 ### Isolation caveat

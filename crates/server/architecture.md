@@ -28,6 +28,7 @@ Declared in `crates/server/Cargo.toml`:
 Important boundaries:
 
 - The ACP protocol, fleet protocol types (`fleet/proto`), worker/controller implementations, tool registry and agent configuration live in `harness-agent` / `harness-core`. `server::fleet` re-exports `harness_agent::fleet::*` and extends it with server-only stores and handlers.
+- `harness_core::cast` owns the asciicast v2 format; `admin/recording.rs` keeps only server-side storage, retention and the writer task.
 - `harness_core::proxy_proto` and `harness_core::tls` provide PROXY-header parsing and TLS plumbing; `harness_core::rpc::RpcClient` provides the JSON-RPC framing used for worker/controller/ACP links.
 - The admin UI is compiled into the binary with `include_str!("../../../../web/dist/index.html")`; building the server therefore expects the web bundle at `web/dist/`.
 - The crate does not depend on `worker`, `worker-lite` or `client`; those connect to it over the wire.
@@ -80,7 +81,7 @@ Every file under `crates/server/src/`:
 | `admin/shell.rs` | Single-use shell WebSocket tickets (open/reattach/shadow), dimension clamps and WS upgrade helpers. |
 | `admin/vnc.rs` | Single-use tunnel/VNC tickets and binary WebSocket relay; optional RFB screen recording. |
 | `admin/rdp.rs` | Optional RDP through a loopback `guacd`; Guacamole instruction framing, handshake, one-shot splice listener. |
-| `admin/recording.rs` | Asciinema v2 `.cast` shell recordings, index, retention/size caps, UTF-8 chunk decoding and writer task. |
+| `admin/recording.rs` | Shell recording store: `.cast` files, index, retention/size caps and async writer task. Format types, `CastWriter` and `Utf8ChunkDecoder` come from `harness_core::cast` (the decoder is re-exported). |
 | `admin/tools.rs` | JSON schemas for `admin_tokens`, `admin_connections`, `fleet`; read-only classification; stdio MCP bridge entry point. |
 
 ## 4. Runtime architecture
@@ -309,7 +310,7 @@ Writes use atomic owner-only replacement where the module owns the file. Task hi
 
 ## 6. Testing
 
-The crate contains **224 test functions** (as counted by `#[test]` / `#[tokio::test]` attributes) across 43 source files, mostly inline `#[cfg(test)]` modules:
+The crate contains **225 test functions** (as counted by `#[test]` / `#[tokio::test]` attributes) in 35 of its 43 source files, mostly inline `#[cfg(test)]` modules:
 
 - `listener_tests.rs` spawns the real fleet and admin listeners and checks PROXY v1/v2 client addresses, fail-closed parsing/spoofing, settings PATCH step-up/remember/audit, and token presets/TTL/expiry/renew.
 - `remote/idle_release_tests.rs` runs a real server, a scripted ACP agent and a raw client to verify lazy release, restore via `session/load`, history replay when load is unsupported, and that zero idle release keeps the slot.

@@ -1,31 +1,31 @@
 # crates/client — architecture
 
 Code-grounded overview of the **client** package (the **client** binary and its
-library). Scope: **crates/client/Cargo.toml**, **src/*.rs**, and **nvim/*.lua**.
-Cross-crate behavior is identified as a boundary rather than claimed as code in
-this crate.
+library). Scope: **crates/client/Cargo.toml**, **src/*.rs**, and
+**nvim/\*\*/\*.lua**. Cross-crate behavior is identified as a boundary rather than
+claimed as code in this crate.
 
 ## 1. Purpose & Role in Workspace
 
 **client** is the operator-facing frontend for the ACP harness. It provides:
 
 - an interactive terminal REPL and a non-interactive one-shot prompt mode;
-- an isolated Neovim TUI, with an embedded Lua runtime and a Rust NDJSON bridge;
-- small library surfaces for remote connection switching, one-shot filtering,
+- an isolated, multi-tab Neovim UI, with an embedded Lua runtime and a Rust
+  NDJSON bridge;
+- recording playback, interactive PTY shells, and diagnostics for that UI;
+- library surfaces for remote connection switching, one-shot filtering,
   native or summarizer-based compaction, and serve/connect file transfer;
 - a re-export of the harness-agent fleet surface used by the workspace-level
   fleet CLI.
 
-It does **not** implement agents, ACP protocol internals, backends, tool
-execution, history storage, settings storage, the fleet server, or workers.
-Those live in **harness-agent** and **harness-core**. This crate owns the user
-experience, the Neovim RPC protocol, approval presentation, runtime extraction,
-and the client side of file transfers.
+It does **not** implement agents, ACP protocol internals, backends, the fleet
+server, or workers. Those live in **harness-agent**, **harness-core**, and other
+crates. Frontend-independent REPL logic lives in **repl-core** and the log
+pipeline in **harness-diag**.
 
 The workspace root package **mini_harness** depends on this crate behind its
-**client** feature and re-exports it as **mini_harness::{nvim_bridge,
-nvim_launcher, repl, session}**. In other words, this crate is the implementation
-of the root binary's interactive/UI side.
+**client** feature and re-exports it. In other words, this crate is the
+implementation of the root binary's interactive/UI side.
 
 Connection posture:
 
@@ -36,170 +36,275 @@ Connection posture:
 
 ## 2. Dependencies & Boundaries
 
-Workspace dependencies from **crates/client/Cargo.toml**:
+Dependencies from **crates/client/Cargo.toml**:
 
 | Dependency | Use in this crate |
 |---|---|
-| **harness-core** | **permission** (PermissionMode), **rpc** types, **tls** (TlsClientOptions), fleet proto helpers |
-| **harness-agent** | **acp** (AcpSession and callbacks), **backends**, **config**, **fleet**, **history**, **mcp**, **settings**, **tools** |
+| **harness-core** | permission modes, **rpc** types, TLS options, fleet helpers, **cast**, **console** |
+| **harness-agent** | **acp**, **backends**, **config**, **fleet**, **history**, **mcp**, **primer**, **settings**, **tools** |
+| **harness-diag** | log store, capture handle, panic hook, **stdio_guard** |
+| **repl-core** | **ReplCore**, approvals, session locks, path confinement, recording (bridge only) |
 | **anyhow** | Error propagation at CLI and I/O boundaries |
 | **clap** | CLI and bridge argument parsing; environment fallbacks |
 | **crossterm** | Raw-mode keyboard input, key events, bracketed paste |
 | **futures-util** | Event stream handling in the REPL |
 | **ring** | SHA-256 for the runtime bundle hash and upload hashing |
-| **serde / serde_json** | Bridge wire types, panel data, config serialization |
-| **tokio** | Async runtime; **fs** feature for bridge stdout file handling |
-| **unicode-segmentation / unicode-width** | Grapheme-aware line editing and terminal cell widths |
-| **libc** (Unix only) | **geteuid**, **dup2**, and cache permission checks |
-| **tempfile** (dev only) | Isolated runtime and file-transfer tests |
+| **serde / serde_json** | Bridge wire types, panel data, log records |
+| **tokio** | Async runtime; **fs** feature for bridge stdout |
+| **tracing** | Diagnostics events |
+| **unicode-segmentation / unicode-width** | Line editing and cell widths |
+| **vt100** | Terminal state for cast keyframes |
+| **libc** (Unix only) | PTYs, signals, permission checks |
+| **tempfile**, **tracing-subscriber** (dev only) | Tests |
 
 Boundary shape:
 
 ~~~text
 client (REPL / one-shot / Neovim bridge)
-  |-- harness-core: permission modes, RPC/TLS primitives, fleet protocol helpers
-  |-- harness-agent: AcpSession, backends, config, fleet ctl/profiles,
-  |                  history, mcp, settings, tools
+  |-- harness-core / harness-agent: sessions, tools, fleet, TLS, cast format
+  |-- repl-core: per-tab state machine (bridge)
+  |-- harness-diag: capture, store, panic hook, fd guard
   |-- child process: nvim (UI only)
   |-- child process: nvim-bridge (spawned by the Lua UI)
-  |-- remote network: ACP bridge server (TCP/TLS), fleet ctl server (TCP/TLS)
+  |-- child processes: PTY shells, git diff
+  |-- remote network: ACP bridge server, fleet ctl server (TCP/TLS)
   '-- hidden mcp-proxy command -> client::mcp::run_mcp_proxy_stdio
 ~~~
 
 Key boundary facts:
 
-- **src/lib.rs** is a facade. It declares the four public modules and re-exports
-  **harness_agent::{acp, backends, config, fleet, history, mcp, settings, tools}**
-  and **harness_core::{permission, rpc, tls}**.
-- The crate has no dependency on **server** or **worker**; the root binary adds
-  those. Fleet login profiles are therefore reached through the re-exported
-  **fleet** module, not implemented here.
-- The four Lua files are compiled into the Rust binary with **include_str!**;
-  there is no build script and no runtime package installation.
-- TLS types come through **harness-core**; this crate forwards options rather
-  than implementing TLS.
+- **src/lib.rs** is a facade: ten public modules plus re-exports of
+  **harness_agent** and **harness_core** modules.
+- The crate has no dependency on **server** or **worker**.
+- All 35 Lua files are compiled into the binary with **include_str!**; there is
+  no build script and no runtime package installation.
 
 ## 3. Module Map
 
 ### Rust modules
 
-| Path | Kind | Responsibility |
-|---|---|---|
-| **src/lib.rs** | library root | Declares **nvim_bridge**, **nvim_launcher**, **repl**, **session**; re-exports harness-agent and harness-core public modules. |
-| **src/main.rs** | binary entry | clap CLI; **ui**, **nvim-bridge**, and hidden **mcp-proxy** subcommands; server-address normalization; TLS flags; permission/backend parsing; **WorkspaceGuard** and **HarnessConfig** construction; chooses REPL vs one-shot. |
-| **src/nvim_launcher.rs** | launcher | Embeds the four Lua files; computes the runtime bundle hash; safely extracts them under the cache directory; builds the clean **nvim** command; implements the **ui** entry point and argument splitting. |
-| **src/nvim_bridge.rs** | RPC bridge | NDJSON JSON-RPC 2.0 protocol; **AppState** and **UiActor**; panel rendering and line-diff patches; ACP event pump; approval queue and expiry; diff construction; fleet workers panel; worker shell; **BridgeArgs** and bridge entry point. |
-| **src/repl.rs** | interactive UI | Terminal palette and stream state; raw-mode **LineEditor**; command/model/backend/session/settings suggestions; slash commands; local **/ls**, **/read**, **/shell**; worker table; ACP turn streaming; permission prompt; session/model/backend switching and compaction commands. |
-| **src/session.rs** | session/CLI logic | **SessionSwitcher** (remote/local session construction); backend and model resolution; cache-change notices; replay context; native and summarizer compaction; **OutputFilter** and **run_oneshot**; **file_transfer** submodule. |
-| **src/session.rs::file_transfer** | nested module | Client-side serve/connect transfer helpers: approval gate, name sanitization, streaming upload with SHA-256, download verification, workspace-confined temporary files. |
-
-### Embedded Lua scripts
-
 | Path | Responsibility |
 |---|---|
-| **nvim/init.lua** | Entry point loaded via **-u**. Sets isolated options (no exrc/modeline/swap/shada), defines highlight groups, loads modules, registers keymaps and panel hooks, starts the bridge on **VimEnter**, stops it on **VimLeavePre**. |
-| **nvim/rpc.lua** | NDJSON JSON-RPC 2.0 client. Starts **nvim-bridge** with **jobstart**, buffers partial lines, dispatches notifications to handlers, correlates request IDs, enforces a 30 s timeout and 1 MiB line cap, and shuts down by closing stdin. |
-| **nvim/panels.lua** | Hidden scratch buffers for chat, workers, approvals, settings, logs, and terminal. Applies revisioned **view/patch** messages and extmarks, follows chat/log tails, shows toasts, validates terminal argv, and opens the terminal split. |
-| **nvim/diff.lua** | Approval diff tab using native **diffthis**. Maps **a** (approve once), **s** (approve session), **r** (reject), **q** (close but stay pending); Rust remains the authority on approval IDs. |
+| **src/lib.rs** | Declares the public modules; re-exports. |
+| **src/main.rs** | clap CLI; **ui**, **nvim-bridge**, hidden **mcp-proxy**; diagnostics init; REPL vs one-shot. |
+| **src/nvim_launcher.rs** | Embeds and extracts the Lua runtime; builds the clean **nvim** command; **--debug-cinema** PTY recorder. |
+| **src/nvim_bridge.rs** | NDJSON JSON-RPC bridge: **UiActor**, tabs over **ReplCore**, slash commands, approvals, sessions, logs, casts, shells, legacy panels. |
+| **src/repl.rs** | Terminal REPL (see 4.6). |
+| **src/session.rs** | **SessionSwitcher**, backend/model resolution, compaction, **run_oneshot**, **file_transfer** submodule. |
+| **src/diag.rs** | Process-wide **Diag** handle; **bridge-diag.jsonl** sink. |
+| **src/debug_cmd.rs** | **/debug** parsing and execution; console filtering. |
+| **src/log_forwarder.rs** | Rate-limited, batched forwarding of log records to Neovim. |
+| **src/ansi_filter.rs** | Stateful allowlist sanitizer for terminal byte streams. |
+| **src/cast_player.rs** | asciicast v2 playback with vt100 keyframe seeking. |
+| **src/pty_relay.rs** | Unix PTY shell relay with optional recording (stub elsewhere). |
+
+### Embedded Lua modules
+
+| Path under **nvim/** | Responsibility |
+|---|---|
+| **init.lua** | Entry point (**-u**): isolated options, highlights, per-tab layout, notification handlers, keymaps, commands, bridge start/stop. |
+| **store.lua** | Mini-Elm store for chrome state; 16 ms redraw coalescer. |
+| **rpc.lua** | NDJSON JSON-RPC client and tab-tagged helpers. |
+| **logger.lua** | JSONL UI log and error-catching callback wrapper. |
+| **chat.lua** | Read-only per-tab chat buffer, streaming, highlighting, folding. |
+| **prompt.lua** | Multi-line prompt, history, completion. |
+| **picker.lua** | Two-pane picker with grouped models and reasoning selector. |
+| **palette.lua** | Two-stage fuzzy command palette. |
+| **float_term.lua** | Keep-alive floating terminal. |
+| **volt_dashboard.lua** | Three-tab dashboard built on Volt. |
+| **lua/volt/** | Vendored nvzone/volt runtime (17 files; GPL-3.0 text in **lua/volt/LICENSE**). |
+| **diff.lua** | Hash-bound approval diff tab. |
+| **sidebar.lua** | Responsive six-panel sidebar. |
+| **debug.lua** | Live log buffer (20,000 lines). |
+| **cast.lua** | Recording player window and HUD. |
+| **shell.lua** | Bridge-backed terminal split. |
+| **health.lua**, **lua/mini_harness/health.lua** | **:MhHealth** / **:checkhealth** provider and shim. |
+| **panels.lua** | Legacy buffer-patch panels and terminal opener; extracted but not loaded by **init.lua**. |
+| **tabs.lua**, **statusline.lua**, **help.lua** | No such files: tabline, winbar, statusline, and help live in **init.lua**. |
+| **tests/run.lua** | Headless test runner (not embedded). |
+| **approval.lua**, **cast_view.lua**, **shell_view.lua**, **log_view.lua** | No such files: these roles are **diff.lua**, **cast.lua**, **shell.lua**, **debug.lua**. |
 
 ## 4. Architecture
 
-### 4.1 Neovim TUI launcher and NDJSON RPC bridge
+### 4.1 Launcher
 
-Launch sequence for **client ui [bridge options] [-- nvim args]**:
+**run_ui** restores a leading **--**, splits bridge and nvim arguments, extracts
+**--debug-cinema[=path]** before the split point, validates **BridgeArgs** with
+**into_config()** (so bad options fail in the terminal), and rejects **--shell**.
 
-~~~text
-client ui (Rust)                 nvim --clean                    nvim-bridge (Rust)
-  parse/validate args
-  extract runtime to cache
-  spawn nvim  ─────────────────► init.lua
-                                 rpc.start
-                                   jobstart ──────────────────► nvim-bridge [args]
-                                   ui/init ───────────────────► UiActor / AppState
-                                   ◄── result: protocol, session_id=s1,
-                                       token, harness_bin, panel revisions
-                                   ◄── view/patch | view/toast |
-                                       view/open_diff | view/open_term
-                                   ui/action ─────────────────► parse UiAction
-~~~
+- **extract_runtime** writes to
+  **mini-harness/nvim-rt/<crate-version>-<bundle-hash>** under the cache base,
+  including the nested **lua/** directories. The hash is 16 hex characters of
+  SHA-256 over length-prefixed names and contents.
+- **nvim_command** runs **nvim --clean -u <runtime>/init.lua -i NONE --cmd "set
+  noexrc nomodeline" --cmd "set rtp^=<runtime>"** with **NVIM_APPNAME**,
+  **MINI_HARNESS_BIN**, and **MINI_HARNESS_BRIDGE_ARGS** (JSON array).
 
-**Launcher (nvim_launcher.rs)**
+**--debug-cinema** (Unix only) runs **nvim** inside a fresh PTY, relays terminal
+I/O and **SIGWINCH**, and records an asciicast v2 file with output, **input**,
+and resize events, mode **0600**. The default path is
+**$XDG_STATE_HOME/mini_harness/debug-cinema-<secs>.cast**, else
+**~/.mini_harness/logs/**. This raw recording includes keystrokes and is not
+redacted; treat it as sensitive.
 
-- **run_ui** restores a leading **--**, splits bridge arguments from nvim
-  arguments, parses **BridgeArgs**, rejects **--shell** for **ui**, and calls
-  **into_config()** early so invalid options fail in the terminal rather than
-  inside the editor.
-- **extract_runtime** materializes the embedded Lua under
-  **mini-harness/nvim-rt/<crate-version>-<bundle-hash>**. The bundle hash is the
-  first 16 hex characters of SHA-256 over each embedded file name and content.
-- **nvim_command** runs:
-  **nvim --clean -u <runtime>/init.lua -i NONE --cmd "set noexrc nomodeline"
-  --cmd "set rtp^=<runtime>"**.
-- It passes **MINI_HARNESS_BIN** (current executable) and
-  **MINI_HARNESS_BRIDGE_ARGS** (JSON array) and sets **NVIM_APPNAME=mini-harness**.
+### 4.2 Neovim runtime
 
-**Lua runtime**
+**Startup and layout.** **init.lua** first stops Neovim's RPC server, then builds
+one chat plus prompt layout per tabpage. On **VimEnter** it starts the bridge
+unless **MINI_HARNESS_NO_BRIDGE** is set.
 
-- **init.lua** configures an isolated editor, defines **Mh*** highlight links,
-  and creates the normal-mode leader maps for chat, workers, approvals,
-  settings, logs, terminal, prompt, cancel, refresh, model, and permission mode.
-- On **VimEnter** it shows the chat panel, unless **MINI_HARNESS_NO_BRIDGE** is
-  set, then starts **rpc.start** with the decoded bridge args. Notification
-  handlers wire **view/patch** to panels, **view/toast** to notifications,
-  **view/open_diff** to the diff view, and **view/open_term** to the terminal.
-- **rpc.lua** spawns the bridge, sends **ui/init {protocol: 1, nvim_version,
-  width, height, panels}**, stores the returned **session_id**, and exposes
-  **action(name, args, cb)** as **ui/action**. Requests over 1 MiB are refused;
-  requests time out after 30 s; bridge exit fails all pending requests.
-- **panels.lua** creates non-file scratch buffers named **mh://<panel>/<buf>**.
-  A patch with **start = 0** is a full rewrite; a partial patch is accepted only
-  when its **rev** is exactly the previous revision plus one, otherwise the Lua
-  side asks Rust to refresh that panel. Closing a panel window keeps its buffer,
-  so scrollback survives.
-- **diff.lua** opens a two-buffer tab and marks both sides with **diffthis**.
-  If the editor is not in normal mode when a diff arrives, it defers the view
-  and notifies the user instead of interrupting typing.
+**store.lua** holds per-tab status, log statistics, and worker count.
+**dispatch(msg)** runs a reducer that sets dirty bits; a 16 ms one-shot timer
+coalesces them into one **nvim__redraw** (fallback **redrawstatus! |
+redrawtabline**) plus activity-line updates. A 120 ms spinner runs only while a
+tab is busy or connecting. Background streaming tabs get an unread marker.
 
-**Bridge (nvim_bridge.rs)**
+**rpc.lua** sends **ui/init {protocol: 1, nvim_version, width, height, panels,
+tab}**, enforces a 30 s timeout and 1 MiB line cap, fails pending requests on
+bridge exit, and stops by closing stdin. Handler errors are caught and logged.
 
-The module deliberately has **one owner** for all UI state:
+**chat.lua**
 
-- **AppState** holds initialization, the optional **Arc<AcpSession>**,
-  connecting/busy flags, a queued prompt, backend/model/reasoning/permission,
-  available models, usage lines, chat entries, fleet snapshot, approvals,
-  settings lines, a bounded log deque, and per-panel revision/sent/dirty/full
-  state.
-- **UiActor** owns **AppState** exclusively. A stdin reader task feeds
-  **mpsc<Inbound>**; background ACP, fleet, and settings tasks feed events into
-  the same channel; a writer task alone writes JSON lines to stdout.
-- **run** selects over outbox capacity, inbound messages, a 30 ms flush tick,
-  and a 15 s fleet refresh tick. It applies the UI permission mode before the
-  next message, starts a queued prompt after connection, and re-syncs session
-  info after connect/prompt/model events.
-- **handle_line** accepts only JSON-RPC 2.0, validates request IDs, requires
-  **ui/init** before **ui/action**, and dispatches only **ui/init** and
-  **ui/action**. Unknown methods return **-32601**; malformed parameters return
-  **-32602**.
-- **UiAction** is deserialized with **deny_unknown_fields** and covers:
-  send prompt, cancel, approve, reject, switch model, switch mode,
-  worker control, open shell, toggle panel, and refresh.
-- **patch** renders a panel to lines, finds the common prefix with the last
-  sent lines, increments the revision, emits **view/patch** with
-  **start/end/lines/extmarks**, and records the sent snapshot. A full rewrite is
-  forced after **ui/init**, explicit refresh, or revision zero.
-- **Event** covers session ready/failed, harness events, permission prompts with
-  diffs, prompt completion, model switching, workers, and settings.
-- **shutdown** rejects pending approvals, cancels a busy session, aborts
-  background tasks, and shuts down the ACP session with a 3 s timeout.
-- **exclusive_stdout** (Unix) duplicates stderr onto fd 1 and keeps the original
-  stdout for the writer, so stray prints from dependencies cannot corrupt the
-  NDJSON stream.
+- Blocks are tracked by extmarks, so a delta is one text edit. Header marks use
+  **right_gravity = false** to stay on a block's first row; the end mark has
+  right gravity only while the block is streaming.
+- Fenced code is highlighted with Vim's regex **markdown** syntax
+  (**g:markdown_fenced_languages**), because **--clean** lacks most parsers.
+- Closed **<details>** regions and code fences fold; prose never does. Code and
+  **<details open>** start open; **<CR>** / **za** toggle.
+- Windows pinned to the bottom follow the stream. **i/a/o** jump to the prompt.
 
-Protocol limits are explicit: 1 MiB line, 64 KiB prompt, 1 KiB reject reason,
-512 KiB per diff side, 64 approvals, 500 log lines, 1000 chat entries, 256 channel
-capacity, 32 queued patches, 64 queued toasts, and a 600 s approval TTL.
+**picker.lua** groups models under headers that navigation skips, offers
+reasoning levels (**Left/Right**, **h/l**, or click), switches backend with
+**Ctrl-b**, handles single and double clicks, and links its highlights to Volt
+groups with plain Neovim fallbacks.
 
-### 4.2 CLI, one-shot mode, and output filtering
+**palette.lua** filters catalog commands (stage 1), then argument candidates
+(stage 2); a line can be executed or moved to the prompt for editing.
+
+**float_term.lua** is a native Neovim terminal, separate from the Rust PTY relay.
+Hiding it keeps the job and scrollback; quitting the UI kills it.
+
+**volt_dashboard.lua** has overview, settings, and workers tabs with clickable
+controls. Its actions are submitted as slash commands or **ui/action**.
+
+**diff.lua** shows old/new with **diffthis** in a new tab: **a** once, **s**
+session, **e** edited, **r** deny, **q** close (stays pending). It returns the
+hash it displayed and restores the original window.
+
+**Main keys** (leader is Space): **1-6** sidebar panels (workers, servers,
+approvals, recordings, debug, settings), **b** sidebar, **d** dashboard, **m**
+model, **M** mode, **B** backend, **n** new tab, **t** terminal, **c** palette,
+**h** saved sessions (**<CR>** resume, **Ctrl-t** new tab), **x** cancel,
+**r** resync, **?** help. **gt/gT** change tabs. Commands use the **:Mh** prefix.
+
+### 4.3 Bridge actor
+
+**UiActor** exclusively owns **AppState**. A stdin reader and background tasks
+feed it through channels, only the writer task writes stdout, and the actor never
+awaits network I/O.
+
+**Two protocols share the actor.** **ui/init** with **nvim_version** or
+**panels** selects the native multi-tab mode. The legacy **ui/action** single
+session (alias **s1**) with revisioned panel patches remains.
+
+**Tabs.** Each **TabState** has a **ReplCore**, optional **AcpSession** and
+**SessionLock**, permission mode, approvals, input history, bridge-local blocks,
+a generation counter (to drop stale background results), and an optional
+recorder. **run_effects** executes core effects in order and batches transcript
+ops into **view/patch {tab, rev, ops}**. A tab connects lazily; a prompt sent
+before the session is ready is held. At most 16 tabs; fleet-worker
+tabs are refused.
+
+**Requests** (in addition to **ui/init**):
+
+| Group | Methods |
+|---|---|
+| Tabs | **tab/open**, **tab/close**, **tab/focus** |
+| REPL | **repl/submit**, **repl/cancel**, **repl/complete** |
+| Approvals and pickers | **approval/decide**, **ui/pick_result** |
+| Views | **view/resync**, **panel/action** |
+| Sessions | **sessions/list**, **sessions/preview**, **sessions/resume** |
+| Logs | **log/subscribe**, **unsubscribe**, **resync**, **clear**, **export**, **get** |
+| Casts | **cast/open**, **cast/ctl**, **cast/close** |
+| Shells | **shell/open**, **shell/input**, **shell/resize**, **shell/close** |
+| Legacy | **ui/action** |
+
+**Notifications:** **view/patch**, **view/snapshot**, **status/update**,
+**catalog/update**, **history/append**, **ui/intent**, **ui/dismiss**,
+**ui/quit**, **approval/requested**, **approval/resolved**, **panel/update**,
+**log/snapshot**, **log/append**, **log/dropped**, **log/stats**,
+**cast/opened**, **cast/frame**, **cast/hud**, **shell/opened**,
+**shell/output**, **shell/exit**, and legacy **view/toast**,
+**view/open_diff**, **view/open_term**. **ui/quit** is a bridge-to-UI
+notification.
+
+A response precedes the notifications its request produced, except for
+**tab/open**, **cast/open**, **shell/open**, and **sessions/resume**, where it
+is placed first so the client learns the new id. Error codes are the JSON-RPC
+standard ones plus **-32001** stale approval, **-32002** denied, and **-32003**
+stale hash.
+
+**Slash parity.** The shared registry parses every REPL command and the bridge
+carries out each one in the UI:
+
+| Commands | Bridge behavior |
+|---|---|
+| **/help /clear /debug /open /diff /replay /servers /recordings** | Core intent or transcript op; **/diff** runs **git diff** with fsmonitor, external diff, and textconv disabled |
+| **/backend /model /mode** | Picker or direct switch; a backend change reconnects the tab |
+| **/session /history** | List, new, resume, or session picker, under a session lock |
+| **/compact /subagent /primer /role** | Same harness-agent facilities as the REPL |
+| **/ls /read /shell !cmd** | Workspace tools; PTY shell |
+| **/status /stats /thoughts /record /exit /quit** | Notices, toggle, recording, **ui/quit** |
+| **/workers /fleet /settings** | Refresh and push the panel |
+
+Known gap: **/settings** ignores its arguments in the bridge, so it only displays
+settings. The dashboard's **rtk** and native-compact toggles therefore do not
+persist. **/debug console** is refused because the UI has no console.
+
+**/record** writes **chat-*.mhrec.jsonl** under **~/.mini_harness/recordings**
+and renders a **.cast** beside it when finished.
+
+Protocol limits: 1 MiB line, 64 KiB prompt or shell input, 1 KiB reject reason,
+512 KiB per diff side, 64 approvals per tab, 600 s approval TTL, 2000 history
+entries, 500 local blocks, 200 sessions per list, 8 casts, 8 shells, 256 channel
+capacity, 32 queued patches, 64 queued toasts.
+
+On shutdown the bridge rejects pending approvals, finishes recordings, and shuts
+sessions down with a 3 s timeout.
+
+### 4.4 Logs, casts, shells, and diagnostics
+
+**LogForwarder** batches up to 256 records every 100 ms, limits sustained rate to
+2000 records/s (burst 5000), merges repeats as **repeat_count**, reports
+**log/dropped**, and sends **log/stats** while unsubscribed. **mh::bridge::io**
+is excluded to prevent feedback loops.
+
+**CastPlayer** loads at most the shared cast size limit, clamps size to 500x200,
+sanitizes every output event, keyframes about every 5 s or 64 KiB, and supports
+pause, seek, markers, and speed 0.25-16. The actor ticks playback every 30 ms.
+
+**PtyRelay** spawns **$SHELL** or **/bin/sh -c** on a PTY in its own session,
+removes **NVIM*** and **MINI_HARNESS_UI*** variables, filters output, and can
+record. **AnsiFilter** passes text, safe C0 controls, and allowlisted CSI/DEC
+sequences; OSC, DCS, APC, queries, and mouse/paste enables are dropped.
+
+**Structured JSONL diagnostics:**
+
+| File | Writer | Content |
+|---|---|---|
+| **nvim-ui.jsonl** | **logger.lua** | Session start, UI errors with traceback and context; override **MINI_HARNESS_NVIM_LOG** |
+| **bridge-diag.jsonl** | **diag.rs** | Redacted **WARN**/**ERROR** records; disable with **MINI_HARNESS_NO_DIAG_FILE=1** |
+| **bridge-stderr.log** | **stdio_guard** | Redacted bridge stderr |
+
+Both JSONL files live in **$XDG_STATE_HOME/mini_harness/**, else
+**~/.mini_harness/logs/**, are **0600**, rotate to **.1** at 2 MiB, and refuse
+non-regular files. **bridge-stderr.log** falls back to
+**~/.local/state/mini_harness/** instead. **:MhUiLog** shows a read-only copy of
+the UI log. The Lua logger's callers must not pass prompts, RPC payloads, or
+tokens. **MINI_HARNESS_LOG** sets the capture filter.
+
+### 4.5 CLI, one-shot mode, and output filtering
 
 **main.rs** defines the **client** CLI:
 
@@ -214,7 +319,7 @@ capacity, 32 queued patches, 64 queued toasts, and a 600 s approval TTL.
 
 Startup path:
 
-1. Apply the RTK preference: **--rtk** forces on, **--no-rtk** forces off,
+1. Install diagnostics (**diag::init_global**), then apply the RTK preference: **--rtk** forces on, **--no-rtk** forces off,
    otherwise the **rtk_condense** setting is consulted.
 2. Resolve the output filter with precedence
    **--final-only** > **--quiet-tools** > **--output-filter**.
@@ -242,7 +347,24 @@ One-shot is non-interactive: every **PermissionPrompt** is immediately rejected,
 and Ctrl+C cancels the ACP turn. The event task drains the channel while the
 prompt runs, so streaming output is not lost at shutdown.
 
-### 4.3 Remote connect and file transfer
+### 4.6 Terminal REPL and /debug
+
+**repl.rs** is the raw-mode terminal frontend: **LineEditor**, suggestions,
+slash commands, local **/ls**, **/read**, **/shell**, worker table, turn
+streaming, permission prompt, and session/model/backend switching and
+compaction. It has its own command handling and does not use **repl-core**.
+
+- **ConsoleLogPrinter** subscribes to the diagnostics store when stderr is a
+  terminal, takes ownership of console output
+  (**harness_core::console::set_owned**), and prints records above the prompt.
+- The REPL installs the **harness-diag** panic hook, which first leaves raw mode
+  and bracketed paste.
+- **debug_cmd.rs** implements **/debug**: **level**, **console
+  <warn|error|off>**, **tail**, **grep**, **clear**, and **export** (new
+  owner-only file, never overwrites). **ConsoleLogFilter** collapses repeats and
+  limits output to 10 lines per second.
+
+### 4.7 Remote connect and file transfer
 
 **SessionSwitcher** is the single connection factory used by both the CLI and the
 Neovim bridge:
@@ -297,7 +419,7 @@ the REPL and Neovim UI in this snapshot do not call it directly.
   control and shell-hostile characters, trims dots, and caps the result at 200
   bytes.
 
-### 4.4 Fleet CLI and login profiles
+### 4.8 Fleet CLI and login profiles
 
 Important boundary: this crate **re-exports** fleet but does not parse fleet
 subcommands. **lib.rs** exposes **harness_agent::fleet** (which includes **ctl**
@@ -345,9 +467,11 @@ Client-side fleet presentation:
   cwd, plus ACP slot usage.
 - The Neovim workers panel refreshes on demand and every 15 s, but only after a
   successful earlier fetch.
-- **open_shell** emits an argv list for **<harness_bin> nvim-bridge --shell
-  <worker> --fleet-server <server>**; Lua accepts it only when argv[0] is the
-  bridge's own harness binary.
+- **open_shell** makes the bridge emit **view/open_term** with an argv list for
+  **<harness_bin> nvim-bridge --shell <worker> --fleet-server <server>**.
+  **panels.lua** can run it (only when argv[0] is the harness binary), but the
+  current **init.lua** neither loads that module nor handles
+  **view/open_term**, so the worker shell does not open from the native UI.
 - **worker_control** (pause/resume/drain/restart) is currently denied in the
   bridge: the fleet ctl protocol has no worker-control method, so the UI directs
   the user to the admin web UI. The Lua keymaps still send the action; Rust
@@ -359,103 +483,88 @@ Client-side fleet presentation:
 
 ### Clean Neovim launch
 
-- The launcher uses **--clean**, an explicit **-u**, **-i NONE**, and
-  **set noexrc nomodeline**, so user vimrc files, plugins, modelines, and exrc
-  files are not loaded.
-- **init.lua** also disables exrc, modeline, swap files, and shada, and the
-  panel/diff buffers use **buftype=nofile**, **swapfile=false**,
-  **undolevels=-1**, and **modeline=false**.
-- **NVIM_APPNAME=mini-harness** keeps Neovim state under the harness app name.
-- The runtime path is escaped before being placed in **:set rtp^=**.
+- **--clean**, explicit **-u**, **-i NONE**, and **set noexrc nomodeline** keep
+  user config and plugins out.
+- **init.lua** stops the Neovim RPC server and disables exrc, modeline, swap,
+  undo files, and shada.
+- **NVIM_APPNAME=mini-harness** separates state; the runtime path is escaped
+  before **:set rtp^=**.
 
 ### Cache and runtime permissions
 
 - Cache base is **XDG_CACHE_HOME** only when absolute, otherwise
   **$HOME/.cache**.
-- The **mini-harness**, **nvim-rt**, and version-hash directories are created
-  **0700**; symlinks and directories owned by another user are refused, and
-  loose permissions are corrected to **0700**.
-- Runtime files are written via an exclusively created temporary file with mode
-  **0600** and then renamed. A planted destination symlink is replaced, not
-  followed, so its target is untouched.
-- Existing files are compared byte for byte; differing files are rewritten.
-  This repairs tampering and ensures a version/hash change gets a fresh runtime.
-- Directories are fsynced after materialization.
+- Runtime directories are **0700**; symlinks and foreign owners are refused.
+- Files are written through an exclusive **0600** temporary file and renamed;
+  tampered files are rewritten and directories fsynced.
 
-### Approval flows
+### Approvals
 
-- Permission prompts are intercepted by the bridge event pump. Diff construction
-  runs in **spawn_blocking**, because it reads files and applies edit arguments.
-- **build_diff** uses an ACP diff content block when present; otherwise it reads
-  the current workspace file through **WorkspaceGuard**, applies single or
-  multi-edit arguments for the proposed side, and falls back to pretty-printed
-  raw request JSON so the user never approves something unseen. Each diff side
-  is truncated at 512 KiB.
-- Approval IDs are random 16-byte hex values prefixed **ap_**. They are
-  one-shot: taking an approval removes it. Duplicate or expired IDs return
-  **ERR_STALE_APPROVAL**.
-- The queue is capped at 64. Expired approvals, cancel, EOF, and shutdown all
-  reject pending requests. A reply that can no longer be delivered produces a
-  warning toast.
-- Approve-once maps to the backend's **allow_once** option and rejects if that
-  option is absent; it never widens a one-time approval. Approve-session
-  prefers **allow_always** and falls back to **allow_once**.
-- **--deny-auto-all** prevents the UI from switching to auto-all, and
-  **--no-connect** runs the UI without an agent session.
+- Diffs are built in **spawn_blocking** from the ACP diff block or the current
+  file plus edit arguments, falling back to raw request JSON.
+- In tabs, each approval carries SHA-256 over path, old, and new text. A
+  mismatching decision returns **ERR_STALE_HASH** and stays pending. Wire ids
+  are **ap_<tab>_<n>**.
+- Legacy approvals use random one-shot **ap_** ids.
+- **AllowEdited** is accepted only if the content is unchanged, because edited
+  content cannot be delivered to the agent.
+- A full queue, expiry, cancel, tab close, and shutdown reject requests.
+- Approve-once never widens: it needs the backend's **allow_once** option.
+  Approve-session prefers **allow_always**.
+- **--deny-auto-all** blocks switching to auto-all.
 
-### Protocol and command isolation
+### Protocol and process isolation
 
-- The bridge accepts only newline-delimited JSON-RPC 2.0, enforces a 1 MiB line
-  cap, validates IDs, requires initialization, and deserializes actions with
-  unknown fields denied.
-- Prompt and reject-reason sizes, approval count, chat/log growth, outbox
-  growth, and channel capacity are all bounded.
-- On Unix, fd 1 is redirected to stderr after the real stdout is captured, so
-  accidental prints cannot inject bytes into the UI protocol.
-- The terminal command is an argv list; Lua checks that argv[0] is exactly the
-  harness binary returned by **ui/init** and that every element is a string.
-  Shell execution is never requested through a shell string.
-- Remote and fleet tokens are read from environment variables by the bridge;
-  the worker shell deliberately inherits the token rather than placing it on
-  argv.
-- The REPL permission prompt handles Ctrl+C, Esc, Ctrl+D, numeric choices, and
-  y/a/n shortcuts, and always sends a reject decision on cancellation or EOF.
-- One-shot mode rejects every permission prompt because there is no interactive
-  approver.
+- Newline-delimited JSON-RPC 2.0 only, bounded lines, validated ids,
+  initialization required; legacy actions deny unknown fields.
+- On Unix the bridge takes the real stdout and redirects fd 1/2 into the logger,
+  so stray prints cannot corrupt the protocol.
+- Records are redacted by **harness-diag** before storage or forwarding.
+- Tokens are read from environment variables, not placed on argv.
 
-### Workspace and file-transfer confinement
+### Workspace, shells, and file access
 
-- **WorkspaceGuard** is constructed from **--cwd**; **--allow-outside-workspace**
-  is an explicit opt-out.
-- Local **/ls**, **/read**, **/shell**, diff reads, and file transfers resolve
-  paths through the guard.
-- Transfers are size-limited, chunk-limited, name-sanitized, written to a
-  workspace temp file, SHA-256 verified, fsynced, and renamed without
-  overwriting an existing file.
-- WorkspaceGuard and transfer checks are application-level controls; they are
-  not themselves an OS sandbox. Local shell execution can additionally use
-  harness-core's sandbox, but this crate does not isolate the agent process
-  itself; agent command execution remains governed by the harness-agent
-  permission mode and the backend.
+- **WorkspaceGuard** confines **/ls**, **/read**, **/diff**, diff reads, tab and
+  shell **cwd**, and transfers; **--allow-outside-workspace** opts out of it.
+- **cast/open** accepts only files inside the workspace, or under
+  **~/.mini_harness/recordings** or **cache/casts**.
+- **log/export** needs an absolute, new path.
+- Shells are user-initiated local processes: they are **not** sandboxed or gated
+  by the agent permission mode. **shell/open** is refused for remote-server
+  tabs. The floating terminal is likewise an unrestricted local shell. A shell's
+  starting directory does not confine what it can access.
+- Session locks stop two frontends that use **repl-core** locking from writing
+  one session; they are advisory.
+- One-shot mode rejects every permission prompt. The REPL prompt always sends a
+  reject on cancellation or EOF.
+- Transfers are size-limited, name-sanitized, SHA-256 verified, fsynced, and
+  renamed without overwriting.
+- These are application-level controls, not an OS sandbox.
 
 ## 6. Testing
 
-The crate contains **39** unit tests: 8 in **nvim_bridge.rs**, 5 in
-**nvim_launcher.rs**, 15 in **session.rs**, and 11 in **repl.rs**. There is no
-**tests/** directory in **crates/client**; the only test dependency is
-**tempfile**.
+Counts are from the source.
 
-| Area | Tests and coverage |
-|---|---|
-| **nvim_launcher.rs** (5) | Leading **--** restoration; deterministic 16-hex bundle hash; extraction writes all files and repairs tampering; private directories, mode 0700/0600, symlink refusal; optional headless Neovim load of the extracted runtime (skipped if **nvim** is not installed). |
-| **nvim_bridge.rs** (8) | Duplex-stream UI harness: **ui/init** and action round trip; protocol error codes; oversized-line rejection and stream recovery; monotonic patch revisions and change-only patches; one-shot approvals and stale IDs; approval expiry and EOF rejection; worker inventory, terminal argv, and denied worker control; diff construction from edit arguments. |
-| **session.rs** (15) | Cache-change notices; backend-switch replay setting and token budget; native compact with a Python mock ACP server; file-transfer approval gate; upload chunking and hashing; download verification and no-overwrite; name sanitization; Raw/Clean/Final output filters. |
-| **repl.rs** (11) | Permission choice parsing; subagent argument parsing (including role syntax); line editor UTF-8/Turkish editing and shortcuts; paste sanitization; history draft preservation and duplicate skipping; command/model/session/settings suggestions; display width and wrapped cursor position; grapheme movement and deletion. |
+| Rust module | Tests | Coverage |
+|---|---|---|
+| **nvim_bridge.rs** | 28 | protocol and legacy actions; tabs, core effects, pickers, approvals, slash commands, sessions, locks |
+| **ansi_filter.rs** | 15 | allowlist and chunk-split sequences |
+| **cast_player.rs** | 15 | loading, playback, seeking, sanitization |
+| **session.rs** | 15 | compaction, transfers, output filters |
+| **repl.rs** | 11 | parsing, line editor, suggestions |
+| **nvim_launcher.rs** | 8 | extraction, permissions, arguments, debug cinema, optional headless load |
+| **debug_cmd.rs** | 6 | **/debug** and console filtering |
+| **log_forwarder.rs** | 6 | batching, limits, snapshots, export |
+| **pty_relay.rs** | 6 | PTY behavior |
+| **diag.rs** | 4 | log path, rotation, symlink refusal, sink |
 
-Useful commands:
+**nvim/tests/run.lua** is a zero-plugin headless suite (62 test cases) covering
+chat, prompt, logger, pickers, debug, shell, cast, sidebar, diff, rpc, store, and
+the integrated **init.lua** (dashboard, terminal, palette, sessions). **cargo
+test** does not run it:
 
-- **cargo test -p client** runs the crate's unit tests.
-- The workspace root also has end-to-end tests that exercise this crate when
-  their features are enabled: **e2e_acp_and_remote** (server + client),
-  **e2e_fleet**, **e2e_tls_and_fleet_tool**, and **e2e_tunnels** (server +
-  worker + client, with admin-web for tunnels).
+- **nvim --headless -u NONE -l crates/client/nvim/tests/run.lua**
+- **cargo test -p client**
+- Workspace end-to-end tests also exercise this crate when their features are
+  enabled: **e2e_acp_and_remote**, **e2e_fleet**, **e2e_tls_and_fleet_tool**,
+  and **e2e_tunnels**.

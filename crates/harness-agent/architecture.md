@@ -1,7 +1,7 @@
 # harness-agent Architecture
 
 **Crate:** crates/harness-agent (package harness-agent 0.1.0, edition 2024, publish = false)
-**Size:** 23 Rust files, about 20.4k lines including tests.
+**Size:** 25 Rust files, about 20.5k lines including tests.
 **Kind:** library crate, no binary target.
 
 ## 1. Purpose & Role in Workspace
@@ -36,6 +36,7 @@ The crate deliberately does not implement filesystem tools, shell sandboxing, RP
 | ring | SHA-256 for primer hashing and fleet file digests; secure random for broker tokens. |
 | serde, serde_json | Settings, history, ACP wire payloads, MCP JSON-RPC, fleet protocol. |
 | tokio | Async process, I/O, channels, synchronization, timeouts, Unix sockets. |
+| tracing | Logging facade only (no subscriber); the primer fork fallback warns under target mh::acp. |
 | rustls, rustls-pemfile, tokio-rustls, webpki-roots | Declared TLS stack; TLS connection setup is reached through harness-core tls. |
 | libc (unix) | UID ownership checks for broker runtime directory. |
 | tempfile (dev) | Hermetic test directories. |
@@ -118,7 +119,7 @@ The process pool shares one ACP process between several sessions:
 Cache/primer optimizations:
 
 - Primer: deterministic text built from a depth-3 layout (max 400 entries) and a fixed source list (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, Cargo.toml, GEMINI.md, README.md, go.mod, graphify-out/GRAPH_REPORT.md, package.json, pyproject.toml), with 8 KiB per file and 32 KiB total limits. It is cached under .mini_harness/primer.md and regenerated only when the source hash changes.
-- Forked primer base: when the agent advertises session/fork and there is no resume request, the process keeps a primer-only base session. New sessions fork it, inheriting the directive/primer conversation. Any base or fork failure disables forking for that process and falls back to prepending the static primer text.
+- Forked primer base: when the agent advertises session/fork and there is no resume request, the process keeps a primer-only base session. New sessions fork it, inheriting the directive/primer conversation. Any base or fork failure disables forking for that process and falls back to prepending the static primer text. A base-session failure is logged through tracing, and also to stderr unless harness_core::console::owned() is set.
 - Prefix stability: the strict-tools directive, role directive and advisor prefix are constant text; dynamic details are placed at the end. Plan-mode text is constant across planning turns.
 - StaggerGate: background subagents with the same backend/model/reasoning/cwd wait for the leader's first output chunk (20 s timeout, gate fresh for 300 s) so they hit a warm provider prompt cache instead of writing it concurrently.
 - Usage telemetry records cache_read, cache_write, input/output/thought totals, computes cache-hit percentage, and tracks fork successes and fallbacks.
