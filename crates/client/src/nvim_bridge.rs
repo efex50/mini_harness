@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use harness_diag::LogStore;
+use harness_diag::{CaptureHandle, Diag, LogStore};
 use repl_core::{
-    ApprovalDecision, ApprovalView, Catalog, CatalogItem, ConfinedPath, CoreInput, Effect,
-    NoticeLevel, PathConfiner, ReplCommand, ReplCore, ReplEvent, SessionEvent, SessionLock,
-    StatusSnapshot, TranscriptOp, UiIntent, sha256_hex,
+    ApprovalDecision, ApprovalView, BlockId, BlockKind, Catalog, CatalogItem, ConfinedPath,
+    CoreInput, CoreState, Effect, EventRecorder, FinishStatus, LockError, NoticeLevel,
+    PathConfiner, ReplCommand, ReplCore, ReplEvent, SessionEvent, SessionLock, StatusSnapshot,
+    TranscriptBlock, TranscriptOp, UiIntent, export_cast, read_recording, sha256_hex,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,18 +33,29 @@ use crate::acp::AcpSession;
 use crate::acp::callbacks::{HarnessEvent, PendingPermission, PermissionDecision};
 use crate::cast_player::{CastFrame, CastPlayer, encode_base64};
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
+use crate::debug_cmd::{ConsoleThreshold, DebugCommand};
 use crate::fleet::ctl::{
     FleetClientTarget, FleetListSnapshot, OutputFormat, fetch_fleet_list,
     resolve_fleet_client_target, run_fleet_exec,
 };
 use crate::fleet::profiles::{default_profiles_path, load_profiles};
 use crate::fleet::proto::{b64_decode, random_hex_secure, validate_worker_id};
+use crate::history::{HistoryEntry, HistoryStore, SessionSummary};
 use crate::log_forwarder::{LogForwarder, LogSubscription};
 use crate::pty_relay::{PtyEvent, PtyRelay};
-use crate::session::SessionSwitcher;
-use crate::settings::load_settings;
+use crate::session::{
+    SessionSwitcher, compact_active_session, compact_preview, resolve_session_target,
+    try_native_compact,
+};
+use crate::settings::{
+    apply_role_command, default_settings_path, format_roles_setting, load_settings,
+    load_settings_from, save_settings_to,
+};
 use crate::tls::TlsClientOptions;
 use crate::tools::WorkspaceGuard;
+use crate::tools::ls::{LsArgs, run_ls};
+use crate::tools::read::{ReadArgs, run_read};
+use crate::tools::subagent::{SubagentArgs, run_subagent};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -65,7 +77,18 @@ pub const DEFAULT_TAB: &str = "t1";
 const MAX_TABS: usize = 16;
 const MAX_TAB_HISTORY: usize = 2000;
 const DEFAULT_LOG_SNAPSHOT: usize = 1000;
-const TAB_METHODS: [&str; 24] = [
+/// Ids of blocks and pickers made by the bridge itself, clear of the core's counters. Kept
+/// small enough that Lua formats them without exponent notation.
+const LOCAL_ID_BASE: u64 = 1_000_000_000;
+const MAX_LOCAL_BLOCKS: usize = 500;
+const MAX_REPLAY_TURNS: usize = 200;
+const MAX_OUTPUT_BYTES: usize = 128 * 1024;
+const DEFAULT_SESSION_LIMIT: usize = 50;
+const MAX_SESSION_LIMIT: usize = 200;
+const TAB_METHODS: [&str; 27] = [
+    "sessions/list",
+    "sessions/preview",
+    "sessions/resume",
     "tab/open",
     "tab/close",
     "tab/focus",
@@ -280,6 +303,27 @@ pub enum TabEvent {
     },
     Info(Result<SessionInfo, String>),
     Timer(u64),
+    /// Result of a background command (`/subagent`, `/diff`).
+    Output {
+        label: String,
+        lang: &'static str,
+        result: Result<String, String>,
+    },
+    /// `/compact` finished; `generation` detects a session replaced meanwhile.
+    Compacted {
+        generation: u64,
+        result: Result<Option<Box<Compacted>>, String>,
+        done_tx: mpsc::UnboundedSender<(u64, Result<String, String>)>,
+    },
+}
+
+/// The fresh session produced by a summarizing `/compact`.
+pub struct Compacted {
+    session: Arc<AcpSession>,
+    info: SessionInfo,
+    turn_count: usize,
+    summarizer: String,
+    summary: String,
 }
 
 pub enum Inbound {
@@ -323,6 +367,12 @@ pub struct BridgeConfig {
     pub logs: Option<LogStore>,
     /// Holds `recordings/` and `cache/casts/`; normally `~/.mini_harness`.
     pub data_dir: Option<PathBuf>,
+    /// Overrides the default conversation history directory.
+    pub history_dir: Option<PathBuf>,
+    /// Overrides the default `settings.json` edited by `/role`.
+    pub settings_path: Option<PathBuf>,
+    /// Lets `/debug level` change what `logs` captures.
+    pub capture: Option<CaptureHandle>,
 }
 
 impl Default for BridgeConfig {
@@ -335,6 +385,9 @@ impl Default for BridgeConfig {
             approval_ttl: APPROVAL_TTL,
             logs: None,
             data_dir: std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mini_harness")),
+            history_dir: None,
+            settings_path: None,
+            capture: None,
         }
     }
 }
@@ -422,6 +475,22 @@ struct TabState {
     next_approval: u64,
     pick: Option<u64>,
     history: Vec<String>,
+    /// The command word as typed; the core folds `/resume` and `/sessions` into `/session`.
+    slash_alias: Option<String>,
+    /// Picker opened by the bridge for sessions; the core does not know about it.
+    session_pick: Option<u64>,
+    /// Blocks added by the bridge, each with the id of the core block it follows.
+    local_blocks: Vec<(Option<u64>, TranscriptBlock)>,
+    next_local: u64,
+    /// Bumped whenever the session is replaced, to drop stale background results.
+    generation: u64,
+    compacting: bool,
+    recorder: Option<TabRecorder>,
+}
+
+struct TabRecorder {
+    recorder: EventRecorder<std::io::BufWriter<std::fs::File>>,
+    path: PathBuf,
 }
 
 impl TabState {
@@ -452,6 +521,13 @@ impl TabState {
             next_approval: 0,
             pick: None,
             history: Vec::new(),
+            slash_alias: None,
+            session_pick: None,
+            local_blocks: Vec::new(),
+            next_local: 0,
+            generation: 0,
+            compacting: false,
+            recorder: None,
             spec,
         };
         // Nobody is listening yet; the effects are re-derived from the core on demand.
@@ -1032,7 +1108,9 @@ impl UiActor {
         let pos = match method {
             "ui/init" => 0,
             // The client must learn the new id before notifications that carry it.
-            "tab/open" | "cast/open" | "shell/open" => mark.min(self.outbox.len()),
+            "tab/open" | "cast/open" | "shell/open" | "sessions/resume" => {
+                mark.min(self.outbox.len())
+            }
             _ => self.outbox.len(),
         };
         self.outbox.insert(pos, response);
@@ -2129,6 +2207,12 @@ impl UiActor {
         let mut ops = Vec::new();
         while let Some(effect) = queue.pop_front() {
             if let Effect::Emit(ReplEvent::Transcript(op)) = effect {
+                if let Some(tab) = self.state.tabs.get_mut(id) {
+                    if op == TranscriptOp::Clear {
+                        tab.local_blocks.clear();
+                    }
+                    record_event(tab, &ReplEvent::Transcript(op.clone()));
+                }
                 ops.push(wire_op(op));
                 continue;
             }
@@ -2181,6 +2265,9 @@ impl UiActor {
         let Some(tab) = self.state.tabs.get_mut(id) else {
             return;
         };
+        if !matches!(event, ReplEvent::Transcript(_)) {
+            record_event(tab, &event);
+        }
         match event {
             // Batched by `run_effects`.
             ReplEvent::Transcript(_) => {}
@@ -2363,18 +2450,11 @@ impl UiActor {
                 }
             }
             UiIntent::TogglePanel { panel } => self.push_panel(&panel),
-            UiIntent::OpenDebug { .. } => {
-                self.tab_notice(id, NoticeLevel::Info, "press <Space>5 for the debug panel");
-            }
+            UiIntent::OpenDebug { args } => self.slash_debug(id, &args),
             UiIntent::OpenShellTerm { command } => self.slash_shell(id, command.as_deref()),
             UiIntent::OpenReplay { target } => self.slash_replay(id, target.as_deref()),
-            UiIntent::OpenDiff { .. } | UiIntent::OpenFile { .. } => {
-                self.tab_notice(
-                    id,
-                    NoticeLevel::Warn,
-                    "this command is not available in the Neovim UI yet; use the terminal REPL",
-                )
-            }
+            UiIntent::OpenFile { path } => self.slash_read(id, &path),
+            UiIntent::OpenDiff { path } => self.slash_diff(id, &path),
         }
     }
 
@@ -2431,6 +2511,11 @@ impl UiActor {
         drop(tab.lock.take());
         tab.connecting = false;
         tab.done_tx = None;
+        tab.generation += 1;
+        tab.compacting = false;
+        if let Some(spec) = tab.spec.as_mut() {
+            spec.config.resume_session = None;
+        }
         match tab.session.take() {
             Some(session) => {
                 let busy = tab.status.busy;
@@ -2636,11 +2721,16 @@ impl UiActor {
             "exit" | "quit" => {
                 self.notify_ui("ui/quit", json!({"tab": id}));
             }
-            other => self.tab_notice(
-                id,
-                NoticeLevel::Warn,
-                format!("/{other} is not available in the Neovim UI yet; use the terminal REPL"),
-            ),
+            "ls" => self.slash_ls(id, args),
+            "read" => self.slash_read(id, args),
+            "primer" => self.slash_primer(id, args),
+            "role" => self.slash_role(id, args),
+            "compact" => self.slash_compact(id, args),
+            "subagent" => self.slash_subagent(id, args),
+            "record" => self.slash_record(id, args),
+            "history" => self.slash_history(id, args),
+            "session" => self.slash_session(id, args),
+            other => self.tab_notice(id, NoticeLevel::Error, format!("unknown command: /{other}")),
         }
     }
 
@@ -2746,7 +2836,10 @@ impl UiActor {
                 message: "no agent session; restart `ui` without --no-connect".into(),
             });
         }
-        if tab.session.is_some() {
+        if tab.compacting {
+            // Sent once the compaction has finished.
+            tab.pending_prompt = Some(text);
+        } else if tab.session.is_some() {
             self.start_tab_turn(id, text);
         } else {
             tab.pending_prompt = Some(text);
@@ -2792,6 +2885,13 @@ impl UiActor {
                     self.tasks
                         .push(tokio::spawn(close_session(session, Vec::new(), false)));
                 }
+                TabEvent::Compacted {
+                    result: Ok(Some(c)),
+                    ..
+                } => {
+                    self.tasks
+                        .push(tokio::spawn(close_session(c.session, Vec::new(), false)));
+                }
                 _ => {}
             }
             return;
@@ -2801,6 +2901,15 @@ impl UiActor {
             TabEvent::Ready(session, info) => {
                 tab.connecting = false;
                 let mut contention = None;
+                let resumed = session.resumed_mode();
+                let requested = tab
+                    .spec
+                    .as_mut()
+                    .and_then(|s| s.config.resume_session.take());
+                // A context seed continues under a new session id, which needs its own lock.
+                if requested.is_some_and(|r| r != session.session_id()) {
+                    tab.lock = None;
+                }
                 if tab.lock.is_none() {
                     let url = tab.server().unwrap_or("local").to_string();
                     match SessionLock::try_acquire_as(&url, session.session_id(), "nvim") {
@@ -2834,6 +2943,9 @@ impl UiActor {
                     self.tab_notice(id, NoticeLevel::Warn, warning);
                 }
                 self.tab_notice(id, NoticeLevel::Info, format!("connected to {name}"));
+                if let Some(mode) = resumed {
+                    self.replay_resumed(id, mode);
+                }
                 if let Some(text) = queued {
                     self.start_tab_turn(id, text);
                 }
@@ -2916,6 +3028,27 @@ impl UiActor {
             }
             TabEvent::Info(Err(err)) => self.tab_notice(id, NoticeLevel::Error, err),
             TabEvent::Timer(token) => self.feed(id, CoreInput::Timer(token)),
+            TabEvent::Output {
+                label,
+                lang,
+                result,
+            } => match result {
+                Ok(text) => {
+                    let body = format!("{label}\n{}", fenced(lang, &text));
+                    self.push_block(id, BlockKind::System, &body);
+                    self.tab_notice(id, NoticeLevel::Info, format!("{label} finished"));
+                }
+                Err(err) => {
+                    let message = format!("{label} failed: {err}");
+                    self.push_block(id, BlockKind::Error, &message);
+                    self.tab_notice(id, NoticeLevel::Error, message);
+                }
+            },
+            TabEvent::Compacted {
+                generation,
+                result,
+                done_tx,
+            } => self.finish_compact(id, generation, result, done_tx),
         }
     }
 
@@ -3201,6 +3334,9 @@ impl UiActor {
             m if m.starts_with("log/") => return self.log_method(m, params),
             m if m.starts_with("cast/") => return self.cast_method(m, params),
             m if m.starts_with("shell/") => return self.shell_method(m, params),
+            "sessions/list" => return self.sessions_list(params),
+            "sessions/preview" => return self.sessions_preview(params),
+            "sessions/resume" => return self.sessions_resume(params),
             _ => {}
         }
         let id = self.require_tab(params)?;
@@ -3218,6 +3354,9 @@ impl UiActor {
                 }
                 if text.len() > MAX_PROMPT_BYTES {
                     return Err(invalid_params("prompt exceeds 64 KiB; split it"));
+                }
+                if let Some(tab) = self.state.tabs.get_mut(&id) {
+                    tab.slash_alias = text.split_whitespace().next().map(str::to_string);
                 }
                 self.feed(&id, CoreInput::Cmd(ReplCommand::Submit(text.to_string())));
                 Ok(json!({"accepted": true}))
@@ -3255,6 +3394,18 @@ impl UiActor {
                 .filter(|_| !cancelled)
                 .map(str::to_string);
                 if let Some(tab) = self.state.tabs.get_mut(&id)
+                    && tab.session_pick == Some(pick_id)
+                {
+                    tab.session_pick = None;
+                    tab.pick = None;
+                    if let Some(session) = value
+                        && let Err(err) = self.resume_in_tab(&id, &session)
+                    {
+                        self.tab_notice(&id, NoticeLevel::Error, err);
+                    }
+                    return Ok(json!({"ok": true}));
+                }
+                if let Some(tab) = self.state.tabs.get_mut(&id)
                     && tab.pick == Some(pick_id)
                 {
                     tab.pick = None;
@@ -3280,9 +3431,8 @@ impl UiActor {
         };
         tab.rev += 1;
         let snapshot = tab.core.snapshot();
-        let blocks: Vec<Value> = snapshot
-            .blocks
-            .iter()
+        let blocks: Vec<Value> = merged_blocks(&snapshot.blocks, &tab.local_blocks)
+            .into_iter()
             .map(|b| {
                 json!({"id": b.id, "kind": b.kind, "title": b.title, "text": b.text,
                        "status": b.status, "finished": b.status.is_some()})
@@ -3403,6 +3553,13 @@ impl UiActor {
                 let _ = a.pending.reply.send(PermissionDecision::Reject);
             }
             drop(tab.lock.take());
+            let recorder = tab.recorder.take();
+            if let Some(recorder) = recorder {
+                // The tab is gone, so a failure can only be logged.
+                if let Err(err) = finish_recording(recorder) {
+                    tracing::warn!(target: "mh::bridge", "recording not saved: {err:#}");
+                }
+            }
             match tab.session.take() {
                 // The cancel queued above may be aborted, so `close_session` repeats it.
                 Some(session) => {
@@ -3432,6 +3589,11 @@ impl UiActor {
                 let _ = a.pending.reply.send(PermissionDecision::Reject);
             }
             let tasks = std::mem::take(&mut tab.tasks);
+            if let Some(recorder) = tab.recorder.take()
+                && let Err(err) = finish_recording(recorder)
+            {
+                tracing::warn!(target: "mh::bridge", "recording not saved: {err:#}");
+            }
             match tab.session.take() {
                 Some(session) => close_session(session, tasks, tab.status.busy).await,
                 None => tasks.iter().for_each(JoinHandle::abort),
@@ -4646,6 +4808,7 @@ pub async fn run_from_args(args: &[String]) -> anyhow::Result<()> {
     let stdout = exclusive_stdout()?;
     if let Some(diag) = diag {
         harness_diag::install_panic_hook(diag.store.clone(), || {});
+        cfg.capture = Some(diag.capture);
         cfg.logs = Some(diag.store);
     }
     let handle = start(tokio::io::stdin(), stdout, cfg)?;
@@ -4689,6 +4852,999 @@ async fn run_worker_shell(target: &FleetClientTarget, worker: &str) -> anyhow::R
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Slash commands and saved sessions
+// ---------------------------------------------------------------------------
+
+fn record_event(tab: &mut TabState, event: &ReplEvent) {
+    if let Some(rec) = tab.recorder.as_mut()
+        && let Err(err) = rec.recorder.record(event)
+    {
+        tracing::warn!(target: "mh::bridge", "recording stopped: {err:#}");
+        tab.recorder = None;
+    }
+}
+
+/// Closes a recording and renders it as an asciicast next to it.
+fn finish_recording(rec: TabRecorder) -> anyhow::Result<(PathBuf, PathBuf)> {
+    use std::io::Write as _;
+    let TabRecorder { recorder, path } = rec;
+    recorder.finish()?;
+    let events = read_recording(std::io::BufReader::new(std::fs::File::open(&path)?))?;
+    let name = path.to_string_lossy();
+    let cast = PathBuf::from(format!(
+        "{}.cast",
+        name.strip_suffix(".mhrec.jsonl").unwrap_or(&name)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut out = std::io::BufWriter::new(options.open(&cast)?);
+    export_cast(&events, 100, 30, &mut out)?;
+    out.flush()?;
+    Ok((path, cast))
+}
+
+/// Core blocks with the bridge's own blocks placed where they were added.
+fn merged_blocks<'a>(
+    core: &'a [TranscriptBlock],
+    local: &'a [(Option<u64>, TranscriptBlock)],
+) -> Vec<&'a TranscriptBlock> {
+    let known = |anchor: u64| core.iter().any(|b| b.id.0 == anchor);
+    let mut out: Vec<&TranscriptBlock> = local
+        .iter()
+        .filter(|(anchor, _)| !anchor.is_some_and(known))
+        .map(|(_, b)| b)
+        .collect();
+    for block in core {
+        out.push(block);
+        out.extend(
+            local
+                .iter()
+                .filter(|(anchor, _)| *anchor == Some(block.id.0))
+                .map(|(_, b)| b),
+        );
+    }
+    out
+}
+
+/// A Markdown fence longer than any backtick run in `text`, with oversized output cut.
+fn fenced(lang: &str, text: &str) -> String {
+    let mut end = text.len().min(MAX_OUTPUT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clean = repl_core::reducer::strip_controls(&text[..end]);
+    let longest = clean.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    let cut = if end < text.len() {
+        "\n… [output truncated]"
+    } else {
+        ""
+    };
+    format!(
+        "{fence}{lang}\n{}{cut}\n{fence}\n",
+        clean.trim_end_matches('\n')
+    )
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn relative_time(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        0..60 => "just now".into(),
+        s @ 60..3600 => format!("{}m ago", s / 60),
+        s @ 3600..86400 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86400),
+    }
+}
+
+/// `YYYY-MM-DD HH:MM UTC` (Howard Hinnant's civil-from-days).
+fn utc_time(secs: u64) -> String {
+    let z = secs / 86400 + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let rem = secs % 86400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+/// Whether any frontend, this one included, holds the session.
+fn session_locked(url: &str, session_id: &str) -> bool {
+    matches!(
+        SessionLock::try_acquire_as(url, session_id, "nvim"),
+        Err(LockError::AlreadyLocked { .. })
+    )
+}
+
+fn session_json(s: &SessionSummary, url: &str, now: u64) -> Value {
+    let locked = session_locked(url, &s.session_id);
+    let model = s.model.as_deref().filter(|m| !m.is_empty());
+    let first_prompt = compact_preview(&s.preview, 80);
+    let marker = if locked { "🔒 " } else { "" };
+    json!({
+        "id": s.session_id,
+        "label": format!(
+            "{marker}{}  {}",
+            relative_time(s.updated_at_secs, now),
+            if first_prompt.is_empty() { s.session_id.as_str() } else { first_prompt.as_str() }
+        ),
+        "detail": format!(
+            "{}/{} · {} messages · {}",
+            s.backend,
+            model.unwrap_or("default"),
+            s.turn_count,
+            s.session_id
+        ),
+        "backend": s.backend,
+        "model": model,
+        "message_count": s.turn_count,
+        "updated_at": s.updated_at_secs,
+        "locked": locked,
+        "first_prompt": first_prompt,
+    })
+}
+
+/// Splits `/subagent` arguments; without a leading backend or role the whole text is the task.
+fn parse_subagent_slash(args: &str) -> Result<SubagentArgs, &'static str> {
+    let first = args.split_whitespace().next().unwrap_or("");
+    let head = first.split('/').next().unwrap_or("");
+    let names_target = parse_backend_name(head).is_ok()
+        || matches!(head, "coder" | "designer" | "fast" | "custom");
+    if names_target || first.is_empty() {
+        return crate::repl::parse_subagent_args(args);
+    }
+    Ok(SubagentArgs {
+        prompt: args.trim().to_string(),
+        ..Default::default()
+    })
+}
+
+impl UiActor {
+    /// Adds a finished block to a tab's transcript outside any agent turn.
+    fn push_block(&mut self, id: &str, kind: BlockKind, text: &str) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let block_id = BlockId(LOCAL_ID_BASE + tab.next_local);
+        tab.next_local += 1;
+        let anchor = tab.core.snapshot().blocks.last().map(|b| b.id.0);
+        let block = TranscriptBlock {
+            id: block_id,
+            kind,
+            title: None,
+            text: text.to_string(),
+            status: Some(FinishStatus::Complete),
+        };
+        let ops = [
+            TranscriptOp::Append {
+                block: TranscriptBlock {
+                    status: None,
+                    ..block.clone()
+                },
+            },
+            TranscriptOp::Finish {
+                id: block_id,
+                status: FinishStatus::Complete,
+            },
+        ];
+        for op in &ops {
+            record_event(tab, &ReplEvent::Transcript(op.clone()));
+        }
+        if tab.local_blocks.len() >= MAX_LOCAL_BLOCKS {
+            tab.local_blocks.remove(0);
+        }
+        tab.local_blocks.push((anchor, block));
+        let mut wire: Vec<Value> = ops.into_iter().map(wire_op).collect();
+        self.push_patch(id, &mut wire);
+    }
+
+    fn history_store(&self) -> HistoryStore {
+        self.cfg
+            .history_dir
+            .clone()
+            .map_or_else(HistoryStore::default_store, HistoryStore::new)
+    }
+
+    /// The tab's workspace, or a notice saying how to get one.
+    fn require_workspace(&mut self, id: &str) -> Option<WorkspaceGuard> {
+        let guard = self.workspace_guard(id).cloned();
+        if guard.is_none() {
+            self.tab_notice(
+                id,
+                NoticeLevel::Error,
+                "no workspace; restart `ui` without --no-connect",
+            );
+        }
+        guard
+    }
+
+    fn show_result(&mut self, id: &str, label: &str, lang: &str, result: anyhow::Result<String>) {
+        match result {
+            Ok(text) => {
+                let body = format!("{label}\n{}", fenced(lang, &text));
+                self.push_block(id, BlockKind::System, &body);
+            }
+            Err(err) => self.tab_notice(id, NoticeLevel::Error, format!("{label}: {err:#}")),
+        }
+    }
+
+    fn slash_ls(&mut self, id: &str, args: &str) {
+        let Some(guard) = self.require_workspace(id) else {
+            return;
+        };
+        let path = (!args.trim().is_empty()).then(|| args.trim().to_string());
+        let label = format!("/ls {}", path.as_deref().unwrap_or("."));
+        let result = run_ls(
+            &guard,
+            LsArgs {
+                path,
+                ..Default::default()
+            },
+        );
+        self.show_result(id, &label, "", result);
+    }
+
+    /// `/read <path> [offset] [limit]`.
+    fn slash_read(&mut self, id: &str, args: &str) {
+        let mut words = args.split_whitespace();
+        let Some(path) = words.next() else {
+            self.tab_notice(
+                id,
+                NoticeLevel::Warn,
+                "usage: /read <path> [offset] [limit]",
+            );
+            return;
+        };
+        let mut numbers = [None, None];
+        for (slot, word) in numbers.iter_mut().zip(words) {
+            let Ok(n) = word.parse::<usize>() else {
+                self.tab_notice(
+                    id,
+                    NoticeLevel::Error,
+                    format!("/read: not a number: {word}"),
+                );
+                return;
+            };
+            *slot = Some(n);
+        }
+        let Some(guard) = self.require_workspace(id) else {
+            return;
+        };
+        let result = run_read(
+            &guard,
+            ReadArgs {
+                path: path.to_string(),
+                offset: numbers[0],
+                limit: numbers[1],
+                ..Default::default()
+            },
+        );
+        // The numbered listing is not source code, so it gets no language.
+        self.show_result(id, &format!("/read {path}"), "", result);
+    }
+
+    fn slash_diff(&mut self, id: &str, path: &str) {
+        let Some(guard) = self.require_workspace(id) else {
+            return;
+        };
+        let resolved = match guard.resolve_existing(path) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.tab_notice(id, NoticeLevel::Error, format!("/diff: {err:#}"));
+                return;
+            }
+        };
+        let label = format!("/diff {path}");
+        let inbound = self.inbound.clone();
+        let tab = id.to_string();
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(async move {
+            // Repository configuration must not be able to run programs from here.
+            let output = tokio::process::Command::new("git")
+                .args(["-c", "core.fsmonitor=false", "-C"])
+                .arg(guard.root())
+                .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"])
+                .arg(resolved)
+                .kill_on_drop(true)
+                .output()
+                .await;
+            let result = match output {
+                Ok(o) if o.status.success() && o.stdout.is_empty() => {
+                    Ok("(no unstaged changes)".to_string())
+                }
+                Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                Err(err) => Err(format!("cannot run git: {err}")),
+            };
+            let event = TabEvent::Output {
+                label,
+                lang: "diff",
+                result,
+            };
+            let _ = inbound
+                .send(Inbound::event(Event::Tab { tab, event }))
+                .await;
+        }));
+    }
+
+    fn slash_primer(&mut self, id: &str, args: &str) {
+        let Some(guard) = self.require_workspace(id) else {
+            return;
+        };
+        let result = harness_agent::primer::command(guard.root(), args);
+        let label = format!("/primer {}", args.trim());
+        self.show_result(id, label.trim_end(), "markdown", result);
+    }
+
+    fn slash_role(&mut self, id: &str, args: &str) {
+        let path = self
+            .cfg
+            .settings_path
+            .clone()
+            .unwrap_or_else(default_settings_path);
+        let mut settings = load_settings_from(&path);
+        if args.trim().is_empty() {
+            let table = format_roles_setting(&settings).join("\n");
+            self.show_result(id, "/role", "", Ok(table));
+            return;
+        }
+        let applied = apply_role_command(&mut settings, args)
+            .and_then(|msg| save_settings_to(&path, &settings).map(|()| msg));
+        match applied {
+            Ok(msg) => {
+                self.tab_notice(
+                    id,
+                    NoticeLevel::Info,
+                    format!("{msg} (saved to {})", path.display()),
+                );
+                self.refresh_settings();
+            }
+            Err(err) => self.tab_notice(id, NoticeLevel::Error, format!("{err:#}")),
+        }
+    }
+
+    fn slash_debug(&mut self, id: &str, args: &str) {
+        if args.trim().is_empty() {
+            self.push_panel("debug");
+            self.tab_notice(id, NoticeLevel::Info, "press <Space>5 for the debug panel");
+            return;
+        }
+        let result = DebugCommand::parse(args).and_then(|command| {
+            if matches!(command, DebugCommand::Console(_)) {
+                bail!("the Neovim UI has no console; use /debug tail or the debug panel");
+            }
+            let (Some(store), Some(capture)) = (self.cfg.logs.clone(), self.cfg.capture.clone())
+            else {
+                bail!("diagnostics are not installed in this process");
+            };
+            let diag = Diag { store, capture };
+            command.execute(&diag, &mut ConsoleThreshold::Off, 0)
+        });
+        self.show_result(id, &format!("/debug {}", args.trim()), "", result);
+    }
+
+    fn slash_record(&mut self, id: &str, args: &str) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let start = match args.trim() {
+            "" => tab.recorder.is_none(),
+            "on" | "start" => true,
+            "off" | "stop" => false,
+            _ => {
+                self.tab_notice(id, NoticeLevel::Warn, "usage: /record [start|stop]");
+                return;
+            }
+        };
+        if !start {
+            let (level, message) = match tab.recorder.take().map(finish_recording) {
+                Some(Ok((log, cast))) => (
+                    NoticeLevel::Info,
+                    format!("recording saved: {} and {}", log.display(), cast.display()),
+                ),
+                Some(Err(err)) => (NoticeLevel::Error, format!("recording failed: {err:#}")),
+                None => (NoticeLevel::Warn, "not recording".to_string()),
+            };
+            self.tab_notice(id, level, message);
+            return;
+        }
+        if let Some(rec) = &tab.recorder {
+            let message = format!("already recording to {}", rec.path.display());
+            self.tab_notice(id, NoticeLevel::Warn, message);
+            return;
+        }
+        let serial = self.next_media_serial();
+        let created = self
+            .cfg
+            .data_dir
+            .as_ref()
+            .context("HOME is not set; cannot record")
+            .and_then(|data| {
+                let dir = data.join("recordings");
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder
+                    .create(&dir)
+                    .with_context(|| format!("cannot create {}", dir.display()))?;
+                let path = dir.join(format!(
+                    "chat-{}-{}-{serial}.mhrec.jsonl",
+                    now_secs(),
+                    std::process::id()
+                ));
+                let recorder = EventRecorder::create(&path)?;
+                Ok(TabRecorder { recorder, path })
+            });
+        match created {
+            Ok(rec) => {
+                let message = format!("recording to {}", rec.path.display());
+                if let Some(tab) = self.state.tabs.get_mut(id) {
+                    tab.recorder = Some(rec);
+                }
+                self.tab_notice(id, NoticeLevel::Info, message);
+            }
+            Err(err) => self.tab_notice(id, NoticeLevel::Error, format!("{err:#}")),
+        }
+    }
+
+    fn slash_subagent(&mut self, id: &str, args: &str) {
+        let parsed = match parse_subagent_slash(args) {
+            Ok(parsed) => parsed,
+            Err(usage) => {
+                self.tab_notice(id, NoticeLevel::Warn, usage);
+                return;
+            }
+        };
+        let Some(guard) = self.require_workspace(id) else {
+            return;
+        };
+        let label = format!(
+            "[subagent:{}] {}",
+            parsed.backend.as_deref().unwrap_or("default"),
+            compact_preview(&parsed.prompt, 60)
+        );
+        self.tab_notice(id, NoticeLevel::Info, format!("{label} running..."));
+        let inbound = self.inbound.clone();
+        let tab = id.to_string();
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(async move {
+            let result = run_subagent(&guard, parsed)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let event = TabEvent::Output {
+                label,
+                lang: "",
+                result,
+            };
+            let _ = inbound
+                .send(Inbound::event(Event::Tab { tab, event }))
+                .await;
+        }));
+    }
+
+    fn slash_compact(&mut self, id: &str, args: &str) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let (Some(session), Some(spec)) = (tab.session.clone(), tab.spec.clone()) else {
+            self.tab_notice(
+                id,
+                NoticeLevel::Warn,
+                "nothing to compact; the session is not connected",
+            );
+            return;
+        };
+        if tab.compacting {
+            self.tab_notice(id, NoticeLevel::Warn, "already compacting");
+            return;
+        }
+        tab.compacting = true;
+        let generation = tab.generation;
+        let focus = (!args.trim().is_empty()).then(|| args.trim().to_string());
+        let turns: Vec<(String, String)> = tab
+            .core
+            .snapshot()
+            .blocks
+            .into_iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::User => Some(("user".to_string(), b.text)),
+                BlockKind::Assistant => Some(("assistant".to_string(), b.text)),
+                _ => None,
+            })
+            .collect();
+        // A summarizing compact opens a new session, which needs its own event pump.
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        tab.tasks.retain(|t| !t.is_finished());
+        tab.tasks.push(tokio::spawn(pump_tab_events(
+            id.to_string(),
+            events_rx,
+            done_rx,
+            spec.guard.clone(),
+            self.inbound.clone(),
+        )));
+        let mut config = spec.config.clone();
+        config.permission = tab.permission;
+        config.resume_session = None;
+        let switcher = SessionSwitcher {
+            base_config: config,
+            remote_addr: spec.remote_addr,
+            remote_token: spec.remote_token,
+            remote_tls: spec.remote_tls,
+            remote_backend_override: spec.remote_backend_override,
+            events_tx,
+            interactive: true,
+        };
+        let guard = spec.guard;
+        let inbound = self.inbound.clone();
+        let tab_id = id.to_string();
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(async move {
+            let settings = load_settings();
+            let focus = focus.as_deref();
+            let native = try_native_compact(&session, &settings, focus).await;
+            let result = if matches!(native, Some(Ok(()))) {
+                Ok(None)
+            } else {
+                if let Some(Err(err)) = native {
+                    tracing::warn!(
+                        target: "mh::bridge",
+                        "native compact failed, using summarizer: {err:#}"
+                    );
+                }
+                match compact_active_session(&session, &switcher, &guard, &turns, focus).await {
+                    Ok(done) => {
+                        let info = session_info(&done.new_session).await;
+                        Ok(Some(Box::new(Compacted {
+                            session: Arc::new(done.new_session),
+                            info,
+                            turn_count: done.turn_count,
+                            summarizer: done.summarizer_label,
+                            summary: done.summary,
+                        })))
+                    }
+                    Err(err) => Err(format!("{err:#}")),
+                }
+            };
+            // The actor must be the last owner so it can shut the old session down.
+            drop(session);
+            let event = TabEvent::Compacted {
+                generation,
+                result,
+                done_tx,
+            };
+            let _ = inbound
+                .send(Inbound::event(Event::Tab { tab: tab_id, event }))
+                .await;
+        }));
+        self.tab_notice(id, NoticeLevel::Info, "compacting...");
+    }
+
+    fn finish_compact(
+        &mut self,
+        id: &str,
+        generation: u64,
+        result: Result<Option<Box<Compacted>>, String>,
+        done_tx: mpsc::UnboundedSender<(u64, Result<String, String>)>,
+    ) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        if tab.generation != generation {
+            if let Ok(Some(stale)) = result {
+                self.tasks.push(tokio::spawn(close_session(
+                    stale.session,
+                    Vec::new(),
+                    false,
+                )));
+            }
+            return;
+        }
+        tab.compacting = false;
+        let queued = tab.pending_prompt.take();
+        match result {
+            Ok(None) => {
+                let message = format!(
+                    "compacted natively; session {} continues",
+                    tab.info.session_id
+                );
+                self.tab_notice(id, NoticeLevel::Info, message);
+            }
+            Ok(Some(done)) => {
+                let url = tab.server().unwrap_or("local").to_string();
+                let lock = SessionLock::try_acquire_as(&url, &done.info.session_id, "nvim");
+                let warning = lock.as_ref().err().map(ToString::to_string);
+                tab.lock = lock.ok();
+                tab.done_tx = Some(done_tx);
+                tab.generation += 1;
+                let message = format!(
+                    "compacted {} turns via {} -> new session {}",
+                    done.turn_count, done.summarizer, done.info.session_id
+                );
+                tab.info = done.info;
+                if let Some(old) = tab.session.replace(done.session) {
+                    self.tasks
+                        .push(tokio::spawn(close_session(old, Vec::new(), false)));
+                }
+                self.sync_tab(id);
+                let summary = format!("{message}\n\n{}", done.summary.trim());
+                self.push_block(id, BlockKind::System, &summary);
+                self.tab_notice(id, NoticeLevel::Info, message);
+                if let Some(warning) = warning {
+                    self.tab_notice(id, NoticeLevel::Warn, warning);
+                }
+            }
+            Err(err) => self.tab_notice(id, NoticeLevel::Error, format!("compact failed: {err}")),
+        }
+        if let Some(text) = queued {
+            self.start_tab_turn(id, text);
+        }
+    }
+
+    /// Why the tab's session cannot be replaced right now, if it cannot.
+    fn check_replaceable(&self, id: &str) -> Result<(), String> {
+        let tab = self.state.tabs.get(id).ok_or("unknown tab")?;
+        if tab.spec.is_none() {
+            return Err("no agent session; restart `ui` without --no-connect".into());
+        }
+        if tab.core.state() != CoreState::Idle {
+            return Err("a turn is running; wait for it or cancel it first".into());
+        }
+        if tab.connecting {
+            return Err("still connecting; try again in a moment".into());
+        }
+        Ok(())
+    }
+
+    /// Releases the tab's session and connects a new one, resuming `resume` under `lock`.
+    fn replace_session(&mut self, id: &str, resume: Option<String>, lock: Option<SessionLock>) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        tab.generation += 1;
+        tab.compacting = false;
+        tab.pending_prompt = None;
+        tab.done_tx = None;
+        tab.lock = lock;
+        match tab.session.take() {
+            Some(session) => {
+                let tasks = std::mem::take(&mut tab.tasks);
+                self.tasks
+                    .push(tokio::spawn(close_session(session, tasks, false)));
+            }
+            None => tab.tasks.drain(..).for_each(|t| t.abort()),
+        }
+        if let Some(spec) = tab.spec.as_mut() {
+            spec.config.resume_session = resume;
+            if let Ok(preset) = parse_backend_name(&tab.info.backend) {
+                spec.config.backend = preset;
+            }
+            spec.config.model = tab.info.model.clone();
+            spec.config.reasoning = tab.info.reasoning.clone();
+        }
+        tab.info = SessionInfo {
+            backend: std::mem::take(&mut tab.info.backend),
+            model: tab.info.model.take(),
+            reasoning: tab.info.reasoning.take(),
+            ..SessionInfo::default()
+        };
+        self.feed(id, CoreInput::Cmd(ReplCommand::Clear));
+        self.sync_tab(id);
+        self.connect_tab(id);
+    }
+
+    fn resume_in_tab(&mut self, id: &str, target: &str) -> Result<(), String> {
+        self.check_replaceable(id)?;
+        let session_id =
+            resolve_session_target(&self.history_store(), target).map_err(|e| format!("{e:#}"))?;
+        let tab = &self.state.tabs[id];
+        if tab.info.session_id == session_id {
+            return Err(format!("session {session_id} is already open in this tab"));
+        }
+        let url = tab.server().unwrap_or("local");
+        let lock = SessionLock::try_acquire_as(url, &session_id, "nvim")
+            .map_err(|e| format!("cannot resume {session_id}: {e}"))?;
+        self.replace_session(id, Some(session_id.clone()), Some(lock));
+        self.tab_notice(id, NoticeLevel::Info, format!("resuming {session_id}..."));
+        Ok(())
+    }
+
+    /// Shows the restored conversation once a resumed session is connected.
+    fn replay_resumed(&mut self, id: &str, mode: &str) {
+        let Some(session) = self.state.tabs.get(id).and_then(|t| t.session.clone()) else {
+            return;
+        };
+        let turns: Vec<(BlockKind, &str)> = session
+            .restored_entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                HistoryEntry::Turn { role, text, .. } if !text.trim().is_empty() => {
+                    let kind = match role.as_str() {
+                        "user" => BlockKind::User,
+                        "assistant" => BlockKind::Assistant,
+                        _ => BlockKind::System,
+                    };
+                    Some((kind, text.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        let skipped = turns.len().saturating_sub(MAX_REPLAY_TURNS);
+        if skipped > 0 {
+            let note = format!("... ({skipped} earlier turns omitted)");
+            self.push_block(id, BlockKind::System, &note);
+        }
+        for (kind, text) in &turns[skipped..] {
+            self.push_block(id, *kind, &repl_core::reducer::strip_controls(text));
+        }
+        let how = if mode == "native session/load" {
+            "natively (session/load)"
+        } else {
+            "via context seed (sent with your next prompt)"
+        };
+        let message = format!("resumed session {} {how}", session.session_id());
+        self.tab_notice(id, NoticeLevel::Info, message);
+    }
+
+    fn open_session_picker(&mut self, id: &str, limit: usize) {
+        let sessions = match self.history_store().list_sessions(None, limit) {
+            Ok(sessions) => sessions,
+            Err(err) => {
+                self.tab_notice(id, NoticeLevel::Error, format!("{err:#}"));
+                return;
+            }
+        };
+        if sessions.is_empty() {
+            self.tab_notice(id, NoticeLevel::Info, "no saved sessions found");
+            return;
+        }
+        let serial = self.next_media_serial();
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let pick_id = LOCAL_ID_BASE + serial;
+        tab.pick = Some(pick_id);
+        tab.session_pick = Some(pick_id);
+        let url = tab.server().unwrap_or("local").to_string();
+        let now = now_secs();
+        let items: Vec<Value> = sessions
+            .iter()
+            .map(|s| {
+                let mut item = session_json(s, &url, now);
+                item["value"] = item["id"].clone();
+                item["description"] = item["detail"].clone();
+                item
+            })
+            .collect();
+        let payload = json!({
+            "tab": id,
+            "intent": "open_picker",
+            "pick_id": pick_id,
+            "picker_id": pick_id,
+            "kind": "session",
+            "command": "session",
+            "title": "session",
+            "items": items,
+        });
+        self.notify_ui("ui/intent", payload);
+    }
+
+    fn slash_history(&mut self, id: &str, args: &str) {
+        let limit = match args.trim() {
+            "" => Some(DEFAULT_SESSION_LIMIT),
+            raw => raw.parse::<usize>().ok().filter(|n| *n > 0),
+        };
+        match limit {
+            Some(limit) => self.open_session_picker(id, limit.min(MAX_SESSION_LIMIT)),
+            None => self.tab_notice(id, NoticeLevel::Warn, "usage: /history [limit]"),
+        }
+    }
+
+    /// `/session`, `/sessions` and `/resume`.
+    fn slash_session(&mut self, id: &str, args: &str) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let alias = tab.slash_alias.take().unwrap_or_default();
+        let args = args.trim();
+        let mut words = args.split_whitespace();
+        let first = words.next().unwrap_or("");
+        if first.eq_ignore_ascii_case("list") {
+            let rest = words.next().unwrap_or("");
+            self.slash_history(id, rest);
+        } else if first.eq_ignore_ascii_case("new") {
+            match self.check_replaceable(id) {
+                Ok(()) => {
+                    self.replace_session(id, None, None);
+                    self.tab_notice(id, NoticeLevel::Info, "starting a new session...");
+                }
+                Err(err) => self.tab_notice(id, NoticeLevel::Warn, err),
+            }
+        } else if !args.is_empty() {
+            if let Err(err) = self.resume_in_tab(id, args) {
+                self.tab_notice(id, NoticeLevel::Error, err);
+            }
+        } else if alias == "/resume" {
+            self.resume_latest(id);
+        } else if alias == "/sessions" {
+            self.open_session_picker(id, DEFAULT_SESSION_LIMIT);
+        } else {
+            self.show_session_info(id);
+        }
+    }
+
+    fn resume_latest(&mut self, id: &str) {
+        if let Err(err) = self.check_replaceable(id) {
+            self.tab_notice(id, NoticeLevel::Warn, err);
+            return;
+        }
+        let tab = &self.state.tabs[id];
+        let current = tab.info.session_id.clone();
+        let url = tab.server().unwrap_or("local").to_string();
+        let latest = self
+            .history_store()
+            .list_sessions(None, MAX_SESSION_LIMIT)
+            .map(|all| {
+                all.into_iter().find(|s| {
+                    s.session_id != current
+                        && s.turn_count > 0
+                        && !session_locked(&url, &s.session_id)
+                })
+            });
+        let outcome = match latest {
+            Ok(Some(s)) => self.resume_in_tab(id, &s.session_id),
+            Ok(None) => Err("no unlocked saved session to resume".into()),
+            Err(err) => Err(format!("{err:#}")),
+        };
+        if let Err(err) = outcome {
+            self.tab_notice(id, NoticeLevel::Warn, err);
+        }
+    }
+
+    fn show_session_info(&mut self, id: &str) {
+        let Some(tab) = self.state.tabs.get(id) else {
+            return;
+        };
+        let session_id = tab.info.session_id.as_str();
+        let path = if session_id.is_empty() {
+            "-".to_string()
+        } else {
+            self.history_store()
+                .session_path(session_id)
+                .display()
+                .to_string()
+        };
+        let text = format!(
+            "session:  {}\nbackend:  {}\nmodel:    {}\nmode:     {}\nhistory:  {path}",
+            if session_id.is_empty() {
+                "not connected"
+            } else {
+                session_id
+            },
+            tab.info.backend,
+            tab.info.model.as_deref().unwrap_or("default"),
+            tab.permission,
+        );
+        self.show_result(id, "/session", "", Ok(text));
+    }
+
+    // ----- session RPCs -----------------------------------------------------
+
+    fn sessions_list(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let tab = match opt_str(params, "tab")? {
+            Some(_) => self.require_tab(params)?,
+            None => self.state.active_tab.clone(),
+        };
+        let url = self
+            .state
+            .tabs
+            .get(&tab)
+            .and_then(TabState::server)
+            .unwrap_or("local");
+        let limit = u64_param(params, &["limit"])
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(DEFAULT_SESSION_LIMIT)
+            .min(MAX_SESSION_LIMIT);
+        let now = now_secs();
+        let sessions: Vec<Value> = self
+            .history_store()
+            .list_sessions(None, limit)
+            .map_err(|e| (ERR_DENIED, format!("{e:#}")))?
+            .iter()
+            .map(|s| session_json(s, url, now))
+            .collect();
+        Ok(json!({ "sessions": sessions }))
+    }
+
+    fn sessions_preview(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let store = self.history_store();
+        let id = store
+            .resolve_session_id(req_str(params, "id")?)
+            .map_err(|e| invalid_params(format!("{e:#}")))?;
+        let entries = store
+            .load_entries(&id)
+            .map_err(|e| (ERR_DENIED, format!("{e:#}")))?;
+        let mut lines = vec![format!("session  {id}")];
+        let mut updated = 0;
+        let mut turns = Vec::new();
+        for entry in &entries {
+            match entry {
+                HistoryEntry::Meta {
+                    backend,
+                    cwd,
+                    model,
+                    created_at_secs,
+                    ..
+                } => {
+                    updated = updated.max(*created_at_secs);
+                    lines.push(format!("created  {}", utc_time(*created_at_secs)));
+                    lines.push(format!("cwd      {cwd}"));
+                    lines.push(format!(
+                        "backend  {backend}/{}",
+                        model.as_deref().unwrap_or("default")
+                    ));
+                }
+                HistoryEntry::Turn {
+                    role,
+                    text,
+                    ts_secs,
+                    ..
+                } => {
+                    updated = updated.max(*ts_secs);
+                    turns.push((role, text));
+                }
+                _ => {}
+            }
+        }
+        lines.push(format!("updated  {}", utc_time(updated)));
+        lines.push(String::new());
+        let start = turns.len().saturating_sub(6);
+        if start > 0 {
+            lines.push(format!("... ({start} earlier turns omitted)"));
+        }
+        for (role, text) in &turns[start..] {
+            let text = repl_core::reducer::strip_controls(text);
+            lines.push(format!("{role}: {}", compact_preview(&text, 160)));
+        }
+        Ok(json!({"id": id, "lines": lines}))
+    }
+
+    fn sessions_resume(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let target = req_str(params, "id")?;
+        let session = resolve_session_target(&self.history_store(), target)
+            .map_err(|e| invalid_params(format!("{e:#}")))?;
+        if params.get("new_tab").and_then(Value::as_bool) == Some(true) {
+            if self.cfg.session.is_none() {
+                return Err((
+                    ERR_DENIED,
+                    "no agent session; restart `ui` without --no-connect".into(),
+                ));
+            }
+            return self.tab_open(&json!({ "session": session }));
+        }
+        let tab = self.require_tab(params)?;
+        self.resume_in_tab(&tab, &session)
+            .map_err(|e| (ERR_DENIED, e))?;
+        Ok(json!({"tab": tab}))
+    }
 }
 
 #[cfg(test)]
@@ -5469,10 +6625,7 @@ mod tests {
         assert_eq!(res["result"]["tab"], "t2");
         let catalog = ui.next("catalog/update", "t2").await;
         let backends = catalog["backends"].as_array().expect("backends array");
-        let ids: Vec<&str> = backends
-            .iter()
-            .filter_map(|b| b["id"].as_str())
-            .collect();
+        let ids: Vec<&str> = backends.iter().filter_map(|b| b["id"].as_str()).collect();
         assert_eq!(ids, vec!["agy", "claude", "opencode"]);
         assert!(
             backends
@@ -5841,5 +6994,263 @@ mod tests {
                 .is_some_and(|m| m.contains("session is not connected yet")),
             "unexpected notice: {notice}"
         );
+    }
+
+    fn slash_spec(dir: &Path, custom_cmd: &str) -> SessionSpec {
+        SessionSpec {
+            config: HarnessConfig {
+                backend: BackendPreset::Custom,
+                custom_cmd: Some(custom_cmd.to_string()),
+                cwd: dir.to_path_buf(),
+                disable_mcp: true,
+                persist_history: false,
+                ..HarnessConfig::default()
+            },
+            guard: WorkspaceGuard::new(dir.to_path_buf(), false).unwrap(),
+            remote_addr: None,
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: None,
+        }
+    }
+
+    fn slash_config(dir: &Path, custom_cmd: &str) -> BridgeConfig {
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        BridgeConfig {
+            session: Some(slash_spec(&workspace, custom_cmd)),
+            data_dir: Some(dir.join("data")),
+            history_dir: Some(dir.join("history")),
+            settings_path: Some(dir.join("settings.json")),
+            ..BridgeConfig::default()
+        }
+    }
+
+    /// A saved session with an id unique to this process, as lock files are shared.
+    fn saved_session(dir: &Path, name: &str) -> String {
+        let id = format!("{name}-{}", random_hex_secure(8).unwrap());
+        let store = HistoryStore::new(dir.join("history"));
+        store.init_session(&id, "agy", "fake", dir, None).unwrap();
+        store
+            .append_turn(&id, "user", "first prompt here", None)
+            .unwrap();
+        store
+            .append_turn(&id, "assistant", "an answer", None)
+            .unwrap();
+        id
+    }
+
+    impl Ui {
+        async fn submit(&mut self, text: &str) {
+            let res = self
+                .request("repl/submit", json!({"tab": "t1", "text": text}))
+                .await;
+            assert_eq!(res["result"]["accepted"], true, "{text}");
+        }
+
+        /// Reads until a message containing `needle`, rejecting any unwired command.
+        async fn expect_text(&mut self, needle: &str) -> Value {
+            let msg = self.notification(|m| m.to_string().contains(needle)).await;
+            assert!(!msg.to_string().contains("not available"), "{msg}");
+            msg
+        }
+    }
+
+    #[tokio::test]
+    async fn slash_commands_are_all_wired_in_native_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_layer, diag) = harness_diag::build_layer(Default::default()).unwrap();
+        let mut cfg = slash_config(dir.path(), "false");
+        cfg.logs = Some(diag.store);
+        cfg.capture = Some(diag.capture);
+        std::fs::write(dir.path().join("ws/hello.txt"), "```\nmarker_line\n```\n").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "outside").unwrap();
+        let mut ui = Ui::new(cfg);
+        ui.init_native().await;
+
+        for (command, expected) in [
+            ("/ls", "hello.txt"),
+            ("/read hello.txt", "marker_line"),
+            ("/open hello.txt", "marker_line"),
+            ("/read ../secret.txt", "/read ../secret.txt:"),
+            ("/read missing.txt", "/read missing.txt:"),
+            ("/primer status", "primer o"),
+            ("/role", "coder/claude ="),
+            ("/role fast agy test-model", "fast/agy = test-model"),
+            ("/role wizard agy x", "unknown or non-configurable role"),
+            ("/debug tail 5", "/debug tail 5"),
+            ("/debug clear", "/debug clear"),
+            ("/debug nonsense", "Usage: /debug"),
+            ("/debug", "debug panel"),
+            ("/session", "session:  not connected"),
+            ("/history", "no saved sessions"),
+            ("/compact", "nothing to compact"),
+            ("/subagent", "Usage: /subagent"),
+        ] {
+            ui.submit(command).await;
+            ui.expect_text(expected).await;
+        }
+        let settings = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(settings.contains("test-model"));
+        assert!(
+            !ui.notifications
+                .iter()
+                .any(|m| m.to_string().contains("not available"))
+        );
+
+        // Output added by the bridge survives a resync, and /clear drops it.
+        ui.request("view/resync", json!({"tab": "t1"})).await;
+        let snapshot = ui.next("view/snapshot", "t1").await;
+        assert!(snapshot["blocks"].to_string().contains("marker_line"));
+        ui.submit("/clear").await;
+        ui.notifications.clear();
+        ui.request("view/resync", json!({"tab": "t1"})).await;
+        assert_eq!(ui.next("view/snapshot", "t1").await["blocks"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn slash_record_writes_a_recording_and_a_cast() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ui = Ui::new(slash_config(dir.path(), "false"));
+        ui.init_native().await;
+        ui.submit("/record start").await;
+        ui.expect_text("recording to ").await;
+        ui.submit("/ls").await;
+        ui.submit("/record stop").await;
+        ui.expect_text("recording saved: ").await;
+
+        let files: Vec<PathBuf> = std::fs::read_dir(dir.path().join("data/recordings"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let find = |suffix: &str| {
+            let path = files
+                .iter()
+                .find(|p| p.to_string_lossy().ends_with(suffix))
+                .expect(suffix);
+            std::fs::read_to_string(path).unwrap()
+        };
+        assert!(find(".mhrec.jsonl").contains("/ls ."));
+        assert!(find(".cast").starts_with('{'));
+        ui.submit("/record stop").await;
+        ui.expect_text("not recording").await;
+    }
+
+    #[tokio::test]
+    async fn sessions_list_preview_picker_and_lock_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let free = saved_session(dir.path(), "free");
+        let held = saved_session(dir.path(), "held");
+        let _lock = SessionLock::try_acquire_as("local", &held, "terminal").unwrap();
+        let mut ui = Ui::new(slash_config(dir.path(), "false"));
+        ui.init_native().await;
+        // `ui/init` connects the first tab, and a session cannot be replaced meanwhile.
+        ui.expect_text("agent connection failed").await;
+
+        let res = ui.request("sessions/list", json!({"tab": "t1"})).await;
+        let sessions = res["result"]["sessions"].as_array().unwrap().clone();
+        assert_eq!(sessions.len(), 2);
+        let find = |id: &str| sessions.iter().find(|s| s["id"] == id).unwrap();
+        assert_eq!(find(&free)["locked"], false);
+        assert_eq!(find(&free)["message_count"], 2);
+        assert_eq!(find(&free)["first_prompt"], "first prompt here");
+        assert_eq!(find(&held)["locked"], true);
+        assert!(find(&held)["label"].as_str().unwrap().starts_with("🔒"));
+        let res = ui.request("sessions/list", json!({"limit": 1})).await;
+        assert_eq!(res["result"]["sessions"].as_array().unwrap().len(), 1);
+
+        let res = ui.request("sessions/preview", json!({"id": free})).await;
+        let lines = res["result"]["lines"].to_string();
+        assert!(lines.contains("user: first prompt here"), "{lines}");
+        assert!(lines.contains("backend  agy/default"), "{lines}");
+        let res = ui.request("sessions/preview", json!({"id": "nope"})).await;
+        assert_eq!(res["error"]["code"], ERR_INVALID_PARAMS);
+
+        let res = ui
+            .request("sessions/resume", json!({"tab": "t1", "id": held}))
+            .await;
+        assert_eq!(res["error"]["code"], ERR_DENIED);
+        assert!(
+            res["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("already open")
+        );
+        ui.submit(&format!("/resume {held}")).await;
+        ui.expect_text("cannot resume").await;
+
+        ui.submit("/sessions").await;
+        let picker = ui.method("ui/intent").await;
+        assert_eq!(picker["kind"], "session");
+        assert_eq!(picker["items"].as_array().unwrap().len(), 2);
+        ui.request(
+            "ui/pick_result",
+            json!({"tab": "t1", "pick_id": picker["pick_id"], "value": held}),
+        )
+        .await;
+        ui.expect_text("cannot resume").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_new_and_latest_reconnect_the_tab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = dir.path().join("agent.sh");
+        std::fs::write(
+            &agent,
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"initialize"'*) r='{"protocolVersion":1,"agentCapabilities":{}}' ;;
+    *'"session/new"'*) r="{\"sessionId\":\"new-$$-$id\"}" ;;
+    *) r='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#,
+        )
+        .unwrap();
+        let saved = saved_session(dir.path(), "seed");
+        let cmd = format!("sh {}", agent.display());
+        let mut ui = Ui::new(slash_config(dir.path(), &cmd));
+        ui.init_native().await;
+        ui.expect_text("connected to ").await;
+        ui.notifications.clear();
+
+        ui.submit(&format!("/resume {saved}")).await;
+        ui.expect_text("via context seed").await;
+        // The seeded session has a new id; the requested one is free again.
+        assert!(!session_locked("local", &saved));
+
+        ui.notifications.clear();
+        ui.submit("/session new").await;
+        ui.expect_text("connected to ").await;
+
+        ui.notifications.clear();
+        ui.submit("/resume").await;
+        ui.expect_text(&format!("resuming {saved}")).await;
+        ui.expect_text("via context seed").await;
+
+        let res = ui
+            .request("sessions/resume", json!({"id": saved, "new_tab": true}))
+            .await;
+        assert_eq!(res["result"]["tab"], "t2");
+    }
+
+    #[test]
+    fn session_times_and_subagent_arguments() {
+        assert_eq!(utc_time(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc_time(1_709_208_000), "2024-02-29 12:00 UTC");
+        assert_eq!(relative_time(100, 130), "just now");
+        assert_eq!(relative_time(0, 7200), "2h ago");
+
+        let args = parse_subagent_slash("claude fix it").unwrap();
+        assert_eq!(args.backend.as_deref(), Some("claude"));
+        assert_eq!(args.prompt, "fix it");
+        let args = parse_subagent_slash("explain the build").unwrap();
+        assert_eq!(args.backend, None);
+        assert_eq!(args.prompt, "explain the build");
+        assert!(parse_subagent_slash("").is_err());
     }
 }
