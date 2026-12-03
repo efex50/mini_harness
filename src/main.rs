@@ -23,20 +23,18 @@ use mini_harness::config::PermissionMode;
 #[cfg(feature = "client")]
 use mini_harness::fleet::ctl::{
     EXIT_CTL_ERR, OutputFormat, parse_duration_arg, parse_octal_mode, run_fleet_cancel,
-    run_fleet_exec, run_fleet_forward, run_fleet_list, run_fleet_ls, run_fleet_prompt, run_fleet_pull, run_fleet_push,
-    run_fleet_tool,
+    run_fleet_cp, run_fleet_exec, run_fleet_forward, run_fleet_list, run_fleet_ls,
+    run_fleet_prompt, run_fleet_pull, run_fleet_push, run_fleet_tool,
 };
-#[cfg(feature = "client")]
-use mini_harness::fleet::proto::AdvisorPolicy;
-#[cfg(feature = "worker")]
-use mini_harness::fleet::worker::run_worker;
 #[cfg(feature = "client")]
 use mini_harness::fleet::profiles::{
     FleetProfile, default_profiles_path, load_profiles, remove_profile, resolve_connection,
     upsert_profile,
 };
+#[cfg(feature = "client")]
+use mini_harness::fleet::proto::AdvisorPolicy;
 #[cfg(feature = "worker")]
-use mini_harness::worker_cli::{WorkerArgs, WorkerSubcommand};
+use mini_harness::fleet::worker::run_worker;
 #[cfg(feature = "client")]
 use mini_harness::history::HistoryStore;
 use mini_harness::mcp::{run_mcp_proxy_stdio, run_mcp_stdio_server};
@@ -61,6 +59,8 @@ use mini_harness::tools::read::{ReadArgs, run_read};
 use mini_harness::tools::search::{SearchArgs, run_search};
 use mini_harness::tools::shell::{ShellArgs, run_shell};
 use mini_harness::tools::subagent::{SubagentArgs, run_subagent};
+#[cfg(feature = "worker")]
+use mini_harness::worker_cli::{WorkerArgs, WorkerSubcommand};
 
 #[cfg(any(feature = "client", feature = "server"))]
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -153,7 +153,12 @@ struct TlsClientArgs {
     tls: bool,
 
     /// Custom CA certificate PEM for self-signed/private servers
-    #[arg(long = "tls-ca", global = true, value_name = "PATH", env = "MINI_HARNESS_TLS_CA")]
+    #[arg(
+        long = "tls-ca",
+        global = true,
+        value_name = "PATH",
+        env = "MINI_HARNESS_TLS_CA"
+    )]
     tls_ca: Option<PathBuf>,
 
     /// Override TLS SNI hostname
@@ -616,6 +621,17 @@ enum FleetSubcommand {
         path: Option<String>,
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Copy a file directly between two workers: <src_worker>:<path> <dst_worker>:<path>
+    Cp {
+        src: String,
+        dst: String,
+        /// Overwrite an existing destination file
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+        /// Create missing destination parent directories
+        #[arg(long, default_value_t = false)]
+        mkdir: bool,
     },
     /// Download a file from a worker: <worker>:<remote_path> [local_path]
     Pull {
@@ -1323,7 +1339,11 @@ fn run_fleet_login(
                 normalize_server_addr(&server),
                 name,
                 store.profile_names().len(),
-                if store.profile_names().len() == 1 { "" } else { "s" }
+                if store.profile_names().len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             );
             if store.default.as_deref() == Some(name.as_str()) {
                 println!("default profile: {name}");
@@ -1343,7 +1363,9 @@ fn print_fleet_profiles() -> i32 {
     match load_profiles(&default_profiles_path()) {
         Ok(store) if store.profiles.is_empty() => {
             println!("No fleet profiles saved.");
-            println!("Log in with: mini_harness fleet login --server <host[:port]> --token <ctl-token>");
+            println!(
+                "Log in with: mini_harness fleet login --server <host[:port]> --token <ctl-token>"
+            );
             0
         }
         Ok(store) => {
@@ -1363,7 +1385,11 @@ fn print_fleet_profiles() -> i32 {
                     " {marker} {name:<16} {}{} {}",
                     profile.server,
                     tls,
-                    if profile.token.is_some() { "token" } else { "no-token" }
+                    if profile.token.is_some() {
+                        "token"
+                    } else {
+                        "no-token"
+                    }
                 );
             }
             0
@@ -1421,7 +1447,15 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
             ca_cert,
             set_default,
         } => {
-            return run_fleet_login(server, token, profile, tls, token_file, ca_cert, set_default);
+            return run_fleet_login(
+                server,
+                token,
+                profile,
+                tls,
+                token_file,
+                ca_cert,
+                set_default,
+            );
         }
         FleetSubcommand::Profiles => return print_fleet_profiles(),
         FleetSubcommand::Logout => return run_fleet_logout(profile),
@@ -1626,6 +1660,12 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
         FleetSubcommand::Ls { worker, path, json } => {
             run_fleet_ls(&server, token, tls, worker, path, json).await
         }
+        FleetSubcommand::Cp {
+            src,
+            dst,
+            overwrite,
+            mkdir,
+        } => run_fleet_cp(&server, token, tls, src, dst, overwrite, mkdir).await,
         FleetSubcommand::Pull {
             remote,
             local,

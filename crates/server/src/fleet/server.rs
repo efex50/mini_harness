@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
+use super::tunnels::{TunnelEvent, TunnelRequest};
 use crate::fleet::audit::{AuditActor, AuditLog, truncate_detail};
 use crate::fleet::health::{WorkerHealth, health_level};
 use crate::fleet::hints::with_hint;
@@ -22,18 +23,20 @@ use crate::fleet::inventory::{
     IdentityStatus, WorkerInventory, WorkerInventoryView, WorkerRecord, default_inventory_path_for,
     normalize_tags,
 };
+use crate::fleet::proto::TUNNEL_OPEN;
 use crate::fleet::proto::{
     APPROVAL_DEFAULT_TIMEOUT_SECS, APPROVAL_MAX_PENDING, APPROVAL_MAX_PENDING_PER_TASK,
     APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
     APPROVAL_TITLE_MAX_CHARS, AdvisorPolicy, AuthChallenge, AuthResponse, CancelTaskParams,
     ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TARGET_EXISTS, ERR_TIMEOUT, ERR_WORKER_BUSY,
-    ERR_WORKER_DISCONNECTED, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FLEET_PROTO_VERSION,
-    FileWriteParams, FleetServerConfig, PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX,
-    Selector, ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
-    Welcome, WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_decode, b64_encode,
-    constant_time_eq, digest_hex, parse_shell_exit_code, random_hex, random_hex_secure,
-    read_line_capped, validate_session_id, validate_upload_id, validate_worker_id,
+    ERR_WORKER_DISCONNECTED, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_UPLOAD_MAX_BYTES,
+    FLEET_PROTO_VERSION, FileWriteParams, FleetServerConfig, PermissionRequestParams,
+    RunTaskParams, SESSIONS_LIST_MAX, Selector, ToolCallParams, WORKER_AUTH_ACTIVATE,
+    WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE, Welcome, WorkerCaps, WorkerHello, WorkerInfo,
+    WorkerView, b64_decode, b64_encode, constant_time_eq, digest_hex, parse_shell_exit_code,
+    random_hex, random_hex_secure, read_line_capped, validate_session_id, validate_upload_id,
+    validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
@@ -47,8 +50,6 @@ use crate::fleet::tokens::{
     Role, TokenScope, TokenStatus, TokenStore, TokenView,
 };
 use crate::profile::ProfileDefaults;
-use super::tunnels::{TunnelEvent, TunnelRequest};
-use crate::fleet::proto::TUNNEL_OPEN;
 use crate::rpc::{IncomingRequest, RpcClient};
 use crate::server_settings::{ServerSettings, SettingsStore};
 
@@ -503,6 +504,78 @@ impl FleetState {
                 .retain(|_, a| a.task_id != task_id);
         }
         removed
+    }
+
+    /// F24: marks task-history rows and waiting task entries as interrupted after a worker
+    /// restart. Returns the number of history rows changed.
+    pub fn mark_interrupted_tasks(&self, worker_id: &str, conn_id: u64, params: &Value) -> usize {
+        let tasks = params
+            .get("tasks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("restart");
+        let mut changed = 0usize;
+        for task in tasks {
+            let Some(id) = task.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let tail = task
+                .get("tail")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(TASK_SUMMARY_MAX_CHARS)
+                .collect::<String>();
+            let matches_worker = self
+                .history
+                .get(id)
+                .is_some_and(|rec| rec.workers.iter().any(|w| w == worker_id));
+            if !matches_worker {
+                continue;
+            }
+            let updated = self.history.finish(id, "aborted", |rec| {
+                rec.stop_reason = Some("interrupted".to_string());
+                rec.error = Some(format!("task interrupted: worker restarted ({reason})"));
+                if !tail.is_empty() {
+                    if !rec.summary.is_empty() {
+                        rec.summary.push_str(" | ");
+                    }
+                    rec.summary.push_str(&tail);
+                }
+            });
+            if !updated {
+                continue;
+            }
+            changed += 1;
+            self.audit.ok(
+                "task.interrupted",
+                AuditActor::system(),
+                Some(worker_id.to_string()),
+                json!({
+                    "task_id": id,
+                    "reason": reason,
+                    "tail": tail,
+                }),
+            );
+            let mut live = self.tasks.lock().expect("tasks lock poisoned");
+            if let Some(entry) = live.get_mut(id)
+                && entry.worker_id == worker_id
+                && entry.worker_conn_id == conn_id
+                && let Some(done_tx) = entry.done.take()
+            {
+                let _ = done_tx.send(json!({
+                    "task_id": id,
+                    "interrupted": true,
+                    "stop_reason": "interrupted",
+                    "error": "task interrupted: worker restarted",
+                }));
+            }
+        }
+        changed
     }
 
     fn should_audit_pending(&self, worker_id: &str, now: Instant) -> bool {
@@ -1394,6 +1467,137 @@ impl AdminCore {
             "worker does not allow remote file uploads (start worker with --allow-remote-upload)",
         )
         .await
+    }
+
+    /// F26: streams a file from one worker to another in 128 KiB chunks. The bytes only
+    /// live in one chunk buffer in server memory; nothing is written to the server disk.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn copy_worker_file(
+        &self,
+        src_worker: &str,
+        src_path: &str,
+        dst_worker: &str,
+        dst_path: &str,
+        overwrite: bool,
+        mkdir: bool,
+    ) -> std::result::Result<Value, (u16, String)> {
+        if src_worker.trim().is_empty() || dst_worker.trim().is_empty() {
+            return Err((
+                400,
+                "source and destination worker are required".to_string(),
+            ));
+        }
+        if src_path.len() > 4096 || dst_path.len() > 4096 {
+            return Err((400, "path exceeds maximum length (4096 bytes)".to_string()));
+        }
+        if src_worker == dst_worker && src_path == dst_path {
+            return Err((400, "source and destination are identical".to_string()));
+        }
+        let stat = self.worker_file_stat(src_worker, src_path).await?;
+        let kind = stat.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind != "file" {
+            return Err((400, "source path is not a regular file".to_string()));
+        }
+        let size = stat.get("size").and_then(Value::as_u64).unwrap_or(0);
+        if size > FILE_UPLOAD_MAX_BYTES {
+            return Err((
+                413,
+                format!("file exceeds maximum copy size of {FILE_UPLOAD_MAX_BYTES} bytes"),
+            ));
+        }
+        let expected_sha = stat
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        let upload_id = format!("cp-{}", random_hex(8));
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut offset: u64 = 0;
+        loop {
+            let chunk = self
+                .worker_file_read(src_worker, src_path, offset, FILE_CHUNK_BYTES)
+                .await?;
+            let b64 = chunk
+                .get("b64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    (
+                        502,
+                        "source worker returned an invalid chunk (missing b64)".to_string(),
+                    )
+                })?
+                .to_string();
+            let bytes = b64_decode(&b64)
+                .ok_or_else(|| (502, "source worker returned invalid base64".to_string()))?;
+            if bytes.len() > FILE_CHUNK_BYTES {
+                return Err((502, "source worker returned an oversized chunk".to_string()));
+            }
+            let eof = chunk.get("eof").and_then(Value::as_bool).unwrap_or(false);
+            let chunk_offset = offset;
+            offset = offset.saturating_add(bytes.len() as u64);
+            if offset > FILE_UPLOAD_MAX_BYTES {
+                return Err((
+                    413,
+                    format!("file exceeds maximum copy size of {FILE_UPLOAD_MAX_BYTES} bytes"),
+                ));
+            }
+            hasher.update(&bytes);
+            let actual_sha = if eof {
+                Some(digest_hex(&hasher.clone().finish()))
+            } else {
+                None
+            };
+            // The destination worker verifies the hash we compute over the relayed bytes
+            // and only publishes the .part file after fsync + rename.
+            self.worker_file_write(
+                dst_worker,
+                FileWriteParams {
+                    upload_id: upload_id.clone(),
+                    path: dst_path.to_string(),
+                    offset: chunk_offset,
+                    b64,
+                    final_chunk: eof,
+                    sha256: actual_sha,
+                    total_size: eof.then_some(offset),
+                    overwrite,
+                    mkdir,
+                    mode: None,
+                },
+            )
+            .await?;
+            if eof {
+                break;
+            }
+            if bytes.is_empty() {
+                return Err((
+                    502,
+                    "source worker returned an empty non-eof chunk".to_string(),
+                ));
+            }
+        }
+        if offset != size {
+            return Err((
+                409,
+                format!("source file changed during copy (read {offset} bytes, expected {size})"),
+            ));
+        }
+        let sha256 = digest_hex(&hasher.finish());
+        if let Some(expected) = expected_sha
+            && !expected.eq_ignore_ascii_case(&sha256)
+        {
+            return Err((
+                409,
+                "source file changed during copy (SHA-256 mismatch)".to_string(),
+            ));
+        }
+        Ok(json!({
+            "src_worker": src_worker,
+            "src_path": src_path,
+            "dst_worker": dst_worker,
+            "dst_path": dst_path,
+            "bytes": offset,
+            "sha256": sha256,
+        }))
     }
 
     /// Downloads and sha256-verifies a regular file from a live worker chunk-by-chunk.
@@ -2895,6 +3099,19 @@ where
                         let _ = done_tx.send(notif.params);
                     }
                 }
+                "worker/interrupted_tasks" => {
+                    let count = notif_state.mark_interrupted_tasks(
+                        &notif_worker_id,
+                        conn_id,
+                        &notif.params,
+                    );
+                    if count > 0 {
+                        eprintln!(
+                            "[server] worker {} reported {count} interrupted task(s)",
+                            notif_worker_id
+                        );
+                    }
+                }
                 "worker/goodbye" => {
                     let why = notif
                         .params
@@ -3316,9 +3533,12 @@ async fn handle_ctl_tunnel_open(
                 "token scope does not permit action `tunnel`".to_string(),
             ));
         }
-        let worker = state
-            .worker(worker_id)
-            .ok_or_else(|| (ERR_NO_WORKERS, format!("worker `{worker_id}` is not connected")))?;
+        let worker = state.worker(worker_id).ok_or_else(|| {
+            (
+                ERR_NO_WORKERS,
+                format!("worker `{worker_id}` is not connected"),
+            )
+        })?;
         scope_check_workers(scope.as_ref(), std::slice::from_ref(&worker))
             .map_err(|(_, reason)| denied(reason))?;
         state
@@ -3358,9 +3578,7 @@ async fn handle_ctl_tunnel_open(
                     "tunnel/data",
                     json!({ "tunnel_id": id, "b64": b64_encode(data) }),
                 ),
-                TunnelEvent::Credit(n) => {
-                    ("tunnel/credit", json!({ "tunnel_id": id, "bytes": n }))
-                }
+                TunnelEvent::Credit(n) => ("tunnel/credit", json!({ "tunnel_id": id, "bytes": n })),
                 TunnelEvent::Closed(reason) => {
                     ("tunnel/close", json!({ "tunnel_id": id, "reason": reason }))
                 }
@@ -3438,6 +3656,9 @@ async fn handle_ctl_request(
         match req.method.as_str() {
             "fleet/files_list" | "fleet/files_stat" | "fleet/files_read" | "fleet/files_write" => {
                 handle_ctl_files(&req, &state, scope.as_ref(), &actor, action_denied).await
+            }
+            "fleet/files_copy" => {
+                handle_ctl_files_copy(&req.params, &state, scope.as_ref(), &actor).await
             }
             "fleet/list" => handle_ctl_list(&req.params, &state, scope.as_ref()),
             "fleet/exec" | "fleet/tool" => {
@@ -3826,6 +4047,140 @@ const CTL_LIST_MAX_TAGS: usize = 32;
 // covered as well.
 
 /// Byte-bounded truncation that never splits a UTF-8 character.
+/// F26: worker-to-worker copy. Enforces read authorization on the source and write
+/// authorization on the destination separately, then relays one 128 KiB chunk at a time.
+async fn handle_ctl_files_copy(
+    params: &Value,
+    state: &Arc<FleetState>,
+    scope: Option<&TokenScope>,
+    actor: &AuditActor,
+) -> std::result::Result<Value, (i64, String)> {
+    let text = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let src_worker = text("src_worker");
+    let src_path = text("src_path");
+    let dst_worker = text("dst_worker");
+    let dst_path = text("dst_path");
+    let overwrite = params
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mkdir = params
+        .get("mkdir")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut detail = json!({
+        "src_worker": src_worker,
+        "src_path": src_path,
+        "dst_worker": dst_worker,
+        "dst_path": dst_path,
+        "overwrite": overwrite,
+    });
+    let audit_action = "fleet.files.copy";
+    let target = Some(format!("{src_worker}->{dst_worker}"));
+
+    let result: std::result::Result<Value, (i64, String)> = async {
+        if src_worker.is_empty()
+            || src_path.is_empty()
+            || dst_worker.is_empty()
+            || dst_path.is_empty()
+        {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "src_worker, src_path, dst_worker and dst_path are required".to_string(),
+            ));
+        }
+        // Authorization is deliberately split: reading the source and writing the
+        // destination are different permissions and may target different workers.
+        let src_params = json!({ "worker": src_worker, "path": src_path });
+        if let Some(denied) = scope_check_action(scope, "fleet/files_read", &src_params) {
+            return Err(denied);
+        }
+        let dst_params = json!({ "worker": dst_worker, "path": dst_path });
+        if let Some(denied) = scope_check_action(scope, "fleet/files_write", &dst_params) {
+            return Err(denied);
+        }
+        let (src_handle, dst_handle) = {
+            let workers = state.workers.lock().expect("workers lock poisoned");
+            (
+                workers.get(&src_worker).cloned(),
+                workers.get(&dst_worker).cloned(),
+            )
+        };
+        let (Some(src_handle), Some(dst_handle)) = (src_handle, dst_handle) else {
+            return Err((
+                ERR_NO_WORKERS,
+                "source and destination workers must both be online".to_string(),
+            ));
+        };
+        if let Err(e) = scope_check_workers(scope, std::slice::from_ref(&src_handle)) {
+            return Err(e);
+        }
+        if let Err(e) = scope_check_workers(scope, std::slice::from_ref(&dst_handle)) {
+            return Err(e);
+        }
+        if !src_handle.caps().files {
+            return Err((
+                ERR_WORKER_BUSY,
+                "source worker does not support file browsing".to_string(),
+            ));
+        }
+        if !dst_handle.caps().upload {
+            return Err((
+                ERR_DENIED,
+                "destination worker does not allow remote uploads                  (start it with --allow-remote-upload)"
+                    .to_string(),
+            ));
+        }
+        state
+            .admin_core()
+            .copy_worker_file(
+                &src_worker,
+                &src_path,
+                &dst_worker,
+                &dst_path,
+                overwrite,
+                mkdir,
+            )
+            .await
+            .map_err(|(status, msg)| (ctl_file_err_code(status), msg))
+    }
+    .await;
+
+    if let Some(obj) = detail.as_object_mut() {
+        if let Ok(v) = &result {
+            obj.insert(
+                "bytes".into(),
+                v.get("bytes").cloned().unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "sha256".into(),
+                v.get("sha256").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    match &result {
+        Ok(_) => state.audit.ok(audit_action, actor.clone(), target, detail),
+        Err((code, msg)) if *code == ERR_DENIED => {
+            state
+                .audit
+                .denied(audit_action, actor.clone(), target, detail, msg.clone())
+        }
+        Err((_, msg)) => {
+            state
+                .audit
+                .error(audit_action, actor.clone(), target, detail, msg.clone())
+        }
+    }
+    result
+}
+
 fn truncate_utf8_bounded(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -4771,7 +5126,10 @@ impl FleetState {
                             "reason": "unknown task",
                         });
                     }
-                    (entry.owner, Some((entry.events.clone(), Arc::clone(&entry.dropped))))
+                    (
+                        entry.owner,
+                        Some((entry.events.clone(), Arc::clone(&entry.dropped))),
+                    )
                 }
                 None => {
                     drop(tasks);
@@ -8843,6 +9201,196 @@ mod tests {
 
         t1.abort();
         t2.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_task_report_marks_history_aborted() {
+        let state = FleetState::new(FleetServerConfig::default(), None);
+        let actor = AuditActor::new("ctl");
+        let mut rec = TaskRecord::start(
+            "t-int",
+            TaskKind::Prompt,
+            TaskActor::from_audit("ctl", &actor),
+            "w-int",
+            "do work",
+            json!({}),
+        );
+        rec.workers = vec!["w-int".to_string()];
+        state.history.insert(rec);
+
+        // A report from another worker must not touch this task.
+        assert_eq!(
+            state.mark_interrupted_tasks(
+                "other",
+                1,
+                &json!({ "tasks": [{ "id": "t-int", "tail": "x" }] })
+            ),
+            0
+        );
+        assert_eq!(state.history.get("t-int").unwrap().status, "running");
+
+        assert_eq!(
+            state.mark_interrupted_tasks(
+                "w-int",
+                1,
+                &json!({ "reason": "restart", "tasks": [{ "id": "t-int", "tail": "last line" }] })
+            ),
+            1
+        );
+        let rec = state.history.get("t-int").unwrap();
+        assert_eq!(rec.status, "aborted");
+        assert_eq!(rec.stop_reason.as_deref(), Some("interrupted"));
+        assert!(rec.error.unwrap().contains("restarted"));
+        assert!(rec.summary.contains("last line"));
+    }
+
+    #[tokio::test]
+    async fn worker_to_worker_copy_relays_chunks_and_splits_authorization() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+
+        let mut src_hello = test_worker_hello("w-src", "n-src", None);
+        src_hello.caps.files = true;
+        let (src_srv, src_cli) = duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(src_srv);
+        let (src_r, mut src_w) = tokio::io::split(src_cli);
+        let src_task = tokio::spawn(handle_worker(
+            sr,
+            sw,
+            "127.0.0.1:50600".parse().unwrap(),
+            Arc::clone(&state),
+            src_hello,
+        ));
+        let src_side = tokio::spawn(async move {
+            let mut lines = BufReader::new(src_r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let id = msg["id"].clone();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "files/stat" => json!({
+                        "path": "a.txt",
+                        "kind": "file",
+                        "size": 5,
+                        "mtime_secs": 1,
+                        "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hello")),
+                    }),
+                    "files/read" => {
+                        let offset = msg["params"]["offset"].as_u64().unwrap_or(0);
+                        if offset == 0 {
+                            json!({ "b64": b64_encode(b"he"), "offset": 0, "len": 2, "eof": false, "size": 5 })
+                        } else {
+                            json!({ "b64": b64_encode(b"llo"), "offset": 2, "len": 3, "eof": true, "size": 5 })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let mut out =
+                    serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                        .unwrap();
+                out.push('\n');
+                let _ = src_w.write_all(out.as_bytes()).await;
+                let _ = src_w.flush().await;
+            }
+        });
+
+        let mut dst_hello = test_worker_hello("w-dst", "n-dst", None);
+        dst_hello.caps.files = true;
+        dst_hello.caps.upload = true;
+        let (dst_srv, dst_cli) = duplex(64 * 1024);
+        let (dr, dw) = tokio::io::split(dst_srv);
+        let (dst_r, mut dst_w) = tokio::io::split(dst_cli);
+        let dst_task = tokio::spawn(handle_worker(
+            dr,
+            dw,
+            "127.0.0.1:50601".parse().unwrap(),
+            Arc::clone(&state),
+            dst_hello,
+        ));
+        let writes = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let writes_side = Arc::clone(&writes);
+        let dst_side = tokio::spawn(async move {
+            let mut lines = BufReader::new(dst_r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let id = msg["id"].clone();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = if method == "files/write" {
+                    let params = msg["params"].clone();
+                    writes_side.lock().unwrap().push(params.clone());
+                    json!({
+                        "path": "b.txt",
+                        "size": params["total_size"],
+                        "sha256": params["sha256"],
+                    })
+                } else {
+                    json!({})
+                };
+                let mut out =
+                    serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                        .unwrap();
+                out.push('\n');
+                let _ = dst_w.write_all(out.as_bytes()).await;
+                let _ = dst_w.flush().await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.worker("w-src").is_none() || state.worker("w-dst").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let core = state.admin_core();
+        let res = core
+            .copy_worker_file("w-src", "a.txt", "w-dst", "b.txt", true, true)
+            .await
+            .unwrap();
+        assert_eq!(res["bytes"], 5);
+        assert_eq!(
+            res["sha256"],
+            digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hello"))
+        );
+        let writes = writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0]["offset"], 0);
+        assert_eq!(writes[0]["final_chunk"], false);
+        assert_eq!(writes[1]["offset"], 2);
+        assert_eq!(writes[1]["final_chunk"], true);
+        assert_eq!(writes[1]["total_size"], 5);
+        assert_eq!(
+            writes[1]["sha256"],
+            digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hello"))
+        );
+
+        // Read-only token: the source read check passes, the destination write check denies.
+        let read_only = TokenScope {
+            workers: Vec::new(),
+            actions: vec!["files".to_string()],
+            tools: Vec::new(),
+        };
+        let actor = AuditActor::new("ctl");
+        let err = handle_ctl_files_copy(
+            &json!({
+                "src_worker": "w-src",
+                "src_path": "a.txt",
+                "dst_worker": "w-dst",
+                "dst_path": "b.txt"
+            }),
+            &state,
+            Some(&read_only),
+            &actor,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert!(err.1.contains("files.write"), "{}", err.1);
+
+        src_task.abort();
+        dst_task.abort();
+        src_side.abort();
+        dst_side.abort();
     }
 
     #[tokio::test]

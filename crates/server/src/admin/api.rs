@@ -55,8 +55,8 @@ use crate::fleet::registry::ConnEvent;
 use crate::fleet::runbooks::{RunbookError, RunbookInput};
 use crate::fleet::server::{ApprovalAuthority, CancelAuthority, ShellEvent, ShellHandle};
 use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
-use crate::fleet::tunnels::TunnelRequest;
 use crate::fleet::tokens::{ActivationTokenOpts, AdminLevel, CreateTokenOpts, Role, TokenScope};
+use crate::fleet::tunnels::TunnelRequest;
 use crate::profile::{ProfileDefaults, SecurityProfile};
 use crate::server_settings::{SettingsError, SettingsPatch};
 use crate::tls::TlsServerOptions;
@@ -196,6 +196,19 @@ struct EnrollBody {
 struct ReactivateWorkerBody {
     #[serde(default)]
     ttl_secs: Option<u64>,
+}
+
+/// POST /api/files/copy body (F26).
+#[derive(Debug, Deserialize)]
+struct FileCopyBody {
+    src_worker: String,
+    src_path: String,
+    dst_worker: String,
+    dst_path: String,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    mkdir: bool,
 }
 
 #[derive(Deserialize)]
@@ -919,6 +932,7 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
         return None;
     }
     match segs.as_slice() {
+        ["files", "copy"] => Some("worker-to-worker file copy"),
         ["tunnels"] | ["tunnels", "vnc" | "rdp"] => Some("network tunnel"),
         ["workers", _, "leases"] => Some("task lease grant"),
         ["tokens"] => Some("token create"),
@@ -1014,6 +1028,7 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["workers", id, "files", "download"] if method == "GET" => {
             ("file.download".to_string(), Some((*id).to_string()))
         }
+        ["files", "copy"] if method == "POST" => ("file.copy".to_string(), None),
         ["workers", id, "processes", "kill"] if method == "POST" => {
             ("worker.process.kill".to_string(), Some((*id).to_string()))
         }
@@ -1153,6 +1168,12 @@ fn record_admin_audit(
         "record",
         "worker",
         "port",
+        "src_worker",
+        "src_path",
+        "dst_worker",
+        "dst_path",
+        "overwrite",
+        "mkdir",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
@@ -1175,6 +1196,16 @@ fn record_admin_audit(
         }
         if let Some(id) = body.get("id").and_then(Value::as_str) {
             detail.insert("id".to_string(), Value::String(truncate_detail(id)));
+        }
+    }
+    if action == "file.copy" {
+        if let Ok(v) = serde_json::from_slice::<Value>(&resp.body) {
+            if let Some(bytes) = v.get("bytes").and_then(Value::as_u64) {
+                detail.insert("bytes".to_string(), json!(bytes));
+            }
+            if let Some(sha) = v.get("sha256").and_then(Value::as_str) {
+                detail.insert("sha256".to_string(), Value::String(truncate_detail(sha)));
+            }
         }
     }
     if action == "file.upload" {
@@ -1644,9 +1675,7 @@ async fn dispatch_authenticated(
                 "workers": app.core.list_workers(),
             }),
         ),
-        ("GET", "/api/workers/install-command") => {
-            handle_install_command(app, req, actor)
-        }
+        ("GET", "/api/workers/install-command") => handle_install_command(app, req, actor),
         ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/leases") => {
             let Some(id) = strip_segment(p, "/api/workers/", "/leases") else {
                 return HttpResponse::error_json(404, "not found");
@@ -1672,10 +1701,7 @@ async fn dispatch_authenticated(
                 .strip_prefix("/api/workers/")
                 .and_then(|rest| rest.split_once("/leases/"))
                 .filter(|(id, lease)| {
-                    !id.is_empty()
-                        && !id.contains('/')
-                        && !lease.is_empty()
-                        && !lease.contains('/')
+                    !id.is_empty() && !id.contains('/') && !lease.is_empty() && !lease.contains('/')
                 })
             else {
                 return HttpResponse::error_json(404, "not found");
@@ -2334,6 +2360,39 @@ async fn dispatch_authenticated(
                 return HttpResponse::error_json(400, "path exceeds maximum length (4096 bytes)");
             }
             match app.core.worker_file_write(id, body).await {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", "/api/files/copy") => {
+            let body: FileCopyBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+            };
+            if body.src_path.len() > 4096 || body.dst_path.len() > 4096 {
+                return HttpResponse::error_json(400, "path exceeds maximum length (4096 bytes)");
+            }
+            if let Err(err) = validate_worker_id(&body.src_worker) {
+                return HttpResponse::error_json(400, &format!("invalid source worker: {err}"));
+            }
+            if let Err(err) = validate_worker_id(&body.dst_worker) {
+                return HttpResponse::error_json(
+                    400,
+                    &format!("invalid destination worker: {err}"),
+                );
+            }
+            match app
+                .core
+                .copy_worker_file(
+                    &body.src_worker,
+                    &body.src_path,
+                    &body.dst_worker,
+                    &body.dst_path,
+                    body.overwrite,
+                    body.mkdir,
+                )
+                .await
+            {
                 Ok(v) => HttpResponse::json(200, &v),
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
@@ -3063,7 +3122,10 @@ async fn reject_tunnel_ws<W: AsyncWrite + Unpin>(
     status: u16,
     reason: &str,
 ) {
-    eprintln!("{}", ws_access_line(req, peer, &format!("{status} {reason}")));
+    eprintln!(
+        "{}",
+        ws_access_line(req, peer, &format!("{status} {reason}"))
+    );
     let _ = HttpResponse::error_json(status, reason)
         .write_to(writer)
         .await;
@@ -3219,7 +3281,10 @@ async fn handle_tunnel_ws<R, W>(
             reason
         }
     };
-    eprintln!("{}", ws_access_line(req, peer, &format!("closed: {reason}")));
+    eprintln!(
+        "{}",
+        ws_access_line(req, peer, &format!("closed: {reason}"))
+    );
     let _ = ws.close(None).await;
 }
 
@@ -5717,6 +5782,9 @@ mod audit_helper_tests {
             body: Vec::new(),
         };
         let line = ws_access_line(&req, "127.0.0.1:1".parse().unwrap(), "101");
-        assert!(line.contains("/ws/tunnel") && !line.contains("SECRET"), "{line}");
+        assert!(
+            line.contains("/ws/tunnel") && !line.contains("SECRET"),
+            "{line}"
+        );
     }
 }

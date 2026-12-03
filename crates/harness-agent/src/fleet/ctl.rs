@@ -1,5 +1,5 @@
-use std::io::{self, IsTerminal, Write};
 use std::collections::HashMap;
+use std::io::{self, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1796,6 +1796,66 @@ pub async fn run_fleet_ls(
     EXIT_OK
 }
 
+/// fleet cp <src_worker>:<src_path> <dst_worker>:<dst_path> (F26).
+/// The server relays 128 KiB chunks directly between workers; no local disk is used.
+pub async fn run_fleet_cp(
+    server: &str,
+    token: Option<String>,
+    tls: Option<crate::tls::TlsClientOptions>,
+    src: String,
+    dst: String,
+    overwrite: bool,
+    mkdir: bool,
+) -> i32 {
+    let parse_err = |err: anyhow::Error| {
+        eprintln!("error: {err:#}");
+        EXIT_CTL_ERR
+    };
+    let (src_worker, src_path) = match parse_worker_path(&src) {
+        Ok(v) => v,
+        Err(err) => return parse_err(err.context("invalid source (expected <worker>:<path>)")),
+    };
+    let (dst_worker, dst_path) = match parse_worker_path(&dst) {
+        Ok(v) => v,
+        Err(err) => {
+            return parse_err(err.context("invalid destination (expected <worker>:<path>)"));
+        }
+    };
+    let (rpc, _n, _i) = match connect_ctl(server, token, tls.as_ref()).await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return EXIT_CTL_ERR;
+        }
+    };
+    let res = match rpc
+        .request(
+            "fleet/files_copy",
+            json!({
+                "src_worker": src_worker,
+                "src_path": src_path,
+                "dst_worker": dst_worker,
+                "dst_path": dst_path,
+                "overwrite": overwrite,
+                "mkdir": mkdir,
+            }),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("fleet/files_copy failed: {err:#}");
+            return map_rpc_error_to_exit(&err);
+        }
+    };
+    let bytes = res.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    let sha = res.get("sha256").and_then(Value::as_str).unwrap_or("");
+    eprintln!(
+        "copied {src_worker}:{src_path} -> {dst_worker}:{dst_path} ({bytes} bytes, sha256 {sha})"
+    );
+    EXIT_OK
+}
+
 /// Removes the temp file on drop unless disarmed.
 struct TempGuard(Option<std::path::PathBuf>);
 
@@ -2202,10 +2262,7 @@ async fn forward_one(
         }
     };
     let _ = rpc.notify(TUNNEL_CLOSE, json!({ "tunnel_id": id })).await;
-    routes
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&id);
+    routes.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
     result
 }
 
@@ -2264,7 +2321,9 @@ pub async fn run_fleet_forward(
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
         Ok(l) => l,
         Err(err) => {
-            eprintln!("cannot listen on 127.0.0.1:{local}: {err} (fix: pick one with --local <port>)");
+            eprintln!(
+                "cannot listen on 127.0.0.1:{local}: {err} (fix: pick one with --local <port>)"
+            );
             return EXIT_CTL_ERR;
         }
     };

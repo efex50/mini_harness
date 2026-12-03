@@ -402,6 +402,8 @@ where
 
     let (agent_tx, mut agent_rx) = mpsc::unbounded_channel();
     let (timer_tx, mut timer_rx) = mpsc::unbounded_channel();
+    let file_transfers =
+        file_transfer::FileTransferStore::new(neutral_dir.join(".file_transfers"))?;
     let mut bridge = Bridge {
         launch: Arc::new(AgentLaunch {
             program,
@@ -435,6 +437,7 @@ where
         timer_tx,
         timer: None,
         epoch: 0,
+        file_transfers,
     };
 
     loop {
@@ -673,6 +676,8 @@ struct Bridge {
     timer: Option<AbortOnDrop>,
     /// Identifies the current agent process; output of earlier ones is ignored.
     epoch: u64,
+    /// F27 chunked client file transfers, independent of the ACP agent slot.
+    file_transfers: file_transfer::FileTransferStore,
 }
 
 impl Bridge {
@@ -700,6 +705,25 @@ impl Bridge {
                 let _ = tx.send(val);
             }
             self.arm_idle_timer();
+            return true;
+        }
+
+        // F27: file transfers are handled by the bridge itself and never consume an ACP slot.
+        if let Some(method) = val.get("method").and_then(Value::as_str)
+            && method.starts_with("remote/file_transfer_")
+            && val.get("id").is_some()
+        {
+            let id = val["id"].clone();
+            let params = val.get("params").cloned().unwrap_or(Value::Null);
+            let response = match self.file_transfers.handle(method, &params) {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": err },
+                }),
+            };
+            let _ = self.to_client.send(response.to_string());
             return true;
         }
 
@@ -1137,6 +1161,555 @@ async fn handle_proxy_connection(
     }
 
     proxy_writer_task.abort();
+}
+
+/// F27: chunked, SHA-256-verified client <-> server file transfer over the serve/connect
+/// bridge. The client sends one of the three remote/file_transfer_* requests; this module
+/// keeps small per-connection state. Files are confined with WorkspaceGuard and published
+/// with fsync + rename only after the checksum matches.
+pub mod file_transfer {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    use crate::tools::WorkspaceGuard;
+
+    /// One chunk on the wire.
+    pub const TRANSFER_CHUNK_BYTES: usize = 128 * 1024;
+    /// Maximum file size for a client transfer.
+    pub const TRANSFER_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    /// remote/file_transfer_start params.
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct StartParams {
+        pub transfer_id: String,
+        /// "upload" (client -> server) or "download" (server -> client).
+        pub direction: String,
+        pub name: String,
+        pub size: u64,
+        pub sha256: String,
+        #[serde(default)]
+        pub overwrite: bool,
+    }
+
+    /// remote/file_transfer_chunk params.
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct ChunkParams {
+        pub transfer_id: String,
+        pub offset: u64,
+        #[serde(default)]
+        pub b64: Option<String>,
+    }
+
+    /// remote/file_transfer_finish params.
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct FinishParams {
+        pub transfer_id: String,
+        #[serde(default)]
+        pub sha256: Option<String>,
+        #[serde(default)]
+        pub total_size: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Direction {
+        Upload,
+        Download,
+    }
+
+    struct Session {
+        direction: Direction,
+        name: String,
+        size: u64,
+        sha256: String,
+        target: PathBuf,
+        temp: Option<PathBuf>,
+        received: u64,
+        hasher: Option<ring::digest::Context>,
+    }
+
+    /// Per-connection store of in-flight transfers.
+    pub struct FileTransferStore {
+        guard: WorkspaceGuard,
+        sessions: Mutex<HashMap<String, Session>>,
+    }
+
+    impl FileTransferStore {
+        /// Creates the transfer directory under root and confines it.
+        pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
+            let root = root.into();
+            fs::create_dir_all(&root)
+                .map_err(|e| anyhow::anyhow!("failed to create {}: {e}", root.display()))?;
+            let guard = WorkspaceGuard::new(root, false)?;
+            Ok(Self {
+                guard,
+                sessions: Mutex::new(HashMap::new()),
+            })
+        }
+
+        pub fn root(&self) -> &Path {
+            self.guard.root()
+        }
+
+        /// Handles one remote/file_transfer_* method.
+        pub fn handle(&self, method: &str, params: &Value) -> Result<Value, String> {
+            match method {
+                "remote/file_transfer_start" => {
+                    let p: StartParams = serde_json::from_value(params.clone())
+                        .map_err(|e| format!("invalid start params: {e}"))?;
+                    self.start(p)
+                }
+                "remote/file_transfer_chunk" => {
+                    let p: ChunkParams = serde_json::from_value(params.clone())
+                        .map_err(|e| format!("invalid chunk params: {e}"))?;
+                    self.chunk(p)
+                }
+                "remote/file_transfer_finish" => {
+                    let p: FinishParams = serde_json::from_value(params.clone())
+                        .map_err(|e| format!("invalid finish params: {e}"))?;
+                    self.finish(p)
+                }
+                other => Err(format!("unknown file transfer method {other}")),
+            }
+        }
+
+        fn start(&self, p: StartParams) -> Result<Value, String> {
+            validate_transfer_id(&p.transfer_id)?;
+            let direction = match p.direction.as_str() {
+                "upload" => Direction::Upload,
+                "download" => Direction::Download,
+                other => return Err(format!("invalid direction {other}")),
+            };
+            if p.size > TRANSFER_MAX_BYTES {
+                return Err(format!(
+                    "file exceeds maximum transfer size of {TRANSFER_MAX_BYTES} bytes"
+                ));
+            }
+            validate_sha256(&p.sha256)?;
+            let name = sanitize_transfer_name(&p.name)?;
+            let mut session = Session {
+                direction,
+                name: name.clone(),
+                size: p.size,
+                sha256: p.sha256.to_ascii_lowercase(),
+                target: PathBuf::new(),
+                temp: None,
+                received: 0,
+                hasher: None,
+            };
+            match direction {
+                Direction::Upload => {
+                    session.target = self
+                        .guard
+                        .resolve_for_write(&name)
+                        .map_err(|e| format!("{e:#}"))?;
+                    if session.target.exists() && !p.overwrite {
+                        session.name = unique_name(self.guard.root(), &name);
+                        session.target = self
+                            .guard
+                            .resolve_for_write(&session.name)
+                            .map_err(|e| format!("{e:#}"))?;
+                    }
+                    let temp_name = format!(".mh-transfer-{}.part", p.transfer_id);
+                    let temp = self
+                        .guard
+                        .resolve_for_write(&temp_name)
+                        .map_err(|e| format!("{e:#}"))?;
+                    let mut opts = fs::OpenOptions::new();
+                    opts.create(true).truncate(true).write(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    opts.open(&temp)
+                        .map_err(|e| format!("failed to create transfer temp file: {e}"))?;
+                    session.temp = Some(temp);
+                    session.hasher = Some(ring::digest::Context::new(&ring::digest::SHA256));
+                }
+                Direction::Download => {
+                    session.target = self
+                        .guard
+                        .resolve_existing(&name)
+                        .map_err(|e| format!("{e:#}"))?;
+                    let meta = fs::metadata(&session.target)
+                        .map_err(|e| format!("failed to stat {}: {e}", session.target.display()))?;
+                    if !meta.is_file() {
+                        return Err("download source is not a regular file".to_string());
+                    }
+                    if meta.len() != p.size {
+                        return Err("download size does not match the request".to_string());
+                    }
+                    session.size = meta.len();
+                }
+            }
+            let chosen_name = session.name.clone();
+            let mut sessions = self.sessions.lock().expect("transfer lock poisoned");
+            if sessions.contains_key(&p.transfer_id) {
+                return Err("duplicate transfer_id".to_string());
+            }
+            sessions.insert(p.transfer_id.clone(), session);
+            Ok(json!({
+                "transfer_id": p.transfer_id,
+                "direction": p.direction,
+                "name": chosen_name,
+                "size": p.size,
+                "chunk_bytes": TRANSFER_CHUNK_BYTES,
+            }))
+        }
+
+        fn chunk(&self, p: ChunkParams) -> Result<Value, String> {
+            let mut sessions = self.sessions.lock().expect("transfer lock poisoned");
+            let session = sessions
+                .get_mut(&p.transfer_id)
+                .ok_or_else(|| "unknown transfer_id".to_string())?;
+            match session.direction {
+                Direction::Upload => {
+                    let raw = p
+                        .b64
+                        .as_deref()
+                        .ok_or_else(|| "upload chunk needs b64".to_string())?;
+                    let bytes = harness_core::fleet::proto::b64_decode(raw)
+                        .ok_or_else(|| "invalid base64 chunk".to_string())?;
+                    if bytes.len() > TRANSFER_CHUNK_BYTES {
+                        return Err("chunk exceeds 128 KiB".to_string());
+                    }
+                    if p.offset != session.received {
+                        return Err(format!(
+                            "unexpected offset {} (expected {})",
+                            p.offset, session.received
+                        ));
+                    }
+                    let new_total = session.received.saturating_add(bytes.len() as u64);
+                    if new_total > session.size || new_total > TRANSFER_MAX_BYTES {
+                        return Err("received more bytes than declared".to_string());
+                    }
+                    let temp = session
+                        .temp
+                        .as_ref()
+                        .ok_or_else(|| "upload has no temp file".to_string())?;
+                    let mut file = fs::OpenOptions::new()
+                        .append(true)
+                        .open(temp)
+                        .map_err(|e| format!("failed to open transfer temp file: {e}"))?;
+                    file.write_all(&bytes)
+                        .map_err(|e| format!("failed to write transfer chunk: {e}"))?;
+                    if let Some(hasher) = session.hasher.as_mut() {
+                        hasher.update(&bytes);
+                    }
+                    session.received = new_total;
+                    Ok(json!({
+                        "received": session.received,
+                        "size": session.size,
+                        "complete": session.received == session.size,
+                    }))
+                }
+                Direction::Download => {
+                    let mut file = fs::File::open(&session.target)
+                        .map_err(|e| format!("failed to open download source: {e}"))?;
+                    file.seek(SeekFrom::Start(p.offset))
+                        .map_err(|e| format!("failed to seek download source: {e}"))?;
+                    let remaining = session.size.saturating_sub(p.offset);
+                    let len = (remaining as usize).min(TRANSFER_CHUNK_BYTES);
+                    let mut buf = vec![0u8; len];
+                    let mut filled = 0usize;
+                    while filled < len {
+                        match file.read(&mut buf[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(format!("failed to read download source: {e}")),
+                        }
+                    }
+                    buf.truncate(filled);
+                    let eof = p.offset.saturating_add(filled as u64) >= session.size;
+                    Ok(json!({
+                        "b64": harness_core::fleet::proto::b64_encode(&buf),
+                        "offset": p.offset,
+                        "len": filled,
+                        "size": session.size,
+                        "eof": eof,
+                    }))
+                }
+            }
+        }
+
+        fn finish(&self, p: FinishParams) -> Result<Value, String> {
+            let mut sessions = self.sessions.lock().expect("transfer lock poisoned");
+            let mut session = sessions
+                .remove(&p.transfer_id)
+                .ok_or_else(|| "unknown transfer_id".to_string())?;
+            match session.direction {
+                Direction::Download => Ok(json!({
+                    "ok": true,
+                    "name": session.name,
+                    "size": session.size,
+                    "sha256": session.sha256,
+                    "direction": "download",
+                })),
+                Direction::Upload => {
+                    if let Some(total) = p.total_size
+                        && total != session.size
+                    {
+                        cleanup(&session);
+                        return Err("total size mismatch".to_string());
+                    }
+                    if session.received != session.size {
+                        cleanup(&session);
+                        return Err(format!(
+                            "size mismatch: received {} of {} bytes",
+                            session.received, session.size
+                        ));
+                    }
+                    let expected = p.sha256.as_deref().unwrap_or(&session.sha256).to_string();
+                    let actual = match session.hasher.take() {
+                        Some(h) => harness_core::fleet::proto::digest_hex(&h.finish()),
+                        None => String::new(),
+                    };
+                    if !actual.eq_ignore_ascii_case(&expected)
+                        || !actual.eq_ignore_ascii_case(&session.sha256)
+                    {
+                        cleanup(&session);
+                        return Err("checksum mismatch".to_string());
+                    }
+                    let Some(temp) = session.temp.as_ref() else {
+                        return Err("upload has no temp file".to_string());
+                    };
+                    {
+                        let file = fs::OpenOptions::new()
+                            .write(true)
+                            .open(temp)
+                            .map_err(|e| format!("failed to open transfer temp file: {e}"))?;
+                        file.sync_all()
+                            .map_err(|e| format!("failed to sync transfer temp file: {e}"))?;
+                    }
+                    if let Err(err) = fs::rename(temp, &session.target) {
+                        cleanup(&session);
+                        return Err(format!("failed to publish transferred file: {err}"));
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "name": session.name,
+                        "size": session.received,
+                        "sha256": actual,
+                        "direction": "upload",
+                    }))
+                }
+            }
+        }
+    }
+
+    fn cleanup(session: &Session) {
+        if let Some(temp) = session.temp.as_ref() {
+            let _ = fs::remove_file(temp);
+        }
+    }
+
+    /// Strips directories, rejects dot names and replaces dangerous characters.
+    pub fn sanitize_transfer_name(raw: &str) -> Result<String, String> {
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+        if base.is_empty() || base == "." || base == ".." {
+            return Err("invalid file name".to_string());
+        }
+        let mut out = String::with_capacity(base.len());
+        for ch in base.chars() {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                out.push('_');
+            } else {
+                out.push(ch);
+            }
+        }
+        let out = out.trim_matches('.').to_string();
+        if out.is_empty() {
+            return Err("invalid file name".to_string());
+        }
+        if out.len() > 200 {
+            return Err("file name is too long".to_string());
+        }
+        Ok(out)
+    }
+
+    /// Adds " (1)", " (2)" ... before the extension when the target already exists.
+    pub fn unique_name(root: &Path, name: &str) -> String {
+        let path = Path::new(name);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let ext = path.extension().and_then(|s| s.to_str());
+        for i in 1..10_000 {
+            let candidate = match ext {
+                Some(ext) => format!("{stem} ({i}).{ext}"),
+                None => format!("{stem} ({i})"),
+            };
+            if !root.join(&candidate).exists() {
+                return candidate;
+            }
+        }
+        format!("{stem}-{}", harness_core::fleet::proto::random_hex(4))
+    }
+
+    fn validate_transfer_id(id: &str) -> Result<(), String> {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err("transfer_id must be 1..=64 chars of [A-Za-z0-9_-]".to_string());
+        }
+        Ok(())
+    }
+
+    fn validate_sha256(raw: &str) -> Result<(), String> {
+        if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("sha256 must be 64 hex characters".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn start_upload(store: &FileTransferStore, data: &[u8]) -> Value {
+            let size = data.len() as u64;
+            store
+                .start(StartParams {
+                    transfer_id: "t-1".into(),
+                    direction: "upload".into(),
+                    name: "incoming.txt".into(),
+                    size,
+                    sha256: harness_core::update::sha256_hex(data),
+                    overwrite: false,
+                })
+                .unwrap()
+        }
+
+        #[test]
+        fn chunked_upload_verifies_sha_and_publishes_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileTransferStore::new(dir.path().join("tx")).unwrap();
+            let data = b"hello chunked world";
+            start_upload(&store, data);
+            let first = &data[..5];
+            let second = &data[5..];
+            store
+                .chunk(ChunkParams {
+                    transfer_id: "t-1".into(),
+                    offset: 0,
+                    b64: Some(harness_core::fleet::proto::b64_encode(first)),
+                })
+                .unwrap();
+            let out = store
+                .chunk(ChunkParams {
+                    transfer_id: "t-1".into(),
+                    offset: first.len() as u64,
+                    b64: Some(harness_core::fleet::proto::b64_encode(second)),
+                })
+                .unwrap();
+            assert_eq!(out["complete"], true);
+            let done = store
+                .finish(FinishParams {
+                    transfer_id: "t-1".into(),
+                    sha256: None,
+                    total_size: Some(data.len() as u64),
+                })
+                .unwrap();
+            assert_eq!(done["sha256"], harness_core::update::sha256_hex(data));
+            assert_eq!(fs::read(store.root().join("incoming.txt")).unwrap(), data);
+        }
+
+        #[test]
+        fn tampered_upload_is_deleted_and_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileTransferStore::new(dir.path().join("tx")).unwrap();
+            start_upload(&store, b"correct");
+            store
+                .chunk(ChunkParams {
+                    transfer_id: "t-1".into(),
+                    offset: 0,
+                    b64: Some(harness_core::fleet::proto::b64_encode(b"corrupt")),
+                })
+                .unwrap();
+            let err = store
+                .finish(FinishParams {
+                    transfer_id: "t-1".into(),
+                    sha256: None,
+                    total_size: None,
+                })
+                .unwrap_err();
+            // The declared size was 7, so both size and hash checks can reject here; either
+            // way the partial file must not be published.
+            assert!(err.contains("mismatch"), "{err}");
+            assert!(!store.root().join("incoming.txt").exists());
+        }
+
+        #[test]
+        fn download_chunks_roundtrip_and_guard_confines_names() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileTransferStore::new(dir.path().join("tx")).unwrap();
+            let data = b"download me";
+            fs::write(store.root().join("out.bin"), data).unwrap();
+            store
+                .start(StartParams {
+                    transfer_id: "d-1".into(),
+                    direction: "download".into(),
+                    name: "out.bin".into(),
+                    size: data.len() as u64,
+                    sha256: harness_core::update::sha256_hex(data),
+                    overwrite: false,
+                })
+                .unwrap();
+            let chunk = store
+                .chunk(ChunkParams {
+                    transfer_id: "d-1".into(),
+                    offset: 0,
+                    b64: None,
+                })
+                .unwrap();
+            assert_eq!(chunk["eof"], true);
+            let bytes =
+                harness_core::fleet::proto::b64_decode(chunk["b64"].as_str().unwrap()).unwrap();
+            assert_eq!(bytes, data);
+
+            assert!(
+                store
+                    .start(StartParams {
+                        transfer_id: "d-2".into(),
+                        direction: "download".into(),
+                        name: "../escape".into(),
+                        size: 1,
+                        sha256: harness_core::update::sha256_hex(b"x"),
+                        overwrite: false,
+                    })
+                    .is_err()
+            );
+            assert!(sanitize_transfer_name("a/b").unwrap() == "b");
+            assert!(sanitize_transfer_name("..").is_err());
+        }
+
+        #[test]
+        fn existing_target_gets_a_suffix_instead_of_overwriting() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileTransferStore::new(dir.path().join("tx")).unwrap();
+            fs::write(store.root().join("a.txt"), b"old").unwrap();
+            let res = store
+                .start(StartParams {
+                    transfer_id: "u-9".into(),
+                    direction: "upload".into(),
+                    name: "a.txt".into(),
+                    size: 3,
+                    sha256: harness_core::update::sha256_hex(b"new"),
+                    overwrite: false,
+                })
+                .unwrap();
+            assert_eq!(res["name"], "a (1).txt");
+            assert_eq!(fs::read(store.root().join("a.txt")).unwrap(), b"old");
+        }
+    }
 }
 
 async fn write_json_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<()> {

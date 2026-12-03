@@ -947,6 +947,349 @@ mod cache_notice_tests {
     }
 }
 
+/// F27 client-side helpers for the serve/connect file transfer channel.
+///
+/// The explicit approval gate is enforced here, before any chunk is read or written:
+/// plan mode denies transfers, auto-read allows downloads only, ask mode calls the
+/// supplied confirmation callback, and auto-all allows both directions. Files are
+/// sanitized and confined with WorkspaceGuard.
+pub mod file_transfer {
+    use std::fs;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, bail};
+
+    use crate::config::PermissionMode;
+    use crate::tools::{WorkspaceGuard, content_hash};
+
+    /// Chunk size used on the wire (matches F26 and the file RPCs).
+    pub const CHUNK_BYTES: usize = 128 * 1024;
+    /// Maximum client transfer size.
+    pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Direction {
+        Upload,
+        Download,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TransferRequest {
+        pub direction: Direction,
+        pub name: String,
+        pub size: u64,
+        pub sha256: String,
+    }
+
+    /// True when the mode cannot proceed without asking the user.
+    pub fn requires_prompt(mode: PermissionMode, direction: Direction) -> bool {
+        match mode {
+            PermissionMode::Plan => false,
+            PermissionMode::AutoRead => direction == Direction::Upload,
+            PermissionMode::Ask => true,
+            PermissionMode::AutoAll => false,
+        }
+    }
+
+    /// Enforces the permission mode. In Ask mode the callback must return true.
+    pub fn check_approval(
+        mode: PermissionMode,
+        req: &TransferRequest,
+        mut confirm: impl FnMut(&TransferRequest) -> bool,
+    ) -> anyhow::Result<()> {
+        match mode {
+            PermissionMode::Plan => bail!("file transfers are disabled in plan mode"),
+            PermissionMode::AutoAll => Ok(()),
+            PermissionMode::AutoRead if req.direction == Direction::Download => Ok(()),
+            PermissionMode::AutoRead => {
+                bail!("auto-read mode does not allow outgoing file transfers")
+            }
+            PermissionMode::Ask => {
+                if confirm(req) {
+                    Ok(())
+                } else {
+                    bail!("file transfer rejected by the user")
+                }
+            }
+        }
+    }
+
+    /// Strips directories, rejects dot names and replaces dangerous characters.
+    pub fn sanitize_name(raw: &str) -> anyhow::Result<String> {
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+        if base.is_empty() || base == "." || base == ".." {
+            bail!("invalid file name");
+        }
+        let mut out = String::with_capacity(base.len());
+        for ch in base.chars() {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                out.push('_');
+            } else {
+                out.push(ch);
+            }
+        }
+        let out = out.trim_matches('.').to_string();
+        if out.is_empty() || out.len() > 200 {
+            bail!("invalid file name");
+        }
+        Ok(out)
+    }
+
+    /// Streaming upload source: hashes once up front (the server needs the digest in start),
+    /// then yields at most CHUNK_BYTES per call.
+    pub struct UploadSource {
+        file: fs::File,
+        pub name: String,
+        pub size: u64,
+        pub sha256: String,
+        offset: u64,
+    }
+
+    impl UploadSource {
+        pub fn open(guard: &WorkspaceGuard, path: &str) -> anyhow::Result<Self> {
+            let resolved = guard
+                .resolve_existing(path)
+                .with_context(|| format!("cannot open upload source {path}"))?;
+            let meta = fs::metadata(&resolved)
+                .with_context(|| format!("cannot stat {}", resolved.display()))?;
+            if !meta.is_file() {
+                bail!("upload source is not a regular file");
+            }
+            if meta.len() > MAX_BYTES {
+                bail!("file exceeds maximum transfer size of {MAX_BYTES} bytes");
+            }
+            let mut file = fs::File::open(&resolved)
+                .with_context(|| format!("cannot open {}", resolved.display()))?;
+            let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut buf = vec![0u8; CHUNK_BYTES];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .context("failed to hash upload source")?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            file.seek(SeekFrom::Start(0))?;
+            let name = sanitize_name(
+                resolved
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file"),
+            )?;
+            Ok(Self {
+                file,
+                name,
+                size: meta.len(),
+                sha256: harness_core::fleet::proto::digest_hex(&hasher.finish()),
+                offset: 0,
+            })
+        }
+
+        /// Next chunk (None at EOF).
+        pub fn next_chunk(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+            if self.offset >= self.size {
+                return Ok(None);
+            }
+            let remaining = (self.size - self.offset) as usize;
+            let mut buf = vec![0u8; remaining.min(CHUNK_BYTES)];
+            let n = self
+                .file
+                .read(&mut buf)
+                .context("failed to read upload chunk")?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.truncate(n);
+            self.offset += n as u64;
+            Ok(Some(buf))
+        }
+
+        pub fn reset(&mut self) -> anyhow::Result<()> {
+            self.file.seek(SeekFrom::Start(0))?;
+            self.offset = 0;
+            Ok(())
+        }
+    }
+
+    /// Receives download chunks with size + SHA-256 verification, writing to a temp file
+    /// inside the workspace and renaming only after both checks pass. Existing names get
+    /// a " (1)" suffix (no overwrite).
+    pub fn receive_chunks(
+        guard: &WorkspaceGuard,
+        name: &str,
+        size: u64,
+        sha256: &str,
+        chunks: impl IntoIterator<Item = Vec<u8>>,
+    ) -> anyhow::Result<PathBuf> {
+        if size > MAX_BYTES {
+            bail!("file exceeds maximum transfer size of {MAX_BYTES} bytes");
+        }
+        let name = sanitize_name(name)?;
+        let target = unique_target(guard, &name)?;
+        let temp = guard.resolve_for_write(&format!(
+            ".mh-recv-{}-{}.part",
+            std::process::id(),
+            content_hash(name.as_bytes())
+        ))?;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp)
+            .with_context(|| format!("cannot create {}", temp.display()))?;
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut total = 0u64;
+        for chunk in chunks {
+            if chunk.len() > CHUNK_BYTES {
+                let _ = fs::remove_file(&temp);
+                bail!("oversized transfer chunk");
+            }
+            total += chunk.len() as u64;
+            if total > size || total > MAX_BYTES {
+                let _ = fs::remove_file(&temp);
+                bail!("received more bytes than declared");
+            }
+            file.write_all(&chunk)?;
+            hasher.update(&chunk);
+        }
+        let actual = harness_core::fleet::proto::digest_hex(&hasher.finish());
+        if total != size || !actual.eq_ignore_ascii_case(sha256) {
+            let _ = fs::remove_file(&temp);
+            bail!("download verification failed (size or SHA-256 mismatch)");
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, &target)
+            .with_context(|| format!("cannot publish {}", target.display()))?;
+        Ok(target)
+    }
+
+    /// Adds " (1)", " (2)" ... and confines the result to the workspace.
+    pub fn unique_target(guard: &WorkspaceGuard, name: &str) -> anyhow::Result<PathBuf> {
+        let path = Path::new(name);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let ext = path.extension().and_then(|s| s.to_str());
+        for i in 0..10_000 {
+            let candidate = if i == 0 {
+                name.to_string()
+            } else {
+                match ext {
+                    Some(ext) => format!("{stem} ({i}).{ext}"),
+                    None => format!("{stem} ({i})"),
+                }
+            };
+            let resolved = guard.resolve_for_write(&candidate)?;
+            if !resolved.exists() {
+                return Ok(resolved);
+            }
+        }
+        bail!("cannot find a free destination name");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn req(direction: Direction) -> TransferRequest {
+            TransferRequest {
+                direction,
+                name: "a.txt".into(),
+                size: 5,
+                sha256: harness_core::update::sha256_hex(b"hello"),
+            }
+        }
+
+        #[test]
+        fn approval_gate_respects_every_permission_mode() {
+            assert!(
+                check_approval(PermissionMode::Plan, &req(Direction::Download), |_| true).is_err()
+            );
+            assert!(
+                check_approval(PermissionMode::AutoAll, &req(Direction::Upload), |_| false).is_ok()
+            );
+            assert!(
+                check_approval(PermissionMode::AutoRead, &req(Direction::Download), |_| {
+                    false
+                })
+                .is_ok()
+            );
+            assert!(
+                check_approval(PermissionMode::AutoRead, &req(Direction::Upload), |_| true)
+                    .is_err()
+            );
+            assert!(
+                check_approval(PermissionMode::Ask, &req(Direction::Upload), |_| false).is_err()
+            );
+            assert!(check_approval(PermissionMode::Ask, &req(Direction::Upload), |_| true).is_ok());
+            assert!(requires_prompt(PermissionMode::Ask, Direction::Download));
+            assert!(!requires_prompt(
+                PermissionMode::AutoAll,
+                Direction::Download
+            ));
+        }
+
+        #[test]
+        fn upload_source_streams_chunks_and_hashes() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.bin");
+            let data: Vec<u8> = (0..(CHUNK_BYTES + 17)).map(|i| (i % 251) as u8).collect();
+            fs::write(&path, &data).unwrap();
+            let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+            let mut src = UploadSource::open(&guard, "a.bin").unwrap();
+            assert_eq!(src.size, data.len() as u64);
+            assert_eq!(src.sha256, harness_core::update::sha256_hex(&data));
+            let mut collected = Vec::new();
+            while let Some(chunk) = src.next_chunk().unwrap() {
+                assert!(chunk.len() <= CHUNK_BYTES);
+                collected.extend_from_slice(&chunk);
+            }
+            assert_eq!(collected, data);
+            assert!(src.next_chunk().unwrap().is_none());
+        }
+
+        #[test]
+        fn receive_chunks_verifies_and_avoids_overwrite() {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("a.txt"), b"old").unwrap();
+            let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+            let data = b"hello";
+            let dest = receive_chunks(
+                &guard,
+                "a.txt",
+                data.len() as u64,
+                &harness_core::update::sha256_hex(data),
+                vec![data.to_vec()],
+            )
+            .unwrap();
+            assert!(dest.ends_with("a (1).txt"));
+            assert_eq!(fs::read(&dest).unwrap(), data);
+            assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"old");
+
+            let err = receive_chunks(
+                &guard,
+                "b.txt",
+                5,
+                &harness_core::update::sha256_hex(b"other"),
+                vec![b"hello".to_vec()],
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("verification failed"));
+            assert!(!dir.path().join("b.txt").exists());
+        }
+
+        #[test]
+        fn names_are_sanitized_and_confined() {
+            assert_eq!(sanitize_name("../a/b.txt").unwrap(), "b.txt");
+            assert_eq!(sanitize_name("a:b?.txt").unwrap(), "a_b_.txt");
+            assert!(sanitize_name("..").is_err());
+            assert!(sanitize_name("").is_err());
+        }
+    }
+}
+
 #[cfg(test)]
 mod native_compact_tests {
     use super::*;

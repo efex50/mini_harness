@@ -26,30 +26,31 @@ use crate::acp::types::{PermissionOption, SessionModels};
 #[cfg(feature = "acp")]
 use crate::config::{BackendPreset, HarnessConfig, parse_backend_name};
 use crate::fleet::health::{self, WorkerHealth};
-use crate::fleet::proto::PortAllowlist;
+use crate::fleet::hints::with_hint;
 use crate::fleet::identity::{
     WORKER_CREDENTIAL_VERSION, WorkerCredentialFile, default_worker_identity_path,
     generate_ed25519_keypair, load_credential_file, save_credential_file, sign_auth_challenge,
+};
+use crate::fleet::proto::PortAllowlist;
+use crate::fleet::proto::{
+    APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
+    APPROVAL_TITLE_MAX_CHARS, AuthChallenge, AuthResponse, CancelTaskParams, ControlAction,
+    ControlParams, ERR_DENIED, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_TARGET_EXISTS,
+    ERR_WORKER_BUSY, EXEC_CHUNK_BYTES, EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES,
+    ExecCancelParams, ExecStreamParams, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES,
+    FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS, FILE_UPLOAD_MAX_BYTES,
+    FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams, FileReadParams,
+    FileStatParams, FileWriteParams, FirstLine, LogLine, PermissionRequestParams, ShellCloseParams,
+    ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
+    WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerConfigureParams, WorkerConfigureResult,
+    WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_decode, b64_encode,
+    backoff_delay, digest_hex, random_hex, read_line_capped, validate_upload_id,
+    validate_worker_id,
 };
 #[cfg(feature = "acp")]
 use crate::fleet::proto::{
     FleetTicket, RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES,
     SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, validate_session_id,
-};
-use crate::fleet::proto::{
-    APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
-    APPROVAL_TITLE_MAX_CHARS, AuthChallenge, AuthResponse, CancelTaskParams, ControlAction,
-    ControlParams, ERR_DENIED, PermissionRequestParams,
-    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_TARGET_EXISTS, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
-    WorkerConfigureParams, WorkerConfigureResult,
-    EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
-    FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS,
-    FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams,
-    FileReadParams, FileStatParams, FileWriteParams, FirstLine, LogLine, ShellCloseParams,
-    ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
-    WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerHello, WorkerKillParams, WorkerLogsParams,
-    WorkerProcess, b64_decode, b64_encode, backoff_delay, digest_hex, random_hex, read_line_capped,
-    validate_upload_id, validate_worker_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::proto::{
@@ -62,7 +63,6 @@ use crate::fleet::pty::PtyProcess;
 use crate::fleet::redact::redact_secrets;
 #[cfg(feature = "acp")]
 use crate::history::{HistoryEntry, HistoryStore, cwd_matches};
-use crate::fleet::hints::with_hint;
 use crate::permission::PermissionMode;
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 #[cfg(feature = "acp")]
@@ -125,8 +125,13 @@ pub struct WorkerConfig {
     pub kvkk_policy_file: Option<PathBuf>,
     /// Employee-viewable access log (default: next to the identity file).
     pub access_log_file: Option<PathBuf>,
+    /// Persisted list of running tasks used to report interruptions after a crash/restart.
+    pub running_tasks_file: Option<PathBuf>,
+    /// Ed25519 public keys accepted for signed self-updates (empty = compiled-in keys).
+    pub update_pubkeys: Vec<[u8; 32]>,
+    /// Accept signed worker/self_update requests.
+    pub allow_self_update: bool,
 }
-
 
 /// Runtime-mutable settings controlled by the admin panel for a managed worker (U3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,8 +278,7 @@ pub fn save_managed_settings(path: &Path, settings: &ManagedWorkerSettings) -> a
         file.write_all(b"\n")?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed to replace {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
     Ok(())
 }
 
@@ -488,6 +492,203 @@ impl Default for WorkerLog {
     }
 }
 
+/// Filename of the F24 running-task journal.
+pub const RUNNING_TASKS_FILE: &str = "running_tasks.json";
+
+/// One active task persisted to disk so a crash/restart can report it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunningTaskRecord {
+    pub id: String,
+    /// Prompt text (truncated) or exec command summary.
+    pub cmd: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Unix seconds when the task started.
+    pub started_at: u64,
+    /// Last output tail (best effort; empty until flushed).
+    #[serde(default)]
+    pub tail: String,
+}
+
+/// Small JSON-backed journal of running tasks. A disabled store keeps entries in memory only.
+#[derive(Clone)]
+pub struct RunningTaskStore {
+    path: Option<Arc<PathBuf>>,
+    entries: Arc<std::sync::Mutex<Vec<RunningTaskRecord>>>,
+}
+
+impl RunningTaskStore {
+    /// Opens (and loads) the journal at path.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        let store = Self::disabled();
+        let store = Self {
+            path: Some(Arc::new(path.into())),
+            ..store
+        };
+        store.reload();
+        store
+    }
+
+    /// In-memory store used by tests and worker-lite code paths that must not touch disk.
+    pub fn disabled() -> Self {
+        Self {
+            path: None,
+            entries: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref().map(PathBuf::as_path)
+    }
+
+    fn reload(&self) {
+        let Some(path) = self.path() else { return };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let parsed: Vec<RunningTaskRecord> = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => match serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("tasks").cloned())
+                .and_then(|v| serde_json::from_value(v).ok())
+            {
+                Some(v) => v,
+                None => return,
+            },
+        };
+        if let Ok(mut guard) = self.entries.lock() {
+            *guard = parsed;
+        }
+    }
+
+    /// Snapshot of current entries.
+    pub fn load(&self) -> Vec<RunningTaskRecord> {
+        self.entries.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Inserts or replaces one entry and persists the journal (0600, atomic rename).
+    pub fn add(&self, record: RunningTaskRecord) -> anyhow::Result<()> {
+        let snapshot = {
+            let mut guard = self.entries.lock().expect("running tasks lock poisoned");
+            guard.retain(|r| r.id != record.id);
+            guard.push(record);
+            guard.clone()
+        };
+        self.persist(&snapshot)
+    }
+
+    /// Removes an entry after normal completion.
+    pub fn remove(&self, id: &str) -> anyhow::Result<()> {
+        let snapshot = {
+            let mut guard = self.entries.lock().expect("running tasks lock poisoned");
+            guard.retain(|r| r.id != id);
+            guard.clone()
+        };
+        self.persist(&snapshot)
+    }
+
+    /// Clears the journal after the server accepted the interrupted-task report.
+    pub fn clear(&self) -> anyhow::Result<()> {
+        self.entries
+            .lock()
+            .expect("running tasks lock poisoned")
+            .clear();
+        self.persist(&[])
+    }
+
+    fn persist(&self, entries: &[RunningTaskRecord]) -> anyhow::Result<()> {
+        let Some(path) = self.path() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let json = serde_json::to_vec_pretty(entries)?;
+        let tmp = path.with_file_name(format!(
+            ".{}.tmp-{}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("running_tasks"),
+            std::process::id()
+        ));
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp)
+                .with_context(|| format!("failed to write {}", tmp.display()))?;
+            file.write_all(&json)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("failed to replace {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Worker state directory: next to the identity file, else <cwd>/.mini_harness.
+pub fn worker_state_dir(cfg: &WorkerConfig) -> PathBuf {
+    cfg.identity_file
+        .as_ref()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cfg.cwd.join(".mini_harness"))
+}
+
+/// Default path of running_tasks.json.
+pub fn default_running_tasks_path(cfg: &WorkerConfig) -> PathBuf {
+    cfg.running_tasks_file
+        .clone()
+        .unwrap_or_else(|| worker_state_dir(cfg).join(RUNNING_TASKS_FILE))
+}
+
+/// Default path of update_pending.json.
+pub fn default_update_pending_path(cfg: &WorkerConfig) -> PathBuf {
+    worker_state_dir(cfg).join(crate::update::PENDING_UPDATE_FILE)
+}
+
+/// Rust target triple used to select a manifest artifact.
+pub fn default_update_target() -> String {
+    let arch = std::env::consts::ARCH;
+    let os = std::env::consts::OS;
+    match (os, arch) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu".to_string(),
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu".to_string(),
+        ("macos", "x86_64") => "x86_64-apple-darwin".to_string(),
+        ("macos", "aarch64") => "aarch64-apple-darwin".to_string(),
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc".to_string(),
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc".to_string(),
+        (os, arch) => format!("{arch}-{os}"),
+    }
+}
+
+/// Params for worker/self_update.
+#[derive(Debug, Deserialize)]
+struct SelfUpdateParams {
+    /// Exact signed manifest bytes, base64 encoded.
+    manifest_b64: String,
+    /// Ed25519 signature (base64 or 128 hex chars).
+    signature: String,
+    #[serde(default)]
+    artifact_b64: Option<String>,
+    #[serde(default)]
+    artifact_path: Option<String>,
+    /// Target triple override; defaults to the host target.
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    restart: bool,
+}
+
 trait WorkerLogTarget {
     fn worker_log(&self) -> &WorkerLog;
 }
@@ -586,6 +787,8 @@ struct WorkerRuntime {
     /// Open port-forward tunnels (R1).
     tunnels: TunnelTable,
     desktop: Arc<DesktopHost>,
+    /// Persisted running-task journal for F24 interrupted-task reports.
+    running_tasks: RunningTaskStore,
 }
 
 struct ActiveUpload {
@@ -699,7 +902,15 @@ impl WorkerRuntime {
     fn new(cfg: WorkerConfig, guard: WorkspaceGuard, rpc: RpcClient) -> Arc<Self> {
         let host = PolicyHost::load(&cfg).expect("test policy must load");
         let desktop = DesktopHost::load(&cfg).expect("test KVKK policy must load");
-        Self::with_log(cfg, guard, rpc, WorkerLog::new(), host, desktop)
+        Self::with_log(
+            cfg,
+            guard,
+            rpc,
+            WorkerLog::new(),
+            host,
+            desktop,
+            RunningTaskStore::disabled(),
+        )
     }
 
     fn with_log(
@@ -709,6 +920,7 @@ impl WorkerRuntime {
         log: WorkerLog,
         host: Option<Arc<PolicyHost>>,
         desktop: Arc<DesktopHost>,
+        running_tasks: RunningTaskStore,
     ) -> Arc<Self> {
         #[cfg(feature = "acp")]
         let (noop_tx, mut noop_rx) = mpsc::unbounded_channel();
@@ -771,6 +983,7 @@ impl WorkerRuntime {
             leases: std::sync::Mutex::new(LeaseState::default()),
             tunnels: TunnelTable::default(),
             desktop,
+            running_tasks,
         });
         if sweep {
             let weak = Arc::downgrade(&runtime);
@@ -885,7 +1098,10 @@ impl WorkerRuntime {
             wlog!(self, error: "failed to persist managed settings: {err:#}");
             let _ = req
                 .responder
-                .err(-32000, format!("failed to persist managed settings: {err:#}"))
+                .err(
+                    -32000,
+                    format!("failed to persist managed settings: {err:#}"),
+                )
                 .await;
             return;
         }
@@ -985,6 +1201,12 @@ impl WorkerRuntime {
             }
             "worker/kill" => {
                 self.handle_kill(req).await;
+            }
+            "worker/self_update" => {
+                self.handle_self_update(req).await;
+            }
+            "worker/os_updates" => {
+                self.handle_os_updates(req).await;
             }
             #[cfg(feature = "acp")]
             "sessions/list" => {
@@ -1272,6 +1494,151 @@ impl WorkerRuntime {
             );
         }
         let _ = req.responder.ok(json!({ "killed": killed })).await;
+    }
+
+    async fn handle_self_update(&self, req: IncomingRequest) {
+        if !self.cfg.allow_self_update {
+            let _ = req
+                .responder
+                .err(ERR_DENIED, "self-update is disabled on this worker")
+                .await;
+            return;
+        }
+        let params: SelfUpdateParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let manifest_bytes = match b64_decode(&params.manifest_b64) {
+            Some(b) => b,
+            None => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, "manifest_b64 is not valid base64")
+                    .await;
+                return;
+            }
+        };
+        let manifest = match crate::update::UpdateManifest::from_bytes(&manifest_bytes) {
+            Ok(m) => m,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid manifest: {err:#}"))
+                    .await;
+                return;
+            }
+        };
+        let keys = if self.cfg.update_pubkeys.is_empty() {
+            crate::update::configured_pubkeys()
+        } else {
+            self.cfg.update_pubkeys.clone()
+        };
+        let target = params.target.unwrap_or_else(default_update_target);
+        let current = env!("CARGO_PKG_VERSION");
+        let artifact = match manifest.verify(
+            &manifest_bytes,
+            &params.signature,
+            &keys,
+            current,
+            &target,
+            now_ms() / 1000,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                wlog!(self, warn: "self-update rejected: {err:#}");
+                let _ = req
+                    .responder
+                    .err(ERR_DENIED, format!("update rejected: {err:#}"))
+                    .await;
+                return;
+            }
+        };
+        let artifact_bytes = match crate::update::read_artifact_bytes(
+            &artifact,
+            params.artifact_b64.as_deref(),
+            params.artifact_path.as_deref(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("update artifact: {err:#}"))
+                    .await;
+                return;
+            }
+        };
+        let target_bin = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(-32000, format!("cannot resolve current executable: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let pending_path = default_update_pending_path(&self.cfg);
+        let staged = match crate::update::stage_artifact(&artifact_bytes, &artifact, &target_bin) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(-32000, format!("failed to stage update: {err:#}"))
+                    .await;
+                return;
+            }
+        };
+        let pending = match crate::update::install_staged(
+            &staged,
+            &target_bin,
+            &pending_path,
+            current,
+            &manifest.version,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(-32000, format!("failed to install update: {err:#}"))
+                    .await;
+                return;
+            }
+        };
+        wlog!(
+            self,
+            "self-update installed version={} backup={} restart={}",
+            manifest.version,
+            pending.backup,
+            params.restart
+        );
+        let _ = req
+            .responder
+            .ok(json!({
+                "ok": true,
+                "from": current,
+                "to": manifest.version,
+                "channel": manifest.channel,
+                "backup": pending.backup,
+                "restart": params.restart,
+            }))
+            .await;
+        if params.restart {
+            let _ = self.exit_tx.send(Some(WORKER_RESTART_EXIT_CODE));
+        }
+    }
+
+    async fn handle_os_updates(&self, req: IncomingRequest) {
+        let status = crate::update::collect_os_update_status().await;
+        if let Some(ref err) = status.error {
+            wlog!(self, warn: "OS update check: {err}");
+        }
+        let _ = req.responder.ok(json!(status)).await;
     }
 
     #[cfg(feature = "acp")]
@@ -1750,7 +2117,10 @@ impl WorkerRuntime {
             let approved = Self::request_remote_exec_approval(
                 &self.rpc,
                 format!("exec:tool-{}", random_hex(8)),
-                format!("exec: {}", truncate_chars(&command, APPROVAL_TITLE_MAX_CHARS)),
+                format!(
+                    "exec: {}",
+                    truncate_chars(&command, APPROVAL_TITLE_MAX_CHARS)
+                ),
                 command,
                 self.cfg.approval_timeout_secs,
             )
@@ -1821,7 +2191,10 @@ impl WorkerRuntime {
             let approved = Self::request_remote_exec_approval(
                 &self.rpc,
                 format!("exec:tool-{}", random_hex(8)),
-                format!("exec: {}", truncate_chars(&command, APPROVAL_TITLE_MAX_CHARS)),
+                format!(
+                    "exec: {}",
+                    truncate_chars(&command, APPROVAL_TITLE_MAX_CHARS)
+                ),
                 command,
                 self.cfg.approval_timeout_secs,
             )
@@ -1851,55 +2224,55 @@ impl WorkerRuntime {
         json!({ "output": res.output, "isError": res.is_error })
     }
 
-/// Sends a fleet/permission_request and waits for the operator decision (default deny on
-/// timeout or transport failure). Task IDs for exec approvals are prefixed with exec:.
-async fn request_remote_exec_approval(
-    rpc: &RpcClient,
-    task_id: String,
-    title: String,
-    summary: String,
-    timeout_secs: u64,
-) -> bool {
-    let timeout_secs = timeout_secs.clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
-    let rpc_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
-    Self::request_remote_exec_approval_with_timeout(
-        rpc,
-        task_id,
-        title,
-        summary,
-        timeout_secs,
-        rpc_timeout,
-    )
-    .await
-}
+    /// Sends a fleet/permission_request and waits for the operator decision (default deny on
+    /// timeout or transport failure). Task IDs for exec approvals are prefixed with exec:.
+    async fn request_remote_exec_approval(
+        rpc: &RpcClient,
+        task_id: String,
+        title: String,
+        summary: String,
+        timeout_secs: u64,
+    ) -> bool {
+        let timeout_secs = timeout_secs.clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
+        let rpc_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
+        Self::request_remote_exec_approval_with_timeout(
+            rpc,
+            task_id,
+            title,
+            summary,
+            timeout_secs,
+            rpc_timeout,
+        )
+        .await
+    }
 
-/// Testable form with an explicit transport timeout / approval timeout.
-async fn request_remote_exec_approval_with_timeout(
-    rpc: &RpcClient,
-    task_id: String,
-    title: String,
-    summary: String,
-    approval_timeout_secs: u64,
-    transport_timeout: Duration,
-) -> bool {
-    let params = PermissionRequestParams {
-        task_id,
-        title: truncate_chars(&title, APPROVAL_TITLE_MAX_CHARS),
-        kind: Some("exec".to_string()),
-        summary: truncate_chars(&summary, APPROVAL_SUMMARY_MAX_CHARS),
-        timeout_secs: Some(
-            approval_timeout_secs.clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS),
-        ),
-    };
-    let Ok(payload) = serde_json::to_value(&params) else {
-        return false;
-    };
-    matches!(
-        tokio::time::timeout(transport_timeout, rpc.request("fleet/permission_request", payload))
-            .await,
-        Ok(Ok(ref value)) if value.get("decision").and_then(Value::as_str) == Some("allow")
-    )
-}
+    /// Testable form with an explicit transport timeout / approval timeout.
+    async fn request_remote_exec_approval_with_timeout(
+        rpc: &RpcClient,
+        task_id: String,
+        title: String,
+        summary: String,
+        approval_timeout_secs: u64,
+        transport_timeout: Duration,
+    ) -> bool {
+        let params = PermissionRequestParams {
+            task_id,
+            title: truncate_chars(&title, APPROVAL_TITLE_MAX_CHARS),
+            kind: Some("exec".to_string()),
+            summary: truncate_chars(&summary, APPROVAL_SUMMARY_MAX_CHARS),
+            timeout_secs: Some(
+                approval_timeout_secs.clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS),
+            ),
+        };
+        let Ok(payload) = serde_json::to_value(&params) else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(transport_timeout, rpc.request("fleet/permission_request", payload))
+                .await,
+            Ok(Ok(ref value)) if value.get("decision").and_then(Value::as_str) == Some("allow")
+        )
+    }
 
     /// `fleet/exec_stream`: same gates as `harness/tool_call {name: "shell"}` (draining, inflight
     /// capacity, tool allowlist, non-interactive permission policy, workspace guard + sandbox),
@@ -1953,7 +2326,10 @@ async fn request_remote_exec_approval_with_timeout(
                 let approved = Self::request_remote_exec_approval(
                     &self.rpc,
                     format!("exec:{}", params.exec_id),
-                    format!("exec: {}", truncate_chars(&params.command, APPROVAL_TITLE_MAX_CHARS)),
+                    format!(
+                        "exec: {}",
+                        truncate_chars(&params.command, APPROVAL_TITLE_MAX_CHARS)
+                    ),
                     params.command.clone(),
                     self.cfg.approval_timeout_secs,
                 )
@@ -2555,8 +2931,20 @@ async fn request_remote_exec_approval_with_timeout(
             );
         }
 
+        let started_at = now_ms() / 1000;
+        if let Err(err) = self.running_tasks.add(RunningTaskRecord {
+            id: params.task_id.clone(),
+            cmd: truncate_chars(&params.prompt, PROCESS_SUMMARY_MAX_CHARS),
+            pid: None,
+            started_at,
+            tail: String::new(),
+        }) {
+            wlog!(self, warn: "failed to persist running task {}: {err:#}", params.task_id);
+        }
+
         if req.responder.ok(json!({ "accepted": true })).await.is_err() {
             self.active_tasks.lock().await.remove(&params.task_id);
+            let _ = self.running_tasks.remove(&params.task_id);
             self.tasks_finished.notify_waiters();
             return;
         }
@@ -3171,6 +3559,9 @@ async fn run_fleet_task(
         .await;
 
     rt.active_tasks.lock().await.remove(&task_id);
+    if let Err(err) = rt.running_tasks.remove(&task_id) {
+        wlog!(rt, warn: "failed to clear running task {task_id}: {err:#}");
+    }
     rt.end_task_leases(&task_id).await;
     rt.tasks_finished.notify_waiters();
 }
@@ -4030,6 +4421,29 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
         );
     }
 
+    let mut update_deadline: Option<Instant> = None;
+    let pending_update_path = default_update_pending_path(&cfg);
+    if let Ok(current_exe) = std::env::current_exe() {
+        match crate::update::recover_pending(&pending_update_path, &current_exe) {
+            Ok(crate::update::RecoveryOutcome::None) => {}
+            Ok(crate::update::RecoveryOutcome::AwaitingCommit(p)) => {
+                update_deadline = Some(Instant::now() + Duration::from_secs(90));
+                wlog!(
+                    log,
+                    "update to {} is pending; commit after a healthy connection",
+                    p.to
+                );
+            }
+            Ok(crate::update::RecoveryOutcome::RolledBack { from, to }) => {
+                wlog!(
+                    log,
+                    warn: "update {from} -> {to} did not become healthy; rolled back to {from}"
+                );
+            }
+            Err(err) => wlog!(log, warn: "failed to recover pending update: {err:#}"),
+        }
+    }
+
     let desktop_host = DesktopHost::load(&cfg)?;
     desktop_host.purge();
     let purge_host = Arc::clone(&desktop_host);
@@ -4098,6 +4512,36 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
             }
             Err(err) => {
                 wlog!(log, error: "connection error: {err:#}");
+            }
+        }
+
+        // F8: a pending update that cannot establish a healthy connection within 90 s is
+        // rolled back and the supervisor restarts the old binary (exit 75).
+        if let Some(deadline) = update_deadline
+            && Instant::now() >= deadline
+        {
+            match crate::update::read_pending(&pending_update_path) {
+                Ok(Some(pending)) => {
+                    if let Ok(current_exe) = std::env::current_exe() {
+                        match crate::update::rollback(&pending_update_path, &current_exe, &pending)
+                        {
+                            Ok(()) => wlog!(
+                                log,
+                                warn: "update {} -> {} failed the health check; rolled back",
+                                pending.from,
+                                pending.to
+                            ),
+                            Err(err) => {
+                                wlog!(log, error: "update rollback failed: {err:#}");
+                            }
+                        }
+                    }
+                    break 75;
+                }
+                Ok(None) => {
+                    update_deadline = None;
+                }
+                Err(err) => wlog!(log, warn: "failed to read pending update: {err:#}"),
             }
         }
 
@@ -4497,6 +4941,16 @@ async fn run_worker_connection(
         .clone()
         .unwrap_or_else(|| effective_worker_id.clone());
     wlog!(log, "connected to {} as {}", cfg.server, connected_id);
+
+    // F8: the new binary proved it can start and authenticate; drop the rollback backup.
+    if let Ok(current_exe) = std::env::current_exe() {
+        match crate::update::commit_pending(&default_update_pending_path(cfg), &current_exe) {
+            Ok(true) => wlog!(log, "pending update committed after a healthy connection"),
+            Ok(false) => {}
+            Err(err) => wlog!(log, warn: "failed to commit pending update: {err:#}"),
+        }
+    }
+
     let up_since = Instant::now();
     let heartbeat_secs = welcome.heartbeat_secs.unwrap_or(15);
     let watchdog_timeout = Duration::from_secs(heartbeat_secs.saturating_mul(3).max(15));
@@ -4505,6 +4959,7 @@ async fn run_worker_connection(
         RpcClient::spawn_with_limit(buf_reader, writer, 4 * 1024 * 1024);
     let mut runtime_cfg = cfg.clone();
     runtime_cfg.id = connected_id;
+    let running_tasks = RunningTaskStore::new(default_running_tasks_path(cfg));
     let runtime = WorkerRuntime::with_log(
         runtime_cfg,
         guard.clone(),
@@ -4512,7 +4967,30 @@ async fn run_worker_connection(
         log.clone(),
         policy_host,
         desktop_host,
+        running_tasks.clone(),
     );
+
+    // F24: report tasks left over from a previous crash/restart, then clear the journal.
+    let leftover = running_tasks.load();
+    if !leftover.is_empty() {
+        let count = leftover.len();
+        match rpc
+            .notify(
+                "worker/interrupted_tasks",
+                json!({ "reason": "restart", "tasks": leftover }),
+            )
+            .await
+        {
+            Ok(()) => {
+                let _ = running_tasks.clear();
+                wlog!(log, warn: "reported {count} interrupted task(s) after restart");
+            }
+            Err(err) => {
+                wlog!(log, warn: "failed to report interrupted tasks: {err:#}");
+            }
+        }
+    }
+
     let mut exit_rx = runtime.exit_tx.subscribe();
 
     let disconnect_reason = loop {
@@ -4619,7 +5097,80 @@ mod tests {
             desktop_consent_cmd: None,
             kvkk_policy_file: None,
             access_log_file: None,
+            running_tasks_file: None,
+            update_pubkeys: Vec::new(),
+            allow_self_update: true,
         }
+    }
+
+    #[test]
+    fn running_task_journal_persists_clears_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RUNNING_TASKS_FILE);
+        let store = RunningTaskStore::new(&path);
+        store
+            .add(RunningTaskRecord {
+                id: "t-1".into(),
+                cmd: "build the project".into(),
+                pid: Some(42),
+                started_at: 1_700_000_000,
+                tail: "compiling".into(),
+            })
+            .unwrap();
+        store
+            .add(RunningTaskRecord {
+                id: "t-2".into(),
+                cmd: "run tests".into(),
+                pid: None,
+                started_at: 1_700_000_001,
+                tail: String::new(),
+            })
+            .unwrap();
+        assert_eq!(store.load().len(), 2);
+
+        // A fresh store (simulating a restart) sees the same journal.
+        let reloaded = RunningTaskStore::new(&path);
+        let tasks = reloaded.load();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].id, "t-1");
+        assert_eq!(tasks[0].pid, Some(42));
+        assert!(path.exists());
+
+        // Normal completion removes only that entry; clear empties the journal.
+        reloaded.remove("t-1").unwrap();
+        assert_eq!(reloaded.load().len(), 1);
+        reloaded.clear().unwrap();
+        assert!(RunningTaskStore::new(&path).load().is_empty());
+        assert_eq!(
+            serde_json::from_str::<Vec<RunningTaskRecord>>(
+                &std::fs::read_to_string(&path).unwrap()
+            )
+            .unwrap()
+            .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn default_paths_are_derived_from_the_identity_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.identity_file = Some(dir.path().join("state").join("worker-identity.json"));
+        assert_eq!(
+            default_running_tasks_path(&cfg),
+            dir.path().join("state").join(RUNNING_TASKS_FILE)
+        );
+        assert_eq!(
+            default_update_pending_path(&cfg),
+            dir.path()
+                .join("state")
+                .join(crate::update::PENDING_UPDATE_FILE)
+        );
+        cfg.running_tasks_file = Some(dir.path().join("custom.json"));
+        assert_eq!(
+            default_running_tasks_path(&cfg),
+            dir.path().join("custom.json")
+        );
     }
 
     #[cfg(unix)]
@@ -4627,9 +5178,7 @@ mod tests {
     async fn tunnel_allowlist_and_desktop_consent_are_enforced_by_the_worker() {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("access.jsonl");
-        let open = |port: u16, id: &str, record: bool| {
-            json!({ "tunnel_id": id, "port": port, "requester": "it-admin", "record": record })
-        };
+        let open = |port: u16, id: &str, record: bool| json!({ "tunnel_id": id, "port": port, "requester": "it-admin", "record": record });
         let make_cfg = |consent: Option<&str>, unattended: bool| {
             let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
             cfg.allow_port_forward = PortAllowlist::parse("5900,3389").unwrap();
@@ -4644,26 +5193,40 @@ mod tests {
         let err = peer.request("tunnel/open", open(5900, "t1", false)).await;
         assert!(err.unwrap_err().to_string().contains("not approved"));
         let err = peer.request("tunnel/open", open(22, "t2", false)).await;
-        assert!(err.unwrap_err().to_string().contains("--allow-port-forward 22"));
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("--allow-port-forward 22")
+        );
         // Recording is off by default, before the user is even asked.
         let err = peer.request("tunnel/open", open(5900, "t3", true)).await;
-        assert!(err.unwrap_err().to_string().contains("recording is disabled"));
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("recording is disabled")
+        );
         task.abort();
 
         // With consent (or unattended opt-in) the gate passes; whether anything listens on the
         // port is irrelevant to the decision.
-        for (consent, unattended, want) in
-            [(Some("true"), false, "approved"), (Some("false"), true, "unattended")]
-        {
+        for (consent, unattended, want) in [
+            (Some("true"), false, "approved"),
+            (Some("false"), true, "unattended"),
+        ] {
             let (peer, task) = spawn_test_runtime(make_cfg(consent, unattended)).await;
             if let Err(err) = peer.request("tunnel/open", open(3389, want, false)).await {
-                assert!(err.to_string().contains("connect to 127.0.0.1:3389"), "{err}");
+                assert!(
+                    err.to_string().contains("connect to 127.0.0.1:3389"),
+                    "{err}"
+                );
             }
             task.abort();
             let log = harness_core::kvkk::LocalAccessLog::new(&log_path);
             let entries = log.read().unwrap();
             assert!(
-                entries.iter().any(|e| e.tunnel_id == want && e.consent == want),
+                entries
+                    .iter()
+                    .any(|e| e.tunnel_id == want && e.consent == want),
                 "{entries:?}"
             );
         }
@@ -6565,7 +7128,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+                std::fs::metadata(&config_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o600
             );
         }
@@ -6702,13 +7269,25 @@ argv = ["/usr/bin/true"]
 
         // Free exec / shell stay closed even with permission auto-all, and no lease helps.
         let exec = json!({ "exec_id": "e1", "command": "id" });
-        assert!(rpc_err(&peer, "fleet/exec_stream", exec).await.contains("allow_free_exec"));
+        assert!(
+            rpc_err(&peer, "fleet/exec_stream", exec)
+                .await
+                .contains("allow_free_exec")
+        );
         let shell = json!({ "shell_id": "s1", "cols": 80, "rows": 24 });
-        assert!(rpc_err(&peer, "shell/open", shell).await.contains("allow_free_shell"));
+        assert!(
+            rpc_err(&peer, "shell/open", shell)
+                .await
+                .contains("allow_free_shell")
+        );
         let err = rpc_err(&peer, "worker/lease_grant", test_lease("x", "t", "shell")).await;
         assert!(err.contains("exceeds"), "{err}");
         let tool = json!({ "name": "shell", "arguments": { "command": "id" } });
-        assert!(rpc_err(&peer, "harness/tool_call", tool).await.contains("allow_free_exec"));
+        assert!(
+            rpc_err(&peer, "harness/tool_call", tool)
+                .await
+                .contains("allow_free_exec")
+        );
         let search = json!({ "name": "search", "arguments": { "query": "s3cret" } });
         rpc_err(&peer, "harness/tool_call", search).await;
         rpc_err(&peer, "sessions/list", json!({})).await;
@@ -6732,18 +7311,32 @@ argv = ["/usr/bin/true"]
 
         // Path allowed by policy, but still needs a lease.
         let read = json!({ "path": "pub/a.txt", "offset": 0, "len": 100 });
-        assert!(rpc_err(&peer, "files/read", read.clone()).await.contains("no active lease"));
+        assert!(
+            rpc_err(&peer, "files/read", read.clone())
+                .await
+                .contains("no active lease")
+        );
         peer.request("worker/lease_grant", test_lease("r1", "t1", "files.read"))
             .await
             .unwrap();
-        assert_eq!(peer.request("files/read", read.clone()).await.unwrap()["size"], 5);
+        assert_eq!(
+            peer.request("files/read", read.clone()).await.unwrap()["size"],
+            5
+        );
         // Intersection: a lease never widens [paths]; deny wins.
         for path in ["other.txt", "pub/secret.txt", "pub/../other.txt"] {
-            let err =
-                rpc_err(&peer, "files/read", json!({ "path": path, "offset": 0, "len": 10 })).await;
+            let err = rpc_err(
+                &peer,
+                "files/read",
+                json!({ "path": path, "offset": 0, "len": 10 }),
+            )
+            .await;
             assert!(err.contains("not allowed"), "{path}: {err}");
         }
-        let listing = peer.request("files/list", json!({ "path": "pub" })).await.unwrap();
+        let listing = peer
+            .request("files/list", json!({ "path": "pub" }))
+            .await
+            .unwrap();
         assert!(listing.to_string().contains("a.txt"));
         assert!(!listing.to_string().contains("secret"));
         // A wrong owner cannot use it.
@@ -6756,13 +7349,23 @@ argv = ["/usr/bin/true"]
             .await
             .unwrap();
         assert_eq!(ended["revoked"], 1);
-        assert!(rpc_err(&peer, "files/read", read).await.contains("no active lease"));
+        assert!(
+            rpc_err(&peer, "files/read", read)
+                .await
+                .contains("no active lease")
+        );
 
         let (entries, _) =
             harness_core::lease::verify_chain(&state.path().join("audit.jsonl")).unwrap();
         assert!(entries > 5);
         let log = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
-        for event in ["policy_applied", "lease_granted", "lease_used", "lease_denied", "lease_revoked"] {
+        for event in [
+            "policy_applied",
+            "lease_granted",
+            "lease_used",
+            "lease_denied",
+            "lease_revoked",
+        ] {
             assert!(log.contains(event), "missing {event}");
         }
         task.abort();
@@ -6778,22 +7381,38 @@ argv = ["/usr/bin/true"]
         let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
 
         let out = peer
-            .request("worker/action", json!({ "action": "greet", "params": { "who": "bob" } }))
+            .request(
+                "worker/action",
+                json!({ "action": "greet", "params": { "who": "bob" } }),
+            )
             .await
             .unwrap();
         assert_eq!(out["stdout"], "bob");
         let bad = json!({ "action": "greet", "params": { "who": "--help" } });
-        assert!(rpc_err(&peer, "worker/action", bad).await.contains("leading"));
+        assert!(
+            rpc_err(&peer, "worker/action", bad)
+                .await
+                .contains("leading")
+        );
         rpc_err(&peer, "worker/action", json!({ "action": "rm" })).await;
 
         let guarded = json!({ "action": "guarded" });
-        assert!(rpc_err(&peer, "worker/action", guarded.clone()).await.contains("lease reference"));
+        assert!(
+            rpc_err(&peer, "worker/action", guarded.clone())
+                .await
+                .contains("lease reference")
+        );
         let mut lease = test_lease("a1", "t1", "action:guarded");
         lease["max_uses"] = json!(1);
         peer.request("worker/lease_grant", lease).await.unwrap();
         let mut with_ref = guarded.clone();
         with_ref["lease"] = json!({ "task_id": "t1", "principal": "user:alice", "lease_id": "a1" });
-        assert_eq!(peer.request("worker/action", with_ref.clone()).await.unwrap()["exit_code"], 0);
+        assert_eq!(
+            peer.request("worker/action", with_ref.clone())
+                .await
+                .unwrap()["exit_code"],
+            0
+        );
         rpc_err(&peer, "worker/action", with_ref).await; // max_uses exhausted
 
         // A running exec is cancelled when its lease is revoked.
@@ -6832,18 +7451,24 @@ argv = ["/usr/bin/true"]
         peer.request("worker/lease_grant", test_lease("s3", "t4", "shell"))
             .await
             .unwrap();
-        peer.request("fleet/exec_stream", json!({ "exec_id": "re", "command": "true" }))
-            .await
-            .unwrap();
+        peer.request(
+            "fleet/exec_stream",
+            json!({ "exec_id": "re", "command": "true" }),
+        )
+        .await
+        .unwrap();
         peer.request("worker/lease_grant", test_lease("s4", "t5", "shell"))
             .await
             .unwrap();
         peer.request("worker/lease_revoke", json!({ "lease_id": "s3" }))
             .await
             .unwrap();
-        peer.request("fleet/exec_stream", json!({ "exec_id": "re", "command": "true" }))
-            .await
-            .unwrap();
+        peer.request(
+            "fleet/exec_stream",
+            json!({ "exec_id": "re", "command": "true" }),
+        )
+        .await
+        .unwrap();
         let held = rt.lease_state_has_exec_lease("re", "s4");
         assert!(held, "the newer lease must be tracked");
         peer.request("worker/lease_revoke", json!({ "lease_id": "s4" }))
@@ -6880,8 +7505,12 @@ argv = ["/usr/bin/true"]
             .unwrap();
 
         let new_policy = "serial = 2\n";
-        rpc_err(&peer, "worker/policy_update", json!({ "payload": b64_encode(new_policy.as_bytes()) }))
-            .await;
+        rpc_err(
+            &peer,
+            "worker/policy_update",
+            json!({ "payload": b64_encode(new_policy.as_bytes()) }),
+        )
+        .await;
         let envelope = harness_core::policy::sign_policy_envelope(
             &pkcs8,
             "ops",
@@ -6892,15 +7521,27 @@ argv = ["/usr/bin/true"]
         )
         .unwrap();
         let envelope = serde_json::to_value(envelope).unwrap();
-        let applied = peer.request("worker/policy_update", envelope.clone()).await.unwrap();
+        let applied = peer
+            .request("worker/policy_update", envelope.clone())
+            .await
+            .unwrap();
         assert_eq!(applied["serial"], 2);
         assert_eq!(std::fs::read_to_string(&policy_path).unwrap(), new_policy);
         let err = rpc_err(&peer, "worker/policy_update", envelope).await;
         assert!(err.contains("replay"), "{err}");
         // The new policy is in force and old leases are gone.
-        rpc_err(&peer, "files/read", json!({ "path": "pub/a.txt", "offset": 0, "len": 5 })).await;
-        rpc_err(&peer, "worker/action", json!({ "action": "greet", "params": { "who": "x" } }))
-            .await;
+        rpc_err(
+            &peer,
+            "files/read",
+            json!({ "path": "pub/a.txt", "offset": 0, "len": 5 }),
+        )
+        .await;
+        rpc_err(
+            &peer,
+            "worker/action",
+            json!({ "action": "greet", "params": { "who": "x" } }),
+        )
+        .await;
         let log = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
         assert!(log.contains("policy_rejected"));
         task.abort();

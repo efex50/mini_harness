@@ -5,7 +5,9 @@ pub mod cli;
 pub mod desktop_consent;
 pub mod fleet;
 pub mod install;
+pub mod platform;
 pub mod policy_cli;
+pub mod update;
 
 #[cfg(feature = "acp")]
 pub use harness_agent::{acp, config, history, tools};

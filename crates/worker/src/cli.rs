@@ -7,7 +7,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use harness_core::kvkk::{ACCESS_LOG_FILE_NAME, LocalAccessLog};
 
 use crate::fleet::identity::default_worker_identity_path;
-use crate::fleet::proto::PortAllowlist;
+use crate::fleet::proto::{PortAllowlist, b64_decode};
 use crate::fleet::worker::{WorkerConfig, default_access_log_path, default_worker_id};
 use crate::permission::PermissionMode;
 use crate::tls::TlsClientOptions;
@@ -100,7 +100,11 @@ pub struct WorkerArgs {
 
     /// Local policy file (TOML/JSON). When set, free exec, shell and file access are denied
     /// unless the policy allows them.
-    #[arg(long = "policy-file", value_name = "PATH", env = "MINI_HARNESS_WORKER_POLICY")]
+    #[arg(
+        long = "policy-file",
+        value_name = "PATH",
+        env = "MINI_HARNESS_WORKER_POLICY"
+    )]
     pub policy_file: Option<PathBuf>,
 
     /// Directory of trusted `<key_id>.pub` keys for signed remote policy updates
@@ -110,6 +114,18 @@ pub struct WorkerArgs {
     /// Local hash-chained audit log (default: worker-audit.jsonl next to the identity file)
     #[arg(long = "audit-log-file", value_name = "PATH")]
     pub audit_log_file: Option<PathBuf>,
+
+    /// Persisted running-task journal used to report interrupted tasks after a restart
+    #[arg(long = "running-tasks-file", value_name = "PATH")]
+    pub running_tasks_file: Option<PathBuf>,
+
+    /// Trusted Ed25519 update public key as base64 (repeatable; empty = compiled-in keys)
+    #[arg(long = "update-pubkey", value_name = "BASE64")]
+    pub update_pubkey: Vec<String>,
+
+    /// Refuse signed self-update requests
+    #[arg(long = "no-self-update", default_value_t = false)]
+    pub no_self_update: bool,
 
     /// Path to persisted Ed25519 worker identity file
     #[arg(
@@ -247,7 +263,6 @@ pub struct AccessLogArgs {
     #[arg(long, default_value_t = false)]
     pub json: bool,
 }
-
 
 /// One-command worker installation (U4).
 #[derive(Args, Debug, Clone)]
@@ -473,6 +488,15 @@ impl WorkerArgs {
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty()),
         };
+        let mut update_pubkeys = Vec::new();
+        for raw in &self.update_pubkey {
+            let bytes = b64_decode(raw.trim())
+                .ok_or_else(|| anyhow::anyhow!("--update-pubkey is not valid base64"))?;
+            let key: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+                anyhow::anyhow!("--update-pubkey must decode to 32 bytes (got {})", v.len())
+            })?;
+            update_pubkeys.push(key);
+        }
         Ok(WorkerConfig {
             server: normalize_server_addr(&raw_server),
             token: self.token,
@@ -515,6 +539,9 @@ impl WorkerArgs {
             desktop_consent_cmd: self.desktop_consent_cmd,
             kvkk_policy_file: self.kvkk_policy_file,
             access_log_file: self.access_log_file,
+            running_tasks_file: self.running_tasks_file,
+            update_pubkeys,
+            allow_self_update: !self.no_self_update,
         })
     }
 }
