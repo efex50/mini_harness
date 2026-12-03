@@ -64,6 +64,10 @@ local function buffer_text(buf)
   return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n')
 end
 
+local function press(keys)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), 'xt', false)
+end
+
 test('chat: block append uses O(1) deltas', function()
   local tab = vim.api.nvim_get_current_tabpage()
   chat.clear(tab)
@@ -398,6 +402,78 @@ test('picker: preview formats clean readable lines instead of raw JSON', functio
   eq(buffer_text(p.preview_buf), 'Custom line 1\nCustom line 2')
 
   picker.cancel(p)
+  vim.wait(20, function()
+    return false
+  end)
+end)
+
+test('picker: model reasoning selector cycles with Left/Right/h/l, returns "<model> <reasoning>", and <C-b> triggers on_switch_backend', function()
+  local picked_item, picked_value, switched
+  local p = picker.open({
+    title = 'model',
+    backend = 'agy',
+    current = 'gemini-4-neon',
+    current_reasoning = 'medium',
+    reasoning_levels = { 'low', 'medium', 'high', 'max' },
+    items = {
+      { id = 'gemini-4-neon', value = 'gemini-4-neon', label = 'gemini-4-neon', description = 'Flagship' },
+      { id = 'gemini-4-hydrogen', value = 'gemini-4-hydrogen', label = 'gemini-4-hydrogen', description = 'Fast' },
+    },
+    on_switch_backend = function()
+      switched = true
+    end,
+    on_select = function(item, value)
+      picked_item = item
+      picked_value = value
+    end,
+  })
+  local cfg = vim.api.nvim_win_get_config(p.list_win)
+  local title_text = type(cfg.title) == 'table' and cfg.title[1][1] or tostring(cfg.title or '')
+  ok(find(title_text, 'model [agy]'), title_text)
+  ok(find(title_text, '←→ reasoning'), title_text)
+  ok(find(title_text, '<C-b> backend'), title_text)
+
+  local text0 = buffer_text(p.preview_buf)
+  ok(find(text0, 'Backend:     agy'), text0)
+  ok(find(text0, '[medium]'), text0)
+  ok(find(text0, 'Current: yes'), text0)
+
+  press('<Right>')
+  ok(find(buffer_text(p.preview_buf), '[high]'), buffer_text(p.preview_buf))
+  press('l')
+  ok(find(buffer_text(p.preview_buf), '[max]'), buffer_text(p.preview_buf))
+  press('<Right>')
+  ok(find(buffer_text(p.preview_buf), '[low]'), buffer_text(p.preview_buf))
+  press('<Left>')
+  ok(find(buffer_text(p.preview_buf), '[max]'), buffer_text(p.preview_buf))
+  press('h')
+  ok(find(buffer_text(p.preview_buf), '[high]'), buffer_text(p.preview_buf))
+
+  press('<Down>')
+  press('<CR>')
+  ok(p.closed)
+  eq(picked_item.id, 'gemini-4-hydrogen')
+  eq(picked_value, 'gemini-4-hydrogen high')
+  eq(p.result.value, 'gemini-4-hydrogen high')
+
+  local cancelled = false
+  local p2 = picker.open({
+    title = 'model',
+    backend = 'agy',
+    reasoning_levels = { 'low', 'high' },
+    items = { { id = 'gemini-4-neon', value = 'gemini-4-neon', label = 'gemini-4-neon' } },
+    on_cancel = function()
+      cancelled = true
+    end,
+    on_switch_backend = function()
+      switched = 'again'
+    end,
+  })
+  press('<C-b>')
+  ok(p2.closed)
+  eq(p2.result.cancelled, true)
+  eq(cancelled, true)
+  eq(switched, 'again')
   vim.wait(20, function()
     return false
   end)
@@ -811,10 +887,6 @@ test('init: loads isolated native layout without vim.ui.input', function()
 end)
 
 -- The tests below share the layout created by the init test above.
-local function press(keys)
-  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), 'xt', false)
-end
-
 local function layout()
   local mh = _G.mini_harness
   local tab = vim.api.nvim_get_current_tabpage()
@@ -955,6 +1027,74 @@ test('init: MhModel, MhMode, MhBackend commands and keymaps submit slash pickers
     eq(submitted[6].text, '/backend')
   end)
   mh.rpc.repl_submit = old_submit
+  ok(ok_test, err)
+end)
+
+test('init: model picker intent wires reasoning selector, <CR> value, and <C-b> backend switch', function()
+  local mh, tab = layout()
+  local tid = mh.tab_id(tab)
+  local events = {}
+  local old_pick = mh.rpc.ui_pick_result
+  local old_submit = mh.rpc.repl_submit
+  mh.rpc.ui_pick_result = function(t, payload)
+    events[#events + 1] = { kind = 'pick_result', tab = t, payload = payload }
+  end
+  mh.rpc.repl_submit = function(t, text)
+    events[#events + 1] = { kind = 'repl_submit', tab = t, text = text }
+  end
+  local ok_test, err = pcall(function()
+    mh.handlers['ui/intent']({
+      tab = tid,
+      intent = 'open_picker',
+      pick_id = 77,
+      kind = 'model',
+      command = 'model',
+      title = 'model',
+      backend = 'claude',
+      current = 'opus',
+      current_reasoning = 'low',
+      reasoning_levels = { 'default', 'low', 'medium', 'high' },
+      items = {
+        { id = 'opus', value = 'opus', label = 'opus', description = 'Flagship' },
+        { id = 'sonnet', value = 'sonnet', label = 'sonnet', description = 'Fast' },
+      },
+    })
+    press('<Down>')
+    press('<Right>')
+    press('<CR>')
+    eq(#events, 1)
+    eq(events[1].kind, 'pick_result')
+    eq(events[1].payload.picker_id, 77)
+    eq(events[1].payload.value, 'sonnet medium')
+    eq(events[1].payload.selected, 'sonnet medium')
+
+    events = {}
+    mh.handlers['ui/intent']({
+      tab = tid,
+      intent = 'open_picker',
+      pick_id = 78,
+      kind = 'model',
+      command = 'model',
+      title = 'model',
+      backend = 'claude',
+      reasoning_levels = { 'default', 'low', 'medium', 'high' },
+      items = {
+        { id = 'opus', value = 'opus', label = 'opus' },
+      },
+    })
+    press('<C-b>')
+    eq(#events, 2)
+    eq(events[1].kind, 'pick_result')
+    eq(events[1].payload.picker_id, 78)
+    eq(events[1].payload.cancelled, true)
+    eq(events[2].kind, 'repl_submit')
+    eq(events[2].text, '/backend')
+  end)
+  mh.rpc.ui_pick_result = old_pick
+  mh.rpc.repl_submit = old_submit
+  vim.wait(20, function()
+    return false
+  end)
   ok(ok_test, err)
 end)
 

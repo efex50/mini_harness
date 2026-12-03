@@ -708,12 +708,15 @@ local function picker_value(item)
   return item
 end
 
+local open_backend_picker
+
 local function on_ui_intent(params)
   params = params or {}
   local tab = resolve_tab(params.tab)
-  local id = params.intent_id or params.picker_id or params.id
+  local id = params.intent_id or params.picker_id or params.pick_id or params.id
     or ('i' .. tostring(tab_id(tab)))
   local items = params.items or params.choices or params.options or {}
+  local is_model = (params.command or params.kind) == 'model'
   local function result(payload)
     payload.picker_id = id
     if params.request_id ~= nil then
@@ -728,9 +731,17 @@ local function on_ui_intent(params)
     title = params.title or params.kind or params.intent or 'select',
     items = items,
     page_size = params.page_size,
-    on_select = function(item)
+    backend = params.backend,
+    current = params.current,
+    current_reasoning = params.current_reasoning,
+    reasoning_levels = params.reasoning_levels,
+    on_switch_backend = is_model and function()
+      open_backend_picker()
+    end or nil,
+    on_select = function(item, value)
       active_pickers[id] = nil
-      result({ selected = picker_value(item), item = item })
+      local selected = value ~= nil and value or picker_value(item)
+      result({ selected = selected, value = value, item = item })
     end,
     on_cancel = function()
       active_pickers[id] = nil
@@ -1101,7 +1112,7 @@ local function open_mode_picker()
   submit_slash('/mode')
 end
 
-local function open_backend_picker()
+open_backend_picker = function()
   submit_slash('/backend')
 end
 

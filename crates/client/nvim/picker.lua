@@ -168,17 +168,40 @@ local function set_lines(buf, lines)
   vim.bo[buf].modifiable = false
 end
 
+local function item_value(item)
+  if type(item) == 'table' then
+    return item.value or item.id or item.label or item.name
+  end
+  return item
+end
+
 function M.open(opts)
   opts = opts or {}
   next_id = next_id + 1
   local dims = M.dimensions()
   local list_buf = scratch()
   local preview_buf = scratch()
+  local reasoning_levels = (type(opts.reasoning_levels) == 'table' and #opts.reasoning_levels > 0)
+      and opts.reasoning_levels
+    or nil
+  local base_title = opts.title or 'select'
+  local win_title = base_title
+  if reasoning_levels then
+    local head = base_title
+    if type(opts.backend) == 'string' and opts.backend ~= '' then
+      head = head .. ' [' .. opts.backend .. ']'
+    end
+    local hints = '↑↓ model · ←→ reasoning'
+    if opts.on_switch_backend then
+      hints = hints .. ' · <C-b> backend'
+    end
+    win_title = head .. ' — ' .. hints
+  end
   local list_win = vim.api.nvim_open_win(list_buf, true, {
     relative = 'editor',
     style = 'minimal',
     border = 'rounded',
-    title = ' ' .. (opts.title or 'select') .. ' ',
+    title = ' ' .. win_title .. ' ',
     title_pos = 'center',
     width = dims.list_w,
     height = dims.horizontal and dims.total_h or dims.list_h,
@@ -194,22 +217,37 @@ function M.open(opts)
     row = dims.horizontal and dims.row or (dims.row + dims.list_h + 3),
     col = dims.horizontal and (dims.col + dims.list_w + 3) or dims.col,
   })
+  vim.w[list_win].mh_picker = true
   vim.wo[list_win].cursorline = true
   vim.wo[list_win].wrap = false
   vim.wo[list_win].winhl = 'Normal:NormalFloat'
   vim.wo[preview_win].wrap = true
   vim.wo[preview_win].winhl = 'Normal:NormalFloat'
 
+  local reasoning_idx = 1
+  if reasoning_levels and type(opts.current_reasoning) == 'string' and opts.current_reasoning ~= '' then
+    local target = opts.current_reasoning:lower()
+    for i, lvl in ipairs(reasoning_levels) do
+      if tostring(lvl):lower() == target then
+        reasoning_idx = i
+        break
+      end
+    end
+  end
+
   local p = {
     id = next_id,
     opts = opts,
-    title = opts.title or 'select',
+    title = base_title,
+    win_title = win_title,
     items = opts.items or {},
     full = {},
     index = 1,
     offset = 0,
     query = '',
     page_size = opts.page_size or 10,
+    reasoning_levels = reasoning_levels,
+    reasoning_idx = reasoning_idx,
     origin_win = vim.api.nvim_get_current_win(),
     origin_tab = vim.api.nvim_get_current_tabpage(),
     list_buf = list_buf,
@@ -255,8 +293,28 @@ function M.open(opts)
   map('<C-u>', function()
     M.page(p, -1)
   end, 'page up')
+  if reasoning_levels then
+    map('<Left>', function()
+      M.cycle_reasoning(p, -1)
+    end, 'previous reasoning level')
+    map('<Right>', function()
+      M.cycle_reasoning(p, 1)
+    end, 'next reasoning level')
+    map('h', function()
+      M.cycle_reasoning(p, -1)
+    end, 'previous reasoning level')
+    map('l', function()
+      M.cycle_reasoning(p, 1)
+    end, 'next reasoning level')
+  end
+  if opts.on_switch_backend then
+    map('<C-b>', function()
+      M.switch_backend(p)
+    end, 'switch backend')
+  end
 
   M.update(p, opts.query or '')
+  M.refresh_preview(p)
   return p
 end
 
@@ -338,7 +396,59 @@ function M.page(p, direction)
   M.navigate(p, (direction or 1) * (p.page_size or 10))
 end
 
-function M.format_preview(entry)
+function M.selected_reasoning(p)
+  if not p or not p.reasoning_levels or #p.reasoning_levels == 0 then
+    return nil
+  end
+  return p.reasoning_levels[p.reasoning_idx]
+end
+
+function M.cycle_reasoning(p, delta)
+  if not p or p.closed or not p.reasoning_levels or #p.reasoning_levels == 0 then
+    return nil
+  end
+  local count = #p.reasoning_levels
+  p.reasoning_idx = ((p.reasoning_idx - 1 + (delta or 1)) % count) + 1
+  M.refresh_preview(p)
+  return p.reasoning_levels[p.reasoning_idx]
+end
+
+function M.switch_backend(p)
+  if not p or p.closed then
+    return
+  end
+  local cb = p.opts.on_switch_backend
+  M.cancel(p)
+  if cb then
+    pcall(cb)
+  end
+end
+
+function M.format_reasoning_header(p)
+  if not p or not p.reasoning_levels or #p.reasoning_levels == 0 then
+    return nil
+  end
+  local lines = {}
+  local backend = (type(p.opts.backend) == 'string' and p.opts.backend ~= '') and p.opts.backend or nil
+  if backend then
+    if p.opts.on_switch_backend then
+      lines[#lines + 1] = ('Backend:     %s  (<C-b> to switch: agy / claude / opencode)'):format(backend)
+    else
+      lines[#lines + 1] = ('Backend:     %s'):format(backend)
+    end
+  elseif p.opts.on_switch_backend then
+    lines[#lines + 1] = 'Backend:     (<C-b> to switch: agy / claude / opencode)'
+  end
+  local pills = {}
+  for i, lvl in ipairs(p.reasoning_levels) do
+    local s = tostring(lvl)
+    pills[#pills + 1] = (i == p.reasoning_idx) and ('[' .. s .. ']') or s
+  end
+  lines[#lines + 1] = 'Reasoning:   ' .. table.concat(pills, '  ') .. '   (← / → to change)'
+  return table.concat(lines, '\n')
+end
+
+function M.format_preview(entry, opts)
   if not entry then
     return ''
   end
@@ -368,7 +478,15 @@ function M.format_preview(entry)
     if desc ~= nil and tostring(desc) ~= '' then
       lines[#lines + 1] = 'Description: ' .. tostring(desc)
     end
-    if item.active == true or item.current == true then
+    local is_current = item.active == true
+      or item.current == true
+      or (
+        opts
+        and opts.current ~= nil
+        and opts.current ~= ''
+        and (item.id == opts.current or item.value == opts.current)
+      )
+    if is_current then
       lines[#lines + 1] = 'Current: yes'
     end
     if #lines > 0 then
@@ -394,12 +512,17 @@ function M.refresh_preview(p)
     end
   end
   if text == nil then
-    text = M.format_preview(entry)
+    text = M.format_preview(entry, p.opts)
   end
   if type(text) == 'table' then
     text = table.concat(text, '\n')
   end
-  set_lines(p.preview_buf, split_lines(tostring(text or '')))
+  local body = tostring(text or '')
+  local header = M.format_reasoning_header(p)
+  if header then
+    body = body ~= '' and (header .. '\n\n' .. body) or header
+  end
+  set_lines(p.preview_buf, split_lines(body))
   pcall(vim.api.nvim_win_set_cursor, p.preview_win, { 1, 0 })
 end
 
@@ -424,11 +547,27 @@ function M.select(p)
   end
   local entry = p.full[p.index]
   local item = entry and entry.item or nil
-  M.close(p, { selected = item, index = p.index, query = p.query })
-  if item ~= nil and p.opts.on_select then
-    pcall(p.opts.on_select, item)
+  local reasoning = M.selected_reasoning(p)
+  local value
+  if item ~= nil then
+    local base = item_value(item)
+    if reasoning and reasoning ~= '' then
+      value = tostring(base) .. ' ' .. tostring(reasoning)
+    else
+      value = base
+    end
   end
-  return item
+  M.close(p, {
+    selected = item,
+    value = value,
+    reasoning = reasoning,
+    index = p.index,
+    query = p.query,
+  })
+  if item ~= nil and p.opts.on_select then
+    pcall(p.opts.on_select, item, value, reasoning)
+  end
+  return item, value
 end
 
 function M.cancel(p)
@@ -464,6 +603,10 @@ function M.close(p, result)
   end
   local origin_tab, origin_win = p.origin_tab, p.origin_win
   vim.schedule(function()
+    local cur = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_is_valid(cur) and vim.w[cur].mh_picker then
+      return
+    end
     if origin_tab and vim.api.nvim_tabpage_is_valid(origin_tab) then
       pcall(vim.api.nvim_set_current_tabpage, origin_tab)
     end

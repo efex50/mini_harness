@@ -1857,6 +1857,16 @@ fn diff_hash(diff: &DiffData) -> String {
     sha256_hex(format!("{}\0{}\0{}", diff.path, diff.old, diff.new).as_bytes())
 }
 
+fn parse_model_slash_args(args: &str) -> Result<(String, Option<String>), &'static str> {
+    let mut parts = args.split_whitespace();
+    let model = parts.next().unwrap_or_default().to_string();
+    let reasoning = parts.next().map(str::to_string);
+    if parts.next().is_some() {
+        return Err("usage: /model <model_id> [reasoning]");
+    }
+    Ok((model, reasoning))
+}
+
 async fn session_info(session: &AcpSession) -> SessionInfo {
     let models = session.models();
     let models = models.read().await;
@@ -2174,19 +2184,52 @@ impl UiActor {
                 command,
                 items,
             } => {
+                let mut model_meta: Option<(String, Option<String>, Option<String>, Vec<String>)> =
+                    None;
                 if let Some(tab) = self.state.tabs.get_mut(id) {
                     tab.pick = Some(pick_id);
+                    if command == "model" {
+                        let reasoning_levels = if tab.info.reasoning_levels.is_empty() {
+                            vec![
+                                "default".to_string(),
+                                "low".to_string(),
+                                "medium".to_string(),
+                                "high".to_string(),
+                            ]
+                        } else {
+                            tab.info.reasoning_levels.clone()
+                        };
+                        model_meta = Some((
+                            tab.info.backend.clone(),
+                            tab.info.model.clone(),
+                            tab.info.reasoning.clone(),
+                            reasoning_levels,
+                        ));
+                    }
                 }
                 let items: Vec<Value> = items
                     .iter()
                     .map(|i| json!({"id": i.id, "value": i.id, "label": i.id, "description": i.description}))
                     .collect();
-                self.notify_ui(
-                    "ui/intent",
-                    json!({"tab": id, "intent": "open_picker", "pick_id": pick_id,
-                           "picker_id": pick_id, "kind": command, "command": command,
-                           "title": command, "items": items}),
-                );
+                let mut payload = json!({
+                    "tab": id,
+                    "intent": "open_picker",
+                    "pick_id": pick_id,
+                    "picker_id": pick_id,
+                    "kind": command,
+                    "command": command,
+                    "title": command,
+                    "items": items,
+                });
+                if let Some((backend, current, current_reasoning, reasoning_levels)) = model_meta
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("backend".into(), json!(backend));
+                    obj.insert("current".into(), json!(current));
+                    obj.insert("current_reasoning".into(), json!(current_reasoning));
+                    obj.insert("reasoning_levels".into(), json!(reasoning_levels));
+                }
+                self.notify_ui("ui/intent", payload);
             }
             UiIntent::Dismiss => {
                 if let Some(pick) = self.state.tabs.get_mut(id).and_then(|t| t.pick.take()) {
@@ -2317,25 +2360,72 @@ impl UiActor {
                 ),
             },
             "model" => {
-                let model = args
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
+                let (model, reasoning) = match parse_model_slash_args(args) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => {
+                        self.tab_notice(id, NoticeLevel::Error, msg);
+                        return;
+                    }
+                };
                 match tab.session.clone() {
                     Some(session) if tab.info.models.contains(&model) => {
                         let inbound = self.inbound.clone();
                         let tab_id = id.to_string();
+                        let current_model = tab.info.model.clone();
                         tab.tasks.push(tokio::spawn(async move {
-                            let result = match session.set_model(&model).await {
-                                Ok(_) => Ok(session_info(&session).await),
-                                Err(err) => Err(format!("model switch failed: {err:#}")),
-                            };
-                            let event = Event::Tab {
-                                tab: tab_id,
-                                event: TabEvent::Info(result),
-                            };
-                            let _ = inbound.send(Inbound::event(event)).await;
+                            if current_model.as_deref() != Some(model.as_str())
+                                && let Err(err) = session.set_model(&model).await
+                            {
+                                let _ = inbound
+                                    .send(Inbound::event(Event::Tab {
+                                        tab: tab_id,
+                                        event: TabEvent::Info(Err(format!(
+                                            "model switch failed: {err:#}"
+                                        ))),
+                                    }))
+                                    .await;
+                                return;
+                            }
+                            if let Some(level) = reasoning {
+                                let (has_reasoning_cfg, after_model_reasoning) = {
+                                    let models = session.models();
+                                    let guard = models.read().await;
+                                    (
+                                        guard.reasoning_config_id.is_some(),
+                                        guard.current_reasoning.clone(),
+                                    )
+                                };
+                                let skip_default =
+                                    level.eq_ignore_ascii_case("default") && !has_reasoning_cfg;
+                                if !skip_default
+                                    && after_model_reasoning.as_deref() != Some(level.as_str())
+                                    && let Err(err) = session.set_reasoning(&level).await
+                                {
+                                    let info = session_info(&session).await;
+                                    let _ = inbound
+                                        .send(Inbound::event(Event::Tab {
+                                            tab: tab_id.clone(),
+                                            event: TabEvent::Info(Ok(info)),
+                                        }))
+                                        .await;
+                                    let _ = inbound
+                                        .send(Inbound::event(Event::Tab {
+                                            tab: tab_id,
+                                            event: TabEvent::Info(Err(format!(
+                                                "reasoning switch failed: {err:#}"
+                                            ))),
+                                        }))
+                                        .await;
+                                    return;
+                                }
+                            }
+                            let info = session_info(&session).await;
+                            let _ = inbound
+                                .send(Inbound::event(Event::Tab {
+                                    tab: tab_id,
+                                    event: TabEvent::Info(Ok(info)),
+                                }))
+                                .await;
                         }));
                     }
                     Some(_) => self.tab_notice(
@@ -5352,5 +5442,125 @@ mod tests {
             .expect("TabEvent::Failed must emit status/update");
         assert_eq!(failed_status["params"]["status"]["connecting"], false);
         assert_eq!(failed_status["params"]["status"]["busy"], false);
+    }
+
+    #[test]
+    fn parse_model_slash_args_splits_model_and_reasoning() {
+        assert_eq!(
+            parse_model_slash_args("gemini-4-hydrogen high"),
+            Ok(("gemini-4-hydrogen".to_string(), Some("high".to_string())))
+        );
+        assert_eq!(
+            parse_model_slash_args("deepseek/deepseek-flash medium"),
+            Ok((
+                "deepseek/deepseek-flash".to_string(),
+                Some("medium".to_string())
+            ))
+        );
+        assert_eq!(
+            parse_model_slash_args("opus"),
+            Ok(("opus".to_string(), None))
+        );
+        assert!(parse_model_slash_args("a b c").is_err());
+    }
+
+    #[tokio::test]
+    async fn model_picker_intent_includes_backend_and_reasoning_and_pick_result_parses() {
+        let (inbound, _rx) = mpsc::channel(8);
+        let mut actor = UiActor::new(BridgeConfig::default(), inbound).unwrap();
+        actor.state.initialized = true;
+
+        {
+            let tab = actor.state.tabs.get_mut(DEFAULT_TAB).expect("default tab");
+            tab.info = SessionInfo {
+                backend: "agy".into(),
+                model: Some("gemini-4-neon".into()),
+                reasoning: Some("high".into()),
+                models: vec!["gemini-4-neon".into(), "gemini-4-hydrogen".into()],
+                reasoning_levels: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ],
+                ..SessionInfo::default()
+            };
+        }
+        actor.sync_tab(DEFAULT_TAB);
+        actor.outbox.clear();
+
+        actor.feed(
+            DEFAULT_TAB,
+            CoreInput::Cmd(ReplCommand::Submit("/model".into())),
+        );
+        let intent = actor
+            .outbox
+            .iter()
+            .find(|m| m["method"] == "ui/intent")
+            .expect("ui/intent for /model")
+            .clone();
+        let params = &intent["params"];
+        assert_eq!(params["command"], "model");
+        assert_eq!(params["backend"], "agy");
+        assert_eq!(params["current"], "gemini-4-neon");
+        assert_eq!(params["current_reasoning"], "high");
+        assert_eq!(
+            params["reasoning_levels"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+
+        let pick_id = params["pick_id"].as_u64().expect("pick_id");
+        actor.outbox.clear();
+        let res = actor
+            .tab_method(
+                "ui/pick_result",
+                &json!({
+                    "tab": DEFAULT_TAB,
+                    "picker_id": pick_id,
+                    "value": "gemini-4-hydrogen high"
+                }),
+            )
+            .expect("ui/pick_result ok");
+        assert_eq!(res["ok"], true);
+        assert!(actor.state.tabs[DEFAULT_TAB].pick.is_none());
+
+        // Verify the combined "<model> <reasoning>" value was dispatched through ReplCore
+        // to run_slash("model", "gemini-4-hydrogen high") (and not rejected as bad usage).
+        let notice = actor
+            .outbox
+            .iter()
+            .find(|m| m["method"] == "notify")
+            .expect("expected --no-connect notice from run_slash(model)");
+        assert!(
+            notice["params"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("session is not connected yet")),
+            "unexpected notice: {notice}"
+        );
+
+        // When reasoning_levels is empty, /model ui/intent falls back to default/low/medium/high.
+        {
+            let tab = actor.state.tabs.get_mut(DEFAULT_TAB).expect("default tab");
+            tab.info.backend = "claude".into();
+            tab.info.reasoning = None;
+            tab.info.reasoning_levels.clear();
+        }
+        actor.sync_tab(DEFAULT_TAB);
+        actor.outbox.clear();
+        actor.feed(
+            DEFAULT_TAB,
+            CoreInput::Cmd(ReplCommand::Submit("/model".into())),
+        );
+        let fallback_intent = actor
+            .outbox
+            .iter()
+            .find(|m| m["method"] == "ui/intent")
+            .expect("fallback ui/intent");
+        assert_eq!(fallback_intent["params"]["backend"], "claude");
+        assert!(fallback_intent["params"]["current_reasoning"].is_null());
+        assert_eq!(
+            fallback_intent["params"]["reasoning_levels"],
+            json!(["default", "low", "medium", "high"])
+        );
     }
 }
