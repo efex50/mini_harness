@@ -244,8 +244,8 @@ A CI ratchet script counts direct terminal I/O calls in `repl.rs` / `core/` and 
 
 ---
 
-## 8. Final Small UX Decisions Before Coding (PR 0–13)
+## 8. Finalized UX Decisions
 
-1. **Prompt send key in Neovim (`prompt.lua`):** Insert `<C-CR>` + Normal `<CR>` to send (with Insert `<CR>` inserting a newline, great for multi-line prompts) — **or** `submit_on_enter=true` (Insert `<CR>` sends, `<S-CR>`/`<C-j>` inserts newline)?
-2. **Remote worker shell sanitizing:** Default `AnsiFilter` (strips OSC/DCS, keeps full CSI/SGR fidelity for `htop`/`vim`) — or also add an opt-in paranoid `vt100`-rebuilt mode?
-3. **Transition flag:** Keep the old `vim.ui.input` chat behind `--legacy-ui` during PRs 8–12, or switch cleanly as soon as PR 9 reaches parity?
+1. **Prompt send key in Neovim (`prompt.lua`):** Insert `<C-CR>` + Normal `<CR>` submits; Insert `<CR>` inserts a newline (multi-line friendly, with `<S-CR>` / `<C-j>` also inserting a newline; optional `submit_on_enter` setting supported).
+2. **Remote worker shell sanitizing:** Default `AnsiFilter` (strips OSC/DCS/APC/PM/SOS while keeping CSI/SGR fidelity for `htop`/`vim`). Standalone terminal REPL remains 100% usable throughout every PR.
+3. **Legacy UI removal:** Delete the old `vim.ui.input` chat path cleanly when native `chat.lua` + `prompt.lua` lands (no `--legacy-ui` compatibility flag).
