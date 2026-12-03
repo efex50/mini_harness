@@ -23,7 +23,7 @@ use mini_harness::config::PermissionMode;
 #[cfg(feature = "client")]
 use mini_harness::fleet::ctl::{
     EXIT_CTL_ERR, OutputFormat, parse_duration_arg, parse_octal_mode, run_fleet_cancel,
-    run_fleet_exec, run_fleet_list, run_fleet_ls, run_fleet_prompt, run_fleet_pull, run_fleet_push,
+    run_fleet_exec, run_fleet_forward, run_fleet_list, run_fleet_ls, run_fleet_prompt, run_fleet_pull, run_fleet_push,
     run_fleet_tool,
 };
 #[cfg(feature = "client")]
@@ -601,6 +601,15 @@ enum FleetSubcommand {
     },
     /// Cancel an active fleet prompt task
     Cancel { task_id: String },
+    /// Forward a local port to 127.0.0.1:<remote_port> on a worker (worker --allow-port-forward)
+    Forward {
+        worker: String,
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+        remote_port: u16,
+        /// Local port on 127.0.0.1 (default: same as the remote port; 0 = any free port)
+        #[arg(long, value_name = "PORT")]
+        local: Option<u16>,
+    },
     /// List a directory in one worker's workspace
     Ls {
         worker: String,
@@ -1609,6 +1618,11 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
             .await
         }
         FleetSubcommand::Cancel { task_id } => run_fleet_cancel(&server, token, tls, task_id).await,
+        FleetSubcommand::Forward {
+            worker,
+            remote_port,
+            local,
+        } => run_fleet_forward(&server, token, tls, worker, remote_port, local).await,
         FleetSubcommand::Ls { worker, path, json } => {
             run_fleet_ls(&server, token, tls, worker, path, json).await
         }
@@ -1635,6 +1649,7 @@ fn run_worker_action(action: WorkerSubcommand) -> anyhow::Result<()> {
     match action {
         WorkerSubcommand::PolicyKeygen(args) => mini_harness::worker_policy_cli::keygen(args),
         WorkerSubcommand::PolicySign(args) => mini_harness::worker_policy_cli::sign(args),
+        WorkerSubcommand::AccessLog(args) => mini_harness::worker_cli::print_access_log(args),
         WorkerSubcommand::Install(args) => {
             let report = mini_harness::worker_install::install(args)?;
             println!("mini_harness worker install ({})", report.profile);

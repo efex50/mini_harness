@@ -2,10 +2,13 @@
 
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
+use harness_core::kvkk::{ACCESS_LOG_FILE_NAME, LocalAccessLog};
 
 use crate::fleet::identity::default_worker_identity_path;
-use crate::fleet::worker::{WorkerConfig, default_worker_id};
+use crate::fleet::proto::PortAllowlist;
+use crate::fleet::worker::{WorkerConfig, default_access_log_path, default_worker_id};
 use crate::permission::PermissionMode;
 use crate::tls::TlsClientOptions;
 
@@ -206,6 +209,43 @@ pub struct WorkerArgs {
 
     #[arg(long = "no-history", default_value_t = false)]
     pub no_history: bool,
+
+    /// Loopback ports the fleet server may tunnel to, e.g. `5900,3389,8080-8090` (default: off)
+    #[arg(long = "allow-port-forward", value_name = "PORTS")]
+    pub allow_port_forward: Option<String>,
+
+    /// Allow desktop ports (5900, 3389) without asking the logged-in user. Local flag only.
+    #[arg(long = "allow-unattended-desktop", default_value_t = false)]
+    pub allow_unattended_desktop: bool,
+
+    /// Consent prompt / indicator / notification hook (see MH_CONSENT_EVENT); without it the
+    /// worker asks on its terminal and denies when headless
+    #[arg(long = "desktop-consent-cmd", value_name = "CMD")]
+    pub desktop_consent_cmd: Option<String>,
+
+    /// KVKK policy JSON: disclosure_notice, retention_days, require_consent, recording_enabled
+    #[arg(long = "kvkk-policy-file", value_name = "PATH")]
+    pub kvkk_policy_file: Option<PathBuf>,
+
+    /// Employee-viewable access log (default: access.jsonl next to the identity file)
+    #[arg(long = "access-log-file", value_name = "PATH")]
+    pub access_log_file: Option<PathBuf>,
+}
+
+/// Show who accessed this machine (KVKK access log).
+#[derive(Args, Debug, Clone)]
+pub struct AccessLogArgs {
+    /// Log file (default: next to the identity file, else /var/lib/mini_harness/access.jsonl)
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
+
+    /// Show only the newest N entries
+    #[arg(long, default_value_t = 100)]
+    pub limit: usize,
+
+    /// Print raw JSON lines
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 
@@ -315,6 +355,77 @@ pub enum WorkerSubcommand {
     PolicyKeygen(PolicyKeygenArgs),
     /// Sign a worker policy into an update envelope (run offline)
     PolicySign(PolicySignArgs),
+    /// Show remote accesses to this machine: who, when, how long and the consent decision
+    AccessLog(AccessLogArgs),
+}
+
+/// `worker access-log`.
+pub fn print_access_log(args: AccessLogArgs) -> anyhow::Result<()> {
+    let path = args.file.unwrap_or_else(|| {
+        let local = default_access_log_path(None);
+        let service = PathBuf::from("/var/lib/mini_harness").join(ACCESS_LOG_FILE_NAME);
+        if !local.exists() && service.exists() {
+            service
+        } else {
+            local
+        }
+    });
+    let log = LocalAccessLog::new(path);
+    let read_err = |e: std::io::Error| {
+        anyhow::anyhow!(
+            "cannot read {}: {e} (if the worker runs as another user, use sudo)",
+            log.path().display()
+        )
+    };
+    let entries = log.read().map_err(read_err)?;
+    let shown = &entries[entries.len().saturating_sub(args.limit)..];
+    if args.json {
+        for entry in shown {
+            println!("{}", serde_json::to_string(entry)?);
+        }
+    } else {
+        println!("{} ({} entries)", log.path().display(), entries.len());
+        for e in shown {
+            let duration = e
+                .duration_secs
+                .map_or_else(String::new, |d| format!(" duration={d}s"));
+            println!(
+                "{} {:13} {:12} port={} by={:?} consent={}{duration}{} {}",
+                format_utc(e.ts),
+                e.event,
+                e.kind,
+                e.port,
+                e.requester,
+                e.consent,
+                if e.recording { " RECORDED" } else { "" },
+                e.detail.escape_debug(),
+            );
+        }
+    }
+    if !log.verify_chain().map_err(read_err)? {
+        eprintln!("WARNING: the log's hash chain is broken (entries were altered or damaged)");
+    }
+    Ok(())
+}
+
+/// `YYYY-MM-DD HH:MM:SSZ` for Unix seconds (civil-from-days).
+fn format_utc(ts: u64) -> String {
+    let (days, secs) = ((ts / 86_400) as i64, ts % 86_400);
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
 }
 
 impl WorkerArgs {
@@ -396,6 +507,23 @@ impl WorkerArgs {
             policy_file: self.policy_file,
             policy_keys_dir: self.policy_keys_dir,
             audit_log_file: self.audit_log_file,
+            allow_port_forward: PortAllowlist::parse(
+                self.allow_port_forward.as_deref().unwrap_or(""),
+            )
+            .context("invalid --allow-port-forward")?,
+            allow_unattended_desktop: self.allow_unattended_desktop,
+            desktop_consent_cmd: self.desktop_consent_cmd,
+            kvkk_policy_file: self.kvkk_policy_file,
+            access_log_file: self.access_log_file,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn formats_utc_timestamps() {
+        assert_eq!(super::format_utc(0), "1970-01-01 00:00:00Z");
+        assert_eq!(super::format_utc(1_709_251_199), "2024-02-29 23:59:59Z");
     }
 }

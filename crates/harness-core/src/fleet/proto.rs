@@ -974,6 +974,106 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Largest decoded payload of one `tunnel/data` message.
+pub const TUNNEL_CHUNK_BYTES: usize = 16 * 1024;
+/// Unacknowledged bytes allowed per tunnel and direction.
+pub const TUNNEL_CREDIT_WINDOW: u64 = 256 * 1024;
+pub const TUNNEL_MAX_PER_WORKER: usize = 64;
+pub const TUNNEL_IDLE_SECS: u64 = 15 * 60;
+pub const TUNNEL_MAX_LIFETIME_SECS: u64 = 8 * 60 * 60;
+/// How long the worker waits for the local user to answer a consent request.
+pub const CONSENT_TIMEOUT_SECS: u64 = 30;
+/// Must exceed [`CONSENT_TIMEOUT_SECS`] plus the worker's connect timeout.
+pub const TUNNEL_OPEN_TIMEOUT_SECS: u64 = 45;
+
+/// Ports treated as screen access: the worker asks the user before connecting.
+pub const DESKTOP_PORTS: [u16; 2] = [5900, 3389];
+
+pub fn is_desktop_port(port: u16) -> bool {
+    DESKTOP_PORTS.contains(&port)
+}
+
+pub const TUNNEL_OPEN: &str = "tunnel/open";
+pub const TUNNEL_DATA: &str = "tunnel/data";
+pub const TUNNEL_CREDIT: &str = "tunnel/credit";
+pub const TUNNEL_CLOSE: &str = "tunnel/close";
+
+/// `tunnel/open` request (server -> worker).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelOpenParams {
+    pub tunnel_id: String,
+    pub port: u16,
+    /// Who is asking; shown in the consent prompt and written to the access log.
+    #[serde(default)]
+    pub requester: String,
+    /// The server intends to record the session (the worker may refuse).
+    #[serde(default)]
+    pub record: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelDataParams {
+    pub tunnel_id: String,
+    pub b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelCreditParams {
+    pub tunnel_id: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelCloseParams {
+    pub tunnel_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Decodes a `tunnel/data` payload; `None` if invalid, empty or above [`TUNNEL_CHUNK_BYTES`].
+pub fn decode_tunnel_chunk(b64: &str) -> Option<Vec<u8>> {
+    if b64.len() > TUNNEL_CHUNK_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    b64_decode(b64).filter(|d| !d.is_empty() && d.len() <= TUNNEL_CHUNK_BYTES)
+}
+
+/// Ports a worker may forward, e.g. `5900,3389,8080-8090`. Empty means forwarding is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortAllowlist(Vec<(u16, u16)>);
+
+impl PortAllowlist {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        let port = |s: &str| {
+            s.trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| anyhow::anyhow!("invalid port `{}` (expected 1-65535)", s.trim()))
+        };
+        let mut ranges = Vec::new();
+        for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (lo, hi) = match item.split_once('-') {
+                Some((a, b)) => (port(a)?, port(b)?),
+                None => (port(item)?, port(item)?),
+            };
+            if lo > hi {
+                anyhow::bail!("invalid port range `{item}`");
+            }
+            ranges.push((lo, hi));
+        }
+        Ok(Self(ranges))
+    }
+
+    pub fn contains(&self, port: u16) -> bool {
+        self.0.iter().any(|&(lo, hi)| (lo..=hi).contains(&port))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,5 +1413,30 @@ mod tests {
         let t2 = build_auth_transcript("w1", "c1", "n1", Some("npk"));
         assert_eq!(t2, b"mini_harness:worker-auth:v1\0w1\0c1\0n1\0rotate\0npk");
         assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn port_allowlist_parse_and_enforce() {
+        let list = PortAllowlist::parse("5900, 3389,8080-8090").unwrap();
+        for ok in [5900, 3389, 8080, 8085, 8090] {
+            assert!(list.contains(ok), "{ok}");
+        }
+        for no in [22, 5901, 8079, 8091] {
+            assert!(!list.contains(no), "{no}");
+        }
+        assert!(PortAllowlist::parse("").unwrap().is_empty());
+        assert!(!PortAllowlist::default().contains(80));
+        for bad in ["0", "70000", "a", "90-80", "1-", "-5", "80;81", "10.0.0.1:80"] {
+            assert!(PortAllowlist::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tunnel_chunk_limits() {
+        assert!(decode_tunnel_chunk("").is_none());
+        assert!(decode_tunnel_chunk("!!!!").is_none());
+        assert_eq!(decode_tunnel_chunk(&b64_encode(b"hi")).unwrap(), b"hi");
+        assert!(decode_tunnel_chunk(&b64_encode(&vec![1; TUNNEL_CHUNK_BYTES])).is_some());
+        assert!(decode_tunnel_chunk(&b64_encode(&vec![1; TUNNEL_CHUNK_BYTES + 1])).is_none());
     }
 }

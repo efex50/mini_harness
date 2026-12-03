@@ -47,6 +47,8 @@ use crate::fleet::tokens::{
     Role, TokenScope, TokenStatus, TokenStore, TokenView,
 };
 use crate::profile::ProfileDefaults;
+use super::tunnels::{TunnelEvent, TunnelRequest};
+use crate::fleet::proto::TUNNEL_OPEN;
 use crate::rpc::{IncomingRequest, RpcClient};
 use crate::server_settings::{ServerSettings, SettingsStore};
 
@@ -77,6 +79,8 @@ pub struct FleetState {
     approvals: std::sync::Mutex<HashMap<String, ApprovalEntry>>,
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
     shells: std::sync::Mutex<HashMap<String, ShellEntry>>,
+    /// Port-forward tunnels (R1).
+    pub(super) tunnels: super::tunnels::TunnelRegistry,
     pending_audit_last: std::sync::Mutex<HashMap<String, Instant>>,
     /// G10: per-IP sliding window for worker enrollment / activation attempts.
     enroll_attempts: std::sync::Mutex<HashMap<IpAddr, (Instant, u32)>>,
@@ -295,6 +299,7 @@ impl FleetState {
             approvals: std::sync::Mutex::new(HashMap::new()),
             execs: std::sync::Mutex::new(HashMap::new()),
             shells: std::sync::Mutex::new(HashMap::new()),
+            tunnels: Default::default(),
             pending_audit_last: std::sync::Mutex::new(HashMap::new()),
             enroll_attempts: std::sync::Mutex::new(HashMap::new()),
             acp_slots: Arc::new(Semaphore::new(max_acp)),
@@ -593,6 +598,7 @@ impl AdminCore {
         for id in self.tokens.expired_active_ids(now) {
             // G12: an expired token must also stop tasks it started.
             self.fleet.cancel_tasks_of_token(&id);
+            self.fleet.close_tunnels_of_token(&id);
             let kicked = self.registry.kick_token(&id);
             let first = self.tokens.mark_expiry_reported(&id);
             if !first && kicked == 0 {
@@ -644,6 +650,7 @@ impl AdminCore {
         let (_, secret) = self.tokens.renew(id, ttl_secs, rotate)?;
         let kicked = if rotate {
             self.fleet.cancel_tasks_of_token(id);
+            self.fleet.close_tunnels_of_token(id);
             self.registry.kick_token(id)
         } else {
             0
@@ -662,6 +669,7 @@ impl AdminCore {
     pub fn freeze_token(&self, id: &str) -> Result<(TokenView, usize)> {
         self.tokens.set_status(id, TokenStatus::Frozen)?;
         self.fleet.cancel_tasks_of_token(id);
+        self.fleet.close_tunnels_of_token(id);
         let kicked = self.registry.kick_token(id);
         self.registry.notify_token_changed(id, "frozen");
         let view = self
@@ -687,6 +695,7 @@ impl AdminCore {
     pub fn revoke_token(&self, id: &str) -> Result<(TokenView, usize)> {
         self.tokens.set_status(id, TokenStatus::Revoked)?;
         self.fleet.cancel_tasks_of_token(id);
+        self.fleet.close_tunnels_of_token(id);
         let kicked = self.registry.kick_token(id);
         self.registry.notify_token_changed(id, "revoked");
         let view = self
@@ -2867,6 +2876,9 @@ where
                 "shell/output" => {
                     notif_state.route_shell_output(&notif_worker_id, conn_id, &notif.params);
                 }
+                method @ ("tunnel/data" | "tunnel/credit" | "tunnel/close") => {
+                    notif_state.route_worker_tunnel(conn_id, method, notif.params.clone());
+                }
                 "shell/exit" => {
                     notif_state.route_shell_exit(&notif_worker_id, conn_id, &notif.params);
                 }
@@ -3023,6 +3035,8 @@ where
             .retain(|_, a| !(a.worker_id == hello.id && a.worker_conn_id == conn_id));
     }
 
+    state.close_tunnels_of_worker_conn(conn_id);
+
     // Close any interactive shells bound to this disconnected worker connection.
     let dead_shells: Vec<ShellEntry> = {
         let mut shells = state.shells.lock().expect("shells lock poisoned");
@@ -3169,7 +3183,14 @@ where
     let (ctl_rpc, mut req_rx, mut notif_rx) =
         RpcClient::spawn_with_limit(killable_reader, killable_writer, state.cfg.max_frame_bytes);
 
-    let notif_drain = tokio::spawn(async move { while notif_rx.recv().await.is_some() {} });
+    let tunnel_state = Arc::clone(&state);
+    let notif_drain = tokio::spawn(async move {
+        while let Some(notif) = notif_rx.recv().await {
+            if notif.method.starts_with("tunnel/") {
+                tunnel_state.route_ctl_tunnel(ctl_conn_id, &notif.method, notif.params);
+            }
+        }
+    });
 
     let mut req_tasks = JoinSet::new();
     loop {
@@ -3188,6 +3209,13 @@ where
                     .token(auth.token_id.clone(), auth.token_name.clone())
                     .peer(peer);
                 req_tasks.spawn(async move {
+                    if req.method == TUNNEL_OPEN {
+                        handle_ctl_tunnel_open(
+                            req, req_state, req_ctl_rpc, ctl_conn_id, req_actor, req_scope,
+                        )
+                        .await;
+                        return;
+                    }
                     handle_ctl_request(req, req_state, req_ctl_rpc, ctl_conn_id, req_actor, req_scope)
                         .await;
                 });
@@ -3198,6 +3226,7 @@ where
 
     req_tasks.abort_all();
     notif_drain.abort();
+    state.close_tunnels_of_ctl(ctl_conn_id);
     abort.abort();
 
     // Controller disconnected: cancel all active tasks owned by this controller connection.
@@ -3246,6 +3275,102 @@ where
     }
 
     Ok(())
+}
+
+/// `tunnel/open` from a controller: opens the tunnel, replies, then forwards worker events.
+async fn handle_ctl_tunnel_open(
+    req: IncomingRequest,
+    state: Arc<FleetState>,
+    ctl_rpc: RpcClient,
+    ctl_conn_id: u64,
+    actor: AuditActor,
+    scope: Option<TokenScope>,
+) {
+    let worker_id = req.params.get("worker").and_then(Value::as_str);
+    let port = req
+        .params
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0);
+    let (Some(worker_id), Some(port)) = (worker_id, port) else {
+        let _ = req
+            .responder
+            .err(ERR_INVALID_PARAMS, "tunnel/open needs `worker` and `port`")
+            .await;
+        return;
+    };
+    let result = async {
+        let denied = |reason: String| {
+            state.audit.denied(
+                "tunnel.open",
+                actor.clone(),
+                Some(worker_id.to_string()),
+                json!({ "port": port }),
+                reason.clone(),
+            );
+            (ERR_DENIED, reason)
+        };
+        if scope.as_ref().is_some_and(|s| !s.allows_action("tunnel")) {
+            return Err(denied(
+                "token scope does not permit action `tunnel`".to_string(),
+            ));
+        }
+        let worker = state
+            .worker(worker_id)
+            .ok_or_else(|| (ERR_NO_WORKERS, format!("worker `{worker_id}` is not connected")))?;
+        scope_check_workers(scope.as_ref(), std::slice::from_ref(&worker))
+            .map_err(|(_, reason)| denied(reason))?;
+        state
+            .open_tunnel(
+                &worker,
+                TunnelRequest {
+                    port,
+                    actor: actor.clone(),
+                    record: false,
+                    ctl_conn: Some(ctl_conn_id),
+                },
+            )
+            .await
+    }
+    .await;
+    let mut tunnel = match result {
+        Ok(tunnel) => tunnel,
+        Err((code, msg)) => {
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
+    };
+    if req
+        .responder
+        .ok(json!({ "tunnel_id": tunnel.id }))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    // Detached so it outlives this request task; ends when the registry closes the tunnel.
+    tokio::spawn(async move {
+        while let Some(event) = tunnel.events.recv().await {
+            let id = &tunnel.id;
+            let (method, params) = match &event {
+                TunnelEvent::Data(data) => (
+                    "tunnel/data",
+                    json!({ "tunnel_id": id, "b64": b64_encode(data) }),
+                ),
+                TunnelEvent::Credit(n) => {
+                    ("tunnel/credit", json!({ "tunnel_id": id, "bytes": n }))
+                }
+                TunnelEvent::Closed(reason) => {
+                    ("tunnel/close", json!({ "tunnel_id": id, "reason": reason }))
+                }
+            };
+            let closed = matches!(event, TunnelEvent::Closed(_));
+            if ctl_rpc.notify(method, params).await.is_err() || closed {
+                break;
+            }
+        }
+    });
 }
 
 /// Builds the audit `detail` object for a ctl request (never includes secrets).
@@ -5410,7 +5535,7 @@ const SHELL_EVENT_BOUND: usize = 8192;
 const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const SHELL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn parse_rpc_error(err: &anyhow::Error) -> (i64, String) {
+pub(super) fn parse_rpc_error(err: &anyhow::Error) -> (i64, String) {
     let msg = err.to_string();
     if let Some(rest) = msg.strip_prefix("RPC error ")
         && let Some((code_str, reason)) = rest.split_once(": ")

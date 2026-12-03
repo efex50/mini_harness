@@ -193,6 +193,10 @@ pub struct ServeArgs {
         value_delimiter = ','
     )]
     pub proxy_protocol_from: Vec<String>,
+
+    /// Local guacd for browser RDP, e.g. 127.0.0.1:4822 (loopback only; default: off)
+    #[arg(long = "guacd-addr", value_name = "IP:PORT")]
+    pub guacd_addr: Option<String>,
 }
 
 /// Whether any flag followed `serve` on the command line (disables `./serve.toml` detection).
@@ -476,7 +480,14 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
     } else {
         args.admin_host
     };
+    let guacd_addr = args
+        .guacd_addr
+        .or(file.guacd_addr)
+        .map(|raw| crate::admin::rdp::parse_guacd_addr(&raw))
+        .transpose()
+        .context("invalid --guacd-addr")?;
     let admin = admin_listen.map(|admin_listen| AdminServerConfig {
+        guacd_addr,
         listen: admin_listen,
         admin_token,
         extra_hosts: admin_host,

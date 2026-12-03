@@ -94,6 +94,10 @@ required-features = ["server", "worker", "client"]
 name = "e2e_tls_and_fleet_tool"
 required-features = ["server", "worker", "client"]
 
+[[test]]
+name = "e2e_tunnels"
+required-features = ["server", "admin-web", "worker", "client"]
+
 [profile.release-slim]
 inherits = "release"
 opt-level = "s"

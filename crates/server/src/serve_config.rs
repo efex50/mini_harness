@@ -47,6 +47,7 @@ pub struct ServeConfig {
     pub shell_recording: Option<ShellRecording>,
     pub shell_record_input: Option<bool>,
     pub proxy_protocol_from: Vec<String>,
+    pub guacd_addr: Option<String>,
 }
 
 impl ServeConfig {
@@ -176,6 +177,11 @@ impl ServeConfig {
             }
             "shell_record_input" => self.shell_record_input = Some(boolean(value)?),
             "proxy_protocol_from" => self.proxy_protocol_from = list(value)?,
+            "guacd_addr" => {
+                let s = string(value)?;
+                crate::admin::rdp::parse_guacd_addr(&s)?;
+                self.guacd_addr = Some(s);
+            }
             _ => bail!("unknown key"),
         }
         Ok(())
@@ -305,6 +311,13 @@ cmd = "echo \"hi\""
         assert_eq!(cfg.proxy_protocol_from.len(), 2);
         assert_eq!(cfg.shell_recording, Some(ShellRecording::Required));
         assert_eq!(cfg.cmd.as_deref(), Some("echo \"hi\""));
+    }
+
+    #[test]
+    fn guacd_addr_is_validated() {
+        let cfg = ServeConfig::parse("guacd_addr = \"127.0.0.1:4822\"").unwrap();
+        assert_eq!(cfg.guacd_addr.as_deref(), Some("127.0.0.1:4822"));
+        assert!(ServeConfig::parse("guacd_addr = \"192.0.2.1:4822\"").is_err());
     }
 
     #[test]

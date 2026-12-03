@@ -65,6 +65,11 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             AdminLevel::Operator
         }
         ("POST", ["approvals", _]) => AdminLevel::Operator,
+        // R1: raw tunnels are operator (desktop ports are raised to admin in the handler); the
+        // browser VNC/RDP tickets fall through to admin.
+        ("GET", ["tunnels"]) | ("POST", ["tunnels"]) | ("DELETE", ["tunnels", _]) => {
+            AdminLevel::Operator
+        }
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["workers", _, "leases"]) | ("DELETE", ["workers", _, "leases", _]) => {
             AdminLevel::Admin
@@ -212,6 +217,12 @@ mod tests {
             ("POST", "/api/approvals", Admin),
             ("DELETE", "/api/approvals/ap-1", Admin),
             ("POST", "/api/approvals/ap-1/x", Admin),
+            ("GET", "/api/tunnels", Operator),
+            ("POST", "/api/tunnels", Operator),
+            ("DELETE", "/api/tunnels/tn-1", Operator),
+            ("POST", "/api/tunnels/vnc", Admin),
+            ("POST", "/api/tunnels/rdp", Admin),
+            ("PUT", "/api/tunnels/tn-1", Admin),
             // Unknown mutating routes fail closed to admin.
             ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),

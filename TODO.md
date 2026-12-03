@@ -89,10 +89,10 @@ Sırlar hash'li ve log'a yazılmaz; admin paneli varsayılan loopback; loopback 
 Hedef: fleet'in şirket laptop/masaüstüleri için uzaktan yönetim aracı (RMM) olarak da kullanılabilmesi. Temel ilke: kullanılabilir varsayılanlar (bkz. U1 profilleri), çalışanın ekranına erişimde şeffaflık.
 
 ### Uzak erişim
-- [ ] **R1 — `fleet forward` (TCP port yönlendirme).** `mini_harness fleet forward <worker> <uzak_port> [--local <port>]` → fleet bağlantısı içinden tünel; RDP (3389), VNC (5900), SSH, worker'daki web arayüzleri. Worker'da `--allow-port-forward <port listesi>` (profil ile varsayılan), her tünel audit'li, panelden listele/kapat. Panelde worker sayfasında "Port aç" düğmesi + hazır bağlantı komutu.
-- [ ] **R2 — Panelde tarayıcı içi VNC (noVNC).** VNC'yi WebSocket üzerinden R1 tüneline bağla; shell gibi ticket'lı, kayıt opsiyonel.
-- [ ] **R3 — Tarayıcı içi RDP (opsiyonel, ağır).** Guacamole `guacd` benzeri ara katman ya da harici guacd entegrasyonu.
-- [ ] **R4 — Kullanıcı oturumuna ekran erişimi + onay.** Worker servis olarak çalışırken aktif masaüstü oturumuna bağlanma (Windows: oturum yardımcısı süreç; Linux: X11/Wayland). Profile bağlı: çalışana "IT destek bağlanmak istiyor — izin ver/reddet" penceresi, bağlıyken ekranda görünür gösterge, oturum sonunda bildirim. Gözetimsiz erişim yalnızca açıkça etkinleştirilmiş cihazlarda.
+- [x] **R1 — `fleet forward` (TCP port yönlendirme).** `mini_harness fleet forward <worker> <uzak_port> [--local <port>]` → fleet bağlantısı içinden tünel; RDP (3389), VNC (5900), SSH, worker'daki web arayüzleri. Worker'da `--allow-port-forward <port listesi>` (profil ile varsayılan), her tünel audit'li, panelden listele/kapat. Panelde worker sayfasında "Port aç" düğmesi + hazır bağlantı komutu.
+- [x] **R2 — Panelde tarayıcı içi VNC (noVNC).** VNC'yi WebSocket üzerinden R1 tüneline bağla; shell gibi ticket'lı, kayıt opsiyonel.
+- [x] **R3 — Tarayıcı içi RDP (opsiyonel, ağır).** Guacamole `guacd` benzeri ara katman ya da harici guacd entegrasyonu.
+- [x] **R4 — Kullanıcı oturumuna ekran erişimi + onay.** Worker servis olarak çalışırken aktif masaüstü oturumuna bağlanma (Windows: oturum yardımcısı süreç; Linux: X11/Wayland). Profile bağlı: çalışana "IT destek bağlanmak istiyor — izin ver/reddet" penceresi, bağlıyken ekranda görünür gösterge, oturum sonunda bildirim. Gözetimsiz erişim yalnızca açıkça etkinleştirilmiş cihazlarda.
 
 ### Platform
 - [ ] **R5 — Windows worker.** Derleme + test; Windows servisi olarak kurulum (U4'ün Windows karşılığı), PowerShell exec, Windows yolları/izinleri için workspace guard, sandbox yerine kısıtlı kullanıcı.
@@ -106,7 +106,7 @@ Hedef: fleet'in şirket laptop/masaüstüleri için uzaktan yönetim aracı (RMM
 - [ ] **R11 — Şirket kimliği (SSO).** Panel girişi için OIDC/Azure AD/Google Workspace; çalışan cihazı ↔ kullanıcı eşleşmesi.
 
 ### Hukuki / şeffaflık (KVKK)
-- [ ] **R12 — Çalışan bilgilendirmesi.** Ekran erişimi ve kayıt için aydınlatma metni gösterimi, erişim/oturum kayıtlarının saklama süresi ayarı, çalışanın kendi cihazına yapılan erişimleri görebileceği yerel log. Varsayılan: ekran erişimi onaylı, kayıt kapalı.
+- [x] **R12 — Çalışan bilgilendirmesi.** Ekran erişimi ve kayıt için aydınlatma metni gösterimi, erişim/oturum kayıtlarının saklama süresi ayarı, çalışanın kendi cihazına yapılan erişimleri görebileceği yerel log. Varsayılan: ekran erişimi onaylı, kayıt kapalı.
 
 ---
 
@@ -223,7 +223,7 @@ En büyük kayıplar: model/reasoning değişimi, kısa ömürlü subagent/advis
 
 ### P2 — İleri seviye / opsiyonel
 - [ ] **F20 — Bildirimler.** Worker offline oldu, görev başarısız, token süresi doluyor, disk doluyor → webhook (Slack/Discord/ntfy uyumlu JSON) ve tarayıcı bildirimi.
-- [ ] **F21 — Port yönlendirme (tünel).** Worker'daki yerel bir porta (dev server, DB) admin üzerinden `-L` benzeri tünel. Yüksek riskli: ayrı opt-in bayrağı + audit + port allowlist.
+- [x] **F21 — Port yönlendirme (tünel).** Worker'daki yerel bir porta (dev server, DB) admin üzerinden `-L` benzeri tünel. Yüksek riskli: ayrı opt-in bayrağı + audit + port allowlist.
 - [ ] **F22 — Kullanım/maliyet takibi.** Worker ve token bazında prompt token kullanımı (TODO **C1**'e bağlı), dashboard'da toplamlar.
 - [ ] **F23 — Komut paleti ve arama.** Admin TUI ve Web'de `Ctrl+K` palet: worker/tag/task/token arama, sık işlemlere hızlı erişim.
 - [~] **F24 — Server state kalıcılığı / yeniden başlatma.** Sunucu restart olduğunda devam eden task'ların durumu kayboluyor; en azından "server restart nedeniyle iptal edildi" olarak görev geçmişine (F12) yazılmalı, worker'lar yeniden bağlanınca yarım kalan task'ları raporlamalı. — kısmi: restart'ta yarım kalan task'lar F12 geçmişinde `aborted (server restart)` olarak işaretleniyor; worker'ların yarım task raporlaması yok.

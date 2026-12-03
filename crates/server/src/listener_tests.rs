@@ -165,6 +165,7 @@ async fn spawn_admin(trusted: &[&str]) -> Admin {
         autoapprove: false,
     };
     let cfg = AdminServerConfig {
+        guacd_addr: None,
         listen: addr.to_string(),
         admin_token: Some(ADMIN_TOKEN.to_string()),
         extra_hosts: Vec::new(),

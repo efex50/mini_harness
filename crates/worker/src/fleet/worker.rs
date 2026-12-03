@@ -26,6 +26,7 @@ use crate::acp::types::{PermissionOption, SessionModels};
 #[cfg(feature = "acp")]
 use crate::config::{BackendPreset, HarnessConfig, parse_backend_name};
 use crate::fleet::health::{self, WorkerHealth};
+use crate::fleet::proto::PortAllowlist;
 use crate::fleet::identity::{
     WORKER_CREDENTIAL_VERSION, WorkerCredentialFile, default_worker_identity_path,
     generate_ed25519_keypair, load_credential_file, save_credential_file, sign_auth_challenge,
@@ -114,6 +115,16 @@ pub struct WorkerConfig {
     pub policy_keys_dir: Option<PathBuf>,
     /// Hash-chained local audit log (default: next to the identity file).
     pub audit_log_file: Option<PathBuf>,
+    /// Loopback ports the server may tunnel to (empty = port forwarding off).
+    pub allow_port_forward: PortAllowlist,
+    /// Local-only opt-in: desktop ports are reachable without asking the user.
+    pub allow_unattended_desktop: bool,
+    /// Consent prompt / indicator / notification hook.
+    pub desktop_consent_cmd: Option<String>,
+    /// KVKK disclosure and retention policy (JSON).
+    pub kvkk_policy_file: Option<PathBuf>,
+    /// Employee-viewable access log (default: next to the identity file).
+    pub access_log_file: Option<PathBuf>,
 }
 
 
@@ -519,6 +530,9 @@ macro_rules! wlog {
 // Declared after `wlog!` so the child module can use the macro.
 mod policy_gate;
 use policy_gate::{LeaseState, PolicyHost};
+mod tunnel;
+pub use tunnel::default_access_log_path;
+use tunnel::{DesktopHost, TunnelTable};
 
 #[derive(Clone)]
 struct ActiveTaskEntry {
@@ -569,6 +583,9 @@ struct WorkerRuntime {
     host: Option<Arc<PolicyHost>>,
     /// In-memory task leases: dropped with this connection (G15).
     leases: std::sync::Mutex<LeaseState>,
+    /// Open port-forward tunnels (R1).
+    tunnels: TunnelTable,
+    desktop: Arc<DesktopHost>,
 }
 
 struct ActiveUpload {
@@ -681,7 +698,8 @@ impl WorkerRuntime {
     #[cfg_attr(not(test), allow(dead_code))]
     fn new(cfg: WorkerConfig, guard: WorkspaceGuard, rpc: RpcClient) -> Arc<Self> {
         let host = PolicyHost::load(&cfg).expect("test policy must load");
-        Self::with_log(cfg, guard, rpc, WorkerLog::new(), host)
+        let desktop = DesktopHost::load(&cfg).expect("test KVKK policy must load");
+        Self::with_log(cfg, guard, rpc, WorkerLog::new(), host, desktop)
     }
 
     fn with_log(
@@ -690,6 +708,7 @@ impl WorkerRuntime {
         rpc: RpcClient,
         log: WorkerLog,
         host: Option<Arc<PolicyHost>>,
+        desktop: Arc<DesktopHost>,
     ) -> Arc<Self> {
         #[cfg(feature = "acp")]
         let (noop_tx, mut noop_rx) = mpsc::unbounded_channel();
@@ -750,6 +769,8 @@ impl WorkerRuntime {
             exit_tx: watch::channel(None).0,
             host,
             leases: std::sync::Mutex::new(LeaseState::default()),
+            tunnels: TunnelTable::default(),
+            desktop,
         });
         if sweep {
             let weak = Arc::downgrade(&runtime);
@@ -1007,6 +1028,9 @@ impl WorkerRuntime {
             }
             "fleet/exec_cancel" => {
                 self.handle_exec_cancel(req).await;
+            }
+            "tunnel/open" => {
+                self.handle_tunnel_open(req).await;
             }
             "shell/open" => {
                 self.handle_shell_open(req).await;
@@ -2096,6 +2120,10 @@ async fn request_remote_exec_approval_with_timeout(
     }
 
     async fn handle_notification(&self, notif: IncomingNotification) {
+        if notif.method.starts_with("tunnel/") {
+            self.handle_tunnel_notification(&notif.method, notif.params);
+            return;
+        }
         #[cfg(all(unix, feature = "shell-pty"))]
         match notif.method.as_str() {
             "shell/input" => {
@@ -2562,6 +2590,7 @@ async fn request_remote_exec_approval_with_timeout(
     async fn cancel_all_and_drain(&self, grace: Duration) {
         self.draining.store(true, Ordering::SeqCst);
         self.drop_all_leases("disconnect_or_drain").await;
+        self.tunnels.cancel_all("worker disconnect or drain");
         let mut senders: Vec<watch::Sender<bool>> = {
             let guard = self.active_tasks.lock().await;
             guard.values().map(|e| e.cancel_tx.clone()).collect()
@@ -2603,12 +2632,16 @@ async fn request_remote_exec_approval_with_timeout(
             let shells_empty = self.active_shells.lock().await.is_empty();
             #[cfg(not(all(unix, feature = "shell-pty")))]
             let shells_empty = true;
-            if tasks_empty && shells_empty {
+            if tasks_empty && shells_empty && self.tunnels.is_empty() {
                 break;
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
+            }
+            if tasks_empty && shells_empty {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
             }
             #[cfg(all(unix, feature = "shell-pty"))]
             {
@@ -3997,6 +4030,16 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
         );
     }
 
+    let desktop_host = DesktopHost::load(&cfg)?;
+    desktop_host.purge();
+    let purge_host = Arc::clone(&desktop_host);
+    let purge_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+            purge_host.purge();
+        }
+    });
+
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
@@ -4038,6 +4081,7 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
             &mut pending_rotate,
             &mut pending_reactivate,
             policy_host.clone(),
+            Arc::clone(&desktop_host),
         )
         .await
         {
@@ -4066,6 +4110,7 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
     };
 
     signal_task.abort();
+    purge_task.abort();
     Ok(exit_code)
 }
 
@@ -4140,6 +4185,7 @@ async fn run_worker_connection(
     pending_rotate: &mut bool,
     pending_reactivate: &mut bool,
     policy_host: Option<Arc<PolicyHost>>,
+    desktop_host: Arc<DesktopHost>,
 ) -> anyhow::Result<ConnectionExit> {
     let transport = tokio::select! {
         res = crate::tls::connect_stream(&cfg.server, cfg.tls.as_ref()) => {
@@ -4465,6 +4511,7 @@ async fn run_worker_connection(
         rpc.clone(),
         log.clone(),
         policy_host,
+        desktop_host,
     );
     let mut exit_rx = runtime.exit_tx.subscribe();
 
@@ -4567,7 +4614,66 @@ mod tests {
             policy_file: None,
             policy_keys_dir: None,
             audit_log_file: None,
+            allow_port_forward: PortAllowlist::default(),
+            allow_unattended_desktop: false,
+            desktop_consent_cmd: None,
+            kvkk_policy_file: None,
+            access_log_file: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tunnel_allowlist_and_desktop_consent_are_enforced_by_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("access.jsonl");
+        let open = |port: u16, id: &str, record: bool| {
+            json!({ "tunnel_id": id, "port": port, "requester": "it-admin", "record": record })
+        };
+        let make_cfg = |consent: Option<&str>, unattended: bool| {
+            let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+            cfg.allow_port_forward = PortAllowlist::parse("5900,3389").unwrap();
+            cfg.access_log_file = Some(log_path.clone());
+            cfg.desktop_consent_cmd = consent.map(String::from);
+            cfg.allow_unattended_desktop = unattended;
+            cfg
+        };
+
+        // Headless without a hook: deny. Ports outside the allowlist: deny.
+        let (peer, task) = spawn_test_runtime(make_cfg(None, false)).await;
+        let err = peer.request("tunnel/open", open(5900, "t1", false)).await;
+        assert!(err.unwrap_err().to_string().contains("not approved"));
+        let err = peer.request("tunnel/open", open(22, "t2", false)).await;
+        assert!(err.unwrap_err().to_string().contains("--allow-port-forward 22"));
+        // Recording is off by default, before the user is even asked.
+        let err = peer.request("tunnel/open", open(5900, "t3", true)).await;
+        assert!(err.unwrap_err().to_string().contains("recording is disabled"));
+        task.abort();
+
+        // With consent (or unattended opt-in) the gate passes; whether anything listens on the
+        // port is irrelevant to the decision.
+        for (consent, unattended, want) in
+            [(Some("true"), false, "approved"), (Some("false"), true, "unattended")]
+        {
+            let (peer, task) = spawn_test_runtime(make_cfg(consent, unattended)).await;
+            if let Err(err) = peer.request("tunnel/open", open(3389, want, false)).await {
+                assert!(err.to_string().contains("connect to 127.0.0.1:3389"), "{err}");
+            }
+            task.abort();
+            let log = harness_core::kvkk::LocalAccessLog::new(&log_path);
+            let entries = log.read().unwrap();
+            assert!(
+                entries.iter().any(|e| e.tunnel_id == want && e.consent == want),
+                "{entries:?}"
+            );
+        }
+        let log = harness_core::kvkk::LocalAccessLog::new(&log_path);
+        assert!(log.verify_chain().unwrap());
+        let entries = log.read().unwrap();
+        assert!(entries.iter().any(|e| e.tunnel_id == "t1"
+            && e.event == "rejected"
+            && e.kind == "desktop"
+            && e.requester == "it-admin"));
     }
 
     async fn spawn_test_runtime(cfg: WorkerConfig) -> (RpcClient, tokio::task::JoinHandle<()>) {

@@ -83,6 +83,7 @@ async fn spawn_harness_custom(
     let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_addr = admin_listener.local_addr().unwrap();
     let admin_cfg = AdminServerConfig {
+        guacd_addr: None,
         listen: admin_addr.to_string(),
         admin_token: Some(ADMIN_TOKEN.to_string()),
         extra_hosts: Vec::new(),
@@ -640,6 +641,7 @@ async fn refuses_non_loopback_bind_without_tls_or_insecure() {
     let state = Arc::new(FleetState::try_new(fleet_cfg, None).unwrap());
     let core = state.admin_core();
     let cfg = AdminServerConfig {
+        guacd_addr: None,
         listen: "0.0.0.0:7879".to_string(),
         admin_token: Some("tok".to_string()),
         extra_hosts: Vec::new(),
@@ -2709,6 +2711,41 @@ async fn runbooks_crud_rbac_quoting_and_bulk_execution() {
 }
 
 #[tokio::test]
+async fn tunnel_routes_require_fresh_step_up_for_cookie_sessions() {
+    let h = spawn_harness_with(Some(Duration::from_millis(100))).await;
+    let login_payload = json!({ "token": ADMIN_TOKEN }).to_string();
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&login_payload),
+    )
+    .await;
+    let csrf = login.json()["csrf"].as_str().unwrap().to_string();
+    let cookie = login.header("set-cookie").unwrap();
+    let cookie = cookie.split(';').next().unwrap().trim().to_string();
+    let origin = format!("http://{}", h.admin_addr);
+    let headers = [
+        ("Cookie", cookie.as_str()),
+        ("Origin", origin.as_str()),
+        ("X-MH-CSRF", csrf.as_str()),
+    ];
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let body = json!({ "worker": "w1", "port": 8080 }).to_string();
+    for (method, path) in [
+        ("POST", "/api/tunnels"),
+        ("POST", "/api/tunnels/vnc"),
+        ("POST", "/api/tunnels/rdp"),
+        ("DELETE", "/api/tunnels/tn-1"),
+    ] {
+        let resp = send_http(h.admin_addr, method, path, &headers, Some(&body)).await;
+        assert_eq!(resp.status, 403, "{method} {path}: {}", resp.body);
+        assert_eq!(resp.json()["step_up_required"], true, "{method} {path}");
+    }
+}
+
+#[tokio::test]
 async fn step_up_reauth_gates_sensitive_actions_for_cookie_sessions() {
     let h = spawn_harness_with(Some(Duration::from_millis(400))).await;
     let login_payload = json!({ "token": ADMIN_TOKEN }).to_string();
@@ -3098,6 +3135,7 @@ async fn pending_approval_admin_endpoints_and_rbac() {
     let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_addr = admin_listener.local_addr().unwrap();
     let admin_cfg = AdminServerConfig {
+        guacd_addr: None,
         listen: admin_addr.to_string(),
         admin_token: Some(ADMIN_TOKEN.to_string()),
         extra_hosts: Vec::new(),
@@ -5705,6 +5743,7 @@ async fn spawn_harness_with_agent_cmd(tempdir: TempDir, custom_cmd: String) -> H
     let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_addr = admin_listener.local_addr().unwrap();
     let admin_cfg = AdminServerConfig {
+        guacd_addr: None,
         listen: admin_addr.to_string(),
         admin_token: Some(ADMIN_TOKEN.to_string()),
         extra_hosts: Vec::new(),

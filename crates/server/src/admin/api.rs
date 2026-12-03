@@ -28,6 +28,7 @@ use crate::admin::http::{
     read_http_request, write_sse_headers,
 };
 use crate::admin::rbac::required_level;
+use crate::admin::rdp::{RDP_PORT, run_rdp_session};
 use crate::admin::recording::{
     RecordingStore, ShellRecording, default_recordings_dir_for, is_safe_recording_id,
 };
@@ -35,6 +36,9 @@ use crate::admin::shell::{
     DEFAULT_SHELL_COLS, DEFAULT_SHELL_ROWS, MAX_WS_FRAME_BYTES, ShellTicketMode, ShellTicketStore,
     TicketGrant, TicketIssueError, clamp_shell_dim, clamp_shell_dim_u64, compute_websocket_accept,
     is_valid_shell_id, validate_ws_upgrade_headers,
+};
+use crate::admin::vnc::{
+    TicketTarget, TunnelGrant, TunnelRecorder, TunnelTicketStore, relay_binary_ws,
 };
 use crate::admin::workers::{
     AdminWorkerHub, WorkerCancelBody, WorkerExecBody, WorkerPromptBody, WorkerStreamEvent,
@@ -45,12 +49,13 @@ use crate::fleet::AdminCore;
 use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail};
 use crate::fleet::proto::{
     ControlAction, ERR_DENIED, FileWriteParams, SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX,
-    random_hex_secure, validate_session_id, validate_worker_id,
+    is_desktop_port, random_hex_secure, validate_session_id, validate_worker_id,
 };
 use crate::fleet::registry::ConnEvent;
 use crate::fleet::runbooks::{RunbookError, RunbookInput};
 use crate::fleet::server::{ApprovalAuthority, CancelAuthority, ShellEvent, ShellHandle};
 use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
+use crate::fleet::tunnels::TunnelRequest;
 use crate::fleet::tokens::{ActivationTokenOpts, AdminLevel, CreateTokenOpts, Role, TokenScope};
 use crate::profile::{ProfileDefaults, SecurityProfile};
 use crate::server_settings::{SettingsError, SettingsPatch};
@@ -65,12 +70,15 @@ const MAX_CONCURRENT_HTTP_CONNS: usize = 256;
 const MAX_PREAUTH_HTTP_CONNS: usize = 64;
 const MAX_CONCURRENT_SHELL_WS: usize = 16;
 const SHELL_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_TUNNEL_WS: usize = 64;
 /// Placeholder written instead of command/output text in Viewer-level responses (G9).
 const REDACTED_MARKER: &str = "[redacted: viewer]";
 
 #[derive(Debug, Clone)]
 pub struct AdminServerConfig {
     pub listen: String,
+    /// Local `guacd` for browser RDP (R3); `None` disables it.
+    pub guacd_addr: Option<SocketAddr>,
     pub admin_token: Option<String>,
     pub extra_hosts: Vec<String>,
     pub tls: Option<TlsServerOptions>,
@@ -319,6 +327,9 @@ struct AdminAppState {
     auth: AdminAuth,
     shell_tickets: ShellTicketStore,
     shell_limit: Arc<Semaphore>,
+    tunnel_tickets: TunnelTicketStore,
+    tunnel_limit: Arc<Semaphore>,
+    guacd_addr: Option<SocketAddr>,
     recordings: Arc<RecordingStore>,
     tls_enabled: bool,
     scheme: &'static str,
@@ -430,6 +441,9 @@ pub async fn serve_admin_with_listener(
         auth,
         shell_tickets: ShellTicketStore::new(),
         shell_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_WS)),
+        tunnel_tickets: TunnelTicketStore::new(),
+        tunnel_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNEL_WS)),
+        guacd_addr: cfg.guacd_addr,
         recordings,
         tls_enabled,
         scheme,
@@ -530,6 +544,11 @@ pub async fn serve_admin_with_listener(
                 return;
             }
 
+            if req.method == "GET" && matches!(req.path.as_str(), "/ws/tunnel" | "/ws/rdp") {
+                handle_tunnel_ws(&app_clone, &req, peer, reader, writer_half).await;
+                return;
+            }
+
             let resp = dispatch_request(&app_clone, &req, peer).await;
             let _ = resp.write_to(&mut writer_half).await;
         });
@@ -544,7 +563,7 @@ fn stats_document() -> Value {
 }
 
 async fn dispatch_request(
-    app: &AdminAppState,
+    app: &Arc<AdminAppState>,
     req: &HttpRequest,
     peer: SocketAddr,
 ) -> HttpResponse {
@@ -887,6 +906,10 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
         }
     }
 
+    if req.method == "DELETE" {
+        return matches!(segs.as_slice(), ["tunnels", _]).then_some("close tunnel");
+    }
+
     if req.method == "PATCH" {
         return matches!(segs.as_slice(), ["workers", _, "config"])
             .then_some("worker configuration");
@@ -896,6 +919,7 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
         return None;
     }
     match segs.as_slice() {
+        ["tunnels"] | ["tunnels", "vnc" | "rdp"] => Some("network tunnel"),
         ["workers", _, "leases"] => Some("task lease grant"),
         ["tokens"] => Some("token create"),
         ["tokens", _, "renew"] => Some("token renew"),
@@ -969,6 +993,13 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         .filter(|s| !s.is_empty())
         .collect();
     match segs.as_slice() {
+        ["tunnels"] if method == "POST" => ("tunnel.request".to_string(), None),
+        ["tunnels", kind @ ("vnc" | "rdp")] if method == "POST" => {
+            (format!("tunnel.{kind}.ticket"), None)
+        }
+        ["tunnels", id] if method == "DELETE" => {
+            ("tunnel.kill".to_string(), Some((*id).to_string()))
+        }
         ["tokens"] if method == "POST" => ("token.create".to_string(), None),
         ["settings"] => ("settings.update".to_string(), None),
         ["enroll"] if method == "POST" => ("token.enroll".to_string(), None),
@@ -1120,6 +1151,8 @@ fn record_admin_audit(
         "timeout_secs",
         "max_parallel",
         "record",
+        "worker",
+        "port",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
@@ -1553,7 +1586,7 @@ async fn handle_task_rerun(
 }
 
 async fn dispatch_authenticated(
-    app: &AdminAppState,
+    app: &Arc<AdminAppState>,
     req: &HttpRequest,
     peer: SocketAddr,
     identity: &AdminIdentity,
@@ -1574,6 +1607,20 @@ async fn dispatch_authenticated(
     }
 
     match (method, path) {
+        ("GET", "/api/tunnels") => {
+            HttpResponse::json(200, &json!({ "tunnels": app.core.fleet.list_tunnels() }))
+        }
+        ("POST", "/api/tunnels") => handle_tunnel_create(app, req, peer, identity, actor).await,
+        ("POST", "/api/tunnels/vnc") => handle_screen_ticket(app, req, peer, identity, false),
+        ("POST", "/api/tunnels/rdp") => handle_screen_ticket(app, req, peer, identity, true),
+        ("DELETE", p) if p.starts_with("/api/tunnels/") => {
+            let id = p.trim_start_matches("/api/tunnels/");
+            if app.core.fleet.close_tunnel(id, "closed by admin") {
+                HttpResponse::json(200, &json!({ "ok": true }))
+            } else {
+                HttpResponse::error_json(404, "no such tunnel")
+            }
+        }
         ("GET", "/api/overview") => HttpResponse::json(200, &app.core.overview()),
         ("GET", "/api/stats") => HttpResponse::json(200, &stats_document()),
         ("GET", "/api/connections") => {
@@ -2841,6 +2888,339 @@ fn query_param(query: Option<&str>, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TunnelBody {
+    worker: String,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    record: bool,
+}
+
+fn parse_tunnel_body(req: &HttpRequest) -> Result<TunnelBody, HttpResponse> {
+    let body: TunnelBody = serde_json::from_slice(&req.body)
+        .map_err(|_| HttpResponse::error_json(400, "invalid JSON body (worker, port)"))?;
+    if validate_worker_id(&body.worker).is_err() || body.port == Some(0) {
+        return Err(HttpResponse::error_json(400, "invalid worker or port"));
+    }
+    Ok(body)
+}
+
+/// The Origin the WebSocket upgrade must present: the caller's, else the panel's own.
+fn ticket_origin(app: &AdminAppState, req: &HttpRequest) -> String {
+    req.header("origin").map_or_else(
+        || format!("{}://{}", app.scheme, req.header("host").unwrap_or("")),
+        |o| o.trim().to_string(),
+    )
+}
+
+fn issue_tunnel_ticket(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    identity: &AdminIdentity,
+    worker_id: String,
+    port: u16,
+    target: TicketTarget,
+) -> Result<String, HttpResponse> {
+    let grant = TunnelGrant {
+        principal: identity.principal.clone(),
+        session_sid: match &identity.kind {
+            AuthKind::Cookie { sid, .. } => Some(sid.clone()),
+            AuthKind::Bearer => None,
+        },
+        peer_ip: peer.ip(),
+        worker_id,
+        port,
+        origin: ticket_origin(app, req),
+        target,
+    };
+    app.tunnel_tickets.issue(grant).map_err(|err| match err {
+        TicketIssueError::CapacityReached => {
+            HttpResponse::error_json(429, "too many outstanding tunnel tickets")
+        }
+        TicketIssueError::RandomFailed(msg) => HttpResponse::error_json(500, &msg),
+    })
+}
+
+/// `POST /api/tunnels`: opens the tunnel now; it closes unless attached within the ticket TTL.
+async fn handle_tunnel_create(
+    app: &Arc<AdminAppState>,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    identity: &AdminIdentity,
+    actor: &AuditActor,
+) -> HttpResponse {
+    let body = match parse_tunnel_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(port) = body.port else {
+        return HttpResponse::error_json(400, "missing port");
+    };
+    if is_desktop_port(port) && identity.principal.level < AdminLevel::Admin {
+        return HttpResponse::error_json(403, "desktop ports require the admin role");
+    }
+    let Some(worker) = app.core.fleet.worker(&body.worker) else {
+        return HttpResponse::error_json(404, "worker is not connected");
+    };
+    let request = TunnelRequest {
+        port,
+        actor: actor.clone(),
+        record: false,
+        ctl_conn: None,
+    };
+    let tunnel = match app.core.fleet.open_tunnel(&worker, request).await {
+        Ok(t) => t,
+        Err((code, msg)) => return HttpResponse::error_json(map_fleet_error(code), &msg),
+    };
+    let tunnel_id = tunnel.id.clone();
+    let target = TicketTarget::Attach(Box::new(tunnel));
+    let ticket = match issue_tunnel_ticket(app, req, peer, identity, body.worker, port, target) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let ttl = app.tunnel_tickets.ttl();
+    let sweeper = Arc::clone(app);
+    tokio::spawn(async move {
+        tokio::time::sleep(ttl + Duration::from_millis(100)).await;
+        sweeper.tunnel_tickets.expire();
+    });
+    HttpResponse::json(
+        200,
+        &json!({
+            "tunnel_id": tunnel_id,
+            "ticket": ticket,
+            "expires_in": ttl.as_secs(),
+            "ws_path": format!("/ws/tunnel?t={ticket}"),
+        }),
+    )
+}
+
+/// `POST /api/tunnels/{vnc,rdp}`: issues a ticket; the tunnel opens on WebSocket upgrade.
+fn handle_screen_ticket(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    identity: &AdminIdentity,
+    rdp: bool,
+) -> HttpResponse {
+    let body = match parse_tunnel_body(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if rdp && app.guacd_addr.is_none() {
+        return HttpResponse::error_json(
+            409,
+            "browser RDP is disabled (start the server with --guacd-addr 127.0.0.1:4822)",
+        );
+    }
+    if rdp && (body.record || body.port.is_some_and(|p| p != RDP_PORT)) {
+        return HttpResponse::error_json(400, "RDP uses port 3389 and has no recording");
+    }
+    if body.record && app.core.fleet.cfg.token_store_path.is_none() {
+        return HttpResponse::error_json(409, "recording needs a server --token-store");
+    }
+    if app.core.fleet.worker(&body.worker).is_none() {
+        return HttpResponse::error_json(404, "worker is not connected");
+    }
+    let port = body.port.unwrap_or(if rdp { RDP_PORT } else { 5900 });
+    let (target, path) = if rdp {
+        (TicketTarget::Rdp, "/ws/rdp")
+    } else {
+        (
+            TicketTarget::Vnc {
+                record: body.record,
+            },
+            "/ws/tunnel",
+        )
+    };
+    match issue_tunnel_ticket(app, req, peer, identity, body.worker, port, target) {
+        Ok(ticket) => HttpResponse::json(
+            200,
+            &json!({
+                "ticket": ticket,
+                "expires_in": app.tunnel_tickets.ttl().as_secs(),
+                "ws_path": format!("{path}?t={ticket}"),
+            }),
+        ),
+        Err(resp) => resp,
+    }
+}
+
+/// Access-log line for a ticketed WebSocket. Never includes the query string (it holds the ticket).
+fn ws_access_line(req: &HttpRequest, peer: SocketAddr, outcome: &str) -> String {
+    format!("[admin] {} {} from {peer}: {outcome}", req.method, req.path)
+}
+
+async fn reject_tunnel_ws<W: AsyncWrite + Unpin>(
+    req: &HttpRequest,
+    peer: SocketAddr,
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+) {
+    eprintln!("{}", ws_access_line(req, peer, &format!("{status} {reason}")));
+    let _ = HttpResponse::error_json(status, reason)
+        .write_to(writer)
+        .await;
+}
+
+/// `GET /ws/tunnel?t=` (VNC / raw tunnel) and `GET /ws/rdp?t=` (guacd).
+async fn handle_tunnel_ws<R, W>(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    peer: SocketAddr,
+    reader: BufReader<R>,
+    mut writer: W,
+) where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let rdp = req.path == "/ws/rdp";
+    let ws_key = match validate_ws_upgrade_headers(req) {
+        Ok(k) => k,
+        Err(msg) => return reject_tunnel_ws(req, peer, &mut writer, 400, msg).await,
+    };
+    let Some(origin) = req.header("origin") else {
+        return reject_tunnel_ws(req, peer, &mut writer, 403, "missing Origin header").await;
+    };
+    let host = req.header("host").unwrap_or("");
+    if !app.auth.check_origin(Some(origin), app.scheme, host) {
+        return reject_tunnel_ws(req, peer, &mut writer, 403, "invalid Origin header").await;
+    }
+    let grant = query_param(req.query.as_deref(), "t")
+        .and_then(|ticket| app.tunnel_tickets.redeem(&ticket, origin));
+    let Some(grant) = grant else {
+        return reject_tunnel_ws(req, peer, &mut writer, 403, "invalid or expired ticket").await;
+    };
+    let TunnelGrant {
+        principal,
+        session_sid,
+        peer_ip,
+        worker_id,
+        port,
+        target,
+        ..
+    } = grant;
+    if peer_ip != peer.ip() || rdp != matches!(target, TicketTarget::Rdp) {
+        return reject_tunnel_ws(req, peer, &mut writer, 403, "ticket does not match").await;
+    }
+    let min_level = if matches!(target, TicketTarget::Attach(_)) && !is_desktop_port(port) {
+        AdminLevel::Operator
+    } else {
+        AdminLevel::Admin
+    };
+    let still_valid = || match &session_sid {
+        Some(sid) => app
+            .auth
+            .session_principal(sid)
+            .is_some_and(|p| p.token_id == principal.token_id && p.level >= min_level),
+        None => app.auth.is_token_id_active(&principal.token_id) && principal.level >= min_level,
+    };
+    if !still_valid() {
+        return reject_tunnel_ws(req, peer, &mut writer, 403, "credential expired or revoked")
+            .await;
+    }
+    let Ok(_permit) = app.tunnel_limit.clone().try_acquire_owned() else {
+        return reject_tunnel_ws(req, peer, &mut writer, 503, "too many tunnel sessions").await;
+    };
+
+    let role = if session_sid.is_some() {
+        "admin_web"
+    } else {
+        "admin_bearer"
+    };
+    let actor = principal_actor(role, &principal, peer);
+    let record = matches!(target, TicketTarget::Vnc { record: true });
+    let mut tunnel = match target {
+        TicketTarget::Attach(tunnel) => *tunnel,
+        TicketTarget::Vnc { .. } | TicketTarget::Rdp => {
+            let Some(worker) = app.core.fleet.worker(&worker_id) else {
+                return reject_tunnel_ws(req, peer, &mut writer, 404, "worker is not connected")
+                    .await;
+            };
+            let request = TunnelRequest {
+                port,
+                actor: actor.clone(),
+                record,
+                ctl_conn: None,
+            };
+            match app.core.fleet.open_tunnel(&worker, request).await {
+                Ok(t) => t,
+                Err((code, msg)) => {
+                    let status = map_fleet_error(code);
+                    return reject_tunnel_ws(req, peer, &mut writer, status, &msg).await;
+                }
+            }
+        }
+    };
+    let recorder = if record {
+        let started = app
+            .core
+            .fleet
+            .cfg
+            .token_store_path
+            .as_deref()
+            .map(default_recordings_dir_for)
+            .map(|dir| TunnelRecorder::start(&dir, &tunnel.id));
+        match started {
+            Some(Ok(rec)) => Some(rec),
+            _ => {
+                return reject_tunnel_ws(req, peer, &mut writer, 503, "recording unavailable")
+                    .await;
+            }
+        }
+    } else {
+        None
+    };
+
+    // Echo the subprotocol noVNC / guacamole-common-js ask for; browsers require it.
+    let wanted = if rdp { "guacamole" } else { "binary" };
+    let protocol = if req
+        .headers_all("sec-websocket-protocol")
+        .iter()
+        .any(|v| v.split(',').any(|p| p.trim() == wanted))
+    {
+        format!("Sec-WebSocket-Protocol: {wanted}\r\n")
+    } else {
+        String::new()
+    };
+    let accept = compute_websocket_accept(&ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{protocol}\r\n"
+    );
+    if writer.write_all(handshake.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+        return;
+    }
+    eprintln!("{}", ws_access_line(req, peer, "101"));
+
+    let io = tokio::io::join(reader, writer);
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_WS_FRAME_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+    let mut ws = WebSocketStream::from_raw_socket(io, WsRole::Server, Some(ws_cfg)).await;
+
+    let tunnel_id = tunnel.id.clone();
+    app.core.audit.ok(
+        "tunnel.attach",
+        actor,
+        Some(worker_id),
+        json!({ "tunnel_id": tunnel_id, "port": port, "rdp": rdp, "recording": record }),
+    );
+    let reason = match app.guacd_addr {
+        Some(guacd) if rdp => run_rdp_session(&mut ws, tunnel, guacd, still_valid).await,
+        _ => {
+            let reason = relay_binary_ws(&mut ws, &mut tunnel, recorder, still_valid).await;
+            tunnel.close(&reason);
+            reason
+        }
+    };
+    eprintln!("{}", ws_access_line(req, peer, &format!("closed: {reason}")));
+    let _ = ws.close(None).await;
 }
 
 fn handle_shell_ticket(
@@ -5323,5 +5703,20 @@ mod audit_helper_tests {
             .unwrap();
         let op_txt = String::from_utf8(op_buf).unwrap();
         assert!(op_txt.contains("cargo build"), "{op_txt}");
+    }
+
+    #[test]
+    fn websocket_access_line_strips_the_ticket() {
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            raw_target: "/ws/tunnel?t=SECRET".to_string(),
+            path: "/ws/tunnel".to_string(),
+            query: Some("t=SECRET".to_string()),
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let line = ws_access_line(&req, "127.0.0.1:1".parse().unwrap(), "101");
+        assert!(line.contains("/ws/tunnel") && !line.contains("SECRET"), "{line}");
     }
 }

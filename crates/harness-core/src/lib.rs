@@ -1,4 +1,5 @@
 pub mod fleet;
+pub mod kvkk;
 pub mod lease;
 pub mod permission;
 pub mod policy;

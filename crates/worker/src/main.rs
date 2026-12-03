@@ -32,6 +32,7 @@ fn run_action(action: WorkerSubcommand) -> anyhow::Result<()> {
     match action {
         WorkerSubcommand::PolicyKeygen(args) => worker::policy_cli::keygen(args),
         WorkerSubcommand::PolicySign(args) => worker::policy_cli::sign(args),
+        WorkerSubcommand::AccessLog(args) => worker::cli::print_access_log(args),
         WorkerSubcommand::Install(args) => {
             let report = worker::install::install(args)?;
             println!("mini_harness worker install ({})", report.profile);

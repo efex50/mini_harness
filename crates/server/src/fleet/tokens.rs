@@ -163,7 +163,7 @@ pub const MAX_ENROLL_TTL_SECS: u64 = 86_400;
 /// tools have their own actions (`edit`, `subagent`) and `shell` always requires `exec`
 /// (see `scope_check_action`), so a `tool`-scoped token can no longer write files or spawn
 /// subagents (G6).
-pub const SCOPE_ACTIONS: [&str; 9] = [
+pub const SCOPE_ACTIONS: [&str; 10] = [
     "list",
     "exec",
     "tool",
@@ -173,6 +173,7 @@ pub const SCOPE_ACTIONS: [&str; 9] = [
     "cancel",
     "files",
     "files.write",
+    "tunnel",
 ];
 
 /// Harness tool names considered read-only for the ctl `tool` action.

@@ -389,11 +389,15 @@ impl WorkerRuntime {
             | "fleet/cancel"
             | "fleet/exec_cancel"
             | "shell/close"
+            | "tunnel/close"
             | "worker/action"
             | "worker/policy_update"
             | "worker/lease_grant"
             | "worker/lease_revoke"
             | "worker/task_ended" => Ok(()),
+            "tunnel/open" => Err(denied(
+                "port forwarding is not available while --policy-file is active",
+            )),
             "worker/configure" => self.gate_configure(&policy, &req.params),
             method @ ("files/list" | "files/stat" | "files/read" | "files/write") => {
                 let (access, capability) = if method == "files/write" {

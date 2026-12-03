@@ -9,5 +9,6 @@ pub mod runbooks;
 pub mod server;
 pub mod task_history;
 pub mod tokens;
+pub mod tunnels;
 
 pub use server::AdminCore;
