@@ -95,6 +95,19 @@ pub struct WorkerArgs {
     #[arg(long = "managed-config-file", value_name = "PATH")]
     pub managed_config_file: Option<PathBuf>,
 
+    /// Local policy file (TOML/JSON). When set, free exec, shell and file access are denied
+    /// unless the policy allows them.
+    #[arg(long = "policy-file", value_name = "PATH", env = "MINI_HARNESS_WORKER_POLICY")]
+    pub policy_file: Option<PathBuf>,
+
+    /// Directory of trusted `<key_id>.pub` keys for signed remote policy updates
+    #[arg(long = "policy-keys-dir", value_name = "DIR", requires = "policy_file")]
+    pub policy_keys_dir: Option<PathBuf>,
+
+    /// Local hash-chained audit log (default: worker-audit.jsonl next to the identity file)
+    #[arg(long = "audit-log-file", value_name = "PATH")]
+    pub audit_log_file: Option<PathBuf>,
+
     /// Path to persisted Ed25519 worker identity file
     #[arg(
         long = "identity-file",
@@ -257,6 +270,39 @@ pub struct UninstallArgs {
     pub state_dir: PathBuf,
 }
 
+/// Create an offline policy signing key.
+#[derive(Args, Debug, Clone)]
+pub struct PolicyKeygenArgs {
+    #[arg(long = "key-id")]
+    pub key_id: String,
+
+    #[arg(long = "out-dir", default_value = ".")]
+    pub out_dir: PathBuf,
+}
+
+/// Sign a policy file for `worker/policy_update`.
+#[derive(Args, Debug, Clone)]
+pub struct PolicySignArgs {
+    /// Private key file from `policy-keygen`
+    #[arg(long)]
+    pub key: PathBuf,
+
+    /// Defaults to the key file name without extension
+    #[arg(long = "key-id")]
+    pub key_id: Option<String>,
+
+    /// Target worker id
+    #[arg(long = "worker-id")]
+    pub worker_id: String,
+
+    /// Policy file; its `serial` must be higher than the worker's current one
+    #[arg(long)]
+    pub policy: PathBuf,
+
+    #[arg(long = "ttl-secs", default_value_t = 3600)]
+    pub ttl_secs: u64,
+}
+
 /// `worker install` / `worker uninstall` subcommands (both the standalone worker binaries and
 /// the `mini_harness worker ...` facade accept these).
 #[derive(Subcommand, Debug, Clone)]
@@ -265,6 +311,10 @@ pub enum WorkerSubcommand {
     Install(InstallArgs),
     /// Stop and remove the worker service, binary and state files
     Uninstall(UninstallArgs),
+    /// Create an Ed25519 policy signing key (run offline)
+    PolicyKeygen(PolicyKeygenArgs),
+    /// Sign a worker policy into an update envelope (run offline)
+    PolicySign(PolicySignArgs),
 }
 
 impl WorkerArgs {
@@ -343,6 +393,9 @@ impl WorkerArgs {
             max_shells: self.max_shells,
             shell_idle_secs: self.shell_idle_secs,
             shell_max_secs: self.shell_max_secs,
+            policy_file: self.policy_file,
+            policy_keys_dir: self.policy_keys_dir,
+            audit_log_file: self.audit_log_file,
         })
     }
 }

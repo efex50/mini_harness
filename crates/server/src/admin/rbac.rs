@@ -66,6 +66,9 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         }
         ("POST", ["approvals", _]) => AdminLevel::Operator,
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
+        ("POST", ["workers", _, "leases"]) | ("DELETE", ["workers", _, "leases", _]) => {
+            AdminLevel::Admin
+        }
         ("POST", ["enroll"]) => AdminLevel::Admin,
         ("POST", ["workers", _, "approve" | "reject"]) => AdminLevel::Admin,
         (

@@ -1633,6 +1633,8 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
 #[cfg(feature = "worker")]
 fn run_worker_action(action: WorkerSubcommand) -> anyhow::Result<()> {
     match action {
+        WorkerSubcommand::PolicyKeygen(args) => mini_harness::worker_policy_cli::keygen(args),
+        WorkerSubcommand::PolicySign(args) => mini_harness::worker_policy_cli::sign(args),
         WorkerSubcommand::Install(args) => {
             let report = mini_harness::worker_install::install(args)?;
             println!("mini_harness worker install ({})", report.profile);

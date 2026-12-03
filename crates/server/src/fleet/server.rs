@@ -70,6 +70,8 @@ pub struct FleetState {
     pub history: Arc<TaskHistory>,
     /// Persistent parameterized runbooks (F14).
     pub runbooks: Arc<RunbookStore>,
+    /// Signs task leases (G15); persisted next to the token store.
+    pub(super) lease_key: super::leases::LeaseKey,
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     approvals: std::sync::Mutex<HashMap<String, ApprovalEntry>>,
@@ -261,6 +263,7 @@ impl FleetState {
             Some(p) => RunbookStore::open(default_runbooks_path_for(p))?,
             None => RunbookStore::memory(),
         });
+        let lease_key = super::leases::LeaseKey::open(cfg.token_store_path.as_deref())?;
         let aborted = history.aborted_on_open();
         if aborted > 0 {
             audit.ok(
@@ -286,6 +289,7 @@ impl FleetState {
             inventory,
             history,
             runbooks,
+            lease_key,
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
             approvals: std::sync::Mutex::new(HashMap::new()),
@@ -1063,6 +1067,15 @@ impl AdminCore {
                 Err((status, msg))
             }
         }
+    }
+
+    pub(super) fn live_worker(&self, id: &str) -> Option<Arc<WorkerHandle>> {
+        self.fleet
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(id)
+            .cloned()
     }
 
     /// Sends worker/configure to a live managed worker (U3) and applies the returned tags to

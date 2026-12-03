@@ -108,6 +108,12 @@ pub struct WorkerConfig {
     pub max_shells: usize,
     pub shell_idle_secs: u64,
     pub shell_max_secs: u64,
+    /// Local policy (G14); when set, everything it does not allow is denied.
+    pub policy_file: Option<PathBuf>,
+    /// Trusted `<key_id>.pub` files for signed policy updates.
+    pub policy_keys_dir: Option<PathBuf>,
+    /// Hash-chained local audit log (default: next to the identity file).
+    pub audit_log_file: Option<PathBuf>,
 }
 
 
@@ -510,6 +516,10 @@ macro_rules! wlog {
     }};
 }
 
+// Declared after `wlog!` so the child module can use the macro.
+mod policy_gate;
+use policy_gate::{LeaseState, PolicyHost};
+
 #[derive(Clone)]
 struct ActiveTaskEntry {
     cancel_tx: watch::Sender<bool>,
@@ -555,6 +565,10 @@ struct WorkerRuntime {
     active_uploads: Arc<Mutex<HashMap<String, UploadSlot>>>,
     /// `Some(code)` once a remote `shutdown`/`restart` asks the daemon to exit with `code`.
     exit_tx: watch::Sender<Option<i32>>,
+    /// Local policy shared across reconnects (G14).
+    host: Option<Arc<PolicyHost>>,
+    /// In-memory task leases: dropped with this connection (G15).
+    leases: std::sync::Mutex<LeaseState>,
 }
 
 struct ActiveUpload {
@@ -666,7 +680,8 @@ impl ShellControl {
 impl WorkerRuntime {
     #[cfg_attr(not(test), allow(dead_code))]
     fn new(cfg: WorkerConfig, guard: WorkspaceGuard, rpc: RpcClient) -> Arc<Self> {
-        Self::with_log(cfg, guard, rpc, WorkerLog::new())
+        let host = PolicyHost::load(&cfg).expect("test policy must load");
+        Self::with_log(cfg, guard, rpc, WorkerLog::new(), host)
     }
 
     fn with_log(
@@ -674,6 +689,7 @@ impl WorkerRuntime {
         guard: WorkspaceGuard,
         rpc: RpcClient,
         log: WorkerLog,
+        host: Option<Arc<PolicyHost>>,
     ) -> Arc<Self> {
         #[cfg(feature = "acp")]
         let (noop_tx, mut noop_rx) = mpsc::unbounded_channel();
@@ -708,7 +724,8 @@ impl WorkerRuntime {
         );
 
         let max_inflight = cfg.max_inflight;
-        Arc::new(Self {
+        let sweep = host.is_some();
+        let runtime = Arc::new(Self {
             cfg,
             guard,
             #[cfg(feature = "acp")]
@@ -731,7 +748,20 @@ impl WorkerRuntime {
             tasks_finished: Arc::new(Notify::new()),
             active_uploads: Arc::new(Mutex::new(HashMap::new())),
             exit_tx: watch::channel(None).0,
-        })
+            host,
+            leases: std::sync::Mutex::new(LeaseState::default()),
+        });
+        if sweep {
+            let weak = Arc::downgrade(&runtime);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let Some(rt) = weak.upgrade() else { break };
+                    rt.sweep_leases().await;
+                }
+            });
+        }
+        runtime
     }
 
     fn settings_snapshot(&self) -> ManagedWorkerSettings {
@@ -888,7 +918,12 @@ impl WorkerRuntime {
         h
     }
 
-    async fn handle_request(self: Arc<Self>, req: IncomingRequest) {
+    async fn handle_request(self: Arc<Self>, mut req: IncomingRequest) {
+        if let Err((code, msg)) = self.policy_gate(&mut req).await {
+            wlog!(self, warn: "{} refused: {msg}", req.method);
+            let _ = req.responder.err(code, msg).await;
+            return;
+        }
         match req.method.as_str() {
             "ping" => {
                 *self.last_ping.lock().await = Instant::now();
@@ -902,6 +937,21 @@ impl WorkerRuntime {
             }
             "worker/control" => {
                 self.handle_control(req).await;
+            }
+            "worker/action" => {
+                self.handle_action(req).await;
+            }
+            "worker/policy_update" => {
+                self.handle_policy_update(req).await;
+            }
+            "worker/lease_grant" => {
+                self.handle_lease_grant(req).await;
+            }
+            "worker/lease_revoke" => {
+                self.handle_lease_revoke(req).await;
+            }
+            "worker/task_ended" => {
+                self.handle_task_ended(req).await;
             }
             "worker/configure" => {
                 self.handle_configure(req).await;
@@ -1353,10 +1403,12 @@ impl WorkerRuntime {
             }
         };
         let guard = self.guard.clone();
+        let dir = params.path.clone();
         let res =
             tokio::task::spawn_blocking(move || files_list_blocking(&guard, &params.path)).await;
         match res {
-            Ok(Ok(val)) => {
+            Ok(Ok(mut val)) => {
+                self.filter_listing(&dir, &mut val);
                 let _ = req.responder.ok(val).await;
             }
             Ok(Err((code, msg))) => {
@@ -2503,11 +2555,13 @@ async fn request_remote_exec_approval_with_timeout(
             let _ = entry.cancel_tx.send(true);
             wlog!(self, "task cancel id={}", params.task_id);
         }
+        self.end_task_leases(&params.task_id).await;
         let _ = req.responder.ok(json!({})).await;
     }
 
     async fn cancel_all_and_drain(&self, grace: Duration) {
         self.draining.store(true, Ordering::SeqCst);
+        self.drop_all_leases("disconnect_or_drain").await;
         let mut senders: Vec<watch::Sender<bool>> = {
             let guard = self.active_tasks.lock().await;
             guard.values().map(|e| e.cancel_tx.clone()).collect()
@@ -3084,6 +3138,7 @@ async fn run_fleet_task(
         .await;
 
     rt.active_tasks.lock().await.remove(&task_id);
+    rt.end_task_leases(&task_id).await;
     rt.tasks_finished.notify_waiters();
 }
 
@@ -3932,6 +3987,15 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
     let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace)?;
     let nonce = random_hex(16);
     let log = WorkerLog::new();
+    let policy_host = PolicyHost::load(&cfg)?;
+    if let Some(host) = &policy_host {
+        wlog!(
+            log,
+            "local policy active serial={} audit={}",
+            host.policy().serial,
+            host.audit.path().display()
+        );
+    }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
@@ -3973,6 +4037,7 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
             &mut pending_activation_token,
             &mut pending_rotate,
             &mut pending_reactivate,
+            policy_host.clone(),
         )
         .await
         {
@@ -4074,6 +4139,7 @@ async fn run_worker_connection(
     pending_activation_token: &mut Option<String>,
     pending_rotate: &mut bool,
     pending_reactivate: &mut bool,
+    policy_host: Option<Arc<PolicyHost>>,
 ) -> anyhow::Result<ConnectionExit> {
     let transport = tokio::select! {
         res = crate::tls::connect_stream(&cfg.server, cfg.tls.as_ref()) => {
@@ -4393,7 +4459,13 @@ async fn run_worker_connection(
         RpcClient::spawn_with_limit(buf_reader, writer, 4 * 1024 * 1024);
     let mut runtime_cfg = cfg.clone();
     runtime_cfg.id = connected_id;
-    let runtime = WorkerRuntime::with_log(runtime_cfg, guard.clone(), rpc.clone(), log.clone());
+    let runtime = WorkerRuntime::with_log(
+        runtime_cfg,
+        guard.clone(),
+        rpc.clone(),
+        log.clone(),
+        policy_host,
+    );
     let mut exit_rx = runtime.exit_tx.subscribe();
 
     let disconnect_reason = loop {
@@ -4492,6 +4564,9 @@ mod tests {
             max_shells: 2,
             shell_idle_secs: 900,
             shell_max_secs: 0,
+            policy_file: None,
+            policy_keys_dir: None,
+            audit_log_file: None,
         }
     }
 
@@ -6449,6 +6524,290 @@ mod tests {
         .await;
         assert!(!approved, "approval must default to deny on timeout");
         let _ = tokio::time::timeout(Duration::from_secs(2), holder).await;
+        task.abort();
+    }
+
+    fn private_write(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        set_private_mode(path).unwrap();
+    }
+
+    /// Workspace + out-of-workspace policy state; permissive U3 flags so only the policy gates.
+    fn policy_config(
+        policy: &str,
+    ) -> (tempfile::TempDir, tempfile::TempDir, WorkerConfig, PathBuf) {
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = work.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("pub")).unwrap();
+        std::fs::write(root.join("pub/a.txt"), "hello").unwrap();
+        std::fs::write(root.join("pub/secret.txt"), "s3cret").unwrap();
+        std::fs::write(root.join("other.txt"), "other").unwrap();
+        let policy_path = state.path().join("policy.toml");
+        private_write(
+            &policy_path,
+            &policy.replace("ROOT", root.to_str().unwrap()),
+        );
+        let mut cfg = test_worker_config(root.clone(), PermissionMode::AutoAll);
+        cfg.allow_remote_upload = true;
+        cfg.allow_remote_shell = true;
+        cfg.policy_file = Some(policy_path);
+        cfg.audit_log_file = Some(state.path().join("audit.jsonl"));
+        cfg.identity_file = Some(state.path().join("identity.json"));
+        (work, state, cfg, root)
+    }
+
+    const BASE_POLICY: &str = r#"
+serial = 1
+max_lease_ttl_secs = 60
+[paths]
+read = ["ROOT/pub", "ROOT/pub/**"]
+write = ["ROOT/pub/**"]
+deny = ["**/secret.txt"]
+[actions.greet]
+capability = "demo.greet"
+argv = ["/usr/bin/printf", "%s", "{who}"]
+params.who = { type = "string" }
+[actions.guarded]
+capability = "demo.guarded"
+argv = ["/usr/bin/true"]
+"#;
+
+    fn test_lease(id: &str, task: &str, capability: &str) -> Value {
+        let now = now_ms() / 1000;
+        json!({
+            "lease_id": id, "task_id": task, "principal": "user:alice",
+            "worker_id": "test-worker", "capability": capability,
+            "issued_at": now, "expires_at": now + 600,
+        })
+    }
+
+    async fn rpc_err(peer: &RpcClient, method: &str, params: Value) -> String {
+        match peer.request(method, params).await {
+            Ok(v) => panic!("{method} unexpectedly succeeded: {v}"),
+            Err(err) => format!("{err:#}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_denies_free_access_and_gates_paths_with_leases() {
+        let (_work, state, cfg, _root) = policy_config(BASE_POLICY);
+        let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+
+        // Free exec / shell stay closed even with permission auto-all, and no lease helps.
+        let exec = json!({ "exec_id": "e1", "command": "id" });
+        assert!(rpc_err(&peer, "fleet/exec_stream", exec).await.contains("allow_free_exec"));
+        let shell = json!({ "shell_id": "s1", "cols": 80, "rows": 24 });
+        assert!(rpc_err(&peer, "shell/open", shell).await.contains("allow_free_shell"));
+        let err = rpc_err(&peer, "worker/lease_grant", test_lease("x", "t", "shell")).await;
+        assert!(err.contains("exceeds"), "{err}");
+        let tool = json!({ "name": "shell", "arguments": { "command": "id" } });
+        assert!(rpc_err(&peer, "harness/tool_call", tool).await.contains("allow_free_exec"));
+        let search = json!({ "name": "search", "arguments": { "query": "s3cret" } });
+        rpc_err(&peer, "harness/tool_call", search).await;
+        rpc_err(&peer, "sessions/list", json!({})).await;
+
+        // U3 cannot lift the ceiling.
+        let mut managed = test_worker_config(_work.path().to_path_buf(), PermissionMode::AutoRead);
+        managed.policy_file = Some(state.path().join("policy.toml"));
+        managed.audit_log_file = Some(state.path().join("audit2.jsonl"));
+        managed.managed = true;
+        managed.max_permission = PermissionMode::AutoAll;
+        managed.managed_config_file = Some(state.path().join("managed.json"));
+        let (mpeer, mtask, _mrt) = spawn_test_runtime_rt(managed).await;
+        for change in [
+            json!({ "permission": "auto-all" }),
+            json!({ "allow_remote_shell": true }),
+        ] {
+            let err = rpc_err(&mpeer, "worker/configure", change).await;
+            assert!(err.contains("ceiling"), "{err}");
+        }
+        mtask.abort();
+
+        // Path allowed by policy, but still needs a lease.
+        let read = json!({ "path": "pub/a.txt", "offset": 0, "len": 100 });
+        assert!(rpc_err(&peer, "files/read", read.clone()).await.contains("no active lease"));
+        peer.request("worker/lease_grant", test_lease("r1", "t1", "files.read"))
+            .await
+            .unwrap();
+        assert_eq!(peer.request("files/read", read.clone()).await.unwrap()["size"], 5);
+        // Intersection: a lease never widens [paths]; deny wins.
+        for path in ["other.txt", "pub/secret.txt", "pub/../other.txt"] {
+            let err =
+                rpc_err(&peer, "files/read", json!({ "path": path, "offset": 0, "len": 10 })).await;
+            assert!(err.contains("not allowed"), "{path}: {err}");
+        }
+        let listing = peer.request("files/list", json!({ "path": "pub" })).await.unwrap();
+        assert!(listing.to_string().contains("a.txt"));
+        assert!(!listing.to_string().contains("secret"));
+        // A wrong owner cannot use it.
+        let mut stolen = read.clone();
+        stolen["lease"] = json!({ "task_id": "t1", "principal": "user:eve", "lease_id": "r1" });
+        rpc_err(&peer, "files/read", stolen).await;
+
+        let ended = peer
+            .request("worker/task_ended", json!({ "task_id": "t1" }))
+            .await
+            .unwrap();
+        assert_eq!(ended["revoked"], 1);
+        assert!(rpc_err(&peer, "files/read", read).await.contains("no active lease"));
+
+        let (entries, _) =
+            harness_core::lease::verify_chain(&state.path().join("audit.jsonl")).unwrap();
+        assert!(entries > 5);
+        let log = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
+        for event in ["policy_applied", "lease_granted", "lease_used", "lease_denied", "lease_revoked"] {
+            assert!(log.contains(event), "missing {event}");
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn named_actions_leases_revocation_and_disconnect() {
+        let policy = BASE_POLICY.replace(
+            "serial = 1",
+            "serial = 1\nallow_free_exec = true\nrequire_lease = [\"shell\", \"action:guarded\"]",
+        );
+        let (_work, _state, cfg, _root) = policy_config(&policy);
+        let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+
+        let out = peer
+            .request("worker/action", json!({ "action": "greet", "params": { "who": "bob" } }))
+            .await
+            .unwrap();
+        assert_eq!(out["stdout"], "bob");
+        let bad = json!({ "action": "greet", "params": { "who": "--help" } });
+        assert!(rpc_err(&peer, "worker/action", bad).await.contains("leading"));
+        rpc_err(&peer, "worker/action", json!({ "action": "rm" })).await;
+
+        let guarded = json!({ "action": "guarded" });
+        assert!(rpc_err(&peer, "worker/action", guarded.clone()).await.contains("lease reference"));
+        let mut lease = test_lease("a1", "t1", "action:guarded");
+        lease["max_uses"] = json!(1);
+        peer.request("worker/lease_grant", lease).await.unwrap();
+        let mut with_ref = guarded.clone();
+        with_ref["lease"] = json!({ "task_id": "t1", "principal": "user:alice", "lease_id": "a1" });
+        assert_eq!(peer.request("worker/action", with_ref.clone()).await.unwrap()["exit_code"], 0);
+        rpc_err(&peer, "worker/action", with_ref).await; // max_uses exhausted
+
+        // A running exec is cancelled when its lease is revoked.
+        peer.request("worker/lease_grant", test_lease("s1", "t2", "shell"))
+            .await
+            .unwrap();
+        let running = {
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                peer.request(
+                    "fleet/exec_stream",
+                    json!({ "exec_id": "long", "command": "sleep 20" }),
+                )
+                .await
+            })
+        };
+        for _ in 0..100 {
+            if rt.active_execs.lock().await.contains_key("long") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let revoked = peer
+            .request("worker/lease_revoke", json!({ "lease_id": "s1" }))
+            .await
+            .unwrap();
+        assert_eq!(revoked["revoked"], true);
+        let done = tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("exec must stop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(done["status"], "cancelled");
+
+        // Reusing an id that already finished is still tied to the newer lease.
+        peer.request("worker/lease_grant", test_lease("s3", "t4", "shell"))
+            .await
+            .unwrap();
+        peer.request("fleet/exec_stream", json!({ "exec_id": "re", "command": "true" }))
+            .await
+            .unwrap();
+        peer.request("worker/lease_grant", test_lease("s4", "t5", "shell"))
+            .await
+            .unwrap();
+        peer.request("worker/lease_revoke", json!({ "lease_id": "s3" }))
+            .await
+            .unwrap();
+        peer.request("fleet/exec_stream", json!({ "exec_id": "re", "command": "true" }))
+            .await
+            .unwrap();
+        let held = rt.lease_state_has_exec_lease("re", "s4");
+        assert!(held, "the newer lease must be tracked");
+        peer.request("worker/lease_revoke", json!({ "lease_id": "s4" }))
+            .await
+            .unwrap();
+
+        // Disconnect drops every lease.
+        peer.request("worker/lease_grant", test_lease("s2", "t3", "shell"))
+            .await
+            .unwrap();
+        rt.cancel_all_and_drain(Duration::from_secs(1)).await;
+        let err = rpc_err(
+            &peer,
+            "fleet/exec_stream",
+            json!({ "exec_id": "e2", "command": "true" }),
+        )
+        .await;
+        assert!(err.contains("no active lease"), "{err}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn signed_policy_updates_only() {
+        let (_work, state, mut cfg, _root) = policy_config(BASE_POLICY);
+        let keys = state.path().join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        private_write(&keys.join("ops.pub"), &b64_encode(&public));
+        cfg.policy_keys_dir = Some(keys);
+        let policy_path = cfg.policy_file.clone().unwrap();
+        let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+        peer.request("worker/lease_grant", test_lease("r1", "t1", "files.read"))
+            .await
+            .unwrap();
+
+        let new_policy = "serial = 2\n";
+        rpc_err(&peer, "worker/policy_update", json!({ "payload": b64_encode(new_policy.as_bytes()) }))
+            .await;
+        let envelope = harness_core::policy::sign_policy_envelope(
+            &pkcs8,
+            "ops",
+            "test-worker",
+            new_policy,
+            now_ms() / 1000,
+            600,
+        )
+        .unwrap();
+        let envelope = serde_json::to_value(envelope).unwrap();
+        let applied = peer.request("worker/policy_update", envelope.clone()).await.unwrap();
+        assert_eq!(applied["serial"], 2);
+        assert_eq!(std::fs::read_to_string(&policy_path).unwrap(), new_policy);
+        let err = rpc_err(&peer, "worker/policy_update", envelope).await;
+        assert!(err.contains("replay"), "{err}");
+        // The new policy is in force and old leases are gone.
+        rpc_err(&peer, "files/read", json!({ "path": "pub/a.txt", "offset": 0, "len": 5 })).await;
+        rpc_err(&peer, "worker/action", json!({ "action": "greet", "params": { "who": "x" } }))
+            .await;
+        let log = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
+        assert!(log.contains("policy_rejected"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn without_policy_actions_and_leases_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+        let (peer, task) = spawn_test_runtime(cfg).await;
+        rpc_err(&peer, "worker/action", json!({ "action": "x" })).await;
+        rpc_err(&peer, "worker/lease_grant", test_lease("l", "t", "shell")).await;
+        rpc_err(&peer, "worker/policy_update", json!({})).await;
         task.abort();
     }
 }

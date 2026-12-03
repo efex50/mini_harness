@@ -6714,3 +6714,98 @@ async fn g13_activation_with_pending_approval_saves_identity_without_reconsuming
     assert!(w_retry2.ok, "{w_retry2:?}");
     assert_eq!(w_retry2.worker_id.as_deref(), Some(assigned_id.as_str()));
 }
+
+#[tokio::test]
+async fn task_lease_grant_and_revoke_are_signed_admin_only_and_audited() {
+    let h = spawn_harness().await;
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let hdrs = [
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let body = json!({ "task_id": "t1", "capability": "shell", "ttl_secs": 60 }).to_string();
+    let post = |path: &'static str, body: String| {
+        let addr = h.admin_addr;
+        async move { send_http(addr, "POST", path, &hdrs, Some(&body)).await }
+    };
+
+    let offline = post("/api/workers/nope/leases", body.clone()).await;
+    assert_eq!(offline.status, 404, "{}", offline.body);
+    let anon = send_http(h.admin_addr, "POST", "/api/workers/lw/leases", &[], Some(&body)).await;
+    assert_eq!(anon.status, 401);
+
+    let created = post(
+        "/api/tokens",
+        json!({ "name": "lw", "role": "worker", "ttl_secs": 600 }).to_string(),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let secret = created.json()["secret"].as_str().unwrap().to_string();
+    let (welcome, mut reader, mut writer) = connect_worker(h.fleet_addr, "lw", &secret).await;
+    assert!(welcome.ok, "{welcome:?}");
+    // Minimal fake worker: record lease RPCs and acknowledge everything.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let worker = tokio::spawn(async move {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(id) = msg.get("id") else { continue };
+            if msg["method"].as_str().is_some_and(|m| m.starts_with("worker/")) {
+                let _ = tx.send(msg.clone());
+            }
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "revoked": true } });
+            if writer.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+    for _ in 0..50 {
+        let list = send_http(h.admin_addr, "GET", "/api/workers", &hdrs, None).await;
+        if list.body.contains("\"lw\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let bad = post(
+        "/api/workers/lw/leases",
+        json!({ "task_id": "t1", "capability": "root" }).to_string(),
+    )
+    .await;
+    assert_eq!(bad.status, 400, "{}", bad.body);
+    let spoofed = post(
+        "/api/workers/lw/leases",
+        json!({ "task_id": "t1", "capability": "shell", "principal": "x" }).to_string(),
+    )
+    .await;
+    assert_eq!(spoofed.status, 400, "{}", spoofed.body);
+
+    let granted = post("/api/workers/lw/leases", body.clone()).await;
+    assert_eq!(granted.status, 201, "{}", granted.body);
+    let lease_id = granted.json()["lease_id"].as_str().unwrap().to_string();
+    let sent = rx.recv().await.unwrap();
+    assert_eq!(sent["method"], "worker/lease_grant");
+    let lease: harness_core::lease::TaskLease =
+        serde_json::from_value(sent["params"].clone()).unwrap();
+    assert!(lease.verify(granted.json()["lease_pubkey"].as_str().unwrap()));
+    assert!(lease.principal.starts_with("admin:"));
+    assert_eq!(lease.worker_id, "lw");
+
+    let path = format!("/api/workers/lw/leases/{lease_id}");
+    let revoked = send_http(h.admin_addr, "DELETE", &path, &hdrs, None).await;
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    let sent = rx.recv().await.unwrap();
+    assert_eq!(sent["method"], "worker/lease_revoke");
+    assert_eq!(sent["params"]["lease_id"], lease_id.as_str());
+
+    let audit = send_http(h.admin_addr, "GET", "/api/audit?limit=100", &hdrs, None).await;
+    assert!(audit.body.contains("worker.lease.grant"), "{}", audit.body);
+    assert!(audit.body.contains("worker.lease.revoke"), "{}", audit.body);
+    worker.abort();
+}

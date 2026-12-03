@@ -23,7 +23,7 @@ pub mod fleet {
 }
 
 #[cfg(feature = "worker")]
-pub use worker::{cli as worker_cli, install as worker_install};
+pub use worker::{cli as worker_cli, install as worker_install, policy_cli as worker_policy_cli};
 
 pub mod tls {
     pub use harness_core::tls::*;

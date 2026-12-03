@@ -896,6 +896,7 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
         return None;
     }
     match segs.as_slice() {
+        ["workers", _, "leases"] => Some("task lease grant"),
         ["tokens"] => Some("token create"),
         ["tokens", _, "renew"] => Some("token renew"),
         ["enroll"] => Some("worker enrollment"),
@@ -1022,6 +1023,12 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
             id,
             op @ ("control" | "prompt" | "exec" | "cancel" | "approve" | "reject"),
         ] => (format!("worker.{op}"), Some((*id).to_string())),
+        ["workers", id, "leases"] if method == "POST" => {
+            ("worker.lease.grant".to_string(), Some((*id).to_string()))
+        }
+        ["workers", id, "leases", _] if method == "DELETE" => {
+            ("worker.lease.revoke".to_string(), Some((*id).to_string()))
+        }
         ["workers", id, "config"] if method == "PATCH" => {
             ("worker.configure".to_string(), Some((*id).to_string()))
         }
@@ -1188,6 +1195,18 @@ fn record_admin_audit(
             }
         }
     }
+    if action == "worker.lease.grant" {
+        for key in ["task_id", "capability"] {
+            if let Some(v) = body.get(key).and_then(Value::as_str) {
+                detail.insert(key.to_string(), Value::String(truncate_detail(v)));
+            }
+        }
+    }
+    if action == "worker.lease.revoke"
+        && let Some(id) = req.path.rsplit('/').next()
+    {
+        detail.insert("lease_id".to_string(), Value::String(truncate_detail(id)));
+    }
     if action == "token.renew" {
         for key in ["ttl_secs", "rotate"] {
             if let Some(v) = body.get(key) {
@@ -1208,6 +1227,10 @@ fn record_admin_audit(
             "rejected",
             "killed",
             "lowered",
+            "lease_id",
+            "expires_at",
+            "revoked",
+            "audit_head",
         ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());
@@ -1576,6 +1599,47 @@ async fn dispatch_authenticated(
         ),
         ("GET", "/api/workers/install-command") => {
             handle_install_command(app, req, actor)
+        }
+        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/leases") => {
+            let Some(id) = strip_segment(p, "/api/workers/", "/leases") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            if identity.principal.level < AdminLevel::Admin {
+                return HttpResponse::error_json(403, "insufficient role: leases require admin");
+            }
+            let body: crate::fleet::LeaseGrantRequest = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(err) => {
+                    return HttpResponse::error_json(400, &format!("invalid lease request: {err}"));
+                }
+            };
+            // The lease owner is always the authenticated admin, never client supplied.
+            let principal = format!("admin:{}", identity.principal.token_id);
+            match app.core.grant_lease(id, principal, body).await {
+                Ok(lease) => HttpResponse::json(201, &lease),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/workers/") && p.contains("/leases/") => {
+            let Some((id, lease_id)) = p
+                .strip_prefix("/api/workers/")
+                .and_then(|rest| rest.split_once("/leases/"))
+                .filter(|(id, lease)| {
+                    !id.is_empty()
+                        && !id.contains('/')
+                        && !lease.is_empty()
+                        && !lease.contains('/')
+                })
+            else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            if identity.principal.level < AdminLevel::Admin {
+                return HttpResponse::error_json(403, "insufficient role: leases require admin");
+            }
+            match app.core.revoke_lease(id, lease_id).await {
+                Ok(result) => HttpResponse::json(200, &result),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
         }
         ("PATCH", p) if p.starts_with("/api/workers/") && p.ends_with("/config") => {
             let Some(id) = strip_segment(p, "/api/workers/", "/config") else {
