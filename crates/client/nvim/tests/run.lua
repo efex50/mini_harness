@@ -29,6 +29,7 @@ local sidebar = load('sidebar')
 local health = load('health')
 local rpc = load('rpc')
 local diff = load('diff')
+local store = load('store')
 
 local total, failed = 0, 0
 
@@ -816,6 +817,98 @@ test('rpc: dispatches tab-tagged notifications and buffered lines', function()
   rpc.set_handlers({})
 end)
 
+test('store: dispatch tab_status coalesces dirty bits and flush_now updates activity + clears dirty', function()
+  store.reset()
+  local activities = {}
+  store.setup({
+    on_activity = function(tab, text)
+      activities[#activities + 1] = { tab = tab, text = text }
+    end,
+    current_tab = function()
+      return 1
+    end,
+  })
+
+  store.dispatch({ type = 'tab_status', tab = 1, status = { model = 'sonnet', busy = true } })
+  store.dispatch({ type = 'log_stats', error = 2, warn = 5, total = 20, ring_len = 10 })
+  store.dispatch({ type = 'workers_count', count = 4 })
+
+  local st = store.get()
+  eq(st.dirty.winbar, true)
+  eq(st.dirty.tabline, true)
+  eq(st.dirty.statusline, true)
+  eq(st.dirty.activity[1], true)
+  eq(st.log_stats.error, 2)
+  eq(st.log_stats.warn, 5)
+  eq(st.workers_count, 4)
+  eq(#activities, 0, 'dispatch must coalesce until flush')
+
+  ok(store.flush_now())
+  eq(#activities, 1)
+  eq(activities[1].tab, 1)
+  ok(find(activities[1].text, 'thinking'), activities[1].text)
+  eq(st.dirty.winbar, false)
+  eq(st.dirty.tabline, false)
+  eq(st.dirty.statusline, false)
+  eq(next(st.dirty.activity), nil)
+  store.reset()
+end)
+
+test('store: tab_streaming on background tab sets unread and tab_focus clears it', function()
+  store.reset()
+  local active_tab = 1
+  store.setup({
+    on_activity = function() end,
+    current_tab = function()
+      return active_tab
+    end,
+  })
+
+  store.dispatch({ type = 'tab_streaming', tab = 1 })
+  eq(store.tab(1).streaming, true)
+  ok(not store.tab(1).unread, 'active tab must not be marked unread')
+
+  store.dispatch({ type = 'tab_streaming', tab = 2 })
+  eq(store.tab(2).streaming, true)
+  eq(store.tab(2).unread, true)
+
+  active_tab = 2
+  store.dispatch({ type = 'tab_focus', tab = 2 })
+  eq(store.tab(2).unread, false)
+  eq(store.get().dirty.tabline, true)
+  eq(store.get().dirty.winbar, true)
+
+  store.dispatch({ type = 'tab_close', tab = 2 })
+  eq(store.tab(2), nil)
+  store.reset()
+end)
+
+test('store: spinner_tick advances frame and stops automatically when all tabs become idle', function()
+  store.reset()
+  store.setup({
+    on_activity = function() end,
+    current_tab = function()
+      return 1
+    end,
+  })
+
+  store.dispatch({ type = 'tab_status', tab = 1, status = { busy = true } })
+  ok(store.any_active())
+  ok(store.is_spinning(), 'spinner timer should start when tab is active')
+  local first_frame = store.spinner_frame()
+
+  store.dispatch({ type = 'spinner_tick' })
+  ok(store.spinner_frame() ~= first_frame, 'spinner_tick did not advance frame')
+  eq(store.get().dirty.winbar, true)
+  eq(store.get().dirty.tabline, true)
+  eq(store.get().dirty.activity[1], true)
+
+  store.dispatch({ type = 'tab_status', tab = 1, status = { busy = false } })
+  eq(store.any_active(), false)
+  eq(store.is_spinning(), false, 'spinner timer must stop when all tabs are idle')
+  store.reset()
+end)
+
 local sidebar_opens = 0
 
 test('init: loads isolated native layout without vim.ui.input', function()
@@ -1319,6 +1412,7 @@ test('init: MhWinbar, MhTabline and chat activity show live connecting/thinking 
   ok(find(marks[1][4].virt_lines[1][1][1], 'connecting'), marks[1][4].virt_lines[1][1][1])
 
   mh.handlers['status/update']({ tab = tid, connecting = false, busy = true })
+  mh.store.flush_now()
   wb = _G.MhWinbar()
   ok(wb:match('[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] thinking %d+%.%ds') ~= nil, wb)
   marks = vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, { details = true })
@@ -1326,6 +1420,7 @@ test('init: MhWinbar, MhTabline and chat activity show live connecting/thinking 
   ok(find(marks[1][4].virt_lines[1][1][1], 'thinking'), marks[1][4].virt_lines[1][1][1])
 
   mh.handlers['status/update']({ tab = tid, connecting = false, busy = false })
+  mh.store.flush_now()
   ok(find(_G.MhWinbar(), 'idle'), _G.MhWinbar())
   eq(#vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, {}), 0)
 
@@ -1339,19 +1434,55 @@ test('init: MhWinbar, MhTabline and chat activity show live connecting/thinking 
     local pbuf = mh.prompt.get(tab)
     mh.prompt.set_text(pbuf, '/help')
     mh.prompt.submit(pbuf)
+    mh.store.flush_now()
     ok(find(_G.MhWinbar(), 'idle'), 'slash submit must not mark busy')
 
     mh.prompt.set_text(pbuf, 'hello agent')
     mh.prompt.submit(pbuf)
+    mh.store.flush_now()
     ok(_G.MhWinbar():match('thinking %d+%.%ds') ~= nil, 'optimistic busy missing: ' .. _G.MhWinbar())
     eq(#vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, {}), 1)
     pending_cb({ message = 'submit failed' })
+    mh.store.flush_now()
     ok(find(_G.MhWinbar(), 'idle'), 'error callback did not clear busy')
     eq(#vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, {}), 0)
   end)
   mh.rpc.repl_submit = old_submit
   mh.handlers['status/update']({ tab = tid, connecting = false, busy = false })
+  mh.store.flush_now()
   ok(ok_test, err)
+end)
+
+test('init: MhTabline shows unread marker on background streaming tab and TabEnter clears it', function()
+  local mh, tab1 = layout()
+  mh.new_tab()
+  pcall(vim.cmd, 'stopinsert')
+  local tab2 = vim.api.nvim_get_current_tabpage()
+  ok(tab1 ~= tab2)
+
+  -- Stream a delta on background tab1 while tab2 is focused.
+  mh.handlers['view/patch']({
+    tab = mh.tab_id(tab1),
+    op = 'begin',
+    id = 'bg1',
+    block_kind = 'assistant',
+    text = 'hi',
+  })
+  mh.store.flush_now()
+  eq(mh.store.tab(tab1).unread, true)
+  ok(find(_G.MhTabline(), '•'), 'background unread marker missing from MhTabline: ' .. _G.MhTabline())
+
+  -- Switching back to tab1 triggers TabEnter -> tab_focus and clears unread.
+  vim.api.nvim_set_current_tabpage(tab1)
+  mh.store.flush_now()
+  eq(mh.store.tab(tab1).unread, false)
+  ok(not find(_G.MhTabline(), '•'), 'TabEnter did not clear unread marker: ' .. _G.MhTabline())
+
+  vim.api.nvim_set_current_tabpage(tab2)
+  vim.cmd('tabclose')
+  mh.store.flush_now()
+  eq(mh.store.tab(tab2), nil)
+  mh.chat.clear(tab1)
 end)
 
 test('init: statusline hints /exit', function()

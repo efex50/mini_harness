@@ -16,9 +16,10 @@ pub const APPNAME: &str = "mini-harness";
 /// Subdirectories of the runtime, parents first.
 const RUNTIME_DIRS: [&str; 2] = ["lua", "lua/mini_harness"];
 
-const RUNTIME_FILES: [(&str, &str); 14] = [
+const RUNTIME_FILES: [(&str, &str); 15] = [
     ("init.lua", include_str!("../nvim/init.lua")),
     ("rpc.lua", include_str!("../nvim/rpc.lua")),
+    ("store.lua", include_str!("../nvim/store.lua")),
     ("panels.lua", include_str!("../nvim/panels.lua")),
     ("diff.lua", include_str!("../nvim/diff.lua")),
     ("chat.lua", include_str!("../nvim/chat.lua")),
@@ -866,7 +867,7 @@ mod tests {
                 .map(|p| if p.is_dir() { count_files(&p) } else { 1 })
                 .sum()
         }
-        assert_eq!(RUNTIME_FILES.len(), 14);
+        assert_eq!(RUNTIME_FILES.len(), 15);
         assert_eq!(count_files(&dir), RUNTIME_FILES.len());
         #[cfg(unix)]
         {

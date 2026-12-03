@@ -81,6 +81,7 @@ local debug = load('debug')
 local cast = load('cast')
 local shell = load('shell')
 local health = load('health')
+local store = load('store')
 
 local function notify(msg, level)
   vim.notify('mini-harness: ' .. tostring(msg), level or vim.log.levels.INFO)
@@ -90,11 +91,6 @@ local layouts = {}
 local tab_ids = {}
 local tab_pages = {}
 local active_pickers = {}
-local ui = {
-  tabs = {},
-  workers = 0,
-  log = { error = 0, warn = 0 },
-}
 
 local function key(value)
   return tostring(value)
@@ -132,9 +128,7 @@ local function remember_tab(page, id)
 end
 
 local function info_for(tab)
-  tab = tab or current_tab()
-  local id = tab_id(tab)
-  return ui.tabs[key(id)] or ui.tabs[key(vim.api.nvim_tabpage_get_number(tab))] or {}
+  return store.tab(tab or current_tab()) or {}
 end
 
 local function esc(value)
@@ -157,174 +151,22 @@ local function mode_name()
   return MODE_NAMES[mode] or mode:upper()
 end
 
--- Custom line renderers & live activity spinner -----------------------------
+-- Custom line renderers & live activity store -------------------------------
 
-local uv = vim.uv or vim.loop
-local FRAMES = { '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏' }
-local spinner = {
-  timer = nil,
-  frame = 1,
-}
+store.setup({
+  on_activity = function(tab, text)
+    if type(tab) == 'number' and vim.api.nvim_tabpage_is_valid(tab) then
+      chat.set_activity(tab, text)
+    end
+  end,
+  current_tab = current_tab,
+})
 
-local function tab_is_active(info)
-  return type(info) == 'table' and (info.busy == true or info.connecting == true)
-end
-
-local function elapsed_secs(info)
-  if not info or not info.started_at then
-    return 0
-  end
-  return math.max(0, uv.hrtime() - info.started_at) / 1e9
-end
-
-local function status_phase(info)
-  if info.connecting == true then
-    return 'connecting'
-  end
-  if info.streaming == true then
-    return 'streaming'
-  end
-  return 'thinking'
-end
-
-local function status_label(info)
-  if not tab_is_active(info) then
+local function status_label(tab)
+  if not store.is_active(tab) then
     return 'idle'
   end
-  local frame = FRAMES[spinner.frame] or FRAMES[1]
-  return ('%s %s %.1fs'):format(frame, status_phase(info), elapsed_secs(info))
-end
-
-local function activity_text(info)
-  if not tab_is_active(info) then
-    return nil
-  end
-  local frame = FRAMES[spinner.frame] or FRAMES[1]
-  return ('%s %s (%.1fs)…'):format(frame, status_phase(info), elapsed_secs(info))
-end
-
-local function merge_tab_status(k, patch)
-  local prev = ui.tabs[k] or {}
-  local was_active = tab_is_active(prev)
-  local next_info = vim.tbl_extend('force', prev, patch)
-  local now_active = tab_is_active(next_info)
-  if now_active and not was_active then
-    next_info.started_at = next_info.started_at or uv.hrtime()
-  elseif not now_active then
-    next_info.started_at = nil
-    next_info.streaming = nil
-  end
-  ui.tabs[k] = next_info
-  return next_info, (was_active and not now_active)
-end
-
-local redraw_dirty = false
-local redraw_timer = nil
-
-local function safe_redraw()
-  local ok_mode, mode = pcall(vim.api.nvim_get_mode)
-  if ok_mode and type(mode) == 'table' and mode.blocking then
-    return
-  end
-  if type(vim.api.nvim__redraw) == 'function' then
-    pcall(vim.api.nvim__redraw, { statusline = true, tabline = true, winbar = true })
-  else
-    pcall(vim.cmd, 'redrawstatus! | redrawtabline')
-  end
-end
-
-local function redraw_ui()
-  safe_redraw()
-end
-
-local function stop_redraw_timer()
-  redraw_dirty = false
-  if redraw_timer then
-    local timer = redraw_timer
-    redraw_timer = nil
-    pcall(timer.stop, timer)
-    pcall(timer.close, timer)
-  end
-end
-
-local function schedule_redraw()
-  redraw_dirty = true
-  if redraw_timer then
-    return
-  end
-  local timer = uv.new_timer()
-  if not timer then
-    redraw_dirty = false
-    vim.schedule(safe_redraw)
-    return
-  end
-  redraw_timer = timer
-  timer:start(16, 0, vim.schedule_wrap(function()
-    if redraw_timer == timer then
-      redraw_timer = nil
-    end
-    pcall(timer.stop, timer)
-    pcall(timer.close, timer)
-    if redraw_dirty then
-      redraw_dirty = false
-      safe_redraw()
-    end
-  end))
-end
-
-local function update_all_activities()
-  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
-    chat.set_activity(tab, activity_text(info_for(tab)))
-  end
-end
-
-local function any_tab_active()
-  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
-    if tab_is_active(info_for(tab)) then
-      return true
-    end
-  end
-  return false
-end
-
-local function stop_spinner()
-  if spinner.timer then
-    pcall(spinner.timer.stop, spinner.timer)
-    pcall(spinner.timer.close, spinner.timer)
-    spinner.timer = nil
-  end
-  stop_redraw_timer()
-end
-
-local function tick_spinner()
-  if not any_tab_active() then
-    stop_spinner()
-    update_all_activities()
-    redraw_ui()
-    return
-  end
-  spinner.frame = (spinner.frame % #FRAMES) + 1
-  update_all_activities()
-  redraw_ui()
-end
-
-local function ensure_spinner()
-  if not any_tab_active() then
-    stop_spinner()
-    return
-  end
-  if spinner.timer then
-    return
-  end
-  spinner.frame = 1
-  local timer = uv.new_timer()
-  spinner.timer = timer
-  timer:start(120, 120, vim.schedule_wrap(function()
-    if spinner.timer ~= timer then
-      return
-    end
-    tick_spinner()
-  end))
+  return ('%s %s %.1fs'):format(store.spinner_frame(), store.phase(tab), store.elapsed(tab))
 end
 
 function _G.MhTabline()
@@ -335,9 +177,12 @@ function _G.MhTabline()
     local info = info_for(tab)
     local server = info.server or info.profile or info.target or 'local'
     local model = info.model or 'model'
+    local active = store.is_active(tab)
     local marker
-    if tab_is_active(info) then
-      marker = FRAMES[spinner.frame] or FRAMES[1]
+    if active then
+      marker = store.spinner_frame() .. ((tab ~= current and info.unread) and '•' or '')
+    elseif tab ~= current and info.unread then
+      marker = '•'
     elseif tab == current then
       marker = '●'
     else
@@ -354,12 +199,13 @@ function _G.MhTabline()
 end
 
 function _G.MhWinbar()
-  local info = info_for(current_tab())
+  local tab = current_tab()
+  local info = info_for(tab)
   local pieces = {
     esc(info.target or info.server or info.profile or 'local'),
     esc(info.model or 'model'),
     esc(info.mode or info.permission_mode or 'auto-read'),
-    status_label(info),
+    status_label(tab),
   }
   local tokens = info.tokens or info.token_count or info.usage
   if tokens ~= nil and tokens ~= '' then
@@ -369,8 +215,9 @@ function _G.MhWinbar()
 end
 
 function _G.MhStatusline()
+  local st = store.get()
   local info = info_for(current_tab())
-  local workers = ui.workers
+  local workers = st.workers_count
   if type(info.workers) == 'number' then
     workers = info.workers
   elseif type(info.workers) == 'table' then
@@ -379,8 +226,8 @@ function _G.MhStatusline()
   return (' %s │ W:%d │ E:%d W:%d │ <Space>? help · /exit '):format(
     mode_name(),
     tonumber(workers) or 0,
-    tonumber(ui.log.error) or 0,
-    tonumber(ui.log.warn) or 0
+    tonumber(st.log_stats.error) or 0,
+    tonumber(st.log_stats.warn) or 0
   ) .. '%='
 end
 
@@ -650,17 +497,9 @@ function on_view_patch(params)
   elseif type(params.lines) == 'table' then
     replace_chat_lines(tab, params.start, params['end'], params.lines)
   end
-  local info = info_for(tab)
-  if tab_is_active(info) then
-    if stream_state ~= nil then
-      info.streaming = stream_state
-    end
-    chat.set_activity(tab, activity_text(info))
-  else
-    chat.set_activity(tab, nil)
+  if stream_state ~= nil then
+    store.dispatch({ type = 'tab_streaming', tab = tab, streaming = stream_state })
   end
-  redraw_ui()
-  schedule_redraw()
 end
 
 local function on_view_snapshot(params)
@@ -681,8 +520,7 @@ local function on_view_snapshot(params)
   if params.status ~= nil then
     on_status_update(params)
   else
-    chat.set_activity(tab, activity_text(info_for(tab)))
-    redraw_ui()
+    store.dispatch({ type = 'tab_status', tab = tab, status = {} })
   end
 end
 
@@ -696,31 +534,32 @@ local function count_level(records, level)
   return total
 end
 
-local function note_log_stats(stats)
+local function dispatch_log_stats(stats)
   if type(stats) ~= 'table' then
     return
   end
+  local cur = store.get().log_stats
   local error_count = stats.error or stats.errors or stats.error_count
   local warn_count = stats.warn or stats.warnings or stats.warn_count
-  if type(error_count) == 'number' then
-    ui.log.error = error_count
-  end
-  if type(warn_count) == 'number' then
-    ui.log.warn = warn_count
-  end
+  store.dispatch({
+    type = 'log_stats',
+    error = type(error_count) == 'number' and error_count or cur.error,
+    warn = type(warn_count) == 'number' and warn_count or cur.warn,
+    total = type(stats.total) == 'number' and stats.total or cur.total,
+    ring_len = type(stats.ring_len) == 'number' and stats.ring_len or cur.ring_len,
+  })
 end
 
 function on_status_update(params)
   params = params or {}
-  local became_idle = false
   if type(params.tabs) == 'table' then
     for id, value in pairs(params.tabs) do
       if type(value) == 'table' then
-        local _, idle = merge_tab_status(key(id), value)
-        if idle then
-          chat.set_activity(resolve_tab(id), nil)
-          became_idle = true
-        end
+        store.dispatch({
+          type = 'tab_status',
+          tab = resolve_tab(id),
+          status = value,
+        })
       end
     end
   end
@@ -733,27 +572,20 @@ function on_status_update(params)
     end
   end
   local tab = resolve_tab(params.tab)
-  local id = tab_id(tab)
-  local _, idle = merge_tab_status(key(id), copy)
-  if idle then
-    chat.set_activity(tab, nil)
-    became_idle = true
-  end
+  store.dispatch({
+    type = 'tab_status',
+    tab = tab,
+    status = copy,
+  })
 
   local workers = status.workers
   if type(workers) == 'table' then
-    ui.workers = #workers
+    store.dispatch({ type = 'workers_count', count = #workers })
   elseif type(workers) == 'number' then
-    ui.workers = workers
+    store.dispatch({ type = 'workers_count', count = workers })
   end
   if status.log then
-    note_log_stats(status.log)
-  end
-  ensure_spinner()
-  update_all_activities()
-  redraw_ui()
-  if became_idle then
-    schedule_redraw()
+    dispatch_log_stats(status.log)
   end
 end
 
@@ -883,17 +715,27 @@ end
 local function on_log_snapshot(params)
   params = params or {}
   debug.on_snapshot(params, resolve_tab(params.tab))
-  note_log_stats(params.stats)
+  dispatch_log_stats(params.stats)
 end
 
 local function on_log_append(params)
   params = params or {}
   debug.on_append(params, resolve_tab(params.tab))
   if params.stats then
-    note_log_stats(params.stats)
+    dispatch_log_stats(params.stats)
   else
-    ui.log.error = ui.log.error + count_level(params.records, 'error')
-    ui.log.warn = ui.log.warn + count_level(params.records, 'warn')
+    local cur = store.get().log_stats
+    local err_add = count_level(params.records, 'error')
+    local warn_add = count_level(params.records, 'warn')
+    if err_add > 0 or warn_add > 0 then
+      store.dispatch({
+        type = 'log_stats',
+        error = cur.error + err_add,
+        warn = cur.warn + warn_add,
+        total = cur.total + #(params.records or {}),
+        ring_len = cur.ring_len,
+      })
+    end
   end
 end
 
@@ -903,8 +745,7 @@ end
 
 local function on_log_stats(params)
   params = params or {}
-  note_log_stats(params.stats or params)
-  redraw_ui()
+  dispatch_log_stats(params.stats or params)
 end
 
 local function on_notify(params)
@@ -914,7 +755,7 @@ local function on_notify(params)
 end
 
 local function quit_ui(params)
-  stop_spinner()
+  store.stop()
   rpc.stop()
   if _G.mini_harness and type(_G.mini_harness.on_quit) == 'function' then
     _G.mini_harness.on_quit(params)
@@ -1003,24 +844,14 @@ sidebar.setup({ on_dismiss = logger.wrap('sidebar keymap', focus_prompt_window) 
 prompt.setup({
   on_submit = logger.wrap('prompt submit', function(tab, text)
     local id = tab_id(tab)
-    local k = key(id)
     local is_slash = vim.trim(text):sub(1, 1) == '/'
     if not is_slash then
-      merge_tab_status(k, { busy = true, streaming = false })
-      ensure_spinner()
-      chat.set_activity(tab, activity_text(info_for(tab)))
-      redraw_ui()
+      store.dispatch({ type = 'tab_optimistic_busy', tab = tab })
     end
     rpc.repl_submit(id, text, function(err)
       if err then
         if not is_slash then
-          local _, idle = merge_tab_status(k, { busy = false })
-          ensure_spinner()
-          chat.set_activity(tab, activity_text(info_for(tab)))
-          redraw_ui()
-          if idle then
-            schedule_redraw()
-          end
+          store.dispatch({ type = 'tab_status', tab = tab, status = { busy = false } })
         end
         notify(err.message or tostring(err), vim.log.levels.ERROR)
       end
@@ -1345,8 +1176,10 @@ end, 'previous tab')
 
 vim.api.nvim_create_autocmd('TabEnter', {
   callback = logger.wrap('TabEnter', function()
-    if rpc.is_running() and layouts[current_tab()] then
-      rpc.tab_focus(tab_id(current_tab()), {})
+    local tab = current_tab()
+    store.dispatch({ type = 'tab_focus', tab = tab })
+    if rpc.is_running() and layouts[tab] then
+      rpc.tab_focus(tab_id(tab), {})
     end
   end),
   desc = 'mini-harness tab focus',
@@ -1354,15 +1187,18 @@ vim.api.nvim_create_autocmd('TabEnter', {
 
 vim.api.nvim_create_autocmd('TabClosed', {
   callback = logger.wrap('TabClosed', function()
-    ensure_spinner()
-    redraw_ui()
+    for tab in pairs(store.get().tabs) do
+      if type(tab) == 'number' and not vim.api.nvim_tabpage_is_valid(tab) then
+        store.dispatch({ type = 'tab_close', tab = tab })
+      end
+    end
   end),
-  desc = 'mini-harness tab close spinner check',
+  desc = 'mini-harness tab close cleanup',
 })
 
 vim.api.nvim_create_autocmd('VimLeavePre', {
   callback = function()
-    stop_spinner()
+    store.stop()
     rpc.stop()
   end,
 })
@@ -1438,12 +1274,13 @@ _G.mini_harness = {
   rpc = rpc,
   logger = logger,
   health = health,
+  store = store,
   layout = ensure_layout,
   layouts = layouts,
   tab_id = tab_id,
   resolve_tab = resolve_tab,
   handlers = handlers,
-  status = ui,
+  status = store.get(),
   help = show_help,
   new_tab = new_tab,
   quit = quit_ui,
