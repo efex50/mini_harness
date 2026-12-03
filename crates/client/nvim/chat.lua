@@ -5,6 +5,7 @@
 local M = {}
 
 local ns = vim.api.nvim_create_namespace('mh_chat')
+local activity_ns = vim.api.nvim_create_namespace('mh_chat_activity')
 local states = {}
 local config = { workspace_root = nil, on_focus_prompt = nil }
 local MAX_FILE = 50 * 1024 * 1024
@@ -568,6 +569,34 @@ end
 function M.scroll_to_bottom(tab)
   local st = get_state(tab, true)
   follow_windows(st, vim.fn.win_findbuf(st.buf))
+end
+
+--- Show or clear a dimmed virtual-text activity indicator at the bottom of mh_chat.
+function M.set_activity(tab, text)
+  local empty = text == nil or text == ''
+  local st = get_state(tab, false)
+  if not st then
+    if empty then
+      return
+    end
+    if tab ~= nil and not vim.api.nvim_tabpage_is_valid(tab) then
+      return
+    end
+    st = get_state(tab, true)
+  end
+  if not st or not vim.api.nvim_buf_is_valid(st.buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(st.buf, activity_ns, 0, -1)
+  if empty then
+    st.activity_mark = nil
+    return
+  end
+  local row = math.max(0, vim.api.nvim_buf_line_count(st.buf) - 1)
+  st.activity_mark = vim.api.nvim_buf_set_extmark(st.buf, activity_ns, row, 0, {
+    virt_lines = { { { tostring(text), 'MhDim' } } },
+    virt_lines_above = false,
+  })
 end
 
 function M.show(tab)

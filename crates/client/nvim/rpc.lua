@@ -78,6 +78,15 @@ function M.dispatch(line)
       if not success then
         notify_error(msg.method .. ' failed: ' .. tostring(err))
       end
+    elseif msg.method == 'ui/quit' then
+      M.stop()
+      if type(M.on_quit) == 'function' then
+        M.on_quit(params)
+      elseif vim.env.MINI_HARNESS_NO_QUIT ~= '1' then
+        vim.schedule(function()
+          pcall(vim.cmd, 'qa!')
+        end)
+      end
     end
   elseif msg.id ~= nil then
     finish(msg.id, msg.error, msg.result)
@@ -392,9 +401,9 @@ function M.stop()
     job = nil
     pcall(vim.fn.chanclose, id, 'stdin')
     pcall(vim.fn.jobwait, { id }, 3000)
-    for request_id in pairs(pending) do
-      finish(request_id, { code = 0, message = 'bridge stopped' })
-    end
+  end
+  for request_id in pairs(pending) do
+    finish(request_id, { code = 0, message = 'bridge stopped' })
   end
 end
 

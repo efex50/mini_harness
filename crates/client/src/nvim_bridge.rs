@@ -518,6 +518,7 @@ impl TabState {
             "mode": s.mode.map(|m| m.to_string()),
             "session_id": s.session_id,
             "busy": s.busy,
+            "connecting": self.connecting,
             "queued": s.queued,
             "server": self.server(),
             "profile": self.profile,
@@ -2029,6 +2030,13 @@ impl UiActor {
         self.outbox.push_back(notification("view/patch", params));
     }
 
+    fn emit_tab_status(&mut self, id: &str) {
+        if let Some(tab) = self.state.tabs.get(id) {
+            let params = json!({"tab": id, "status": tab.status_json()});
+            self.notify_ui("status/update", params);
+        }
+    }
+
     /// Sends a tab's status, catalog and pending approvals.
     fn announce_tab(&mut self, id: &str) {
         let Some(tab) = self.state.tabs.get(id) else {
@@ -2368,7 +2376,7 @@ impl UiActor {
                 self.push_panel("settings");
             }
             "exit" | "quit" => {
-                self.tab_notice(id, NoticeLevel::Info, "close the UI with :qa");
+                self.notify_ui("ui/quit", json!({"tab": id}));
             }
             other => self.tab_notice(
                 id,
@@ -2434,6 +2442,7 @@ impl UiActor {
             let event = Event::Tab { tab: tab_id, event };
             let _ = inbound.send(Inbound::event(event)).await;
         }));
+        self.emit_tab_status(id);
     }
 
     fn start_tab_turn(&mut self, id: &str, text: String) {
@@ -2552,8 +2561,17 @@ impl UiActor {
                 );
                 tab.session = Some(session);
                 tab.info = info;
+                let prev_status = tab.status.clone();
                 let queued = tab.pending_prompt.take();
                 self.sync_tab(id);
+                if self
+                    .state
+                    .tabs
+                    .get(id)
+                    .is_some_and(|t| t.status == prev_status)
+                {
+                    self.emit_tab_status(id);
+                }
                 if let Some(warning) = contention {
                     self.tab_notice(id, NoticeLevel::Warn, warning);
                 }
@@ -2565,6 +2583,7 @@ impl UiActor {
             TabEvent::Failed(err) => {
                 tab.connecting = false;
                 tab.pending_prompt = None;
+                let prev_status = tab.status.clone();
                 tracing::error!(
                     target: "mh::bridge",
                     tab = %id,
@@ -2577,6 +2596,14 @@ impl UiActor {
                     id,
                     CoreInput::Session(SessionEvent::Error { turn, message }),
                 );
+                if self
+                    .state
+                    .tabs
+                    .get(id)
+                    .is_some_and(|t| t.status == prev_status)
+                {
+                    self.emit_tab_status(id);
+                }
             }
             TabEvent::Harness(event) => self.tab_harness_event(id, event),
             TabEvent::Permission { pending, diff } => self.add_tab_approval(id, pending, diff),
@@ -5260,5 +5287,70 @@ mod tests {
         assert!(tab.session.is_none());
         assert!(tab.lock.is_none());
         assert!(tab.connecting, "connect_tab should start reconnecting");
+    }
+
+    #[tokio::test]
+    async fn slash_exit_and_quit_emit_ui_quit() {
+        let mut ui = Ui::new(BridgeConfig::default());
+        ui.init_native().await;
+
+        for cmd in ["/exit", "/quit"] {
+            let res = ui
+                .request("repl/submit", json!({"tab": DEFAULT_TAB, "text": cmd}))
+                .await;
+            assert_eq!(res["result"]["accepted"], true);
+            let quit = ui.next("ui/quit", DEFAULT_TAB).await;
+            assert_eq!(quit["tab"], DEFAULT_TAB);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_tab_emits_connecting_status_and_failed_clears_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let spec = SessionSpec {
+            config: HarnessConfig {
+                cwd: dir.path().to_path_buf(),
+                ..HarnessConfig::default()
+            },
+            guard,
+            remote_addr: None,
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: None,
+        };
+        let (inbound, _rx) = mpsc::channel(8);
+        let mut actor = UiActor::new(
+            BridgeConfig {
+                session: Some(spec),
+                ..BridgeConfig::default()
+            },
+            inbound,
+        )
+        .unwrap();
+        actor.state.initialized = true;
+
+        actor.connect_tab(DEFAULT_TAB);
+        let connecting_status = actor
+            .outbox
+            .iter()
+            .rev()
+            .find(|m| m["method"] == "status/update" && m["params"]["tab"] == DEFAULT_TAB)
+            .expect("connect_tab must emit status/update");
+        assert_eq!(connecting_status["params"]["status"]["connecting"], true);
+
+        actor.outbox.clear();
+        actor.handle(Inbound::event(Event::Tab {
+            tab: DEFAULT_TAB.into(),
+            event: TabEvent::Failed("boom".into()),
+        }));
+        let failed_status = actor
+            .outbox
+            .iter()
+            .rev()
+            .find(|m| m["method"] == "status/update" && m["params"]["tab"] == DEFAULT_TAB)
+            .expect("TabEvent::Failed must emit status/update");
+        assert_eq!(failed_status["params"]["status"]["connecting"], false);
+        assert_eq!(failed_status["params"]["status"]["busy"], false);
     }
 }

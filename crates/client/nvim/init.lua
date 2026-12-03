@@ -157,7 +157,125 @@ local function mode_name()
   return MODE_NAMES[mode] or mode:upper()
 end
 
--- Custom line renderers -----------------------------------------------------
+-- Custom line renderers & live activity spinner -----------------------------
+
+local uv = vim.uv or vim.loop
+local FRAMES = { '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏' }
+local spinner = {
+  timer = nil,
+  frame = 1,
+}
+
+local function tab_is_active(info)
+  return type(info) == 'table' and (info.busy == true or info.connecting == true)
+end
+
+local function elapsed_secs(info)
+  if not info or not info.started_at then
+    return 0
+  end
+  return math.max(0, uv.hrtime() - info.started_at) / 1e9
+end
+
+local function status_phase(info)
+  if info.connecting == true then
+    return 'connecting'
+  end
+  if info.streaming == true then
+    return 'streaming'
+  end
+  return 'thinking'
+end
+
+local function status_label(info)
+  if not tab_is_active(info) then
+    return 'idle'
+  end
+  local frame = FRAMES[spinner.frame] or FRAMES[1]
+  return ('%s %s %.1fs'):format(frame, status_phase(info), elapsed_secs(info))
+end
+
+local function activity_text(info)
+  if not tab_is_active(info) then
+    return nil
+  end
+  local frame = FRAMES[spinner.frame] or FRAMES[1]
+  return ('%s %s (%.1fs)…'):format(frame, status_phase(info), elapsed_secs(info))
+end
+
+local function merge_tab_status(k, patch)
+  local prev = ui.tabs[k] or {}
+  local was_active = tab_is_active(prev)
+  local next_info = vim.tbl_extend('force', prev, patch)
+  local now_active = tab_is_active(next_info)
+  if now_active and not was_active then
+    next_info.started_at = next_info.started_at or uv.hrtime()
+  elseif not now_active then
+    next_info.started_at = nil
+    next_info.streaming = nil
+  end
+  ui.tabs[k] = next_info
+  return next_info
+end
+
+local function redraw_ui()
+  pcall(vim.cmd, 'redrawstatus')
+  pcall(vim.cmd, 'redrawtabline')
+end
+
+local function update_all_activities()
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    chat.set_activity(tab, activity_text(info_for(tab)))
+  end
+end
+
+local function any_tab_active()
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    if tab_is_active(info_for(tab)) then
+      return true
+    end
+  end
+  return false
+end
+
+local function stop_spinner()
+  if spinner.timer then
+    pcall(spinner.timer.stop, spinner.timer)
+    pcall(spinner.timer.close, spinner.timer)
+    spinner.timer = nil
+  end
+end
+
+local function tick_spinner()
+  if not any_tab_active() then
+    stop_spinner()
+    update_all_activities()
+    redraw_ui()
+    return
+  end
+  spinner.frame = (spinner.frame % #FRAMES) + 1
+  update_all_activities()
+  redraw_ui()
+end
+
+local function ensure_spinner()
+  if not any_tab_active() then
+    stop_spinner()
+    return
+  end
+  if spinner.timer then
+    return
+  end
+  spinner.frame = 1
+  local timer = uv.new_timer()
+  spinner.timer = timer
+  timer:start(120, 120, vim.schedule_wrap(function()
+    if spinner.timer ~= timer then
+      return
+    end
+    tick_spinner()
+  end))
+end
 
 function _G.MhTabline()
   local parts = {}
@@ -167,7 +285,14 @@ function _G.MhTabline()
     local info = info_for(tab)
     local server = info.server or info.profile or info.target or 'local'
     local model = info.model or 'model'
-    local marker = (info.busy or tab == current) and '●' or '○'
+    local marker
+    if tab_is_active(info) then
+      marker = FRAMES[spinner.frame] or FRAMES[1]
+    elseif tab == current then
+      marker = '●'
+    else
+      marker = '○'
+    end
     local label = ('[%d %s·%s %s]'):format(number, esc(server), esc(model), marker)
     if tab == current then
       parts[#parts + 1] = '%#TabLineSel# ' .. label .. ' %#TabLine#'
@@ -184,7 +309,7 @@ function _G.MhWinbar()
     esc(info.target or info.server or info.profile or 'local'),
     esc(info.model or 'model'),
     esc(info.mode or info.permission_mode or 'auto-read'),
-    info.busy and '⠋ busy' or 'idle',
+    status_label(info),
   }
   local tokens = info.tokens or info.token_count or info.usage
   if tokens ~= nil and tokens ~= '' then
@@ -391,28 +516,80 @@ local function replace_chat_lines(tab, start_row, end_row, lines)
   vim.bo[buf].modifiable = false
 end
 
+local function op_streaming_state(op, tab)
+  if type(op) ~= 'table' then
+    return nil
+  end
+  local kind = op.op or op.type or op.action
+  if kind == 'clear' or kind == 'reset' then
+    return false
+  end
+  local id = op.id or op.block_id or op.key
+  local bk = op.block_kind or op.role or op.item_kind or op.kind
+  if bk == 'user' then
+    return nil
+  end
+  if id and not bk then
+    local existing = chat.state(tab).blocks[id]
+    if existing and existing.kind == 'user' then
+      return nil
+    end
+  end
+  if kind == 'finish' or kind == 'end' or kind == 'done' or op.finished or op.done then
+    return false
+  end
+  if kind == 'begin' or kind == 'block' or kind == 'delta' or kind == 'append' or id ~= nil then
+    return true
+  end
+  return nil
+end
+
 function on_view_patch(params)
   local tab = resolve_tab(params.tab)
   if params.panel and params.panel ~= 'chat' then
     on_panel_update(params)
     return
   end
+  local stream_state = nil
   if params.clear == true then
     chat.clear(tab)
+    stream_state = false
   end
   if type(params.blocks) == 'table' then
     apply_blocks(params.blocks, tab)
+    for _, block in ipairs(params.blocks) do
+      local s = op_streaming_state(block, tab)
+      if s ~= nil then
+        stream_state = s
+      end
+    end
   elseif type(params.ops) == 'table' then
     for _, op in ipairs(params.ops) do
       apply_op(op, tab)
+      local s = op_streaming_state(op, tab)
+      if s ~= nil then
+        stream_state = s
+      end
     end
   elseif params.op or params.type or params.action then
     apply_op(params, tab)
+    stream_state = op_streaming_state(params, tab)
   elseif params.id or params.block_id then
     apply_op(params, tab)
+    stream_state = op_streaming_state(params, tab)
   elseif type(params.lines) == 'table' then
     replace_chat_lines(tab, params.start, params['end'], params.lines)
   end
+  local info = info_for(tab)
+  if tab_is_active(info) then
+    if stream_state ~= nil then
+      info.streaming = stream_state
+    end
+    chat.set_activity(tab, activity_text(info))
+  else
+    chat.set_activity(tab, nil)
+  end
+  redraw_ui()
 end
 
 local function on_view_snapshot(params)
@@ -432,6 +609,9 @@ local function on_view_snapshot(params)
   end
   if params.status ~= nil then
     on_status_update(params)
+  else
+    chat.set_activity(tab, activity_text(info_for(tab)))
+    redraw_ui()
   end
 end
 
@@ -464,7 +644,7 @@ function on_status_update(params)
   if type(params.tabs) == 'table' then
     for id, value in pairs(params.tabs) do
       if type(value) == 'table' then
-        ui.tabs[key(id)] = vim.tbl_extend('force', ui.tabs[key(id)] or {}, value)
+        merge_tab_status(key(id), value)
       end
     end
   end
@@ -478,7 +658,7 @@ function on_status_update(params)
   end
   local tab = resolve_tab(params.tab)
   local id = tab_id(tab)
-  ui.tabs[key(id)] = vim.tbl_extend('force', ui.tabs[key(id)] or {}, copy)
+  merge_tab_status(key(id), copy)
 
   local workers = status.workers
   if type(workers) == 'table' then
@@ -489,7 +669,9 @@ function on_status_update(params)
   if status.log then
     note_log_stats(status.log)
   end
-  pcall(vim.cmd, 'redrawstatus')
+  ensure_spinner()
+  update_all_activities()
+  redraw_ui()
 end
 
 local function picker_value(item)
@@ -628,12 +810,28 @@ end
 local function on_log_stats(params)
   params = params or {}
   note_log_stats(params.stats or params)
+  redraw_ui()
 end
 
 local function on_notify(params)
   params = params or {}
   local levels = { info = vim.log.levels.INFO, warn = vim.log.levels.WARN, error = vim.log.levels.ERROR }
   notify(params.message or params.msg or '', levels[params.level] or vim.log.levels.INFO)
+end
+
+local function quit_ui(params)
+  stop_spinner()
+  rpc.stop()
+  if _G.mini_harness and type(_G.mini_harness.on_quit) == 'function' then
+    _G.mini_harness.on_quit(params)
+    return
+  end
+  if vim.env.MINI_HARNESS_NO_QUIT == '1' then
+    return
+  end
+  vim.schedule(function()
+    pcall(vim.cmd, 'qa!')
+  end)
 end
 
 local handlers = {
@@ -654,6 +852,7 @@ local handlers = {
   end,
   ['ui/intent'] = on_ui_intent,
   ['ui/dismiss'] = on_ui_dismiss,
+  ['ui/quit'] = quit_ui,
   ['approval/requested'] = on_approval_requested,
   ['approval/resolved'] = on_approval_resolved,
   ['panel/update'] = on_panel_update,
@@ -709,8 +908,23 @@ sidebar.setup({ on_dismiss = logger.wrap('sidebar keymap', focus_prompt_window) 
 
 prompt.setup({
   on_submit = logger.wrap('prompt submit', function(tab, text)
-    rpc.repl_submit(tab_id(tab), text, function(err)
+    local id = tab_id(tab)
+    local k = key(id)
+    local is_slash = vim.trim(text):sub(1, 1) == '/'
+    if not is_slash then
+      merge_tab_status(k, { busy = true, streaming = false })
+      ensure_spinner()
+      chat.set_activity(tab, activity_text(info_for(tab)))
+      redraw_ui()
+    end
+    rpc.repl_submit(id, text, function(err)
       if err then
+        if not is_slash then
+          merge_tab_status(k, { busy = false })
+          ensure_spinner()
+          chat.set_activity(tab, activity_text(info_for(tab)))
+          redraw_ui()
+        end
         notify(err.message or tostring(err), vim.log.levels.ERROR)
       end
     end)
@@ -875,7 +1089,7 @@ local HELP_LINES = {
   '  <Space>B  :MhBackend     switch backend (/backend)',
   '  <Space>n  :MhNewTab      new tab',
   '  <C-CR> / <CR>            send prompt (Insert: <C-CR>, Normal: <CR>)',
-  '            :qa            quit mini-harness UI',
+  '            :MhQuit / :qa  quit mini-harness UI (/exit, /quit, :MhExit)',
   '',
   '  <Space>1  :MhWorkers     workers panel (again to close)',
   '  <Space>2  :MhServers     servers panel',
@@ -1041,8 +1255,17 @@ vim.api.nvim_create_autocmd('TabEnter', {
   desc = 'mini-harness tab focus',
 })
 
+vim.api.nvim_create_autocmd('TabClosed', {
+  callback = logger.wrap('TabClosed', function()
+    ensure_spinner()
+    redraw_ui()
+  end),
+  desc = 'mini-harness tab close spinner check',
+})
+
 vim.api.nvim_create_autocmd('VimLeavePre', {
   callback = function()
+    stop_spinner()
     rpc.stop()
   end,
 })
@@ -1054,6 +1277,8 @@ command('MhMode', open_mode_picker, 'open the permission mode picker')
 command('MhBackend', open_backend_picker, 'open the backend picker')
 command('MhUiLog', show_ui_log, 'show the Neovim UI log')
 command('MhClose', close_active, 'close the sidebar, menu, help or log')
+command('MhExit', quit_ui, 'quit the mini-harness UI')
+command('MhQuit', quit_ui, 'quit the mini-harness UI')
 -- Re-register so that its errors are logged like every other command.
 command('MhHealth', health.check, 'mini-harness health check')
 
@@ -1124,6 +1349,8 @@ _G.mini_harness = {
   status = ui,
   help = show_help,
   new_tab = new_tab,
+  quit = quit_ui,
+  on_quit = nil,
 }
 
 if vim.env.MINI_HARNESS_NO_AUTOSTART ~= '1' then

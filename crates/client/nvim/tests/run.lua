@@ -878,12 +878,14 @@ test('init: help opens read-only without errors', function()
     local buf = vim.api.nvim_get_current_buf()
     eq(vim.bo[buf].modifiable, false)
     local text = buffer_text(buf)
-    for _, name in ipairs({ 'Model', 'Mode', 'Backend', 'NewTab', 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close' }) do
+    for _, name in ipairs({ 'Model', 'Mode', 'Backend', 'NewTab', 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close', 'Quit' }) do
       ok(find(text, ':Mh' .. name), 'help is missing :Mh' .. name)
     end
     ok(find(text, '<Space>m'), 'help is missing <Space>m')
     ok(find(text, '<Space>M'), 'help is missing <Space>M')
     ok(find(text, '<Space>B'), 'help is missing <Space>B')
+    ok(find(text, '/exit'), 'help is missing /exit')
+    ok(find(text, '/quit'), 'help is missing /quit')
     ok(find(text, ':qa'), 'help is missing :qa')
     press('q')
     eq(#vim.api.nvim_list_wins(), before)
@@ -1065,6 +1067,116 @@ test('init: UI log view is read-only and command errors are logged', function()
   ok(type(last.traceback) == 'string' and find(last.traceback, 'stack traceback'))
   ok(type(last.ctx) == 'table')
   vim.wait(20)
+end)
+
+test('chat: set_activity places and clears dimmed virt_lines without modifying text', function()
+  local tab = vim.api.nvim_get_current_tabpage()
+  chat.clear(tab)
+  chat.begin_block('act1', { kind = 'assistant' }, tab)
+  chat.append('act1', 'first line\nlast line', tab)
+  local buf = chat.get(tab)
+  local before = buffer_text(buf)
+
+  chat.set_activity(tab, '⠋ thinking (1.2s)…')
+  eq(buffer_text(buf), before, 'set_activity must not modify buffer text')
+  local act_ns = vim.api.nvim_get_namespaces().mh_chat_activity
+  ok(act_ns ~= nil, 'missing mh_chat_activity namespace')
+  local marks = vim.api.nvim_buf_get_extmarks(buf, act_ns, 0, -1, { details = true })
+  eq(#marks, 1)
+  eq(marks[1][2], vim.api.nvim_buf_line_count(buf) - 1)
+  eq(marks[1][4].virt_lines_above, false)
+  eq(marks[1][4].virt_lines[1][1], { '⠋ thinking (1.2s)…', 'MhDim' })
+
+  chat.set_activity(tab, '')
+  eq(#vim.api.nvim_buf_get_extmarks(buf, act_ns, 0, -1, {}), 0)
+  chat.set_activity(tab, '⠙ connecting (0.4s)…')
+  eq(#vim.api.nvim_buf_get_extmarks(buf, act_ns, 0, -1, {}), 1)
+  chat.set_activity(tab, nil)
+  eq(#vim.api.nvim_buf_get_extmarks(buf, act_ns, 0, -1, {}), 0)
+  chat.clear(tab)
+end)
+
+test('init: MhExit, MhQuit and ui/quit dispatch cleanly', function()
+  local mh = _G.mini_harness
+  local cmds = vim.api.nvim_get_commands({})
+  ok(cmds.MhExit ~= nil, 'missing :MhExit')
+  ok(cmds.MhQuit ~= nil, 'missing :MhQuit')
+
+  local calls = {}
+  local prev_on_quit = mh.on_quit
+  mh.on_quit = function(params)
+    calls[#calls + 1] = params or false
+  end
+  mh.rpc.set_handlers(mh.handlers)
+  local ok_test, err = pcall(function()
+    vim.cmd('MhExit')
+    vim.cmd('MhQuit')
+    mh.rpc.feed({ '{"jsonrpc":"2.0","method":"ui/quit","params":{"tab":"t1"}}', '' })
+    eq(#calls, 3)
+    eq(calls[3], { tab = 't1' })
+  end)
+  mh.rpc.set_handlers({})
+  mh.on_quit = prev_on_quit
+  ok(ok_test, err)
+end)
+
+test('init: MhWinbar, MhTabline and chat activity show live connecting/thinking spinner + elapsed', function()
+  local mh, tab = layout()
+  local tid = mh.tab_id(tab)
+  local cbuf = mh.chat.get(tab)
+  local act_ns = vim.api.nvim_get_namespaces().mh_chat_activity
+
+  mh.handlers['status/update']({ tab = tid, connecting = true, busy = false })
+  local wb = _G.MhWinbar()
+  ok(find(wb, 'connecting'), wb)
+  ok(wb:match('connecting %d+%.%ds') ~= nil, wb)
+  local tl_initial = _G.MhTabline()
+  ok(not find(tl_initial, '●') or tl_initial:match('[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]') ~= nil, tl_initial)
+  ok(tl_initial:match('[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]') ~= nil, tl_initial)
+
+  local spun = vim.wait(600, function()
+    local cur = _G.MhWinbar()
+    return cur:match('connecting %d+%.%ds') ~= nil and cur ~= wb
+  end, 30)
+  ok(spun, 'spinner did not advance automatically via timer')
+  local marks = vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, { details = true })
+  eq(#marks, 1)
+  ok(find(marks[1][4].virt_lines[1][1][1], 'connecting'), marks[1][4].virt_lines[1][1][1])
+
+  mh.handlers['status/update']({ tab = tid, connecting = false, busy = true })
+  wb = _G.MhWinbar()
+  ok(wb:match('[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] thinking %d+%.%ds') ~= nil, wb)
+  marks = vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, { details = true })
+  eq(#marks, 1)
+  ok(find(marks[1][4].virt_lines[1][1][1], 'thinking'), marks[1][4].virt_lines[1][1][1])
+
+  mh.handlers['status/update']({ tab = tid, connecting = false, busy = false })
+  ok(find(_G.MhWinbar(), 'idle'), _G.MhWinbar())
+  eq(#vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, {}), 0)
+
+  -- Optimistic busy on non-slash prompt submit, cleared on RPC error.
+  local pending_cb
+  local old_submit = mh.rpc.repl_submit
+  mh.rpc.repl_submit = function(_tid, _text, cb)
+    pending_cb = cb
+  end
+  local ok_test, err = pcall(function()
+    local pbuf = mh.prompt.get(tab)
+    mh.prompt.set_text(pbuf, '/help')
+    mh.prompt.submit(pbuf)
+    ok(find(_G.MhWinbar(), 'idle'), 'slash submit must not mark busy')
+
+    mh.prompt.set_text(pbuf, 'hello agent')
+    mh.prompt.submit(pbuf)
+    ok(_G.MhWinbar():match('thinking %d+%.%ds') ~= nil, 'optimistic busy missing: ' .. _G.MhWinbar())
+    eq(#vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, {}), 1)
+    pending_cb({ message = 'submit failed' })
+    ok(find(_G.MhWinbar(), 'idle'), 'error callback did not clear busy')
+    eq(#vim.api.nvim_buf_get_extmarks(cbuf, act_ns, 0, -1, {}), 0)
+  end)
+  mh.rpc.repl_submit = old_submit
+  mh.handlers['status/update']({ tab = tid, connecting = false, busy = false })
+  ok(ok_test, err)
 end)
 
 print(('\n%d tests, %d failed'):format(total, failed))
