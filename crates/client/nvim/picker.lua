@@ -342,10 +342,37 @@ function M.format_preview(entry)
   if not entry then
     return ''
   end
-  if type(entry.item) == 'table' then
-    local ok, json = pcall(vim.json.encode, entry.item)
-    if ok then
-      return entry.label .. '\n\n' .. json
+  local item = entry.item
+  if type(item) == 'table' then
+    if type(item.preview) == 'table' then
+      local lines = {}
+      for _, line in ipairs(item.preview) do
+        lines[#lines + 1] = tostring(line)
+      end
+      if #lines > 0 then
+        return table.concat(lines, '\n')
+      end
+    elseif type(item.preview) == 'string' and item.preview ~= '' then
+      return item.preview
+    end
+    local lines = {}
+    if entry.label and entry.label ~= '' then
+      lines[#lines + 1] = 'Label: ' .. entry.label
+    end
+    if item.id ~= nil and tostring(item.id) ~= '' then
+      lines[#lines + 1] = 'ID: ' .. tostring(item.id)
+    elseif item.value ~= nil and tostring(item.value) ~= '' and tostring(item.value) ~= entry.label then
+      lines[#lines + 1] = 'Value: ' .. tostring(item.value)
+    end
+    local desc = item.description or item.detail or item.menu
+    if desc ~= nil and tostring(desc) ~= '' then
+      lines[#lines + 1] = 'Description: ' .. tostring(desc)
+    end
+    if item.active == true or item.current == true then
+      lines[#lines + 1] = 'Current: yes'
+    end
+    if #lines > 0 then
+      return table.concat(lines, '\n')
     end
   end
   if entry.detail ~= '' then

@@ -368,6 +368,41 @@ test('picker: select and cancel callbacks', function()
   end)
 end)
 
+test('picker: preview formats clean readable lines instead of raw JSON', function()
+  local p = picker.open({
+    items = {
+      { id = 'gpt-4o', value = 'gpt-4o', label = 'gpt-4o', description = '' },
+      { id = 'sonnet', label = 'Claude Sonnet', description = 'Fast model', active = true },
+      { label = 'custom', preview = { 'Custom line 1', 'Custom line 2' } },
+    },
+  })
+  picker.refresh_preview(p)
+  local text1 = buffer_text(p.preview_buf)
+  ok(find(text1, 'Label: gpt-4o'), text1)
+  ok(find(text1, 'ID: gpt-4o'), text1)
+  ok(not find(text1, 'Description:'), text1)
+  ok(not find(text1, '{'), 'preview leaked raw JSON: ' .. text1)
+  ok(not find(text1, '"id"'), 'preview leaked raw JSON: ' .. text1)
+
+  picker.navigate(p, 1)
+  picker.refresh_preview(p)
+  local text2 = buffer_text(p.preview_buf)
+  ok(find(text2, 'Label: Claude Sonnet'), text2)
+  ok(find(text2, 'ID: sonnet'), text2)
+  ok(find(text2, 'Description: Fast model'), text2)
+  ok(find(text2, 'Current: yes'), text2)
+  ok(not find(text2, '{'), text2)
+
+  picker.navigate(p, 1)
+  picker.refresh_preview(p)
+  eq(buffer_text(p.preview_buf), 'Custom line 1\nCustom line 2')
+
+  picker.cancel(p)
+  vim.wait(20, function()
+    return false
+  end)
+end)
+
 test('debug: snapshot, append, gap detection, dropped banner', function()
   local tab = vim.api.nvim_get_current_tabpage()
   local st = debug_log.state(tab)
@@ -1177,6 +1212,57 @@ test('init: MhWinbar, MhTabline and chat activity show live connecting/thinking 
   mh.rpc.repl_submit = old_submit
   mh.handlers['status/update']({ tab = tid, connecting = false, busy = false })
   ok(ok_test, err)
+end)
+
+test('init: statusline hints /exit', function()
+  ok(find(_G.MhStatusline(), '<Space>? help · /exit'), _G.MhStatusline())
+end)
+
+test('chat: multi-block streaming auto-scrolls inactive chat and never folds assistant blocks', function()
+  local mh, tab, cwin, pwin = layout()
+  local cbuf = mh.chat.get(tab)
+  mh.chat.clear(tab)
+  vim.api.nvim_set_current_win(pwin)
+
+  -- Block 1: user
+  mh.chat.begin_block('u1', { kind = 'user' }, tab)
+  mh.chat.append('u1', 'user prompt line', tab)
+  mh.chat.finish('u1', tab)
+
+  -- Block 2: tool (folded)
+  mh.chat.begin_block('t1', { kind = 'tool' }, tab)
+  mh.chat.append('t1', 'tool out 1\ntool out 2\ntool out 3', tab)
+  mh.chat.finish('t1', tab)
+  local tool_start_line = mh.chat.fold_ranges(tab)[1].start + 1
+  vim.api.nvim_win_call(cwin, function()
+    vim.cmd('silent! normal! zM')
+  end)
+  local tool_folded = vim.api.nvim_win_call(cwin, function()
+    return vim.fn.foldclosed(tool_start_line)
+  end)
+  eq(tool_folded, tool_start_line, 'tool block must be folded')
+
+  -- Block 3: assistant with 40 lines of streamed deltas while focus stays in prompt
+  mh.chat.begin_block('a1', { kind = 'assistant' }, tab)
+  local assistant_start_line = vim.api.nvim_buf_line_count(cbuf)
+  for i = 1, 40 do
+    mh.chat.append('a1', (i > 1 and '\n' or '') .. 'assistant line ' .. i, tab)
+  end
+
+  eq(vim.api.nvim_get_current_win(), pwin, 'focus must remain in prompt')
+  local last = vim.api.nvim_buf_line_count(cbuf)
+  eq(vim.api.nvim_win_get_cursor(cwin)[1], last, 'mh_chat cursor must follow streaming deltas to last line')
+  local win_info = vim.fn.getwininfo(cwin)[1]
+  ok(win_info.topline > 1, 'inactive mh_chat viewport did not scroll down')
+  ok(win_info.botline >= last, 'last line is off-screen (botline=' .. win_info.botline .. ', last=' .. last .. ')')
+
+  local folds = vim.api.nvim_win_call(cwin, function()
+    vim.cmd('silent! normal! zX')
+    return { vim.fn.foldclosed(assistant_start_line), vim.fn.foldclosed(last) }
+  end)
+  eq(folds[1], -1, 'assistant first line must not be folded')
+  eq(folds[2], -1, 'assistant last line must not be folded')
+  mh.chat.clear(tab)
 end)
 
 print(('\n%d tests, %d failed'):format(total, failed))

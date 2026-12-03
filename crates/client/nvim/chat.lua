@@ -171,8 +171,19 @@ local function bottom_windows(st)
   local wins = {}
   for _, win in ipairs(vim.fn.win_findbuf(st.buf)) do
     local ok, cur = pcall(vim.api.nvim_win_get_cursor, win)
-    if ok and cur[1] >= count then
-      wins[#wins + 1] = win
+    if ok then
+      local at_bottom = cur[1] >= count - 1
+      if not at_bottom then
+        local ok_fold, fend = pcall(vim.api.nvim_win_call, win, function()
+          return vim.fn.foldclosedend(cur[1])
+        end)
+        if ok_fold and type(fend) == 'number' and fend >= count - 1 then
+          at_bottom = true
+        end
+      end
+      if at_bottom then
+        wins[#wins + 1] = win
+      end
     end
   end
   return wins
@@ -181,7 +192,15 @@ end
 local function follow_windows(st, wins)
   local last = vim.api.nvim_buf_line_count(st.buf)
   for _, win in ipairs(wins) do
-    pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
+      local ok_h, height = pcall(vim.api.nvim_win_get_height, win)
+      if ok_h and last > height then
+        pcall(vim.api.nvim_win_call, win, function()
+          vim.cmd('silent! normal! zb')
+        end)
+      end
+    end
   end
 end
 
@@ -200,7 +219,9 @@ local function replace_block(st, block, text)
   pcall(vim.api.nvim_buf_del_extmark, st.buf, ns, block.end_mark)
   local erow = spos[1] + #lines - 1
   local ecol = (#lines == 1) and (spos[2] + #lines[1]) or #lines[#lines]
-  block.end_mark = vim.api.nvim_buf_set_extmark(st.buf, ns, erow, ecol, { right_gravity = true })
+  block.end_mark = vim.api.nvim_buf_set_extmark(st.buf, ns, erow, ecol, {
+    right_gravity = not block.finished,
+  })
   st.fold_dirty = true
   follow_windows(st, follow)
   return true
@@ -306,12 +327,33 @@ function M.begin_block(id, opts, tab)
   opts = opts or {}
   local st = get_state(tab, true)
   local buf = st.buf
+  local follow = bottom_windows(st)
   if st.has_content then
     local last = vim.api.nvim_buf_line_count(buf) - 1
     local line = vim.api.nvim_buf_get_lines(buf, last, last + 1, false)[1] or ''
+    -- Pin any trailing block end_mark on `last` so the separator newline does
+    -- not drag a previous tool/thought fold boundary onto the new block's line.
+    local pinned = {}
+    for i = #st.order, 1, -1 do
+      local prev = st.blocks[st.order[i]]
+      if prev and prev.id ~= id then
+        local epos = mark_pos(st, prev.end_mark)
+        if epos and epos[1] == last and epos[2] == #line then
+          pinned[#pinned + 1] = { block = prev, row = epos[1], col = epos[2] }
+        elseif epos and epos[1] < last then
+          break
+        end
+      end
+    end
     write(buf, function()
       vim.api.nvim_buf_set_text(buf, last, #line, last, #line, { '', '' })
     end)
+    for _, item in ipairs(pinned) do
+      pcall(vim.api.nvim_buf_del_extmark, buf, ns, item.block.end_mark)
+      item.block.end_mark = vim.api.nvim_buf_set_extmark(buf, ns, item.row, item.col, {
+        right_gravity = not item.block.finished,
+      })
+    end
     st.stats.set_text = st.stats.set_text + 1
   end
   local row = vim.api.nvim_buf_line_count(buf) - 1
@@ -356,7 +398,7 @@ function M.begin_block(id, opts, tab)
   end
   st.has_content = true
   st.fold_dirty = true
-  follow_windows(st, bottom_windows(st))
+  follow_windows(st, follow)
   return buf
 end
 
@@ -414,13 +456,21 @@ function M.finish(id, tab)
   if not block or block.finished then
     return block and M.block_text(id, tab) or nil
   end
+  local follow = bottom_windows(st)
   block.finished = true
   local raw = M.block_text(id, tab)
   local healed = M.heal(raw, block.kind)
   if healed ~= raw then
     replace_block(st, block, healed)
+  else
+    local epos = mark_pos(st, block.end_mark)
+    if epos then
+      pcall(vim.api.nvim_buf_del_extmark, st.buf, ns, block.end_mark)
+      block.end_mark = vim.api.nvim_buf_set_extmark(st.buf, ns, epos[1], epos[2], { right_gravity = false })
+    end
   end
   st.fold_dirty = true
+  follow_windows(st, follow)
   return healed
 end
 
@@ -463,14 +513,34 @@ end
 function M.fold_ranges(tab)
   local st = get_state(tab, true)
   if st.fold_dirty or #st.fold_cache ~= #st.fold_ids then
+    local next_start = {}
+    local prev_id = nil
+    for _, bid in ipairs(st.order) do
+      local b = st.blocks[bid]
+      if b then
+        if prev_id then
+          local nspos = mark_pos(st, b.start_mark)
+          if nspos then
+            next_start[prev_id] = nspos[1]
+          end
+        end
+        prev_id = bid
+      end
+    end
     local ranges = {}
     for _, id in ipairs(st.fold_ids) do
       local block = st.blocks[id]
-      if block then
+      if block and (block.kind == 'tool' or block.kind == 'thought') then
         local spos = mark_pos(st, block.start_mark)
         local epos = mark_pos(st, block.end_mark)
         if spos and epos then
-          ranges[#ranges + 1] = { start = spos[1], ['end'] = epos[1], id = id }
+          local erow = epos[1]
+          if next_start[id] ~= nil and erow >= next_start[id] then
+            erow = next_start[id] - 1
+          end
+          if erow >= spos[1] then
+            ranges[#ranges + 1] = { start = spos[1], ['end'] = erow, id = id }
+          end
         end
       end
     end

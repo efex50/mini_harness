@@ -215,12 +215,26 @@ local function merge_tab_status(k, patch)
     next_info.streaming = nil
   end
   ui.tabs[k] = next_info
-  return next_info
+  return next_info, (was_active and not now_active)
 end
 
 local function redraw_ui()
   pcall(vim.cmd, 'redrawstatus')
   pcall(vim.cmd, 'redrawtabline')
+end
+
+local redraw_pending = false
+local function schedule_redraw()
+  if redraw_pending then
+    return
+  end
+  redraw_pending = true
+  vim.schedule(function()
+    redraw_pending = false
+    pcall(vim.cmd, 'redrawstatus')
+    pcall(vim.cmd, 'redrawtabline')
+    pcall(vim.cmd, 'redraw')
+  end)
 end
 
 local function update_all_activities()
@@ -326,7 +340,7 @@ function _G.MhStatusline()
   elseif type(info.workers) == 'table' then
     workers = #info.workers
   end
-  return (' %s │ W:%d │ E:%d W:%d │ <Space>? help '):format(
+  return (' %s │ W:%d │ E:%d W:%d │ <Space>? help · /exit '):format(
     mode_name(),
     tonumber(workers) or 0,
     tonumber(ui.log.error) or 0,
@@ -590,6 +604,7 @@ function on_view_patch(params)
     chat.set_activity(tab, nil)
   end
   redraw_ui()
+  schedule_redraw()
 end
 
 local function on_view_snapshot(params)
@@ -641,10 +656,15 @@ end
 
 function on_status_update(params)
   params = params or {}
+  local became_idle = false
   if type(params.tabs) == 'table' then
     for id, value in pairs(params.tabs) do
       if type(value) == 'table' then
-        merge_tab_status(key(id), value)
+        local _, idle = merge_tab_status(key(id), value)
+        if idle then
+          chat.set_activity(resolve_tab(id), nil)
+          became_idle = true
+        end
       end
     end
   end
@@ -658,7 +678,11 @@ function on_status_update(params)
   end
   local tab = resolve_tab(params.tab)
   local id = tab_id(tab)
-  merge_tab_status(key(id), copy)
+  local _, idle = merge_tab_status(key(id), copy)
+  if idle then
+    chat.set_activity(tab, nil)
+    became_idle = true
+  end
 
   local workers = status.workers
   if type(workers) == 'table' then
@@ -672,6 +696,9 @@ function on_status_update(params)
   ensure_spinner()
   update_all_activities()
   redraw_ui()
+  if became_idle then
+    schedule_redraw()
+  end
 end
 
 local function picker_value(item)
@@ -920,10 +947,13 @@ prompt.setup({
     rpc.repl_submit(id, text, function(err)
       if err then
         if not is_slash then
-          merge_tab_status(k, { busy = false })
+          local _, idle = merge_tab_status(k, { busy = false })
           ensure_spinner()
           chat.set_activity(tab, activity_text(info_for(tab)))
           redraw_ui()
+          if idle then
+            schedule_redraw()
+          end
         end
         notify(err.message or tostring(err), vim.log.levels.ERROR)
       end
