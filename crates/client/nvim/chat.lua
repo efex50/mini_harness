@@ -1,0 +1,542 @@
+-- Native read-only chat buffer (`mh_chat`) for the mini-harness Neovim UI.
+--
+-- One buffer per tabpage. Blocks are addressed by a stable `BlockId` and tracked
+-- with extmarks, so streaming a delta is a single `nvim_buf_set_text` call.
+local M = {}
+
+local ns = vim.api.nvim_create_namespace('mh_chat')
+local states = {}
+local config = { workspace_root = nil }
+local MAX_FILE = 50 * 1024 * 1024
+
+local function uv()
+  return vim.uv or vim.loop
+end
+
+local function notify(msg, level)
+  vim.notify('mini-harness: ' .. msg, level or vim.log.levels.WARN)
+end
+
+-- Split without dropping empty trailing lines (a trailing newline is data).
+local function split_lines(text)
+  if text == '' then
+    return { '' }
+  end
+  local lines = {}
+  for line in (text .. '\n'):gmatch('(.-)\n') do
+    lines[#lines + 1] = line
+  end
+  return lines
+end
+
+local function state_by_buf(buf)
+  for _, st in pairs(states) do
+    if st.buf == buf then
+      return st
+    end
+  end
+end
+
+local function current_state()
+  return states[vim.api.nvim_get_current_tabpage()] or state_by_buf(vim.api.nvim_get_current_buf())
+end
+
+local function get_state(tab, create)
+  tab = tab or vim.api.nvim_get_current_tabpage()
+  local st = states[tab]
+  if st and vim.api.nvim_buf_is_valid(st.buf) then
+    return st
+  end
+  if not create then
+    return nil
+  end
+  st = {
+    tab = tab,
+    buf = nil,
+    blocks = {},
+    order = {},
+    fold_ids = {},
+    fold_cache = {},
+    fold_dirty = true,
+    has_content = false,
+    workspace_root = config.workspace_root,
+    stats = { set_text = 0, set_lines = 0, appends = 0 },
+  }
+  local buf = vim.api.nvim_create_buf(false, true)
+  st.buf = buf
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'hide'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undolevels = -1
+  vim.bo[buf].modeline = false
+  -- Keep user markdown LSPs away while still getting markdown treesitter.
+  pcall(function()
+    vim.treesitter.language.register('markdown', 'mh_chat')
+  end)
+  vim.bo[buf].filetype = 'mh_chat'
+  pcall(function()
+    vim.treesitter.start(buf, 'markdown')
+  end)
+  pcall(vim.api.nvim_buf_set_name, buf, ('mh://t%d/chat'):format(tab))
+  vim.api.nvim_create_autocmd('BufWinEnter', {
+    buffer = buf,
+    callback = function()
+      pcall(function()
+        vim.wo.wrap = true
+        vim.wo.linebreak = true
+        vim.wo.conceallevel = 2
+        vim.wo.concealcursor = 'nc'
+        vim.wo.foldmethod = 'expr'
+        vim.wo.foldexpr = 'v:lua.MhChatFold(v:lnum)'
+        vim.wo.foldenable = true
+        vim.wo.foldlevel = 0
+        vim.wo.foldcolumn = '0'
+      end)
+    end,
+    desc = 'mini-harness chat folding',
+  })
+  vim.keymap.set('n', '<CR>', function()
+    if M.fold_at_cursor(st) then
+      vim.cmd('normal! za')
+    end
+  end, { buffer = buf, silent = true, nowait = true, desc = 'toggle tool/thought block' })
+  vim.keymap.set('n', 'gf', function()
+    M.gf(nil, st)
+  end, { buffer = buf, silent = true, nowait = true, desc = 'open workspace file' })
+  states[tab] = st
+  return st
+end
+
+local function mark_pos(st, id)
+  local pos = vim.api.nvim_buf_get_extmark_by_id(st.buf, ns, id, {})
+  if not pos or #pos < 2 then
+    return nil
+  end
+  return pos
+end
+
+local function bottom_windows(st)
+  local count = vim.api.nvim_buf_line_count(st.buf)
+  local wins = {}
+  for _, win in ipairs(vim.fn.win_findbuf(st.buf)) do
+    local ok, cur = pcall(vim.api.nvim_win_get_cursor, win)
+    if ok and cur[1] >= count then
+      wins[#wins + 1] = win
+    end
+  end
+  return wins
+end
+
+local function follow_windows(st, wins)
+  local last = vim.api.nvim_buf_line_count(st.buf)
+  for _, win in ipairs(wins) do
+    pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
+  end
+end
+
+local function replace_block(st, block, text)
+  local spos = mark_pos(st, block.start_mark)
+  local epos = mark_pos(st, block.end_mark)
+  if not spos or not epos then
+    return false
+  end
+  local follow = bottom_windows(st)
+  local lines = split_lines(text)
+  vim.bo[st.buf].modifiable = true
+  vim.api.nvim_buf_set_text(st.buf, spos[1], spos[2], epos[1], epos[2], lines)
+  vim.bo[st.buf].modifiable = false
+  st.stats.set_text = st.stats.set_text + 1
+  pcall(vim.api.nvim_buf_del_extmark, st.buf, ns, block.end_mark)
+  local erow = spos[1] + #lines - 1
+  local ecol = (#lines == 1) and (spos[2] + #lines[1]) or #lines[#lines]
+  block.end_mark = vim.api.nvim_buf_set_extmark(st.buf, ns, erow, ecol, { right_gravity = true })
+  st.fold_dirty = true
+  follow_windows(st, follow)
+  return true
+end
+
+local LABELS = { assistant = 'assistant', user = 'user', system = 'system', tool = 'tool', thought = 'thought' }
+
+local function header_text(opts)
+  local parts = { LABELS[opts.kind or 'assistant'] or opts.kind or 'assistant' }
+  if opts.model and opts.model ~= '' then
+    parts[#parts + 1] = opts.model
+  end
+  local time = opts.time or os.date('%H:%M')
+  if time and time ~= '' then
+    parts[#parts + 1] = time
+  end
+  local tok = opts.tokens or opts.tok
+  if tok ~= nil and tok ~= '' then
+    parts[#parts + 1] = tostring(tok) .. ' tok'
+  end
+  return '▍' .. table.concat(parts, ' · ')
+end
+
+--- Strip C0 control bytes except \n and \t (ESC included).
+function M.sanitize(text)
+  if type(text) ~= 'string' then
+    return ''
+  end
+  text = text:gsub('%z', '')
+  return (text:gsub('[\1-\8\11-\31\127]', ''))
+end
+
+local function fence_info(text)
+  local open, max_len = nil, 0
+  for _, line in ipairs(split_lines(text)) do
+    local ticks, rest = line:match('^%s*(`+)(.*)$')
+    if ticks then
+      local n = #ticks
+      if n > max_len then
+        max_len = n
+      end
+      if not open then
+        open = { len = n }
+      elseif n >= open.len and rest:match('^%s*$') then
+        open = nil
+      end
+    end
+  end
+  return open, max_len
+end
+
+local function ensure_newline(text)
+  if text:sub(-1) == '\n' then
+    return ''
+  end
+  return '\n'
+end
+
+--- CommonMark fence healing. Tool/thought blocks are wrapped in N+1 backticks.
+function M.heal(text, kind)
+  text = M.sanitize(text)
+  if text == '' then
+    return ''
+  end
+  if kind == 'tool' or kind == 'thought' then
+    local _, max_len = fence_info(text)
+    local fence = string.rep('`', math.max(3, max_len + 1))
+    return fence .. '\n' .. text .. ensure_newline(text) .. fence
+  end
+  local open = fence_info(text)
+  if open then
+    return text .. ensure_newline(text) .. string.rep('`', open.len)
+  end
+  return text
+end
+
+function M.setup(opts)
+  opts = opts or {}
+  config.workspace_root = opts.workspace_root or config.workspace_root
+  for _, st in pairs(states) do
+    st.workspace_root = config.workspace_root
+  end
+end
+
+--- Return (creating if needed) the chat buffer for a tabpage.
+function M.get(tab)
+  return get_state(tab, true).buf
+end
+
+function M.state(tab)
+  return get_state(tab, true)
+end
+
+function M.stats(tab)
+  return get_state(tab, true).stats
+end
+
+function M.begin_block(id, opts, tab)
+  if id == nil then
+    error('block id is required')
+  end
+  opts = opts or {}
+  local st = get_state(tab, true)
+  local buf = st.buf
+  vim.bo[buf].modifiable = true
+  if st.has_content then
+    local last = vim.api.nvim_buf_line_count(buf) - 1
+    local line = vim.api.nvim_buf_get_lines(buf, last, last + 1, false)[1] or ''
+    vim.api.nvim_buf_set_text(buf, last, #line, last, #line, { '', '' })
+    st.stats.set_text = st.stats.set_text + 1
+  end
+  local row = vim.api.nvim_buf_line_count(buf) - 1
+  local old = st.blocks[id]
+  if old then
+    pcall(vim.api.nvim_buf_del_extmark, buf, ns, old.start_mark)
+    pcall(vim.api.nvim_buf_del_extmark, buf, ns, old.end_mark)
+    pcall(vim.api.nvim_buf_del_extmark, buf, ns, old.header_mark)
+    for i, value in ipairs(st.order) do
+      if value == id then
+        table.remove(st.order, i)
+        break
+      end
+    end
+    for i, value in ipairs(st.fold_ids) do
+      if value == id then
+        table.remove(st.fold_ids, i)
+        break
+      end
+    end
+  end
+  local start_mark = vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { right_gravity = false })
+  local end_mark = vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { right_gravity = true })
+  local kind = opts.kind or 'assistant'
+  local hl = opts.hl or (kind == 'tool' and 'MhTool' or kind == 'thought' and 'MhDim' or 'MhAssistant')
+  local header_mark = vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
+    virt_lines_above = true,
+    virt_lines = { { { header_text(opts), hl } } },
+  })
+  vim.bo[buf].modifiable = false
+  local block = {
+    id = id,
+    kind = kind,
+    start_mark = start_mark,
+    end_mark = end_mark,
+    header_mark = header_mark,
+    finished = false,
+  }
+  st.blocks[id] = block
+  st.order[#st.order + 1] = id
+  if kind == 'tool' or kind == 'thought' then
+    st.fold_ids[#st.fold_ids + 1] = id
+  end
+  st.has_content = true
+  st.fold_dirty = true
+  follow_windows(st, bottom_windows(st))
+  return buf
+end
+
+--- O(1) streaming append at the block end extmark.
+function M.append(id, text, tab)
+  local st = get_state(tab, false)
+  if not st then
+    return false
+  end
+  local block = st.blocks[id]
+  if not block then
+    return false
+  end
+  text = M.sanitize(text)
+  if text == '' then
+    return true
+  end
+  local pos = mark_pos(st, block.end_mark)
+  if not pos then
+    return false
+  end
+  local follow = bottom_windows(st)
+  local lines = split_lines(text)
+  vim.bo[st.buf].modifiable = true
+  vim.api.nvim_buf_set_text(st.buf, pos[1], pos[2], pos[1], pos[2], lines)
+  vim.bo[st.buf].modifiable = false
+  st.stats.set_text = st.stats.set_text + 1
+  st.stats.appends = st.stats.appends + 1
+  st.fold_dirty = true
+  follow_windows(st, follow)
+  return true
+end
+
+function M.set_text(id, text, tab)
+  local st = get_state(tab, true)
+  local block = st.blocks[id]
+  if not block then
+    return false
+  end
+  local healed = M.heal(text, block.kind)
+  local ok = replace_block(st, block, healed)
+  if ok then
+    st.fold_dirty = true
+  end
+  return ok
+end
+
+--- Finalize a block, healing an unbalanced fence (and wrapping tool/thought).
+function M.finish(id, tab)
+  local st = get_state(tab, false)
+  if not st then
+    return nil
+  end
+  local block = st.blocks[id]
+  if not block or block.finished then
+    return block and M.block_text(id, tab) or nil
+  end
+  block.finished = true
+  local raw = M.block_text(id, tab)
+  local healed = M.heal(raw, block.kind)
+  if healed ~= raw then
+    replace_block(st, block, healed)
+  end
+  st.fold_dirty = true
+  return healed
+end
+
+function M.block_text(id, tab)
+  local st = get_state(tab, true)
+  local block = st.blocks[id]
+  if not block then
+    return ''
+  end
+  local spos = mark_pos(st, block.start_mark)
+  local epos = mark_pos(st, block.end_mark)
+  if not spos or not epos or epos[1] < spos[1] then
+    return ''
+  end
+  local lines = vim.api.nvim_buf_get_lines(st.buf, spos[1], epos[1] + 1, false)
+  if #lines == 0 then
+    return ''
+  end
+  lines[1] = lines[1]:sub(spos[2] + 1)
+  if epos[2] < #lines[#lines] then
+    lines[#lines] = lines[#lines]:sub(1, epos[2])
+  end
+  return table.concat(lines, '\n')
+end
+
+function M.clear(tab)
+  local st = get_state(tab, true)
+  vim.api.nvim_buf_clear_namespace(st.buf, ns, 0, -1)
+  vim.bo[st.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, { '' })
+  vim.bo[st.buf].modifiable = false
+  st.blocks, st.order, st.fold_ids = {}, {}, {}
+  st.fold_cache = {}
+  st.fold_dirty = true
+  st.has_content = false
+  st.stats.set_lines = st.stats.set_lines + 1
+end
+
+--- Sorted 0-based fold spans for tool/thought blocks.
+function M.fold_ranges(tab)
+  local st = get_state(tab, true)
+  if st.fold_dirty or #st.fold_cache ~= #st.fold_ids then
+    local ranges = {}
+    for _, id in ipairs(st.fold_ids) do
+      local block = st.blocks[id]
+      if block then
+        local spos = mark_pos(st, block.start_mark)
+        local epos = mark_pos(st, block.end_mark)
+        if spos and epos then
+          ranges[#ranges + 1] = { start = spos[1], ['end'] = epos[1], id = id }
+        end
+      end
+    end
+    table.sort(ranges, function(a, b)
+      return a.start < b.start
+    end)
+    st.fold_cache = ranges
+    st.fold_dirty = false
+  end
+  return st.fold_cache
+end
+
+function M.foldexpr(lnum)
+  local st = current_state()
+  if not st then
+    return '0'
+  end
+  local row = lnum - 1
+  local ranges = M.fold_ranges(st.tab)
+  local lo, hi, found = 1, #ranges, nil
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    local r = ranges[mid]
+    if r.start <= row then
+      found = r
+      lo = mid + 1
+    else
+      hi = mid - 1
+    end
+  end
+  if not found or row > found['end'] then
+    return '0'
+  end
+  if row == found.start then
+    return '>1'
+  end
+  return '1'
+end
+
+function M.fold_at_cursor(st)
+  st = st or current_state()
+  if not st then
+    return false
+  end
+  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  for _, r in ipairs(M.fold_ranges(st.tab)) do
+    if row >= r.start and row <= r['end'] then
+      return true
+    end
+  end
+  return false
+end
+
+--- Open a workspace-confined file path (supports file:line[:col]).
+function M.gf(path, st)
+  st = st or current_state()
+  if not path or path == '' then
+    path = vim.fn.expand('<cfile>')
+  end
+  if not path or path == '' then
+    return false
+  end
+  local file, line, col = path:match('^(.-):(%d+):(%d+)$')
+  if not file then
+    file, line = path:match('^(.-):(%d+)$')
+  end
+  if not file then
+    file = path
+  end
+  local real = uv().fs_realpath(vim.fn.fnamemodify(file, ':p')) or vim.fn.fnamemodify(file, ':p')
+  local root = (st and st.workspace_root) or config.workspace_root
+  if root and root ~= '' then
+    local rroot = uv().fs_realpath(root) or vim.fn.fnamemodify(root, ':p')
+    rroot = rroot:gsub('/+$', '')
+    if real ~= rroot and real:sub(1, #rroot + 1) ~= rroot .. '/' then
+      notify('refusing to open a file outside the workspace: ' .. file, vim.log.levels.ERROR)
+      return false
+    end
+  end
+  local stat = uv().fs_stat(real)
+  if not stat or stat.type ~= 'file' then
+    notify('not a regular file: ' .. file, vim.log.levels.ERROR)
+    return false
+  end
+  if stat.size and stat.size > MAX_FILE then
+    notify('file is too large to open: ' .. file, vim.log.levels.ERROR)
+    return false
+  end
+  vim.cmd.edit({ args = { real } })
+  if line then
+    pcall(vim.api.nvim_win_set_cursor, 0, { tonumber(line), math.max(0, (tonumber(col) or 1) - 1) })
+  end
+  return true
+end
+
+function M.scroll_to_bottom(tab)
+  local st = get_state(tab, true)
+  follow_windows(st, vim.fn.win_findbuf(st.buf))
+end
+
+function M.show(tab)
+  local st = get_state(tab, true)
+  vim.api.nvim_win_set_buf(0, st.buf)
+  return st.buf
+end
+
+function M.close(tab)
+  tab = tab or vim.api.nvim_get_current_tabpage()
+  local st = states[tab]
+  if not st then
+    return
+  end
+  states[tab] = nil
+  if st.buf and vim.api.nvim_buf_is_valid(st.buf) then
+    pcall(vim.api.nvim_buf_delete, st.buf, { force = true })
+  end
+end
+
+_G.MhChatFold = M.foldexpr
+
+return M
