@@ -73,6 +73,8 @@ pub struct FleetState {
     pub history: Arc<TaskHistory>,
     /// Persistent parameterized runbooks (F14).
     pub runbooks: Arc<RunbookStore>,
+    /// Inventory details, jobs, webhooks, usage, groups and SSO (R7-R11, F20, F22).
+    pub rmm: Arc<crate::fleet::rmm::Rmm>,
     /// Signs task leases (G15); persisted next to the token store.
     pub(super) lease_key: super::leases::LeaseKey,
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
@@ -268,6 +270,9 @@ impl FleetState {
             Some(p) => RunbookStore::open(default_runbooks_path_for(p))?,
             None => RunbookStore::memory(),
         });
+        let rmm = Arc::new(crate::fleet::rmm::Rmm::open(
+            cfg.token_store_path.as_deref(),
+        )?);
         let lease_key = super::leases::LeaseKey::open(cfg.token_store_path.as_deref())?;
         let aborted = history.aborted_on_open();
         if aborted > 0 {
@@ -294,6 +299,7 @@ impl FleetState {
             inventory,
             history,
             runbooks,
+            rmm,
             lease_key,
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
@@ -551,6 +557,10 @@ impl FleetState {
                 continue;
             }
             changed += 1;
+            self.rmm.webhooks.emit(
+                "task.interrupted",
+                json!({ "task_id": id, "worker": worker_id, "reason": reason }),
+            );
             self.audit.ok(
                 "task.interrupted",
                 AuditActor::system(),
@@ -885,7 +895,11 @@ impl AdminCore {
             .inventory
             .list()
             .into_iter()
-            .map(|rec| build_inventory_view(&rec, live.get(&rec.id), now))
+            .map(|rec| {
+                let mut view = build_inventory_view(&rec, live.get(&rec.id), now);
+                view.health_history = self.fleet.rmm.health.get(&rec.id);
+                view
+            })
             .collect()
     }
 
@@ -915,11 +929,7 @@ impl AdminCore {
         if let Some(h) = live.as_ref() {
             h.set_tags(rec.effective_tags());
         }
-        Ok(Some(build_inventory_view(
-            &rec,
-            live.as_ref(),
-            now_unix_secs(),
-        )))
+        Ok(Some(self.worker_inventory_view(&rec)))
     }
 
     /// Forgets an offline worker. `Err` carries `(http_status, message)`.
@@ -937,6 +947,8 @@ impl AdminCore {
             ));
         }
         if self.fleet.inventory.forget(id) {
+            self.fleet.rmm.health.forget(id);
+            self.fleet.rmm.details.forget(id);
             Ok(())
         } else {
             Err((404, format!("worker `{id}` not found")))
@@ -994,7 +1006,9 @@ impl AdminCore {
             .expect("workers lock poisoned")
             .get(&rec.id)
             .cloned();
-        build_inventory_view(rec, live.as_ref(), now_unix_secs())
+        let mut view = build_inventory_view(rec, live.as_ref(), now_unix_secs());
+        view.health_history = self.fleet.rmm.health.get(&rec.id);
+        view
     }
 
     fn kick_worker_connections(&self, id: &str, reason: &str) -> usize {
@@ -1757,6 +1771,7 @@ fn build_inventory_view(
         health: None,
         health_level: None,
         health_age_secs: None,
+        health_history: Vec::new(),
         has_identity: rec.identity_pubkey.is_some(),
         identity_status: rec.identity_status,
         activated_by_token_id: rec.activated_by_token_id.clone(),
@@ -3096,6 +3111,13 @@ where
                         && entry.worker_conn_id == conn_id
                         && let Some(done_tx) = entry.done.take()
                     {
+                        if let Some(usage) = notif.params.get("usage") {
+                            notif_state.rmm.record_prompt_usage(
+                                &notif_worker_id,
+                                &entry.token_id,
+                                usage,
+                            );
+                        }
                         let _ = done_tx.send(notif.params);
                     }
                 }
@@ -3136,6 +3158,7 @@ where
     let hb_handle = Arc::clone(&handle);
     let hb_kill = kill_tx.clone();
     let hb_inventory = Arc::clone(&state.inventory);
+    let hb_rmm = Arc::clone(&state.rmm);
     let hb_worker_id = hello.id.clone();
     let hb_task = tokio::spawn(async move {
         let start = tokio::time::Instant::now() + hb_interval;
@@ -3157,6 +3180,7 @@ where
                         hb_handle.draining.store(d, Ordering::Relaxed);
                     }
                     hb_handle.update_health_from_pong(&pong, now_ms());
+                    hb_rmm.record_health(&hb_worker_id, &pong);
                     hb_inventory.touch(&hb_worker_id, now_unix_secs());
                     let rtt = sent_at.elapsed().as_millis().min((RTT_UNSET - 1) as u128) as u32;
                     hb_handle.rtt_ms.store(rtt, Ordering::Relaxed);

@@ -8,6 +8,7 @@ export interface SessionResponse {
   token_name?: string | null;
   step_up_remaining_secs?: number;
   shell_recording?: ShellRecordingPolicy;
+  sso_enabled?: boolean;
 }
 
 export interface LoginResponse {
@@ -326,7 +327,16 @@ export interface WorkerHealth {
   execs?: number;
 }
 
+/** One heartbeat sample for the dashboard sparklines. */
+export interface HealthSample {
+  ts: number;
+  cpu_load: number;
+  mem_pct: number;
+  disk_pct: number;
+}
+
 export interface WorkerInventoryView {
+  health_history?: HealthSample[];
   id: string;
   /** online | busy | degraded | offline */
   status: string;

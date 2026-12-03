@@ -1,6 +1,94 @@
 //! Central permission table for the admin HTTP API: `(method, path)` -> minimum [`AdminLevel`].
 
+use crate::admin::groups::GroupBinding;
 use crate::fleet::tokens::AdminLevel;
+
+/// Bindings that name any of the caller's `subjects`.
+pub fn bindings_for<'a>(
+    bindings: &'a [GroupBinding],
+    subjects: &'a [String],
+) -> impl Iterator<Item = &'a GroupBinding> {
+    bindings
+        .iter()
+        .filter(move |b| subjects.contains(&b.subject))
+}
+
+/// Highest role `subject`'s bindings grant on a worker carrying `admin_tags`. A binding needs
+/// *all* of its scope tags; an empty scope grants nothing. `admin_tags` must be server-side
+/// admin tags only: worker self-reported tags never grant scope (R10).
+pub fn scope_role(
+    bindings: &[GroupBinding],
+    subjects: &[String],
+    admin_tags: &[String],
+) -> Option<AdminLevel> {
+    bindings_for(bindings, subjects)
+        .filter(|b| !b.scope_tags.is_empty() && b.scope_tags.iter().all(|t| admin_tags.contains(t)))
+        .map(|b| b.role)
+        .max()
+}
+
+/// Whether `subject` has any scoped access to a worker with these admin tags.
+pub fn authorize_worker_scope(
+    bindings: &[GroupBinding],
+    subject: &str,
+    worker_admin_tags: &[String],
+) -> bool {
+    scope_role(bindings, &[subject.to_string()], worker_admin_tags).is_some()
+}
+
+/// Anti-escalation: changing a worker's admin tags needs `admin` on both the old and the new
+/// tag set.
+pub fn may_retag(
+    bindings: &[GroupBinding],
+    subjects: &[String],
+    old_tags: &[String],
+    new_tags: &[String],
+) -> bool {
+    [old_tags, new_tags]
+        .iter()
+        .all(|tags| scope_role(bindings, subjects, tags) == Some(AdminLevel::Admin))
+}
+
+/// How a request from a group-bound (scoped) principal is treated. Anything not listed is
+/// denied, so new routes are never accidentally global for scoped users.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRule<'a> {
+    /// No worker data involved.
+    Open,
+    /// The caller must hold the route's level on this worker.
+    Worker(&'a str),
+    /// Same, with the worker id in the JSON body field.
+    BodyWorker(&'static str),
+    /// `POST /api/files/copy`: both ends.
+    CopyBoth,
+    /// The handler filters its results / targets by scope.
+    Filtered,
+    /// Every worker of this bulk exec must be in scope.
+    Bulk(&'a str),
+    Deny,
+}
+
+pub fn scope_rule<'a>(method: &str, path: &'a str) -> ScopeRule<'a> {
+    let Some(rest) = path.strip_prefix("/api/") else {
+        return ScopeRule::Deny;
+    };
+    let segs: Vec<&'a str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    match (method, segs.as_slice()) {
+        ("GET", ["session"]) | ("POST", ["login" | "logout" | "reauth"]) => ScopeRule::Open,
+        ("GET", ["runbooks"] | ["runbooks", _]) => ScopeRule::Open,
+        ("GET", ["workers"] | ["inventory"] | ["usage"] | ["device-owners"]) => ScopeRule::Filtered,
+        ("POST", ["exec"] | ["runbooks", _, "run"]) => ScopeRule::Filtered,
+        ("GET", ["workers", "install-command"]) => ScopeRule::Deny,
+        (_, ["workers", id, ..]) => ScopeRule::Worker(id),
+        ("POST", ["tunnels"] | ["tunnels", "vnc" | "rdp"]) => ScopeRule::BodyWorker("worker"),
+        ("POST", ["device-owners"]) => ScopeRule::BodyWorker("worker_id"),
+        ("POST", ["files", "copy"]) => ScopeRule::CopyBoth,
+        ("GET", ["exec", id] | ["exec", id, "stream"]) | ("POST", ["exec", id, "cancel"]) => {
+            ScopeRule::Bulk(id)
+        }
+        _ => ScopeRule::Deny,
+    }
+}
 
 /// Minimum admin level required for `method` + `path`.
 ///
@@ -23,7 +111,8 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             "GET" | "HEAD" | "OPTIONS",
             [
                 "session" | "overview" | "connections" | "tokens" | "audit" | "events" | "workers"
-                | "tasks" | "runbooks" | "stats" | "settings",
+                | "tasks" | "runbooks" | "stats" | "settings" | "inventory" | "usage"
+                | "device-owners",
             ]
             | ["tokens", "presets"]
             | ["tasks", _]
@@ -65,6 +154,9 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             AdminLevel::Operator
         }
         ("POST", ["approvals", _]) => AdminLevel::Operator,
+        // R8: jobs run commands, so even listing them is operator.
+        ("GET", ["jobs"]) | ("POST", ["jobs"]) | ("DELETE", ["jobs", _]) => AdminLevel::Operator,
+        ("POST", ["workers", _, "inventory"]) => AdminLevel::Operator,
         // R1: raw tunnels are operator (desktop ports are raised to admin in the handler); the
         // browser VNC/RDP tickets fall through to admin.
         ("GET", ["tunnels"]) | ("POST", ["tunnels"]) | ("DELETE", ["tunnels", _]) => {
@@ -102,6 +194,73 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
 mod tests {
     use super::*;
     use AdminLevel::*;
+
+    fn binding(subject: &str, role: AdminLevel, tags: &[&str]) -> GroupBinding {
+        GroupBinding {
+            id: subject.into(),
+            subject: subject.into(),
+            role,
+            scope_tags: tags.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    fn tags(t: &[&str]) -> Vec<String> {
+        t.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn scoped_rbac_and_anti_escalation() {
+        let b = vec![
+            binding("group:support", Operator, &["dept:finance", "loc:ist"]),
+            binding("user:boss", Admin, &["loc:ist"]),
+            binding("user:empty", Admin, &[]),
+        ];
+        let both = tags(&["dept:finance", "loc:ist"]);
+        assert!(authorize_worker_scope(&b, "group:support", &both));
+        assert!(!authorize_worker_scope(
+            &b,
+            "group:support",
+            &tags(&["loc:ist"])
+        ));
+        assert!(!authorize_worker_scope(&b, "group:other", &both));
+        assert!(!authorize_worker_scope(&b, "user:empty", &both));
+
+        let boss = tags(&["user:boss"]);
+        assert!(may_retag(&b, &boss, &both, &tags(&["loc:ist"])));
+        // Cannot move a worker out of scope, nor pull one in.
+        assert!(!may_retag(&b, &boss, &both, &tags(&["loc:ank"])));
+        assert!(!may_retag(&b, &boss, &tags(&["loc:ank"]), &both));
+        // Operator scope is not enough to retag.
+        assert!(!may_retag(&b, &tags(&["group:support"]), &both, &both));
+    }
+
+    #[test]
+    fn scoped_routes_default_to_deny() {
+        assert_eq!(scope_rule("GET", "/api/workers"), ScopeRule::Filtered);
+        assert_eq!(
+            scope_rule("PATCH", "/api/workers/w1"),
+            ScopeRule::Worker("w1")
+        );
+        assert_eq!(
+            scope_rule("POST", "/api/exec/b-1/cancel"),
+            ScopeRule::Bulk("b-1")
+        );
+        for (m, p) in [
+            ("GET", "/api/tokens"),
+            ("GET", "/api/audit"),
+            ("GET", "/api/events"),
+            ("GET", "/api/exec"),
+            ("GET", "/api/workers/install-command"),
+            ("POST", "/api/agent/prompt"),
+            ("POST", "/api/groups"),
+            ("POST", "/api/jobs"),
+            ("POST", "/api/enroll"),
+            ("POST", "/api/tasks/t/rerun"),
+            ("GET", "/api/brand-new"),
+        ] {
+            assert_eq!(scope_rule(m, p), ScopeRule::Deny, "{m} {p}");
+        }
+    }
 
     #[test]
     fn permission_table() {
@@ -225,6 +384,20 @@ mod tests {
             ("POST", "/api/tunnels/vnc", Admin),
             ("POST", "/api/tunnels/rdp", Admin),
             ("PUT", "/api/tunnels/tn-1", Admin),
+            ("GET", "/api/inventory", Viewer),
+            ("GET", "/api/usage", Viewer),
+            ("GET", "/api/device-owners", Viewer),
+            ("POST", "/api/device-owners", Admin),
+            ("GET", "/api/jobs", Operator),
+            ("POST", "/api/jobs", Operator),
+            ("DELETE", "/api/jobs/job_1", Operator),
+            ("POST", "/api/workers/w1/inventory", Operator),
+            ("GET", "/api/groups", Admin),
+            ("POST", "/api/groups", Admin),
+            ("DELETE", "/api/groups/g1", Admin),
+            ("GET", "/api/webhooks", Admin),
+            ("POST", "/api/webhooks", Admin),
+            ("DELETE", "/api/webhooks/wh_1", Admin),
             // Unknown mutating routes fail closed to admin.
             ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),

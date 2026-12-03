@@ -111,6 +111,7 @@ pub async fn serve_with_listener(
         .admin_core()
         .spawn_expiry_sweep(state.cfg.token_sweep_interval);
     let _sweep_guard = AbortOnDrop(sweep);
+    let _rmm_guard = AbortOnDrop(state.admin_core().spawn_rmm_loop());
     eprintln!(
         "mini_harness server listening on {} (allow_agent_tools={}, tls={})",
         listen_addr,

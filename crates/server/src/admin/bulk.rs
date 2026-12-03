@@ -300,6 +300,18 @@ impl BulkExecManager {
         task_actor: TaskActor,
         rerun_of: Option<String>,
     ) -> Result<(String, Vec<String>), (u16, String)> {
+        self.start_scoped(body, actor, task_actor, rerun_of, None)
+    }
+
+    /// [`Self::start`] limited to the workers in `allowed` (R10 group scope).
+    pub fn start_scoped(
+        &self,
+        body: BulkExecBody,
+        actor: AuditActor,
+        task_actor: TaskActor,
+        rerun_of: Option<String>,
+        allowed: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(String, Vec<String>), (u16, String)> {
         if body.command.trim().is_empty() {
             return Err((400, "command must not be empty".to_string()));
         }
@@ -312,7 +324,17 @@ impl BulkExecManager {
 
         let selector_str = body.selector.trim().to_string();
         let selector = Selector::parse(&selector_str).map_err(|e| (400, e.to_string()))?;
-        let matched = self.core.fleet.matching_workers(&selector);
+        let mut matched = self.core.fleet.matching_workers(&selector);
+        if let Some(allowed) = allowed {
+            let before = matched.len();
+            matched.retain(|w| allowed.contains(&w.info.id));
+            if matched.is_empty() && before > 0 {
+                return Err((
+                    403,
+                    format!("all {before} matched workers are outside your group scope"),
+                ));
+            }
+        }
         if matched.is_empty() {
             return Err((404, format!("no workers match selector `{selector_str}`")));
         }
@@ -710,6 +732,14 @@ impl BulkExecManager {
     }
 
     /// Returns a JSON snapshot of `bulk_id` (meta, rows, counts, and groups if done).
+    /// Worker ids targeted by a bulk.
+    pub fn workers_of(&self, bulk_id: &str) -> Option<Vec<String>> {
+        let store = self.store.lock().expect("bulk store lock poisoned");
+        let entry = store.bulks.get(bulk_id)?;
+        let inner = entry.inner.lock().expect("bulk lock poisoned");
+        Some(inner.rows.iter().map(|r| r.row.worker.clone()).collect())
+    }
+
     pub fn snapshot(&self, bulk_id: &str) -> Option<Value> {
         let entry = {
             let store = self.store.lock().expect("bulk store lock poisoned");

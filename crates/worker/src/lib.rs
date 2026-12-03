@@ -5,6 +5,7 @@ pub mod cli;
 pub mod desktop_consent;
 pub mod fleet;
 pub mod install;
+pub mod inventory;
 pub mod platform;
 pub mod policy_cli;
 pub mod update;
@@ -13,4 +14,4 @@ pub mod update;
 pub use harness_agent::{acp, config, history, tools};
 #[cfg(not(feature = "acp"))]
 pub use harness_core::tools;
-pub use harness_core::{kvkk, permission, rpc, tls};
+pub use harness_core::{inventory_detail, kvkk, permission, rpc, tls};

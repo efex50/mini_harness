@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
+import CommandPalette from '@/components/CommandPalette.vue';
 import { useAgentStore } from '@/stores/agent';
 import { useBulkExecStore } from '@/stores/bulkExec';
 import { useFleetStore } from '@/stores/fleet';
@@ -52,6 +53,7 @@ async function handleLogout(): Promise<void> {
 
 <template>
   <div class="app-layout">
+    <CommandPalette />
     <aside class="sidebar" :class="{ 'sidebar-open': mobileMenuOpen }">
       <div class="sidebar-brand">
         <div class="brand-logo" aria-hidden="true">MH</div>

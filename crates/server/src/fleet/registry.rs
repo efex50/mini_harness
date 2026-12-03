@@ -336,8 +336,98 @@ impl ConnRegistry {
     }
 }
 
+/// Samples kept per worker for the dashboard sparklines (F9).
+pub const HEALTH_HISTORY_LEN: usize = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HealthSample {
+    /// Unix seconds.
+    pub ts: u64,
+    /// 1-minute load average per CPU, as a percentage.
+    pub cpu_load: f64,
+    pub mem_pct: f64,
+    pub disk_pct: f64,
+}
+
+impl HealthSample {
+    pub fn from_health(h: &crate::fleet::health::WorkerHealth, ts: u64) -> Self {
+        let used_pct = |total: Option<u64>, free: Option<u64>| match (total, free) {
+            (Some(t), Some(f)) if t > 0 => (t.saturating_sub(f) as f64 / t as f64) * 100.0,
+            _ => 0.0,
+        };
+        let cpu_load = match (h.load, h.cpus) {
+            (Some(l), Some(c)) if c > 0 => l[0] / f64::from(c) * 100.0,
+            _ => 0.0,
+        };
+        Self {
+            ts,
+            cpu_load,
+            mem_pct: used_pct(h.mem_total_bytes, h.mem_available_bytes),
+            disk_pct: used_pct(h.disk_total_bytes, h.disk_free_bytes),
+        }
+    }
+}
+
+/// Per-worker ring buffers of recent health samples; survives reconnects.
+#[derive(Default)]
+pub struct HealthHistory {
+    rings: Mutex<HashMap<String, std::collections::VecDeque<HealthSample>>>,
+}
+
+impl HealthHistory {
+    pub fn push(&self, worker_id: &str, sample: HealthSample) {
+        let mut rings = self.rings.lock().expect("health history lock poisoned");
+        let ring = rings.entry(worker_id.to_string()).or_default();
+        ring.push_back(sample);
+        while ring.len() > HEALTH_HISTORY_LEN {
+            ring.pop_front();
+        }
+    }
+
+    pub fn get(&self, worker_id: &str) -> Vec<HealthSample> {
+        self.rings
+            .lock()
+            .expect("health history lock poisoned")
+            .get(worker_id)
+            .map(|r| r.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn forget(&self, worker_id: &str) {
+        self.rings
+            .lock()
+            .expect("health history lock poisoned")
+            .remove(worker_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn health_history_is_a_bounded_ring() {
+        let history = HealthHistory::default();
+        let health = crate::fleet::health::WorkerHealth {
+            load: Some([2.0, 0.0, 0.0]),
+            cpus: Some(4),
+            mem_total_bytes: Some(100),
+            mem_available_bytes: Some(25),
+            disk_total_bytes: Some(10),
+            disk_free_bytes: Some(1),
+            ..Default::default()
+        };
+        for ts in 0..(HEALTH_HISTORY_LEN as u64 + 7) {
+            history.push("w", HealthSample::from_health(&health, ts));
+        }
+        let got = history.get("w");
+        assert_eq!(got.len(), HEALTH_HISTORY_LEN);
+        assert_eq!(got[0].ts, 7);
+        assert_eq!(got[0].cpu_load, 50.0);
+        assert_eq!(got[0].mem_pct, 75.0);
+        assert_eq!(got[0].disk_pct, 90.0);
+        history.forget("w");
+        assert!(history.get("w").is_empty());
+    }
+
     use super::*;
 
     fn sample_entry(

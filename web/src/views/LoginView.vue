@@ -49,6 +49,9 @@ async function handleSubmit(): Promise<void> {
         >
           {{ session.loggingIn ? 'Signing in...' : 'Sign in' }}
         </button>
+        <a v-if="session.ssoEnabled" class="btn btn-ghost btn-full" href="/auth/oidc/login">
+          Sign in with SSO
+        </a>
       </form>
     </div>
   </div>

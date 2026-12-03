@@ -1135,6 +1135,36 @@ impl WorkerRuntime {
             .await;
     }
 
+    /// R7: collects the detailed inventory off the async runtime. Replies
+    /// `{unchanged: true}` when the content hash equals `known_sha256`.
+    async fn handle_inventory_collect(&self, req: IncomingRequest) {
+        let known = req
+            .params
+            .get("known_sha256")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        match tokio::task::spawn_blocking(crate::inventory::collect).await {
+            Ok(inv) => {
+                let value = if known.as_deref() == Some(inv.sha256.as_str()) {
+                    json!({
+                        "unchanged": true,
+                        "sha256": inv.sha256,
+                        "collected_at_unix": inv.collected_at_unix,
+                    })
+                } else {
+                    json!({ "unchanged": false, "inventory": inv })
+                };
+                let _ = req.responder.ok(value).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(-32000, format!("inventory collection failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
     async fn collect_health(&self) -> WorkerHealth {
         const HEALTH_CACHE_TTL: Duration = Duration::from_secs(10);
         let mut h = {
@@ -1192,6 +1222,9 @@ impl WorkerRuntime {
             }
             "worker/configure" => {
                 self.handle_configure(req).await;
+            }
+            "worker/inventory_collect" => {
+                self.handle_inventory_collect(req).await;
             }
             "worker/logs" => {
                 self.handle_logs(req).await;
@@ -3524,7 +3557,9 @@ async fn run_fleet_task(
 ) {
     let started = Instant::now();
     let task_id = params.task_id.clone();
-    let (stop_reason, error) = execute_fleet_task(&rt, params, cancel_rx, active_session_id).await;
+    let mut usage = None;
+    let (stop_reason, error) =
+        execute_fleet_task(&rt, params, cancel_rx, active_session_id, &mut usage).await;
     let duration_ms = started.elapsed().as_millis() as u64;
     if let Some(ref err) = error {
         wlog!(
@@ -3554,6 +3589,7 @@ async fn run_fleet_task(
                 "stop_reason": stop_reason,
                 "error": error,
                 "duration_ms": duration_ms,
+                "usage": usage,
             }),
         )
         .await;
@@ -3572,6 +3608,7 @@ async fn execute_fleet_task(
     params: RunTaskParams,
     mut cancel_rx: watch::Receiver<bool>,
     active_session_id: Arc<std::sync::Mutex<Option<String>>>,
+    usage_out: &mut Option<Value>,
 ) -> (Option<String>, Option<String>) {
     if *cancel_rx.borrow() {
         return (
@@ -3783,6 +3820,12 @@ async fn execute_fleet_task(
     };
 
     tokio::time::sleep(Duration::from_millis(25)).await;
+    let total = session.usage_stats().total;
+    *usage_out = Some(json!({
+        "input": total.input,
+        "output": total.output,
+        "cache_read": total.cached_read,
+    }));
     session.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_millis(250), pump_task).await;
     result
@@ -6604,7 +6647,8 @@ mod tests {
             advisor: None,
             resume_session: Some("..".to_string()),
         };
-        let (sr, err_msg) = execute_fleet_task(&rt, bad_params, crx, Arc::clone(&sid_slot)).await;
+        let (sr, err_msg) =
+            execute_fleet_task(&rt, bad_params, crx, Arc::clone(&sid_slot), &mut None).await;
         assert!(sr.is_none());
         assert!(err_msg.unwrap().contains("invalid resume_session id"));
 
@@ -6621,7 +6665,8 @@ mod tests {
             advisor: None,
             resume_session: Some("valid-sess-1".to_string()),
         };
-        let (sr, err_msg) = execute_fleet_task(&rt, no_hist_params, crx2, sid_slot).await;
+        let (sr, err_msg) =
+            execute_fleet_task(&rt, no_hist_params, crx2, sid_slot, &mut None).await;
         assert!(sr.is_none());
         assert!(err_msg.unwrap().contains("persist_history"));
 

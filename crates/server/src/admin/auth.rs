@@ -33,7 +33,13 @@ struct AdminSession {
     reauth_at: Instant,
     /// Step-up was granted for the whole session (U9).
     remember_step_up: bool,
+    /// Identity-provider groups of an SSO session (R11); `None` for token logins.
+    sso_groups: Option<Vec<String>>,
 }
+
+/// SSO sessions have no backing token and a shorter absolute lifetime.
+const SSO_SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
+pub const SSO_TOKEN_ID_PREFIX: &str = "oidc:";
 
 #[derive(Debug, Clone, Copy)]
 struct RateLimitEntry {
@@ -333,10 +339,71 @@ impl AdminAuth {
                 last_seen: now,
                 reauth_at: now,
                 remember_step_up: false,
+                sso_groups: None,
             },
         );
 
         Ok((sid, csrf_token, principal))
+    }
+
+    /// Opens a session for an identity-provider-verified user; returns the session id.
+    pub fn sso_login(
+        &self,
+        principal: AdminPrincipal,
+        groups: Vec<String>,
+    ) -> anyhow::Result<String> {
+        if !principal.token_id.starts_with(SSO_TOKEN_ID_PREFIX) {
+            bail!("SSO principal ids must start with `{SSO_TOKEN_ID_PREFIX}`");
+        }
+        let sid = random_hex_secure(32)?;
+        let csrf_token = random_hex_secure(16)?;
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        prune_expired_sessions(&mut sessions, now);
+        if sessions.len() >= MAX_ACTIVE_SESSIONS {
+            bail!("too many active sessions");
+        }
+        sessions.insert(
+            sid.clone(),
+            AdminSession {
+                csrf_token,
+                principal,
+                created_at: now,
+                last_seen: now,
+                reauth_at: now,
+                remember_step_up: false,
+                sso_groups: Some(groups),
+            },
+        );
+        Ok(sid)
+    }
+
+    /// Names under which group bindings (R10) can refer to this caller.
+    pub fn subjects(&self, identity: &AdminIdentity) -> Vec<String> {
+        let p = &identity.principal;
+        let mut out = vec![format!("user:{}", p.token_name)];
+        if let Some(sub) = p.token_id.strip_prefix(SSO_TOKEN_ID_PREFIX) {
+            out.push(format!("user:{sub}"));
+        } else {
+            out.push(format!("token:{}", p.token_id));
+            out.push(format!("token:{}", p.token_name));
+        }
+        if let AuthKind::Cookie { sid, .. } = &identity.kind
+            && let Some(session) = self
+                .sessions
+                .lock()
+                .expect("sessions lock poisoned")
+                .get(sid.as_str())
+        {
+            out.extend(
+                session
+                    .sso_groups
+                    .iter()
+                    .flatten()
+                    .map(|g| format!("group:{g}")),
+            );
+        }
+        out
     }
 
     /// Step-up re-authentication (F5): the caller re-enters its admin token. It must verify
@@ -660,6 +727,7 @@ impl AdminAuth {
         let sessions = self.sessions.lock().expect("sessions lock poisoned");
         let session = sessions.get(sid)?;
         let token_dead = session.principal.token_id != CLI_ADMIN_TOKEN_ID
+            && session.sso_groups.is_none()
             && self
                 .tokens
                 .as_ref()
@@ -690,6 +758,7 @@ impl AdminAuth {
         let session = sessions.get_mut(sid)?;
         // A session backed by a managed token dies with the token (frozen/revoked/expired).
         let token_dead = session.principal.token_id != CLI_ADMIN_TOKEN_ID
+            && session.sso_groups.is_none()
             && self
                 .tokens
                 .as_ref()
@@ -733,7 +802,12 @@ pub fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
 }
 
 fn is_session_expired(session: &AdminSession, now: Instant) -> bool {
-    now.duration_since(session.created_at) >= SESSION_ABSOLUTE_TTL
+    let absolute = if session.sso_groups.is_some() {
+        SSO_SESSION_TTL
+    } else {
+        SESSION_ABSOLUTE_TTL
+    };
+    now.duration_since(session.created_at) >= absolute
         || now.duration_since(session.last_seen) >= SESSION_IDLE_TTL
 }
 

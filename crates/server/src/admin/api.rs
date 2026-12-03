@@ -32,6 +32,7 @@ use crate::admin::rdp::{RDP_PORT, run_rdp_session};
 use crate::admin::recording::{
     RecordingStore, ShellRecording, default_recordings_dir_for, is_safe_recording_id,
 };
+use crate::admin::rmm_api;
 use crate::admin::shell::{
     DEFAULT_SHELL_COLS, DEFAULT_SHELL_ROWS, MAX_WS_FRAME_BYTES, ShellTicketMode, ShellTicketStore,
     TicketGrant, TicketIssueError, clamp_shell_dim, clamp_shell_dim_u64, compute_websocket_accept,
@@ -332,19 +333,19 @@ fn validate_patch_body(body: &PatchWorkerBody) -> Result<(), String> {
     Ok(())
 }
 
-struct AdminAppState {
-    core: AdminCore,
+pub(super) struct AdminAppState {
+    pub(super) core: AdminCore,
     agent: Arc<AdminAgent>,
     workers: Arc<AdminWorkerHub>,
-    bulk: Arc<BulkExecManager>,
-    auth: AdminAuth,
+    pub(super) bulk: Arc<BulkExecManager>,
+    pub(super) auth: AdminAuth,
     shell_tickets: ShellTicketStore,
     shell_limit: Arc<Semaphore>,
     tunnel_tickets: TunnelTicketStore,
     tunnel_limit: Arc<Semaphore>,
     guacd_addr: Option<SocketAddr>,
     recordings: Arc<RecordingStore>,
-    tls_enabled: bool,
+    pub(super) tls_enabled: bool,
     scheme: &'static str,
     fleet_addr: String,
     fleet_tls: bool,
@@ -607,8 +608,15 @@ async fn dispatch_request(
                 "level": principal.as_ref().map(|p| p.level),
                 "token_name": principal.as_ref().map(|p| p.token_name.clone()),
                 "shell_recording": app.shell_recording().as_str(),
+                "sso_enabled": rmm_api::has_sso(app),
             }),
         );
+    }
+    if method == "GET" && path == "/auth/oidc/login" {
+        return rmm_api::oidc_login(app).await;
+    }
+    if method == "GET" && path == "/auth/oidc/callback" {
+        return rmm_api::oidc_callback(app, req, peer).await;
     }
     if method == "POST" && path == "/api/login" {
         return handle_login(app, req, peer);
@@ -644,6 +652,15 @@ async fn dispatch_request(
         }
         return resp;
     }
+
+    // R10: group-bound principals only reach workers in their scope. Session routes skip it.
+    let identity = match rmm_api::scope_gate(app, req, identity) {
+        Ok(identity) => identity,
+        Err(resp) => {
+            audit_admin_request(app, req, actor, &resp);
+            return resp;
+        }
+    };
 
     if method == "GET" && path == "/api/audit" {
         return handle_audit_query(app, req, &identity);
@@ -920,7 +937,12 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
     }
 
     if req.method == "DELETE" {
-        return matches!(segs.as_slice(), ["tunnels", _]).then_some("close tunnel");
+        return match segs.as_slice() {
+            ["tunnels", _] => Some("close tunnel"),
+            ["groups", _] => Some("group binding change"),
+            ["webhooks", _] => Some("webhook change"),
+            _ => None,
+        };
     }
 
     if req.method == "PATCH" {
@@ -932,6 +954,10 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
         return None;
     }
     match segs.as_slice() {
+        ["groups"] => Some("group binding change"),
+        ["webhooks"] => Some("webhook change"),
+        ["jobs"] => Some("scheduled job create"),
+        ["device-owners"] => Some("device owner change"),
         ["files", "copy"] => Some("worker-to-worker file copy"),
         ["tunnels"] | ["tunnels", "vnc" | "rdp"] => Some("network tunnel"),
         ["workers", _, "leases"] => Some("task lease grant"),
@@ -1100,6 +1126,21 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         ["approvals", id] if method == "POST" => {
             ("approval.resolve".to_string(), Some((*id).to_string()))
         }
+        ["groups"] if method == "POST" => ("group.create".to_string(), None),
+        ["groups", id] if method == "DELETE" => {
+            ("group.delete".to_string(), Some((*id).to_string()))
+        }
+        ["webhooks"] if method == "POST" => ("webhook.create".to_string(), None),
+        ["webhooks", id] if method == "DELETE" => {
+            ("webhook.delete".to_string(), Some((*id).to_string()))
+        }
+        ["jobs"] if method == "POST" => ("job.create".to_string(), None),
+        ["jobs", id] if method == "DELETE" => ("job.delete".to_string(), Some((*id).to_string())),
+        ["device-owners"] if method == "POST" => ("device_owner.set".to_string(), None),
+        ["workers", id, "inventory"] if method == "POST" => (
+            "worker.inventory.collect".to_string(),
+            Some((*id).to_string()),
+        ),
         ["agent", op] => (format!("admin_agent.{op}"), None),
         ["logout"] => ("admin.logout".to_string(), None),
         ["reauth"] => ("admin.reauth".to_string(), None),
@@ -1174,6 +1215,17 @@ fn record_admin_audit(
         "dst_path",
         "overwrite",
         "mkdir",
+        "subject",
+        "scope_tags",
+        "worker_id",
+        "user_sub",
+        "kind",
+        "schedule",
+        "run_if_offline",
+        "idempotency_key",
+        "expires_at",
+        "format",
+        "events",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
@@ -1295,6 +1347,7 @@ fn record_admin_audit(
             "expires_at",
             "revoked",
             "audit_head",
+            "created",
         ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());
@@ -1637,6 +1690,10 @@ async fn dispatch_authenticated(
             .header("Set-Cookie", build_clear_cookie(app.tls_enabled));
     }
 
+    if let Some(resp) = rmm_api::dispatch(app, req, identity).await {
+        return resp;
+    }
+
     match (method, path) {
         ("GET", "/api/tunnels") => {
             HttpResponse::json(200, &json!({ "tunnels": app.core.fleet.list_tunnels() }))
@@ -1672,7 +1729,7 @@ async fn dispatch_authenticated(
             &json!({
                 "server_version": env!("CARGO_PKG_VERSION"),
                 "persistent": app.core.fleet.inventory.is_persistent(),
-                "workers": app.core.list_workers(),
+                "workers": visible_workers(app, identity),
             }),
         ),
         ("GET", "/api/workers/install-command") => handle_install_command(app, req, actor),
@@ -1782,6 +1839,16 @@ async fn dispatch_authenticated(
             }
             if let Err(msg) = validate_patch_body(&body) {
                 return HttpResponse::error_json(400, &msg);
+            }
+            if (body.extra_tags.is_some()
+                || body.removed_tags.is_some()
+                || body.approved_tags.is_some())
+                && !rmm_api::may_change_tags(app, identity, id, body.extra_tags.as_deref())
+            {
+                return HttpResponse::error_json(
+                    403,
+                    "changing tags needs admin scope on both the old and the new tags",
+                );
             }
             let mut view = match app.core.patch_worker(
                 id,
@@ -2402,11 +2469,13 @@ async fn dispatch_authenticated(
                 Ok(b) => b,
                 Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
             };
-            match app.bulk.start(
+            let allowed = rmm_api::allowed_workers(app, identity, AdminLevel::Operator);
+            match app.bulk.start_scoped(
                 body,
                 actor.clone(),
                 TaskActor::from_audit("admin", actor),
                 None,
+                allowed.as_ref(),
             ) {
                 Ok((bulk_id, workers)) => {
                     HttpResponse::json(202, &json!({ "bulk_id": bulk_id, "workers": workers }))
@@ -2492,11 +2561,13 @@ async fn dispatch_authenticated(
                 runbook_id: Some(rb.id.clone()),
                 runbook_name: Some(rb.name.clone()),
             };
-            match app.bulk.start(
+            let allowed = rmm_api::allowed_workers(app, identity, AdminLevel::Operator);
+            match app.bulk.start_scoped(
                 bulk_body,
                 actor.clone(),
                 TaskActor::from_audit("admin", actor),
                 None,
+                allowed.as_ref(),
             ) {
                 Ok((bulk_id, workers)) => {
                     let _ = app.core.runbooks.mark_run(&rb.id, &bulk_id);
@@ -2916,6 +2987,18 @@ async fn dispatch_authenticated(
     }
 }
 
+/// `GET /api/workers`, limited to the caller's group scope.
+fn visible_workers(
+    app: &AdminAppState,
+    identity: &AdminIdentity,
+) -> Vec<crate::fleet::inventory::WorkerInventoryView> {
+    let mut workers = app.core.list_workers();
+    if let Some(allowed) = rmm_api::allowed_workers(app, identity, AdminLevel::Viewer) {
+        workers.retain(|w| allowed.contains(&w.id));
+    }
+    workers
+}
+
 fn map_runbook_err(err: RunbookError) -> HttpResponse {
     match err {
         RunbookError::Invalid(msg) => HttpResponse::error_json(400, &msg),
@@ -2936,7 +3019,7 @@ fn serve_admin_html(host: &str) -> HttpResponse {
     HttpResponse::html(200, html).header("Content-Security-Policy", csp)
 }
 
-fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+pub(super) fn query_param(query: Option<&str>, key: &str) -> Option<String> {
     for pair in query.unwrap_or("").split('&') {
         if pair.is_empty() {
             continue;
@@ -3537,7 +3620,9 @@ async fn handle_worker_shell<R, W>(
                 }
             };
             let actor = admin_actor(&identity, peer);
-            if identity.principal.level < AdminLevel::Admin {
+            let in_scope = rmm_api::scope_gate(app, req, identity.clone())
+                .is_ok_and(|i| i.principal.level >= AdminLevel::Admin);
+            if identity.principal.level < AdminLevel::Admin || !in_scope {
                 reject_shell_open(
                     app,
                     &mut writer,
@@ -4589,7 +4674,7 @@ fn authorize_sse(
             &format!("insufficient role: requires {needed}"),
         ));
     }
-    Ok(identity)
+    rmm_api::scope_gate(app, req, identity)
 }
 
 async fn handle_fleet_sse<W: AsyncWrite + Unpin>(
@@ -5023,7 +5108,7 @@ async fn write_bulk_sse_event<W: AsyncWrite + Unpin>(
     writer.write_all(frame.as_bytes()).await
 }
 
-fn build_session_cookie(sid: &str, tls_enabled: bool) -> String {
+pub(super) fn build_session_cookie(sid: &str, tls_enabled: bool) -> String {
     if tls_enabled {
         format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Secure")
     } else {

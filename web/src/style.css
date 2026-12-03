@@ -3567,3 +3567,56 @@ pre,
   margin-top: 3px;
   flex-shrink: 0;
 }
+
+/* F9 sparklines */
+.spark-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
+.spark-label {
+  width: 28px;
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+
+/* F23 command palette */
+.palette-backdrop {
+  align-items: flex-start;
+  padding-top: 12vh;
+}
+
+.palette {
+  width: min(640px, 92vw);
+  padding: 12px;
+}
+
+.palette-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.palette-item-active {
+  background: var(--bg-hover);
+}
+
+.palette-label {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}

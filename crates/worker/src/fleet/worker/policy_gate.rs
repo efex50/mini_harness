@@ -383,6 +383,7 @@ impl WorkerRuntime {
         match req.method.as_str() {
             "ping"
             | "worker/logs"
+            | "worker/inventory_collect"
             | "worker/processes"
             | "worker/kill"
             | "worker/control"

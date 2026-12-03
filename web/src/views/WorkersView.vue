@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { ApiError, fetchApprovals, resolveApproval } from '@/api/http';
 import EnrollWorkerModal from '@/components/EnrollWorkerModal.vue';
 import SecretCard from '@/components/SecretCard.vue';
+import Sparkline from '@/components/Sparkline.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import WorkerConsoleDrawer from '@/components/WorkerConsoleDrawer.vue';
 import WorkerFilesDrawer from '@/components/WorkerFilesDrawer.vue';
@@ -31,7 +33,16 @@ const pendingApprovals = ref<FleetApproval[]>([]);
 const resolvingApprovalIds = ref<Set<string>>(new Set());
 
 const statusFilter = ref<'all' | 'online' | 'offline' | 'mismatch'>('all');
+const route = useRoute();
 const query = ref('');
+// The command palette links here as `/workers?q=<id>`.
+watch(
+  () => route.query.q,
+  (q) => {
+    if (typeof q === 'string') query.value = q;
+  },
+  { immediate: true }
+);
 const busyIds = ref<Set<string>>(new Set());
 const nowSecs = ref(Math.floor(Date.now() / 1000));
 let ticker: number | null = null;
@@ -54,6 +65,10 @@ onMounted(() => {
   }
   ticker = window.setInterval(() => {
     nowSecs.value = Math.floor(Date.now() / 1000);
+    // Health samples arrive with heartbeats, which emit no fleet event.
+    if (nowSecs.value % 15 === 0) {
+      void fleet.refreshWorkers().catch(() => {});
+    }
   }, 1000);
 });
 
@@ -685,6 +700,14 @@ function closeReactivateModal(): void {
                       <span v-if="healthFor(w).diskFreeLabel" title="Disk free">{{ healthFor(w).diskFreeLabel }}</span>
                       <span v-if="healthFor(w).diskFreeLabel && healthFor(w).uptimeLabel"> · </span>
                       <span v-if="healthFor(w).uptimeLabel" title="Uptime">up {{ healthFor(w).uptimeLabel }}</span>
+                    </div>
+                    <div
+                      v-if="(w.health_history?.length ?? 0) > 1"
+                      :data-testid="`worker-sparklines-${w.id}`"
+                    >
+                      <Sparkline label="cpu" :values="w.health_history!.map((s) => s.cpu_load)" />
+                      <Sparkline label="mem" :values="w.health_history!.map((s) => s.mem_pct)" />
+                      <Sparkline label="disk" :values="w.health_history!.map((s) => s.disk_pct)" />
                     </div>
                   </template>
                   <span v-else class="text-muted text-xs">—</span>

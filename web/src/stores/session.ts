@@ -13,6 +13,7 @@ export const useSessionStore = defineStore('session', () => {
   const loginError = ref('');
   const level = ref<AdminLevel | null>(null);
   const tokenName = ref('');
+  const ssoEnabled = ref(false);
   const stepUpExpiresAtMs = ref(0);
   const shellRecording = ref<ShellRecordingPolicy>('optional');
 
@@ -56,6 +57,7 @@ export const useSessionStore = defineStore('session', () => {
       authenticated.value = Boolean(res.authenticated);
       level.value = res.level ?? null;
       tokenName.value = res.token_name ?? '';
+      ssoEnabled.value = Boolean(res.sso_enabled);
       csrf.value = res.csrf ?? '';
       if (res.shell_recording) {
         shellRecording.value = res.shell_recording;
@@ -116,6 +118,7 @@ export const useSessionStore = defineStore('session', () => {
     loginError,
     level,
     tokenName,
+    ssoEnabled,
     stepUpExpiresAtMs,
     shellRecording,
     setStepUpRemainingSecs,

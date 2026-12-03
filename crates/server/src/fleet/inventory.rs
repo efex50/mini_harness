@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::fleet::health::WorkerHealth;
 use crate::fleet::proto::WorkerInfo;
+use crate::fleet::store_util;
+use harness_core::inventory_detail::DetailedInventory;
 
 const INVENTORY_FORMAT: u32 = 1;
 /// Minimum interval between throttled (periodic) disk flushes.
@@ -805,6 +807,9 @@ pub struct WorkerInventoryView {
     pub health_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_age_secs: Option<u64>,
+    /// Recent samples, oldest first (F9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health_history: Vec<crate::fleet::registry::HealthSample>,
     #[serde(default)]
     pub has_identity: bool,
     #[serde(default)]
@@ -817,9 +822,201 @@ pub struct WorkerInventoryView {
     pub approved_tags: Option<Vec<String>>,
 }
 
+// ---------------------------------------------------------------- R7 detailed inventory
+
+/// Latest [`DetailedInventory`] per worker, persisted next to the token store.
+pub struct DetailedInventoryStore {
+    path: Option<PathBuf>,
+    docs: Mutex<std::collections::BTreeMap<String, DetailedInventory>>,
+}
+
+impl DetailedInventoryStore {
+    pub fn open(path: Option<PathBuf>) -> anyhow::Result<Self> {
+        let docs = store_util::load(path.as_deref())?;
+        Ok(Self {
+            path,
+            docs: Mutex::new(docs),
+        })
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, DetailedInventory>> {
+        self.docs.lock().expect("detail inventory lock poisoned")
+    }
+
+    pub fn get(&self, worker_id: &str) -> Option<DetailedInventory> {
+        self.lock().get(worker_id).cloned()
+    }
+
+    pub fn all(&self) -> std::collections::BTreeMap<String, DetailedInventory> {
+        self.lock().clone()
+    }
+
+    /// Applies a `worker/inventory_collect` reply. Returns `true` when the content changed.
+    pub fn apply_reply(&self, worker_id: &str, reply: &serde_json::Value) -> anyhow::Result<bool> {
+        let mut docs = self.lock();
+        if reply.get("unchanged").and_then(serde_json::Value::as_bool) == Some(true) {
+            let at = reply
+                .get("collected_at_unix")
+                .and_then(serde_json::Value::as_u64);
+            if let (Some(doc), Some(at)) = (docs.get_mut(worker_id), at) {
+                doc.collected_at_unix = at;
+            }
+            return Ok(false);
+        }
+        let mut doc: DetailedInventory = serde_json::from_value(
+            reply
+                .get("inventory")
+                .cloned()
+                .context("reply has no inventory")?,
+        )?;
+        // Worker data is untrusted: bound it and recompute the hash.
+        doc.sanitize();
+        let changed = docs
+            .get(worker_id)
+            .is_none_or(|old| old.sha256 != doc.sha256);
+        docs.insert(worker_id.to_string(), doc);
+        store_util::save_logged(self.path.as_deref(), &*docs);
+        Ok(changed)
+    }
+
+    pub fn forget(&self, worker_id: &str) {
+        let mut docs = self.lock();
+        if docs.remove(worker_id).is_some() {
+            store_util::save_logged(self.path.as_deref(), &*docs);
+        }
+    }
+}
+
+/// RFC 4180 quoting plus formula-injection neutralization for spreadsheet apps.
+pub fn csv_cell(raw: &str) -> String {
+    let mut cell = raw.to_string();
+    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        cell.insert(0, '\'');
+    }
+    if cell.contains([',', '"', '\n', '\r']) {
+        cell = format!("\"{}\"", cell.replace('"', "\"\""));
+    }
+    cell
+}
+
+fn csv_line(out: &mut String, cells: &[&str]) {
+    let line: Vec<String> = cells.iter().map(|c| csv_cell(c)).collect();
+    out.push_str(&line.join(","));
+    out.push_str("\r\n");
+}
+
+/// One row per worker, or one row per installed package with `software == true`.
+pub fn inventory_csv(rows: &[(String, DetailedInventory)], software: bool) -> String {
+    let mut out = String::new();
+    if software {
+        csv_line(&mut out, &["worker_id", "name", "version", "source"]);
+        for (id, inv) in rows {
+            for p in &inv.software {
+                csv_line(&mut out, &[id, &p.name, &p.version, &p.source]);
+            }
+        }
+        return out;
+    }
+    csv_line(
+        &mut out,
+        &[
+            "worker_id",
+            "os",
+            "os_version",
+            "kernel",
+            "cpu",
+            "cores",
+            "ram_bytes",
+            "model",
+            "serial",
+            "disks",
+            "nics",
+            "software_count",
+            "logged_in",
+            "admins",
+            "collected_at_unix",
+        ],
+    );
+    for (id, inv) in rows {
+        let disks: Vec<String> = inv
+            .hw
+            .disks
+            .iter()
+            .map(|d| format!("{}:{}", d.name, d.size_bytes))
+            .collect();
+        let nics: Vec<String> = inv
+            .hw
+            .nics
+            .iter()
+            .map(|n| format!("{}={}", n.name, n.mac))
+            .collect();
+        csv_line(
+            &mut out,
+            &[
+                id,
+                &inv.os.name,
+                &inv.os.version,
+                &inv.os.kernel,
+                &inv.hw.cpu,
+                &inv.hw.cores.to_string(),
+                &inv.hw.ram_bytes.to_string(),
+                &inv.hw.model,
+                &inv.hw.serial,
+                &disks.join(";"),
+                &nics.join(";"),
+                &inv.software.len().to_string(),
+                &inv.users.logged_in.join(";"),
+                &inv.users.admins.join(";"),
+                &inv.collected_at_unix.to_string(),
+            ],
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_neutralizes_formulas_and_quotes() {
+        for bad in ["=1+1", "+x", "-x", "@SUM(A1)"] {
+            assert!(csv_cell(bad).starts_with('\''), "{bad}");
+        }
+        assert_eq!(csv_cell("plain"), "plain");
+        assert_eq!(csv_cell("a,\"b\""), "\"a,\"\"b\"\"\"");
+        assert_eq!(csv_cell("=a,b"), "\"'=a,b\"");
+        let mut inv = DetailedInventory::default();
+        inv.software
+            .push(harness_core::inventory_detail::SoftwareItem {
+                name: "=HYPERLINK(\"x\")".into(),
+                version: "1".into(),
+                source: "dpkg".into(),
+            });
+        let rows = vec![("w1".to_string(), inv)];
+        assert!(inventory_csv(&rows, true).contains("\"'=HYPERLINK"));
+        assert_eq!(inventory_csv(&rows, false).lines().count(), 2);
+    }
+
+    #[test]
+    fn detail_store_applies_replies_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inv.json");
+        let store = DetailedInventoryStore::open(Some(path.clone())).unwrap();
+        let mut doc = DetailedInventory::default();
+        doc.os.name = "Linux".into();
+        let reply = serde_json::json!({ "unchanged": false, "inventory": doc });
+        assert!(store.apply_reply("w", &reply).unwrap());
+        assert!(!store.apply_reply("w", &reply).unwrap());
+        let unchanged = serde_json::json!({ "unchanged": true, "collected_at_unix": 42 });
+        assert!(!store.apply_reply("w", &unchanged).unwrap());
+        assert_eq!(store.get("w").unwrap().collected_at_unix, 42);
+        assert!(store.apply_reply("w", &serde_json::json!({})).is_err());
+        let reopened = DetailedInventoryStore::open(Some(path)).unwrap();
+        assert_eq!(reopened.get("w").unwrap().os.name, "Linux");
+    }
     use crate::fleet::proto::WorkerCaps;
 
     fn info(id: &str, tags: &[&str]) -> WorkerInfo {
