@@ -3,9 +3,12 @@
 //! One [`UiActor`] task solely owns [`AppState`]. A stdin reader task, background tasks
 //! (ACP session, fleet) and the actor talk over channels; only the writer task writes to
 //! stdout. The actor never awaits network I/O.
-#![deny(clippy::print_stdout)]
+//!
+//! Two protocols share the actor: the legacy `ui/action` single session, and the multi-tab
+//! methods where every tab owns a [`ReplCore`] and this module carries out its effects.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +16,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::Parser;
+use harness_diag::LogStore;
+use repl_core::{
+    ApprovalDecision, ApprovalView, Catalog, CatalogItem, CoreInput, Effect, NoticeLevel,
+    ReplCommand, ReplCore, ReplEvent, SessionEvent, SessionLock, StatusSnapshot, TranscriptOp,
+    UiIntent, sha256_hex,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -26,7 +35,9 @@ use crate::fleet::ctl::{
     FleetClientTarget, FleetListSnapshot, OutputFormat, fetch_fleet_list,
     resolve_fleet_client_target, run_fleet_exec,
 };
+use crate::fleet::profiles::{default_profiles_path, load_profiles};
 use crate::fleet::proto::{random_hex_secure, validate_worker_id};
+use crate::log_forwarder::{LogForwarder, LogSubscription};
 use crate::session::SessionSwitcher;
 use crate::settings::load_settings;
 use crate::tls::TlsClientOptions;
@@ -45,6 +56,32 @@ pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 pub const ERR_STALE_APPROVAL: i64 = -32001;
 pub const ERR_DENIED: i64 = -32002;
+/// The decision does not match the diff that is pending; the request stays open.
+pub const ERR_STALE_HASH: i64 = -32003;
+pub const DEFAULT_TAB: &str = "t1";
+
+const MAX_TABS: usize = 16;
+const MAX_TAB_HISTORY: usize = 2000;
+const DEFAULT_LOG_SNAPSHOT: usize = 1000;
+const TAB_METHODS: [&str; 17] = [
+    "tab/open",
+    "tab/close",
+    "tab/focus",
+    "repl/submit",
+    "repl/cancel",
+    "repl/complete",
+    "approval/decide",
+    "ui/pick_result",
+    "view/resync",
+    "log/subscribe",
+    "log/unsubscribe",
+    "log/resync",
+    "log/clear",
+    "log/export",
+    "log/get",
+    "panel/action",
+    "ui/action",
+];
 
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_REASON_BYTES: usize = 1024;
@@ -192,6 +229,39 @@ pub enum Event {
     ModelSwitched(Result<String, String>),
     Workers(Result<FleetListSnapshot, String>),
     Settings(Vec<String>),
+    /// Background work belonging to one tab.
+    Tab {
+        tab: String,
+        event: TabEvent,
+    },
+}
+
+/// Session facts gathered off the actor.
+#[derive(Debug, Clone, Default)]
+pub struct SessionInfo {
+    pub backend: String,
+    pub session_id: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub models: Vec<String>,
+    pub reasoning_levels: Vec<String>,
+    pub usage: Vec<String>,
+}
+
+pub enum TabEvent {
+    Ready(Arc<AcpSession>, SessionInfo),
+    Failed(String),
+    Harness(HarnessEvent),
+    Permission {
+        pending: PendingPermission,
+        diff: DiffData,
+    },
+    PromptDone {
+        turn: u64,
+        result: Result<String, String>,
+    },
+    Info(Result<SessionInfo, String>),
+    Timer(u64),
 }
 
 pub enum Inbound {
@@ -231,6 +301,8 @@ pub struct BridgeConfig {
     pub fleet: Option<FleetClientTarget>,
     pub allow_auto_all: bool,
     pub approval_ttl: Duration,
+    /// `None` disables the `log/*` methods.
+    pub logs: Option<LogStore>,
 }
 
 impl Default for BridgeConfig {
@@ -241,6 +313,7 @@ impl Default for BridgeConfig {
             fleet: None,
             allow_auto_all: true,
             approval_ttl: APPROVAL_TTL,
+            logs: None,
         }
     }
 }
@@ -296,8 +369,137 @@ struct PanelState {
     full: bool,
 }
 
+struct TabApproval {
+    view: ApprovalView,
+    diff: DiffData,
+    pending: PendingPermission,
+    expires: Instant,
+}
+
+/// One Neovim tabpage: its REPL core and the session behind it.
+struct TabState {
+    core: ReplCore,
+    lock: Option<SessionLock>,
+    session: Option<Arc<AcpSession>>,
+    /// Last status reported by the core.
+    status: StatusSnapshot,
+    /// Revision of the transcript patches sent for this tab.
+    rev: u64,
+    spec: Option<SessionSpec>,
+    profile: Option<String>,
+    permission: PermissionMode,
+    show_thoughts: bool,
+    info: SessionInfo,
+    connecting: bool,
+    /// Ordinal of the latest `SendPrompt`, as the core counts turns.
+    turn: u64,
+    pending_prompt: Option<String>,
+    done_tx: Option<mpsc::UnboundedSender<(u64, Result<String, String>)>>,
+    tasks: Vec<JoinHandle<()>>,
+    approvals: BTreeMap<u64, TabApproval>,
+    next_approval: u64,
+    pick: Option<u64>,
+    history: Vec<String>,
+}
+
+impl TabState {
+    fn new(spec: Option<SessionSpec>, profile: Option<String>) -> Self {
+        let config = spec.as_ref().map(|s| &s.config);
+        let mut tab = Self {
+            core: ReplCore::new(),
+            lock: None,
+            session: None,
+            status: StatusSnapshot::default(),
+            rev: 0,
+            profile,
+            permission: config.map_or(PermissionMode::AutoRead, |c| c.permission),
+            show_thoughts: config.is_some_and(|c| c.show_thoughts),
+            info: SessionInfo {
+                backend: config.map(|c| c.backend.to_string()).unwrap_or_default(),
+                model: config.and_then(|c| c.model.clone()),
+                reasoning: config.and_then(|c| c.reasoning.clone()),
+                ..SessionInfo::default()
+            },
+            connecting: false,
+            turn: 0,
+            pending_prompt: None,
+            done_tx: None,
+            tasks: Vec::new(),
+            approvals: BTreeMap::new(),
+            next_approval: 0,
+            pick: None,
+            history: Vec::new(),
+            spec,
+        };
+        // Nobody is listening yet; the effects are re-derived from the core on demand.
+        let status = tab.status_input();
+        tab.core
+            .handle(CoreInput::Cmd(ReplCommand::SetStatus(status.clone())));
+        tab.status = status;
+        let catalog = tab.catalog_input();
+        tab.core
+            .handle(CoreInput::Cmd(ReplCommand::UpdateCatalog(catalog)));
+        tab
+    }
+
+    fn status_input(&self) -> StatusSnapshot {
+        StatusSnapshot {
+            backend: self.info.backend.clone(),
+            model: self.info.model.clone(),
+            reasoning: self.info.reasoning.clone(),
+            mode: Some(self.permission),
+            session_id: (!self.info.session_id.is_empty()).then(|| self.info.session_id.clone()),
+            busy: self.status.busy,
+            queued: self.status.queued,
+        }
+    }
+
+    fn catalog_input(&self) -> Catalog {
+        let items = |values: &[&str]| -> Vec<CatalogItem> {
+            values.iter().map(|v| CatalogItem::new(*v, "")).collect()
+        };
+        let owned = |values: &[String]| -> Vec<CatalogItem> {
+            values
+                .iter()
+                .map(|v| CatalogItem::new(v.clone(), ""))
+                .collect()
+        };
+        Catalog {
+            // `/backend` is not switchable in this frontend, so no picker is offered.
+            models: owned(&self.info.models),
+            reasoning: owned(&self.info.reasoning_levels),
+            modes: items(&["auto-read", "plan", "ask", "auto-all"]),
+            ..Catalog::default()
+        }
+    }
+
+    fn server(&self) -> Option<&str> {
+        self.spec.as_ref().and_then(|s| s.remote_addr.as_deref())
+    }
+
+    fn status_json(&self) -> Value {
+        let s = &self.status;
+        json!({
+            "backend": s.backend,
+            "model": s.model,
+            "reasoning": s.reasoning,
+            "mode": s.mode.map(|m| m.to_string()),
+            "session_id": s.session_id,
+            "busy": s.busy,
+            "queued": s.queued,
+            "server": self.server(),
+            "profile": self.profile,
+        })
+    }
+}
+
 /// Everything the UI shows. Owned exclusively by [`UiActor`].
 struct AppState {
+    tabs: BTreeMap<String, TabState>,
+    active_tab: String,
+    next_tab: u64,
+    /// The client speaks the multi-tab protocol, so legacy buffer patches are not sent.
+    native: bool,
     initialized: bool,
     session: Option<Arc<AcpSession>>,
     connecting: bool,
@@ -322,7 +524,12 @@ struct AppState {
 impl AppState {
     fn new(cfg: &BridgeConfig) -> Self {
         let spec = cfg.session.as_ref().map(|s| &s.config);
+        let first = TabState::new(cfg.session.clone(), None);
         Self {
+            tabs: BTreeMap::from([(DEFAULT_TAB.to_string(), first)]),
+            active_tab: DEFAULT_TAB.to_string(),
+            next_tab: 2,
+            native: false,
             initialized: false,
             session: None,
             connecting: false,
@@ -610,9 +817,25 @@ pub struct UiActor {
     outbox: VecDeque<Value>,
     session_token: String,
     tasks: Vec<JoinHandle<()>>,
+    logs: Option<LogForwarder>,
+    /// Tab that subscribed to the log stream.
+    log_tab: Option<String>,
 }
 
 impl UiActor {
+    fn new(cfg: BridgeConfig, inbound: mpsc::Sender<Inbound>) -> anyhow::Result<Self> {
+        Ok(Self {
+            state: AppState::new(&cfg),
+            logs: cfg.logs.clone().map(LogForwarder::new),
+            log_tab: None,
+            cfg,
+            inbound,
+            outbox: VecDeque::new(),
+            session_token: random_hex_secure(16)?,
+            tasks: Vec::new(),
+        })
+    }
+
     fn toast(&mut self, level: &str, msg: impl Into<String>) {
         let msg = msg.into();
         self.state.log(format!("[{level}] {msg}"));
@@ -628,8 +851,13 @@ impl UiActor {
         let Some(a) = self.state.approvals.get(index) else {
             return;
         };
+        let method = if self.state.native {
+            "approval/requested"
+        } else {
+            "view/open_diff"
+        };
         let msg = notification(
-            "view/open_diff",
+            method,
             json!({
                 "approval_id": a.id,
                 "path": a.diff.path,
@@ -687,13 +915,14 @@ impl UiActor {
             return;
         };
         let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+        let mark = self.outbox.len();
         let result = match method {
             "ui/init" => self.ui_init(&params),
-            "ui/action" if !self.state.initialized => {
+            known if TAB_METHODS.contains(&known) && !self.state.initialized => {
                 Err((ERR_INVALID_REQUEST, "call ui/init first".into()))
             }
             "ui/action" => parse_action(params).and_then(|a| self.action(a)),
-            other => Err((ERR_METHOD_NOT_FOUND, format!("method not found: {other}"))),
+            other => self.tab_method(other, &params),
         };
         // JSON-RPC notifications get no response.
         let Some(id) = id else {
@@ -707,10 +936,11 @@ impl UiActor {
             Err(err) => error_response(id, err),
         };
         // The response must precede any notification the request produced.
-        let pos = if method == "ui/init" {
-            0
-        } else {
-            self.outbox.len()
+        let pos = match method {
+            "ui/init" => 0,
+            // The client must learn the new id before notifications that carry it.
+            "tab/open" => mark.min(self.outbox.len()),
+            _ => self.outbox.len(),
         };
         self.outbox.insert(pos, response);
     }
@@ -722,6 +952,7 @@ impl UiActor {
             )));
         }
         self.state.initialized = true;
+        self.state.native = params.get("nvim_version").is_some() || params.get("panels").is_some();
         // Drop notifications queued for a previous view; everything is resent.
         self.outbox
             .retain(|m| m.get("method").is_none_or(|v| v == "view/toast"));
@@ -731,6 +962,19 @@ impl UiActor {
         }
         for i in 0..self.state.approvals.len() {
             self.send_open_diff(i);
+        }
+        if self.state.native {
+            let ids: Vec<String> = self.state.tabs.keys().cloned().collect();
+            for id in &ids {
+                self.announce_tab(id);
+            }
+            for panel in ["servers", "recordings", "debug"] {
+                self.push_panel(panel);
+            }
+            let active = self.state.active_tab.clone();
+            self.connect_tab(&active);
+        } else {
+            self.connect_session();
         }
         let panels: serde_json::Map<String, Value> = Panel::ALL
             .into_iter()
@@ -745,6 +989,8 @@ impl UiActor {
             "session_id": UI_SESSION_ID,
             "harness_bin": self.cfg.harness_bin,
             "panels": panels,
+            "tab": self.state.active_tab,
+            "workspace_root": self.cfg.session.as_ref().map(|s| s.guard.root().display().to_string()),
         }))
     }
 
@@ -1226,6 +1472,7 @@ impl UiActor {
                 self.state.settings = lines;
                 self.state.dirty(Panel::Settings);
             }
+            Event::Tab { tab, event } => self.handle_tab_event(&tab, event),
         }
     }
 
@@ -1279,6 +1526,17 @@ impl UiActor {
         if !self.state.initialized {
             return;
         }
+        if self.state.native {
+            for panel in [Panel::Workers, Panel::Approvals, Panel::Settings] {
+                if self.outbox.len() < OUTBOX_PATCH_LIMIT
+                    && let Some(state) = self.state.panels.get_mut(&panel)
+                    && std::mem::take(&mut state.dirty)
+                {
+                    self.push_panel(panel.name());
+                }
+            }
+            return;
+        }
         for panel in Panel::ALL {
             // While the writer is behind, panels stay dirty and coalesce.
             if self.outbox.len() >= OUTBOX_PATCH_LIMIT {
@@ -1297,7 +1555,6 @@ impl UiActor {
         mut rx: mpsc::Receiver<Inbound>,
         out: mpsc::Sender<Value>,
     ) -> ExitReason {
-        self.connect_session();
         if self.cfg.fleet.is_some() {
             self.refresh_workers();
         }
@@ -1329,6 +1586,7 @@ impl UiActor {
                         );
                         self.handle(msg);
                         self.apply_permission().await;
+                        self.apply_tab_permissions().await;
                         self.start_queued_prompt();
                         if session_event {
                             self.sync_session_info().await;
@@ -1337,8 +1595,11 @@ impl UiActor {
                 },
                 _ = flush.tick() => {
                     self.expire_approvals();
+                    self.expire_tab_approvals();
                     self.flush_panels();
+                    self.flush_logs();
                 }
+                () = next_log(&mut self.logs) => {}
                 _ = fleet_tick.tick() => {
                     // Only poll a fleet server that has answered before.
                     if self.state.workers.is_some() {
@@ -1364,6 +1625,7 @@ impl UiActor {
 
     async fn shutdown(&mut self) {
         self.reject_all_approvals();
+        self.shutdown_tabs().await;
         if let Some(session) = &self.state.session
             && self.state.busy
         {
@@ -1408,6 +1670,1425 @@ fn approve_decision(pending: &PendingPermission, scope: ApproveScope) -> Permiss
         ApproveScope::Session => find("allow_always")
             .or(once)
             .map_or(PermissionDecision::Reject, PermissionDecision::AllowAlways),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-tab protocol
+// ---------------------------------------------------------------------------
+
+async fn next_log(logs: &mut Option<LogForwarder>) {
+    match logs {
+        Some(logs) => logs.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn opt_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(invalid_params(format!("`{key}` must be a string"))),
+    }
+}
+
+fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
+    opt_str(params, key)?.ok_or_else(|| invalid_params(format!("missing `{key}`")))
+}
+
+fn u64_param(params: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| {
+        let v = params.get(*k)?;
+        v.as_u64().or_else(|| v.as_str()?.parse().ok())
+    })
+}
+
+fn catalog_json(tab: &str, catalog: &Catalog) -> Value {
+    // The Lua completer reads `value`/`name`, not `id`.
+    let items = |values: &[CatalogItem]| -> Vec<Value> {
+        values
+            .iter()
+            .map(|v| json!({"id": v.id, "value": v.id, "description": v.description}))
+            .collect()
+    };
+    json!({
+        "tab": tab,
+        "commands": catalog.commands,
+        "backends": items(&catalog.backends),
+        "models": items(&catalog.models),
+        "reasoning": items(&catalog.reasoning),
+        "modes": items(&catalog.modes),
+        "sessions": items(&catalog.sessions),
+        "roles": items(&catalog.roles),
+    })
+}
+
+fn wire_op(op: TranscriptOp) -> Value {
+    match op {
+        TranscriptOp::Append { block } => {
+            let mut text = block.text;
+            if text.is_empty()
+                && let Some(title) = &block.title
+            {
+                text = format!("{title}\n");
+            }
+            json!({"op": "begin", "id": block.id, "block_kind": block.kind, "title": block.title, "text": text})
+        }
+        TranscriptOp::Delta { id, text } => json!({"op": "delta", "id": id, "text": text}),
+        TranscriptOp::Finish { id, status } => {
+            json!({"op": "finish", "id": id, "status": status})
+        }
+        TranscriptOp::Clear => json!({"op": "clear"}),
+    }
+}
+
+fn approval_wire_id(tab: &str, id: u64) -> String {
+    format!("ap_{tab}_{id}")
+}
+
+fn approval_json(tab: &str, a: &TabApproval) -> Value {
+    let wire = approval_wire_id(tab, a.view.id);
+    json!({
+        "tab": tab,
+        "approval_id": wire,
+        "id": wire,
+        "tool": a.view.tool,
+        "summary": a.view.summary,
+        "path": a.diff.path,
+        "filetype": a.diff.filetype,
+        "old": a.diff.old,
+        "new": a.diff.new,
+        "hash": a.view.diff_hash,
+    })
+}
+
+fn diff_hash(diff: &DiffData) -> String {
+    sha256_hex(format!("{}\0{}\0{}", diff.path, diff.old, diff.new).as_bytes())
+}
+
+async fn session_info(session: &AcpSession) -> SessionInfo {
+    let models = session.models();
+    let models = models.read().await;
+    SessionInfo {
+        backend: session.backend().to_string(),
+        session_id: session.session_id().to_string(),
+        model: models.current_model.clone(),
+        reasoning: models.current_reasoning.clone(),
+        models: models.available.iter().map(|m| m.id.clone()).collect(),
+        reasoning_levels: models
+            .available_reasoning
+            .iter()
+            .map(|m| m.id.clone())
+            .collect(),
+        usage: session.usage_stats().report_lines(),
+    }
+}
+
+/// Forwards one tab's session events. Completion of a prompt is delivered only after every
+/// event queued before it, so the tail of an answer is never dropped as stale.
+async fn pump_tab_events(
+    tab: String,
+    mut events: mpsc::UnboundedReceiver<HarnessEvent>,
+    mut done: mpsc::UnboundedReceiver<(u64, Result<String, String>)>,
+    guard: WorkspaceGuard,
+    inbound: mpsc::Sender<Inbound>,
+) {
+    let convert = async |ev: HarnessEvent| match ev {
+        HarnessEvent::PermissionPrompt(pending) => {
+            let guard = guard.clone();
+            let (title, summary, input) = (
+                pending.title.clone(),
+                pending.summary.clone(),
+                pending.input.clone(),
+            );
+            let diff =
+                tokio::task::spawn_blocking(move || build_diff(&guard, &title, &summary, &input))
+                    .await
+                    .unwrap_or_default();
+            TabEvent::Permission { pending, diff }
+        }
+        other => TabEvent::Harness(other),
+    };
+    let send = async |event: TabEvent| {
+        let event = Event::Tab {
+            tab: tab.clone(),
+            event,
+        };
+        inbound.send(Inbound::event(event)).await.is_ok()
+    };
+    loop {
+        tokio::select! {
+            biased;
+            ev = events.recv() => {
+                let Some(ev) = ev else { break };
+                if !send(convert(ev).await).await {
+                    break;
+                }
+            }
+            finished = done.recv() => {
+                let Some((turn, result)) = finished else { break };
+                while let Ok(ev) = events.try_recv() {
+                    send(convert(ev).await).await;
+                }
+                if !send(TabEvent::PromptDone { turn, result }).await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Cancels, then closes, a session that no tab refers to any more.
+async fn close_session(session: Arc<AcpSession>, tasks: Vec<JoinHandle<()>>, busy: bool) {
+    if busy {
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.cancel()).await;
+    }
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+    if let Some(mut session) = Arc::into_inner(session) {
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, session.shutdown()).await;
+    }
+}
+
+fn recording_lines() -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return vec!["# HOME is not set".into()];
+    };
+    let dir = PathBuf::from(home).join(".mini_harness/recordings");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".cast"))
+        .collect();
+    names.sort();
+    names.truncate(200);
+    if names.is_empty() {
+        names.push(format!("# no recordings in {}", dir.display()));
+    }
+    names
+}
+
+/// Saved fleet profiles. Tokens are never rendered.
+fn server_lines() -> Vec<String> {
+    match load_profiles(&default_profiles_path()) {
+        Ok(store) if store.profiles.is_empty() => {
+            vec!["# no saved servers; add one with `fleet login`".into()]
+        }
+        Ok(store) => store
+            .profiles
+            .iter()
+            .map(|(name, p)| {
+                let mark = if store.default.as_ref() == Some(name) {
+                    "*"
+                } else {
+                    " "
+                };
+                let tls = if p.tls || p.ca_cert.is_some() {
+                    "  tls"
+                } else {
+                    ""
+                };
+                format!("{mark} {name}  {}{tls}", p.server)
+            })
+            .collect(),
+        Err(err) => vec![format!("# {err:#}")],
+    }
+}
+
+impl UiActor {
+    fn notify_ui(&mut self, method: &str, params: Value) {
+        if self.state.initialized {
+            self.outbox.push_back(notification(method, params));
+        }
+    }
+
+    fn tab_notice(&mut self, tab: &str, level: NoticeLevel, text: impl Into<String>) {
+        let text = text.into();
+        self.notify_ui(
+            "notify",
+            json!({"tab": tab, "level": level, "message": text}),
+        );
+    }
+
+    /// Appends transcript operations, merging into a patch that has not been written yet.
+    fn push_patch(&mut self, tab: &str, ops: &mut Vec<Value>) {
+        let Some(state) = self.state.tabs.get_mut(tab) else {
+            return;
+        };
+        if ops.is_empty() || !self.state.initialized {
+            ops.clear();
+            return;
+        }
+        state.rev += 1;
+        if let Some(last) = self.outbox.back_mut()
+            && last["method"] == "view/patch"
+            && last["params"]["tab"] == tab
+            && let Some(queued) = last["params"]["ops"].as_array_mut()
+        {
+            queued.append(ops);
+            last["params"]["rev"] = json!(state.rev);
+            return;
+        }
+        let params = json!({"tab": tab, "rev": state.rev, "ops": std::mem::take(ops)});
+        self.outbox.push_back(notification("view/patch", params));
+    }
+
+    /// Sends a tab's status, catalog and pending approvals.
+    fn announce_tab(&mut self, id: &str) {
+        let Some(tab) = self.state.tabs.get(id) else {
+            return;
+        };
+        let status = json!({"tab": id, "status": tab.status_json()});
+        let catalog = catalog_json(id, tab.core.catalog());
+        let approvals: Vec<Value> = tab
+            .approvals
+            .values()
+            .map(|a| approval_json(id, a))
+            .collect();
+        self.notify_ui("status/update", status);
+        self.notify_ui("catalog/update", catalog);
+        for approval in approvals {
+            self.notify_ui("approval/requested", approval);
+        }
+    }
+
+    fn feed(&mut self, id: &str, input: CoreInput) {
+        if let Some(tab) = self.state.tabs.get_mut(id) {
+            let effects = tab.core.handle(input);
+            self.run_effects(id, effects);
+        }
+    }
+
+    /// Pushes changed session facts through the core.
+    fn sync_tab(&mut self, id: &str) {
+        let Some(tab) = self.state.tabs.get(id) else {
+            return;
+        };
+        let (status, catalog) = (tab.status_input(), tab.catalog_input());
+        self.feed(id, CoreInput::Cmd(ReplCommand::UpdateCatalog(catalog)));
+        self.feed(id, CoreInput::Cmd(ReplCommand::SetStatus(status)));
+        self.state.dirty(Panel::Settings);
+    }
+
+    /// Carries out effects in order; inputs they produce are handled after the batch.
+    fn run_effects(&mut self, id: &str, effects: Vec<Effect>) {
+        let mut queue: VecDeque<Effect> = effects.into();
+        let mut ops = Vec::new();
+        while let Some(effect) = queue.pop_front() {
+            if let Effect::Emit(ReplEvent::Transcript(op)) = effect {
+                ops.push(wire_op(op));
+                continue;
+            }
+            self.push_patch(id, &mut ops);
+            let follow_up = match effect {
+                Effect::Emit(event) => {
+                    self.emit(id, event);
+                    None
+                }
+                Effect::SendPrompt(text) => self.send_tab_prompt(id, text),
+                Effect::CancelTurn => self.cancel_tab_turn(id),
+                Effect::ReplyApproval {
+                    id: approval,
+                    decision,
+                } => {
+                    self.reply_approval(id, approval, &decision);
+                    None
+                }
+                Effect::RunSlash { name, args } => {
+                    self.run_slash(id, &name, &args);
+                    None
+                }
+                Effect::StartTimer { token, after_ms } => {
+                    let inbound = self.inbound.clone();
+                    let tab = id.to_string();
+                    self.tasks.retain(|t| !t.is_finished());
+                    self.tasks.push(tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                        let event = Event::Tab {
+                            tab,
+                            event: TabEvent::Timer(token),
+                        };
+                        let _ = inbound.send(Inbound::event(event)).await;
+                    }));
+                    None
+                }
+                // The agent session records its own turns; the UI keeps the input history.
+                Effect::PersistHistory(_) => None,
+            };
+            if let Some(event) = follow_up
+                && let Some(tab) = self.state.tabs.get_mut(id)
+            {
+                queue.extend(tab.core.handle(CoreInput::Session(event)));
+            }
+        }
+        self.push_patch(id, &mut ops);
+    }
+
+    fn emit(&mut self, id: &str, event: ReplEvent) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        match event {
+            // Batched by `run_effects`.
+            ReplEvent::Transcript(_) => {}
+            ReplEvent::Notice { level, text } => self.tab_notice(id, level, text),
+            ReplEvent::Status(status) => {
+                tab.status = status;
+                let params = json!({"tab": id, "status": tab.status_json()});
+                self.notify_ui("status/update", params);
+            }
+            ReplEvent::Catalog(catalog) => {
+                self.notify_ui("catalog/update", catalog_json(id, &catalog));
+            }
+            ReplEvent::HistoryAppend(entry) => {
+                if tab.history.len() >= MAX_TAB_HISTORY {
+                    tab.history.remove(0);
+                }
+                tab.history.push(entry.clone());
+                self.notify_ui("history/append", json!({"tab": id, "entry": entry}));
+            }
+            ReplEvent::ApprovalRequested(view) => {
+                if let Some(approval) = tab.approvals.get(&view.id) {
+                    let params = approval_json(id, approval);
+                    self.notify_ui("approval/requested", params);
+                }
+            }
+            ReplEvent::ApprovalResolved { id: approval } => {
+                self.state.dirty(Panel::Approvals);
+                let wire = approval_wire_id(id, approval);
+                self.notify_ui("approval/resolved", json!({"tab": id, "approval_id": wire}));
+            }
+            ReplEvent::Intent(intent) => self.emit_intent(id, intent),
+        }
+    }
+
+    /// The Neovim runtime treats every `ui/intent` as a picker, so only pickers use it.
+    fn emit_intent(&mut self, id: &str, intent: UiIntent) {
+        match intent {
+            UiIntent::OpenPicker {
+                pick_id,
+                command,
+                items,
+            } => {
+                if let Some(tab) = self.state.tabs.get_mut(id) {
+                    tab.pick = Some(pick_id);
+                }
+                let items: Vec<Value> = items
+                    .iter()
+                    .map(|i| json!({"id": i.id, "value": i.id, "label": i.id, "description": i.description}))
+                    .collect();
+                self.notify_ui(
+                    "ui/intent",
+                    json!({"tab": id, "intent": "open_picker", "pick_id": pick_id,
+                           "picker_id": pick_id, "command": command, "title": command,
+                           "items": items}),
+                );
+            }
+            UiIntent::Dismiss => {
+                if let Some(pick) = self.state.tabs.get_mut(id).and_then(|t| t.pick.take()) {
+                    self.notify_ui("ui/dismiss", json!({"tab": id, "picker_id": pick}));
+                }
+            }
+            UiIntent::TogglePanel { panel } => self.push_panel(&panel),
+            UiIntent::OpenDebug { .. } => {
+                self.tab_notice(id, NoticeLevel::Info, "press <Space>5 for the debug panel");
+            }
+            UiIntent::OpenDiff { .. }
+            | UiIntent::OpenFile { .. }
+            | UiIntent::OpenReplay { .. }
+            | UiIntent::OpenShellTerm { .. } => self.tab_notice(
+                id,
+                NoticeLevel::Warn,
+                "this command is not available in the Neovim UI yet; use the terminal REPL",
+            ),
+        }
+    }
+
+    fn run_slash(&mut self, id: &str, name: &str, args: &str) {
+        let allow_auto_all = self.cfg.allow_auto_all;
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        match name {
+            "mode" => match PermissionMode::parse(args) {
+                Some(PermissionMode::AutoAll) if !allow_auto_all => self.tab_notice(
+                    id,
+                    NoticeLevel::Error,
+                    "auto-all is disabled; restart `ui` without --deny-auto-all to allow it",
+                ),
+                Some(mode) => {
+                    tab.permission = mode;
+                    self.sync_tab(id);
+                    self.tab_notice(id, NoticeLevel::Info, format!("permission mode: {mode}"));
+                }
+                None => self.tab_notice(
+                    id,
+                    NoticeLevel::Error,
+                    "usage: /mode <plan|auto-read|ask|auto-all>",
+                ),
+            },
+            "model" => {
+                let model = args
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                match tab.session.clone() {
+                    Some(session) if tab.info.models.contains(&model) => {
+                        let inbound = self.inbound.clone();
+                        let tab_id = id.to_string();
+                        tab.tasks.push(tokio::spawn(async move {
+                            let result = match session.set_model(&model).await {
+                                Ok(_) => Ok(session_info(&session).await),
+                                Err(err) => Err(format!("model switch failed: {err:#}")),
+                            };
+                            let event = Event::Tab {
+                                tab: tab_id,
+                                event: TabEvent::Info(result),
+                            };
+                            let _ = inbound.send(Inbound::event(event)).await;
+                        }));
+                    }
+                    Some(_) => self.tab_notice(
+                        id,
+                        NoticeLevel::Error,
+                        "that model is not advertised; run /model to pick one",
+                    ),
+                    None => self.tab_notice(
+                        id,
+                        NoticeLevel::Warn,
+                        "session is not connected yet; send a prompt first",
+                    ),
+                }
+            }
+            "status" | "stats" => {
+                let mut lines = vec![format!(
+                    "backend {} · model {} · mode {}",
+                    tab.info.backend,
+                    tab.info.model.as_deref().unwrap_or("default"),
+                    tab.permission
+                )];
+                if name == "stats" {
+                    lines.extend(tab.info.usage.iter().cloned());
+                }
+                self.tab_notice(id, NoticeLevel::Info, lines.join("\n"));
+            }
+            "thoughts" => {
+                tab.show_thoughts = !tab.show_thoughts;
+                let state = if tab.show_thoughts { "on" } else { "off" };
+                self.tab_notice(id, NoticeLevel::Info, format!("thoughts {state}"));
+            }
+            "workers" | "fleet" => {
+                self.refresh_workers();
+                self.push_panel("workers");
+            }
+            "settings" => {
+                self.refresh_settings();
+                self.push_panel("settings");
+            }
+            "exit" | "quit" => {
+                self.tab_notice(id, NoticeLevel::Info, "close the UI with :qa");
+            }
+            other => self.tab_notice(
+                id,
+                NoticeLevel::Warn,
+                format!("/{other} is not available in the Neovim UI yet; use the terminal REPL"),
+            ),
+        }
+    }
+
+    // ----- per-tab sessions -------------------------------------------------
+
+    fn connect_tab(&mut self, id: &str) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        if tab.connecting || tab.session.is_some() {
+            return;
+        }
+        let Some(spec) = tab.spec.clone() else {
+            return;
+        };
+        tab.connecting = true;
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        tab.done_tx = Some(done_tx);
+        tab.tasks.retain(|t| !t.is_finished());
+        tab.tasks.push(tokio::spawn(pump_tab_events(
+            id.to_string(),
+            events_rx,
+            done_rx,
+            spec.guard.clone(),
+            self.inbound.clone(),
+        )));
+        let mut config = spec.config.clone();
+        config.permission = tab.permission;
+        let switcher = SessionSwitcher {
+            base_config: config,
+            remote_addr: spec.remote_addr,
+            remote_token: spec.remote_token,
+            remote_tls: spec.remote_tls,
+            remote_backend_override: spec.remote_backend_override,
+            events_tx,
+            interactive: true,
+        };
+        let inbound = self.inbound.clone();
+        let tab_id = id.to_string();
+        tab.tasks.push(tokio::spawn(async move {
+            let event = match switcher.connect_initial(&spec.guard).await {
+                Ok(session) => {
+                    let info = session_info(&session).await;
+                    TabEvent::Ready(Arc::new(session), info)
+                }
+                Err(err) => TabEvent::Failed(format!("{err:#}")),
+            };
+            let event = Event::Tab { tab: tab_id, event };
+            let _ = inbound.send(Inbound::event(event)).await;
+        }));
+    }
+
+    fn start_tab_turn(&mut self, id: &str, text: String) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let (Some(session), Some(done)) = (tab.session.clone(), tab.done_tx.clone()) else {
+            return;
+        };
+        let (turn, permission) = (tab.turn, tab.permission);
+        tab.tasks.retain(|t| !t.is_finished());
+        tab.tasks.push(tokio::spawn(async move {
+            *session.permission_mode().write().await = permission;
+            let result = session.prompt(&text).await.map_err(|e| format!("{e:#}"));
+            let _ = done.send((turn, result));
+        }));
+    }
+
+    fn send_tab_prompt(&mut self, id: &str, text: String) -> Option<SessionEvent> {
+        let tab = self.state.tabs.get_mut(id)?;
+        tab.turn += 1;
+        if tab.spec.is_none() {
+            return Some(SessionEvent::Error {
+                turn: tab.turn,
+                message: "no agent session; restart `ui` without --no-connect".into(),
+            });
+        }
+        if tab.session.is_some() {
+            self.start_tab_turn(id, text);
+        } else {
+            tab.pending_prompt = Some(text);
+            self.connect_tab(id);
+        }
+        None
+    }
+
+    fn cancel_tab_turn(&mut self, id: &str) -> Option<SessionEvent> {
+        let tab = self.state.tabs.get_mut(id)?;
+        // A prompt still waiting for the connection was never sent.
+        if tab.pending_prompt.take().is_some() {
+            return Some(SessionEvent::Interrupted { turn: tab.turn });
+        }
+        if let Some(session) = tab.session.clone() {
+            tab.tasks.push(tokio::spawn(async move {
+                let _ = session.cancel().await;
+            }));
+        }
+        None
+    }
+
+    /// Mirrors each tab's permission mode into its session, including during a turn.
+    async fn apply_tab_permissions(&self) {
+        for tab in self.state.tabs.values() {
+            if let Some(session) = &tab.session {
+                let mode = session.permission_mode();
+                if *mode.read().await != tab.permission {
+                    *mode.write().await = tab.permission;
+                }
+            }
+        }
+    }
+
+    fn handle_tab_event(&mut self, id: &str, event: TabEvent) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            // The tab closed meanwhile; never leave the agent waiting.
+            match event {
+                TabEvent::Permission { pending, .. } => {
+                    let _ = pending.reply.send(PermissionDecision::Reject);
+                }
+                TabEvent::Ready(session, _) => {
+                    self.tasks
+                        .push(tokio::spawn(close_session(session, Vec::new(), false)));
+                }
+                _ => {}
+            }
+            return;
+        };
+        let turn = tab.turn;
+        match event {
+            TabEvent::Ready(session, info) => {
+                tab.connecting = false;
+                let mut contention = None;
+                if tab.lock.is_none() {
+                    let url = tab.server().unwrap_or("local").to_string();
+                    match SessionLock::try_acquire_as(&url, session.session_id(), "nvim") {
+                        Ok(lock) => tab.lock = Some(lock),
+                        Err(err) => contention = Some(err.to_string()),
+                    }
+                }
+                let name = session.agent_name().to_string();
+                tab.session = Some(session);
+                tab.info = info;
+                let queued = tab.pending_prompt.take();
+                self.sync_tab(id);
+                if let Some(warning) = contention {
+                    self.tab_notice(id, NoticeLevel::Warn, warning);
+                }
+                self.tab_notice(id, NoticeLevel::Info, format!("connected to {name}"));
+                if let Some(text) = queued {
+                    self.start_tab_turn(id, text);
+                }
+            }
+            TabEvent::Failed(err) => {
+                tab.connecting = false;
+                tab.pending_prompt = None;
+                let message = format!("agent connection failed: {err} (send a prompt to retry)");
+                self.tab_notice(id, NoticeLevel::Error, message.clone());
+                self.feed(
+                    id,
+                    CoreInput::Session(SessionEvent::Error { turn, message }),
+                );
+            }
+            TabEvent::Harness(event) => self.tab_harness_event(id, event),
+            TabEvent::Permission { pending, diff } => self.add_tab_approval(id, pending, diff),
+            TabEvent::PromptDone { turn, result } => {
+                let event = match result {
+                    Ok(reason) if reason == "cancelled" => SessionEvent::Interrupted { turn },
+                    Ok(_) => SessionEvent::TurnEnd { turn },
+                    Err(message) => SessionEvent::Error { turn, message },
+                };
+                if let Some(session) = &tab.session {
+                    tab.info.usage = session.usage_stats().report_lines();
+                }
+                self.feed(id, CoreInput::Session(event));
+            }
+            TabEvent::Info(Ok(info)) => {
+                tab.info = info;
+                self.sync_tab(id);
+            }
+            TabEvent::Info(Err(err)) => self.tab_notice(id, NoticeLevel::Error, err),
+            TabEvent::Timer(token) => self.feed(id, CoreInput::Timer(token)),
+        }
+    }
+
+    fn tab_harness_event(&mut self, id: &str, event: HarnessEvent) {
+        let Some(tab) = self.state.tabs.get(id) else {
+            return;
+        };
+        let turn = tab.turn;
+        let finished = |status: &str| match status {
+            "completed" => Some(true),
+            "failed" => Some(false),
+            _ => None,
+        };
+        let events = match event {
+            HarnessEvent::AgentChunk(text) => vec![SessionEvent::TextDelta { turn, text }],
+            HarnessEvent::ThoughtChunk(text) if tab.show_thoughts => {
+                vec![SessionEvent::ThoughtDelta { turn, text }]
+            }
+            HarnessEvent::ThoughtChunk(_) => Vec::new(),
+            HarnessEvent::ToolCall {
+                id: call_id,
+                title,
+                status,
+            } => {
+                let mut events = vec![SessionEvent::ToolStart {
+                    turn,
+                    call_id: call_id.clone(),
+                    title,
+                }];
+                if let Some(ok) = finished(&status) {
+                    events.push(SessionEvent::ToolEnd { turn, call_id, ok });
+                }
+                events
+            }
+            // Output in an update replaces earlier output, so only the final one is appended.
+            HarnessEvent::ToolUpdate {
+                id: call_id,
+                status,
+                output,
+                ..
+            } => match status.as_deref().and_then(finished) {
+                Some(ok) => {
+                    let mut events = Vec::new();
+                    if let Some(text) = output {
+                        events.push(SessionEvent::ToolDelta {
+                            turn,
+                            call_id: call_id.clone(),
+                            text,
+                        });
+                    }
+                    events.push(SessionEvent::ToolEnd { turn, call_id, ok });
+                    events
+                }
+                None => Vec::new(),
+            },
+            HarnessEvent::BlockedBuiltinTool { title } => {
+                tracing::info!(target: "mh::bridge", "blocked built-in tool: {title}");
+                Vec::new()
+            }
+            HarnessEvent::HarnessToolExecuted {
+                name,
+                summary,
+                is_error,
+            } => {
+                tracing::info!(target: "mh::bridge", is_error, "{name}: {summary}");
+                Vec::new()
+            }
+            HarnessEvent::Status(status) => {
+                tracing::info!(target: "mh::bridge", "{status}");
+                Vec::new()
+            }
+            // Not fatal for the turn, so it must not become `SessionEvent::Error`.
+            HarnessEvent::Error(err) => {
+                self.tab_notice(id, NoticeLevel::Error, err);
+                Vec::new()
+            }
+            // The event pump turns these into `TabEvent::Permission`.
+            HarnessEvent::PermissionPrompt(pending) => {
+                let diff = DiffData {
+                    path: pending.title.clone(),
+                    new: pending.summary.clone(),
+                    ..DiffData::default()
+                };
+                self.add_tab_approval(id, pending, diff);
+                Vec::new()
+            }
+        };
+        for event in events {
+            self.feed(id, CoreInput::Session(event));
+        }
+    }
+
+    // ----- per-tab approvals ------------------------------------------------
+
+    fn add_tab_approval(&mut self, id: &str, pending: PendingPermission, diff: DiffData) {
+        let expires = Instant::now() + self.cfg.approval_ttl;
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            let _ = pending.reply.send(PermissionDecision::Reject);
+            return;
+        };
+        if tab.approvals.len() >= MAX_APPROVALS {
+            let _ = pending.reply.send(PermissionDecision::Reject);
+            self.tab_notice(
+                id,
+                NoticeLevel::Error,
+                "approval queue full; request rejected",
+            );
+            return;
+        }
+        tab.next_approval += 1;
+        let view = ApprovalView {
+            id: tab.next_approval,
+            tool: pending.kind.clone().unwrap_or_else(|| "tool".into()),
+            summary: pending.title.clone(),
+            diff_hash: Some(diff_hash(&diff)),
+            diff_path: Some(diff.path.clone()),
+        };
+        let turn = tab.turn;
+        tab.approvals.insert(
+            view.id,
+            TabApproval {
+                view: view.clone(),
+                diff,
+                pending,
+                expires,
+            },
+        );
+        self.state.dirty(Panel::Approvals);
+        self.feed(
+            id,
+            CoreInput::Session(SessionEvent::ApprovalRequested { turn, view }),
+        );
+    }
+
+    fn reply_approval(&mut self, id: &str, approval: u64, decision: &ApprovalDecision) {
+        let Some(a) = self
+            .state
+            .tabs
+            .get_mut(id)
+            .and_then(|t| t.approvals.remove(&approval))
+        else {
+            return;
+        };
+        let reply = match decision {
+            ApprovalDecision::AllowOnce => approve_decision(&a.pending, ApproveScope::Once),
+            ApprovalDecision::AllowSession => approve_decision(&a.pending, ApproveScope::Session),
+            // Edited content cannot be delivered to the agent; `approval/decide` refuses it.
+            ApprovalDecision::AllowEdited { .. } | ApprovalDecision::Deny => {
+                PermissionDecision::Reject
+            }
+        };
+        tracing::info!(target: "mh::bridge", tab = id, "approval `{}`: {reply:?}", a.view.summary);
+        self.state.dirty(Panel::Approvals);
+        if a.pending.reply.send(reply).is_err() {
+            self.tab_notice(
+                id,
+                NoticeLevel::Warn,
+                "the agent no longer waits for this approval",
+            );
+        }
+    }
+
+    fn expire_tab_approvals(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<(String, ApprovalView)> = self
+            .state
+            .tabs
+            .iter()
+            .flat_map(|(id, tab)| {
+                tab.approvals
+                    .values()
+                    .filter(|a| a.expires <= now)
+                    .map(|a| (id.clone(), a.view.clone()))
+            })
+            .collect();
+        for (tab, view) in expired {
+            self.tab_notice(
+                &tab,
+                NoticeLevel::Warn,
+                format!("approval for `{}` expired", view.summary),
+            );
+            self.feed(
+                &tab,
+                CoreInput::Cmd(ReplCommand::DecideApproval {
+                    id: view.id,
+                    shown_hash: view.diff_hash,
+                    decision: ApprovalDecision::Deny,
+                }),
+            );
+            // In case the core no longer tracked it.
+            self.reply_approval(&tab, view.id, &ApprovalDecision::Deny);
+        }
+    }
+
+    fn decide(&mut self, id: &str, params: &Value) -> Result<Value, RpcError> {
+        let stale = || {
+            (
+                ERR_STALE_APPROVAL,
+                "unknown or expired approval id; refresh the approvals panel".to_string(),
+            )
+        };
+        let raw = params
+            .get("id")
+            .or_else(|| params.get("approval_id"))
+            .ok_or_else(|| invalid_params("missing `id`"))?;
+        let approval = raw
+            .as_u64()
+            .or_else(|| {
+                raw.as_str()?
+                    .strip_prefix(&format!("ap_{id}_"))?
+                    .parse()
+                    .ok()
+            })
+            .ok_or_else(stale)?;
+        let shown = match opt_str(params, "shown")? {
+            Some(hash) => Some(hash),
+            None => opt_str(params, "shown_hash")?,
+        };
+        let decision = req_str(params, "decision")?;
+        self.expire_tab_approvals();
+        let tab = self.state.tabs.get_mut(id).ok_or_else(stale)?;
+        let pending = tab.approvals.get(&approval).ok_or_else(stale)?;
+        let decision = match decision {
+            "AllowOnce" | "allow_once" => ApprovalDecision::AllowOnce,
+            "AllowSession" | "allow_session" => ApprovalDecision::AllowSession,
+            "Deny" | "deny" => ApprovalDecision::Deny,
+            "AllowEdited" | "allow_edited" => {
+                // The permission reply cannot carry replacement content. Approving would run
+                // the original, so only an unchanged "edit" is accepted.
+                if req_str(params, "content")? != pending.diff.new {
+                    return Err((
+                        ERR_DENIED,
+                        "this agent cannot apply edited content; deny and describe the change, or allow the original".into(),
+                    ));
+                }
+                ApprovalDecision::AllowOnce
+            }
+            other => {
+                return Err(invalid_params(format!(
+                    "unknown decision `{other}`; use AllowOnce, AllowSession, AllowEdited or Deny"
+                )));
+            }
+        };
+        let effects = tab.core.handle(CoreInput::Cmd(ReplCommand::DecideApproval {
+            id: approval,
+            shown_hash: shown.map(str::to_string),
+            decision,
+        }));
+        let accepted = effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReplyApproval { .. }));
+        self.run_effects(id, effects);
+        if accepted {
+            Ok(json!({"ok": true}))
+        } else {
+            Err((
+                ERR_STALE_HASH,
+                "the shown diff does not match the pending request; review it again".into(),
+            ))
+        }
+    }
+
+    // ----- tab methods ------------------------------------------------------
+
+    fn require_tab(&self, params: &Value) -> Result<String, RpcError> {
+        let id = req_str(params, "tab")?;
+        if self.state.tabs.contains_key(id) {
+            Ok(id.to_string())
+        } else {
+            Err(invalid_params(format!(
+                "unknown tab `{id}`; open one with tab/open"
+            )))
+        }
+    }
+
+    fn tab_method(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        if !TAB_METHODS.contains(&method) {
+            return Err((ERR_METHOD_NOT_FOUND, format!("method not found: {method}")));
+        }
+        match method {
+            "tab/open" => return self.tab_open(params),
+            "panel/action" => return self.panel_action(params),
+            m if m.starts_with("log/") => return self.log_method(m, params),
+            _ => {}
+        }
+        let id = self.require_tab(params)?;
+        match method {
+            "tab/close" => self.tab_close(&id),
+            "tab/focus" => {
+                self.state.active_tab = id;
+                self.state.dirty(Panel::Settings);
+                Ok(json!({"ok": true}))
+            }
+            "repl/submit" => {
+                let text = req_str(params, "text")?;
+                if text.trim().is_empty() {
+                    return Err(invalid_params("prompt is empty"));
+                }
+                if text.len() > MAX_PROMPT_BYTES {
+                    return Err(invalid_params("prompt exceeds 64 KiB; split it"));
+                }
+                self.feed(&id, CoreInput::Cmd(ReplCommand::Submit(text.to_string())));
+                Ok(json!({"accepted": true}))
+            }
+            "repl/cancel" => {
+                self.feed(&id, CoreInput::Cmd(ReplCommand::Cancel));
+                Ok(json!({"ok": true}))
+            }
+            "repl/complete" => {
+                let line = req_str(params, "line")?;
+                let cursor = u64_param(params, &["cursor"])
+                    .map_or(line.len(), |c| usize::try_from(c).unwrap_or(usize::MAX));
+                let tab = &self.state.tabs[&id];
+                let done = tab
+                    .core
+                    .completer()
+                    .complete(line, cursor, tab.core.catalog());
+                let items: Vec<Value> = done
+                    .items
+                    .iter()
+                    .map(|i| json!({"word": i.insert, "description": i.description, "takes_arg": i.takes_arg}))
+                    .collect();
+                Ok(json!({"start": done.start, "end": done.end, "items": items,
+                          "path_prefix": done.path_prefix}))
+            }
+            "approval/decide" => self.decide(&id, params),
+            "ui/pick_result" => {
+                let pick_id = u64_param(params, &["pick_id", "picker_id"])
+                    .ok_or_else(|| invalid_params("missing `pick_id`"))?;
+                let cancelled = params.get("cancelled").and_then(Value::as_bool) == Some(true);
+                let value = match opt_str(params, "value")? {
+                    Some(v) => Some(v),
+                    None => opt_str(params, "selected")?,
+                }
+                .filter(|_| !cancelled)
+                .map(str::to_string);
+                if let Some(tab) = self.state.tabs.get_mut(&id)
+                    && tab.pick == Some(pick_id)
+                {
+                    tab.pick = None;
+                }
+                self.feed(
+                    &id,
+                    CoreInput::Cmd(ReplCommand::PickResult { pick_id, value }),
+                );
+                Ok(json!({"ok": true}))
+            }
+            "view/resync" => {
+                self.view_resync(&id);
+                Ok(json!({"ok": true}))
+            }
+            // `TAB_METHODS` and this match list the same names.
+            other => Err((ERR_METHOD_NOT_FOUND, format!("method not found: {other}"))),
+        }
+    }
+
+    fn view_resync(&mut self, id: &str) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        tab.rev += 1;
+        let snapshot = tab.core.snapshot();
+        let blocks: Vec<Value> = snapshot
+            .blocks
+            .iter()
+            .map(|b| {
+                json!({"id": b.id, "kind": b.kind, "title": b.title, "text": b.text,
+                       "status": b.status, "finished": b.status.is_some()})
+            })
+            .collect();
+        let params = json!({
+            "tab": id,
+            "rev": tab.rev,
+            "blocks": blocks,
+            "history": tab.history,
+            "catalog": catalog_json(id, &snapshot.catalog),
+            "status": tab.status_json(),
+        });
+        self.notify_ui("view/snapshot", params);
+        self.announce_tab(id);
+    }
+
+    /// Builds the session settings of a new tab from `tab/open` parameters.
+    fn tab_spec(&self, params: &Value) -> Result<Option<SessionSpec>, RpcError> {
+        let profile = opt_str(params, "profile")?;
+        let server = opt_str(params, "server")?;
+        let session = opt_str(params, "session")?;
+        let cwd = opt_str(params, "cwd")?;
+        if opt_str(params, "worker")?.is_some() {
+            return Err((
+                ERR_DENIED,
+                "tabs cannot target a fleet worker yet; use open_shell on that worker".into(),
+            ));
+        }
+        let Some(mut spec) = self.cfg.session.clone() else {
+            if profile.or(server).or(session).or(cwd).is_some() {
+                return Err((
+                    ERR_DENIED,
+                    "no agent session; restart `ui` without --no-connect".into(),
+                ));
+            }
+            return Ok(None);
+        };
+        let normalize = crate::fleet::ctl::normalize_fleet_server_addr;
+        match (profile, server) {
+            (Some(_), Some(_)) => {
+                return Err(invalid_params("give `profile` or `server`, not both"));
+            }
+            (Some(name), None) => {
+                let store = load_profiles(&default_profiles_path())
+                    .map_err(|e| invalid_params(format!("{e:#}")))?;
+                let p = store.profiles.get(name).ok_or_else(|| {
+                    invalid_params(format!(
+                        "unknown profile `{name}`; add it with `fleet login`"
+                    ))
+                })?;
+                spec.remote_addr = Some(normalize(&p.server));
+                spec.remote_token = p.token.clone();
+                let tls = TlsClientOptions {
+                    enabled: p.tls,
+                    ca_cert: p.ca_cert.clone(),
+                    server_name: None,
+                    insecure_skip_verify: p.tls_insecure,
+                };
+                spec.remote_tls = tls.is_enabled().then_some(tls);
+            }
+            (None, Some(server)) => {
+                let addr = normalize(server);
+                // The configured token belongs to the configured server only.
+                if spec.remote_addr.as_ref() != Some(&addr) {
+                    spec.remote_token = None;
+                }
+                spec.remote_addr = Some(addr);
+            }
+            (None, None) => {}
+        }
+        if let Some(cwd) = cwd {
+            let allow = spec.config.allow_outside_workspace;
+            let guard = spec
+                .guard
+                .resolve_existing(cwd)
+                .and_then(|dir| WorkspaceGuard::new(dir, allow))
+                .map_err(|e| invalid_params(format!("bad cwd: {e:#}")))?;
+            spec.config.cwd = guard.root().to_path_buf();
+            spec.guard = guard;
+        }
+        spec.config.resume_session = session.map(str::to_string);
+        Ok(Some(spec))
+    }
+
+    fn tab_open(&mut self, params: &Value) -> Result<Value, RpcError> {
+        if self.state.tabs.len() >= MAX_TABS {
+            return Err((ERR_DENIED, "too many tabs; close one first".into()));
+        }
+        let spec = self.tab_spec(params)?;
+        let profile = opt_str(params, "profile")?.map(str::to_string);
+        let mut tab = TabState::new(spec, profile);
+        if let Some(session) = opt_str(params, "session")? {
+            let url = tab.server().unwrap_or("local");
+            tab.lock = Some(
+                SessionLock::try_acquire_as(url, session, "nvim")
+                    .map_err(|e| (ERR_DENIED, e.to_string()))?,
+            );
+        }
+        let id = format!("t{}", self.state.next_tab);
+        self.state.next_tab += 1;
+        let root = tab
+            .spec
+            .as_ref()
+            .map(|s| s.guard.root().display().to_string());
+        self.state.tabs.insert(id.clone(), tab);
+        self.state.active_tab = id.clone();
+        self.announce_tab(&id);
+        self.connect_tab(&id);
+        Ok(json!({"tab": id, "workspace_root": root}))
+    }
+
+    /// Cancels the turn, releases the lock and removes the tab.
+    fn tab_close(&mut self, id: &str) -> Result<Value, RpcError> {
+        self.feed(id, CoreInput::Cmd(ReplCommand::Cancel));
+        if let Some(mut tab) = self.state.tabs.remove(id) {
+            for (_, a) in std::mem::take(&mut tab.approvals) {
+                let _ = a.pending.reply.send(PermissionDecision::Reject);
+            }
+            drop(tab.lock.take());
+            match tab.session.take() {
+                // The cancel queued above may be aborted, so `close_session` repeats it.
+                Some(session) => {
+                    let busy = tab.status.busy;
+                    let tasks = std::mem::take(&mut tab.tasks);
+                    self.tasks
+                        .push(tokio::spawn(close_session(session, tasks, busy)));
+                }
+                None => tab.tasks.iter().for_each(JoinHandle::abort),
+            }
+        }
+        if self.state.active_tab == id {
+            self.state.active_tab = self.state.tabs.keys().next().cloned().unwrap_or_default();
+        }
+        if self.log_tab.as_deref() == Some(id) {
+            self.log_tab = Some(self.state.active_tab.clone());
+        }
+        self.state.dirty(Panel::Approvals);
+        Ok(json!({"ok": true, "active": self.state.active_tab}))
+    }
+
+    async fn shutdown_tabs(&mut self) {
+        for (_, mut tab) in std::mem::take(&mut self.state.tabs) {
+            for (_, a) in std::mem::take(&mut tab.approvals) {
+                let _ = a.pending.reply.send(PermissionDecision::Reject);
+            }
+            let tasks = std::mem::take(&mut tab.tasks);
+            match tab.session.take() {
+                Some(session) => close_session(session, tasks, tab.status.busy).await,
+                None => tasks.iter().for_each(JoinHandle::abort),
+            }
+        }
+    }
+
+    // ----- logs -------------------------------------------------------------
+
+    fn push_log(&mut self, method: &str, mut params: Value) {
+        if let Some(tab) = &self.log_tab
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("tab".into(), json!(tab));
+        }
+        self.notify_ui(method, params);
+    }
+
+    /// Logs are the lossy lane: while the writer is behind they stay in the forwarder.
+    fn flush_logs(&mut self) {
+        if !self.state.initialized
+            || !(self.state.native || self.log_tab.is_some())
+            || self.outbox.len() >= OUTBOX_PATCH_LIMIT
+        {
+            return;
+        }
+        let Some(logs) = self.logs.as_mut() else {
+            return;
+        };
+        logs.drain(Instant::now());
+        for (method, params) in logs.take(Instant::now()) {
+            self.push_log(method, params);
+        }
+    }
+
+    fn log_method(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let limit = u64_param(params, &["limit"])
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(DEFAULT_LOG_SNAPSHOT);
+        let Some(logs) = self.logs.as_mut() else {
+            return Err((
+                ERR_DENIED,
+                "diagnostics are not installed in this process".into(),
+            ));
+        };
+        let snapshot = match method {
+            "log/subscribe" => {
+                let mut filter = params.clone();
+                if let Some(obj) = filter.as_object_mut() {
+                    obj.retain(|k, v| {
+                        matches!(k.as_str(), "min_level" | "targets" | "grep") && !v.is_null()
+                    });
+                }
+                let subscription: LogSubscription = serde_json::from_value(filter)
+                    .map_err(|e| invalid_params(format!("bad log filter: {e}")))?;
+                logs.subscribe(subscription);
+                self.log_tab = Some(
+                    opt_str(params, "tab")?
+                        .unwrap_or(&self.state.active_tab)
+                        .to_string(),
+                );
+                Some(logs.snapshot(limit))
+            }
+            "log/resync" => Some(logs.snapshot(limit)),
+            "log/unsubscribe" => {
+                logs.unsubscribe();
+                None
+            }
+            "log/clear" => {
+                logs.clear();
+                Some(logs.snapshot(limit))
+            }
+            "log/export" => {
+                let path = PathBuf::from(req_str(params, "path")?);
+                if !path.is_absolute() {
+                    return Err(invalid_params("`path` must be absolute"));
+                }
+                let json = params.get("json").and_then(Value::as_bool) == Some(true);
+                let written = logs.export(&path, json).map_err(|e| {
+                    (
+                        ERR_DENIED,
+                        format!("cannot export (choose a new file name): {e}"),
+                    )
+                })?;
+                return Ok(json!({"records": written, "path": path.display().to_string()}));
+            }
+            "log/get" => {
+                let seq =
+                    u64_param(params, &["seq"]).ok_or_else(|| invalid_params("missing `seq`"))?;
+                let record = logs
+                    .get(seq)
+                    .ok_or_else(|| invalid_params("that record is no longer retained"))?;
+                return Ok(json!({ "record": record.as_ref() }));
+            }
+            other => return Err((ERR_METHOD_NOT_FOUND, format!("method not found: {other}"))),
+        };
+        if let Some(snapshot) = snapshot {
+            self.push_log("log/snapshot", snapshot);
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    // ----- sidebar panels ---------------------------------------------------
+
+    fn panel_lines(&self, panel: &str) -> Option<Vec<String>> {
+        let rendered = |p| self.state.render(p).into_iter().map(|l| l.text).collect();
+        Some(match panel {
+            "workers" => rendered(Panel::Workers),
+            "settings" => {
+                let tab = self.state.tabs.get(&self.state.active_tab)?;
+                let or_default = |v: &Option<String>| v.clone().unwrap_or_else(|| "default".into());
+                let mut lines = vec![
+                    format!("backend:    {}", tab.info.backend),
+                    format!("model:      {}", or_default(&tab.info.model)),
+                    format!("reasoning:  {}", or_default(&tab.info.reasoning)),
+                    format!("permission: {}", tab.permission),
+                    String::new(),
+                    "# usage".into(),
+                ];
+                lines.extend(tab.info.usage.iter().cloned());
+                lines.extend([String::new(), "# settings.json".into()]);
+                lines.extend(self.state.settings.iter().cloned());
+                lines
+            }
+            "servers" => server_lines(),
+            "recordings" => recording_lines(),
+            "approvals" => {
+                let mut lines: Vec<String> = self
+                    .state
+                    .tabs
+                    .iter()
+                    .flat_map(|(id, tab)| {
+                        tab.approvals.values().map(move |a| {
+                            format!(
+                                "{}  [{}]  {}",
+                                approval_wire_id(id, a.view.id),
+                                a.view.tool,
+                                a.view.summary.replace(['\n', '\r'], " ")
+                            )
+                        })
+                    })
+                    .collect();
+                lines.extend(
+                    self.state
+                        .approvals
+                        .iter()
+                        .map(|a| format!("{}  {}", a.id, a.title.replace(['\n', '\r'], " "))),
+                );
+                if lines.is_empty() {
+                    lines.push("# nothing pending".into());
+                }
+                lines
+            }
+            "debug" => match &self.logs {
+                Some(logs) => {
+                    let stats = logs.stats();
+                    vec![format!(
+                        "errors {}  warnings {}  records {}",
+                        stats["error"], stats["warn"], stats["total"]
+                    )]
+                }
+                None => vec!["# diagnostics are not installed".into()],
+            },
+            _ => return None,
+        })
+    }
+
+    fn push_panel(&mut self, panel: &str) {
+        if let Some(lines) = self.panel_lines(panel) {
+            let tab = self.state.active_tab.clone();
+            self.notify_ui(
+                "panel/update",
+                json!({"tab": tab, "panel": panel, "lines": lines}),
+            );
+        }
+    }
+
+    fn panel_action(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let panel = req_str(params, "panel")?;
+        match panel {
+            "workers" => self.refresh_workers(),
+            "settings" => self.refresh_settings(),
+            _ => {}
+        }
+        let lines = self.panel_lines(panel).ok_or_else(|| {
+            invalid_params(format!(
+                "unknown panel `{panel}`; use workers, servers, approvals, recordings, debug or settings"
+            ))
+        })?;
+        let tab = opt_str(params, "tab")?.map_or_else(|| self.state.active_tab.clone(), Into::into);
+        self.notify_ui(
+            "panel/update",
+            json!({"tab": tab, "panel": panel, "lines": lines}),
+        );
+        Ok(json!({"panel": panel, "lines": lines}))
     }
 }
 
@@ -1611,7 +3292,12 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut writer: W, mut rx: mpsc::Receiver
             continue;
         };
         bytes.push(b'\n');
-        if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+        let mut written = writer.write_all(&bytes).await;
+        if written.is_ok() {
+            written = writer.flush().await;
+        }
+        if let Err(err) = written {
+            tracing::warn!(target: "mh::bridge::io", "cannot write to the UI: {err}");
             break;
         }
     }
@@ -1631,14 +3317,7 @@ where
 {
     let (inbound_tx, inbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::channel(CHANNEL_CAPACITY);
-    let actor = UiActor {
-        state: AppState::new(&cfg),
-        cfg,
-        inbound: inbound_tx.clone(),
-        outbox: VecDeque::new(),
-        session_token: random_hex_secure(16)?,
-        tasks: Vec::new(),
-    };
+    let actor = UiActor::new(cfg, inbound_tx.clone())?;
     let reader_tx = inbound_tx.clone();
     let reader_task = tokio::spawn(async move {
         let mut reader = BufReader::new(reader);
@@ -1790,16 +3469,38 @@ impl BridgeArgs {
     }
 }
 
-/// Takes exclusive ownership of the process stdout: stray writes to fd 1 go to stderr.
+/// `$XDG_STATE_HOME/mini_harness/bridge-stderr.log`, creating the directory.
+#[cfg(unix)]
+fn crash_log_path() -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let dir = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|h| h.join(".local/state")))?
+        .join("mini_harness");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .ok()?;
+    Some(dir.join("bridge-stderr.log"))
+}
+
+/// Takes exclusive ownership of the process stdout. Stray writes to fd 1 and 2 become log
+/// records, and stderr is also appended to the crash log.
 #[cfg(unix)]
 fn exclusive_stdout() -> anyhow::Result<tokio::fs::File> {
-    use std::os::fd::{AsFd, AsRawFd};
-    let owned = std::io::stdout().as_fd().try_clone_to_owned()?;
-    // SAFETY: both descriptors are the process's standard streams and stay open.
-    if unsafe { libc::dup2(std::io::stderr().as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
-        return Err(std::io::Error::last_os_error()).context("failed to redirect stdout");
+    use harness_diag::stdio_guard;
+    let stdout = stdio_guard::take_stdout().context("failed to duplicate stdout")?;
+    stdio_guard::redirect_stdout_to_logger().context("failed to redirect stdout")?;
+    // An unusable crash log must not stop the bridge.
+    if stdio_guard::redirect_stderr_to_logger(crash_log_path()).is_err() {
+        stdio_guard::redirect_stderr_to_logger(None).context("failed to redirect stderr")?;
     }
-    Ok(tokio::fs::File::from_std(std::fs::File::from(owned)))
+    Ok(tokio::fs::File::from_std(stdout))
 }
 
 #[cfg(not(unix))]
@@ -1813,8 +3514,15 @@ pub async fn run_from_args(args: &[String]) -> anyhow::Result<()> {
     if let Some(worker) = args.shell.clone() {
         return run_worker_shell(&args.fleet_target(), &worker).await;
     }
-    let cfg = args.into_config()?;
-    let handle = start(tokio::io::stdin(), exclusive_stdout()?, cfg)?;
+    let mut cfg = args.into_config()?;
+    // The subscriber must exist before output is redirected into it.
+    let diag = crate::diag::init_global();
+    let stdout = exclusive_stdout()?;
+    if let Some(diag) = diag {
+        harness_diag::install_panic_hook(diag.store.clone(), || {});
+        cfg.logs = Some(diag.store);
+    }
+    let handle = start(tokio::io::stdin(), stdout, cfg)?;
     let reason = handle.task.await.context("bridge actor failed")?;
     if reason == ExitReason::WriterClosed {
         // The blocking stdin read cannot be cancelled; do not wait for it.
@@ -2201,6 +3909,175 @@ mod tests {
             )
             .await;
         assert_eq!(res["error"]["code"], ERR_DENIED);
+    }
+
+    impl Ui {
+        async fn init_native(&mut self) -> Value {
+            self.request("ui/init", json!({"protocol": 1, "panels": []}))
+                .await
+        }
+
+        async fn next(&mut self, method: &str, tab: &str) -> Value {
+            self.notification(|m| m["method"] == method && m["params"]["tab"] == tab)
+                .await["params"]
+                .clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn tabs_open_submit_and_close() {
+        let mut ui = Ui::new(BridgeConfig::default());
+        let early = ui.request("tab/open", json!({})).await;
+        assert_eq!(early["error"]["code"], ERR_INVALID_REQUEST);
+        assert_eq!(ui.init_native().await["result"]["tab"], DEFAULT_TAB);
+
+        let res = ui.request("tab/open", json!({})).await;
+        assert_eq!(res["result"]["tab"], "t2");
+        assert!(
+            !ui.notifications.iter().any(|m| m["params"]["tab"] == "t2"),
+            "the response comes first"
+        );
+        let catalog = ui.next("catalog/update", "t2").await;
+        assert!(!catalog["commands"].as_array().unwrap().is_empty());
+        assert_eq!(catalog["modes"][1]["value"], "plan");
+
+        let res = ui
+            .request("repl/submit", json!({"tab": "t2", "text": "hello"}))
+            .await;
+        assert_eq!(res["result"]["accepted"], true);
+        assert_eq!(ui.next("history/append", "t2").await["entry"], "hello");
+        let patch = ui.next("view/patch", "t2").await;
+        assert_eq!(patch["ops"][0]["op"], "begin");
+        assert_eq!(patch["ops"][0]["block_kind"], "user");
+
+        // A mode change goes through the core and back out as status.
+        ui.request("repl/submit", json!({"tab": "t2", "text": "/mode plan"}))
+            .await;
+        ui.notification(|m| {
+            m["method"] == "status/update"
+                && m["params"]["tab"] == "t2"
+                && m["params"]["status"]["mode"] == "plan"
+        })
+        .await;
+
+        // Each tab has its own transcript.
+        ui.request("view/resync", json!({"tab": "t1"})).await;
+        assert_eq!(ui.next("view/snapshot", "t1").await["blocks"], json!([]));
+
+        let res = ui
+            .request(
+                "repl/complete",
+                json!({"tab": "t2", "line": "/mo", "cursor": 3}),
+            )
+            .await;
+        assert_eq!(res["result"]["items"][0]["word"], "/model");
+
+        let res = ui.request("tab/focus", json!({"tab": "t1"})).await;
+        assert_eq!(res["result"]["ok"], true);
+        let res = ui.request("tab/close", json!({"tab": "t2"})).await;
+        assert_eq!(res["result"]["active"], "t1");
+        let res = ui
+            .request("repl/submit", json!({"tab": "t2", "text": "x"}))
+            .await;
+        assert_eq!(res["error"]["code"], ERR_INVALID_PARAMS);
+        let res = ui.request("tab/open", json!({"worker": "w-1"})).await;
+        assert_eq!(res["error"]["code"], ERR_DENIED);
+        let res = ui.request("panel/action", json!({"panel": "nope"})).await;
+        assert_eq!(res["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn tab_approval_rejects_stale_hash_and_unapplied_edits() {
+        let (inbound, _rx) = mpsc::channel(8);
+        let mut actor = UiActor::new(BridgeConfig::default(), inbound).unwrap();
+        actor.state.initialized = true;
+        // Start a turn without a driver so it stays open.
+        let tab = actor.state.tabs.get_mut(DEFAULT_TAB).unwrap();
+        tab.core
+            .handle(CoreInput::Cmd(ReplCommand::Submit("go".into())));
+        tab.turn = 1;
+
+        let (reply, mut rx) = oneshot::channel();
+        let pending = PendingPermission {
+            title: "edit a.rs".into(),
+            kind: Some("edit".into()),
+            summary: String::new(),
+            options: vec![PermissionOption {
+                option_id: "yes".into(),
+                name: "yes".into(),
+                kind: "allow_once".into(),
+            }],
+            input: json!({}),
+            reply,
+        };
+        let diff = DiffData {
+            path: "a.rs".into(),
+            new: "b".into(),
+            ..DiffData::default()
+        };
+        actor.handle(Inbound::event(Event::Tab {
+            tab: DEFAULT_TAB.into(),
+            event: TabEvent::Permission { pending, diff },
+        }));
+        let requested = actor
+            .outbox
+            .iter()
+            .find(|m| m["method"] == "approval/requested")
+            .unwrap()["params"]
+            .clone();
+        let id = requested["approval_id"].clone();
+        let hash = requested["hash"].clone();
+
+        let mut decide = |extra: Value| {
+            let mut params = json!({"tab": DEFAULT_TAB, "id": id});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            actor.tab_method("approval/decide", &params)
+        };
+        for shown in [json!("deadbeef"), Value::Null] {
+            let err = decide(json!({"decision": "AllowOnce", "shown": shown})).unwrap_err();
+            assert_eq!(err.0, ERR_STALE_HASH);
+        }
+        let err =
+            decide(json!({"decision": "AllowEdited", "content": "c", "shown": hash})).unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        assert!(rx.try_recv().is_err(), "still pending");
+
+        decide(json!({"decision": "AllowOnce", "shown": hash})).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            PermissionDecision::SelectOption("yes".into())
+        );
+        let err = decide(json!({"decision": "Deny", "shown": hash})).unwrap_err();
+        assert_eq!(err.0, ERR_STALE_APPROVAL);
+    }
+
+    #[tokio::test]
+    async fn log_subscribe_snapshot_get_and_clear() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (layer, diag) = harness_diag::build_layer(harness_diag::DiagConfig::default()).unwrap();
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || tracing::warn!("bridge test record"));
+        let mut ui = Ui::new(BridgeConfig {
+            logs: Some(diag.store),
+            ..BridgeConfig::default()
+        });
+        ui.init().await;
+        let res = ui
+            .request("log/subscribe", json!({"tab": "t1", "min_level": "warn"}))
+            .await;
+        assert_eq!(res["result"]["ok"], true);
+        let snap = ui.next("log/snapshot", "t1").await;
+        assert_eq!(snap["records"][0]["message"], "bridge test record");
+        let seq = snap["seq"].clone();
+        let res = ui.request("log/get", json!({"seq": seq})).await;
+        assert_eq!(res["result"]["record"]["level"], "warn");
+        ui.request("log/clear", json!({"tab": "t1"})).await;
+        assert_eq!(ui.next("log/snapshot", "t1").await["records"], json!([]));
+        let res = ui.request("log/get", json!({"seq": seq})).await;
+        assert_eq!(res["error"]["code"], ERR_INVALID_PARAMS);
     }
 
     #[test]

@@ -12,11 +12,26 @@ use crate::nvim_bridge::BridgeArgs;
 
 pub const APPNAME: &str = "mini-harness";
 
-const RUNTIME_FILES: [(&str, &str); 4] = [
+/// Subdirectories of the runtime, parents first.
+const RUNTIME_DIRS: [&str; 2] = ["lua", "lua/mini_harness"];
+
+const RUNTIME_FILES: [(&str, &str); 13] = [
     ("init.lua", include_str!("../nvim/init.lua")),
     ("rpc.lua", include_str!("../nvim/rpc.lua")),
     ("panels.lua", include_str!("../nvim/panels.lua")),
     ("diff.lua", include_str!("../nvim/diff.lua")),
+    ("chat.lua", include_str!("../nvim/chat.lua")),
+    ("prompt.lua", include_str!("../nvim/prompt.lua")),
+    ("picker.lua", include_str!("../nvim/picker.lua")),
+    ("debug.lua", include_str!("../nvim/debug.lua")),
+    ("sidebar.lua", include_str!("../nvim/sidebar.lua")),
+    ("cast.lua", include_str!("../nvim/cast.lua")),
+    ("shell.lua", include_str!("../nvim/shell.lua")),
+    ("health.lua", include_str!("../nvim/health.lua")),
+    (
+        "lua/mini_harness/health.lua",
+        include_str!("../nvim/lua/mini_harness/health.lua"),
+    ),
 ];
 
 /// First 16 hex digits of the SHA-256 over every embedded file name and content.
@@ -87,7 +102,9 @@ fn is_current(path: &Path, content: &str) -> bool {
 
 /// Writes via an exclusive temp file and rename; a planted symlink is replaced, not followed.
 fn write_atomic(dir: &Path, name: &str, content: &str) -> anyhow::Result<()> {
-    let tmp = dir.join(format!(".tmp-{}", random_hex_secure(8)?));
+    let target = dir.join(name);
+    let parent = target.parent().unwrap_or(dir);
+    let tmp = parent.join(format!(".tmp-{}", random_hex_secure(8)?));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -96,12 +113,12 @@ fn write_atomic(dir: &Path, name: &str, content: &str) -> anyhow::Result<()> {
         let mut file = opts.open(&tmp)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
-        fs::rename(&tmp, dir.join(name))
+        fs::rename(&tmp, &target)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result.with_context(|| format!("failed to write {}", dir.join(name).display()))
+    result.with_context(|| format!("failed to write {}", target.display()))
 }
 
 /// Materializes the runtime below `cache_base` and returns its directory. Existing files
@@ -115,13 +132,18 @@ pub fn extract_runtime(cache_base: &Path) -> anyhow::Result<PathBuf> {
         dir.push(part);
         private_dir(&dir)?;
     }
+    for sub in RUNTIME_DIRS {
+        private_dir(&dir.join(sub))?;
+    }
     for (name, content) in RUNTIME_FILES {
         if !is_current(&dir.join(name), content) {
             write_atomic(&dir, name, content)?;
         }
     }
     #[cfg(unix)]
-    fs::File::open(&dir)?.sync_all()?;
+    for sub in RUNTIME_DIRS.iter().rev().copied().chain([""]) {
+        fs::File::open(dir.join(sub))?.sync_all()?;
+    }
     Ok(dir)
 }
 
@@ -245,7 +267,24 @@ mod tests {
             fs::read_to_string(dir.join("rpc.lua")).unwrap(),
             RUNTIME_FILES[1].1
         );
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), RUNTIME_FILES.len());
+        // No stray temp files anywhere in the tree.
+        fn count_files(dir: &Path) -> usize {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { count_files(&p) } else { 1 })
+                .sum()
+        }
+        assert_eq!(RUNTIME_FILES.len(), 13);
+        assert_eq!(count_files(&dir), RUNTIME_FILES.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for sub in RUNTIME_DIRS {
+                let mode = fs::metadata(dir.join(sub)).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{sub}");
+            }
+        }
     }
 
     #[cfg(unix)]
