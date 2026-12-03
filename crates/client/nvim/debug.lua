@@ -169,6 +169,10 @@ local function format_record(rec)
       line = line .. ' ' .. table.concat(parts, ' ')
     end
   end
+  local repeats = tonumber(rec.repeat_count) or 1
+  if repeats > 1 then
+    line = line .. (' (×%d)'):format(repeats)
+  end
   return line, level, target
 end
 

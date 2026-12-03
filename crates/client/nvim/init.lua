@@ -640,6 +640,14 @@ local handlers = {
   ['cast/hud'] = function(params)
     cast.on_hud(params or {})
   end,
+  ['shell/opened'] = function(params)
+    params = params or {}
+    local page = resolve_tab(params.tab)
+    if page ~= current_tab() then
+      vim.api.nvim_set_current_tabpage(page)
+    end
+    shell.open({ id = params.id }, page)
+  end,
   ['shell/output'] = function(params)
     params = params or {}
     shell.on_output(params, shell.state(resolve_tab(params.tab)))

@@ -253,6 +253,36 @@ test('debug: snapshot, append, gap detection, dropped banner', function()
   ok(find(buffer_text(st.buf), '12 suppressed (storm)'))
 end)
 
+test('debug: repeat_count marks merged duplicates', function()
+  local st = debug_log.state(vim.api.nvim_get_current_tabpage())
+  debug_log.on_snapshot({
+    records = {
+      { seq = 1, level = 'warn', target = 'mh', message = 'again', repeat_count = 3 },
+      { seq = 2, level = 'warn', target = 'mh', message = 'once', repeat_count = 1 },
+    },
+  }, st.tab)
+  local text = buffer_text(st.buf)
+  ok(find(text, 'again (×3)'), text)
+  ok(not find(text, '(×1)'), text)
+end)
+
+test('shell: input, resize and close carry the shell id', function()
+  local sent = {}
+  shell.setup({
+    request = function(method, params)
+      sent[#sent + 1] = { method, params }
+    end,
+  })
+  local st = shell.open({ id = 'sh1' })
+  shell.on_input(st, 'ls\r')
+  eq(sent[#sent], { 'shell/input', { id = 'sh1', b64 = shell.base64_encode('ls\r') } })
+  ok(not shell.on_output({ id = 'other', b64 = 'aGk=' }, st), 'foreign output accepted')
+  ok(shell.on_output({ id = 'sh1', b64 = 'aGk=' }, st))
+  shell.close(st)
+  eq(sent[#sent], { 'shell/close', { id = 'sh1' } })
+  pcall(vim.cmd, 'stopinsert')
+end)
+
 test('debug: trims at 20000 lines', function()
   local tab = vim.api.nvim_get_current_tabpage()
   local st = debug_log.state(tab)

@@ -77,6 +77,17 @@ local function get_state(tab, create)
 end
 
 local function resolve(params, st)
+  -- The bridge names the shell by id; never write another shell's output here.
+  if params and params.id then
+    for _, candidate in pairs(states) do
+      if candidate.id == params.id then
+        return candidate
+      end
+    end
+    if st and st.id then
+      return nil
+    end
+  end
   if st then
     return st
   end
@@ -93,7 +104,7 @@ end
 function M.open(params, tab)
   params = params or {}
   tab = tab or vim.api.nvim_get_current_tabpage()
-  M.close(states[tab], true)
+  M.close(states[tab])
 
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = 'nofile'
@@ -114,6 +125,7 @@ function M.open(params, tab)
   pcall(vim.api.nvim_win_set_height, win, height)
 
   local st = {
+    id = params.id,
     tab = tab,
     buf = buf,
     win = win,
@@ -122,7 +134,7 @@ function M.open(params, tab)
     title = params.title or 'shell',
   }
   local ok, chan = pcall(vim.api.nvim_open_term, buf, {
-    on_input = function(_, data)
+    on_input = function(_, _, _, data)
       M.on_input(st, data)
     end,
   })
@@ -145,7 +157,7 @@ function M.on_input(st, data)
     return
   end
   if config.request then
-    pcall(config.request, 'shell/input', { tab = st.tab, data = M.base64_encode(data or '') })
+    pcall(config.request, 'shell/input', { id = st.id, b64 = M.base64_encode(data or '') })
   end
 end
 
@@ -180,24 +192,25 @@ end
 
 function M.resize(st)
   st = resolve(nil, st)
-  if not st or not st.win or not vim.api.nvim_win_is_valid(st.win) then
+  if not st or st.exited or not st.win or not vim.api.nvim_win_is_valid(st.win) then
     return
   end
   if config.request then
     pcall(config.request, 'shell/resize', {
-      tab = st.tab,
+      id = st.id,
       cols = vim.api.nvim_win_get_width(st.win),
       rows = vim.api.nvim_win_get_height(st.win),
     })
   end
 end
 
-function M.close(st, force)
+function M.close(st)
   if not st then
     return false
   end
-  if not force and st.exited == false and st.chan then
-    -- Closing is explicit; Rust owns the PTY and will tear it down.
+  -- Rust owns the PTY; ask it to tear a live one down.
+  if not st.exited and st.id and config.request then
+    pcall(config.request, 'shell/close', { id = st.id })
   end
   states[st.tab] = nil
   if st.chan then

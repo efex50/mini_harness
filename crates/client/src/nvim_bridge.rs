@@ -11,16 +11,16 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use harness_diag::LogStore;
 use repl_core::{
-    ApprovalDecision, ApprovalView, Catalog, CatalogItem, CoreInput, Effect, NoticeLevel,
-    ReplCommand, ReplCore, ReplEvent, SessionEvent, SessionLock, StatusSnapshot, TranscriptOp,
-    UiIntent, sha256_hex,
+    ApprovalDecision, ApprovalView, Catalog, CatalogItem, ConfinedPath, CoreInput, Effect,
+    NoticeLevel, PathConfiner, ReplCommand, ReplCore, ReplEvent, SessionEvent, SessionLock,
+    StatusSnapshot, TranscriptOp, UiIntent, sha256_hex,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,14 +30,16 @@ use tokio::task::JoinHandle;
 
 use crate::acp::AcpSession;
 use crate::acp::callbacks::{HarnessEvent, PendingPermission, PermissionDecision};
+use crate::cast_player::{CastFrame, CastPlayer, encode_base64};
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
 use crate::fleet::ctl::{
     FleetClientTarget, FleetListSnapshot, OutputFormat, fetch_fleet_list,
     resolve_fleet_client_target, run_fleet_exec,
 };
 use crate::fleet::profiles::{default_profiles_path, load_profiles};
-use crate::fleet::proto::{random_hex_secure, validate_worker_id};
+use crate::fleet::proto::{b64_decode, random_hex_secure, validate_worker_id};
 use crate::log_forwarder::{LogForwarder, LogSubscription};
+use crate::pty_relay::{PtyEvent, PtyRelay};
 use crate::session::SessionSwitcher;
 use crate::settings::load_settings;
 use crate::tls::TlsClientOptions;
@@ -63,7 +65,7 @@ pub const DEFAULT_TAB: &str = "t1";
 const MAX_TABS: usize = 16;
 const MAX_TAB_HISTORY: usize = 2000;
 const DEFAULT_LOG_SNAPSHOT: usize = 1000;
-const TAB_METHODS: [&str; 17] = [
+const TAB_METHODS: [&str; 24] = [
     "tab/open",
     "tab/close",
     "tab/focus",
@@ -81,6 +83,13 @@ const TAB_METHODS: [&str; 17] = [
     "log/get",
     "panel/action",
     "ui/action",
+    "cast/open",
+    "cast/ctl",
+    "cast/close",
+    "shell/open",
+    "shell/input",
+    "shell/resize",
+    "shell/close",
 ];
 
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -96,6 +105,15 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(30);
 const FLEET_TIMEOUT: Duration = Duration::from_secs(10);
 const FLEET_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CASTS: usize = 8;
+const MAX_CAST_MARKERS: usize = 1000;
+const CAST_TICK_INTERVAL: Duration = Duration::from_millis(30);
+const CAST_HUD_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_SHELLS: usize = 8;
+const MAX_SHELL_INPUT_BYTES: usize = 64 * 1024;
+const SHELL_INPUT_QUEUE: usize = 64;
+const SHELL_CHUNK_BYTES: usize = 64 * 1024;
+const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -303,6 +321,8 @@ pub struct BridgeConfig {
     pub approval_ttl: Duration,
     /// `None` disables the `log/*` methods.
     pub logs: Option<LogStore>,
+    /// Holds `recordings/` and `cache/casts/`; normally `~/.mini_harness`.
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for BridgeConfig {
@@ -314,6 +334,7 @@ impl Default for BridgeConfig {
             allow_auto_all: true,
             approval_ttl: APPROVAL_TTL,
             logs: None,
+            data_dir: std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mini_harness")),
         }
     }
 }
@@ -493,6 +514,39 @@ impl TabState {
     }
 }
 
+/// One open recording, driven by the actor's playback tick.
+struct CastPlayerEntry {
+    player: CastPlayer,
+    tab: Option<String>,
+    /// Opening order; requests without an `id` address the newest player.
+    serial: u64,
+    last_tick: Instant,
+    last_hud: Instant,
+}
+
+/// One interactive PTY shell. Dropping the entry kills its process group.
+struct ShellEntry {
+    relay: Arc<PtyRelay>,
+    /// Feeds the writer thread, so a child that stops reading cannot stall the actor.
+    input: std::sync::mpsc::SyncSender<Vec<u8>>,
+    tab: String,
+    /// Tells apart events of an earlier shell that used the same id.
+    serial: u64,
+}
+
+impl Drop for ShellEntry {
+    fn drop(&mut self) {
+        // The writer thread may still hold the relay inside a blocked write.
+        self.relay.terminate();
+    }
+}
+
+struct ShellMessage {
+    id: String,
+    serial: u64,
+    event: PtyEvent,
+}
+
 /// Everything the UI shows. Owned exclusively by [`UiActor`].
 struct AppState {
     tabs: BTreeMap<String, TabState>,
@@ -519,6 +573,10 @@ struct AppState {
     settings: Vec<String>,
     logs: VecDeque<String>,
     panels: HashMap<Panel, PanelState>,
+    casts: HashMap<String, CastPlayerEntry>,
+    shells: HashMap<String, ShellEntry>,
+    /// Source of cast and shell serial numbers.
+    next_media: u64,
 }
 
 impl AppState {
@@ -552,6 +610,9 @@ impl AppState {
                 .into_iter()
                 .map(|p| (p, PanelState::default()))
                 .collect(),
+            casts: HashMap::new(),
+            shells: HashMap::new(),
+            next_media: 0,
         }
     }
 
@@ -820,11 +881,17 @@ pub struct UiActor {
     logs: Option<LogForwarder>,
     /// Tab that subscribed to the log stream.
     log_tab: Option<String>,
+    shell_tx: mpsc::Sender<ShellMessage>,
+    /// Bounded, so a flooding child is slowed down while the UI is behind.
+    shell_rx: mpsc::Receiver<ShellMessage>,
 }
 
 impl UiActor {
     fn new(cfg: BridgeConfig, inbound: mpsc::Sender<Inbound>) -> anyhow::Result<Self> {
+        let (shell_tx, shell_rx) = mpsc::channel(CHANNEL_CAPACITY);
         Ok(Self {
+            shell_tx,
+            shell_rx,
             state: AppState::new(&cfg),
             logs: cfg.logs.clone().map(LogForwarder::new),
             log_tab: None,
@@ -939,7 +1006,7 @@ impl UiActor {
         let pos = match method {
             "ui/init" => 0,
             // The client must learn the new id before notifications that carry it.
-            "tab/open" => mark.min(self.outbox.len()),
+            "tab/open" | "cast/open" | "shell/open" => mark.min(self.outbox.len()),
             _ => self.outbox.len(),
         };
         self.outbox.insert(pos, response);
@@ -1564,6 +1631,8 @@ impl UiActor {
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut fleet_tick = tokio::time::interval(FLEET_REFRESH_INTERVAL);
         fleet_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cast_tick = tokio::time::interval(CAST_TICK_INTERVAL);
+        cast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let reason = loop {
             tokio::select! {
@@ -1600,6 +1669,14 @@ impl UiActor {
                     self.flush_logs();
                 }
                 () = next_log(&mut self.logs) => {}
+                Some(msg) = self.shell_rx.recv(), if self.outbox.len() < OUTBOX_PATCH_LIMIT => {
+                    self.handle_shell(msg);
+                }
+                _ = cast_tick.tick(), if self.outbox.len() < OUTBOX_PATCH_LIMIT
+                    && self.state.casts.values().any(|c| c.player.is_playing()) =>
+                {
+                    self.tick_casts(Instant::now());
+                }
                 _ = fleet_tick.tick() => {
                     // Only poll a fleet server that has answered before.
                     if self.state.workers.is_some() {
@@ -1625,6 +1702,8 @@ impl UiActor {
 
     async fn shutdown(&mut self) {
         self.reject_all_approvals();
+        self.state.casts.clear();
+        self.state.shells.clear();
         self.shutdown_tabs().await;
         if let Some(session) = &self.state.session
             && self.state.busy
@@ -2099,14 +2178,14 @@ impl UiActor {
             UiIntent::OpenDebug { .. } => {
                 self.tab_notice(id, NoticeLevel::Info, "press <Space>5 for the debug panel");
             }
-            UiIntent::OpenDiff { .. }
-            | UiIntent::OpenFile { .. }
-            | UiIntent::OpenReplay { .. }
-            | UiIntent::OpenShellTerm { .. } => self.tab_notice(
-                id,
-                NoticeLevel::Warn,
-                "this command is not available in the Neovim UI yet; use the terminal REPL",
-            ),
+            UiIntent::OpenShellTerm { command } => self.slash_shell(id, command.as_deref()),
+            UiIntent::OpenDiff { .. } | UiIntent::OpenFile { .. } | UiIntent::OpenReplay { .. } => {
+                self.tab_notice(
+                    id,
+                    NoticeLevel::Warn,
+                    "this command is not available in the Neovim UI yet; use the terminal REPL",
+                )
+            }
         }
     }
 
@@ -2116,6 +2195,7 @@ impl UiActor {
             return;
         };
         match name {
+            "shell" => self.slash_shell(id, Some(args)),
             "mode" => match PermissionMode::parse(args) {
                 Some(PermissionMode::AutoAll) if !allow_auto_all => self.tab_notice(
                     id,
@@ -2665,6 +2745,8 @@ impl UiActor {
             "tab/open" => return self.tab_open(params),
             "panel/action" => return self.panel_action(params),
             m if m.starts_with("log/") => return self.log_method(m, params),
+            m if m.starts_with("cast/") => return self.cast_method(m, params),
+            m if m.starts_with("shell/") => return self.shell_method(m, params),
             _ => {}
         }
         let id = self.require_tab(params)?;
@@ -2878,6 +2960,8 @@ impl UiActor {
                 None => tab.tasks.iter().for_each(JoinHandle::abort),
             }
         }
+        self.state.casts.retain(|_, c| c.tab.as_deref() != Some(id));
+        self.state.shells.retain(|_, s| s.tab != id);
         if self.state.active_tab == id {
             self.state.active_tab = self.state.tabs.keys().next().cloned().unwrap_or_default();
         }
@@ -3089,6 +3173,566 @@ impl UiActor {
             json!({"tab": tab, "panel": panel, "lines": lines}),
         );
         Ok(json!({"panel": panel, "lines": lines}))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cast playback and PTY shells
+// ---------------------------------------------------------------------------
+
+/// Optional client-chosen id of a cast or shell.
+fn media_id(params: &Value) -> Result<Option<&str>, RpcError> {
+    let id = opt_str(params, "id")?;
+    if let Some(id) = id
+        && (id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    {
+        return Err(invalid_params(
+            "`id` must be 1-64 characters of letters, digits, `.`, `_` or `-`",
+        ));
+    }
+    Ok(id)
+}
+
+fn cast_hud_json(id: &str, entry: &CastPlayerEntry) -> Value {
+    let hud = entry.player.hud_state();
+    let passed = entry
+        .player
+        .markers()
+        .iter()
+        .filter(|m| m.time <= hud.elapsed + 1e-9)
+        .count();
+    json!({
+        "id": id,
+        "tab": entry.tab,
+        "playing": hud.playing,
+        "paused": !hud.playing,
+        "position": hud.elapsed,
+        "elapsed": hud.elapsed,
+        "duration": hud.duration,
+        "speed": hud.speed,
+        "idle_limit": hud.idle_limit,
+        "markers_count": hud.markers_count,
+        // 1-based index of the last marker at or before the position; 0 before the first.
+        "marker_index": passed,
+        "width": hud.width,
+        "height": hud.height,
+        "clipped": hud.clipped,
+    })
+}
+
+/// The marker list only changes on open, so periodic HUD updates omit it.
+fn with_markers(mut hud: Value, player: &CastPlayer) -> Value {
+    hud["markers"] = player
+        .markers()
+        .iter()
+        .take(MAX_CAST_MARKERS)
+        .map(|m| json!({"time": m.time, "label": m.label}))
+        .collect();
+    hud
+}
+
+fn cast_frame_json(id: &str, tab: Option<&str>, frame: &CastFrame) -> Value {
+    json!({
+        "id": id,
+        "tab": tab,
+        "b64": frame.base64(),
+        "position": frame.elapsed,
+        "duration": frame.duration,
+    })
+}
+
+/// Forwards PTY events to the actor. It holds the relay only while polling, so removing
+/// the map entry is enough to tear the shell down.
+async fn pump_shell(
+    relay: Weak<PtyRelay>,
+    id: String,
+    serial: u64,
+    tx: mpsc::Sender<ShellMessage>,
+) {
+    let message = |event| ShellMessage {
+        id: id.clone(),
+        serial,
+        event,
+    };
+    loop {
+        let Some(strong) = relay.upgrade() else {
+            return;
+        };
+        let mut data = Vec::new();
+        let mut exit = None;
+        while data.len() < SHELL_CHUNK_BYTES {
+            match strong.try_next_output() {
+                Some(PtyEvent::Output(bytes)) => data.extend_from_slice(&bytes),
+                Some(PtyEvent::Exit(code)) => {
+                    exit = Some(code);
+                    break;
+                }
+                None => break,
+            }
+        }
+        drop(strong);
+        let idle = data.is_empty() && exit.is_none();
+        if !data.is_empty() && tx.send(message(PtyEvent::Output(data))).await.is_err() {
+            return;
+        }
+        if let Some(code) = exit {
+            let _ = tx.send(message(PtyEvent::Exit(code))).await;
+            return;
+        }
+        if idle {
+            tokio::time::sleep(SHELL_POLL_INTERVAL).await;
+        }
+    }
+}
+
+impl UiActor {
+    fn next_media_serial(&mut self) -> u64 {
+        self.state.next_media += 1;
+        self.state.next_media
+    }
+
+    /// Workspace of a tab, falling back to the one the bridge was started with.
+    fn workspace_guard(&self, tab: &str) -> Option<&WorkspaceGuard> {
+        self.state
+            .tabs
+            .get(tab)
+            .and_then(|t| t.spec.as_ref())
+            .or(self.cfg.session.as_ref())
+            .map(|s| &s.guard)
+    }
+
+    /// Accepts a recording inside the workspace or inside the recording directories.
+    /// Relative names are looked up in the workspace first.
+    fn resolve_cast(&self, tab: &str, raw: &str) -> Result<PathBuf, RpcError> {
+        let stores: Vec<PathBuf> = self
+            .cfg
+            .data_dir
+            .iter()
+            .flat_map(|d| [d.join("recordings"), d.join("cache/casts")])
+            .filter_map(|d| d.canonicalize().ok())
+            .collect();
+        let expanded = match (raw.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => PathBuf::from(home)
+                .join(rest)
+                .to_string_lossy()
+                .into_owned(),
+            _ => raw.to_string(),
+        };
+        let workspace = self.workspace_guard(tab).map(|g| g.root().to_path_buf());
+        let mut denied = None;
+        let mut failure = None;
+        for root in workspace.iter().chain(&stores) {
+            match PathConfiner::new(root).and_then(|c| c.resolve(&expanded)) {
+                Ok(ConfinedPath::InsideWorkspace(path)) => return Ok(path),
+                Ok(ConfinedPath::OutsideWorkspace(path)) => {
+                    if stores.iter().any(|s| path.starts_with(s)) {
+                        return Ok(path);
+                    }
+                    denied = Some(path);
+                }
+                Err(err) => failure = Some(err.to_string()),
+            }
+        }
+        if let Some(path) = denied {
+            return Err((
+                ERR_DENIED,
+                format!(
+                    "{} is outside the workspace; copy it into ~/.mini_harness/recordings/",
+                    path.display()
+                ),
+            ));
+        }
+        Err(invalid_params(failure.unwrap_or_else(|| {
+            "no recording directory; put the file in ~/.mini_harness/recordings/".into()
+        })))
+    }
+
+    /// The addressed player, or without `id` the newest one (preferring the tab's own).
+    fn target_cast(&self, params: &Value) -> Result<Option<String>, RpcError> {
+        if let Some(id) = media_id(params)? {
+            return Ok(self.state.casts.contains_key(id).then(|| id.to_string()));
+        }
+        let tab = opt_str(params, "tab")?;
+        Ok(self
+            .state
+            .casts
+            .iter()
+            .max_by_key(|(_, c)| (tab.is_some() && c.tab.as_deref() == tab, c.serial))
+            .map(|(id, _)| id.clone()))
+    }
+
+    fn cast_method(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        match method {
+            "cast/open" => self.cast_open(params),
+            "cast/ctl" => self.cast_ctl(params),
+            "cast/close" => {
+                let closed = self
+                    .target_cast(params)?
+                    .and_then(|id| self.state.casts.remove(&id))
+                    .is_some();
+                Ok(json!({"ok": true, "closed": closed}))
+            }
+            other => Err((ERR_METHOD_NOT_FOUND, format!("method not found: {other}"))),
+        }
+    }
+
+    fn cast_open(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let requested = media_id(params)?;
+        let tab = opt_str(params, "tab")?.map(str::to_string);
+        // Without `path`, the id names a recording.
+        let raw = match (opt_str(params, "path")?, requested) {
+            (Some(path), _) => path.to_string(),
+            (None, Some(id)) if id.ends_with(".cast") => id.to_string(),
+            (None, Some(id)) => format!("{id}.cast"),
+            (None, None) => return Err(invalid_params("give `path` or the `id` of a recording")),
+        };
+        if requested.is_some_and(|id| self.state.casts.contains_key(id)) {
+            return Err(invalid_params(
+                "that cast id is already open; cast/close it first",
+            ));
+        }
+        if self.state.casts.len() >= MAX_CASTS {
+            return Err((
+                ERR_DENIED,
+                "too many open recordings; close one first".into(),
+            ));
+        }
+        let path = self.resolve_cast(tab.as_deref().unwrap_or(&self.state.active_tab), &raw)?;
+        let mut player = CastPlayer::load(&path).map_err(|e| invalid_params(format!("{e:#}")))?;
+        let serial = self.next_media_serial();
+        let id = requested.map_or_else(|| format!("c{serial}"), str::to_string);
+        player.play();
+        let first = player.tick(0.0);
+        let now = Instant::now();
+        let entry = CastPlayerEntry {
+            player,
+            tab,
+            serial,
+            last_tick: now,
+            last_hud: now,
+        };
+        let hud = with_markers(cast_hud_json(&id, &entry), &entry.player);
+        self.notify_ui("cast/hud", hud.clone());
+        if let Some(frame) = first.filter(|f| !f.data.is_empty()) {
+            self.notify_ui(
+                "cast/frame",
+                cast_frame_json(&id, entry.tab.as_deref(), &frame),
+            );
+        }
+        self.state.casts.insert(id, entry);
+        Ok(hud)
+    }
+
+    /// Accepts `op` and also the `action` names cast.lua emits (`pause`, `seek`, `speed`,
+    /// `marker`).
+    fn cast_ctl(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let op = match opt_str(params, "op")? {
+            Some(op) => op,
+            None => req_str(params, "action")?,
+        };
+        let value = params.get("value").filter(|v| !v.is_null());
+        let number = |v: Option<&Value>| {
+            v.and_then(Value::as_f64)
+                .ok_or_else(|| invalid_params(format!("`{op}` needs a numeric `value`")))
+        };
+        let id = self.target_cast(params)?;
+        let Some((id, entry)) = id.and_then(|id| self.state.casts.get_mut(&id).map(|e| (id, e)))
+        else {
+            return Err(invalid_params("no such cast; open it with cast/open"));
+        };
+        let player = &mut entry.player;
+        let frame = match op {
+            "toggle_pause" => {
+                player.toggle_pause();
+                None
+            }
+            "play" => {
+                player.play();
+                None
+            }
+            "pause" => {
+                if value.and_then(Value::as_bool) == Some(false) {
+                    player.play();
+                } else {
+                    player.pause();
+                }
+                None
+            }
+            "seek" => Some(player.seek(number(value)?)),
+            "seek_relative" => Some(player.seek_relative(number(value)?)),
+            // The cast saturates to 0..=100.
+            "seek_percent" => Some(player.seek_percent(number(value)?.clamp(0.0, 100.0) as u8)),
+            "speed" => {
+                player.set_speed(number(value)?);
+                None
+            }
+            "next_marker" => player.next_marker(),
+            "prev_marker" => player.prev_marker(),
+            "marker" => Some(player.seek(number(value.and_then(|v| v.get("position")))?)),
+            _ => {
+                return Err(invalid_params(
+                    "unknown op; use toggle_pause, play, pause, seek, seek_relative, seek_percent, speed, next_marker or prev_marker",
+                ));
+            }
+        };
+        let now = Instant::now();
+        entry.last_tick = now;
+        entry.last_hud = now;
+        let hud = cast_hud_json(&id, entry);
+        let frame = frame.map(|f| cast_frame_json(&id, entry.tab.as_deref(), &f));
+        if let Some(frame) = frame {
+            self.notify_ui("cast/frame", frame);
+        }
+        self.notify_ui("cast/hud", hud.clone());
+        Ok(hud)
+    }
+
+    fn tick_casts(&mut self, now: Instant) {
+        let mut out = Vec::new();
+        for (id, entry) in &mut self.state.casts {
+            if !entry.player.is_playing() {
+                continue;
+            }
+            let dt = now.saturating_duration_since(entry.last_tick);
+            entry.last_tick = now;
+            if let Some(frame) = entry.player.tick(dt.as_secs_f64())
+                && !frame.data.is_empty()
+            {
+                out.push((
+                    "cast/frame",
+                    cast_frame_json(id, entry.tab.as_deref(), &frame),
+                ));
+            }
+            // The final HUD reports that playback stopped.
+            if !entry.player.is_playing()
+                || now.saturating_duration_since(entry.last_hud) >= CAST_HUD_INTERVAL
+            {
+                entry.last_hud = now;
+                out.push(("cast/hud", cast_hud_json(id, entry)));
+            }
+        }
+        for (method, params) in out {
+            self.notify_ui(method, params);
+        }
+    }
+
+    fn shell_method(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        if method == "shell/open" {
+            return self.shell_open(params);
+        }
+        let id = media_id(params)?.ok_or_else(|| invalid_params("missing `id`"))?;
+        if method == "shell/close" {
+            let closed = self.state.shells.remove(id).is_some();
+            return Ok(json!({"ok": true, "closed": closed}));
+        }
+        let shell = self
+            .state
+            .shells
+            .get(id)
+            .ok_or_else(|| invalid_params("no such shell; open one with /shell"))?;
+        match method {
+            "shell/input" => {
+                let mut bytes = opt_str(params, "data")?
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_vec();
+                if let Some(encoded) = opt_str(params, "b64")? {
+                    bytes.extend(
+                        b64_decode(encoded)
+                            .ok_or_else(|| invalid_params("`b64` is not valid base64"))?,
+                    );
+                }
+                if bytes.len() > MAX_SHELL_INPUT_BYTES {
+                    return Err(invalid_params("input exceeds 64 KiB; paste it in parts"));
+                }
+                shell.input.try_send(bytes).map_err(|_| {
+                    (
+                        ERR_DENIED,
+                        "the shell is not reading input; wait, or close it and open a new one"
+                            .to_string(),
+                    )
+                })?;
+            }
+            "shell/resize" => {
+                let size = |key: &str| {
+                    u64_param(params, &[key])
+                        .map(|v| u16::try_from(v).unwrap_or(u16::MAX))
+                        .ok_or_else(|| invalid_params(format!("missing `{key}`")))
+                };
+                shell
+                    .relay
+                    .resize(size("cols")?, size("rows")?)
+                    .map_err(|e| (ERR_DENIED, format!("{e:#}")))?;
+            }
+            other => return Err((ERR_METHOD_NOT_FOUND, format!("method not found: {other}"))),
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    /// `record_cast` is `true` or a bare file name; recordings never leave their directory.
+    fn shell_recording(&self, params: &Value, serial: u64) -> Result<Option<PathBuf>, RpcError> {
+        let name = match params.get("record_cast") {
+            None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+            Some(Value::Bool(true)) => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                format!("shell-{secs}-{}-{serial}.cast", std::process::id())
+            }
+            Some(Value::String(name))
+                if name.ends_with(".cast")
+                    && Path::new(name)
+                        .file_name()
+                        .is_some_and(|f| f == name.as_str()) =>
+            {
+                name.clone()
+            }
+            Some(_) => {
+                return Err(invalid_params(
+                    "`record_cast` must be true or a file name ending in .cast",
+                ));
+            }
+        };
+        let dir = self
+            .cfg
+            .data_dir
+            .as_ref()
+            .ok_or_else(|| (ERR_DENIED, "HOME is not set; cannot record".to_string()))?
+            .join("recordings");
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .create(&dir)
+            .map_err(|e| (ERR_DENIED, format!("cannot create {}: {e}", dir.display())))?;
+        let path = dir.join(name);
+        if path.symlink_metadata().is_ok() {
+            return Err((
+                ERR_DENIED,
+                "that recording exists; choose a new file name".into(),
+            ));
+        }
+        Ok(Some(path))
+    }
+
+    fn shell_open(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let requested = media_id(params)?;
+        let tab = opt_str(params, "tab")?
+            .unwrap_or(&self.state.active_tab)
+            .to_string();
+        let Some(state) = self.state.tabs.get(&tab) else {
+            return Err(invalid_params(format!(
+                "unknown tab `{tab}`; open one with tab/open"
+            )));
+        };
+        if state.server().is_some() {
+            return Err((
+                ERR_DENIED,
+                "this tab is on a remote server and shells run locally; use a local tab".into(),
+            ));
+        }
+        if requested.is_some_and(|id| self.state.shells.contains_key(id)) {
+            return Err(invalid_params(
+                "that shell id is in use; shell/close it first",
+            ));
+        }
+        if self.state.shells.len() >= MAX_SHELLS {
+            return Err((ERR_DENIED, "too many shells; exit one first".into()));
+        }
+        let cwd = opt_str(params, "cwd")?;
+        let cwd = match (self.workspace_guard(&tab), cwd) {
+            (Some(guard), Some(dir)) => guard
+                .resolve_existing(dir)
+                .map_err(|e| invalid_params(format!("bad cwd: {e:#}")))?,
+            (Some(guard), None) => guard.root().to_path_buf(),
+            (None, Some(dir)) => PathBuf::from(dir),
+            (None, None) => std::env::current_dir()
+                .map_err(|e| invalid_params(format!("no working directory; give `cwd`: {e}")))?,
+        };
+        let size = |key: &str, default| {
+            u64_param(params, &[key]).map_or(default, |v| u16::try_from(v).unwrap_or(u16::MAX))
+        };
+        let cmd = opt_str(params, "cmd")?.filter(|c| !c.trim().is_empty());
+        let serial = self.next_media_serial();
+        let record = self.shell_recording(params, serial)?;
+        let failed = |e: String| (ERR_DENIED, format!("cannot open a shell: {e}"));
+        let relay = PtyRelay::spawn(
+            cmd,
+            &cwd,
+            size("cols", 80),
+            size("rows", 24),
+            record.as_deref(),
+        )
+        .map(Arc::new)
+        .map_err(|e| failed(format!("{e:#}")))?;
+        let (input, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(SHELL_INPUT_QUEUE);
+        let writer = Arc::downgrade(&relay);
+        std::thread::Builder::new()
+            .name("mh-pty-writer".into())
+            .spawn(move || {
+                while let Ok(data) = input_rx.recv() {
+                    let Some(relay) = writer.upgrade() else {
+                        break;
+                    };
+                    if let Err(err) = relay.write_input(&data) {
+                        tracing::warn!(target: "mh::bridge::shell", "shell input failed: {err:#}");
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| failed(e.to_string()))?;
+        let id = requested.map_or_else(|| format!("sh{serial}"), str::to_string);
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(pump_shell(
+            Arc::downgrade(&relay),
+            id.clone(),
+            serial,
+            self.shell_tx.clone(),
+        )));
+        let entry = ShellEntry {
+            relay,
+            input,
+            tab: tab.clone(),
+            serial,
+        };
+        self.state.shells.insert(id.clone(), entry);
+        Ok(json!({
+            "id": id,
+            "tab": tab,
+            "record_cast": record.map(|p| p.display().to_string()),
+        }))
+    }
+
+    /// `/shell [cmd]` and `!cmd`: the UI did not ask by RPC, so tell it to show a terminal.
+    fn slash_shell(&mut self, tab: &str, cmd: Option<&str>) {
+        match self.shell_open(&json!({"tab": tab, "cmd": cmd})) {
+            // Queued ahead of any output, which arrives through the actor loop.
+            Ok(opened) => self.notify_ui("shell/opened", opened),
+            Err((_, msg)) => self.tab_notice(tab, NoticeLevel::Error, msg),
+        }
+    }
+
+    fn handle_shell(&mut self, msg: ShellMessage) {
+        let ShellMessage { id, serial, event } = msg;
+        let Some(shell) = self.state.shells.get(&id).filter(|s| s.serial == serial) else {
+            return;
+        };
+        let tab = shell.tab.clone();
+        match event {
+            PtyEvent::Output(bytes) => self.notify_ui(
+                "shell/output",
+                json!({"id": id, "tab": tab, "b64": encode_base64(&bytes)}),
+            ),
+            PtyEvent::Exit(code) => {
+                self.state.shells.remove(&id);
+                self.notify_ui("shell/exit", json!({"id": id, "tab": tab, "code": code}));
+            }
+        }
     }
 }
 
@@ -4105,5 +4749,205 @@ mod tests {
             &json!({"path": "../outside", "content": "x"}),
         );
         assert!(d.old.is_empty(), "never reads outside the workspace");
+    }
+
+    fn media_ui(data_dir: &Path) -> Ui {
+        Ui::new(BridgeConfig {
+            data_dir: Some(data_dir.to_path_buf()),
+            ..BridgeConfig::default()
+        })
+    }
+
+    impl Ui {
+        async fn method(&mut self, method: &str) -> Value {
+            self.notification(|m| m["method"] == method).await["params"].clone()
+        }
+
+        /// Collects shell output until the shell exits.
+        async fn shell_transcript(&mut self, id: &str) -> (String, i64) {
+            let mut out = Vec::new();
+            loop {
+                let msg = self
+                    .notification(|m| m["method"] == "shell/output" || m["method"] == "shell/exit")
+                    .await;
+                assert_eq!(msg["params"]["id"], id);
+                if msg["method"] == "shell/exit" {
+                    let code = msg["params"]["code"].as_i64().expect("code");
+                    return (String::from_utf8_lossy(&out).into_owned(), code);
+                }
+                let b64 = msg["params"]["b64"].as_str().expect("b64");
+                out.extend(b64_decode(b64).expect("base64"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cast_open_ctl_close() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recordings = dir.path().join("recordings");
+        std::fs::create_dir_all(&recordings).expect("mkdir");
+        std::fs::write(
+            recordings.join("demo.cast"),
+            "{\"version\":2,\"width\":80,\"height\":24}\n[0.0,\"o\",\"first\"]\n\
+             [50.0,\"m\",\"mid\"]\n[100.0,\"o\",\"last\"]\n",
+        )
+        .expect("write cast");
+        let mut ui = media_ui(dir.path());
+        ui.init_native().await;
+
+        let res = ui.request("cast/open", json!({"path": "demo.cast"})).await;
+        let id = res["result"]["id"].as_str().expect("id").to_string();
+        let hud = ui.method("cast/hud").await;
+        assert_eq!(hud["id"], id.as_str());
+        assert_eq!(hud["duration"], 100.0);
+        assert_eq!(hud["paused"], false);
+        assert_eq!(hud["markers"][0]["time"], 50.0);
+        let frame = ui.method("cast/frame").await;
+        assert_eq!(frame["b64"], encode_base64(b"first").as_str());
+
+        let ctl = |op: &str, value: Value| json!({"id": id, "op": op, "value": value});
+        let res = ui
+            .request("cast/ctl", ctl("toggle_pause", Value::Null))
+            .await;
+        assert_eq!(res["result"]["paused"], true);
+        let res = ui.request("cast/ctl", ctl("seek_percent", json!(50))).await;
+        assert_eq!(res["result"]["position"], 50.0);
+        assert_eq!(res["result"]["marker_index"], 1);
+        ui.notification(|m| m["method"] == "cast/frame" && m["params"]["position"] == 50.0)
+            .await;
+        let res = ui.request("cast/ctl", ctl("speed", json!(4))).await;
+        assert_eq!(res["result"]["speed"], 4.0);
+        ui.notification(|m| m["method"] == "cast/hud" && m["params"]["speed"] == 4.0)
+            .await;
+
+        // The shape cast.lua sends: `action` and no id.
+        let res = ui
+            .request("cast/ctl", json!({"action": "pause", "value": false}))
+            .await;
+        assert_eq!(res["result"]["paused"], false);
+        // The tick advances playback on its own.
+        ui.notification(|m| {
+            m["method"] == "cast/hud" && m["params"]["position"].as_f64() > Some(50.0)
+        })
+        .await;
+
+        let res = ui.request("cast/close", json!({"id": id})).await;
+        assert_eq!(res["result"]["closed"], true);
+        let res = ui.request("cast/ctl", ctl("play", Value::Null)).await;
+        assert_eq!(res["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn cast_open_is_confined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("recordings")).expect("mkdir");
+        let outside = dir.path().join("outside.cast");
+        std::fs::write(&outside, "{\"version\":2,\"width\":80,\"height\":24}\n").expect("write");
+        let mut ui = media_ui(dir.path());
+        ui.init_native().await;
+        for path in [outside.to_str().expect("utf8"), "../outside.cast"] {
+            let res = ui.request("cast/open", json!({"path": path})).await;
+            assert_eq!(res["error"]["code"], ERR_DENIED, "{path}: {res}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_open_streams_output_and_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ui = media_ui(dir.path());
+        ui.init_native().await;
+        let res = ui
+            .request(
+                "shell/open",
+                json!({"cmd": "echo bridge_pty_ok", "record_cast": "run.cast"}),
+            )
+            .await;
+        let id = res["result"]["id"].as_str().expect("id").to_string();
+        let (text, code) = ui.shell_transcript(&id).await;
+        assert!(text.contains("bridge_pty_ok"), "{text}");
+        assert_eq!(code, 0);
+        assert!(dir.path().join("recordings/run.cast").is_file());
+        let res = ui
+            .request("shell/open", json!({"record_cast": "../x.cast"}))
+            .await;
+        assert_eq!(res["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_input_resize_and_close() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ui = media_ui(dir.path());
+        ui.init_native().await;
+        let res = ui
+            .request(
+                "shell/open",
+                json!({"id": "a", "cmd": "read x; stty size; echo got_$x"}),
+            )
+            .await;
+        assert_eq!(res["result"]["id"], "a");
+        let res = ui
+            .request("shell/resize", json!({"id": "a", "cols": 100, "rows": 30}))
+            .await;
+        assert_eq!(res["result"]["ok"], true);
+        ui.request("shell/input", json!({"id": "a", "data": "he"}))
+            .await;
+        ui.request(
+            "shell/input",
+            json!({"id": "a", "b64": encode_base64(b"y\n")}),
+        )
+        .await;
+        let (text, code) = ui.shell_transcript("a").await;
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("30 100"), "{text}");
+        assert!(text.contains("got_hey"), "{text}");
+
+        ui.request(
+            "shell/open",
+            json!({"id": "b", "cmd": "echo $$; exec sleep 60"}),
+        )
+        .await;
+        let out = ui.method("shell/output").await;
+        let pid = String::from_utf8(b64_decode(out["b64"].as_str().expect("b64")).expect("base64"))
+            .expect("utf8")
+            .trim()
+            .parse::<i32>()
+            .expect("pid");
+        let res = ui.request("shell/close", json!({"id": "b"})).await;
+        assert_eq!(res["result"]["closed"], true);
+        // SAFETY: signal 0 only checks that the process still exists.
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        for _ in 0..200 {
+            if !alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!alive(), "shell/close left the child running");
+        let res = ui
+            .request("shell/input", json!({"id": "b", "data": "x"}))
+            .await;
+        assert_eq!(res["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slash_shell_opens_a_terminal_in_native_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ui = media_ui(dir.path());
+        ui.init_native().await;
+        ui.request(
+            "repl/submit",
+            json!({"tab": "t1", "text": "/shell echo slash_ok"}),
+        )
+        .await;
+        let opened = ui.method("shell/opened").await;
+        assert_eq!(opened["tab"], "t1");
+        let (text, code) = ui
+            .shell_transcript(opened["id"].as_str().expect("id"))
+            .await;
+        assert!(text.contains("slash_ok"), "{text}");
+        assert_eq!(code, 0);
     }
 }

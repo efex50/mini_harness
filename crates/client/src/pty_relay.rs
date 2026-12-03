@@ -207,7 +207,8 @@ mod platform {
                 .try_clone()
                 .context("failed to duplicate PTY master for reader")?;
 
-            let (tx, rx) = mpsc::channel();
+            // Bounded: a flooding child blocks instead of growing memory without limit.
+            let (tx, rx) = mpsc::sync_channel(256);
             let record_start = Instant::now();
             let reaped = Arc::new(AtomicBool::new(false));
             let thread_reaped = Arc::clone(&reaped);
@@ -397,13 +398,8 @@ mod platform {
             self.pgid as u32
         }
 
-        pub fn is_exited(&self) -> bool {
-            self.exited.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Drop for PtyRelay {
-        fn drop(&mut self) {
+        /// Kills the child's process group unless the child has already been reaped.
+        pub fn terminate(&self) {
             if !self.reaped.load(Ordering::SeqCst) {
                 // SAFETY: signalling the process group created by setsid.
                 unsafe {
@@ -411,6 +407,16 @@ mod platform {
                     libc::killpg(self.pgid, libc::SIGKILL);
                 }
             }
+        }
+
+        pub fn is_exited(&self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for PtyRelay {
+        fn drop(&mut self) {
+            self.terminate();
             let Ok(mut guard) = self.recorder.lock() else {
                 return;
             };
@@ -463,6 +469,8 @@ mod platform {
         pub fn try_next_output(&self) -> Option<PtyEvent> {
             None
         }
+
+        pub fn terminate(&self) {}
 
         pub fn set_record_input(&self, _enabled: bool) {}
 
