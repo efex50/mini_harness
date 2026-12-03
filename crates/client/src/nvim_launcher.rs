@@ -14,9 +14,15 @@ use crate::nvim_bridge::BridgeArgs;
 pub const APPNAME: &str = "mini-harness";
 
 /// Subdirectories of the runtime, parents first.
-const RUNTIME_DIRS: [&str; 2] = ["lua", "lua/mini_harness"];
+const RUNTIME_DIRS: [&str; 5] = [
+    "lua",
+    "lua/mini_harness",
+    "lua/volt",
+    "lua/volt/ui",
+    "lua/volt/ui/graphs",
+];
 
-const RUNTIME_FILES: [(&str, &str); 15] = [
+const RUNTIME_FILES: [(&str, &str); 33] = [
     ("init.lua", include_str!("../nvim/init.lua")),
     ("rpc.lua", include_str!("../nvim/rpc.lua")),
     ("store.lua", include_str!("../nvim/store.lua")),
@@ -31,9 +37,60 @@ const RUNTIME_FILES: [(&str, &str); 15] = [
     ("shell.lua", include_str!("../nvim/shell.lua")),
     ("health.lua", include_str!("../nvim/health.lua")),
     ("logger.lua", include_str!("../nvim/logger.lua")),
+    ("volt_dashboard.lua", include_str!("../nvim/volt_dashboard.lua")),
     (
         "lua/mini_harness/health.lua",
         include_str!("../nvim/lua/mini_harness/health.lua"),
+    ),
+    ("lua/volt/color.lua", include_str!("../nvim/lua/volt/color.lua")),
+    ("lua/volt/draw.lua", include_str!("../nvim/lua/volt/draw.lua")),
+    ("lua/volt/events.lua", include_str!("../nvim/lua/volt/events.lua")),
+    (
+        "lua/volt/highlights.lua",
+        include_str!("../nvim/lua/volt/highlights.lua"),
+    ),
+    ("lua/volt/init.lua", include_str!("../nvim/lua/volt/init.lua")),
+    ("lua/volt/state.lua", include_str!("../nvim/lua/volt/state.lua")),
+    ("lua/volt/utils.lua", include_str!("../nvim/lua/volt/utils.lua")),
+    (
+        "lua/volt/ui/components.lua",
+        include_str!("../nvim/lua/volt/ui/components.lua"),
+    ),
+    (
+        "lua/volt/ui/grid_col.lua",
+        include_str!("../nvim/lua/volt/ui/grid_col.lua"),
+    ),
+    (
+        "lua/volt/ui/init.lua",
+        include_str!("../nvim/lua/volt/ui/init.lua"),
+    ),
+    (
+        "lua/volt/ui/slider.lua",
+        include_str!("../nvim/lua/volt/ui/slider.lua"),
+    ),
+    (
+        "lua/volt/ui/table.lua",
+        include_str!("../nvim/lua/volt/ui/table.lua"),
+    ),
+    (
+        "lua/volt/ui/tabs.lua",
+        include_str!("../nvim/lua/volt/ui/tabs.lua"),
+    ),
+    (
+        "lua/volt/ui/graphs/bar.lua",
+        include_str!("../nvim/lua/volt/ui/graphs/bar.lua"),
+    ),
+    (
+        "lua/volt/ui/graphs/dot.lua",
+        include_str!("../nvim/lua/volt/ui/graphs/dot.lua"),
+    ),
+    (
+        "lua/volt/ui/graphs/init.lua",
+        include_str!("../nvim/lua/volt/ui/graphs/init.lua"),
+    ),
+    (
+        "lua/volt/ui/graphs/utils.lua",
+        include_str!("../nvim/lua/volt/ui/graphs/utils.lua"),
     ),
 ];
 
@@ -867,7 +924,7 @@ mod tests {
                 .map(|p| if p.is_dir() { count_files(&p) } else { 1 })
                 .sum()
         }
-        assert_eq!(RUNTIME_FILES.len(), 15);
+        assert_eq!(RUNTIME_FILES.len(), 33);
         assert_eq!(count_files(&dir), RUNTIME_FILES.len());
         #[cfg(unix)]
         {
@@ -927,6 +984,7 @@ mod tests {
         let dir = extract_runtime(base.path()).unwrap();
         let check = "lua assert(vim.v.errmsg == '', vim.v.errmsg); \
                      assert(_G.mini_harness, 'init.lua did not finish'); \
+                     assert(require('volt'), 'volt did not load'); \
                      io.stdout:write('MH-OK')";
         let out = nvim_command(
             &dir,

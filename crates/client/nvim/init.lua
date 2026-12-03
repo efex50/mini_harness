@@ -82,6 +82,7 @@ local cast = load('cast')
 local shell = load('shell')
 local health = load('health')
 local store = load('store')
+local volt_dashboard = load('volt_dashboard')
 
 local function notify(msg, level)
   vim.notify('mini-harness: ' .. tostring(msg), level or vim.log.levels.INFO)
@@ -129,6 +130,21 @@ end
 
 local function info_for(tab)
   return store.tab(tab or current_tab()) or {}
+end
+
+-- Dashboard snapshot: per-tab status plus global log/worker stats.
+local function dashboard_snapshot(tab)
+  local info = store.tab(tab or current_tab())
+  local snap = vim.deepcopy(type(info) == 'table' and info or {})
+  local st = store.get()
+  snap.log_stats = vim.deepcopy(st.log_stats)
+  snap.log_errors = st.log_stats.error
+  snap.log_warnings = st.log_stats.warn
+  snap.workers_count = st.workers_count
+  if type(info) == 'table' and type(info.workers) == 'table' then
+    snap.workers_list = vim.deepcopy(info.workers)
+  end
+  return snap
 end
 
 local function esc(value)
@@ -587,6 +603,9 @@ function on_status_update(params)
   if status.log then
     dispatch_log_stats(status.log)
   end
+  if volt_dashboard.is_open() then
+    volt_dashboard.update(dashboard_snapshot(current_tab()))
+  end
 end
 
 local function picker_value(item)
@@ -746,6 +765,9 @@ end
 local function on_log_stats(params)
   params = params or {}
   dispatch_log_stats(params.stats or params)
+  if volt_dashboard.is_open() then
+    volt_dashboard.update(dashboard_snapshot(current_tab()))
+  end
 end
 
 local function on_notify(params)
@@ -1009,10 +1031,54 @@ local function refresh()
   rpc.log_resync(tab, {})
 end
 
+local function open_dashboard(initial_tab)
+  if volt_dashboard.is_open() then
+    volt_dashboard.close()
+    focus_prompt_window()
+    return
+  end
+  local function close_then(fn)
+    volt_dashboard.close()
+    fn()
+  end
+  volt_dashboard.open({
+    tab = initial_tab,
+    snapshot = dashboard_snapshot(current_tab()),
+    on_model = function()
+      close_then(open_model_picker)
+    end,
+    on_mode = function()
+      close_then(open_mode_picker)
+    end,
+    on_debug = function()
+      close_then(function()
+        vim.cmd('MhDebug')
+      end)
+    end,
+    on_toggle = function(key, val)
+      if key == 'thoughts' then
+        submit_slash('/thoughts')
+      elseif key == 'rtk' then
+        submit_slash('/settings rtk ' .. (val and 'on' or 'off'))
+      elseif key == 'compact_native' then
+        submit_slash('/settings compact native ' .. (val and 'on' or 'off'))
+      end
+    end,
+    on_mode_set = function(mode)
+      submit_slash('/mode ' .. mode)
+    end,
+    on_refresh_workers = refresh,
+    on_worker_shell = function(id)
+      rpc.action('open_shell', { worker_id = id })
+    end,
+  })
+end
+
 local HELP_LINES = {
   'mini-harness keymaps',
   '',
   '  <Space>m  :MhModel       switch model (/model)',
+  '  <Space>d  :MhDashboard   dashboard & settings (toggle)',
   '  <Space>M  :MhMode        switch permission mode (/mode)',
   '  <Space>B  :MhBackend     switch backend (/backend)',
   '  <Space>n  :MhNewTab      new tab',
@@ -1160,6 +1226,7 @@ for index, name in ipairs(sidebar.PANELS) do
   command(PANEL_COMMANDS[name], toggle, 'toggle the ' .. name .. ' panel')
 end
 map('<Space>b', toggle_sidebar, 'toggle sidebar')
+map('<Space>d', open_dashboard, 'mini-harness dashboard')
 map('<Space>n', new_tab, 'new mini-harness tab')
 map('<Space>m', open_model_picker, 'switch model')
 map('<Space>M', open_mode_picker, 'switch permission mode')
@@ -1208,6 +1275,7 @@ command('MhNewTab', new_tab, 'open a new mini-harness tab')
 command('MhModel', open_model_picker, 'open the model picker')
 command('MhMode', open_mode_picker, 'open the permission mode picker')
 command('MhBackend', open_backend_picker, 'open the backend picker')
+command('MhDashboard', open_dashboard, 'open the mini-harness dashboard')
 command('MhUiLog', show_ui_log, 'show the Neovim UI log')
 command('MhClose', close_active, 'close the sidebar, menu, help or log')
 command('MhExit', quit_ui, 'quit the mini-harness UI')
@@ -1275,6 +1343,8 @@ _G.mini_harness = {
   logger = logger,
   health = health,
   store = store,
+  dashboard = volt_dashboard,
+  open_dashboard = open_dashboard,
   layout = ensure_layout,
   layouts = layouts,
   tab_id = tab_id,

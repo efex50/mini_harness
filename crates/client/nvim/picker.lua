@@ -9,6 +9,39 @@ local next_id = 0
 
 vim.api.nvim_set_hl(0, 'MhPickerMatch', { link = 'Search', default = true })
 
+-- Volt is optional: the picker must also run under `nvim --clean -u NONE`.
+-- Try to initialize its palette once, then fall back to plain Neovim float
+-- groups when the plugin is not on the runtimepath.
+local volt_highlights = { ready = false, active = false }
+
+local function setup_highlights()
+  if volt_highlights.ready then
+    return
+  end
+  volt_highlights.ready = true
+  local loaded = pcall(require, 'volt.highlights')
+  volt_highlights.active = loaded
+    and vim.fn.hlexists('ExDarkBg') == 1
+    and vim.fn.hlexists('ExDarkBorder') == 1
+
+  local function link(name, volt_group, fallback)
+    vim.api.nvim_set_hl(0, name, {
+      link = volt_highlights.active and volt_group or fallback,
+      default = true,
+    })
+  end
+
+  link('MhPickerNormal', 'ExDarkBg', 'NormalFloat')
+  link('MhPickerBorder', 'ExDarkBorder', 'FloatBorder')
+  link('MhPickerSelection', 'ExBlack2Bg', 'CursorLine')
+  link('MhPickerHeader', 'ExBlue', 'Title')
+  link('MhPickerHeaderIcon', 'ExYellow', 'Title')
+  link('MhPickerReasoning', 'ExLightGrey', 'Comment')
+  link('MhPickerReasoningActive', 'ExGreen', 'Visual')
+end
+
+setup_highlights()
+
 local function clamp(n, lo, hi)
   if n < lo then
     return lo
@@ -312,6 +345,48 @@ local function find_level_index(levels, target)
   return nil
 end
 
+local REASONING_PREFIX = 'Reasoning:   '
+local REASONING_SUFFIX = '   (← / → to change)'
+
+--- Build the pill strip and the byte ranges of each reasoning chip.
+--- Ranges are zero-based offsets into the returned chips string.
+local function reasoning_pills(p)
+  local levels = p and p.reasoning_levels
+  if type(levels) ~= 'table' or #levels == 0 then
+    return nil
+  end
+  local parts, ranges, cursor = {}, {}, 0
+  for i, level in ipairs(levels) do
+    if i > 1 then
+      cursor = cursor + 2
+    end
+    local text = (i == p.reasoning_idx) and ('[' .. tostring(level) .. ']') or tostring(level)
+    ranges[#ranges + 1] = { index = i, start = cursor, finish = cursor + #text }
+    parts[#parts + 1] = text
+    cursor = cursor + #text
+  end
+  return table.concat(parts, '  '), ranges
+end
+
+local function mouse_position(expected_win)
+  local ok, pos = pcall(vim.fn.getmousepos)
+  if not ok or type(pos) ~= 'table' then
+    pos = {}
+  end
+  local line, column = tonumber(pos.line), tonumber(pos.column)
+  local winid = tonumber(pos.winid)
+  -- Synthetic input (and some GUIs) can report no/stale mouse position; fall
+  -- back to the event's cursor so the mapping still behaves sensibly.
+  if not line or line < 1
+    or not column or column < 1
+    or (expected_win and winid ~= expected_win) then
+    pos.line = vim.fn.line('.')
+    pos.column = vim.fn.col('.')
+    pos.winid = expected_win or vim.api.nvim_get_current_win()
+  end
+  return pos
+end
+
 local function sync_reasoning(p, prev_level)
   local entry = p.full[p.index]
   local levels = entry_reasoning_levels(p, entry)
@@ -382,9 +457,9 @@ function M.open(opts)
   vim.w[list_win].mh_picker = true
   vim.wo[list_win].cursorline = true
   vim.wo[list_win].wrap = false
-  vim.wo[list_win].winhl = 'Normal:NormalFloat'
+  vim.wo[list_win].winhl = 'Normal:MhPickerNormal,FloatBorder:MhPickerBorder,CursorLine:MhPickerSelection'
   vim.wo[preview_win].wrap = true
-  vim.wo[preview_win].winhl = 'Normal:NormalFloat'
+  vim.wo[preview_win].winhl = 'Normal:MhPickerNormal,FloatBorder:MhPickerBorder'
 
   local reasoning_idx = find_level_index(reasoning_levels, opts.current_reasoning) or 1
 
@@ -408,6 +483,7 @@ function M.open(opts)
     list_win = list_win,
     preview_win = preview_win,
     ns = vim.api.nvim_create_namespace('mh_picker_' .. next_id),
+    preview_ns = vim.api.nvim_create_namespace('mh_picker_preview_' .. next_id),
     closed = false,
     timer = nil,
   }
@@ -458,6 +534,14 @@ function M.open(opts)
   map('<C-u>', function()
     M.page(p, -1)
   end, 'page up')
+  map('<LeftMouse>', function()
+    local pos = mouse_position(p.list_win)
+    M.click(p, pos.line, 1)
+  end, 'select row')
+  map('<2-LeftMouse>', function()
+    local pos = mouse_position(p.list_win)
+    M.click(p, pos.line, 2)
+  end, 'select and confirm row')
   if show_reasoning then
     map('<Left>', function()
       M.cycle_reasoning(p, -1)
@@ -471,6 +555,12 @@ function M.open(opts)
     map('l', function()
       M.cycle_reasoning(p, 1)
     end, 'next reasoning level')
+    vim.keymap.set('n', '<LeftMouse>', function()
+      if not p.closed then
+        local pos = mouse_position(p.preview_win)
+        M.click_reasoning(p, pos.line, pos.column)
+      end
+    end, { buffer = preview_buf, silent = true, nowait = true, desc = 'select reasoning level' })
   end
   if opts.on_switch_backend then
     map('<C-b>', function()
@@ -530,7 +620,14 @@ function M.render(p)
   p.offset = clamp(p.offset, 0, math.max(0, total - rows))
 
   local has_headers = has_header_entries(p.full)
-  local header_hl = vim.fn.hlexists('MhAssistant') == 1 and 'MhAssistant' or 'Title'
+  local header_hl
+  local header_icon_hl
+  if volt_highlights.active then
+    header_hl = 'MhPickerHeader'
+    header_icon_hl = 'MhPickerHeaderIcon'
+  else
+    header_hl = vim.fn.hlexists('MhAssistant') == 1 and 'MhAssistant' or 'Title'
+  end
   local lines, spans, headers = {}, {}, {}
   for i = p.offset + 1, p.offset + rows do
     local entry = p.full[i]
@@ -572,6 +669,13 @@ function M.render(p)
       end_col = h.finish,
       hl_group = header_hl,
     })
+    if header_icon_hl then
+      pcall(vim.api.nvim_buf_set_extmark, p.list_buf, p.ns, h.row, 0, {
+        end_col = math.min(4, h.finish),
+        hl_group = header_icon_hl,
+        priority = 10,
+      })
+    end
   end
   for _, span in ipairs(spans) do
     pcall(vim.api.nvim_buf_set_extmark, p.list_buf, p.ns, span.row, span.start, {
@@ -635,6 +739,74 @@ function M.page(p, direction)
   M.navigate(p, (direction or 1) * (p.page_size or 10))
 end
 
+--- Select the row clicked in the list buffer. `count` 2 confirms the pick.
+function M.click(p, row, count)
+  if not p or p.closed then
+    return nil
+  end
+  row = tonumber(row)
+  if not row or row < 1 then
+    return nil
+  end
+  local idx = (p.offset or 0) + row
+  local entry = p.full[idx]
+  if not entry then
+    return nil
+  end
+  if entry.header then
+    -- A header is a label, not a choice: keep the current selection/cursor.
+    pcall(vim.api.nvim_win_set_cursor, p.list_win, {
+      clamp(p.index - p.offset, 1, math.max(1, vim.api.nvim_buf_line_count(p.list_buf))),
+      0,
+    })
+    return nil
+  end
+  local prev_level = M.selected_reasoning(p)
+  p.index = idx
+  sync_reasoning(p, prev_level)
+  M.render(p)
+  M.schedule_preview(p)
+  if (count or 1) >= 2 then
+    return M.select(p)
+  end
+  return entry
+end
+
+--- Select the reasoning chip clicked on the preview's `Reasoning:` line.
+function M.click_reasoning(p, row, column)
+  if not p or p.closed or not p.reasoning_levels or #p.reasoning_levels == 0 then
+    return nil
+  end
+  row, column = tonumber(row), tonumber(column)
+  if not row or not column then
+    return nil
+  end
+  local lines = vim.api.nvim_buf_get_lines(p.preview_buf, 0, -1, false)
+  local line = lines[row]
+  if not line or line:sub(1, #REASONING_PREFIX) ~= REASONING_PREFIX then
+    return nil
+  end
+  local chips, ranges = reasoning_pills(p)
+  if not chips then
+    return nil
+  end
+  local at = line:find(chips, #REASONING_PREFIX + 1, true)
+  if not at then
+    return nil
+  end
+  local rel = column - at
+  for _, r in ipairs(ranges) do
+    if rel >= r.start and rel < r.finish then
+      if p.reasoning_idx ~= r.index then
+        p.reasoning_idx = r.index
+        M.refresh_preview(p)
+      end
+      return p.reasoning_levels[r.index]
+    end
+  end
+  return nil
+end
+
 function M.selected_reasoning(p)
   if not p or not p.reasoning_levels or #p.reasoning_levels == 0 then
     return nil
@@ -683,12 +855,10 @@ function M.format_reasoning_header(p)
   elseif p.opts.on_switch_backend then
     lines[#lines + 1] = 'Backend:     (<C-b> to switch: agy / claude / opencode)'
   end
-  local pills = {}
-  for i, lvl in ipairs(p.reasoning_levels) do
-    local s = tostring(lvl)
-    pills[#pills + 1] = (i == p.reasoning_idx) and ('[' .. s .. ']') or s
+  local chips = reasoning_pills(p)
+  if chips then
+    lines[#lines + 1] = REASONING_PREFIX .. chips .. REASONING_SUFFIX
   end
-  lines[#lines + 1] = 'Reasoning:   ' .. table.concat(pills, '  ') .. '   (← / → to change)'
   return table.concat(lines, '\n')
 end
 
@@ -735,6 +905,37 @@ function M.format_preview(entry, opts)
   return entry.label
 end
 
+--- Paint the reasoning pills so the selected chip stands out.
+local function apply_reasoning_highlights(p, lines)
+  if not p.preview_ns then
+    return
+  end
+  pcall(vim.api.nvim_buf_clear_namespace, p.preview_buf, p.preview_ns, 0, -1)
+  if not p.reasoning_levels or #p.reasoning_levels == 0 then
+    return
+  end
+  local chips, ranges = reasoning_pills(p)
+  if not chips then
+    return
+  end
+  for row, line in ipairs(lines) do
+    if line:sub(1, #REASONING_PREFIX) == REASONING_PREFIX then
+      local at = line:find(chips, #REASONING_PREFIX + 1, true)
+      if at then
+        local base = at - 1
+        for _, r in ipairs(ranges) do
+          local hl = (r.index == p.reasoning_idx) and 'MhPickerReasoningActive' or 'MhPickerReasoning'
+          pcall(vim.api.nvim_buf_set_extmark, p.preview_buf, p.preview_ns, row - 1, base + r.start, {
+            end_col = base + r.finish,
+            hl_group = hl,
+          })
+        end
+      end
+      return
+    end
+  end
+end
+
 function M.refresh_preview(p)
   if p.closed then
     return
@@ -758,7 +959,9 @@ function M.refresh_preview(p)
   if header then
     body = body ~= '' and (header .. '\n\n' .. body) or header
   end
-  set_lines(p.preview_buf, split_lines(body))
+  local lines = split_lines(body)
+  set_lines(p.preview_buf, lines)
+  apply_reasoning_highlights(p, lines)
   pcall(vim.api.nvim_win_set_cursor, p.preview_win, { 1, 0 })
 end
 

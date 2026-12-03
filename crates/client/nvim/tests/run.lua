@@ -480,6 +480,63 @@ test('picker: model reasoning selector cycles with Left/Right/h/l, returns "<mod
   end)
 end)
 
+test('picker: click selects item rows and click_reasoning selects a reasoning chip', function()
+  local selected
+  local p = picker.open({
+    title = 'model',
+    backend = 'agy',
+    current = 'alpha',
+    current_reasoning = 'low',
+    reasoning_levels = { 'low', 'medium', 'high' },
+    items = {
+      { id = 'alpha', value = 'alpha', label = 'alpha' },
+      { id = 'beta', value = 'beta', label = 'beta' },
+    },
+    on_select = function(_item, value)
+      selected = value
+    end,
+  })
+  eq(p.index, 1)
+
+  -- A single click selects (but does not confirm) the clicked row.
+  local entry = picker.click(p, 2, 1)
+  ok(entry ~= nil, 'click returned no entry')
+  eq(p.index, 2)
+  eq(p.full[p.index].item.id, 'beta')
+  ok(not p.closed)
+
+  -- Out-of-range rows are ignored.
+  eq(picker.click(p, 99, 1), nil)
+
+  -- The reasoning chips live on the preview's `Reasoning:` line.
+  picker.refresh_preview(p)
+  local lines = vim.api.nvim_buf_get_lines(p.preview_buf, 0, -1, false)
+  local row, line
+  for i, value in ipairs(lines) do
+    if value:find('Reasoning:', 1, true) == 1 then
+      row, line = i, value
+      break
+    end
+  end
+  ok(row ~= nil, 'preview has no Reasoning line: ' .. table.concat(lines, '\n'))
+  local at = line:find('high', 1, true)
+  ok(at ~= nil, 'high reasoning chip missing: ' .. line)
+  eq(picker.click_reasoning(p, row, at), 'high')
+  eq(picker.selected_reasoning(p), 'high')
+  ok(find(buffer_text(p.preview_buf), '[high]'), buffer_text(p.preview_buf))
+
+  -- Clicking a non-reasoning line does not change the selection.
+  eq(picker.click_reasoning(p, 1, 1), nil)
+
+  -- A double click confirms the row and closes the picker.
+  picker.click(p, 1, 2)
+  ok(p.closed)
+  eq(selected, 'alpha high')
+  vim.wait(20, function()
+    return false
+  end)
+end)
+
 test('debug: snapshot, append, gap detection, dropped banner', function()
   local tab = vim.api.nvim_get_current_tabpage()
   local st = debug_log.state(tab)
@@ -974,7 +1031,7 @@ test('init: loads isolated native layout without vim.ui.input', function()
   ok(#vim.api.nvim_get_runtime_file('lua/mini_harness/health.lua', false) > 0,
     'runtime dir was not added to runtimepath')
 
-  for _, lhs in ipairs({ '<Space>1', '<Space>2', '<Space>3', '<Space>4', '<Space>5', '<Space>6', '<Space>b', '<Space>n', '<Space>m', '<Space>M', '<Space>B', '<Space>x', '<Space>r', '<Space>?', 'gt', 'gT' }) do
+  for _, lhs in ipairs({ '<Space>1', '<Space>2', '<Space>3', '<Space>4', '<Space>5', '<Space>6', '<Space>b', '<Space>d', '<Space>n', '<Space>m', '<Space>M', '<Space>B', '<Space>x', '<Space>r', '<Space>?', 'gt', 'gT' }) do
     ok(vim.fn.maparg(lhs, 'n') ~= '', 'missing keymap ' .. lhs)
   end
 end)
@@ -1078,7 +1135,7 @@ test('init: help opens read-only without errors', function()
     local buf = vim.api.nvim_get_current_buf()
     eq(vim.bo[buf].modifiable, false)
     local text = buffer_text(buf)
-    for _, name in ipairs({ 'Model', 'Mode', 'Backend', 'NewTab', 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close', 'Quit' }) do
+    for _, name in ipairs({ 'Model', 'Mode', 'Backend', 'Dashboard', 'NewTab', 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings', 'UiLog', 'Help', 'Close', 'Quit' }) do
       ok(find(text, ':Mh' .. name), 'help is missing :Mh' .. name)
     end
     ok(find(text, '<Space>m'), 'help is missing <Space>m')
@@ -1090,6 +1147,43 @@ test('init: help opens read-only without errors', function()
     press('q')
     eq(#vim.api.nvim_list_wins(), before)
   end
+end)
+
+test('init: MhDashboard / <Space>d open the dashboard, switch tabs and close cleanly', function()
+  pcall(vim.cmd, 'stopinsert')
+  local mh = _G.mini_harness
+  local dashboard = mh.dashboard
+  ok(dashboard, 'init did not expose the dashboard module')
+  local cmds = vim.api.nvim_get_commands({})
+  ok(cmds.MhDashboard ~= nil, 'missing :MhDashboard')
+  ok(vim.fn.maparg('<Space>d', 'n') ~= '', 'missing <Space>d keymap')
+
+  local ok_test, err = pcall(function()
+    vim.cmd('MhDashboard')
+    ok(dashboard.is_open(), ':MhDashboard did not open the dashboard')
+    eq(dashboard.active_tab(), 1)
+
+    press('2')
+    eq(dashboard.active_tab(), 2, 'key 2 did not switch to Settings')
+    press('3')
+    eq(dashboard.active_tab(), 3, 'key 3 did not switch to Workers')
+    dashboard.switch_tab('settings')
+    eq(dashboard.active_tab(), 2, 'switch_tab("settings") failed')
+    dashboard.switch_tab('workers')
+    eq(dashboard.active_tab(), 3, 'switch_tab("workers") failed')
+
+    press('q')
+    ok(not dashboard.is_open(), 'q did not close the dashboard')
+
+    press('<Space>d')
+    ok(dashboard.is_open(), '<Space>d did not open the dashboard')
+    vim.cmd('MhDashboard')
+    ok(not dashboard.is_open(), ':MhDashboard did not toggle the dashboard closed')
+  end)
+  if dashboard.is_open() then
+    dashboard.close()
+  end
+  ok(ok_test, err)
 end)
 
 test('init: MhModel, MhMode, MhBackend commands and keymaps submit slash pickers', function()
