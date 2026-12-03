@@ -126,6 +126,8 @@ pub struct FleetServerConfig {
     pub require_worker_approval: bool,
     /// Reject legacy static `--worker-token` / `--token` worker handshakes; require Ed25519 activation.
     pub disable_legacy_worker_token: bool,
+    /// Trusted PROXY protocol sources for the fleet and admin listeners (empty = disabled).
+    pub proxy_protocol: crate::proxy_proto::ProxyProtocolConfig,
 }
 
 impl Default for FleetServerConfig {
@@ -145,6 +147,7 @@ impl Default for FleetServerConfig {
             token_sweep_interval: Duration::from_secs(30),
             require_worker_approval: false,
             disable_legacy_worker_token: false,
+            proxy_protocol: Default::default(),
         }
     }
 }

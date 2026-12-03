@@ -124,11 +124,18 @@ pub async fn serve_with_listener(
         let fleet_clone = Arc::clone(&state);
         let acceptor_clone = acceptor.clone();
         tokio::spawn(async move {
-            let transport = match crate::tls::accept_stream(stream, acceptor_clone.as_deref()).await
+            // Behind a trusted proxy `peer` becomes the real client address.
+            let (peer, transport) = match crate::tls::accept_client(
+                stream,
+                peer,
+                &cfg_clone.fleet.proxy_protocol,
+                acceptor_clone.as_deref(),
+            )
+            .await
             {
                 Ok(t) => t,
                 Err(err) => {
-                    eprintln!("remote client {peer} TLS accept failed: {err:#}");
+                    eprintln!("remote client {peer} accept failed: {err:#}");
                     return;
                 }
             };

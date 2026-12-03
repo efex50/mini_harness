@@ -3,13 +3,9 @@ compile_error!("enable at least one of: worker, client, server");
 
 #[cfg(feature = "client")]
 use std::io::{self, IsTerminal, Read};
-#[cfg(feature = "admin-web")]
-use std::net::SocketAddr;
 #[cfg(feature = "client")]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(feature = "server")]
-use std::sync::Arc;
 
 #[cfg(feature = "client")]
 use anyhow::Context;
@@ -18,10 +14,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[cfg(feature = "client")]
 use mini_harness::acp::AcpSession;
-#[cfg(feature = "admin-web")]
-use mini_harness::admin::agent::AdminAgentConfig;
-#[cfg(feature = "admin-web")]
-use mini_harness::admin::{AdminServerConfig, ShellRecording, run_admin_server};
 #[cfg(any(feature = "client", feature = "server"))]
 use mini_harness::config::BackendPreset;
 #[cfg(feature = "client")]
@@ -36,31 +28,25 @@ use mini_harness::fleet::ctl::{
 };
 #[cfg(feature = "client")]
 use mini_harness::fleet::proto::AdvisorPolicy;
-#[cfg(feature = "server")]
-use mini_harness::fleet::proto::FleetServerConfig;
-#[cfg(feature = "server")]
-use mini_harness::fleet::server::FleetState;
-#[cfg(feature = "server")]
-use mini_harness::fleet::tokens::TokenStore;
 #[cfg(feature = "worker")]
 use mini_harness::fleet::worker::{WorkerConfig, default_worker_id, run_worker};
 #[cfg(feature = "client")]
 use mini_harness::history::HistoryStore;
 use mini_harness::mcp::{run_mcp_proxy_stdio, run_mcp_stdio_server};
-#[cfg(feature = "server")]
-use mini_harness::remote::{ServerConfig, run_server_with_state};
 #[cfg(feature = "client")]
 use mini_harness::repl::run_repl;
+#[cfg(feature = "server")]
+use mini_harness::serve_cli::{self, ServeArgs, serve_has_flags};
 #[cfg(feature = "client")]
 use mini_harness::session::{OutputFilter, SessionSwitcher, run_oneshot};
 use mini_harness::settings::{
     HarnessSettings, default_settings_path, format_advisor_model_setting,
     format_compact_model_setting, load_settings, parse_model_spec, save_settings,
 };
-#[cfg(any(feature = "client", feature = "worker", feature = "admin-web"))]
+#[cfg(any(feature = "client", feature = "worker"))]
 use mini_harness::tls::TlsClientOptions;
 #[cfg(feature = "server")]
-use mini_harness::tls::{TlsServerOptions, generate_self_signed_cert};
+use mini_harness::tls::generate_self_signed_cert;
 use mini_harness::tools::WorkspaceGuard;
 use mini_harness::tools::edit::{EditArgs, run_edit};
 use mini_harness::tools::ls::{LsArgs, run_ls};
@@ -68,25 +54,6 @@ use mini_harness::tools::read::{ReadArgs, run_read};
 use mini_harness::tools::search::{SearchArgs, run_search};
 use mini_harness::tools::shell::{ShellArgs, run_shell};
 use mini_harness::tools::subagent::{SubagentArgs, run_subagent};
-
-#[cfg(feature = "server")]
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliShellRecording {
-    Off,
-    Optional,
-    Required,
-}
-
-#[cfg(feature = "admin-web")]
-impl From<CliShellRecording> for ShellRecording {
-    fn from(val: CliShellRecording) -> Self {
-        match val {
-            CliShellRecording::Off => Self::Off,
-            CliShellRecording::Optional => Self::Optional,
-            CliShellRecording::Required => Self::Required,
-        }
-    }
-}
 
 #[cfg(any(feature = "client", feature = "server"))]
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -334,123 +301,9 @@ enum Commands {
     /// Start remote ACP bridge server
     #[cfg(feature = "server")]
     #[command(
-        after_help = "Examples:\n  mini_harness serve\n  mini_harness serve --listen 0.0.0.0:7878 --backend agy --token secret\n  mini_harness serve --listen 0.0.0.0:7878 --backend claude"
+        after_help = "Examples:\n  mini_harness serve init --profile lan --tls\n  mini_harness serve\n  mini_harness serve --listen 0.0.0.0:7878 --backend agy --token secret\n  mini_harness serve --profile dev --admin-listen 127.0.0.1:7879"
     )]
-    Serve {
-        /// Address to listen on (default: 127.0.0.1:7878; port defaults to 7878 if omitted)
-        #[arg(long, short = 'l', default_value = "127.0.0.1:7878")]
-        listen: String,
-
-        #[arg(long, value_enum, default_value_t = CliBackend::Agy)]
-        backend: CliBackend,
-
-        #[arg(long)]
-        cmd: Option<String>,
-
-        #[arg(long, env = "MINI_HARNESS_TOKEN")]
-        token: Option<String>,
-
-        #[arg(long, env = "MINI_HARNESS_WORKER_TOKEN")]
-        worker_token: Option<String>,
-
-        #[arg(long, env = "MINI_HARNESS_CTL_TOKEN")]
-        ctl_token: Option<String>,
-
-        #[arg(long, default_value_t = 8usize)]
-        max_acp: usize,
-
-        /// Idle seconds after which a `connect` client releases its ACP slot (0 = never)
-        #[arg(long, default_value_t = mini_harness::remote::DEFAULT_IDLE_RELEASE_SECS)]
-        remote_idle_release_secs: u64,
-
-        #[arg(long, hide = true)]
-        heartbeat_secs: Option<u64>,
-
-        #[arg(long, default_value_t = false)]
-        allow_agent_tools: bool,
-
-        /// PEM certificate chain path to enable server TLS
-        #[arg(long = "tls-cert", value_name = "PATH", env = "MINI_HARNESS_TLS_CERT")]
-        tls_cert: Option<PathBuf>,
-
-        /// PEM private key path to enable server TLS
-        #[arg(long = "tls-key", value_name = "PATH", env = "MINI_HARNESS_TLS_KEY")]
-        tls_key: Option<PathBuf>,
-
-        /// HTTP/HTTPS admin UI listen address (e.g. 127.0.0.1:7879)
-        #[arg(
-            long = "admin-listen",
-            value_name = "ADDR",
-            env = "MINI_HARNESS_ADMIN_LISTEN"
-        )]
-        admin_listen: Option<String>,
-
-        /// Static admin token for the web UI (auto-generated if omitted)
-        #[arg(
-            long = "admin-token",
-            value_name = "TOKEN",
-            env = "MINI_HARNESS_ADMIN_TOKEN"
-        )]
-        admin_token: Option<String>,
-
-        /// Additional allowed Host header value(s) for the admin UI
-        #[arg(long = "admin-host", value_name = "HOST")]
-        admin_host: Vec<String>,
-
-        /// Allow binding admin UI to a non-loopback address without TLS
-        #[arg(long = "admin-insecure", default_value_t = false)]
-        admin_insecure: bool,
-
-        /// Persistent managed token store path (tokens.json)
-        #[arg(
-            long = "token-store",
-            value_name = "PATH",
-            env = "MINI_HARNESS_TOKEN_STORE"
-        )]
-        token_store: Option<PathBuf>,
-
-        /// Persistent audit log path (audit.jsonl); defaults next to the token store
-        #[arg(
-            long = "audit-log",
-            value_name = "PATH",
-            env = "MINI_HARNESS_AUDIT_LOG",
-            conflicts_with = "no_audit_log"
-        )]
-        audit_log: Option<PathBuf>,
-
-        /// Keep the audit log in memory only (no file)
-        #[arg(long = "no-audit-log", default_value_t = false)]
-        no_audit_log: bool,
-
-        /// Auto-approve admin agent actions (except token revocation)
-        #[arg(long = "admin-agent-autoapprove", default_value_t = false)]
-        admin_agent_autoapprove: bool,
-
-        /// Require admin approval before unknown workers can join the fleet
-        #[arg(long = "require-worker-approval", default_value_t = false)]
-        require_worker_approval: bool,
-
-        /// Reject legacy static worker tokens (`--worker-token` / `--token` for workers); require activation tokens
-        #[arg(
-            long = "disable-legacy-worker-token",
-            default_value_t = false,
-            env = "MINI_HARNESS_DISABLE_LEGACY_WORKER_TOKEN"
-        )]
-        disable_legacy_worker_token: bool,
-
-        /// Server-side asciinema shell session recording policy (off, optional, required)
-        #[arg(
-            long = "shell-recording",
-            value_enum,
-            default_value_t = CliShellRecording::Optional,
-            env = "MINI_HARNESS_SHELL_RECORDING"
-        )]
-        shell_recording: CliShellRecording,
-
-        /// Also record client input ("i" events) in shell recordings (off by default; may capture passwords)
-        #[arg(long = "shell-record-input", default_value_t = false)]
-        shell_record_input: bool,
-    },
+    Serve(Box<ServeArgs>),
 
     /// Connect to a remote mini_harness server
     #[cfg(feature = "client")]
@@ -959,155 +812,13 @@ async fn real_main() -> anyhow::Result<()> {
 
     match cli.command {
         #[cfg(feature = "server")]
-        Some(Commands::Serve {
-            listen,
-            backend,
-            cmd,
-            token,
-            worker_token,
-            ctl_token,
-            max_acp,
-            remote_idle_release_secs,
-            heartbeat_secs,
-            allow_agent_tools,
-            tls_cert,
-            tls_key,
-            admin_listen,
-            admin_token,
-            admin_host,
-            admin_insecure,
-            token_store,
-            audit_log,
-            no_audit_log,
-            admin_agent_autoapprove,
-            require_worker_approval,
-            disable_legacy_worker_token,
-            shell_recording,
-            shell_record_input,
-        }) => {
-            if worker_token.is_some() && disable_legacy_worker_token {
-                bail!("cannot pass both --worker-token and --disable-legacy-worker-token");
-            }
-            if worker_token.is_some() {
-                eprintln!(
-                    "[fleet] WARNING: --worker-token is a legacy shared static token; prefer per-worker activation tokens (or pass --disable-legacy-worker-token)."
-                );
-            }
-            let tls = match (tls_cert, tls_key) {
-                (Some(cert_path), Some(key_path)) => Some(TlsServerOptions {
-                    cert_path,
-                    key_path,
-                }),
-                (None, None) => None,
-                _ => bail!("both --tls-cert and --tls-key must be provided together"),
-            };
-            let effective_backend = if cmd.is_some() {
-                BackendPreset::Custom
-            } else {
-                backend.into()
-            };
-            let resolved_token_store = token_store.or_else(|| {
-                admin_listen
-                    .as_ref()
-                    .map(|_| TokenStore::default_token_store_path())
-            });
-            let audit_log_path = if no_audit_log {
-                None
-            } else {
-                audit_log.or_else(|| {
-                    resolved_token_store
-                        .as_deref()
-                        .map(mini_harness::fleet::audit::default_audit_path_for)
-                })
-            };
-            match &audit_log_path {
-                Some(p) => eprintln!("audit log: {}", p.display()),
-                None => eprintln!("audit log: memory only (not persisted)"),
-            }
-            let mut fleet = FleetServerConfig {
-                worker_token,
-                ctl_token,
-                token_store_path: resolved_token_store,
-                audit_log_path,
-                max_acp,
-                require_worker_approval,
-                disable_legacy_worker_token,
-                ..FleetServerConfig::default()
-            };
-            if let Some(secs) = heartbeat_secs {
-                let hb = std::time::Duration::from_secs(secs.max(1));
-                fleet.heartbeat = hb;
-                fleet.ping_timeout = fleet.ping_timeout.min(hb);
-            }
-            let cfg = ServerConfig {
-                listen: normalize_server_addr(&listen),
-                token,
-                default_backend: effective_backend,
-                custom_cmd: cmd,
-                allow_agent_tools,
-                fleet,
-                tls,
-                idle_release: std::time::Duration::from_secs(remote_idle_release_secs),
-            };
-            let state = Arc::new(FleetState::try_new(cfg.fleet.clone(), cfg.token.clone())?);
-            if let Some(raw_admin_listen) = admin_listen {
-                #[cfg(feature = "admin-web")]
-                {
-                    let fleet_addr = loopback_connect_addr(&cfg.listen);
-                    let fleet_tls = cfg.tls.as_ref().map(|t| TlsClientOptions {
-                        enabled: true,
-                        ca_cert: Some(t.cert_path.clone()),
-                        server_name: None,
-                        insecure_skip_verify: true,
-                    });
-                    let admin_cfg = AdminServerConfig {
-                        listen: normalize_port_addr(&raw_admin_listen, DEFAULT_ADMIN_PORT),
-                        admin_token,
-                        extra_hosts: admin_host,
-                        tls: cfg.tls.clone(),
-                        insecure_non_loopback: admin_insecure,
-                        step_up_window: None,
-                        agent_cfg: AdminAgentConfig {
-                            default_backend: cfg.default_backend,
-                            custom_cmd: cfg.custom_cmd.clone(),
-                            fleet_addr,
-                            fleet_tls,
-                            autoapprove: admin_agent_autoapprove,
-                        },
-                        shell_recording: shell_recording.into(),
-                        shell_record_input,
-                    };
-                    let admin_core = state.admin_core();
-                    tokio::try_join!(
-                        run_server_with_state(cfg, state),
-                        run_admin_server(admin_cfg, admin_core),
-                    )?;
-                    Ok(())
-                }
-                #[cfg(not(feature = "admin-web"))]
-                {
-                    let _ = (
-                        raw_admin_listen,
-                        admin_token,
-                        admin_host,
-                        admin_insecure,
-                        admin_agent_autoapprove,
-                        shell_recording,
-                        shell_record_input,
-                    );
-                    bail!("--admin-listen requires the `admin-web` feature");
-                }
-            } else {
-                let _ = (
-                    admin_token,
-                    admin_host,
-                    admin_insecure,
-                    admin_agent_autoapprove,
-                    shell_recording,
-                    shell_record_input,
-                );
-                run_server_with_state(cfg, state).await
-            }
+        Some(Commands::Serve(args)) => {
+            serve_cli::run(
+                *args,
+                serve_has_flags(std::env::args_os()),
+                cfg!(feature = "admin-web"),
+            )
+            .await
         }
         #[cfg(feature = "client")]
         Some(Commands::Connect {
@@ -1382,14 +1093,15 @@ async fn real_main() -> anyhow::Result<()> {
     }
 }
 
+#[cfg(any(feature = "client", feature = "worker"))]
 const DEFAULT_SERVER_PORT: u16 = 7878;
-#[cfg(feature = "admin-web")]
-const DEFAULT_ADMIN_PORT: u16 = 7879;
 
+#[cfg(any(feature = "client", feature = "worker"))]
 fn normalize_server_addr(raw: &str) -> String {
     normalize_port_addr(raw, DEFAULT_SERVER_PORT)
 }
 
+#[cfg(any(feature = "client", feature = "worker"))]
 fn normalize_port_addr(raw: &str, default_port: u16) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1412,19 +1124,6 @@ fn normalize_port_addr(raw: &str, default_port: u16) -> String {
     } else {
         format!("{trimmed}:{default_port}")
     }
-}
-
-#[cfg(feature = "admin-web")]
-fn loopback_connect_addr(listen_addr: &str) -> String {
-    if let Ok(sock) = listen_addr.parse::<SocketAddr>()
-        && sock.ip().is_unspecified()
-    {
-        return match sock {
-            SocketAddr::V4(v4) => format!("127.0.0.1:{}", v4.port()),
-            SocketAddr::V6(v6) => format!("[::1]:{}", v6.port()),
-        };
-    }
-    listen_addr.to_string()
 }
 
 #[cfg(feature = "client")]

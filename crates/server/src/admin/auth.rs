@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -31,6 +31,8 @@ struct AdminSession {
     last_seen: Instant,
     /// Last time the admin token was presented for this session (login or step-up re-auth).
     reauth_at: Instant,
+    /// Step-up was granted for the whole session (U9).
+    remember_step_up: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -102,7 +104,11 @@ pub struct AdminAuth {
     /// is what actually bounds a brute force. Higher threshold than login to keep NAT'd
     /// clients with correct tokens working.
     bearer_ip_failures: Mutex<HashMap<IpAddr, RateLimitEntry>>,
-    step_up_window: Duration,
+    /// `None` disables step-up.
+    step_up_window: RwLock<Option<Duration>>,
+    remember_allowed: bool,
+    max_failures: u32,
+    failure_window: Duration,
 }
 
 impl AdminAuth {
@@ -141,16 +147,65 @@ impl AdminAuth {
                 rate_limits: Mutex::new(HashMap::new()),
                 bearer_rate_limits: Mutex::new(HashMap::new()),
                 bearer_ip_failures: Mutex::new(HashMap::new()),
-                step_up_window: STEP_UP_WINDOW,
+                step_up_window: RwLock::new(Some(STEP_UP_WINDOW)),
+                remember_allowed: true,
+                max_failures: RATE_LIMIT_MAX_ATTEMPTS,
+                failure_window: RATE_LIMIT_WINDOW,
             },
             generated,
         ))
     }
 
     /// Overrides the step-up window (default [`STEP_UP_WINDOW`]; tests use a tiny one).
-    pub fn with_step_up_window(mut self, window: Duration) -> Self {
-        self.step_up_window = window;
+    pub fn with_step_up_window(self, window: Duration) -> Self {
+        self.set_step_up_window(Some(window));
         self
+    }
+
+    /// Changes the step-up policy at runtime (`None` disables it). Session-long grants are
+    /// dropped so a tightened policy takes effect immediately.
+    pub fn set_step_up_window(&self, window: Option<Duration>) {
+        *self
+            .step_up_window
+            .write()
+            .expect("step-up window lock poisoned") = window;
+        for s in self
+            .sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .values_mut()
+        {
+            s.remember_step_up = false;
+        }
+    }
+
+    /// Whether sessions may ask to keep step-up for their whole lifetime.
+    pub fn with_remember_allowed(mut self, allowed: bool) -> Self {
+        self.remember_allowed = allowed;
+        self
+    }
+
+    /// Failed-authentication budget per IP and window.
+    pub fn with_rate_limit(mut self, max_failures: u32, window: Duration) -> Self {
+        self.max_failures = max_failures.max(1);
+        self.failure_window = window;
+        self
+    }
+
+    /// Keeps step-up valid for the rest of this cookie session; `false` if not allowed.
+    /// Call only right after a successful [`Self::reauthenticate`].
+    pub fn remember_step_up(&self, identity: &AdminIdentity) -> bool {
+        let AuthKind::Cookie { sid, .. } = &identity.kind else {
+            return false;
+        };
+        if !self.remember_allowed {
+            return false;
+        }
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        sessions
+            .get_mut(sid.as_str())
+            .map(|s| s.remember_step_up = true)
+            .is_some()
     }
 
     /// Enables managed admin-panel tokens (role `admin`, any [`AdminLevel`]) from `tokens`.
@@ -226,10 +281,10 @@ impl AdminAuth {
         {
             let mut limits = self.rate_limits.lock().expect("rate limit lock poisoned");
             if let Some(entry) = limits.get_mut(&peer_ip) {
-                if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW {
+                if now.duration_since(entry.window_start) >= self.failure_window {
                     entry.window_start = now;
                     entry.failures = 0;
-                } else if entry.failures >= RATE_LIMIT_MAX_ATTEMPTS {
+                } else if entry.failures >= self.max_failures {
                     return Err(LoginError::RateLimited);
                 }
             }
@@ -241,7 +296,7 @@ impl AdminAuth {
                 window_start: now,
                 failures: 0,
             });
-            if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW {
+            if now.duration_since(entry.window_start) >= self.failure_window {
                 entry.window_start = now;
                 entry.failures = 1;
             } else {
@@ -277,6 +332,7 @@ impl AdminAuth {
                 created_at: now,
                 last_seen: now,
                 reauth_at: now,
+                remember_step_up: false,
             },
         );
 
@@ -324,14 +380,25 @@ impl AdminAuth {
     /// token with every request); cookie sessions are fresh for [`STEP_UP_WINDOW`] after login
     /// or [`Self::reauthenticate`]. `0` = step-up required.
     pub fn step_up_remaining(&self, identity: &AdminIdentity) -> u64 {
+        let window = *self
+            .step_up_window
+            .read()
+            .expect("step-up window lock poisoned");
+        let Some(window) = window else {
+            return SESSION_ABSOLUTE_TTL.as_secs();
+        };
         match &identity.kind {
-            AuthKind::Bearer => self.step_up_window.as_secs().max(1),
+            AuthKind::Bearer => window.as_secs().max(1),
             AuthKind::Cookie { sid, .. } => {
                 let sessions = self.sessions.lock().expect("sessions lock poisoned");
                 sessions
                     .get(sid.as_str())
                     .map(|s| {
-                        let left = self.step_up_window.saturating_sub(s.reauth_at.elapsed());
+                        let left = if s.remember_step_up {
+                            SESSION_ABSOLUTE_TTL.saturating_sub(s.created_at.elapsed())
+                        } else {
+                            window.saturating_sub(s.reauth_at.elapsed())
+                        };
                         // Round up so a still-fresh session never reports 0 seconds left.
                         left.as_secs() + u64::from(left.subsec_nanos() > 0)
                     })
@@ -348,12 +415,12 @@ impl AdminAuth {
     fn is_rate_limited(&self, ip: IpAddr, now: Instant) -> bool {
         let mut limits = self.rate_limits.lock().expect("rate limit lock poisoned");
         match limits.get_mut(&ip) {
-            Some(entry) if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW => {
+            Some(entry) if now.duration_since(entry.window_start) >= self.failure_window => {
                 entry.window_start = now;
                 entry.failures = 0;
                 false
             }
-            Some(entry) => entry.failures >= RATE_LIMIT_MAX_ATTEMPTS,
+            Some(entry) => entry.failures >= self.max_failures,
             None => false,
         }
     }
@@ -364,7 +431,7 @@ impl AdminAuth {
             window_start: now,
             failures: 0,
         });
-        if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW {
+        if now.duration_since(entry.window_start) >= self.failure_window {
             entry.window_start = now;
             entry.failures = 1;
         } else {
@@ -380,15 +447,15 @@ impl AdminAuth {
             .lock()
             .expect("rate limit lock poisoned");
         if limits.len() > 10_000 {
-            limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
+            limits.retain(|_, e| now.duration_since(e.window_start) < self.failure_window);
         }
         match limits.get_mut(key) {
-            Some(entry) if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW => {
+            Some(entry) if now.duration_since(entry.window_start) >= self.failure_window => {
                 entry.window_start = now;
                 entry.failures = 0;
                 false
             }
-            Some(entry) => entry.failures >= RATE_LIMIT_MAX_ATTEMPTS,
+            Some(entry) => entry.failures >= self.max_failures,
             None => false,
         }
     }
@@ -403,7 +470,7 @@ impl AdminAuth {
             window_start: now,
             failures: 0,
         });
-        if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW {
+        if now.duration_since(entry.window_start) >= self.failure_window {
             entry.window_start = now;
             entry.failures = 1;
         } else {
@@ -415,13 +482,13 @@ impl AdminAuth {
             .lock()
             .expect("rate limit lock poisoned");
         if ip_limits.len() > 10_000 {
-            ip_limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
+            ip_limits.retain(|_, e| now.duration_since(e.window_start) < self.failure_window);
         }
         let ip_entry = ip_limits.entry(key.0).or_insert(RateLimitEntry {
             window_start: now,
             failures: 0,
         });
-        if now.duration_since(ip_entry.window_start) >= RATE_LIMIT_WINDOW {
+        if now.duration_since(ip_entry.window_start) >= self.failure_window {
             ip_entry.window_start = now;
             ip_entry.failures = 1;
         } else {
@@ -436,10 +503,10 @@ impl AdminAuth {
             .lock()
             .expect("rate limit lock poisoned");
         if limits.len() > 10_000 {
-            limits.retain(|_, e| now.duration_since(e.window_start) < RATE_LIMIT_WINDOW);
+            limits.retain(|_, e| now.duration_since(e.window_start) < self.failure_window);
         }
         match limits.get_mut(ip) {
-            Some(entry) if now.duration_since(entry.window_start) >= RATE_LIMIT_WINDOW => {
+            Some(entry) if now.duration_since(entry.window_start) >= self.failure_window => {
                 entry.window_start = now;
                 entry.failures = 0;
                 false

@@ -23,8 +23,9 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             "GET" | "HEAD" | "OPTIONS",
             [
                 "session" | "overview" | "connections" | "tokens" | "audit" | "events" | "workers"
-                | "tasks" | "runbooks" | "stats",
+                | "tasks" | "runbooks" | "stats" | "settings",
             ]
+            | ["tokens", "presets"]
             | ["tasks", _]
             | ["runbooks", _]
             | ["agent", "config" | "stream"],
@@ -78,7 +79,10 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("GET", ["workers", _, "shell"]) => AdminLevel::Admin,
         ("GET" | "HEAD" | "OPTIONS", ["workers", _, "shells"]) => AdminLevel::Admin,
         ("GET" | "HEAD" | "OPTIONS", ["recordings"] | ["recordings", _]) => AdminLevel::Admin,
-        ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke"]) => AdminLevel::Admin,
+        ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke" | "renew"]) => {
+            AdminLevel::Admin
+        }
+        ("PATCH", ["settings"]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
     }
 }
@@ -94,6 +98,11 @@ mod tests {
             ("GET", "/api/overview", Viewer),
             ("GET", "/api/connections", Viewer),
             ("GET", "/api/tokens", Viewer),
+            ("GET", "/api/tokens/presets", Viewer),
+            ("GET", "/api/settings", Viewer),
+            ("PATCH", "/api/settings", Admin),
+            ("POST", "/api/settings", Admin),
+            ("POST", "/api/tokens/tk_ab/renew", Admin),
             ("GET", "/api/audit", Viewer),
             ("GET", "/api/agent/config", Viewer),
             ("GET", "/api/events", Viewer),

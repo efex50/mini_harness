@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,7 +45,9 @@ use crate::fleet::tokens::{
     ActivationError, ActivationTokenOpts, BindError, BindOutcome, CreateTokenOpts, CreatedToken,
     Role, TokenScope, TokenStatus, TokenStore, TokenView,
 };
+use crate::profile::ProfileDefaults;
 use crate::rpc::{IncomingRequest, RpcClient};
+use crate::server_settings::{ServerSettings, SettingsStore};
 
 const RTT_UNSET: u32 = u32::MAX;
 const EVENT_CHANNEL_BOUND: usize = 512;
@@ -54,6 +56,10 @@ const PENDING_AUDIT_COALESCE: Duration = Duration::from_secs(600);
 /// Shared server-side registry for fleet workers, active prompt tasks, tokens, connections, and ACP capacity.
 pub struct FleetState {
     pub cfg: FleetServerConfig,
+    /// Runtime-mutable settings; read these rather than the matching `cfg` fields.
+    pub settings: SettingsStore,
+    /// Fleet address for the admin agent when the public listener expects PROXY headers.
+    pub internal_fleet_addr: OnceLock<String>,
     pub tokens: Arc<TokenStore>,
     pub registry: Arc<ConnRegistry>,
     pub audit: Arc<AuditLog>,
@@ -251,8 +257,16 @@ impl FleetState {
                 json!({ "count": aborted }),
             );
         }
+        let settings = SettingsStore::new(ServerSettings {
+            require_worker_approval: cfg.require_worker_approval,
+            disable_legacy_worker_token: cfg.disable_legacy_worker_token,
+            max_acp,
+            ..ServerSettings::default()
+        });
         Ok(Self {
             cfg,
+            settings,
+            internal_fleet_addr: OnceLock::new(),
             tokens,
             registry,
             audit,
@@ -371,7 +385,10 @@ impl FleetState {
             *entry = (now, 1);
             return true;
         }
-        if entry.1 >= Self::MAX_ENROLL_ATTEMPTS_PER_MIN {
+        let limit = ProfileDefaults::of(self.settings.get().profile)
+            .enroll_per_min
+            .min(Self::MAX_ENROLL_ATTEMPTS_PER_MIN);
+        if entry.1 >= limit {
             return false;
         }
         entry.1 = entry.1.saturating_add(1);
@@ -586,8 +603,41 @@ impl AdminCore {
             loop {
                 tick.tick().await;
                 core.sweep_expired_tokens(now_unix_secs());
+                core.enforce_audit_retention();
             }
         })
+    }
+
+    /// Deletes rotated audit files older than the configured retention (U2).
+    pub fn enforce_audit_retention(&self) {
+        let days = u64::from(self.fleet.settings.get().audit_retention_days);
+        if days > 0 {
+            self.audit.prune_rotated(Duration::from_secs(days * 86_400));
+        }
+    }
+
+    /// Extends a token's expiry (U10). With `rotate` a new secret is returned and live
+    /// connections using the old one are dropped.
+    pub fn renew_token(
+        &self,
+        id: &str,
+        ttl_secs: u64,
+        rotate: bool,
+    ) -> Result<(TokenView, Option<String>, usize)> {
+        let (_, secret) = self.tokens.renew(id, ttl_secs, rotate)?;
+        let kicked = if rotate {
+            self.fleet.cancel_tasks_of_token(id);
+            self.registry.kick_token(id)
+        } else {
+            0
+        };
+        self.registry.notify_token_changed(id, "active");
+        let view = self
+            .list_tokens()
+            .into_iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| anyhow::anyhow!("token `{id}` not found after renew"))?;
+        Ok((view, secret, kicked))
     }
 
     /// Freezes a token, immediately kicks all live connections using it, cancels running
@@ -1797,9 +1847,9 @@ where
             // G10 (neon review): refuse *before* redeeming the single-use activation
             // token when the inventory/pending queue is full, so a capacity error does
             // not burn a token use. The authoritative check re-runs under the lock.
-            let needs_approval_guess = act_info
-                .require_approval
-                .unwrap_or(state.cfg.require_worker_approval);
+            let needs_approval_guess = state
+                .settings
+                .worker_approval_required(act_info.require_approval);
             if let Err(err) = state
                 .inventory
                 .ensure_activation_capacity(needs_approval_guess)
@@ -1878,9 +1928,9 @@ where
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .or(Some(redeemed.token_name.as_str()));
-                let needs_approval = redeemed
-                    .require_approval
-                    .unwrap_or(state.cfg.require_worker_approval);
+                let needs_approval = state
+                    .settings
+                    .worker_approval_required(redeemed.require_approval);
                 let approved_tags = if !redeemed.allowed_tags.is_empty() {
                     redeemed.allowed_tags.clone()
                 } else if needs_approval {
@@ -2275,7 +2325,7 @@ where
                 .await;
                 return Ok(());
             }
-            if state.cfg.disable_legacy_worker_token {
+            if state.settings.get().disable_legacy_worker_token {
                 state.audit.denied_coalesced(
                     "auth.worker",
                     AuditActor::new("worker").peer(peer),
@@ -2419,7 +2469,7 @@ where
                 }
             }
 
-            if state.cfg.require_worker_approval
+            if state.settings.get().require_worker_approval
                 && !enrolled_first_bind
                 && !state.inventory.is_approved(&hello.id)
             {

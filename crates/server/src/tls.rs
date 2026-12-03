@@ -3,6 +3,41 @@ use std::path::Path;
 use anyhow::Context as _;
 pub use harness_core::tls::*;
 
+use std::net::SocketAddr;
+
+use harness_core::proxy_proto::{ProxyProtocolConfig, accept_with_proxy_protocol};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsAcceptor;
+
+const PROXIED_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A server-side byte stream after PROXY header and TLS processing.
+pub trait ServerStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> ServerStream for T {}
+
+/// Consumes the PROXY header (if configured) *before* TLS, returning the effective client
+/// address together with the stream carrying the application protocol.
+pub async fn accept_client(
+    stream: TcpStream,
+    peer: SocketAddr,
+    proxy: &ProxyProtocolConfig,
+    acceptor: Option<&TlsAcceptor>,
+) -> anyhow::Result<(SocketAddr, Box<dyn ServerStream>)> {
+    let _ = stream.set_nodelay(true);
+    let (client, stream) = accept_with_proxy_protocol(stream, peer, proxy)
+        .await
+        .with_context(|| format!("PROXY protocol rejected connection from {peer}"))?;
+    let Some(acceptor) = acceptor else {
+        return Ok((client, Box::new(stream)));
+    };
+    let tls = tokio::time::timeout(PROXIED_TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .context("server TLS handshake timed out")?
+        .context("server TLS handshake failed")?;
+    Ok((client, Box::new(tls)))
+}
+
 fn ensure_parent_dir(path: &Path, label: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| {

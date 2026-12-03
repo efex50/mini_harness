@@ -158,6 +158,12 @@ impl AdminAgent {
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (admin_events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let default_backend = cfg.default_backend;
+        if cfg.autoapprove {
+            admin
+                .fleet
+                .settings
+                .seed(|s| s.admin_agent_autoapprove = true);
+        }
         Arc::new(Self {
             admin,
             cfg,
@@ -1602,7 +1608,13 @@ impl AdminAgent {
         let action = normalized_action(args)?;
         let token = self.get_or_mint_internal_ctl_token()?;
         let target = FleetClientTarget {
-            server: loopback_dial_addr(&self.cfg.fleet_addr),
+            server: loopback_dial_addr(
+                self.admin
+                    .fleet
+                    .internal_fleet_addr
+                    .get()
+                    .unwrap_or(&self.cfg.fleet_addr),
+            ),
             token: Some(token),
             tls: self.cfg.fleet_tls.clone(),
         };

@@ -52,6 +52,8 @@ use crate::fleet::runbooks::{RunbookError, RunbookInput};
 use crate::fleet::server::{ApprovalAuthority, CancelAuthority, ShellEvent, ShellHandle};
 use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
 use crate::fleet::tokens::{ActivationTokenOpts, AdminLevel, CreateTokenOpts, Role, TokenScope};
+use crate::profile::{ProfileDefaults, SecurityProfile};
+use crate::server_settings::{SettingsError, SettingsPatch};
 use crate::tls::TlsServerOptions;
 
 const ADMIN_HTML: &str = include_str!("../../../../web/dist/index.html");
@@ -73,7 +75,7 @@ pub struct AdminServerConfig {
     pub extra_hosts: Vec<String>,
     pub tls: Option<TlsServerOptions>,
     pub insecure_non_loopback: bool,
-    /// Step-up re-auth window for sensitive actions (`None` = 5 minutes).
+    /// Step-up re-auth window override (`None` = the `step_up_ttl_secs` server setting).
     pub step_up_window: Option<Duration>,
     pub agent_cfg: AdminAgentConfig,
     pub shell_recording: ShellRecording,
@@ -83,6 +85,56 @@ pub struct AdminServerConfig {
 #[derive(Deserialize)]
 struct LoginBody {
     token: String,
+}
+
+#[derive(Deserialize)]
+struct ReauthBody {
+    token: String,
+    /// Keep step-up valid for the rest of this cookie session (not on the internet profile).
+    #[serde(default)]
+    remember_session: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewTokenBody {
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    /// Replace the secret (default); `false` only extends the expiry.
+    #[serde(default)]
+    rotate: Option<bool>,
+}
+
+const DEFAULT_RENEW_TTL_SECS: u64 = 86_400;
+
+/// U10: ready-made `POST /api/tokens` bodies.
+fn token_presets() -> Value {
+    json!([
+        {
+            "id": "readonly-ctl",
+            "label": "Read-only ctl (7 days)",
+            "description": "List workers, read-only tools and file reads; no exec or writes.",
+            "request": {
+                "name": "readonly-ctl", "role": "ctl", "ttl_secs": 7 * 86_400,
+                "scope": { "actions": ["list", "tool", "files"] },
+            },
+        },
+        {
+            "id": "full-ctl-24h",
+            "label": "Full ctl (24 hours)",
+            "description": "Unrestricted fleet controller that expires after a day.",
+            "request": { "name": "full-ctl-24h", "role": "ctl", "ttl_secs": 86_400 },
+        },
+        {
+            "id": "ci-exec-tag",
+            "label": "CI exec on tag:ci (30 days)",
+            "description": "List and exec only on workers tagged `ci`.",
+            "request": {
+                "name": "ci-exec-tag", "role": "ctl", "ttl_secs": 30 * 86_400,
+                "scope": { "workers": ["tag:ci"], "actions": ["list", "exec"] },
+            },
+        },
+    ])
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -252,11 +304,21 @@ struct AdminAppState {
     shell_tickets: ShellTicketStore,
     shell_limit: Arc<Semaphore>,
     recordings: Arc<RecordingStore>,
-    shell_recording: ShellRecording,
     tls_enabled: bool,
     scheme: &'static str,
     fleet_addr: String,
     fleet_tls: bool,
+}
+
+impl AdminAppState {
+    fn shell_recording(&self) -> ShellRecording {
+        self.core.fleet.settings.get().shell_recording
+    }
+}
+
+/// `0` disables step-up.
+fn step_up_window_from_secs(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs))
 }
 
 /// Binds to `cfg.listen` and serves the admin HTTP/HTTPS + SSE server.
@@ -305,10 +367,19 @@ pub async fn serve_admin_with_listener(
         cfg.admin_token.as_deref(),
         &cfg.extra_hosts,
     )?;
-    let mut auth = auth.with_tokens(Arc::clone(&core.tokens));
-    if let Some(window) = cfg.step_up_window {
-        auth = auth.with_step_up_window(window);
-    }
+    core.fleet
+        .settings
+        .seed(|s| s.shell_recording = cfg.shell_recording);
+    let settings = core.fleet.settings.get();
+    let profile = ProfileDefaults::of(settings.profile);
+    let auth = auth
+        .with_tokens(Arc::clone(&core.tokens))
+        .with_rate_limit(profile.auth_max_failures, profile.auth_window)
+        .with_remember_allowed(settings.profile != Some(SecurityProfile::Internet));
+    auth.set_step_up_window(
+        cfg.step_up_window
+            .or_else(|| step_up_window_from_secs(settings.step_up_ttl_secs)),
+    );
 
     let tls_enabled = acceptor.is_some();
     let scheme = if tls_enabled { "https" } else { "http" };
@@ -344,7 +415,6 @@ pub async fn serve_admin_with_listener(
         shell_tickets: ShellTicketStore::new(),
         shell_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_WS)),
         recordings,
-        shell_recording: cfg.shell_recording,
         tls_enabled,
         scheme,
         fleet_addr,
@@ -369,11 +439,18 @@ pub async fn serve_admin_with_listener(
 
         tokio::spawn(async move {
             let _preauth = preauth;
-            let transport = match crate::tls::accept_stream(stream, acceptor_clone.as_deref()).await
+            // Behind a trusted proxy `peer` becomes the real client address.
+            let (peer, transport) = match crate::tls::accept_client(
+                stream,
+                peer,
+                &app_clone.core.fleet.cfg.proxy_protocol,
+                acceptor_clone.as_deref(),
+            )
+            .await
             {
                 Ok(t) => t,
                 Err(err) => {
-                    eprintln!("admin client {peer} TLS accept failed: {err:#}");
+                    eprintln!("admin client {peer} accept failed: {err:#}");
                     return;
                 }
             };
@@ -481,7 +558,7 @@ async fn dispatch_request(
                 "csrf": csrf,
                 "level": principal.as_ref().map(|p| p.level),
                 "token_name": principal.as_ref().map(|p| p.token_name.clone()),
-                "shell_recording": app.shell_recording.as_str(),
+                "shell_recording": app.shell_recording().as_str(),
             }),
         );
     }
@@ -552,6 +629,78 @@ async fn dispatch_request(
     resp
 }
 
+/// `PATCH /api/settings`: changes that lower security need a fresh step-up and are audited
+/// separately.
+fn handle_settings_patch(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+    actor: &AuditActor,
+) -> HttpResponse {
+    let patch: SettingsPatch = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(err) => return HttpResponse::error_json(400, &format!("invalid settings: {err}")),
+    };
+    let settings = &app.core.fleet.settings;
+    match settings.apply(patch, app.auth.is_step_up_fresh(identity)) {
+        Ok(outcome) => {
+            if outcome.step_up_ttl_changed {
+                app.auth
+                    .set_step_up_window(step_up_window_from_secs(settings.get().step_up_ttl_secs));
+            }
+            app.core.enforce_audit_retention();
+            let mut body = settings.view();
+            if !outcome.lowered.is_empty() {
+                app.core.audit.ok(
+                    "settings.security_lowered",
+                    actor.clone(),
+                    None,
+                    json!({ "fields": outcome.lowered }),
+                );
+            }
+            body["lowered"] = json!(outcome.lowered);
+            HttpResponse::json(200, &body)
+        }
+        Err(SettingsError::StepUpRequired(fields)) => HttpResponse::json(
+            403,
+            &json!({
+                "error": format!(
+                    "step-up re-authentication required (lowers security: {})",
+                    fields.join(", ")
+                ),
+                "step_up_required": true,
+            }),
+        ),
+        Err(SettingsError::Invalid(msg)) => HttpResponse::error_json(400, &msg),
+        Err(SettingsError::Persist(msg)) => HttpResponse::error_json(500, &msg),
+    }
+}
+
+/// `POST /api/tokens/:id/renew {ttl_secs?, rotate?}`.
+fn handle_token_renew(app: &AdminAppState, req: &HttpRequest, id: &str) -> HttpResponse {
+    let body: RenewTokenBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+        RenewTokenBody::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
+        }
+    };
+    let default_ttl = app.core.fleet.settings.get().default_token_ttl_secs;
+    let ttl = body.ttl_secs.unwrap_or(if default_ttl > 0 {
+        default_ttl
+    } else {
+        DEFAULT_RENEW_TTL_SECS
+    });
+    match app.core.renew_token(id, ttl, body.rotate.unwrap_or(true)) {
+        Ok((view, secret, kicked)) => HttpResponse::json(
+            200,
+            &json!({ "token": view, "secret": secret, "kicked": kicked }),
+        ),
+        Err(err) => map_token_err(&err),
+    }
+}
+
 /// `POST /api/reauth {token}`: refreshes the cookie session's step-up window.
 fn handle_reauth(
     app: &AdminAppState,
@@ -559,17 +708,21 @@ fn handle_reauth(
     identity: &AdminIdentity,
     peer: SocketAddr,
 ) -> HttpResponse {
-    let Ok(body) = serde_json::from_slice::<LoginBody>(&req.body) else {
+    let Ok(body) = serde_json::from_slice::<ReauthBody>(&req.body) else {
         return HttpResponse::error_json(400, "invalid JSON body");
     };
     match app.auth.reauthenticate(identity, peer, body.token.trim()) {
-        Ok(()) => HttpResponse::json(
-            200,
-            &json!({
-                "ok": true,
-                "step_up_remaining_secs": app.auth.step_up_remaining(identity),
-            }),
-        ),
+        Ok(()) => {
+            let remembered = body.remember_session && app.auth.remember_step_up(identity);
+            HttpResponse::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "remember_session": remembered,
+                    "step_up_remaining_secs": app.auth.step_up_remaining(identity),
+                }),
+            )
+        }
         Err(ReauthError::InvalidToken) => HttpResponse::error_json(401, "invalid token"),
         Err(ReauthError::RateLimited) => HttpResponse::error_json(429, "too many attempts"),
         Err(ReauthError::NotASession) => HttpResponse::error_json(
@@ -640,6 +793,7 @@ fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&'static str
     }
     match segs.as_slice() {
         ["tokens"] => Some("token create"),
+        ["tokens", _, "renew"] => Some("token renew"),
         ["enroll"] => Some("worker enrollment"),
         ["workers", _, "revoke" | "reactivate"] => Some("worker identity revoke/reactivate"),
         ["workers", _, "shell", "ticket"] => Some("remote shell"),
@@ -711,6 +865,7 @@ fn admin_audit_action(method: &str, path: &str) -> (String, Option<String>) {
         .collect();
     match segs.as_slice() {
         ["tokens"] if method == "POST" => ("token.create".to_string(), None),
+        ["settings"] => ("settings.update".to_string(), None),
         ["enroll"] if method == "POST" => ("token.enroll".to_string(), None),
         ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
@@ -917,6 +1072,22 @@ fn record_admin_audit(
         }
         detail.insert("params".to_string(), Value::Object(logged_params));
     }
+    if action == "settings.update"
+        && let Some(obj) = body.as_object()
+    {
+        for (k, v) in obj {
+            if v.is_number() || v.is_boolean() || v.as_str().is_some_and(|s| s.len() <= 16) {
+                detail.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if action == "token.renew" {
+        for key in ["ttl_secs", "rotate"] {
+            if let Some(v) = body.get(key) {
+                detail.insert(key.to_string(), v.clone());
+            }
+        }
+    }
     // Response fields worth keeping (never the created token secret or enroll command).
     if let Ok(resp_body) = serde_json::from_slice::<Value>(&resp.body) {
         for key in [
@@ -929,6 +1100,7 @@ fn record_admin_audit(
             "bulk_id",
             "rejected",
             "killed",
+            "lowered",
         ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());
@@ -2103,6 +2275,17 @@ async fn dispatch_authenticated(
         }
         ("GET", "/api/recordings") => handle_recordings_list(app, req),
         ("GET", p) if p.starts_with("/api/recordings/") => handle_recording_download(app, p, actor),
+        ("GET", "/api/settings") => HttpResponse::json(200, &app.core.fleet.settings.view()),
+        ("PATCH", "/api/settings") => handle_settings_patch(app, req, identity, actor),
+        ("GET", "/api/tokens/presets") => {
+            HttpResponse::json(200, &json!({ "presets": token_presets() }))
+        }
+        ("POST", p) if p.starts_with("/api/tokens/") && p.ends_with("/renew") => {
+            let Some(id) = strip_segment(p, "/api/tokens/", "/renew") else {
+                return HttpResponse::error_json(404, "not found");
+            };
+            handle_token_renew(app, req, id)
+        }
         ("GET", "/api/tokens") => {
             HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))
         }
@@ -2172,10 +2355,14 @@ async fn dispatch_authenticated(
             }
         }
         ("POST", "/api/tokens") => {
-            let body: CreateTokenBody = match serde_json::from_slice(&req.body) {
+            let mut body: CreateTokenBody = match serde_json::from_slice(&req.body) {
                 Ok(b) => b,
                 Err(_) => return HttpResponse::error_json(400, "invalid JSON body"),
             };
+            let default_ttl = app.core.fleet.settings.get().default_token_ttl_secs;
+            if body.ttl_secs.is_none() && !body.debug_unlimited && default_ttl > 0 {
+                body.ttl_secs = Some(default_ttl);
+            }
             // Never mint an admin-panel credential above the caller's own level.
             if body.role == Role::Admin
                 && let Some(requested) = body.admin_level
@@ -2475,7 +2662,7 @@ fn handle_shell_ticket(
     };
     let cols = clamp_shell_dim(body.cols.unwrap_or(DEFAULT_SHELL_COLS));
     let rows = clamp_shell_dim(body.rows.unwrap_or(DEFAULT_SHELL_ROWS));
-    let record = match app.shell_recording {
+    let record = match app.shell_recording() {
         ShellRecording::Off => false,
         ShellRecording::Required => true,
         ShellRecording::Optional => body.record.unwrap_or(true),
@@ -2761,7 +2948,7 @@ async fn handle_worker_shell<R, W>(
                 .and_then(|v| v.parse::<u16>().ok())
                 .map(clamp_shell_dim)
                 .unwrap_or(DEFAULT_SHELL_ROWS);
-            let want_record = match app.shell_recording {
+            let want_record = match app.shell_recording() {
                 ShellRecording::Off => false,
                 ShellRecording::Required => true,
                 ShellRecording::Optional => query_param(req.query.as_deref(), "record")
@@ -2889,7 +3076,7 @@ async fn handle_worker_shell<R, W>(
             }
             let cols = grant.cols;
             let rows = grant.rows;
-            let want_record = match app.shell_recording {
+            let want_record = match app.shell_recording() {
                 ShellRecording::Off => false,
                 ShellRecording::Required => true,
                 ShellRecording::Optional => grant.record,
@@ -3134,7 +3321,7 @@ async fn run_primary_shell_ws<R, W>(
         {
             Ok(handle) => Some(handle),
             Err(err) => {
-                if app.shell_recording == ShellRecording::Required {
+                if app.shell_recording() == ShellRecording::Required {
                     if is_reattach {
                         let _ = detach_or_close_shell(app, &shell.shell_id).await;
                     } else {
@@ -3689,7 +3876,7 @@ fn handle_login(app: &AdminAppState, req: &HttpRequest, peer: SocketAddr) -> Htt
                     "ok": true,
                     "csrf": csrf,
                     "level": principal.level,
-                    "shell_recording": app.shell_recording.as_str(),
+                    "shell_recording": app.shell_recording().as_str(),
                 }),
             )
             .header("Set-Cookie", cookie)

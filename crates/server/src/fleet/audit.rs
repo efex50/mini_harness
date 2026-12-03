@@ -394,6 +394,23 @@ impl AuditLog {
             DenialCoalescer::new(limit, window, DENIAL_MAX_TRACKED_IPS);
     }
 
+    /// Deletes rotated files (`<path>.N`) last written more than `max_age` ago; returns how many.
+    pub fn prune_rotated(&self, max_age: Duration) -> usize {
+        let inner = self.inner.lock().expect("audit lock poisoned");
+        let Some(sink) = inner.sink.as_ref() else {
+            return 0;
+        };
+        (1..=sink.keep_files)
+            .map(|n| rotated_path(&sink.path, n))
+            .filter(|p| {
+                std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > max_age))
+                    && std::fs::remove_file(p).is_ok()
+            })
+            .count()
+    }
+
     /// Path of the active audit file, if persistent.
     pub fn path(&self) -> Option<PathBuf> {
         let inner = self.inner.lock().expect("audit lock poisoned");

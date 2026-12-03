@@ -148,6 +148,8 @@ pub enum TokenSource {
 
 /// Minimum / maximum accepted token TTL in seconds (1 minute .. 365 days).
 pub const MIN_TOKEN_TTL_SECS: u64 = 60;
+/// U10: tokens expiring within this window are flagged in listings.
+pub const EXPIRING_SOON_SECS: u64 = 72 * 3600;
 pub const MAX_TOKEN_TTL_SECS: u64 = 31_536_000;
 /// Maximum token TTL allowed for agent-requested tokens (30 days).
 pub const AGENT_MAX_TOKEN_TTL_SECS: u64 = 30 * 86_400;
@@ -360,6 +362,9 @@ pub struct TokenView {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub expired: bool,
+    /// Still valid but expiring within [`EXPIRING_SOON_SECS`].
+    #[serde(default)]
+    pub expiring_soon: bool,
     #[serde(default)]
     pub scope: Option<TokenScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -560,6 +565,7 @@ impl CliTokenEntry {
             connected_ids: Vec::new(),
             expires_at: None,
             expired: false,
+            expiring_soon: false,
             scope: None,
             admin_level: None,
             enroll: false,
@@ -994,6 +1000,62 @@ impl TokenStore {
             return Err(err);
         }
         Ok(inner.records.get(id).expect("checked above").clone())
+    }
+
+    /// Sets the expiry of a managed, expiring token to `ttl_secs` from now; with `rotate` a
+    /// new secret replaces the old one. Never produces an unlimited token.
+    pub fn renew(
+        &self,
+        id: &str,
+        ttl_secs: u64,
+        rotate: bool,
+    ) -> anyhow::Result<(TokenView, Option<String>)> {
+        self.renew_at(id, ttl_secs, rotate, now_secs())
+    }
+
+    /// Like [`Self::renew`] with an explicit clock (unix seconds), for tests.
+    pub fn renew_at(
+        &self,
+        id: &str,
+        ttl_secs: u64,
+        rotate: bool,
+        now: u64,
+    ) -> anyhow::Result<(TokenView, Option<String>)> {
+        if !(MIN_TOKEN_TTL_SECS..=MAX_TOKEN_TTL_SECS).contains(&ttl_secs) {
+            bail!("ttl_secs must be between {MIN_TOKEN_TTL_SECS} and {MAX_TOKEN_TTL_SECS}");
+        }
+        let mut inner = self.inner.lock().expect("token store lock poisoned");
+        let Some(previous) = inner.records.get(id).cloned() else {
+            bail!("token `{id}` not found");
+        };
+        match previous.status {
+            TokenStatus::Active => {}
+            TokenStatus::Frozen => bail!("token `{id}` is frozen; unfreeze it before renewing"),
+            TokenStatus::Revoked => bail!("token `{id}` is revoked (terminal state)"),
+        }
+        if previous.enroll || previous.activation || previous.debug_unlimited {
+            bail!("enrollment, activation and debug tokens cannot be renewed; create a new one");
+        }
+        if previous.expires_at.is_none() {
+            bail!("token `{id}` has no expiry to renew");
+        }
+        let mut record = previous.clone();
+        record.expires_at = Some(now.saturating_add(ttl_secs));
+        let secret = if rotate {
+            let secret_hex = random_hex_secure(32)?;
+            record.secret_hash = sha256_hex(secret_hex.as_bytes());
+            Some(format!("mht_{id}_{secret_hex}"))
+        } else {
+            None
+        };
+        let view = record_to_view_at(&record, now);
+        inner.records.insert(id.to_string(), record);
+        if let Err(err) = inner.save_to_disk() {
+            inner.records.insert(id.to_string(), previous);
+            return Err(err);
+        }
+        inner.expiry_reported.remove(id);
+        Ok((view, secret))
     }
 
     /// Returns all managed tokens and configured synthetic CLI tokens.
@@ -1474,6 +1536,10 @@ fn record_to_view_at(rec: &TokenRecord, now: u64) -> TokenView {
         connected_ids: Vec::new(),
         expires_at: rec.expires_at,
         expired: rec.expires_at.is_some_and(|e| now >= e),
+        expiring_soon: rec.status == TokenStatus::Active
+            && rec
+                .expires_at
+                .is_some_and(|e| now < e && e - now <= EXPIRING_SOON_SECS),
         scope: rec.scope.clone(),
         admin_level: rec.admin_level,
         enroll: rec.enroll,

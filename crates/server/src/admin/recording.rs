@@ -28,7 +28,7 @@ pub const MAX_RECORDING_ID_LEN: usize = 128;
 const TRUNCATED_MARKER: &str = "\r\n[recording truncated]\r\n";
 
 /// Server-side policy controlling remote shell session recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum ShellRecording {
     Off,

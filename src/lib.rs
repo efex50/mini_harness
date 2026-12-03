@@ -1,7 +1,7 @@
 //! Thin facade re-exporting the workspace crates under the historical `mini_harness::*` paths.
 
 #[cfg(feature = "server")]
-pub use server::{admin, remote};
+pub use server::{admin, profile, remote, serve_cli, serve_config, server_settings};
 
 #[cfg(feature = "client")]
 pub use client::{nvim_bridge, nvim_launcher, repl, session};
