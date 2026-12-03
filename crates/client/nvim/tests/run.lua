@@ -95,6 +95,52 @@ test('chat: headers are virt_lines_above', function()
   ok(found, 'block header virt_lines_above missing')
 end)
 
+test('chat: headers stay pinned to the first row of their block while streaming', function()
+  local tab = vim.api.nvim_get_current_tabpage()
+  chat.clear(tab)
+  local buf = chat.get(tab)
+  local ns = vim.api.nvim_get_namespaces().mh_chat
+  local function mark(id)
+    return vim.api.nvim_buf_get_extmark_by_id(buf, ns, id, { details = true })
+  end
+
+  chat.begin_block('h1', { kind = 'user', time = '20:42' }, tab)
+  chat.append('h1', 'hello\nworld', tab)
+  chat.finish('h1', tab)
+  chat.begin_block('h2', { kind = 'assistant', time = '20:43' }, tab)
+  for i = 1, 5 do
+    chat.append('h2', 'line' .. i .. '\n', tab)
+  end
+  chat.finish('h2', tab)
+
+  local blocks = chat.state(tab).blocks
+  local b1, b2 = blocks.h1, blocks.h2
+  eq(mark(b1.header_mark)[1], 0)
+  eq(mark(b1.start_mark)[1], 0)
+  eq(mark(b2.header_mark)[1], mark(b2.start_mark)[1])
+  ok(mark(b2.header_mark)[1] < mark(b2.end_mark)[1], 'header slid to the end of its block')
+  eq(mark(b1.header_mark)[3].virt_lines[1][1], { '━━ You · 20:42 ━━', 'MhUser' })
+  eq(mark(b2.header_mark)[3].virt_lines[1][1], { '━━ Assistant · 20:43 ━━', 'MhAssistant' })
+
+  -- Rewriting a block that has a successor must not move either header.
+  local second = mark(b2.start_mark)[1]
+  chat.set_text('h1', 'one\ntwo\nthree', tab)
+  eq(mark(b1.header_mark)[1], 0)
+  eq(mark(b2.header_mark)[1], second + 1)
+  eq(mark(b2.header_mark)[1], mark(b2.start_mark)[1])
+
+  chat.clear(tab)
+  chat.begin_block('h3', { kind = 'tool', title = 'run ls', time = '20:44' }, tab)
+  chat.begin_block('h4', { kind = 'thought', time = '20:45' }, tab)
+  chat.begin_block('h5', { kind = 'assistant', model = 'sonnet', time = '20:46' }, tab)
+  blocks = chat.state(tab).blocks
+  eq(mark(blocks.h3.header_mark)[3].virt_lines[1][1], { '▸ Tool · run ls · 20:44', 'MhTool' })
+  eq(mark(blocks.h4.header_mark)[3].virt_lines[1][1], { '▸ Thought · 20:45', 'MhDim' })
+  eq(mark(blocks.h5.header_mark)[3].virt_lines[1][1], { '━━ Assistant · sonnet · 20:46 ━━', 'MhAssistant' })
+
+  -- The headers test below expects at least one block to remain.
+end)
+
 test('chat: fence healing', function()
   local healed = chat.heal('```lua\nprint(1)', 'assistant')
   ok(healed:match('\n```$') ~= nil, 'unbalanced fence not closed')

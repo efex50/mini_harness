@@ -377,6 +377,7 @@ local function apply_op(op, tab)
   if kind == 'begin' or kind == 'block' then
     chat.begin_block(id, {
       kind = op.block_kind or op.role or op.item_kind or op.kind,
+      title = op.title,
       model = op.model,
       time = op.time,
       tokens = op.tokens or op.tok,
@@ -426,6 +427,7 @@ local function apply_blocks(blocks, tab)
     if id then
       chat.begin_block(id, {
         kind = block.kind or block.role,
+        title = block.title,
         model = block.model,
         time = block.time,
         tokens = block.tokens or block.tok,

@@ -235,7 +235,8 @@ local function follow_windows(st, wins)
       if height > 0 then
         local top = compute_bottom_topline(win, last, height)
         pcall(vim.api.nvim_win_call, win, function()
-          vim.fn.winrestview({ topline = top })
+          -- topfill keeps row 0's virt_lines_above header on screen.
+          vim.fn.winrestview({ topline = top, topfill = top == 1 and 1 or nil })
         end)
       end
     end
@@ -273,6 +274,17 @@ vim.api.nvim_create_autocmd('WinResized', {
   desc = 'mini-harness chat keep bottom-pinned on window resize',
 })
 
+-- Left gravity pins the header to the block's first row: text streamed at that
+-- position must land after the mark instead of pushing it down.
+local function place_header(buf, row, col, virt_line, id)
+  return vim.api.nvim_buf_set_extmark(buf, ns, row, col, {
+    id = id,
+    right_gravity = false,
+    virt_lines_above = true,
+    virt_lines = { virt_line },
+  })
+end
+
 local function replace_block(st, block, text)
   local spos = mark_pos(st, block.start_mark)
   local epos = mark_pos(st, block.end_mark)
@@ -285,6 +297,7 @@ local function replace_block(st, block, text)
     vim.api.nvim_buf_set_text(st.buf, spos[1], spos[2], epos[1], epos[2], lines)
   end)
   st.stats.set_text = st.stats.set_text + 1
+  place_header(st.buf, spos[1], spos[2], block.header_line, block.header_mark)
   pcall(vim.api.nvim_buf_del_extmark, st.buf, ns, block.end_mark)
   local erow = spos[1] + #lines - 1
   local ecol = (#lines == 1) and (spos[2] + #lines[1]) or #lines[#lines]
@@ -296,22 +309,42 @@ local function replace_block(st, block, text)
   return true
 end
 
-local LABELS = { assistant = 'assistant', user = 'user', system = 'system', tool = 'tool', thought = 'thought' }
+local HEADERS = {
+  user = { label = 'You', hl = 'MhUser' },
+  assistant = { label = 'Assistant', hl = 'MhAssistant' },
+  system = { label = 'System', hl = 'MhDim' },
+  tool = { label = 'Tool', hl = 'MhTool', compact = true },
+  thought = { label = 'Thought', hl = 'MhDim', compact = true },
+  error = { label = 'Error', hl = 'MhErr' },
+}
 
-local function header_text(opts)
-  local parts = { LABELS[opts.kind or 'assistant'] or opts.kind or 'assistant' }
-  if opts.model and opts.model ~= '' then
-    parts[#parts + 1] = opts.model
+-- Return the header's single virtual line as a list of {text, hl} chunks.
+local function header_line(opts)
+  local kind = opts.kind or 'assistant'
+  local spec = HEADERS[kind] or { label = kind, hl = 'MhAssistant' }
+  local parts = { spec.label }
+  local function add(value)
+    -- Bridge payloads may carry vim.NIL; only strings and numbers are shown.
+    if type(value) == 'string' or type(value) == 'number' then
+      local part = tostring(value):gsub('%c', ' ')
+      if part ~= '' then
+        parts[#parts + 1] = part
+      end
+    end
   end
-  local time = opts.time or os.date('%H:%M')
-  if time and time ~= '' then
-    parts[#parts + 1] = time
+  if kind == 'tool' then
+    add(opts.title)
+  elseif kind == 'assistant' then
+    add(opts.model)
   end
+  add(opts.time or os.date('%H:%M'))
   local tok = opts.tokens or opts.tok
-  if tok ~= nil and tok ~= '' then
-    parts[#parts + 1] = tostring(tok) .. ' tok'
+  if (type(tok) == 'string' and tok ~= '') or type(tok) == 'number' then
+    add(tok .. ' tok')
   end
-  return '▍' .. table.concat(parts, ' · ')
+  local text = table.concat(parts, ' · ')
+  text = spec.compact and ('▸ ' .. text) or ('━━ ' .. text .. ' ━━')
+  return { { text, opts.hl or spec.hl } }
 end
 
 --- Strip C0 control bytes except \n and \t (ESC included).
@@ -447,17 +480,15 @@ function M.begin_block(id, opts, tab)
   local start_mark = vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { right_gravity = false })
   local end_mark = vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { right_gravity = true })
   local kind = opts.kind or 'assistant'
-  local hl = opts.hl or (kind == 'tool' and 'MhTool' or kind == 'thought' and 'MhDim' or 'MhAssistant')
-  local header_mark = vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
-    virt_lines_above = true,
-    virt_lines = { { { header_text(opts), hl } } },
-  })
+  local virt_line = header_line(opts)
+  local header_mark = place_header(buf, row, 0, virt_line)
   local block = {
     id = id,
     kind = kind,
     start_mark = start_mark,
     end_mark = end_mark,
     header_mark = header_mark,
+    header_line = virt_line,
     finished = false,
   }
   st.blocks[id] = block
