@@ -2,6 +2,7 @@
 members = [
     ".",
     "crates/harness-core",
+    "crates/harness-diag",
     "crates/harness-agent",
     "crates/worker",
     "crates/worker-lite",
@@ -25,6 +26,7 @@ libc = "0.2"
 tempfile = "3"
 harness-core = { path = "crates/harness-core" }
 harness-agent = { path = "crates/harness-agent" }
+harness-diag = { path = "crates/harness-diag" }
 worker = { path = "crates/worker", default-features = false }
 server = { path = "crates/server" }
 client = { path = "crates/client" }
@@ -34,6 +36,8 @@ rcgen = "0.13"
 tokio-tungstenite = { version = "0.26", default-features = false }
 unicode-segmentation = "1"
 unicode-width = "0.2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
 
 [package]
 name = "mini_harness"

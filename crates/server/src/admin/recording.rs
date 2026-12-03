@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+pub use harness_core::cast::Utf8ChunkDecoder;
+use harness_core::cast::{CastEventKind, CastHeader, CastWriter, round_elapsed};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -24,8 +26,6 @@ pub const RECORDING_CHANNEL_BOUND: usize = 256;
 pub const RECORDING_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 /// Maximum length of a safe recording identifier (`<shell_id>-<unix_ms>`).
 pub const MAX_RECORDING_ID_LEN: usize = 128;
-
-const TRUNCATED_MARKER: &str = "\r\n[recording truncated]\r\n";
 
 /// Server-side policy controlling remote shell session recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -66,22 +66,6 @@ pub struct RecordingRecord {
     pub dropped_events: u64,
 }
 
-#[derive(Serialize)]
-struct CastEnv<'a> {
-    #[serde(rename = "TERM")]
-    term: &'a str,
-}
-
-#[derive(Serialize)]
-struct CastHeader<'a> {
-    version: u8,
-    width: u16,
-    height: u16,
-    timestamp: u64,
-    env: CastEnv<'a>,
-    title: String,
-}
-
 /// Returns `<dir of tokens.json>/recordings`.
 pub fn default_recordings_dir_for(token_store: &Path) -> PathBuf {
     token_store
@@ -98,73 +82,6 @@ pub fn is_safe_recording_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// Streaming UTF-8 decoder that buffers incomplete trailing multibyte sequences across chunks
-/// and lossily replaces only genuinely invalid byte sequences with U+FFFD.
-#[derive(Default)]
-pub struct Utf8ChunkDecoder {
-    pending: Vec<u8>,
-}
-
-impl Utf8ChunkDecoder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&mut self, chunk: &[u8]) -> String {
-        if chunk.is_empty() {
-            return String::new();
-        }
-        let owned;
-        let buf: &[u8] = if self.pending.is_empty() {
-            chunk
-        } else {
-            let mut combined = std::mem::take(&mut self.pending);
-            combined.extend_from_slice(chunk);
-            owned = combined;
-            &owned
-        };
-
-        let mut out = String::with_capacity(buf.len());
-        let mut pos = 0;
-        while pos < buf.len() {
-            match std::str::from_utf8(&buf[pos..]) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    pos = buf.len();
-                }
-                Err(err) => {
-                    let valid_len = err.valid_up_to();
-                    if valid_len > 0 {
-                        let valid = std::str::from_utf8(&buf[pos..pos + valid_len])
-                            .expect("slice up to valid_up_to is valid UTF-8");
-                        out.push_str(valid);
-                        pos += valid_len;
-                    }
-                    match err.error_len() {
-                        Some(bad_len) => {
-                            out.push('\u{FFFD}');
-                            pos += bad_len;
-                        }
-                        None => {
-                            self.pending.extend_from_slice(&buf[pos..]);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    pub fn finish(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
-        let pending = std::mem::take(&mut self.pending);
-        String::from_utf8_lossy(&pending).into_owned()
-    }
 }
 
 struct RecordingStoreInner {
@@ -294,28 +211,16 @@ impl RecordingStore {
         let file_name = format!("{id}.cast");
         let file_path = dir.join(&file_name);
 
-        let mut file = open_new_private(&file_path)?;
-        let header = CastHeader {
-            version: 2,
-            width,
-            height,
-            timestamp: started_ms / 1000,
-            env: CastEnv {
-                term: "xterm-256color",
-            },
-            title: format!("{worker} {shell_id}"),
-        };
-        let mut header_line =
-            serde_json::to_string(&header).context("failed to serialize asciicast v2 header")?;
-        header_line.push('\n');
-        file.write_all(header_line.as_bytes()).with_context(|| {
-            format!("failed to write recording header `{}`", file_path.display())
-        })?;
-        file.flush().with_context(|| {
-            format!("failed to flush recording header `{}`", file_path.display())
-        })?;
+        let file = open_new_private(&file_path)?;
+        let mut header = CastHeader::new(width, height);
+        header.timestamp = Some(started_ms / 1000);
+        header.env = Some([("TERM".to_string(), "xterm-256color".to_string())].into());
+        header.title = Some(format!("{worker} {shell_id}"));
+        let writer = CastWriter::new(BufWriter::new(file), &header, self.max_file_bytes)
+            .with_context(|| {
+                format!("failed to write recording header `{}`", file_path.display())
+            })?;
 
-        let initial_bytes = header_line.len() as u64;
         let started_at = Instant::now();
         let dropped_events = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel(RECORDING_CHANNEL_BOUND);
@@ -334,19 +239,8 @@ impl RecordingStore {
 
         let store = Arc::clone(self);
         let dropped_c = Arc::clone(&dropped_events);
-        let max_file_bytes = self.max_file_bytes;
         tokio::spawn(async move {
-            run_writer_task(
-                store,
-                meta,
-                file,
-                initial_bytes,
-                started_at,
-                dropped_c,
-                max_file_bytes,
-                rx,
-            )
-            .await;
+            run_writer_task(store, meta, writer, started_at, dropped_c, rx).await;
         });
 
         Ok(RecordingHandle {
@@ -576,79 +470,32 @@ impl RecordingHandle {
 }
 
 struct CastWriterState {
-    writer: BufWriter<File>,
-    bytes_written: u64,
-    max_file_bytes: u64,
-    truncated: bool,
-    dirty: bool,
+    writer: CastWriter<BufWriter<File>>,
     out_decoder: Utf8ChunkDecoder,
     in_decoder: Utf8ChunkDecoder,
 }
 
 impl CastWriterState {
-    fn write_event(&mut self, elapsed: f64, kind: &str, text: &str) {
-        if self.truncated || text.is_empty() {
-            return;
-        }
-        let Some(line) = format_event_line(elapsed, kind, text) else {
-            return;
-        };
-        let Some(marker) = format_event_line(elapsed, "o", TRUNCATED_MARKER) else {
-            return;
-        };
-        let needed = (line.len() as u64).saturating_add(marker.len() as u64);
-        if self.bytes_written.saturating_add(needed) > self.max_file_bytes {
-            self.truncated = true;
-            if self.bytes_written.saturating_add(marker.len() as u64) <= self.max_file_bytes
-                && self.writer.write_all(marker.as_bytes()).is_ok()
-            {
-                self.bytes_written = self.bytes_written.saturating_add(marker.len() as u64);
-                self.dirty = true;
-            }
-            return;
-        }
-        if self.writer.write_all(line.as_bytes()).is_ok() {
-            self.bytes_written = self.bytes_written.saturating_add(line.len() as u64);
-            self.dirty = true;
-        }
-    }
-
     fn flush_decoders(&mut self, elapsed: f64) {
         let out_tail = self.out_decoder.finish();
-        if !out_tail.is_empty() {
-            self.write_event(elapsed, "o", &out_tail);
-        }
+        self.writer
+            .write_event(elapsed, CastEventKind::Output, &out_tail);
         let in_tail = self.in_decoder.finish();
-        if !in_tail.is_empty() {
-            self.write_event(elapsed, "i", &in_tail);
-        }
-    }
-
-    fn flush(&mut self) {
-        if self.dirty {
-            let _ = self.writer.flush();
-            self.dirty = false;
-        }
+        self.writer
+            .write_event(elapsed, CastEventKind::Input, &in_tail);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_writer_task(
     store: Arc<RecordingStore>,
     meta: RecordingMeta,
-    file: File,
-    initial_bytes: u64,
+    writer: CastWriter<BufWriter<File>>,
     started_at: Instant,
     dropped_events: Arc<AtomicU64>,
-    max_file_bytes: u64,
     mut rx: mpsc::Receiver<RecordingEvent>,
 ) {
     let mut state = CastWriterState {
-        writer: BufWriter::new(file),
-        bytes_written: initial_bytes,
-        max_file_bytes,
-        truncated: false,
-        dirty: false,
+        writer,
         out_decoder: Utf8ChunkDecoder::new(),
         in_decoder: Utf8ChunkDecoder::new(),
     };
@@ -666,15 +513,15 @@ async fn run_writer_task(
                 match ev {
                     Some(RecordingEvent::Output { elapsed, data }) => {
                         let text = state.out_decoder.push(&data);
-                        state.write_event(elapsed, "o", &text);
+                        state.writer.write_event(elapsed, CastEventKind::Output, &text);
                     }
                     Some(RecordingEvent::Input { elapsed, data }) => {
                         let text = state.in_decoder.push(&data);
-                        state.write_event(elapsed, "i", &text);
+                        state.writer.write_event(elapsed, CastEventKind::Input, &text);
                     }
                     Some(RecordingEvent::Resize { elapsed, cols, rows }) => {
                         let size = format!("{cols}x{rows}");
-                        state.write_event(elapsed, "r", &size);
+                        state.writer.write_event(elapsed, CastEventKind::Resize, &size);
                     }
                     Some(RecordingEvent::Finish { duration_ms, reply }) => {
                         finish_reply = Some((duration_ms, reply));
@@ -684,14 +531,14 @@ async fn run_writer_task(
                 }
             }
             _ = flush_tick.tick() => {
-                state.flush();
+                state.writer.flush();
             }
         }
     }
 
     let elapsed = round_elapsed(started_at.elapsed());
     state.flush_decoders(elapsed);
-    let _ = state.writer.flush();
+    state.writer.flush();
 
     let duration_ms = finish_reply
         .as_ref()
@@ -705,11 +552,11 @@ async fn run_writer_task(
         actor: meta.actor,
         started_ms: meta.started_ms,
         duration_ms,
-        bytes: state.bytes_written,
+        bytes: state.writer.bytes_written(),
         width: meta.width,
         height: meta.height,
         file: meta.file,
-        truncated: state.truncated,
+        truncated: state.writer.truncated(),
         input_recorded: meta.input_recorded,
         dropped_events: dropped_events.load(Ordering::Relaxed),
     };
@@ -719,16 +566,6 @@ async fn run_writer_task(
     if let Some((_, reply)) = finish_reply {
         let _ = reply.send(rec);
     }
-}
-
-fn format_event_line(elapsed: f64, kind: &str, text: &str) -> Option<String> {
-    let mut line = serde_json::to_string(&(elapsed, kind, text)).ok()?;
-    line.push('\n');
-    Some(line)
-}
-
-fn round_elapsed(d: Duration) -> f64 {
-    ((d.as_secs_f64() * 1_000_000.0).round()) / 1_000_000.0
 }
 
 fn now_ms() -> u64 {
