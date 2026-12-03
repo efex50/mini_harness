@@ -93,6 +93,9 @@ pub struct HarnessSettings {
     /// Prepend the project primer to subagent prompts (default on).
     #[serde(default)]
     pub primer_enabled: Option<bool>,
+    /// Wrap simple shell commands with `rtk` to condense their output (default off).
+    #[serde(default)]
+    pub rtk_condense: bool,
 }
 
 /// Model + reasoning level a role resolves to on one backend.

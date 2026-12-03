@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use clap::ValueEnum;
 use tokio::sync::mpsc;
 
 use crate::acp::AcpSession;
@@ -627,102 +628,109 @@ pub fn resolve_model_target_by_name(
     }
 }
 
+/// How much of the event stream a one-shot (`-p`) run prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum OutputFilter {
+    /// Status lines, tool calls, previews and agent text (legacy behavior).
+    #[default]
+    Raw,
+    /// Agent text and errors only; suppress status/tool/preview noise.
+    Clean,
+    /// Only the final assistant text, printed once on stdout.
+    Final,
+}
+
+/// What one event contributes to one-shot output.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OneshotEventOutput {
+    Stdout(String),
+    Stderr(String),
+    /// Final mode: accumulate and print only after the turn completes.
+    FinalText(String),
+    None,
+}
+
+pub(crate) fn oneshot_event_output(
+    ev: &HarnessEvent,
+    filter: OutputFilter,
+    show_thoughts: bool,
+) -> OneshotEventOutput {
+    match ev {
+        HarnessEvent::AgentChunk(chunk) => match filter {
+            OutputFilter::Raw | OutputFilter::Clean => OneshotEventOutput::Stdout(chunk.clone()),
+            OutputFilter::Final => OneshotEventOutput::FinalText(chunk.clone()),
+        },
+        HarnessEvent::Error(err) if filter != OutputFilter::Final => {
+            OneshotEventOutput::Stderr(format!("[error] {err}"))
+        }
+        HarnessEvent::ThoughtChunk(chunk) if filter == OutputFilter::Raw && show_thoughts => {
+            OneshotEventOutput::Stderr(format!("[thought] {chunk}"))
+        }
+        HarnessEvent::ToolCall { title, status, .. } if filter == OutputFilter::Raw => {
+            OneshotEventOutput::Stderr(format!("[tool] {title} ({status})"))
+        }
+        HarnessEvent::ToolUpdate { title, status, .. } if filter == OutputFilter::Raw => {
+            let status_str = status.as_deref().unwrap_or("");
+            if matches!(status_str, "completed" | "failed" | "error" | "cancelled") {
+                let title_str = title.as_deref().unwrap_or("tool");
+                OneshotEventOutput::Stderr(format!("[tool] {title_str} ({status_str})"))
+            } else {
+                OneshotEventOutput::None
+            }
+        }
+        HarnessEvent::BlockedBuiltinTool { title } if filter == OutputFilter::Raw => {
+            OneshotEventOutput::Stderr(format!("[blocked built-in tool] {title}"))
+        }
+        HarnessEvent::HarnessToolExecuted {
+            name,
+            summary,
+            is_error,
+        } if filter == OutputFilter::Raw => {
+            if *is_error {
+                OneshotEventOutput::Stderr(format!("[err] [harness:{name}] {summary}"))
+            } else {
+                OneshotEventOutput::Stderr(format!("[harness:{name}] {summary}"))
+            }
+        }
+        HarnessEvent::Status(status) if filter == OutputFilter::Raw => {
+            OneshotEventOutput::Stderr(format!("[status] {status}"))
+        }
+        _ => OneshotEventOutput::None,
+    }
+}
+
 pub async fn run_oneshot(
     mut session: AcpSession,
     mut events: mpsc::UnboundedReceiver<HarnessEvent>,
     prompt: String,
     show_thoughts: bool,
+    output_filter: OutputFilter,
 ) -> anyhow::Result<()> {
     let event_task = tokio::spawn(async move {
-        let mut in_thought = false;
+        let mut final_text = String::new();
         while let Some(ev) = events.recv().await {
-            match ev {
-                HarnessEvent::AgentChunk(chunk) => {
-                    if in_thought {
-                        eprintln!("\x1b[0m");
-                        in_thought = false;
-                    }
-                    print!("{chunk}");
-                    let _ = io::stdout().flush();
-                }
-                HarnessEvent::ThoughtChunk(chunk) if show_thoughts => {
-                    if !in_thought {
-                        eprint!("\x1b[2m[thought] ");
-                        in_thought = true;
-                    }
-                    eprint!("{chunk}");
-                    let _ = io::stderr().flush();
-                }
-                HarnessEvent::ToolCall { title, status, .. } => {
-                    if in_thought {
-                        eprintln!("\x1b[0m");
-                        in_thought = false;
-                    }
-                    eprintln!("[tool] {title} ({status})");
-                }
-                HarnessEvent::ToolUpdate { title, status, .. } => {
-                    let status_str = status.as_deref().unwrap_or("");
-                    if matches!(status_str, "completed" | "failed" | "error" | "cancelled") {
-                        if in_thought {
-                            eprintln!("\x1b[0m");
-                            in_thought = false;
-                        }
-                        let title_str = title.as_deref().unwrap_or("tool");
-                        eprintln!("[tool] {title_str} ({status_str})");
-                    }
-                }
-                HarnessEvent::BlockedBuiltinTool { title, .. } => {
-                    if in_thought {
-                        eprintln!("\x1b[0m");
-                        in_thought = false;
-                    }
-                    eprintln!("[blocked built-in tool] {title}");
-                }
-                HarnessEvent::HarnessToolExecuted {
-                    name,
-                    summary,
-                    is_error,
-                } => {
-                    if in_thought {
-                        eprintln!("\x1b[0m");
-                        in_thought = false;
-                    }
-                    if is_error {
-                        eprintln!("[err] [harness:{name}] {summary}");
-                    } else {
-                        eprintln!("[harness:{name}] {summary}");
-                    }
-                }
-                HarnessEvent::PermissionPrompt(pending) => {
-                    if in_thought {
-                        eprintln!("\x1b[0m");
-                        in_thought = false;
-                    }
-                    let title = pending.title.clone();
-                    respond_permission(pending, PermissionDecision::Reject);
+            if let HarnessEvent::PermissionPrompt(pending) = ev {
+                let title = pending.title.clone();
+                respond_permission(pending, PermissionDecision::Reject);
+                if output_filter == OutputFilter::Raw {
                     eprintln!("[permission rejected in non-interactive mode] {title}");
                 }
-                HarnessEvent::Status(status) => {
-                    if in_thought {
-                        eprintln!("\x1b[0m");
-                        in_thought = false;
-                    }
-                    eprintln!("[status] {status}");
+                continue;
+            }
+            match oneshot_event_output(&ev, output_filter, show_thoughts) {
+                OneshotEventOutput::Stdout(text) => {
+                    print!("{text}");
+                    let _ = io::stdout().flush();
                 }
-                HarnessEvent::Error(err) => {
-                    if in_thought {
-                        eprintln!("\x1b[0m");
-                        in_thought = false;
-                    }
-                    eprintln!("[error] {err}");
+                OneshotEventOutput::Stderr(text) => {
+                    eprintln!("{text}");
+                    let _ = io::stderr().flush();
                 }
-                #[allow(unreachable_patterns)]
-                _ => {}
+                OneshotEventOutput::FinalText(text) => final_text.push_str(&text),
+                OneshotEventOutput::None => {}
             }
         }
-        if in_thought {
-            eprintln!("\x1b[0m");
-        }
+        final_text
     });
 
     let prompt_result = tokio::select! {
@@ -734,10 +742,21 @@ pub async fn run_oneshot(
         }
     };
 
-    println!();
     let _ = session.shutdown().await;
     drop(session);
-    let _ = event_task.await;
+    let final_text = event_task.await.unwrap_or_default();
+
+    if output_filter == OutputFilter::Final {
+        if !final_text.is_empty() {
+            print!("{final_text}");
+            if !final_text.ends_with('\n') {
+                println!();
+            }
+            let _ = io::stdout().flush();
+        }
+    } else {
+        println!();
+    }
 
     if let Some(Err(err)) = prompt_result {
         return Err(err);
@@ -1035,5 +1054,110 @@ for line in sys.stdin:
         };
         let res = try_native_compact(&session, &on, None).await.unwrap();
         assert!(res.unwrap_err().to_string().contains("no such command"));
+    }
+
+    fn sample_events() -> Vec<HarnessEvent> {
+        vec![
+            HarnessEvent::AgentChunk("answer".into()),
+            HarnessEvent::ThoughtChunk("thinking".into()),
+            HarnessEvent::Status("connected".into()),
+            HarnessEvent::ToolCall {
+                id: "1".into(),
+                title: "read".into(),
+                status: "running".into(),
+            },
+            HarnessEvent::ToolUpdate {
+                id: "1".into(),
+                title: Some("read".into()),
+                status: Some("completed".into()),
+                output: None,
+            },
+            HarnessEvent::HarnessToolExecuted {
+                name: "read".into(),
+                summary: "a.txt".into(),
+                is_error: false,
+            },
+            HarnessEvent::BlockedBuiltinTool {
+                title: "Bash".into(),
+            },
+            HarnessEvent::Error("boom".into()),
+        ]
+    }
+
+    #[test]
+    fn output_filter_raw_keeps_status_tools_and_agent_text() {
+        let events = sample_events();
+        assert_eq!(
+            oneshot_event_output(&events[0], OutputFilter::Raw, false),
+            OneshotEventOutput::Stdout("answer".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[2], OutputFilter::Raw, false),
+            OneshotEventOutput::Stderr("[status] connected".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[3], OutputFilter::Raw, false),
+            OneshotEventOutput::Stderr("[tool] read (running)".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[4], OutputFilter::Raw, false),
+            OneshotEventOutput::Stderr("[tool] read (completed)".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[5], OutputFilter::Raw, false),
+            OneshotEventOutput::Stderr("[harness:read] a.txt".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[6], OutputFilter::Raw, false),
+            OneshotEventOutput::Stderr("[blocked built-in tool] Bash".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[7], OutputFilter::Raw, false),
+            OneshotEventOutput::Stderr("[error] boom".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[1], OutputFilter::Raw, true),
+            OneshotEventOutput::Stderr("[thought] thinking".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[1], OutputFilter::Raw, false),
+            OneshotEventOutput::None
+        );
+    }
+
+    #[test]
+    fn output_filter_clean_keeps_agent_text_and_errors_only() {
+        let events = sample_events();
+        assert_eq!(
+            oneshot_event_output(&events[0], OutputFilter::Clean, false),
+            OneshotEventOutput::Stdout("answer".into())
+        );
+        assert_eq!(
+            oneshot_event_output(&events[7], OutputFilter::Clean, false),
+            OneshotEventOutput::Stderr("[error] boom".into())
+        );
+        for event in &events[1..7] {
+            assert_eq!(
+                oneshot_event_output(event, OutputFilter::Clean, true),
+                OneshotEventOutput::None,
+                "clean must suppress {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_filter_final_keeps_only_final_agent_text() {
+        let events = sample_events();
+        assert_eq!(
+            oneshot_event_output(&events[0], OutputFilter::Final, false),
+            OneshotEventOutput::FinalText("answer".into())
+        );
+        for event in &events[1..] {
+            assert_eq!(
+                oneshot_event_output(event, OutputFilter::Final, true),
+                OneshotEventOutput::None,
+                "final must suppress {event:?}"
+            );
+        }
     }
 }

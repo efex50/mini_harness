@@ -40,7 +40,7 @@ use crate::fleet::proto::{
 };
 use crate::fleet::proto::{
     AuthChallenge, AuthResponse, CancelTaskParams, ControlAction, ControlParams, ERR_DENIED,
-    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
+    ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_TARGET_EXISTS, ERR_WORKER_BUSY, EXEC_CHUNK_BYTES,
     EXEC_DEFAULT_MAX_BYTES, EXEC_HARD_MAX_BYTES, ExecCancelParams, ExecStreamParams,
     FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS,
     FILE_UPLOAD_MAX_BYTES, FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams,
@@ -362,6 +362,8 @@ struct ActiveUpload {
     bytes: u64,
     hasher: ring::digest::Context,
     overwrite: bool,
+    /// Unix permission bits to apply when finalizing the upload.
+    mode: u32,
     last_activity: Instant,
 }
 
@@ -3111,6 +3113,19 @@ fn files_write_blocking(
     res
 }
 
+fn file_permission_mode(metadata: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 fn files_write_inner(
     guard: &WorkspaceGuard,
     existing_holder: &mut Option<Box<ActiveUpload>>,
@@ -3171,6 +3186,14 @@ fn files_write_inner(
                 "parent path is not a directory".to_string(),
             ));
         }
+        Err(_) if params.mkdir => {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                (
+                    ERR_INVALID_PARAMS,
+                    format!("failed to create parent directories: {e}"),
+                )
+            })?;
+        }
         Err(_) => {
             return Err((
                 ERR_INVALID_PARAMS,
@@ -3182,7 +3205,7 @@ fn files_write_inner(
     let effective_overwrite = existing_holder
         .as_ref()
         .map_or(params.overwrite, |u| u.overwrite);
-    match std::fs::symlink_metadata(&target) {
+    let existing_mode = match std::fs::symlink_metadata(&target) {
         Ok(m) => {
             if m.file_type().is_symlink() {
                 return Err((ERR_INVALID_PARAMS, "target is a symlink".to_string()));
@@ -3197,14 +3220,18 @@ fn files_write_inner(
                 ));
             }
             if !effective_overwrite {
-                return Err((ERR_INVALID_PARAMS, "target exists".to_string()));
+                return Err((
+                    ERR_TARGET_EXISTS,
+                    "target exists (use --overwrite to replace)".to_string(),
+                ));
             }
+            file_permission_mode(&m)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err((ERR_INVALID_PARAMS, format!("failed to inspect target: {e}")));
         }
-    }
+    };
 
     let mut upload = match existing_holder.take() {
         Some(u) => {
@@ -3249,6 +3276,11 @@ fn files_write_inner(
                 bytes: 0,
                 hasher: ring::digest::Context::new(&ring::digest::SHA256),
                 overwrite: params.overwrite,
+                mode: params
+                    .mode
+                    .map(|mode| mode & 0o7777)
+                    .or(existing_mode)
+                    .unwrap_or(0o600),
                 last_activity: Instant::now(),
             })
         }
@@ -3298,6 +3330,7 @@ fn files_write_inner(
     };
     let total_bytes = upload.bytes;
     let overwrite = upload.overwrite;
+    let mode = upload.mode;
     let temp_path = upload.temp_path.clone();
     let actual_sha = digest_hex(&upload.hasher.finish());
     if expected_sha != &actual_sha {
@@ -3317,7 +3350,10 @@ fn files_write_inner(
     match std::fs::symlink_metadata(&target) {
         Ok(m) => {
             if !overwrite {
-                return Err((ERR_INVALID_PARAMS, "target exists".to_string()));
+                return Err((
+                    ERR_TARGET_EXISTS,
+                    "target exists (use --overwrite to replace)".to_string(),
+                ));
             }
             if m.file_type().is_symlink() {
                 return Err((ERR_INVALID_PARAMS, "target is a symlink".to_string()));
@@ -3331,6 +3367,18 @@ fn files_write_inner(
             return Err((
                 ERR_INVALID_PARAMS,
                 format!("failed to inspect target before rename: {e}"),
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(mode))
+        {
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!("failed to apply file mode: {e}"),
             ));
         }
     }
@@ -5539,7 +5587,12 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(format!("{err:#}").contains("target exists"));
+        let msg = format!("{err:#}");
+        assert!(msg.contains("target exists"), "{msg}");
+        assert!(
+            msg.contains("-32009"),
+            "target-exists must use ERR_TARGET_EXISTS: {msg}"
+        );
 
         // Checksum mismatch deletes temp file and creates no target file.
         let err = peer
@@ -5592,6 +5645,114 @@ mod tests {
         assert!(format!("{err:#}").contains("unexpected offset"));
         assert!(!ws.join("off.txt").exists());
         assert!(!ws.join(".off.txt.mh-upload-up_off").exists());
+
+        task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_write_mkdir_mode_preserve_and_target_exists_code() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        let mut cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+        cfg.allow_remote_upload = true;
+        let (peer, task) = spawn_test_runtime(cfg).await;
+
+        let upload = |path: &'static str,
+                      upload_id: &'static str,
+                      data: &'static [u8],
+                      overwrite: bool,
+                      mkdir: bool,
+                      mode: Option<u32>| {
+            let sha = digest_hex(&ring::digest::digest(&ring::digest::SHA256, data));
+            let peer = peer.clone();
+            async move {
+                let mut params = json!({
+                    "upload_id": upload_id,
+                    "path": path,
+                    "offset": 0,
+                    "b64": b64_encode(data),
+                    "final_chunk": true,
+                    "sha256": sha,
+                    "total_size": data.len() as u64,
+                    "overwrite": overwrite,
+                    "mkdir": mkdir,
+                });
+                if let Some(mode) = mode {
+                    params["mode"] = json!(mode);
+                }
+                peer.request("files/write", params).await
+            }
+        };
+
+        // --mkdir creates missing parent directories inside the workspace.
+        let target = ws.join("nested/deep/new.txt");
+        upload(
+            "nested/deep/new.txt",
+            "up_mkdir",
+            b"nested",
+            false,
+            true,
+            Some(0o640),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"nested");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // Existing target without --overwrite uses the dedicated target-exists code.
+        let err = upload(
+            "nested/deep/new.txt",
+            "up_exists2",
+            b"replacement",
+            false,
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("-32009"), "{msg}");
+        assert!(msg.contains("target exists"), "{msg}");
+
+        // Overwriting without --mode preserves the existing file's permissions.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o604)).unwrap();
+        upload(
+            "nested/deep/new.txt",
+            "up_preserve",
+            b"preserved",
+            true,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"preserved");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o604
+        );
+
+        // An explicit --mode overrides the existing permissions.
+        upload(
+            "nested/deep/new.txt",
+            "up_mode",
+            b"explicit",
+            true,
+            true,
+            Some(0o600),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         task.abort();
     }

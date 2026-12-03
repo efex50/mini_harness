@@ -42,6 +42,8 @@ use crate::tools::read::{ReadArgs, run_read};
 use crate::tools::shell::{ShellArgs, run_shell};
 use crate::tools::subagent::{SubagentArgs, run_subagent};
 
+pub use crate::session::OutputFilter;
+
 pub(crate) const THINKING_EMOJIS: &[&str] = &["🤔 💭", "🧠 ✨", "💡 ⚡", "🔮 💭", "✨ 🧠", "⚡ 💡"];
 
 const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -2831,6 +2833,7 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
                 .unwrap_or_else(|| format!("default ({DEFAULT_COMPACT_TIMEOUT_SECS})"))
         );
         println!("  native_compact:    {}", settings.native_compact);
+        println!("  rtk_condense:      {}", settings.rtk_condense);
         println!(
             "  advisor_model:     {}",
             format_advisor_model_setting(&settings)
@@ -2946,6 +2949,38 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
         return;
     }
 
+    if subcmd.eq_ignore_ascii_case("rtk") {
+        let enabled = match arg.to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" | "1" => true,
+            "off" | "false" | "no" | "0" => false,
+            _ => {
+                println!(
+                    "{}Usage: /settings rtk on|off{}",
+                    out_pal.yellow(),
+                    out_pal.reset()
+                );
+                return;
+            }
+        };
+        let mut settings = load_settings();
+        settings.rtk_condense = enabled;
+        match save_settings(&settings) {
+            Ok(path) => {
+                crate::tools::shell::set_rtk_enabled(enabled);
+                println!(
+                    "{}[settings] rtk_condense set to {enabled} (saved to {}){}",
+                    out_pal.green(),
+                    path.display(),
+                    out_pal.reset()
+                );
+            }
+            Err(err) => {
+                eprintln!("{}✗ [settings] {err:#}{}", err_pal.red(), err_pal.reset());
+            }
+        }
+        return;
+    }
+
     if subcmd.eq_ignore_ascii_case("role")
         || subcmd.eq_ignore_ascii_case("compact")
         || subcmd.eq_ignore_ascii_case("subagent")
@@ -2992,7 +3027,7 @@ fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
     }
 
     println!(
-        "{}Usage: /settings [show | compact native on|off | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
+        "{}Usage: /settings [show | compact native on|off | rtk on|off | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
         out_pal.yellow(),
         out_pal.reset()
     );

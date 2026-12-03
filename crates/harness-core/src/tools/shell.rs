@@ -2,8 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -16,6 +16,123 @@ use super::WorkspaceGuard;
 const MIN_SHELL_OUTPUT_CAP: usize = 1_024;
 const MAX_SHELL_OUTPUT_CAP: usize = 131_072;
 const DEFAULT_TERMINAL_OUTPUT_CAP: usize = 1024 * 1024;
+
+static RTK_ENABLED: OnceLock<AtomicBool> = OnceLock::new();
+
+fn rtk_flag() -> &'static AtomicBool {
+    RTK_ENABLED.get_or_init(|| {
+        let enabled = std::env::var("MINI_HARNESS_RTK")
+            .map(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "off" | "no"
+                )
+            })
+            .unwrap_or(false);
+        AtomicBool::new(enabled)
+    })
+}
+
+/// Whether shell commands should be wrapped with `rtk` for output condensing.
+pub fn rtk_enabled() -> bool {
+    rtk_flag().load(Ordering::Relaxed)
+}
+
+/// Enables or disables rtk wrapping for subsequent shell tool calls.
+pub fn set_rtk_enabled(enabled: bool) {
+    rtk_flag().store(enabled, Ordering::Relaxed);
+}
+
+/// Resolves the rtk executable: `MINI_HARNESS_RTK_BIN` first, then `rtk` on PATH.
+pub fn resolve_rtk_binary() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("MINI_HARNESS_RTK_BIN") {
+        let path = PathBuf::from(raw);
+        return path.is_file().then_some(path);
+    }
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join("rtk"))
+        .find(|candidate| candidate.is_file())
+}
+
+fn shell_quote_path(path: &str) -> String {
+    if !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+    {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+fn command_contains_shell_syntax(command: &str) -> bool {
+    command.chars().any(|c| {
+        matches!(
+            c,
+            '|' | '&'
+                | ';'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '*'
+                | '?'
+                | '$'
+                | '`'
+                | '\\'
+                | '\n'
+                | '\r'
+                | '#'
+                | '!'
+        )
+    })
+}
+
+fn is_shell_builtin_command(command: &str) -> bool {
+    const BUILTINS: &[&str] = &[
+        "cd", "export", "unset", "set", "source", ".", "alias", "unalias", "eval", "exec", "exit",
+        "return", "umask", "read", "wait", "trap", "type", "command", "builtin", "pushd", "popd",
+        "dirs", "history", "jobs", "fg", "bg", "kill", "shift", "test", "[", "[[", "times",
+        "ulimit", "hash", "help", "let", "local", "declare", "typeset", "readonly", "shopt",
+        "enable", "disown", "suspend", "logout", "fc", "select", "printf", "echo", "pwd", "true",
+        "false", ":", "break", "continue", "time",
+    ];
+    let Some(first) = command.split_whitespace().next() else {
+        return true;
+    };
+    first.contains('=') || BUILTINS.iter().any(|builtin| *builtin == first)
+}
+
+/// Wraps a simple shell command with `rtk` so its output can be condensed. Commands that
+/// are already rtk-wrapped, use shell syntax/builtins, or have no rtk binary are returned
+/// unchanged. `rtk bypass <cmd>` strips the prefix and runs `<cmd>` directly.
+pub fn maybe_wrap_with_rtk(command: &str, rtk_bin: Option<&Path>) -> String {
+    let trimmed = command.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("rtk bypass ") {
+        return rest.trim_start().to_string();
+    }
+    if trimmed.is_empty() || trimmed == "rtk" || trimmed.starts_with("rtk ") {
+        return command.to_string();
+    }
+    let Some(bin) = rtk_bin else {
+        return command.to_string();
+    };
+    if command_contains_shell_syntax(command) || is_shell_builtin_command(command) {
+        return command.to_string();
+    }
+    format!("{} {}", shell_quote_path(&bin.to_string_lossy()), command)
+}
+
+fn effective_shell_command(command: &str) -> String {
+    let rtk_bin = rtk_enabled().then(resolve_rtk_binary).flatten();
+    maybe_wrap_with_rtk(command, rtk_bin.as_deref())
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct BwrapCaps {
@@ -57,9 +174,9 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
         .unwrap_or_else(|| super::tool_output_limits().shell_max_bytes)
         .clamp(MIN_SHELL_OUTPUT_CAP, MAX_SHELL_OUTPUT_CAP);
     let started = Instant::now();
+    let command = effective_shell_command(&args.command);
 
-    let (mut cmd, sandbox_desc) =
-        build_shell_command(guard, &cwd, &args.command, args.sandbox).await;
+    let (mut cmd, sandbox_desc) = build_shell_command(guard, &cwd, &command, args.sandbox).await;
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -196,9 +313,9 @@ pub async fn run_shell_streaming(
     let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 3_600_000);
     let chunk_bytes = chunk_bytes.clamp(512, 1024 * 1024);
     let started = Instant::now();
+    let command = effective_shell_command(&args.command);
 
-    let (mut cmd, sandbox_desc) =
-        build_shell_command(guard, &cwd, &args.command, args.sandbox).await;
+    let (mut cmd, sandbox_desc) = build_shell_command(guard, &cwd, &command, args.sandbox).await;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1698,5 +1815,72 @@ mod tests {
                 "missing ro-bind for {dir:?} in {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn rtk_wraps_simple_commands() {
+        let bin = Path::new("/usr/local/bin/rtk");
+        assert_eq!(
+            maybe_wrap_with_rtk("cargo test", Some(bin)),
+            "/usr/local/bin/rtk cargo test"
+        );
+        assert_eq!(
+            maybe_wrap_with_rtk("git status --short", Some(bin)),
+            "/usr/local/bin/rtk git status --short"
+        );
+    }
+
+    #[test]
+    fn rtk_bypass_passthrough_strips_prefix() {
+        let bin = Path::new("/usr/local/bin/rtk");
+        assert_eq!(
+            maybe_wrap_with_rtk("rtk bypass git log --oneline", Some(bin)),
+            "git log --oneline"
+        );
+        assert_eq!(
+            maybe_wrap_with_rtk("rtk bypass   cargo test", Some(bin)),
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn rtk_does_not_double_wrap_or_touch_complex_builtins() {
+        let bin = Path::new("/usr/local/bin/rtk");
+        assert_eq!(
+            maybe_wrap_with_rtk("rtk cargo test", Some(bin)),
+            "rtk cargo test"
+        );
+        for command in [
+            "cargo test | tail -5",
+            "git status && git diff",
+            "echo hello > out.txt",
+            "cd /tmp",
+            "export FOO=bar",
+            "echo $(date)",
+            "ls *.rs",
+        ] {
+            assert_eq!(
+                maybe_wrap_with_rtk(command, Some(bin)),
+                command,
+                "must leave {command:?} unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn rtk_missing_binary_or_empty_command_falls_back() {
+        let bin = Path::new("/usr/local/bin/rtk");
+        assert_eq!(maybe_wrap_with_rtk("cargo test", None), "cargo test");
+        assert_eq!(maybe_wrap_with_rtk("", Some(bin)), "");
+        assert_eq!(maybe_wrap_with_rtk("   ", Some(bin)), "   ");
+    }
+
+    #[test]
+    fn rtk_quotes_binary_paths_with_spaces() {
+        let bin = Path::new("/opt/rtk tools/rtk");
+        assert_eq!(
+            maybe_wrap_with_rtk("cargo test", Some(bin)),
+            "'/opt/rtk tools/rtk' cargo test"
+        );
     }
 }

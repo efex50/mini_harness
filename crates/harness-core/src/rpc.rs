@@ -106,6 +106,17 @@ pub struct RpcClient {
     closed: Arc<AtomicBool>,
 }
 
+/// Formats a JSON-RPC error without duplicating an `RPC error -NNNNN:` prefix that is
+/// already present in the peer's message (workers can forward errors verbatim).
+pub fn format_rpc_error(code: i64, message: &str) -> String {
+    let prefix = format!("RPC error {code}: ");
+    let mut rest = message.trim_start();
+    while let Some(stripped) = rest.strip_prefix(&prefix) {
+        rest = stripped;
+    }
+    format!("{prefix}{rest}")
+}
+
 impl RpcClient {
     /// Spawns background reader and writer tasks for an NDJSON JSON-RPC 2.0 stream.
     pub fn spawn<R, W>(
@@ -241,9 +252,8 @@ impl RpcClient {
         match rx.await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(rpc_err)) => Err(anyhow::anyhow!(
-                "RPC error {}: {}",
-                rpc_err.code,
-                rpc_err.message
+                "{}",
+                format_rpc_error(rpc_err.code, &rpc_err.message)
             )),
             Err(_) => Err(anyhow::anyhow!("RPC connection closed (EOF)")),
         }
@@ -500,5 +510,26 @@ mod tests {
 
         assert!(notif_a.recv().await.is_none());
         assert!(client_a.request("after_limit", Value::Null).await.is_err());
+    }
+
+    #[test]
+    fn rpc_error_prefix_is_not_duplicated() {
+        assert_eq!(
+            format_rpc_error(-32602, "target exists"),
+            "RPC error -32602: target exists"
+        );
+        assert_eq!(
+            format_rpc_error(-32602, "RPC error -32602: target exists"),
+            "RPC error -32602: target exists"
+        );
+        assert_eq!(
+            format_rpc_error(-32602, "RPC error -32602: RPC error -32602: target exists"),
+            "RPC error -32602: target exists"
+        );
+        // A different code stays visible rather than being silently dropped.
+        assert_eq!(
+            format_rpc_error(-32602, "RPC error -32009: target exists"),
+            "RPC error -32602: RPC error -32009: target exists"
+        );
     }
 }

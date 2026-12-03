@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use client::config::{BackendPreset, HarnessConfig, parse_backend_name};
 use client::permission::PermissionMode;
 use client::repl::run_repl;
-use client::session::{SessionSwitcher, run_oneshot};
+use client::session::{OutputFilter, SessionSwitcher, run_oneshot};
 use client::tls::TlsClientOptions;
 use client::tools::WorkspaceGuard;
 
@@ -63,6 +63,15 @@ struct Cli {
     /// One-shot prompt (omit for interactive REPL)
     #[arg(short, long)]
     prompt: Option<String>,
+    /// One-shot output detail: raw | clean | final
+    #[arg(long, value_enum, default_value_t = OutputFilter::Raw)]
+    output_filter: OutputFilter,
+    /// Print only the final assistant text (same as --output-filter final)
+    #[arg(long = "final-only", default_value_t = false)]
+    final_only: bool,
+    /// Suppress status/tool/preview lines (same as --output-filter clean)
+    #[arg(long = "quiet-tools", default_value_t = false)]
+    quiet_tools: bool,
     /// auto-read | plan | ask | auto-all
     #[arg(long, default_value = "auto-read")]
     permission: String,
@@ -76,6 +85,32 @@ struct Cli {
     repl: bool,
     #[arg(long = "no-history", default_value_t = false)]
     no_history: bool,
+    /// Condense shell output through rtk when available
+    #[arg(long = "rtk", default_value_t = false)]
+    rtk: bool,
+    /// Disable rtk shell output condensing
+    #[arg(long = "no-rtk", default_value_t = false)]
+    no_rtk: bool,
+}
+
+fn resolve_output_filter(base: OutputFilter, final_only: bool, quiet_tools: bool) -> OutputFilter {
+    if final_only {
+        OutputFilter::Final
+    } else if quiet_tools {
+        OutputFilter::Clean
+    } else {
+        base
+    }
+}
+
+fn apply_rtk_preference(enable: bool, disable: bool) {
+    if enable {
+        client::tools::shell::set_rtk_enabled(true);
+    } else if disable {
+        client::tools::shell::set_rtk_enabled(false);
+    } else if client::settings::load_settings().rtk_condense {
+        client::tools::shell::set_rtk_enabled(true);
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -122,6 +157,8 @@ fn normalize_server_addr(raw: &str) -> String {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    apply_rtk_preference(cli.rtk, cli.no_rtk);
+    let output_filter = resolve_output_filter(cli.output_filter, cli.final_only, cli.quiet_tools);
     match cli.command {
         Some(Commands::Ui { args }) => return client::nvim_launcher::run_ui(&args),
         Some(Commands::NvimBridge { args }) => {
@@ -209,5 +246,5 @@ async fn main() -> anyhow::Result<()> {
     };
     let session = switcher.connect_initial(&guard).await?;
     drop(switcher);
-    run_oneshot(session, events_rx, prompt, cli.show_thoughts).await
+    run_oneshot(session, events_rx, prompt, cli.show_thoughts, output_filter).await
 }

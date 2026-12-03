@@ -103,6 +103,8 @@ pub const ERR_ACP_CAPACITY: i64 = -32004;
 pub const ERR_WORKER_DISCONNECTED: i64 = -32005;
 pub const ERR_DENIED: i64 = -32006;
 pub const ERR_TIMEOUT: i64 = -32008;
+/// Target file already exists and the caller did not request overwrite.
+pub const ERR_TARGET_EXISTS: i64 = -32009;
 
 #[derive(Debug, Clone)]
 pub struct FleetServerConfig {
@@ -548,6 +550,13 @@ pub struct FileWriteParams {
     pub total_size: Option<u64>,
     #[serde(default)]
     pub overwrite: bool,
+    /// Create missing parent directories inside the workspace.
+    #[serde(default)]
+    pub mkdir: bool,
+    /// Explicit Unix permission bits to apply to the uploaded file. When omitted the
+    /// worker preserves an existing target's mode (or uses 0600 for a new file).
+    #[serde(default)]
+    pub mode: Option<u32>,
 }
 
 /// Validates a file upload ID (`[A-Za-z0-9_-]{1,64}`).

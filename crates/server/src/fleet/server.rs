@@ -26,13 +26,13 @@ use crate::fleet::proto::{
     APPROVAL_MAX_TIMEOUT_SECS, APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_SUMMARY_MAX_CHARS,
     APPROVAL_TITLE_MAX_CHARS, AdvisorPolicy, AuthChallenge, AuthResponse, CancelTaskParams,
     ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED,
-    FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FLEET_PROTO_VERSION, FileWriteParams,
-    FleetServerConfig, PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX, Selector,
-    ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE, Welcome,
-    WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_decode, b64_encode, constant_time_eq,
-    digest_hex, parse_shell_exit_code, random_hex, random_hex_secure, read_line_capped,
-    validate_session_id, validate_upload_id, validate_worker_id,
+    ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TARGET_EXISTS, ERR_TIMEOUT, ERR_WORKER_BUSY,
+    ERR_WORKER_DISCONNECTED, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FLEET_PROTO_VERSION,
+    FileWriteParams, FleetServerConfig, PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX,
+    Selector, ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
+    Welcome, WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_decode, b64_encode,
+    constant_time_eq, digest_hex, parse_shell_exit_code, random_hex, random_hex_secure,
+    read_line_capped, validate_session_id, validate_upload_id, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
@@ -1061,7 +1061,7 @@ impl AdminCore {
                     403
                 } else if msg.contains("RPC error -32602:") {
                     400
-                } else if msg.contains("RPC error -32003:") {
+                } else if msg.contains("RPC error -32003:") || msg.contains("RPC error -32009:") {
                     409
                 } else {
                     502
@@ -3424,7 +3424,14 @@ async fn handle_ctl_files(
                 return (Err(e), 0, false);
             }
             let core = state.admin_core();
-            let to_rpc = |e: (u16, String)| (ctl_file_err_code(e.0), e.1);
+            let to_rpc = |e: (u16, String)| {
+                let code = if e.1.contains("RPC error -32009:") {
+                    ERR_TARGET_EXISTS
+                } else {
+                    ctl_file_err_code(e.0)
+                };
+                (code, e.1)
+            };
             match op.as_str() {
                 "list" => {
                     let r = core
@@ -8600,6 +8607,8 @@ mod tests {
                     sha256: None,
                     total_size: Some(0),
                     overwrite: false,
+                    mkdir: false,
+                    mode: None,
                 },
             )
             .await

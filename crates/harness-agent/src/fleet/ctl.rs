@@ -10,10 +10,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::fleet::health::WorkerHealth;
 use crate::fleet::proto::{
     AdvisorPolicy, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
-    ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TIMEOUT, ERR_WORKER_BUSY, ERR_WORKER_DISCONNECTED,
-    FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_UPLOAD_MAX_BYTES, FLEET_PROTO_VERSION,
-    Selector, Welcome, WorkerView, b64_decode, b64_encode, digest_hex, random_hex,
-    read_line_capped,
+    ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TARGET_EXISTS, ERR_TIMEOUT, ERR_WORKER_BUSY,
+    ERR_WORKER_DISCONNECTED, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_UPLOAD_MAX_BYTES,
+    FLEET_PROTO_VERSION, Selector, Welcome, WorkerView, b64_decode, b64_encode, digest_hex,
+    random_hex, read_line_capped,
 };
 use crate::rpc::{IncomingNotification, RpcClient};
 use crate::tls::TlsClientOptions;
@@ -273,12 +273,38 @@ fn map_rpc_error_to_exit(err: &anyhow::Error) -> i32 {
         Some(ERR_NO_WORKERS) => EXIT_NO_TARGETS,
         Some(ERR_TIMEOUT) => EXIT_TIMEOUT,
         Some(ERR_INVALID_PARAMS | ERR_METHOD_NOT_FOUND) => EXIT_CTL_ERR,
+        Some(ERR_TARGET_EXISTS) => EXIT_FAILED,
         Some(ERR_WORKER_BUSY | ERR_ACP_CAPACITY | ERR_WORKER_DISCONNECTED | ERR_DENIED) => {
             EXIT_FAILED
         }
         Some(_) => EXIT_FAILED,
         None => EXIT_CTL_ERR,
     }
+}
+
+/// Parses an octal mode argument such as `0644` or `644` (also accepts `0o644`).
+pub fn parse_octal_mode(raw: &str) -> std::result::Result<u32, String> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+        .unwrap_or(trimmed);
+    // Accept the conventional leading zero without counting it against the four
+    // octal digits of the maximum mode 07777.
+    let digits = digits
+        .strip_prefix('0')
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(digits);
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        return Err(format!("`{raw}` is not a valid octal mode (example: 0644)"));
+    }
+    let mode = u32::from_str_radix(digits, 8)
+        .map_err(|_| format!("`{raw}` is not a valid octal mode (example: 0644)"))?;
+    if mode > 0o7777 {
+        return Err(format!("`{raw}` exceeds the maximum mode 07777"));
+    }
+    Ok(mode)
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -1954,6 +1980,7 @@ async fn pull_inner(
 
 /// `fleet push <local> <worker>:<remote> [--overwrite]`: chunked upload with the SHA-256
 /// and total size sent on the final chunk.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_fleet_push(
     server: &str,
     token: Option<String>,
@@ -1961,8 +1988,10 @@ pub async fn run_fleet_push(
     local: std::path::PathBuf,
     remote: String,
     overwrite: bool,
+    mkdir: bool,
+    mode: Option<u32>,
 ) -> i32 {
-    match push_inner(server, token, tls, &local, &remote, overwrite).await {
+    match push_inner(server, token, tls, &local, &remote, overwrite, mkdir, mode).await {
         Ok(()) => EXIT_OK,
         Err((code, err)) => {
             eprintln!("error: {err:#}");
@@ -1978,6 +2007,8 @@ async fn push_inner(
     local: &std::path::Path,
     remote: &str,
     overwrite: bool,
+    mkdir: bool,
+    mode: Option<u32>,
 ) -> std::result::Result<(), (i32, anyhow::Error)> {
     let ctl_err = |e: anyhow::Error| (EXIT_CTL_ERR, e);
     let (worker, mut rpath) = parse_worker_path(remote).map_err(ctl_err)?;
@@ -2038,6 +2069,8 @@ async fn push_inner(
             "offset": offset,
             "b64": b64_encode(chunk),
             "overwrite": overwrite,
+            "mkdir": mkdir,
+            "mode": mode,
             "final_chunk": fin,
         });
         if fin && let Some(obj) = params.as_object_mut() {
@@ -2049,6 +2082,12 @@ async fn push_inner(
             .await
             .map_err(|e| {
                 let code = map_rpc_error_to_exit(&e);
+                if extract_rpc_error_code(&e) == Some(ERR_TARGET_EXISTS) {
+                    let e = e.context(format!(
+                        "remote target `{rpath}` already exists (use --overwrite to replace it)"
+                    ));
+                    return (code, e.context("fleet/files_write failed"));
+                }
                 (code, e.context("fleet/files_write failed"))
             })?;
         offset += chunk.len() as u64;
@@ -2073,6 +2112,26 @@ async fn push_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_octal_mode_accepts_common_forms_and_rejects_invalid() {
+        assert_eq!(parse_octal_mode("0644").unwrap(), 0o644);
+        assert_eq!(parse_octal_mode("644").unwrap(), 0o644);
+        assert_eq!(parse_octal_mode("0o600").unwrap(), 0o600);
+        assert_eq!(parse_octal_mode("07777").unwrap(), 0o7777);
+        assert!(parse_octal_mode("").is_err());
+        assert!(parse_octal_mode("0899").is_err());
+        assert!(parse_octal_mode("10000").is_err());
+        assert!(parse_octal_mode("rw-r--r--").is_err());
+    }
+
+    #[test]
+    fn target_exists_has_dedicated_error_code_exit() {
+        assert_eq!(ERR_TARGET_EXISTS, -32009);
+        let err = anyhow::anyhow!("RPC error -32009: target exists");
+        assert_eq!(extract_rpc_error_code(&err), Some(ERR_TARGET_EXISTS));
+        assert_eq!(map_rpc_error_to_exit(&err), EXIT_FAILED);
+    }
 
     #[test]
     fn parse_worker_path_splits_on_first_colon() {
@@ -2103,7 +2162,10 @@ mod tests {
         // Unterminated OSC still cannot inject: payload is dropped.
         assert_eq!(sanitize_terminal("\x1b]0;pwned"), "");
         // Regular text is untouched.
-        assert_eq!(sanitize_terminal("build-01/linux x86_64"), "build-01/linux x86_64");
+        assert_eq!(
+            sanitize_terminal("build-01/linux x86_64"),
+            "build-01/linux x86_64"
+        );
 
         // A hostile worker table cell cannot inject escapes into the terminal.
         let w = WorkerView {

@@ -1,6 +1,7 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -73,6 +74,10 @@ pub enum HarnessEvent {
 /// Error text returned to the agent when plan mode refuses a modifying/executing action.
 pub const PLAN_MODE_DENIAL: &str = "Plan mode: modifications and command execution are disabled. Finish the plan and ask the user to switch modes (/mode auto-read|ask|auto-all) to execute it.";
 
+/// How long an ACP-level approval counts as a one-shot pre-approval for the
+/// matching local tool action (D7).
+const PREAPPROVAL_TTL: Duration = Duration::from_secs(60);
+
 const STRICT_BLOCKED_CLIENT_METHODS: &[&str] = &[
     "fs/read_text_file",
     "fs/write_text_file",
@@ -90,6 +95,9 @@ pub struct CallbackHandler {
     models: Arc<RwLock<SessionModels>>,
     allow_agent_tools: bool,
     always_allowed: Arc<Mutex<HashSet<String>>>,
+    /// One-shot ACP approvals keyed by (tool name, canonical args digest). Consumed by
+    /// `authorize_local_action` so an approved harness MCP call is not prompted twice.
+    preapproved: StdMutex<HashMap<(String, String), Instant>>,
     events: mpsc::UnboundedSender<HarnessEvent>,
     interactive: bool,
     turn_assistant_buf: Arc<Mutex<String>>,
@@ -124,6 +132,7 @@ impl CallbackHandler {
             models,
             allow_agent_tools,
             always_allowed: Arc::new(Mutex::new(HashSet::new())),
+            preapproved: StdMutex::new(HashMap::new()),
             events,
             interactive,
             turn_assistant_buf,
@@ -168,6 +177,31 @@ impl CallbackHandler {
 
     fn emit(&self, event: HarnessEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn remember_preapproval(&self, tool: &str, input: &Value) {
+        let now = Instant::now();
+        let mut map = self
+            .preapproved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, expiry| *expiry > now);
+        map.insert(
+            (tool.to_string(), canonical_args_digest(input)),
+            now + PREAPPROVAL_TTL,
+        );
+    }
+
+    fn consume_preapproval(&self, tool: &str, input: &Value) -> bool {
+        let key = (tool.to_string(), canonical_args_digest(input));
+        let mut map = self
+            .preapproved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match map.remove(&key) {
+            Some(expiry) if expiry > Instant::now() => true,
+            _ => false,
+        }
     }
 
     pub(crate) async fn handle_notification(&self, notif: IncomingNotification) {
@@ -418,9 +452,22 @@ impl CallbackHandler {
         match rx.await {
             Ok(PermissionDecision::AllowAlways(opt_id)) => {
                 self.always_allowed.lock().await.insert(tool_key);
+                if mode == PermissionMode::Ask
+                    && let Some(name) = matched_harness
+                {
+                    self.remember_preapproval(name, raw_input);
+                }
                 Ok(selected_response(&opt_id))
             }
-            Ok(PermissionDecision::SelectOption(opt_id)) => Ok(selected_response(&opt_id)),
+            Ok(PermissionDecision::SelectOption(opt_id)) => {
+                if mode == PermissionMode::Ask
+                    && !opt_id.starts_with("reject")
+                    && let Some(name) = matched_harness
+                {
+                    self.remember_preapproval(name, raw_input);
+                }
+                Ok(selected_response(&opt_id))
+            }
             Ok(PermissionDecision::Reject) | Err(_) => Ok(reject_permission_response(&options)),
         }
     }
@@ -452,6 +499,12 @@ impl CallbackHandler {
             PermissionMode::Plan | PermissionMode::Ask => false,
         };
         if auto_allow {
+            return Ok(());
+        }
+
+        // D7: an ACP `session/request_permission` approval for the same harness tool and
+        // arguments is a one-shot pre-approval; consume it instead of prompting again.
+        if mode == PermissionMode::Ask && self.consume_preapproval(tool_key, input) {
             return Ok(());
         }
 
@@ -1078,6 +1131,52 @@ fn summarize_json(val: &Value) -> String {
     truncate_chars(&raw, 180)
 }
 
+/// Serializes JSON with object keys sorted so equivalent argument objects produce the
+/// same pre-approval key regardless of key order.
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json(&map[key]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Stable FNV-1a digest of the canonical JSON representation. Only used as an in-process
+/// map key; it is not a security boundary.
+fn canonical_args_digest(value: &Value) -> String {
+    let canonical = canonical_json(value);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in canonical.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let collected: String = chars.by_ref().take(max_chars).collect();
@@ -1634,5 +1733,206 @@ mod tests {
         assert_eq!(snapshot.context_used, Some(29549));
         assert_eq!(snapshot.context_size, Some(1_000_000));
         assert!((snapshot.cost_usd.unwrap() - 0.1637462).abs() < 1e-9);
+    }
+
+    fn ask_handler(
+        dir: &std::path::Path,
+    ) -> (Arc<CallbackHandler>, mpsc::UnboundedReceiver<HarnessEvent>) {
+        let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::Ask)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            false,
+            tx,
+            true,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        );
+        (Arc::new(handler), rx)
+    }
+
+    async fn recv_permission(rx: &mut mpsc::UnboundedReceiver<HarnessEvent>) -> PendingPermission {
+        loop {
+            match rx.recv().await {
+                Some(HarnessEvent::PermissionPrompt(pending)) => return pending,
+                Some(_) => continue,
+                None => panic!("event channel closed before a permission prompt"),
+            }
+        }
+    }
+
+    fn assert_no_permission_prompt(rx: &mut mpsc::UnboundedReceiver<HarnessEvent>) {
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, HarnessEvent::PermissionPrompt(_)),
+                "unexpected second permission prompt"
+            );
+        }
+    }
+
+    fn permission_request(title: &str, kind: &str, raw_input: Value) -> Value {
+        json!({
+            "toolCall": {
+                "title": title,
+                "kind": kind,
+                "rawInput": raw_input,
+            },
+            "options": [
+                { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn d7_preapproval_is_consumed_once_for_same_tool_and_args() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.txt"),
+            "hello
+",
+        )
+        .unwrap();
+        let (handler, mut rx) = ask_handler(dir.path());
+        let args = json!({ "path": "a.txt" });
+
+        let gate = Arc::clone(&handler);
+        let request = permission_request("mini-harness/read", "read", args.clone());
+        let approving =
+            tokio::spawn(async move { gate.handle_request_permission(&request).await.unwrap() });
+        let pending = recv_permission(&mut rx).await;
+        pending
+            .reply
+            .send(PermissionDecision::SelectOption("allow_once".into()))
+            .unwrap();
+        let response = approving.await.unwrap();
+        assert_eq!(response["outcome"]["optionId"], "allow_once");
+
+        // The local action consumes the ACP-level approval: no second prompt.
+        let result = handler
+            .handle_harness_tool_call(&json!({ "name": "read", "arguments": args }))
+            .await
+            .unwrap();
+        assert_eq!(result["isError"], false, "{result}");
+        assert_no_permission_prompt(&mut rx);
+
+        // One-shot: a second identical call must prompt again.
+        let second = Arc::clone(&handler);
+        let second_args = json!({ "path": "a.txt" });
+        let running = tokio::spawn(async move {
+            second
+                .handle_harness_tool_call(&json!({ "name": "read", "arguments": second_args }))
+                .await
+                .unwrap()
+        });
+        let pending = recv_permission(&mut rx).await;
+        assert_eq!(pending.title, "mini-harness/read");
+        pending.reply.send(PermissionDecision::Reject).unwrap();
+        let rejected = running.await.unwrap();
+        assert_eq!(rejected["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn d7_preapproval_with_different_args_still_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.txt"),
+            "hello
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.txt"),
+            "bye
+",
+        )
+        .unwrap();
+        let (handler, mut rx) = ask_handler(dir.path());
+
+        {
+            let mut map = handler
+                .preapproved
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.insert(
+                (
+                    "read".to_string(),
+                    canonical_args_digest(&json!({ "path": "a.txt" })),
+                ),
+                Instant::now() + PREAPPROVAL_TTL,
+            );
+        }
+
+        let running = Arc::clone(&handler);
+        let task = tokio::spawn(async move {
+            running
+                .handle_harness_tool_call(&json!({
+                    "name": "read",
+                    "arguments": { "path": "b.txt" }
+                }))
+                .await
+                .unwrap()
+        });
+        let pending = recv_permission(&mut rx).await;
+        assert_eq!(pending.title, "mini-harness/read");
+        pending.reply.send(PermissionDecision::Reject).unwrap();
+        let result = task.await.unwrap();
+        assert_eq!(result["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn d7_expired_preapproval_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.txt"),
+            "hello
+",
+        )
+        .unwrap();
+        let (handler, mut rx) = ask_handler(dir.path());
+
+        {
+            let mut map = handler
+                .preapproved
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.insert(
+                (
+                    "read".to_string(),
+                    canonical_args_digest(&json!({ "path": "a.txt" })),
+                ),
+                Instant::now() - Duration::from_secs(1),
+            );
+        }
+
+        let running = Arc::clone(&handler);
+        let task = tokio::spawn(async move {
+            running
+                .handle_harness_tool_call(&json!({
+                    "name": "read",
+                    "arguments": { "path": "a.txt" }
+                }))
+                .await
+                .unwrap()
+        });
+        let pending = recv_permission(&mut rx).await;
+        assert_eq!(pending.title, "mini-harness/read");
+        pending.reply.send(PermissionDecision::Reject).unwrap();
+        let result = task.await.unwrap();
+        assert_eq!(result["isError"], true);
+    }
+
+    #[test]
+    fn d7_canonical_args_digest_ignores_key_order() {
+        let a = json!({ "path": "a.txt", "offset": 1 });
+        let b = json!({ "offset": 1, "path": "a.txt" });
+        assert_eq!(canonical_args_digest(&a), canonical_args_digest(&b));
+        assert_ne!(
+            canonical_args_digest(&a),
+            canonical_args_digest(&json!({ "path": "b.txt", "offset": 1 }))
+        );
     }
 }

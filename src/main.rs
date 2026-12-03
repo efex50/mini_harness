@@ -30,8 +30,9 @@ use mini_harness::config::HarnessConfig;
 use mini_harness::config::PermissionMode;
 #[cfg(feature = "client")]
 use mini_harness::fleet::ctl::{
-    EXIT_CTL_ERR, OutputFormat, parse_duration_arg, run_fleet_cancel, run_fleet_exec,
-    run_fleet_list, run_fleet_ls, run_fleet_prompt, run_fleet_pull, run_fleet_push, run_fleet_tool,
+    EXIT_CTL_ERR, OutputFormat, parse_duration_arg, parse_octal_mode, run_fleet_cancel,
+    run_fleet_exec, run_fleet_list, run_fleet_ls, run_fleet_prompt, run_fleet_pull, run_fleet_push,
+    run_fleet_tool,
 };
 #[cfg(feature = "client")]
 use mini_harness::fleet::proto::AdvisorPolicy;
@@ -51,7 +52,7 @@ use mini_harness::remote::{ServerConfig, run_server_with_state};
 #[cfg(feature = "client")]
 use mini_harness::repl::run_repl;
 #[cfg(feature = "client")]
-use mini_harness::session::{SessionSwitcher, run_oneshot};
+use mini_harness::session::{OutputFilter, SessionSwitcher, run_oneshot};
 use mini_harness::settings::{
     HarnessSettings, default_settings_path, format_advisor_model_setting,
     format_compact_model_setting, load_settings, parse_model_spec, save_settings,
@@ -285,6 +286,31 @@ struct Cli {
     #[cfg(feature = "client")]
     #[arg(long = "no-history", default_value_t = false)]
     no_history: bool,
+
+    /// One-shot output detail: raw | clean | final
+    #[cfg(feature = "client")]
+    #[arg(long, value_enum, default_value_t = OutputFilter::Raw)]
+    output_filter: OutputFilter,
+
+    /// Print only the final assistant text (same as --output-filter final)
+    #[cfg(feature = "client")]
+    #[arg(long = "final-only", default_value_t = false)]
+    final_only: bool,
+
+    /// Suppress status/tool/preview lines (same as --output-filter clean)
+    #[cfg(feature = "client")]
+    #[arg(long = "quiet-tools", default_value_t = false)]
+    quiet_tools: bool,
+
+    /// Condense shell output through rtk when available
+    #[cfg(feature = "client")]
+    #[arg(long = "rtk", default_value_t = false)]
+    rtk: bool,
+
+    /// Disable rtk shell output condensing
+    #[cfg(feature = "client")]
+    #[arg(long = "no-rtk", default_value_t = false)]
+    no_rtk: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -493,6 +519,26 @@ enum Commands {
         /// Do not save session history to disk
         #[arg(long = "no-history", default_value_t = false)]
         no_history: bool,
+
+        /// One-shot output detail: raw | clean | final
+        #[arg(long, value_enum, default_value_t = OutputFilter::Raw)]
+        output_filter: OutputFilter,
+
+        /// Print only the final assistant text (same as --output-filter final)
+        #[arg(long = "final-only", default_value_t = false)]
+        final_only: bool,
+
+        /// Suppress status/tool/preview lines (same as --output-filter clean)
+        #[arg(long = "quiet-tools", default_value_t = false)]
+        quiet_tools: bool,
+
+        /// Condense shell output through rtk when available
+        #[arg(long = "rtk", default_value_t = false)]
+        rtk: bool,
+
+        /// Disable rtk shell output condensing
+        #[arg(long = "no-rtk", default_value_t = false)]
+        no_rtk: bool,
     },
 
     /// List saved conversation sessions
@@ -796,6 +842,12 @@ enum FleetSubcommand {
         /// Overwrite an existing remote file
         #[arg(long, default_value_t = false)]
         overwrite: bool,
+        /// Create missing remote parent directories
+        #[arg(long, default_value_t = false)]
+        mkdir: bool,
+        /// Permission bits for the uploaded file (octal, e.g. 0644)
+        #[arg(long, value_parser = parse_octal_mode, value_name = "MODE")]
+        mode: Option<u32>,
     },
 }
 
@@ -897,6 +949,13 @@ async fn main() -> anyhow::Result<()> {
 
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "client")]
+    {
+        apply_rtk_preference(cli.rtk, cli.no_rtk);
+    }
+    #[cfg(feature = "client")]
+    let cli_output_filter =
+        resolve_output_filter(cli.output_filter, cli.final_only, cli.quiet_tools);
 
     match cli.command {
         #[cfg(feature = "server")]
@@ -1069,7 +1128,14 @@ async fn real_main() -> anyhow::Result<()> {
             resume,
             continue_last,
             no_history,
+            output_filter,
+            final_only,
+            quiet_tools,
+            rtk,
+            no_rtk,
         }) => {
+            apply_rtk_preference(rtk, no_rtk);
+            let output_filter = resolve_output_filter(output_filter, final_only, quiet_tools);
             let raw_server = server_pos
                 .or(server_flag)
                 .ok_or_else(|| {
@@ -1128,6 +1194,7 @@ async fn real_main() -> anyhow::Result<()> {
                 Some(server),
                 show_thoughts,
                 use_repl,
+                output_filter,
             )
             .await
         }
@@ -1301,6 +1368,7 @@ async fn real_main() -> anyhow::Result<()> {
                     None,
                     cli.show_thoughts,
                     use_repl,
+                    cli_output_filter,
                 )
                 .await
             }
@@ -1440,6 +1508,28 @@ fn should_use_repl(flag: bool) -> bool {
 }
 
 #[cfg(feature = "client")]
+fn resolve_output_filter(base: OutputFilter, final_only: bool, quiet_tools: bool) -> OutputFilter {
+    if final_only {
+        OutputFilter::Final
+    } else if quiet_tools {
+        OutputFilter::Clean
+    } else {
+        base
+    }
+}
+
+#[cfg(feature = "client")]
+fn apply_rtk_preference(enable: bool, disable: bool) {
+    if enable {
+        mini_harness::tools::shell::set_rtk_enabled(true);
+    } else if disable {
+        mini_harness::tools::shell::set_rtk_enabled(false);
+    } else if load_settings().rtk_condense {
+        mini_harness::tools::shell::set_rtk_enabled(true);
+    }
+}
+
+#[cfg(feature = "client")]
 #[allow(clippy::too_many_arguments)]
 async fn run_interactive_or_oneshot(
     initial_session: Option<AcpSession>,
@@ -1451,6 +1541,7 @@ async fn run_interactive_or_oneshot(
     remote_addr: Option<String>,
     show_thoughts: bool,
     use_repl: bool,
+    output_filter: OutputFilter,
 ) -> anyhow::Result<()> {
     if let Some(prompt_text) = prompt {
         let session = match initial_session {
@@ -1458,7 +1549,7 @@ async fn run_interactive_or_oneshot(
             None => switcher.connect_initial(&guard).await?,
         };
         drop(switcher);
-        return run_oneshot(session, events, prompt_text, show_thoughts).await;
+        return run_oneshot(session, events, prompt_text, show_thoughts, output_filter).await;
     }
 
     if use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()) {
@@ -1486,7 +1577,7 @@ async fn run_interactive_or_oneshot(
         None => switcher.connect_initial(&guard).await?,
     };
     drop(switcher);
-    run_oneshot(session, events, stdin_prompt, show_thoughts).await
+    run_oneshot(session, events, stdin_prompt, show_thoughts, output_filter).await
 }
 
 async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
@@ -1810,7 +1901,9 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
             local,
             remote,
             overwrite,
-        } => run_fleet_push(&server, token, tls, local, remote, overwrite).await,
+            mkdir,
+            mode,
+        } => run_fleet_push(&server, token, tls, local, remote, overwrite, mkdir, mode).await,
     }
 }
 
