@@ -910,7 +910,7 @@ local function assert_only_chat_and_prompt()
   eq(vim.api.nvim_win_get_width(cwin), vim.o.columns)
   eq(vim.api.nvim_win_get_width(pwin), vim.o.columns)
   ok(vim.api.nvim_win_get_position(cwin)[1] < vim.api.nvim_win_get_position(pwin)[1])
-  ok(find(vim.wo[pwin].winbar, '❯ Prompt · <C-CR> send'), vim.wo[pwin].winbar)
+  ok(find(vim.wo[pwin].winbar, '❯ Prompt · <C-CR>/<M-CR> send'), vim.wo[pwin].winbar)
   ok(find(vim.wo[cwin].winbar, 'MhWinbar'), vim.wo[cwin].winbar)
   assert_chat_window(cwin)
 end
@@ -1402,6 +1402,181 @@ test('chat: multi-block streaming auto-scrolls inactive chat and never folds ass
   end)
   eq(folds[1], -1, 'assistant first line must not be folded')
   eq(folds[2], -1, 'assistant last line must not be folded')
+  mh.chat.clear(tab)
+end)
+
+test('picker: OpenCode-style grouped headers skipped by navigation, preserved by filter, and returns backend prefix', function()
+  local items = {
+    { header = true, label = 'Antigravity / Gemini (agy)', backend = 'agy' },
+    { id = 'gemini-4-neon', value = 'gemini-4-neon', label = 'gemini-4-neon', description = 'Flagship', backend = 'agy', reasoning_levels = { 'low', 'medium', 'high', 'xhigh' } },
+    { id = 'gemini-4-hydrogen', value = 'gemini-4-hydrogen', label = 'gemini-4-hydrogen', description = 'Fast', backend = 'agy', reasoning_levels = { 'low', 'medium', 'high' } },
+    { header = true, label = 'Claude ACP (claude)', backend = 'claude' },
+    { id = 'opus', value = 'opus', label = 'opus', description = 'Opus', backend = 'claude', reasoning_levels = { 'default', 'low', 'medium', 'high', 'max' } },
+    { header = true, label = 'OpenCode ACP (opencode)', backend = 'opencode' },
+    { id = 'deepseek/deepseek-flash', value = 'deepseek/deepseek-flash', label = 'deepseek/deepseek-flash', description = 'Fast DeepSeek', backend = 'opencode', reasoning_levels = { 'default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max' } },
+    { id = 'opencode/big-pickle', value = 'opencode/big-pickle', label = 'opencode/big-pickle', description = 'Pickle', backend = 'opencode', reasoning_levels = { 'default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max' } },
+  }
+
+  local filtered = picker.filter(items, 'deepseek')
+  eq(#filtered, 2, 'filter should keep matching opencode header + model')
+  eq(filtered[1].header, true)
+  eq(filtered[1].item.backend, 'opencode')
+  eq(filtered[2].item.id, 'deepseek/deepseek-flash')
+
+  local picked_value
+  local p = picker.open({
+    title = 'model',
+    backend = 'agy',
+    current = 'gemini-4-neon',
+    current_reasoning = 'medium',
+    reasoning_levels = { 'low', 'medium', 'high' },
+    items = items,
+    on_select = function(_item, value)
+      picked_value = value
+    end,
+  })
+
+  -- Initial cursor lands on gemini-4-neon (row 2, skipping header row 1) with * marker.
+  eq(p.index, 2)
+  local list_text = buffer_text(p.list_buf)
+  ok(find(list_text, '▾ Antigravity / Gemini (agy)'), list_text)
+  ok(find(list_text, '  ▸ gemini-4-neon *'), list_text)
+  ok(find(list_text, '▾ Claude ACP (claude)'), list_text)
+  ok(find(list_text, '▾ OpenCode ACP (opencode)'), list_text)
+
+  -- k / <Up> at top selectable item must not move onto header row 1.
+  press('k')
+  eq(p.index, 2)
+  press('<Up>')
+  eq(p.index, 2)
+
+  -- j / <Down> skips Claude and OpenCode headers.
+  press('j')
+  eq(p.full[p.index].item.id, 'gemini-4-hydrogen')
+  press('j')
+  eq(p.full[p.index].item.id, 'opus')
+  press('<Down>')
+  eq(p.full[p.index].item.id, 'deepseek/deepseek-flash')
+
+  -- G and gg jump to last and first selectable items, skipping headers.
+  press('G')
+  eq(p.full[p.index].item.id, 'opencode/big-pickle')
+  press('gg')
+  eq(p.full[p.index].item.id, 'gemini-4-neon')
+
+  -- Move back to opencode model, verify per-model reasoning levels and <CR> prefix.
+  press('<Down>')
+  press('<Down>')
+  press('<Down>')
+  eq(p.full[p.index].item.id, 'deepseek/deepseek-flash')
+  ok(find(buffer_text(p.preview_buf), '[medium]'), buffer_text(p.preview_buf))
+  press('<Right>')
+  ok(find(buffer_text(p.preview_buf), '[high]'), buffer_text(p.preview_buf))
+  press('<CR>')
+  eq(picked_value, 'backend:opencode deepseek/deepseek-flash high')
+
+  -- Selecting a model on the same backend omits the backend: prefix.
+  local same_backend_val
+  local p_same = picker.open({
+    title = 'model',
+    backend = 'agy',
+    current = 'gemini-4-neon',
+    current_reasoning = 'medium',
+    items = items,
+    on_select = function(_item, value)
+      same_backend_val = value
+    end,
+  })
+  press('<Down>')
+  press('<CR>')
+  eq(same_backend_val, 'gemini-4-hydrogen medium')
+  ok(p_same.closed)
+  vim.wait(20, function()
+    return false
+  end)
+end)
+
+test('prompt: <M-CR>/<C-s> send and <C-p>/<C-n> respect pumvisible() while keeping history working', function()
+  local _, tab, _, pwin = layout()
+  local buf = prompt.get(tab)
+  vim.api.nvim_set_current_win(pwin)
+  vim.api.nvim_win_set_buf(pwin, buf)
+
+  local sent = {}
+  local old_submit = prompt.submit
+  prompt.setup({
+    on_submit = function(_tab, text)
+      sent[#sent + 1] = text
+    end,
+  })
+  prompt.apply_history({ snapshot = { 'first hist', 'second hist' } }, tab)
+
+  -- <M-CR> and <C-s> submit in Insert mode.
+  prompt.set_text(buf, 'via meta cr')
+  press('i<M-CR><Esc>')
+  prompt.set_text(buf, 'via ctrl s')
+  press('i<C-s><Esc>')
+  eq(sent, { 'via meta cr', 'via ctrl s' })
+
+  -- <C-p> / <C-n> step through history when popup menu is closed.
+  prompt.set_text(buf, 'my draft')
+  press('i<C-p><Esc>')
+  eq(prompt.text(buf), 'second hist')
+  press('i<C-p><Esc>')
+  eq(prompt.text(buf), 'first hist')
+  press('i<C-n><Esc>')
+  eq(prompt.text(buf), 'second hist')
+  press('i<C-n><Esc>')
+  eq(prompt.text(buf), 'my draft')
+
+  -- Verify <C-p> / <C-n> mappings are expr with pumvisible guard and do not hijack completion popup.
+  prompt.apply_catalog({ commands = { 'model', 'mode' } })
+  prompt.set_text(buf, '')
+  press('i/mo<C-x><C-u><C-n><C-y><Esc>')
+  eq(prompt.text(buf), '/model')
+  prompt.clear(buf)
+  local _ = old_submit
+end)
+
+test('chat: WinResized keeps bottom-pinned chat scrolled and a/o/O append cleanly', function()
+  local mh, tab, cwin, pwin = layout()
+  local cbuf = mh.chat.get(tab)
+  local pbuf = mh.prompt.get(tab)
+  mh.chat.clear(tab)
+  prompt.clear(pbuf)
+
+  mh.chat.begin_block('r1', { kind = 'assistant' }, tab)
+  local lines = {}
+  for i = 1, 50 do
+    lines[i] = 'resize line ' .. i
+  end
+  mh.chat.append('r1', table.concat(lines, '\n'), tab)
+  local last = vim.api.nvim_buf_line_count(cbuf)
+  eq(vim.api.nvim_win_get_cursor(cwin)[1], last)
+
+  -- Grow the prompt and check that WinResized keeps the bottom line visible.
+  vim.api.nvim_set_current_win(pwin)
+  local grown = {}
+  for i = 1, 10 do
+    grown[i] = 'prompt ' .. i
+  end
+  vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, grown)
+  prompt.resize(pbuf)
+  vim.cmd('doautocmd WinResized')
+  local win_info = vim.fn.getwininfo(cwin)[1]
+  ok(win_info.botline >= last, 'WinResized left chat bottom off-screen: botline=' .. win_info.botline .. ', last=' .. last)
+
+  -- a appends at true EOL, o opens a new line at end when non-empty.
+  prompt.set_text(pbuf, 'hello')
+  vim.api.nvim_set_current_win(cwin)
+  press('a world<Esc>')
+  eq(prompt.text(pbuf), 'hello world')
+  vim.api.nvim_set_current_win(cwin)
+  press('onext line<Esc>')
+  eq(prompt.text(pbuf), 'hello world\nnext line')
+
+  prompt.clear(pbuf)
+  prompt.resize(pbuf)
   mh.chat.clear(tab)
 end)
 

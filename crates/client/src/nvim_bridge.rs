@@ -496,9 +496,23 @@ impl TabState {
         .filter_map(crate::backends::provider_for)
         .map(|p| CatalogItem::new(p.id(), p.display_name()))
         .collect();
+        let models = if self.info.models.is_empty() {
+            crate::backends::provider_for(
+                parse_backend_name(&self.info.backend).unwrap_or(BackendPreset::Agy),
+            )
+            .map(|p| {
+                p.default_models()
+                    .iter()
+                    .map(|m| CatalogItem::new(m.id, m.description))
+                    .collect()
+            })
+            .unwrap_or_default()
+        } else {
+            owned(&self.info.models)
+        };
         Catalog {
             backends,
-            models: owned(&self.info.models),
+            models,
             reasoning: owned(&self.info.reasoning_levels),
             modes: items(&["auto-read", "plan", "ask", "auto-all"]),
             ..Catalog::default()
@@ -1867,6 +1881,31 @@ fn parse_model_slash_args(args: &str) -> Result<(String, Option<String>), &'stat
     Ok((model, reasoning))
 }
 
+fn parse_model_slash_args_with_backend(
+    args: &str,
+) -> Result<(Option<String>, String, Option<String>), &'static str> {
+    let trimmed = args.trim();
+    if let Some(rest) = trimmed.strip_prefix("backend:") {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let backend = parts.next().unwrap_or_default().trim();
+        let tail = parts.next().unwrap_or_default().trim();
+        if backend.is_empty() || tail.is_empty() {
+            return Err("usage: /model [backend:<id>] <model_id> [reasoning]");
+        }
+        let (model, reasoning) = parse_model_slash_args(tail)?;
+        if model.is_empty() {
+            return Err("usage: /model [backend:<id>] <model_id> [reasoning]");
+        }
+        Ok((Some(backend.to_string()), model, reasoning))
+    } else {
+        let (model, reasoning) = parse_model_slash_args(trimmed)?;
+        if model.is_empty() {
+            return Err("usage: /model <model_id> [reasoning]");
+        }
+        Ok((None, model, reasoning))
+    }
+}
+
 async fn session_info(session: &AcpSession) -> SessionInfo {
     let models = session.models();
     let models = models.read().await;
@@ -2184,8 +2223,13 @@ impl UiActor {
                 command,
                 items,
             } => {
-                let mut model_meta: Option<(String, Option<String>, Option<String>, Vec<String>)> =
-                    None;
+                let mut model_meta: Option<(
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Vec<String>,
+                    Vec<String>,
+                )> = None;
                 if let Some(tab) = self.state.tabs.get_mut(id) {
                     tab.pick = Some(pick_id);
                     if command == "model" {
@@ -2204,13 +2248,95 @@ impl UiActor {
                             tab.info.model.clone(),
                             tab.info.reasoning.clone(),
                             reasoning_levels,
+                            tab.info.models.clone(),
                         ));
                     }
                 }
-                let items: Vec<Value> = items
-                    .iter()
-                    .map(|i| json!({"id": i.id, "value": i.id, "label": i.id, "description": i.description}))
-                    .collect();
+                let picker_items: Vec<Value> = if let Some((
+                    ref tab_backend,
+                    _,
+                    _,
+                    ref tab_reasoning,
+                    ref tab_models,
+                )) = model_meta
+                {
+                    let mut grouped = Vec::new();
+                    for preset in [
+                        BackendPreset::Agy,
+                        BackendPreset::Claude,
+                        BackendPreset::OpenCode,
+                    ] {
+                        let Some(p) = crate::backends::provider_for(preset) else {
+                            continue;
+                        };
+                        grouped.push(json!({
+                            "header": true,
+                            "label": p.display_name(),
+                            "backend": p.id(),
+                        }));
+                        if p.id() == tab_backend && !tab_models.is_empty() {
+                            for model_id in tab_models {
+                                let desc = items
+                                    .iter()
+                                    .find(|i| i.id == *model_id && !i.description.is_empty())
+                                    .map(|i| i.description.as_str())
+                                    .or_else(|| {
+                                        p.default_models()
+                                            .iter()
+                                            .find(|m| m.id == model_id)
+                                            .map(|m| m.description)
+                                    })
+                                    .unwrap_or("");
+                                grouped.push(json!({
+                                    "id": model_id,
+                                    "value": model_id,
+                                    "label": model_id,
+                                    "description": desc,
+                                    "backend": p.id(),
+                                    "reasoning_levels": tab_reasoning,
+                                }));
+                            }
+                        } else {
+                            let default_levels = p.default_reasoning_levels();
+                            if p.id() == "opencode"
+                                && !p
+                                    .default_models()
+                                    .iter()
+                                    .any(|m| m.id == "deepseek/deepseek-flash")
+                            {
+                                grouped.push(json!({
+                                    "id": "deepseek/deepseek-flash",
+                                    "value": "deepseek/deepseek-flash",
+                                    "label": "deepseek/deepseek-flash",
+                                    "description": "Fast DeepSeek Flash model",
+                                    "backend": p.id(),
+                                    "reasoning_levels": default_levels,
+                                }));
+                            }
+                            for m in p.default_models() {
+                                let levels = if m.reasoning_levels.is_empty() {
+                                    default_levels
+                                } else {
+                                    m.reasoning_levels
+                                };
+                                grouped.push(json!({
+                                    "id": m.id,
+                                    "value": m.id,
+                                    "label": m.id,
+                                    "description": m.description,
+                                    "backend": p.id(),
+                                    "reasoning_levels": levels,
+                                }));
+                            }
+                        }
+                    }
+                    grouped
+                } else {
+                    items
+                        .iter()
+                        .map(|i| json!({"id": i.id, "value": i.id, "label": i.id, "description": i.description}))
+                        .collect()
+                };
                 let mut payload = json!({
                     "tab": id,
                     "intent": "open_picker",
@@ -2219,9 +2345,9 @@ impl UiActor {
                     "kind": command,
                     "command": command,
                     "title": command,
-                    "items": items,
+                    "items": picker_items,
                 });
-                if let Some((backend, current, current_reasoning, reasoning_levels)) = model_meta
+                if let Some((backend, current, current_reasoning, reasoning_levels, _)) = model_meta
                     && let Some(obj) = payload.as_object_mut()
                 {
                     obj.insert("backend".into(), json!(backend));
@@ -2252,6 +2378,83 @@ impl UiActor {
         }
     }
 
+    fn switch_tab_backend(
+        &mut self,
+        id: &str,
+        preset: BackendPreset,
+        model: Option<String>,
+        reasoning: Option<String>,
+        notice: String,
+    ) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let Some(spec) = tab.spec.as_mut() else {
+            self.tab_notice(
+                id,
+                NoticeLevel::Warn,
+                "no agent session; restart `ui` without --no-connect",
+            );
+            return;
+        };
+        if preset == BackendPreset::Custom
+            && spec
+                .config
+                .custom_cmd
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+        {
+            self.tab_notice(
+                id,
+                NoticeLevel::Error,
+                "cannot switch to `custom` backend without --cmd",
+            );
+            return;
+        }
+        spec.config.backend = preset;
+        if preset != BackendPreset::Custom {
+            spec.config.custom_cmd = None;
+        }
+        spec.config.model = model.clone();
+        spec.config.reasoning = reasoning.clone();
+        spec.remote_backend_override = Some(preset);
+
+        tracing::info!(
+            target: "mh::bridge",
+            tab = %id,
+            backend = %preset,
+            model = model.as_deref().unwrap_or("default"),
+            reasoning = reasoning.as_deref().unwrap_or("default"),
+            "switching backend"
+        );
+
+        drop(tab.lock.take());
+        tab.connecting = false;
+        tab.done_tx = None;
+        match tab.session.take() {
+            Some(session) => {
+                let busy = tab.status.busy;
+                let tasks = std::mem::take(&mut tab.tasks);
+                self.tasks
+                    .push(tokio::spawn(close_session(session, tasks, busy)));
+            }
+            None => {
+                for task in tab.tasks.drain(..) {
+                    task.abort();
+                }
+            }
+        }
+        tab.info = SessionInfo {
+            backend: preset.to_string(),
+            model,
+            reasoning,
+            ..SessionInfo::default()
+        };
+        self.sync_tab(id);
+        self.tab_notice(id, NoticeLevel::Info, notice);
+        self.connect_tab(id);
+    }
+
     fn run_slash(&mut self, id: &str, name: &str, args: &str) {
         let allow_auto_all = self.cfg.allow_auto_all;
         let Some(tab) = self.state.tabs.get_mut(id) else {
@@ -2275,72 +2478,13 @@ impl UiActor {
                         return;
                     }
                 };
-                let Some(spec) = tab.spec.as_mut() else {
-                    self.tab_notice(
-                        id,
-                        NoticeLevel::Warn,
-                        "no agent session; restart `ui` without --no-connect",
-                    );
-                    return;
-                };
-                if preset == BackendPreset::Custom
-                    && spec
-                        .config
-                        .custom_cmd
-                        .as_deref()
-                        .is_none_or(|c| c.trim().is_empty())
-                {
-                    self.tab_notice(
-                        id,
-                        NoticeLevel::Error,
-                        "cannot switch to `custom` backend without --cmd",
-                    );
-                    return;
-                }
-                spec.config.backend = preset;
-                if preset != BackendPreset::Custom {
-                    spec.config.custom_cmd = None;
-                }
-                spec.config.model = model.clone();
-                spec.config.reasoning = None;
-                spec.remote_backend_override = Some(preset);
-
-                tracing::info!(
-                    target: "mh::bridge",
-                    tab = %id,
-                    backend = %preset,
-                    model = model.as_deref().unwrap_or("default"),
-                    "switching backend"
-                );
-
-                drop(tab.lock.take());
-                tab.connecting = false;
-                tab.done_tx = None;
-                match tab.session.take() {
-                    Some(session) => {
-                        let busy = tab.status.busy;
-                        let tasks = std::mem::take(&mut tab.tasks);
-                        self.tasks
-                            .push(tokio::spawn(close_session(session, tasks, busy)));
-                    }
-                    None => {
-                        for task in tab.tasks.drain(..) {
-                            task.abort();
-                        }
-                    }
-                }
-                tab.info = SessionInfo {
-                    backend: preset.to_string(),
-                    model,
-                    ..SessionInfo::default()
-                };
-                self.sync_tab(id);
-                self.tab_notice(
+                self.switch_tab_backend(
                     id,
-                    NoticeLevel::Info,
+                    preset,
+                    model,
+                    None,
                     format!("switching backend to {preset}..."),
                 );
-                self.connect_tab(id);
             }
             "mode" => match PermissionMode::parse(args) {
                 Some(PermissionMode::AutoAll) if !allow_auto_all => self.tab_notice(
@@ -2360,13 +2504,37 @@ impl UiActor {
                 ),
             },
             "model" => {
-                let (model, reasoning) = match parse_model_slash_args(args) {
-                    Ok(parsed) => parsed,
-                    Err(msg) => {
-                        self.tab_notice(id, NoticeLevel::Error, msg);
+                let (target_backend, model, reasoning) =
+                    match parse_model_slash_args_with_backend(args) {
+                        Ok(parsed) => parsed,
+                        Err(msg) => {
+                            self.tab_notice(id, NoticeLevel::Error, msg);
+                            return;
+                        }
+                    };
+                if let Some(ref backend_name) = target_backend {
+                    let Ok(preset) = parse_backend_name(backend_name) else {
+                        self.tab_notice(
+                            id,
+                            NoticeLevel::Error,
+                            format!("unknown backend: {backend_name}"),
+                        );
+                        return;
+                    };
+                    let current_preset = parse_backend_name(&tab.info.backend).ok();
+                    let same_backend = current_preset == Some(preset)
+                        || tab.info.backend.eq_ignore_ascii_case(backend_name);
+                    if !same_backend {
+                        self.switch_tab_backend(
+                            id,
+                            preset,
+                            Some(model.clone()),
+                            reasoning,
+                            format!("switching to {preset} ({model})..."),
+                        );
                         return;
                     }
-                };
+                }
                 match tab.session.clone() {
                     Some(session) if tab.info.models.contains(&model) => {
                         let inbound = self.inbound.clone();
@@ -5561,6 +5729,117 @@ mod tests {
         assert_eq!(
             fallback_intent["params"]["reasoning_levels"],
             json!(["default", "low", "medium", "high"])
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_model_picker_includes_all_backends_and_switches_backend_on_pick() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let spec = SessionSpec {
+            config: HarnessConfig {
+                cwd: dir.path().to_path_buf(),
+                ..HarnessConfig::default()
+            },
+            guard,
+            remote_addr: None,
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: None,
+        };
+        let (inbound, _rx) = mpsc::channel(8);
+        let mut actor = UiActor::new(
+            BridgeConfig {
+                session: Some(spec),
+                ..BridgeConfig::default()
+            },
+            inbound,
+        )
+        .unwrap();
+        actor.state.initialized = true;
+        {
+            let tab = actor.state.tabs.get_mut(DEFAULT_TAB).expect("default tab");
+            tab.info = SessionInfo {
+                backend: "agy".into(),
+                model: Some("gemini-4-neon".into()),
+                reasoning: Some("high".into()),
+                models: vec!["gemini-4-neon".into(), "gemini-4-hydrogen".into()],
+                reasoning_levels: vec!["low".into(), "medium".into(), "high".into()],
+                ..SessionInfo::default()
+            };
+        }
+        actor.sync_tab(DEFAULT_TAB);
+        actor.outbox.clear();
+
+        actor.feed(
+            DEFAULT_TAB,
+            CoreInput::Cmd(ReplCommand::Submit("/model".into())),
+        );
+        let intent = actor
+            .outbox
+            .iter()
+            .find(|m| m["method"] == "ui/intent")
+            .expect("ui/intent for /model");
+        let items = intent["params"]["items"]
+            .as_array()
+            .expect("grouped items array");
+        let headers: Vec<&str> = items
+            .iter()
+            .filter(|i| i["header"].as_bool() == Some(true))
+            .filter_map(|i| i["backend"].as_str())
+            .collect();
+        assert_eq!(headers, vec!["agy", "claude", "opencode"]);
+        assert!(
+            items.iter().any(|i| {
+                i["id"].as_str() == Some("deepseek/deepseek-flash")
+                    && i["backend"].as_str() == Some("opencode")
+            }),
+            "opencode section should include deepseek/deepseek-flash: {items:?}"
+        );
+
+        actor.outbox.clear();
+        actor.run_slash(
+            DEFAULT_TAB,
+            "model",
+            "backend:opencode deepseek/deepseek-flash medium",
+        );
+        let tab = &actor.state.tabs[DEFAULT_TAB];
+        assert_eq!(
+            tab.spec.as_ref().unwrap().config.backend,
+            BackendPreset::OpenCode
+        );
+        assert_eq!(
+            tab.spec.as_ref().unwrap().config.model.as_deref(),
+            Some("deepseek/deepseek-flash")
+        );
+        assert_eq!(
+            tab.spec.as_ref().unwrap().config.reasoning.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(tab.info.backend, "opencode");
+        assert_eq!(tab.info.model.as_deref(), Some("deepseek/deepseek-flash"));
+        assert_eq!(tab.info.reasoning.as_deref(), Some("medium"));
+        assert!(tab.session.is_none());
+        assert!(tab.lock.is_none());
+        assert!(tab.connecting, "cross-backend /model pick must reconnect");
+
+        // Same-backend prefix strips backend:<id> and takes the same-backend path.
+        actor.outbox.clear();
+        actor.run_slash(
+            DEFAULT_TAB,
+            "model",
+            "backend:opencode opencode/big-pickle high",
+        );
+        let notice = actor
+            .outbox
+            .iter()
+            .find(|m| m["method"] == "notify")
+            .expect("same-backend path notice when session is not ready yet");
+        assert!(
+            notice["params"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("session is not connected yet")),
+            "unexpected notice: {notice}"
         );
     }
 }

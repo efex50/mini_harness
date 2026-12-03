@@ -218,23 +218,58 @@ local function merge_tab_status(k, patch)
   return next_info, (was_active and not now_active)
 end
 
-local function redraw_ui()
-  pcall(vim.cmd, 'redrawstatus')
-  pcall(vim.cmd, 'redrawtabline')
-end
+local redraw_dirty = false
+local redraw_timer = nil
 
-local redraw_pending = false
-local function schedule_redraw()
-  if redraw_pending then
+local function safe_redraw()
+  local ok_mode, mode = pcall(vim.api.nvim_get_mode)
+  if ok_mode and type(mode) == 'table' and mode.blocking then
     return
   end
-  redraw_pending = true
-  vim.schedule(function()
-    redraw_pending = false
-    pcall(vim.cmd, 'redrawstatus')
-    pcall(vim.cmd, 'redrawtabline')
-    pcall(vim.cmd, 'redraw')
-  end)
+  if type(vim.api.nvim__redraw) == 'function' then
+    pcall(vim.api.nvim__redraw, { statusline = true, tabline = true, winbar = true })
+  else
+    pcall(vim.cmd, 'redrawstatus! | redrawtabline')
+  end
+end
+
+local function redraw_ui()
+  safe_redraw()
+end
+
+local function stop_redraw_timer()
+  redraw_dirty = false
+  if redraw_timer then
+    local timer = redraw_timer
+    redraw_timer = nil
+    pcall(timer.stop, timer)
+    pcall(timer.close, timer)
+  end
+end
+
+local function schedule_redraw()
+  redraw_dirty = true
+  if redraw_timer then
+    return
+  end
+  local timer = uv.new_timer()
+  if not timer then
+    redraw_dirty = false
+    vim.schedule(safe_redraw)
+    return
+  end
+  redraw_timer = timer
+  timer:start(16, 0, vim.schedule_wrap(function()
+    if redraw_timer == timer then
+      redraw_timer = nil
+    end
+    pcall(timer.stop, timer)
+    pcall(timer.close, timer)
+    if redraw_dirty then
+      redraw_dirty = false
+      safe_redraw()
+    end
+  end))
 end
 
 local function update_all_activities()
@@ -258,6 +293,7 @@ local function stop_spinner()
     pcall(spinner.timer.close, spinner.timer)
     spinner.timer = nil
   end
+  stop_redraw_timer()
 end
 
 local function tick_spinner()
@@ -412,13 +448,33 @@ local function focus_prompt_window()
 end
 
 -- Writing keys pressed in the chat: jump to the prompt, reopening it if closed.
-local function write_in_prompt(tab)
-  if vim.fn.bufwinid(prompt.get(tab)) == -1 then
+local function write_in_prompt(tab, kind)
+  local pbuf = prompt.get(tab)
+  if vim.fn.bufwinid(pbuf) == -1 then
     layouts[tab] = nil
     ensure_layout(tab)
   end
   focus_prompt_window()
-  vim.cmd('startinsert')
+  if kind == 'o' or kind == 'O' then
+    local lines = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
+    local non_empty = #lines > 1 or (#lines == 1 and lines[1] ~= '')
+    if non_empty then
+      if kind == 'o' then
+        local last = #lines
+        vim.api.nvim_buf_set_lines(pbuf, last, last, false, { '' })
+        pcall(vim.api.nvim_win_set_cursor, 0, { last + 1, 0 })
+      else
+        vim.api.nvim_buf_set_lines(pbuf, 0, 0, false, { '' })
+        pcall(vim.api.nvim_win_set_cursor, 0, { 1, 0 })
+      end
+      prompt.resize(pbuf)
+    end
+  end
+  if kind == 'a' or kind == 'A' or kind == 'o' or kind == 'O' then
+    vim.cmd('startinsert!')
+  else
+    vim.cmd('startinsert')
+  end
 end
 
 -- Inbound bridge events -----------------------------------------------------
@@ -1129,7 +1185,7 @@ local HELP_LINES = {
   '  <Space>M  :MhMode        switch permission mode (/mode)',
   '  <Space>B  :MhBackend     switch backend (/backend)',
   '  <Space>n  :MhNewTab      new tab',
-  '  <C-CR> / <CR>            send prompt (Insert: <C-CR>, Normal: <CR>)',
+  '  <C-CR> / <M-CR> / <CR>   send prompt (Insert: <C-CR>/<M-CR>/<C-s>, Normal: <CR>)',
   '            :MhQuit / :qa  quit mini-harness UI (/exit, /quit, :MhExit)',
   '',
   '  <Space>1  :MhWorkers     workers panel (again to close)',
@@ -1146,7 +1202,7 @@ local HELP_LINES = {
   '  <Space>r     refresh view and logs',
   '  gt / gT      next / previous tab',
   '',
-  '  prompt: <C-CR> send (Insert) / <CR> (Normal), <Tab> complete, <C-p>/<C-n> history',
+  '  prompt: <C-CR>/<M-CR>/<C-s> send (Insert) / <CR> (Normal), <Tab> complete, <C-p>/<C-n> history',
   '  diff:   a allow once, s session, e edited, r deny, q close',
   '  chat:   i/a/o write in prompt, <CR> fold tool block, gf open file',
   '  log:    1..5 level, T target, F follow, <CR> detail, C clear, E export',

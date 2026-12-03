@@ -7,7 +7,7 @@ local M = {}
 local states = {}
 local config = { submit_on_enter = false, on_submit = nil }
 local catalog = { commands = {}, args = {} }
-local WINBAR = '❯ Prompt · <C-CR> send · <CR> newline · <Tab> complete'
+local WINBAR = '❯ Prompt · <C-CR>/<M-CR> send · <CR> newline · <Tab> complete'
 
 --- Give a prompt window its own winbar. The window-local value wins over the
 --- global chat winbar, so later redraws cannot overwrite it; `[0]` keeps it
@@ -107,6 +107,8 @@ local function get_state(tab, create)
   end
 
   vim.keymap.set('i', '<C-CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
+  vim.keymap.set('i', '<M-CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
+  vim.keymap.set('i', '<C-s>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
   vim.keymap.set('n', '<CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
   vim.keymap.set('i', '<CR>', function()
     if config.submit_on_enter then
@@ -117,12 +119,16 @@ local function get_state(tab, create)
   end, { buffer = buf, silent = true, desc = 'newline' })
   vim.keymap.set('i', '<S-CR>', insert_newline, { buffer = buf, silent = true, desc = 'newline' })
   vim.keymap.set('i', '<C-j>', insert_newline, { buffer = buf, silent = true, desc = 'newline' })
-  vim.keymap.set({ 'i', 'n' }, '<C-p>', function()
-    M.history_step(-1, buf)
-  end, { buffer = buf, silent = true, desc = 'previous prompt' })
-  vim.keymap.set({ 'i', 'n' }, '<C-n>', function()
-    M.history_step(1, buf)
-  end, { buffer = buf, silent = true, desc = 'next prompt' })
+  local function map_history(lhs, delta, desc)
+    vim.keymap.set({ 'i', 'n' }, lhs, function()
+      if vim.fn.pumvisible() == 1 then
+        return lhs
+      end
+      return ('<Cmd>lua _G.MhPromptHistory(%d, %d)<CR>'):format(delta, buf)
+    end, { buffer = buf, expr = true, replace_keycodes = true, silent = true, desc = desc })
+  end
+  map_history('<C-p>', -1, 'previous prompt')
+  map_history('<C-n>', 1, 'next prompt')
   vim.keymap.set('i', '<Tab>', function()
     M.tab_complete(buf)
   end, { buffer = buf, silent = true, desc = 'complete slash command' })
@@ -413,6 +419,12 @@ function M.completefunc(findstart, base)
     local _, start = M.complete_words(line, col)
     return start
   end
+  base = base or ''
+  if base ~= '' and vim.api.nvim_get_mode().mode:sub(1, 1) == 'i'
+      and (col < #base or line:sub(col - #base + 1, col) ~= base) then
+    line = line:sub(1, col) .. base .. line:sub(col + 1)
+    col = col + #base
+  end
   local matches = M.complete_words(line, col)
   return matches
 end
@@ -453,5 +465,6 @@ function M.close(tab)
 end
 
 _G.MhComplete = M.completefunc
+_G.MhPromptHistory = M.history_step
 
 return M

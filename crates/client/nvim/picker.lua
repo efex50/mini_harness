@@ -60,40 +60,142 @@ end
 
 local function normalize(item)
   if type(item) == 'string' then
-    return { label = item, detail = '', item = item }
+    return { label = item, detail = '', item = item, header = false }
   end
   local label = item.label or item.name or item.value or tostring(item)
   local detail = item.detail or item.description or item.menu or ''
-  return { label = tostring(label), detail = tostring(detail), item = item }
+  return {
+    label = tostring(label),
+    detail = tostring(detail),
+    item = item,
+    header = item.header == true,
+  }
+end
+
+local function is_selectable(entry)
+  return entry ~= nil and not entry.header
+end
+
+local function find_selectable(full, start_idx, step)
+  local n = #full
+  if n == 0 then
+    return nil
+  end
+  local i = clamp(start_idx, 1, n)
+  while i >= 1 and i <= n do
+    if is_selectable(full[i]) then
+      return i
+    end
+    i = i + step
+  end
+  return nil
+end
+
+local function has_header_entries(entries)
+  for _, entry in ipairs(entries) do
+    if entry.header then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_current_entry(entry, opts)
+  if not entry or entry.header or type(entry.item) ~= 'table' or not opts then
+    return false
+  end
+  local item = entry.item
+  if item.active == true or item.current == true then
+    return true
+  end
+  if type(opts.current) == 'string' and opts.current ~= '' then
+    if item.id ~= opts.current and item.value ~= opts.current then
+      return false
+    end
+    if type(item.backend) == 'string' and item.backend ~= '' and type(opts.backend) == 'string' and opts.backend ~= '' then
+      return item.backend == opts.backend
+    end
+    return true
+  end
+  return false
 end
 
 --- Filter at most 5,000 items and rank by subsequence score.
 function M.filter(items, query)
   local source = items or {}
   local limit = math.min(#source, 5000)
-  local out = {}
-  if not query or query == '' then
-    for i = 1, limit do
-      local entry = normalize(source[i])
-      entry.score = 1
-      out[#out + 1] = entry
-    end
-    return out
-  end
+  local normalized = {}
+  local has_headers = false
   for i = 1, limit do
     local entry = normalize(source[i])
-    local score = M.score(query, entry.label .. ' ' .. entry.detail)
-    if score then
-      entry.score = score
-      out[#out + 1] = entry
+    if entry.header then
+      has_headers = true
+    end
+    normalized[i] = entry
+  end
+  if not query or query == '' then
+    for i = 1, limit do
+      normalized[i].score = 1
+    end
+    return normalized
+  end
+  if not has_headers then
+    local out = {}
+    for i = 1, limit do
+      local entry = normalized[i]
+      local score = M.score(query, entry.label .. ' ' .. entry.detail)
+      if score then
+        entry.score = score
+        out[#out + 1] = entry
+      end
+    end
+    table.sort(out, function(a, b)
+      if a.score == b.score then
+        return a.label < b.label
+      end
+      return a.score > b.score
+    end)
+    return out
+  end
+
+  local groups = {}
+  local current_group = nil
+  for i = 1, limit do
+    local entry = normalized[i]
+    if entry.header then
+      current_group = { header = entry, children = {} }
+      groups[#groups + 1] = current_group
+    else
+      if not current_group then
+        current_group = { header = nil, children = {} }
+        groups[#groups + 1] = current_group
+      end
+      local score = M.score(query, entry.label .. ' ' .. entry.detail)
+      if score then
+        entry.score = score
+        current_group.children[#current_group.children + 1] = entry
+      end
     end
   end
-  table.sort(out, function(a, b)
-    if a.score == b.score then
-      return a.label < b.label
+
+  local out = {}
+  for _, group in ipairs(groups) do
+    if #group.children > 0 then
+      table.sort(group.children, function(a, b)
+        if a.score == b.score then
+          return a.label < b.label
+        end
+        return a.score > b.score
+      end)
+      if group.header then
+        group.header.score = group.children[1].score
+        out[#out + 1] = group.header
+      end
+      for _, child in ipairs(group.children) do
+        out[#out + 1] = child
+      end
     end
-    return a.score > b.score
-  end)
+  end
   return out
 end
 
@@ -175,6 +277,65 @@ local function item_value(item)
   return item
 end
 
+local function has_any_reasoning(opts)
+  if type(opts.reasoning_levels) == 'table' and #opts.reasoning_levels > 0 then
+    return true
+  end
+  for _, item in ipairs(opts.items or {}) do
+    if type(item) == 'table' and type(item.reasoning_levels) == 'table' and #item.reasoning_levels > 0 then
+      return true
+    end
+  end
+  return false
+end
+
+local function entry_reasoning_levels(p, entry)
+  if entry and type(entry.item) == 'table' and type(entry.item.reasoning_levels) == 'table' and #entry.item.reasoning_levels > 0 then
+    return entry.item.reasoning_levels
+  end
+  if type(p.opts.reasoning_levels) == 'table' and #p.opts.reasoning_levels > 0 then
+    return p.opts.reasoning_levels
+  end
+  return nil
+end
+
+local function find_level_index(levels, target)
+  if type(target) ~= 'string' or target == '' or type(levels) ~= 'table' then
+    return nil
+  end
+  local lower = target:lower()
+  for i, lvl in ipairs(levels) do
+    if tostring(lvl):lower() == lower then
+      return i
+    end
+  end
+  return nil
+end
+
+local function sync_reasoning(p, prev_level)
+  local entry = p.full[p.index]
+  local levels = entry_reasoning_levels(p, entry)
+  p.reasoning_levels = levels
+  if not levels or #levels == 0 then
+    p.reasoning_idx = 1
+    return
+  end
+  local idx = find_level_index(levels, prev_level)
+  if not idx and entry and type(entry.item) == 'table' then
+    local same_backend = not entry.item.backend
+      or not p.opts.backend
+      or entry.item.backend == p.opts.backend
+    if same_backend then
+      idx = find_level_index(levels, p.opts.current_reasoning)
+    end
+  end
+  if idx then
+    p.reasoning_idx = idx
+  else
+    p.reasoning_idx = clamp(p.reasoning_idx or 1, 1, #levels)
+  end
+end
+
 function M.open(opts)
   opts = opts or {}
   next_id = next_id + 1
@@ -184,9 +345,10 @@ function M.open(opts)
   local reasoning_levels = (type(opts.reasoning_levels) == 'table' and #opts.reasoning_levels > 0)
       and opts.reasoning_levels
     or nil
+  local show_reasoning = has_any_reasoning(opts)
   local base_title = opts.title or 'select'
   local win_title = base_title
-  if reasoning_levels then
+  if show_reasoning then
     local head = base_title
     if type(opts.backend) == 'string' and opts.backend ~= '' then
       head = head .. ' [' .. opts.backend .. ']'
@@ -224,16 +386,7 @@ function M.open(opts)
   vim.wo[preview_win].wrap = true
   vim.wo[preview_win].winhl = 'Normal:NormalFloat'
 
-  local reasoning_idx = 1
-  if reasoning_levels and type(opts.current_reasoning) == 'string' and opts.current_reasoning ~= '' then
-    local target = opts.current_reasoning:lower()
-    for i, lvl in ipairs(reasoning_levels) do
-      if tostring(lvl):lower() == target then
-        reasoning_idx = i
-        break
-      end
-    end
-  end
+  local reasoning_idx = find_level_index(reasoning_levels, opts.current_reasoning) or 1
 
   local p = {
     id = next_id,
@@ -287,13 +440,25 @@ function M.open(opts)
   map('<Up>', function()
     M.navigate(p, -1)
   end, 'previous')
+  map('j', function()
+    M.navigate(p, 1)
+  end, 'next')
+  map('k', function()
+    M.navigate(p, -1)
+  end, 'previous')
+  map('gg', function()
+    M.jump(p, 1)
+  end, 'first')
+  map('G', function()
+    M.jump(p, -1)
+  end, 'last')
   map('<C-d>', function()
     M.page(p, 1)
   end, 'page down')
   map('<C-u>', function()
     M.page(p, -1)
   end, 'page up')
-  if reasoning_levels then
+  if show_reasoning then
     map('<Left>', function()
       M.cycle_reasoning(p, -1)
     end, 'previous reasoning level')
@@ -322,10 +487,21 @@ function M.update(p, query)
   if p.closed then
     return
   end
+  local prev_level = M.selected_reasoning(p)
   p.query = query or ''
   p.full = M.filter(p.items, p.query)
-  p.index = 1
+  local idx = nil
+  if p.query == '' and type(p.opts.current) == 'string' and p.opts.current ~= '' then
+    for i, entry in ipairs(p.full) do
+      if is_current_entry(entry, p.opts) then
+        idx = i
+        break
+      end
+    end
+  end
+  p.index = idx or find_selectable(p.full, 1, 1) or 1
   p.offset = 0
+  sync_reasoning(p, prev_level or p.opts.current_reasoning)
   M.render(p)
   M.schedule_preview(p)
 end
@@ -343,6 +519,9 @@ function M.render(p)
     return
   end
   p.index = clamp(p.index, 1, total)
+  if not is_selectable(p.full[p.index]) then
+    p.index = find_selectable(p.full, p.index, 1) or find_selectable(p.full, p.index, -1) or p.index
+  end
   if p.index < p.offset + 1 then
     p.offset = p.index - 1
   elseif p.index > p.offset + rows then
@@ -350,27 +529,50 @@ function M.render(p)
   end
   p.offset = clamp(p.offset, 0, math.max(0, total - rows))
 
-  local lines, spans = {}, {}
+  local has_headers = has_header_entries(p.full)
+  local header_hl = vim.fn.hlexists('MhAssistant') == 1 and 'MhAssistant' or 'Title'
+  local lines, spans, headers = {}, {}, {}
   for i = p.offset + 1, p.offset + rows do
     local entry = p.full[i]
-    local prefix = (i == p.index) and '▸ ' or '  '
-    local body = entry.label
-    if entry.detail ~= '' then
-      body = body .. '  ' .. entry.detail
-    end
-    lines[#lines + 1] = prefix .. body
-    if p.query ~= '' then
-      for _, span in ipairs(match_positions(p.query, body)) do
-        spans[#spans + 1] = {
-          row = #lines - 1,
-          start = #prefix + span[1] - 1,
-          finish = #prefix + span[2],
-        }
+    if entry.header then
+      local line = '▾ ' .. entry.label
+      lines[#lines + 1] = line
+      headers[#headers + 1] = {
+        row = #lines - 1,
+        finish = #line,
+      }
+    else
+      local prefix
+      if has_headers then
+        prefix = (i == p.index) and '  ▸ ' or '    '
+      else
+        prefix = (i == p.index) and '▸ ' or '  '
+      end
+      local marker = is_current_entry(entry, p.opts) and ' *' or ''
+      local body = entry.label .. marker
+      if entry.detail ~= '' then
+        body = body .. '  ' .. entry.detail
+      end
+      lines[#lines + 1] = prefix .. body
+      if p.query ~= '' then
+        for _, span in ipairs(match_positions(p.query, body)) do
+          spans[#spans + 1] = {
+            row = #lines - 1,
+            start = #prefix + span[1] - 1,
+            finish = #prefix + span[2],
+          }
+        end
       end
     end
   end
   set_lines(p.list_buf, lines)
   vim.api.nvim_buf_clear_namespace(p.list_buf, p.ns, 0, -1)
+  for _, h in ipairs(headers) do
+    pcall(vim.api.nvim_buf_set_extmark, p.list_buf, p.ns, h.row, 0, {
+      end_col = h.finish,
+      hl_group = header_hl,
+    })
+  end
   for _, span in ipairs(spans) do
     pcall(vim.api.nvim_buf_set_extmark, p.list_buf, p.ns, span.row, span.start, {
       end_col = span.finish,
@@ -387,7 +589,44 @@ function M.navigate(p, delta)
   if p.closed or #p.full == 0 then
     return
   end
-  p.index = clamp(p.index + delta, 1, #p.full)
+  local prev_level = M.selected_reasoning(p)
+  local next_idx
+  if delta == 1 then
+    next_idx = find_selectable(p.full, p.index + 1, 1)
+  elseif delta == -1 then
+    next_idx = find_selectable(p.full, p.index - 1, -1)
+  elseif delta > 1 then
+    local target = clamp(p.index + delta, 1, #p.full)
+    next_idx = find_selectable(p.full, target, 1) or find_selectable(p.full, target, -1)
+  elseif delta < -1 then
+    local target = clamp(p.index + delta, 1, #p.full)
+    next_idx = find_selectable(p.full, target, -1) or find_selectable(p.full, target, 1)
+  else
+    next_idx = find_selectable(p.full, p.index, 1) or find_selectable(p.full, p.index, -1)
+  end
+  if next_idx then
+    p.index = next_idx
+    sync_reasoning(p, prev_level)
+  end
+  M.render(p)
+  M.schedule_preview(p)
+end
+
+function M.jump(p, direction)
+  if p.closed or #p.full == 0 then
+    return
+  end
+  local prev_level = M.selected_reasoning(p)
+  local next_idx
+  if (direction or 1) >= 0 then
+    next_idx = find_selectable(p.full, 1, 1)
+  else
+    next_idx = find_selectable(p.full, #p.full, -1)
+  end
+  if next_idx then
+    p.index = next_idx
+    sync_reasoning(p, prev_level)
+  end
   M.render(p)
   M.schedule_preview(p)
 end
@@ -429,9 +668,14 @@ function M.format_reasoning_header(p)
     return nil
   end
   local lines = {}
-  local backend = (type(p.opts.backend) == 'string' and p.opts.backend ~= '') and p.opts.backend or nil
+  local entry = p.full[p.index]
+  local item_backend = entry and type(entry.item) == 'table' and type(entry.item.backend) == 'string' and entry.item.backend ~= '' and entry.item.backend or nil
+  local opts_backend = (type(p.opts.backend) == 'string' and p.opts.backend ~= '') and p.opts.backend or nil
+  local backend = item_backend or opts_backend
   if backend then
-    if p.opts.on_switch_backend then
+    if item_backend and opts_backend and item_backend ~= opts_backend then
+      lines[#lines + 1] = ('Backend:     %s  (switches from %s)'):format(item_backend, opts_backend)
+    elseif p.opts.on_switch_backend then
       lines[#lines + 1] = ('Backend:     %s  (<C-b> to switch: agy / claude / opencode)'):format(backend)
     else
       lines[#lines + 1] = ('Backend:     %s'):format(backend)
@@ -478,15 +722,7 @@ function M.format_preview(entry, opts)
     if desc ~= nil and tostring(desc) ~= '' then
       lines[#lines + 1] = 'Description: ' .. tostring(desc)
     end
-    local is_current = item.active == true
-      or item.current == true
-      or (
-        opts
-        and opts.current ~= nil
-        and opts.current ~= ''
-        and (item.id == opts.current or item.value == opts.current)
-      )
-    if is_current then
+    if is_current_entry(entry, opts) then
       lines[#lines + 1] = 'Current: yes'
     end
     if #lines > 0 then
@@ -546,13 +782,24 @@ function M.select(p)
     return nil
   end
   local entry = p.full[p.index]
-  local item = entry and entry.item or nil
+  if not entry or entry.header then
+    return nil
+  end
+  local item = entry.item
   local reasoning = M.selected_reasoning(p)
   local value
   if item ~= nil then
     local base = item_value(item)
+    local parts = {}
+    if type(item) == 'table' and type(item.backend) == 'string' and item.backend ~= '' and item.backend ~= p.opts.backend then
+      parts[#parts + 1] = 'backend:' .. item.backend
+    end
+    parts[#parts + 1] = tostring(base)
     if reasoning and reasoning ~= '' then
-      value = tostring(base) .. ' ' .. tostring(reasoning)
+      parts[#parts + 1] = tostring(reasoning)
+    end
+    if #parts > 1 then
+      value = table.concat(parts, ' ')
     else
       value = base
     end

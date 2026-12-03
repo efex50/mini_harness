@@ -131,7 +131,7 @@ local function get_state(tab, create)
   for _, lhs in ipairs({ 'i', 'a', 'I', 'A', 'o', 'O' }) do
     vim.keymap.set('n', lhs, function()
       if config.on_focus_prompt then
-        config.on_focus_prompt(vim.api.nvim_get_current_tabpage())
+        config.on_focus_prompt(vim.api.nvim_get_current_tabpage(), lhs)
       end
     end, { buffer = buf, silent = true, nowait = true, desc = 'write in the prompt' })
   end
@@ -189,20 +189,89 @@ local function bottom_windows(st)
   return wins
 end
 
+local function compute_bottom_topline(win, last, height)
+  if type(vim.api.nvim_win_text_height) == 'function' then
+    local ok_total, total = pcall(vim.api.nvim_win_text_height, win, { start_row = 0, end_row = last - 1 })
+    if ok_total and type(total) == 'table' and type(total.all) == 'number' then
+      if total.all <= height then
+        return 1
+      end
+      local lo, hi, top = 1, last, last
+      while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        local ok_m, mth = pcall(vim.api.nvim_win_text_height, win, { start_row = mid - 1, end_row = last - 1 })
+        if not ok_m or type(mth) ~= 'table' or type(mth.all) ~= 'number' then
+          return math.max(1, last - height + 1)
+        end
+        if mth.all <= height then
+          top = mid
+          hi = mid - 1
+        else
+          lo = mid + 1
+        end
+      end
+      return top
+    end
+  end
+  return math.max(1, last - height + 1)
+end
+
 local function follow_windows(st, wins)
+  local ok_mode, mode = pcall(vim.api.nvim_get_mode)
+  if ok_mode and type(mode) == 'table' and (mode.blocking or tostring(mode.mode or ''):sub(1, 2) == 'no') then
+    return
+  end
   local last = vim.api.nvim_buf_line_count(st.buf)
+  local tail = vim.api.nvim_buf_get_lines(st.buf, last - 1, last, false)[1] or ''
+  local col = math.max(#tail - 1, 0)
   for _, win in ipairs(wins) do
     if vim.api.nvim_win_is_valid(win) then
-      pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
-      local ok_h, height = pcall(vim.api.nvim_win_get_height, win)
-      if ok_h and last > height then
+      pcall(vim.api.nvim_win_set_cursor, win, { last, col })
+      local ok_h, win_h = pcall(vim.api.nvim_win_get_height, win)
+      local info = vim.fn.getwininfo(win)[1]
+      local height = (info and type(info.height) == 'number' and info.height > 0)
+          and info.height
+        or (ok_h and win_h or 0)
+      if height > 0 then
+        local top = compute_bottom_topline(win, last, height)
         pcall(vim.api.nvim_win_call, win, function()
-          vim.cmd('silent! normal! zb')
+          vim.fn.winrestview({ topline = top })
         end)
       end
     end
   end
 end
+
+local resize_group = vim.api.nvim_create_augroup('mh_chat_resize', { clear = true })
+vim.api.nvim_create_autocmd('WinResized', {
+  group = resize_group,
+  callback = function()
+    local resized = {}
+    if type(vim.v.event) == 'table' and type(vim.v.event.windows) == 'table' then
+      for _, win in ipairs(vim.v.event.windows) do
+        resized[win] = true
+      end
+    end
+    for _, st in pairs(states) do
+      if st.buf and vim.api.nvim_buf_is_valid(st.buf) then
+        local wins = bottom_windows(st)
+        if next(resized) ~= nil then
+          local filtered = {}
+          for _, win in ipairs(wins) do
+            if resized[win] then
+              filtered[#filtered + 1] = win
+            end
+          end
+          wins = filtered
+        end
+        if #wins > 0 then
+          follow_windows(st, wins)
+        end
+      end
+    end
+  end,
+  desc = 'mini-harness chat keep bottom-pinned on window resize',
+})
 
 local function replace_block(st, block, text)
   local spos = mark_pos(st, block.start_mark)
