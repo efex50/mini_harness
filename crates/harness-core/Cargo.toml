@@ -2,6 +2,7 @@
 name = "harness-core"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Core protocol, TLS, permission and workspace tools (no ACP/PTY/TUI/HTTP)"
 

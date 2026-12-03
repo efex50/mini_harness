@@ -2,6 +2,7 @@
 name = "harness-diag"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "tracing diagnostics: redacting ring-buffer layer, log queries, panic hook and stdio guard"
 

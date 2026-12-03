@@ -2,6 +2,7 @@
 name = "worker-lite"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Minimal fleet worker daemon (exec, files, health, inventory; no ACP/PTY)"
 

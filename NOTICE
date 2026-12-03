@@ -1,0 +1,16 @@
+mini_harness
+Copyright (C) 2026 mini_harness contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the root LICENSE file for the full text of the GNU General Public License v3.0.
+
+Third-Party Components
+----------------------
+
+- nvzone/volt (crates/client/nvim/lua/volt/)
+  Source: https://github.com/nvzone/volt (commit 4351c5cd)
+  License: GNU General Public License v3.0 (see crates/client/nvim/lua/volt/LICENSE)

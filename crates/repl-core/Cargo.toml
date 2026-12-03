@@ -2,6 +2,7 @@
 name = "repl-core"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Sans-IO REPL core shared by the terminal and Neovim frontends"
 

@@ -2,6 +2,7 @@
 name = "harness-agent"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "ACP agent runtime, backends, settings, history, MCP and agent tools"
 

@@ -2,6 +2,7 @@
 name = "client"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Interactive REPL and one-shot client for the ACP bridge"
 

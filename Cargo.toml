@@ -12,6 +12,9 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+license = "GPL-3.0-or-later"
+
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -46,6 +49,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 name = "mini_harness"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Minimal ACP CLI harness for agy acp and claude acp with ls, read, edit, shell tools, and remote serve/connect bridge"
 
