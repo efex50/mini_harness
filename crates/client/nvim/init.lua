@@ -1,172 +1,843 @@
--- mini-harness Neovim UI: isolated configuration (loaded with `--clean -u`).
-local dir = vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2))
+-- mini-harness Neovim UI: isolated native configuration (loaded with --clean -u).
+--
+-- Section 5/6/8 of docs/nvim_repl_ui_plan.md: one native chat + prompt layout per
+-- tab, a responsive six-panel sidebar, custom tabline/winbar/statusline, and no
+-- legacy prompt-scratch chat path.
 
-local function load(name)
-  local mod = dofile(dir .. '/' .. name .. '.lua')
-  package.loaded['mh.' .. name] = mod
-  return mod
+-- S1: never expose a Neovim RPC server.
+pcall(vim.fn.serverstop, vim.v.servername)
+
+local source = debug.getinfo(1, 'S').source:sub(2)
+local dir = vim.fs.dirname(vim.fn.fnamemodify(source, ':p'))
+
+-- Make :checkhealth mini_harness discoverable (lua/mini_harness/health.lua).
+if dir and dir ~= '' then
+  if not vim.o.runtimepath:find(dir, 1, true) then
+    vim.opt.runtimepath:append(dir)
+  end
 end
 
-vim.o.exrc = false
-vim.o.modeline = false
-vim.o.swapfile = false
-vim.o.shadafile = 'NONE'
-vim.o.hidden = true
-vim.o.number = false
-vim.o.wrap = true
-vim.o.linebreak = true
-vim.o.laststatus = 3
-vim.o.splitbelow = true
-vim.o.splitright = true
+-- Isolated, single-window layout. Keep this block free of user config.
+local options = {
+  exrc = false,
+  modeline = false,
+  modelineexpr = false,
+  swapfile = false,
+  undofile = false,
+  shadafile = 'NONE',
+  showtabline = 2,
+  laststatus = 3,
+  splitkeep = 'screen',
+  termguicolors = true,
+  mouse = 'a',
+  hidden = true,
+  number = false,
+  wrap = true,
+  linebreak = true,
+  splitbelow = true,
+  splitright = true,
+}
+for name, value in pairs(options) do
+  pcall(function()
+    vim.o[name] = value
+  end)
+end
 vim.g.mapleader = ' '
 
 for group, link in pairs({
   MhUser = 'Title',
   MhAssistant = 'Function',
   MhTool = 'Special',
+  MhInfo = 'DiagnosticInfo',
   MhOk = 'DiagnosticOk',
   MhWarn = 'DiagnosticWarn',
   MhErr = 'DiagnosticError',
+  MhError = 'DiagnosticError',
+  MhDebug = 'Comment',
+  MhTrace = 'Comment',
   MhDim = 'Comment',
 }) do
   vim.api.nvim_set_hl(0, group, { link = link, default = true })
 end
 
-local panels = load('panels')
-local diff = load('diff')
+local function load(name)
+  local mod = package.loaded['mh.' .. name]
+  if mod then
+    return mod
+  end
+  mod = dofile(dir .. '/' .. name .. '.lua')
+  package.loaded['mh.' .. name] = mod
+  return mod
+end
+
 local rpc = load('rpc')
+local diff = load('diff')
+local chat = load('chat')
+local prompt = load('prompt')
+local picker = load('picker')
+local sidebar = load('sidebar')
+local debug = load('debug')
+local cast = load('cast')
+local shell = load('shell')
+local health = load('health')
 
-local function map(lhs, fn, desc, opts)
-  vim.keymap.set('n', lhs, fn, vim.tbl_extend('force', { desc = desc, silent = true }, opts or {}))
+local function notify(msg, level)
+  vim.notify('mini-harness: ' .. tostring(msg), level or vim.log.levels.INFO)
 end
 
-local function action(name, args, cb)
-  rpc.action(name, args, cb)
+local layouts = {}
+local tab_ids = {}
+local tab_pages = {}
+local active_pickers = {}
+local ui = {
+  tabs = {},
+  workers = 0,
+  log = { error = 0, warn = 0 },
+}
+
+local function key(value)
+  return tostring(value)
 end
 
-local function toggle(name)
-  return function()
-    panels.toggle(name)
-    if name ~= 'chat' and name ~= 'term' and panels.visible(name) then
-      action('refresh', { panel = name })
+local function current_tab()
+  return vim.api.nvim_get_current_tabpage()
+end
+
+local function tab_id(tab)
+  tab = tab or current_tab()
+  return tab_ids[tab] or vim.api.nvim_tabpage_get_number(tab)
+end
+
+local function resolve_tab(id)
+  if id == nil then
+    return current_tab()
+  end
+  local page = tab_pages[key(id)]
+  if page and vim.api.nvim_tabpage_is_valid(page) then
+    return page
+  end
+  if type(id) == 'number' and vim.api.nvim_tabpage_is_valid(id) then
+    return id
+  end
+  return current_tab()
+end
+
+local function remember_tab(page, id)
+  if not page or not vim.api.nvim_tabpage_is_valid(page) or id == nil then
+    return
+  end
+  tab_ids[page] = id
+  tab_pages[key(id)] = page
+end
+
+local function info_for(tab)
+  tab = tab or current_tab()
+  local id = tab_id(tab)
+  return ui.tabs[key(id)] or ui.tabs[key(vim.api.nvim_tabpage_get_number(tab))] or {}
+end
+
+local function esc(value)
+  return tostring(value or ''):gsub('%%', '%%%%'):gsub('%c', ' ')
+end
+
+local MODE_NAMES = {
+  n = 'NORMAL',
+  i = 'INSERT',
+  v = 'VISUAL',
+  V = 'V-LINE',
+  ['\22'] = 'V-BLOCK',
+  R = 'REPLACE',
+  c = 'COMMAND',
+  t = 'TERMINAL',
+}
+
+local function mode_name()
+  local mode = vim.api.nvim_get_mode().mode
+  return MODE_NAMES[mode] or mode:upper()
+end
+
+-- Custom line renderers -----------------------------------------------------
+
+function _G.MhTabline()
+  local parts = {}
+  local current = current_tab()
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    local number = vim.api.nvim_tabpage_get_number(tab)
+    local info = info_for(tab)
+    local server = info.server or info.profile or info.target or 'local'
+    local model = info.model or 'model'
+    local marker = (info.busy or tab == current) and '●' or '○'
+    local label = ('[%d %s·%s %s]'):format(number, esc(server), esc(model), marker)
+    if tab == current then
+      parts[#parts + 1] = '%#TabLineSel# ' .. label .. ' %#TabLine#'
+    else
+      parts[#parts + 1] = ('%%%dT '):format(number) .. label .. ' '
     end
+  end
+  return table.concat(parts, '') .. '%T'
+end
+
+function _G.MhWinbar()
+  local info = info_for(current_tab())
+  local pieces = {
+    esc(info.target or info.server or info.profile or 'local'),
+    esc(info.model or 'model'),
+    esc(info.mode or info.permission_mode or 'auto-read'),
+    info.busy and '⠋ busy' or 'idle',
+  }
+  local tokens = info.tokens or info.token_count or info.usage
+  if tokens ~= nil and tokens ~= '' then
+    pieces[#pieces + 1] = esc(tokens) .. ' tok'
+  end
+  return ' ' .. table.concat(pieces, ' │ ') .. ' %='
+end
+
+function _G.MhStatusline()
+  local info = info_for(current_tab())
+  local workers = ui.workers
+  if type(info.workers) == 'number' then
+    workers = info.workers
+  elseif type(info.workers) == 'table' then
+    workers = #info.workers
+  end
+  return (' %s │ W:%d │ E:%d W:%d │ <Space>? help '):format(
+    mode_name(),
+    tonumber(workers) or 0,
+    tonumber(ui.log.error) or 0,
+    tonumber(ui.log.warn) or 0
+  ) .. '%='
+end
+
+vim.o.tabline = '%!v:lua.MhTabline()'
+vim.o.winbar = '%!v:lua.MhWinbar()'
+vim.o.statusline = '%!v:lua.MhStatusline()'
+
+-- Native per-tab layout -----------------------------------------------------
+
+local function valid_win(win, tab)
+  return win ~= nil and win ~= 0 and vim.api.nvim_win_is_valid(win)
+    and vim.api.nvim_win_get_tabpage(win) == tab
+end
+
+local function ensure_layout(tab)
+  tab = tab or current_tab()
+  if tab ~= current_tab() then
+    return layouts[tab]
+  end
+  local st = layouts[tab]
+  if st and valid_win(st.chat, tab) and valid_win(st.prompt, tab) then
+    return st
+  end
+
+  local cbuf = chat.get(tab)
+  local pbuf = prompt.get(tab)
+  local cwin = vim.fn.bufwinid(cbuf)
+  local pwin = vim.fn.bufwinid(pbuf)
+
+  if cwin == -1 then
+    cwin = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(cwin, cbuf)
+  end
+  if pwin == -1 then
+    vim.api.nvim_set_current_win(cwin)
+    vim.cmd('botright split')
+    pwin = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(pwin, pbuf)
+  end
+
+  prompt.resize(pbuf)
+  pcall(function()
+    vim.wo[cwin].number = false
+    vim.wo[cwin].relativenumber = false
+    vim.wo[cwin].wrap = true
+    vim.wo[cwin].linebreak = true
+    vim.wo[pwin].number = false
+    vim.wo[pwin].relativenumber = false
+    vim.wo[pwin].signcolumn = 'no'
+    vim.wo[pwin].winfixheight = true
+  end)
+
+  st = { tab = tab, chat = cwin, prompt = pwin }
+  layouts[tab] = st
+  vim.api.nvim_set_current_win(pwin)
+  return st
+end
+
+local function open_default_sidebar(tab)
+  if vim.o.columns < 100 then
+    return
+  end
+  local st = layouts[tab]
+  sidebar.open('workers', tab)
+  if st and valid_win(st.prompt, tab) then
+    vim.api.nvim_set_current_win(st.prompt)
   end
 end
 
-local function send_prompt()
-  vim.ui.input({ prompt = 'prompt> ' }, function(text)
-    if text and vim.trim(text) ~= '' then
-      action('send_prompt', { session_id = rpc.session_id, text = text })
-    end
-  end)
+-- Inbound bridge events -----------------------------------------------------
+
+local on_view_patch, on_panel_update, on_status_update
+
+local function block_exists(tab, id)
+  return chat.state(tab).blocks[id] ~= nil
 end
 
--- First word of the current line, unless it is a `#` header.
-local function current_item()
-  local word = vim.api.nvim_get_current_line():match('^(%S+)')
-  if word and word:sub(1, 1) ~= '#' then
-    return word
+local function apply_op(op, tab)
+  op = op or {}
+  local kind = op.op or op.type or op.action
+  if kind == 'clear' or kind == 'reset' then
+    chat.clear(tab)
+    return true
   end
-end
-
-local function worker_action(name, op)
-  return function()
-    local id = current_item()
-    if not id then
-      vim.notify('put the cursor on a worker line', vim.log.levels.WARN)
-      return
-    end
-    action(name, { worker_id = id, op = op })
-  end
-end
-
-map('<leader>c', toggle('chat'), 'chat panel')
-map('<leader>w', toggle('workers'), 'workers panel')
-map('<leader>a', toggle('approvals'), 'approvals panel')
-map('<leader>s', toggle('settings'), 'settings panel')
-map('<leader>l', toggle('logs'), 'logs panel')
-map('<leader>t', toggle('term'), 'terminal panel')
-map('<leader>p', send_prompt, 'send prompt')
-map('<leader>x', function()
-  action('cancel', { session_id = rpc.session_id })
-end, 'cancel turn')
-map('<leader>r', function()
-  action('refresh', {})
-end, 'refresh panels')
-map('<leader>m', function()
-  vim.ui.input({ prompt = 'model> ' }, function(model)
-    if model and model ~= '' then
-      action('switch_model', { session_id = rpc.session_id, model = vim.trim(model) })
-    end
-  end)
-end, 'switch model')
-map('<leader>M', function()
-  vim.ui.select({ 'plan', 'auto-read', 'ask', 'auto-all' }, { prompt = 'permission mode' }, function(mode)
-    if mode then
-      action('switch_mode', { session_id = rpc.session_id, mode = mode })
-    end
-  end)
-end, 'switch permission mode')
-
-panels.on_create(function(name, buf)
-  local opts = { buffer = buf }
-  if name == 'chat' then
-    map('<CR>', send_prompt, 'send prompt', opts)
-    map('i', send_prompt, 'send prompt', opts)
-  elseif name == 'workers' then
-    local shell = worker_action('open_shell')
-    map('<CR>', shell, 'open shell', opts)
-    map('t', shell, 'open shell', opts)
-    map('d', worker_action('worker_control', 'drain'), 'drain', opts)
-    map('p', worker_action('worker_control', 'pause'), 'pause', opts)
-    map('r', worker_action('worker_control', 'resume'), 'resume', opts)
-    map('R', worker_action('worker_control', 'restart'), 'restart', opts)
-  elseif name == 'approvals' then
-    map('<CR>', function()
-      local id = current_item()
-      if id and not diff.reopen(id) then
-        vim.notify('no diff for ' .. id, vim.log.levels.WARN)
+  if kind == 'snapshot' then
+    if type(op.blocks) == 'table' then
+      for _, block in ipairs(op.blocks) do
+        local id = block.id or block.block_id
+        if id then
+          chat.begin_block(id, block, tab)
+          if block.text then
+            chat.append(id, block.text, tab)
+          end
+        end
       end
-    end, 'open diff', opts)
+    end
+    return true
   end
-end)
 
-panels.setup({
-  on_gap = function(name)
-    action('refresh', { panel = name })
+  local id = op.id or op.block_id or op.key
+  if not id then
+    return false
+  end
+  if kind == 'begin' or kind == 'block' then
+    chat.begin_block(id, {
+      kind = op.block_kind or op.role or op.item_kind or op.kind,
+      model = op.model,
+      time = op.time,
+      tokens = op.tokens or op.tok,
+      hl = op.hl,
+    }, tab)
+    local text = op.text or op.content
+    if text ~= nil and text ~= '' then
+      chat.append(id, text, tab)
+    end
+    return true
+  end
+  if kind == 'set' or kind == 'replace' then
+    if not block_exists(tab, id) then
+      chat.begin_block(id, { kind = op.block_kind or op.role or op.kind }, tab)
+    end
+    chat.set_text(id, op.text or op.content or '', tab)
+    return true
+  end
+  if kind == 'finish' or kind == 'end' or kind == 'done' then
+    chat.finish(id, tab)
+    return true
+  end
+
+  -- append / delta (also the fallback for {id, text} patches)
+  if not block_exists(tab, id) then
+    chat.begin_block(id, {
+      kind = op.block_kind or op.role or op.item_kind or (kind ~= 'append' and kind ~= 'delta' and op.kind) or nil,
+      model = op.model,
+      time = op.time,
+      tokens = op.tokens or op.tok,
+    }, tab)
+  end
+  local text = op.text or op.delta or op.content or ''
+  if text ~= '' then
+    chat.append(id, text, tab)
+  end
+  if op.finished or op.done then
+    chat.finish(id, tab)
+  end
+  return true
+end
+
+local function apply_blocks(blocks, tab)
+  chat.clear(tab)
+  for _, block in ipairs(blocks or {}) do
+    local id = block.id or block.block_id or block.key
+    if id then
+      chat.begin_block(id, {
+        kind = block.kind or block.role,
+        model = block.model,
+        time = block.time,
+        tokens = block.tokens or block.tok,
+        hl = block.hl,
+      }, tab)
+      local text = block.text or block.content or ''
+      if block.finished or block.done then
+        chat.set_text(id, text, tab)
+        chat.finish(id, tab)
+      elseif text ~= '' then
+        chat.append(id, text, tab)
+      end
+    end
+  end
+end
+
+local function replace_chat_lines(tab, start_row, end_row, lines)
+  local buf = chat.get(tab)
+  vim.bo[buf].modifiable = true
+  pcall(vim.api.nvim_buf_set_lines, buf, start_row or 0, end_row or -1, false, lines or { '' })
+  vim.bo[buf].modifiable = false
+end
+
+function on_view_patch(params)
+  local tab = resolve_tab(params.tab)
+  if params.panel and params.panel ~= 'chat' then
+    on_panel_update(params)
+    return
+  end
+  if params.clear == true then
+    chat.clear(tab)
+  end
+  if type(params.blocks) == 'table' then
+    apply_blocks(params.blocks, tab)
+  elseif type(params.ops) == 'table' then
+    for _, op in ipairs(params.ops) do
+      apply_op(op, tab)
+    end
+  elseif params.op or params.type or params.action then
+    apply_op(params, tab)
+  elseif params.id or params.block_id then
+    apply_op(params, tab)
+  elseif type(params.lines) == 'table' then
+    replace_chat_lines(tab, params.start, params['end'], params.lines)
+  end
+end
+
+local function on_view_snapshot(params)
+  local tab = resolve_tab(params.tab)
+  if type(params.blocks) == 'table' then
+    apply_blocks(params.blocks, tab)
+  elseif type(params.lines) == 'table' then
+    replace_chat_lines(tab, 0, -1, params.lines)
+  elseif type(params.text) == 'string' then
+    replace_chat_lines(tab, 0, -1, vim.split(params.text, '\n', { plain = true }))
+  end
+  if params.history ~= nil then
+    prompt.apply_history({ snapshot = params.history }, tab)
+  end
+  if params.catalog ~= nil then
+    prompt.apply_catalog(params.catalog)
+  end
+  if params.status ~= nil then
+    on_status_update(params)
+  end
+end
+
+local function count_level(records, level)
+  local total = 0
+  for _, rec in ipairs(records or {}) do
+    if tostring(rec.level or ''):lower() == level then
+      total = total + 1
+    end
+  end
+  return total
+end
+
+local function note_log_stats(stats)
+  if type(stats) ~= 'table' then
+    return
+  end
+  local error_count = stats.error or stats.errors or stats.error_count
+  local warn_count = stats.warn or stats.warnings or stats.warn_count
+  if type(error_count) == 'number' then
+    ui.log.error = error_count
+  end
+  if type(warn_count) == 'number' then
+    ui.log.warn = warn_count
+  end
+end
+
+function on_status_update(params)
+  params = params or {}
+  if type(params.tabs) == 'table' then
+    for id, value in pairs(params.tabs) do
+      if type(value) == 'table' then
+        ui.tabs[key(id)] = vim.tbl_extend('force', ui.tabs[key(id)] or {}, value)
+      end
+    end
+  end
+
+  local status = type(params.status) == 'table' and params.status or params
+  local copy = {}
+  for name, value in pairs(status) do
+    if name ~= 'tabs' and name ~= 'status' and name ~= 'tab' then
+      copy[name] = value
+    end
+  end
+  local tab = resolve_tab(params.tab)
+  local id = tab_id(tab)
+  ui.tabs[key(id)] = vim.tbl_extend('force', ui.tabs[key(id)] or {}, copy)
+
+  local workers = status.workers
+  if type(workers) == 'table' then
+    ui.workers = #workers
+  elseif type(workers) == 'number' then
+    ui.workers = workers
+  end
+  if status.log then
+    note_log_stats(status.log)
+  end
+  pcall(vim.cmd, 'redrawstatus')
+end
+
+local function picker_value(item)
+  if type(item) == 'table' then
+    return item.value or item.id or item.label or item.name
+  end
+  return item
+end
+
+local function on_ui_intent(params)
+  params = params or {}
+  local tab = resolve_tab(params.tab)
+  local id = params.intent_id or params.picker_id or params.id
+    or ('i' .. tostring(tab_id(tab)))
+  local items = params.items or params.choices or params.options or {}
+  local function result(payload)
+    payload.picker_id = id
+    if params.request_id ~= nil then
+      payload.request_id = params.request_id
+    end
+    if params.intent ~= nil then
+      payload.intent = params.intent
+    end
+    rpc.ui_pick_result(tab_id(tab), payload)
+  end
+  local handle = picker.open({
+    title = params.title or params.kind or params.intent or 'select',
+    items = items,
+    page_size = params.page_size,
+    on_select = function(item)
+      active_pickers[id] = nil
+      result({ selected = picker_value(item), item = item })
+    end,
+    on_cancel = function()
+      active_pickers[id] = nil
+      result({ cancelled = true })
+    end,
+  })
+  active_pickers[id] = handle
+end
+
+local function on_ui_dismiss(params)
+  params = params or {}
+  local id = params.intent_id or params.picker_id or params.id
+  if id == nil then
+    return
+  end
+  local handle = active_pickers[id]
+  active_pickers[id] = nil
+  if handle then
+    pcall(picker.close, handle, { cancelled = true })
+  end
+end
+
+local function on_approval_requested(params)
+  params = params or {}
+  local id = params.approval_id or params.id
+  if not id then
+    return
+  end
+  params.approval_id = id
+  if params.tab == nil then
+    params.tab = tab_id(current_tab())
+  end
+  diff.open(params)
+end
+
+local function on_approval_resolved(params)
+  params = params or {}
+  local id = params.approval_id or params.id
+  if id then
+    diff.resolve(id)
+  end
+end
+
+function on_panel_update(params)
+  params = params or {}
+  local name = params.panel or params.name
+  if name == 'chat' then
+    on_view_patch(params)
+    return
+  end
+  if not name or not vim.tbl_contains(sidebar.PANELS, name) then
+    return
+  end
+  local tab = resolve_tab(params.tab)
+  local lines = params.lines or params.text
+  if type(lines) == 'string' then
+    lines = vim.split(lines, '\n', { plain = true })
+  end
+  if type(lines) == 'table' then
+    sidebar.set_lines(name, lines, tab)
+  end
+end
+
+local function on_log_snapshot(params)
+  params = params or {}
+  debug.on_snapshot(params, resolve_tab(params.tab))
+  note_log_stats(params.stats)
+end
+
+local function on_log_append(params)
+  params = params or {}
+  debug.on_append(params, resolve_tab(params.tab))
+  if params.stats then
+    note_log_stats(params.stats)
+  else
+    ui.log.error = ui.log.error + count_level(params.records, 'error')
+    ui.log.warn = ui.log.warn + count_level(params.records, 'warn')
+  end
+end
+
+local function on_log_dropped(params)
+  debug.on_dropped(params, resolve_tab((params or {}).tab))
+end
+
+local function on_log_stats(params)
+  params = params or {}
+  note_log_stats(params.stats or params)
+end
+
+local function on_notify(params)
+  params = params or {}
+  local levels = { info = vim.log.levels.INFO, warn = vim.log.levels.WARN, error = vim.log.levels.ERROR }
+  notify(params.message or params.msg or '', levels[params.level] or vim.log.levels.INFO)
+end
+
+local handlers = {
+  ['view/patch'] = on_view_patch,
+  ['view/snapshot'] = on_view_snapshot,
+  ['status/update'] = on_status_update,
+  ['history/snapshot'] = function(params)
+    prompt.apply_history(params or {}, resolve_tab((params or {}).tab))
+  end,
+  ['history/append'] = function(params)
+    params = params or {}
+    prompt.apply_history({
+      entry = params.entry or params.text or params.value,
+    }, resolve_tab(params.tab))
+  end,
+  ['catalog/update'] = function(params)
+    prompt.apply_catalog(params or {})
+  end,
+  ['ui/intent'] = on_ui_intent,
+  ['ui/dismiss'] = on_ui_dismiss,
+  ['approval/requested'] = on_approval_requested,
+  ['approval/resolved'] = on_approval_resolved,
+  ['panel/update'] = on_panel_update,
+  ['log/snapshot'] = on_log_snapshot,
+  ['log/append'] = on_log_append,
+  ['log/dropped'] = on_log_dropped,
+  ['log/stats'] = on_log_stats,
+  ['cast/frame'] = function(params)
+    cast.on_frame(params or {})
+  end,
+  ['cast/hud'] = function(params)
+    cast.on_hud(params or {})
+  end,
+  ['shell/output'] = function(params)
+    params = params or {}
+    shell.on_output(params, shell.state(resolve_tab(params.tab)))
+  end,
+  ['shell/exit'] = function(params)
+    params = params or {}
+    shell.on_exit(params, shell.state(resolve_tab(params.tab)))
+  end,
+  ['notify'] = on_notify,
+  -- Legacy notifications keep working while the bridge is migrated.
+  ['view/toast'] = on_notify,
+  ['view/open_diff'] = on_approval_requested,
+}
+
+-- Wiring --------------------------------------------------------------------
+
+prompt.setup({
+  on_submit = function(tab, text)
+    rpc.repl_submit(tab_id(tab), text, function(err)
+      if err then
+        notify(err.message or tostring(err), vim.log.levels.ERROR)
+      end
+    end)
   end,
 })
-diff.setup({ action = action })
 
-_G.mini_harness = { panels = panels, diff = diff, rpc = rpc }
-
-vim.api.nvim_create_autocmd('VimEnter', {
-  once = true,
-  callback = function()
-    panels.show('chat')
-    if vim.env.MINI_HARNESS_NO_BRIDGE then
-      return
+diff.setup({
+  action = rpc.action,
+  decide = function(payload, cb)
+    local tab = payload.tab
+    if tab == nil then
+      tab = tab_id(current_tab())
     end
-    local bin = vim.env.MINI_HARNESS_BIN
-    if not bin or bin == '' then
-      vim.notify('MINI_HARNESS_BIN is not set; start the UI with `mini_harness ui`', vim.log.levels.ERROR)
-      return
-    end
-    local ok, args = pcall(vim.json.decode, vim.env.MINI_HARNESS_BRIDGE_ARGS or '[]')
-    rpc.start({
-      bin = bin,
-      args = ok and args or {},
-      handlers = {
-        ['view/patch'] = panels.apply,
-        ['view/toast'] = panels.toast,
-        ['view/open_diff'] = diff.open,
-        ['view/open_term'] = panels.open_term,
-      },
-      on_ready = function(result)
-        panels.harness_bin = result.harness_bin
-      end,
-    })
+    rpc.approval_decide(tab, payload, cb)
   end,
+})
+
+debug.setup({
+  request = function(method, params, cb)
+    rpc.request(method, params, cb)
+  end,
+  on_resync = function(tab)
+    rpc.log_resync(tab_id(tab))
+  end,
+})
+
+shell.setup({
+  request = function(method, params, cb)
+    rpc.request(method, params, cb)
+  end,
+})
+
+cast.setup({
+  on_action = function(name, value)
+    rpc.cast_ctl(tab_id(current_tab()), { action = name, value = value })
+  end,
+})
+
+health.setup()
+
+-- Keymaps -------------------------------------------------------------------
+
+local function map(lhs, fn, desc)
+  vim.keymap.set('n', lhs, fn, { desc = desc, silent = true })
+end
+
+local function toggle_sidebar()
+  local tab = current_tab()
+  if sidebar.visible(tab) then
+    sidebar.close(tab)
+    local st = layouts[tab]
+    if st and valid_win(st.prompt, tab) then
+      vim.api.nvim_set_current_win(st.prompt)
+    end
+  else
+    sidebar.open(sidebar.current_panel(tab) or 'workers', tab)
+  end
+end
+
+local function new_tab()
+  vim.cmd('tabnew')
+  local tab = current_tab()
+  remember_tab(tab, vim.api.nvim_tabpage_get_number(tab))
+  ensure_layout(tab)
+  open_default_sidebar(tab)
+  rpc.tab_open({ tab = tab_id(tab) }, function(err, result)
+    if err then
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+      return
+    end
+    result = result or {}
+    local id = result.tab or result.tab_id
+    if id ~= nil then
+      remember_tab(tab, id)
+    end
+    if result.workspace_root then
+      chat.setup({ workspace_root = result.workspace_root })
+      debug.setup({ workspace_root = result.workspace_root })
+      shell.setup({ workspace_root = result.workspace_root })
+    end
+  end)
+  if vim.env.MINI_HARNESS_NO_AUTOSTART ~= '1' then
+    pcall(vim.cmd, 'startinsert')
+  end
+end
+
+local function cancel_turn()
+  rpc.repl_cancel(tab_id(current_tab()), {})
+end
+
+local function refresh()
+  local tab = tab_id(current_tab())
+  rpc.view_resync(tab, {})
+  rpc.log_resync(tab, {})
+end
+
+local HELP_LINES = {
+  'mini-harness keymaps',
+  '',
+  '  <Space>1..6  sidebar: workers / servers / approvals / recordings / debug / settings',
+  '  <Space>b     toggle sidebar',
+  '  <Space>n     new tab',
+  '  <Space>x     cancel current turn',
+  '  <Space>r     refresh view and logs',
+  '  <Space>?     this help',
+  '  gt / gT      next / previous tab',
+  '',
+  '  prompt: <C-CR> send, <CR> newline, <Tab> complete, <C-p>/<C-n> history',
+  '  diff:   a allow once, s session, e edited, r deny, q close',
+  '  chat:   <CR> fold tool block, gf open file',
+  '  log:    1..5 level, T target, F follow, <CR> detail, C clear, E export',
+  '  cast:   Space pause, arrows seek, <> speed, 0..9 percent, q quit',
+  '',
+  '  press q, <Esc> or <Space>? to close',
+}
+
+local help_win, help_buf
+
+local function close_help()
+  if help_win and vim.api.nvim_win_is_valid(help_win) then
+    pcall(vim.api.nvim_win_close, help_win, true)
+  end
+  help_win = nil
+end
+
+local function show_help()
+  if help_win and vim.api.nvim_win_is_valid(help_win) then
+    close_help()
+    return
+  end
+  help_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[help_buf].buftype = 'nofile'
+  vim.bo[help_buf].bufhidden = 'wipe'
+  vim.bo[help_buf].swapfile = false
+  vim.bo[help_buf].modifiable = false
+  vim.api.nvim_buf_set_lines(help_buf, 0, -1, false, HELP_LINES)
+  local width = math.max(40, math.min(vim.o.columns - 4, 78))
+  local height = math.min(#HELP_LINES, math.max(6, vim.o.lines - 6))
+  help_win = vim.api.nvim_open_win(help_buf, true, {
+    relative = 'editor',
+    style = 'minimal',
+    border = 'rounded',
+    title = ' mini-harness help ',
+    title_pos = 'center',
+    width = width,
+    height = height,
+    row = math.max(1, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.max(1, math.floor((vim.o.columns - width) / 2) - 1),
+  })
+  for _, lhs in ipairs({ 'q', '<Esc>', '<Space>?' }) do
+    vim.keymap.set('n', lhs, close_help, { buffer = help_buf, silent = true, nowait = true })
+  end
+end
+
+for index, name in ipairs(sidebar.PANELS) do
+  map('<Space>' .. index, function()
+    sidebar.open(name, current_tab())
+  end, 'mini-harness ' .. name .. ' panel')
+end
+map('<Space>b', toggle_sidebar, 'toggle sidebar')
+map('<Space>n', new_tab, 'new mini-harness tab')
+map('<Space>x', cancel_turn, 'cancel current turn')
+map('<Space>r', refresh, 'refresh view and logs')
+map('<Space>?', show_help, 'keymap help')
+map('gt', function()
+  vim.cmd('tabnext')
+end, 'next tab')
+map('gT', function()
+  vim.cmd('tabprevious')
+end, 'previous tab')
+
+vim.api.nvim_create_autocmd('TabEnter', {
+  callback = function()
+    if rpc.is_running() and layouts[current_tab()] then
+      rpc.tab_focus(tab_id(current_tab()), {})
+    end
+  end,
+  desc = 'mini-harness tab focus',
 })
 
 vim.api.nvim_create_autocmd('VimLeavePre', {
@@ -174,3 +845,84 @@ vim.api.nvim_create_autocmd('VimLeavePre', {
     rpc.stop()
   end,
 })
+
+pcall(vim.api.nvim_create_user_command, 'MhHelp', show_help, { desc = 'mini-harness keymaps' })
+pcall(vim.api.nvim_create_user_command, 'MhNewTab', new_tab, { desc = 'open a new mini-harness tab' })
+
+-- Start the bridge only outside headless tests. -----------------------------
+
+local function start_bridge()
+  if vim.env.MINI_HARNESS_NO_BRIDGE == '1' then
+    return
+  end
+  local bin = vim.env.MINI_HARNESS_BIN
+  if not bin or bin == '' then
+    notify('MINI_HARNESS_BIN is not set; start the UI with mini_harness ui', vim.log.levels.ERROR)
+    return
+  end
+  local ok, args = pcall(vim.json.decode, vim.env.MINI_HARNESS_BRIDGE_ARGS or '[]')
+  local initial = current_tab()
+  rpc.start({
+    bin = bin,
+    args = ok and args or {},
+    tab = tab_id(initial),
+    handlers = handlers,
+    on_ready = function(result)
+      local id = result.tab or result.tab_id
+      if id ~= nil then
+        remember_tab(initial, id)
+      end
+      if result.workspace_root then
+        chat.setup({ workspace_root = result.workspace_root })
+        debug.setup({ workspace_root = result.workspace_root })
+        shell.setup({ workspace_root = result.workspace_root })
+      end
+      rpc.log_subscribe(tab_id(current_tab()), { min_level = 'info' })
+      if result.harness_bin then
+        _G.mini_harness.harness_bin = result.harness_bin
+      end
+    end,
+  })
+end
+
+local initial_tab = current_tab()
+remember_tab(initial_tab, vim.api.nvim_tabpage_get_number(initial_tab))
+ensure_layout(initial_tab)
+open_default_sidebar(initial_tab)
+
+_G.mini_harness = {
+  chat = chat,
+  prompt = prompt,
+  picker = picker,
+  sidebar = sidebar,
+  debug = debug,
+  cast = cast,
+  shell = shell,
+  diff = diff,
+  rpc = rpc,
+  health = health,
+  layout = ensure_layout,
+  layouts = layouts,
+  tab_id = tab_id,
+  resolve_tab = resolve_tab,
+  handlers = handlers,
+  status = ui,
+  help = show_help,
+  new_tab = new_tab,
+}
+
+if vim.env.MINI_HARNESS_NO_AUTOSTART ~= '1' then
+  vim.api.nvim_create_autocmd('VimEnter', {
+    once = true,
+    callback = function()
+      local st = ensure_layout(current_tab())
+      if st and valid_win(st.prompt, current_tab()) then
+        vim.api.nvim_set_current_win(st.prompt)
+        pcall(vim.cmd, 'startinsert')
+      end
+      start_bridge()
+    end,
+  })
+end
+
+return _G.mini_harness

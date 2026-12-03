@@ -21,6 +21,8 @@ local cast = load('cast')
 local shell = load('shell')
 local sidebar = load('sidebar')
 local health = load('health')
+local rpc = load('rpc')
+local diff = load('diff')
 
 local total, failed = 0, 0
 
@@ -330,6 +332,236 @@ test('health: provider checks', function()
     end
   end
   eq(version_ok, true)
+end)
+
+test('diff: AllowOnce restores origin tab/window and closes the diff tab', function()
+  local origin_tab = vim.api.nvim_get_current_tabpage()
+  local origin_win = vim.api.nvim_get_current_win()
+  local tabs_before = #vim.api.nvim_list_tabpages()
+  local sent
+  diff.setup({
+    decide = function(payload, cb)
+      sent = payload
+      cb(nil, { ok = true })
+    end,
+  })
+  local id = 'approval-once'
+  ok(diff.open({
+    approval_id = id,
+    tab = 't1',
+    path = 'src/lib.rs',
+    old = 'old line',
+    new = 'new line',
+    hash = 'hash-once',
+  }))
+  ok(diff.is_open(id))
+  eq(#vim.api.nvim_list_tabpages(), tabs_before + 1)
+  ok(vim.api.nvim_get_current_tabpage() ~= origin_tab)
+
+  local bufs = diff.buffers(id)
+  ok(bufs and #bufs == 2, 'missing diff buffers')
+  local has_allow = false
+  for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(bufs[2], 'n')) do
+    if mapping.lhs == 'a' then
+      has_allow = true
+    end
+  end
+  ok(has_allow, 'AllowOnce keymap missing')
+
+  ok(diff.decide(id, 'AllowOnce'))
+  eq(sent.decision, 'AllowOnce')
+  eq(sent.approval_id, id)
+  eq(sent.shown_hash, 'hash-once')
+  eq(sent.tab, 't1')
+  eq(vim.api.nvim_get_current_tabpage(), origin_tab)
+  eq(vim.api.nvim_get_current_win(), origin_win)
+  eq(#vim.api.nvim_list_tabpages(), tabs_before)
+  ok(not diff.is_open(id))
+end)
+
+test('diff: AllowSession and AllowEdited bind the shown hash', function()
+  local sent
+  diff.setup({
+    decide = function(payload, cb)
+      sent = payload
+      cb(nil, { ok = true })
+    end,
+  })
+
+  local session_id = 'approval-session'
+  diff.open({
+    approval_id = session_id,
+    tab = 't2',
+    path = 'src/session.rs',
+    old = 'a',
+    new = 'b',
+    hash = 'hash-session',
+  })
+  ok(diff.decide(session_id, 'AllowSession'))
+  eq(sent.decision, 'AllowSession')
+  eq(sent.shown_hash, 'hash-session')
+  eq(sent.tab, 't2')
+
+  local edited_id = 'approval-edited'
+  diff.open({
+    approval_id = edited_id,
+    tab = 't2',
+    path = 'src/edit.rs',
+    old = 'before',
+    new = 'after',
+    hash = 'hash-edited',
+  })
+  local bufs = diff.buffers(edited_id)
+  ok(bufs and #bufs == 2)
+  vim.api.nvim_buf_set_lines(bufs[2], 0, -1, false, { 'edited', 'content' })
+  ok(diff.decide(edited_id, 'AllowEdited'))
+  eq(sent.decision, 'AllowEdited')
+  eq(sent.content, 'edited\ncontent')
+  eq(sent.shown_hash, 'hash-edited')
+  eq(sent.tab, 't2')
+end)
+
+test('diff: opens from insert mode and Deny keeps the shown hash', function()
+  local sent
+  diff.setup({
+    decide = function(payload, cb)
+      sent = payload
+      cb(nil, { ok = true })
+    end,
+  })
+  local origin_tab = vim.api.nvim_get_current_tabpage()
+  local origin_win = vim.api.nvim_get_current_win()
+  local tabs_before = #vim.api.nvim_list_tabpages()
+  local id = 'approval-deny'
+
+  vim.cmd('startinsert')
+  local opened, err = pcall(diff.open, {
+    approval_id = id,
+    tab = 't3',
+    path = 'src/deny.rs',
+    old = 'old',
+    new = 'new',
+    hash = 'hash-deny',
+  })
+  pcall(vim.cmd, 'stopinsert')
+  ok(opened, err)
+  ok(diff.is_open(id), 'diff refused to open from insert mode')
+  ok(diff.decide(id, 'Deny'))
+  eq(sent.decision, 'Deny')
+  eq(sent.shown_hash, 'hash-deny')
+  eq(sent.tab, 't3')
+  eq(vim.api.nvim_get_current_tabpage(), origin_tab)
+  eq(vim.api.nvim_get_current_win(), origin_win)
+  eq(#vim.api.nvim_list_tabpages(), tabs_before)
+end)
+
+test('rpc: tab-tagged requests are framed correctly', function()
+  local line = rpc.encode_tab('repl/submit', 't9', { text = 'hello' }, 42)
+  local msg = vim.json.decode(line)
+  eq(msg.jsonrpc, '2.0')
+  eq(msg.id, 42)
+  eq(msg.method, 'repl/submit')
+  eq(msg.params.tab, 't9')
+  eq(msg.params.text, 'hello')
+
+  local tagged = rpc.with_tab('t2', { x = 1 })
+  eq(tagged.tab, 't2')
+  eq(tagged.x, 1)
+
+  line = rpc.encode_tab('view/resync', 't3', nil, 7)
+  msg = vim.json.decode(line)
+  eq(msg.params.tab, 't3')
+end)
+
+test('rpc: dispatches tab-tagged notifications and buffered lines', function()
+  local got = {}
+  rpc.set_handlers({
+    ['view/patch'] = function(params)
+      got.patch = params
+    end,
+    ['status/update'] = function(params)
+      got.status = params
+    end,
+    ['view/snapshot'] = function(params)
+      got.snapshot = params
+    end,
+  })
+  rpc.feed({
+    '{"jsonrpc":"2.0","tab":"t3","method":"view/patch","params":{"rev":1}}',
+    '{"jsonrpc":"2.0","method":"status/update","params":{"tab":"t4","busy":true}}',
+    '',
+  })
+  eq(got.patch.tab, 't3')
+  eq(got.patch.rev, 1)
+  eq(got.status.tab, 't4')
+  eq(got.status.busy, true)
+
+  -- A line split across two stdout writes must be buffered until complete.
+  rpc.feed({ '{"jsonrpc":"2.0","tab":"t5",' })
+  rpc.feed({ '"method":"view/snapshot","params":{"rev":2}}', '' })
+  eq(got.snapshot.tab, 't5')
+  eq(got.snapshot.rev, 2)
+  rpc.set_handlers({})
+end)
+
+test('init: loads isolated native layout without vim.ui.input', function()
+  vim.env.MINI_HARNESS_NO_AUTOSTART = '1'
+  vim.cmd('tabnew')
+  local tab = vim.api.nvim_get_current_tabpage()
+
+  local old_input, old_select = vim.ui.input, vim.ui.select
+  local legacy_used = false
+  vim.ui.input = function()
+    legacy_used = true
+    error('legacy vim.ui.input chat path must not be used')
+  end
+  vim.ui.select = function()
+    legacy_used = true
+    error('legacy vim.ui.select path must not be used')
+  end
+  local loaded, err = pcall(load, 'init')
+  vim.ui.input, vim.ui.select = old_input, old_select
+  ok(loaded, err)
+  eq(legacy_used, false)
+
+  eq(vim.v.servername, '')
+  local mh = _G.mini_harness
+  ok(mh, 'init did not expose _G.mini_harness')
+  local cbuf = mh.chat.get(tab)
+  local pbuf = mh.prompt.get(tab)
+  ok(vim.fn.bufwinid(cbuf) ~= -1, 'native chat buffer is not in the layout')
+  ok(vim.fn.bufwinid(pbuf) ~= -1, 'native prompt buffer is not in the layout')
+  ok(#vim.api.nvim_tabpage_list_wins(tab) >= 2, 'chat + prompt split missing')
+
+  eq(vim.o.exrc, false)
+  eq(vim.o.modeline, false)
+  eq(vim.o.modelineexpr, false)
+  eq(vim.o.swapfile, false)
+  eq(vim.o.undofile, false)
+  eq(vim.o.shadafile, 'NONE')
+  eq(vim.o.showtabline, 2)
+  eq(vim.o.laststatus, 3)
+  eq(vim.o.splitkeep, 'screen')
+  eq(vim.o.termguicolors, true)
+  eq(vim.o.mouse, 'a')
+  eq(vim.g.mapleader, ' ')
+
+  ok(find(vim.o.tabline, 'MhTabline'))
+  ok(find(vim.o.winbar, 'MhWinbar'))
+  ok(find(vim.o.statusline, 'MhStatusline'))
+  ok(find(_G.MhTabline(), 'local'))
+  mh.handlers['view/snapshot']({
+    tab = mh.tab_id(tab),
+    status = { model = 'sonnet', busy = true, workers = 3 },
+  })
+  ok(find(_G.MhTabline(), 'sonnet'), 'status/update did not reach the tabline')
+  ok(find(_G.MhStatusline(), 'W:3'), 'worker count did not reach the statusline')
+  ok(#vim.api.nvim_get_runtime_file('lua/mini_harness/health.lua', false) > 0,
+    'runtime dir was not added to runtimepath')
+
+  for _, lhs in ipairs({ '<Space>1', '<Space>2', '<Space>3', '<Space>4', '<Space>5', '<Space>6', '<Space>b', '<Space>n', '<Space>x', '<Space>r', '<Space>?', 'gt', 'gT' }) do
+    ok(vim.fn.maparg(lhs, 'n') ~= '', 'missing keymap ' .. lhs)
+  end
 end)
 
 print(('\n%d tests, %d failed'):format(total, failed))

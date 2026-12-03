@@ -1,15 +1,20 @@
 -- NDJSON JSON-RPC 2.0 client for the `nvim-bridge` child process.
+--
+-- The bridge hosts one `ReplCore` per Neovim tabpage. Every tab-scoped request
+-- and notification therefore carries a `tab` field; the helpers below make
+-- that hard to forget, while `request` remains available for custom calls.
 local M = {}
 
 local TIMEOUT_MS = 30000
 local MAX_LINE = 1024 * 1024
+local uv = vim.uv or vim.loop
 
 local job, next_id, partial = nil, 0, ''
 local pending, handlers = {}, {}
 M.session_id = 's1'
 
 local function notify_error(msg)
-  vim.notify('mini-harness: ' .. msg, vim.log.levels.ERROR)
+  vim.notify('mini-harness: ' .. tostring(msg), vim.log.levels.ERROR)
 end
 
 local function finish(id, err, result)
@@ -18,8 +23,10 @@ local function finish(id, err, result)
     return
   end
   pending[id] = nil
-  entry.timer:stop()
-  entry.timer:close()
+  if entry.timer then
+    pcall(entry.timer.stop, entry.timer)
+    pcall(entry.timer.close, entry.timer)
+  end
   if entry.cb then
     entry.cb(err, result)
   elseif err then
@@ -27,8 +34,21 @@ local function finish(id, err, result)
   end
 end
 
-local function dispatch(line)
-  if line == '' then
+local function normalize_params(msg)
+  local params = msg.params
+  if type(params) ~= 'table' then
+    params = {}
+  end
+  -- Accept both {"tab": "t1", "params": {...}} and params.tab.
+  if params.tab == nil then
+    params.tab = msg.tab or msg.tab_id or msg.tabId
+  end
+  return params
+end
+
+--- Decode and dispatch one complete NDJSON line.
+function M.dispatch(line)
+  if line == nil or line == '' then
     return
   end
   local ok, msg = pcall(vim.json.decode, line, { luanil = { object = true, array = true } })
@@ -37,9 +57,10 @@ local function dispatch(line)
     return
   end
   if msg.method then
+    local params = normalize_params(msg)
     local handler = handlers[msg.method]
     if handler then
-      local success, err = pcall(handler, msg.params or {})
+      local success, err = pcall(handler, params)
       if not success then
         notify_error(msg.method .. ' failed: ' .. tostring(err))
       end
@@ -47,38 +68,81 @@ local function dispatch(line)
   elseif msg.id ~= nil then
     finish(msg.id, msg.error, msg.result)
   elseif msg.error then
-    notify_error(msg.error.message)
+    notify_error(msg.error.message or tostring(msg.error))
   end
 end
 
--- `data` is split on newlines: the first item continues the previous chunk and the
--- last one is an unfinished line.
+-- `data` is split on newlines: the first item continues the previous chunk and
+-- the last one is an unfinished line.
 function M.feed(data)
-  partial = partial .. data[1]
+  partial = partial .. (data[1] or '')
   for i = 2, #data do
     local line = partial
-    partial = data[i]
-    dispatch(line)
+    partial = data[i] or ''
+    M.dispatch(line)
   end
 end
 
 function M.set_handlers(h)
-  handlers = h
+  handlers = h or {}
+end
+
+function M.is_running()
+  return job ~= nil
+end
+
+--- Copy params and attach the owning tab (never mutate the caller's table).
+function M.with_tab(tab, params)
+  if params == nil then
+    params = vim.empty_dict()
+  elseif type(params) ~= 'table' then
+    params = { value = params }
+  end
+  local tagged = vim.tbl_extend('force', {}, params)
+  if tab ~= nil then
+    tagged.tab = tab
+  elseif next(tagged) == nil then
+    tagged = vim.empty_dict()
+  end
+  return tagged
+end
+
+--- Encode a complete request frame. Exposed so tests can inspect framing.
+function M.encode(method, params, id)
+  -- JSON-RPC params must always be an object, never an empty array.
+  if params == nil or (type(params) == 'table' and next(params) == nil) then
+    params = vim.empty_dict()
+  end
+  return vim.json.encode({ jsonrpc = '2.0', id = id, method = method, params = params })
+end
+
+function M.encode_tab(method, tab, params, id)
+  return M.encode(method, M.with_tab(tab, params), id)
 end
 
 function M.request(method, params, cb)
   if not job then
-    notify_error('bridge is not running; restart the UI')
+    local err = { code = 0, message = 'bridge is not running; restart the UI' }
+    if cb then
+      cb(err)
+    else
+      notify_error(err.message)
+    end
     return
+  end
+  if params == nil then
+    params = vim.empty_dict()
+  elseif type(params) == 'table' and next(params) == nil then
+    params = vim.empty_dict()
   end
   next_id = next_id + 1
   local id = next_id
-  local line = vim.json.encode({ jsonrpc = '2.0', id = id, method = method, params = params })
+  local line = M.encode(method, params, id)
   if #line > MAX_LINE then
     notify_error('request too large; shorten it')
     return
   end
-  local timer = vim.uv.new_timer()
+  local timer = uv.new_timer()
   pending[id] = { cb = cb, timer = timer }
   timer:start(TIMEOUT_MS, 0, vim.schedule_wrap(function()
     finish(id, { code = 0, message = method .. ' timed out' })
@@ -86,19 +150,140 @@ function M.request(method, params, cb)
   if vim.fn.chansend(job, line .. '\n') == 0 then
     finish(id, { code = 0, message = 'failed to write to bridge' })
   end
+  return id
 end
 
-function M.action(name, args, cb)
-  if next(args) == nil then
+--- Tab-scoped request. This is the default for everything after tab/open.
+function M.request_tab(method, tab, params, cb)
+  if type(params) == 'function' then
+    cb = params
+    params = nil
+  end
+  return M.request(method, M.with_tab(tab, params), cb)
+end
+
+-- Outbound protocol helpers -------------------------------------------------
+
+function M.ui_init(params, cb)
+  return M.request('ui/init', params or {}, cb)
+end
+
+function M.tab_open(params, cb)
+  if type(params) == 'function' then
+    cb = params
+    params = nil
+  end
+  return M.request('tab/open', params or {}, cb)
+end
+
+function M.tab_close(tab, params, cb)
+  return M.request_tab('tab/close', tab, params, cb)
+end
+
+function M.tab_focus(tab, params, cb)
+  return M.request_tab('tab/focus', tab, params, cb)
+end
+
+function M.repl_submit(tab, text, cb)
+  if type(text) == 'table' then
+    return M.request_tab('repl/submit', tab, text, cb)
+  end
+  return M.request_tab('repl/submit', tab, { text = text or '' }, cb)
+end
+
+function M.repl_cancel(tab, params, cb)
+  return M.request_tab('repl/cancel', tab, params, cb)
+end
+
+function M.repl_complete(tab, params, cb)
+  return M.request_tab('repl/complete', tab, params, cb)
+end
+
+function M.approval_decide(tab, params, cb)
+  return M.request_tab('approval/decide', tab, params, cb)
+end
+
+function M.ui_pick_result(tab, params, cb)
+  return M.request_tab('ui/pick_result', tab, params, cb)
+end
+
+function M.view_resync(tab, params, cb)
+  return M.request_tab('view/resync', tab, params, cb)
+end
+
+function M.log_subscribe(tab, params, cb)
+  return M.request_tab('log/subscribe', tab, params, cb)
+end
+
+function M.log_resync(tab, params, cb)
+  return M.request_tab('log/resync', tab, params, cb)
+end
+
+function M.log_clear(tab, params, cb)
+  return M.request_tab('log/clear', tab, params, cb)
+end
+
+function M.log_export(tab, params, cb)
+  if type(params) == 'string' then
+    params = { path = params }
+  end
+  return M.request_tab('log/export', tab, params, cb)
+end
+
+function M.log_get(tab, params, cb)
+  if type(params) == 'number' or type(params) == 'string' then
+    params = { seq = params }
+  end
+  return M.request_tab('log/get', tab, params, cb)
+end
+
+function M.panel_action(tab, params, cb)
+  return M.request_tab('panel/action', tab, params, cb)
+end
+
+function M.cast_open(tab, params, cb)
+  return M.request_tab('cast/open', tab, params, cb)
+end
+
+function M.cast_ctl(tab, params, cb)
+  return M.request_tab('cast/ctl', tab, params, cb)
+end
+
+function M.cast_close(tab, params, cb)
+  return M.request_tab('cast/close', tab, params, cb)
+end
+
+function M.shell_input(tab, data, cb)
+  if type(data) == 'table' then
+    return M.request_tab('shell/input', tab, data, cb)
+  end
+  return M.request_tab('shell/input', tab, { data = data or '' }, cb)
+end
+
+function M.shell_resize(tab, params, cb)
+  return M.request_tab('shell/resize', tab, params, cb)
+end
+
+function M.shell_close(tab, params, cb)
+  return M.request_tab('shell/close', tab, params, cb)
+end
+
+--- Backward-compatible single-session action helper.
+function M.ui_action(name, args, cb)
+  if next(args or {}) == nil then
     args = vim.empty_dict()
   end
-  M.request('ui/action', { action = name, args = args }, cb)
+  return M.request('ui/action', { action = name, args = args }, cb)
 end
 
+M.action = M.ui_action
+
+-- Lifecycle -----------------------------------------------------------------
+
 function M.start(opts)
-  handlers = opts.handlers
+  handlers = opts.handlers or handlers
   local cmd = { opts.bin, 'nvim-bridge' }
-  vim.list_extend(cmd, opts.args)
+  vim.list_extend(cmd, opts.args or {})
   local stderr_tail = {}
   local id = vim.fn.jobstart(cmd, {
     rpc = false,
@@ -126,36 +311,69 @@ function M.start(opts)
     end,
   })
   if id <= 0 then
-    notify_error('cannot start bridge: ' .. opts.bin)
+    notify_error('cannot start bridge: ' .. tostring(opts.bin))
     return
   end
   job = id
   local version = vim.version()
-  M.request('ui/init', {
+  M.ui_init({
     protocol = 1,
     nvim_version = ('%d.%d.%d'):format(version.major, version.minor, version.patch),
     width = vim.o.columns,
     height = vim.o.lines,
-    panels = { 'chat', 'workers', 'approvals', 'settings', 'logs' },
+    panels = opts.panels or { 'workers', 'servers', 'approvals', 'recordings', 'debug', 'settings' },
+    tab = opts.tab,
   }, function(err, result)
     if err then
       notify_error(err.message)
       return
     end
-    M.session_id = result.session_id
+    if result and result.session_id then
+      M.session_id = result.session_id
+    end
     if opts.on_ready then
-      opts.on_ready(result)
+      opts.on_ready(result or {})
     end
   end)
 end
+
+-- Canonical method -> helper table (handy for introspection and tests).
+M.methods = {
+  ['ui/init'] = M.ui_init,
+  ['tab/open'] = M.tab_open,
+  ['tab/close'] = M.tab_close,
+  ['tab/focus'] = M.tab_focus,
+  ['repl/submit'] = M.repl_submit,
+  ['repl/cancel'] = M.repl_cancel,
+  ['repl/complete'] = M.repl_complete,
+  ['approval/decide'] = M.approval_decide,
+  ['ui/pick_result'] = M.ui_pick_result,
+  ['view/resync'] = M.view_resync,
+  ['log/subscribe'] = M.log_subscribe,
+  ['log/resync'] = M.log_resync,
+  ['log/clear'] = M.log_clear,
+  ['log/export'] = M.log_export,
+  ['log/get'] = M.log_get,
+  ['panel/action'] = M.panel_action,
+  ['cast/open'] = M.cast_open,
+  ['cast/ctl'] = M.cast_ctl,
+  ['cast/close'] = M.cast_close,
+  ['shell/input'] = M.shell_input,
+  ['shell/resize'] = M.shell_resize,
+  ['shell/close'] = M.shell_close,
+  ['ui/action'] = M.ui_action,
+}
 
 -- Closing stdin tells the bridge to cancel its session and exit.
 function M.stop()
   if job then
     local id = job
-    vim.fn.chanclose(id, 'stdin')
-    vim.fn.jobwait({ id }, 3000)
     job = nil
+    pcall(vim.fn.chanclose, id, 'stdin')
+    pcall(vim.fn.jobwait, { id }, 3000)
+    for request_id in pairs(pending) do
+      finish(request_id, { code = 0, message = 'bridge stopped' })
+    end
   end
 end
 
