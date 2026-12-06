@@ -111,7 +111,20 @@ pub async fn run_mcp_stdio_server(
 
 /// Runs an MCP NDJSON stdio proxy forwarding `tools/call` to a remote harness bridge.
 pub async fn run_mcp_proxy_stdio(bridge_addr: &str) -> anyhow::Result<()> {
-    run_mcp_proxy_stdio_with_schemas(bridge_addr, tool_schemas(), None).await
+    run_mcp_proxy_stdio_with_tools(bridge_addr, None).await
+}
+
+/// Runs an MCP NDJSON stdio proxy forwarding `tools/call` to a remote harness bridge,
+/// optionally restricting `tools/list` and `tools/call` to `tools`.
+pub async fn run_mcp_proxy_stdio_with_tools(
+    bridge_addr: &str,
+    tools: Option<Vec<String>>,
+) -> anyhow::Result<()> {
+    let schemas = match tools {
+        Some(names) => select_tool_schemas(&names)?,
+        None => tool_schemas(),
+    };
+    run_mcp_proxy_stdio_with_schemas(bridge_addr, schemas, None).await
 }
 
 /// Runs an MCP NDJSON stdio proxy with a custom `tools/list` schema list and an
@@ -215,6 +228,16 @@ async fn handle_proxy_request(
             Ok(parsed) => parsed,
             Err(err_resp) => return Some(err_resp),
         };
+        if !schemas
+            .iter()
+            .any(|s| s.get("name").and_then(Value::as_str) == Some(name))
+        {
+            return Some(rpc_error(
+                id,
+                -32602,
+                &format!("Tool `{name}` is not enabled on this MCP server"),
+            ));
+        }
         let (output, is_error) = match bridge_rpc
             .request(
                 "harness/tool_call",
@@ -616,5 +639,28 @@ mod tests {
         // Default (unrestricted) behaviour is unchanged.
         let resp = handle_mcp_request(&guard, &list).await.unwrap();
         assert!(resp["result"]["tools"].as_array().unwrap().len() > 1);
+    }
+
+    #[tokio::test]
+    async fn handle_proxy_request_rejects_excluded_tool_before_forwarding() {
+        let (a, _b) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(a);
+        let (rpc, _req_rx, _notif_rx) = RpcClient::spawn(r, w);
+        let schemas = select_tool_schemas(&["read".into()]).unwrap();
+
+        let blocked = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "shell", "arguments": { "command": "echo nope" } }
+        });
+        let resp = handle_proxy_request(&rpc, &schemas, &blocked)
+            .await
+            .unwrap();
+        assert_eq!(resp["id"], 7);
+        assert_eq!(resp["error"]["code"], -32602);
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("Tool `shell` is not enabled"), "{msg}");
+        assert!(resp.get("result").is_none());
     }
 }

@@ -2,7 +2,7 @@
 compile_error!("enable at least one of: worker, client, server");
 
 #[cfg(feature = "client")]
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 #[cfg(feature = "client")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -14,10 +14,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[cfg(feature = "client")]
 use mini_harness::acp::AcpSession;
+#[cfg(feature = "client")]
+use mini_harness::acp::callbacks::{HarnessEvent, PermissionDecision};
 #[cfg(any(feature = "client", feature = "server"))]
 use mini_harness::config::BackendPreset;
 #[cfg(feature = "client")]
-use mini_harness::config::HarnessConfig;
+use mini_harness::config::{HarnessConfig, parse_backend_name};
 #[cfg(any(feature = "client", feature = "worker"))]
 use mini_harness::config::PermissionMode;
 #[cfg(feature = "client")]
@@ -37,13 +39,15 @@ use mini_harness::fleet::proto::AdvisorPolicy;
 use mini_harness::fleet::worker::run_worker;
 #[cfg(feature = "client")]
 use mini_harness::history::HistoryStore;
-use mini_harness::mcp::{run_mcp_proxy_stdio, run_mcp_stdio_server};
+use mini_harness::mcp::{run_mcp_proxy_stdio_with_tools, run_mcp_stdio_server};
 #[cfg(feature = "client")]
 use mini_harness::repl::run_repl;
 #[cfg(feature = "server")]
 use mini_harness::serve_cli::{self, ServeArgs, serve_has_flags};
 #[cfg(feature = "client")]
-use mini_harness::session::{OutputFilter, SessionSwitcher, run_oneshot};
+use mini_harness::session::{
+    OutputFilter, SessionSwitcher, resolve_allowed_tools, run_oneshot,
+};
 use mini_harness::settings::{
     HarnessSettings, default_settings_path, format_advisor_model_setting,
     format_compact_model_setting, load_settings, parse_model_spec, save_settings,
@@ -52,7 +56,9 @@ use mini_harness::settings::{
 use mini_harness::tls::TlsClientOptions;
 #[cfg(feature = "server")]
 use mini_harness::tls::generate_self_signed_cert;
-use mini_harness::tools::WorkspaceGuard;
+#[cfg(feature = "client")]
+use mini_harness::tools::Toolset;
+use mini_harness::tools::{WorkspaceGuard, parse_harness_tool_spec};
 use mini_harness::tools::edit::{EditArgs, run_edit};
 use mini_harness::tools::ls::{LsArgs, run_ls};
 use mini_harness::tools::read::{ReadArgs, run_read};
@@ -193,12 +199,15 @@ impl TlsClientArgs {
     }
 }
 
+#[cfg(feature = "client")]
+type OutputFilterArg = OutputFilter;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "mini_harness",
     version,
     about = "Minimal ACP CLI harness",
-    after_help = "Examples:\n  mini_harness --backend agy\n  mini_harness --backend claude --model sonnet --reasoning high --repl\n  mini_harness tls-keygen --out-dir ./certs --san 127.0.0.1 --san myhost\n  mini_harness serve --listen 0.0.0.0:7878 --token secret --worker-token wsec --ctl-token csec --tls-cert ./certs/server.crt --tls-key ./certs/server.key\n  mini_harness connect 127.0.0.1:7878 --token secret --tls-ca ./certs/server.crt --reasoning medium\n  mini_harness worker 127.0.0.1:7878 --token wsec --tls-ca ./certs/server.crt --tag gpu --cwd /path/to/repo\n  mini_harness fleet -s 127.0.0.1:7878 --token csec --tls-ca ./certs/server.crt list\n  mini_harness fleet -s 127.0.0.1:7878 exec all -- uname -a\n  mini_harness fleet -s 127.0.0.1:7878 prompt tag:gpu --reasoning high -p \"check gpu status\"\n  mini_harness settings compact-model claude/haiku\n  mini_harness history && mini_harness -c"
+    after_help = "Examples:\n  mini_harness --backend agy\n  mini_harness --backend claude --model sonnet --reasoning high --repl\n  mini_harness advise -p \"Review this architecture\"\n  cat design.md | mini_harness advise --model agy/claude-opus-5-5 --fallback claude/opus\n  mini_harness advise --read-only \"Audit crates/server/src/admin/auth.rs\"\n  mini_harness tls-keygen --out-dir ./certs --san 127.0.0.1 --san myhost\n  mini_harness serve --listen 0.0.0.0:7878 --token secret --worker-token wsec --ctl-token csec --tls-cert ./certs/server.crt --tls-key ./certs/server.key\n  mini_harness connect 127.0.0.1:7878 --token secret --tls-ca ./certs/server.crt --reasoning medium\n  mini_harness worker 127.0.0.1:7878 --token wsec --tls-ca ./certs/server.crt --tag gpu --cwd /path/to/repo\n  mini_harness fleet -s 127.0.0.1:7878 --token csec --tls-ca ./certs/server.crt list\n  mini_harness fleet -s 127.0.0.1:7878 exec all -- uname -a\n  mini_harness fleet -s 127.0.0.1:7878 prompt tag:gpu --reasoning high -p \"check gpu status\"\n  mini_harness settings compact-model claude/haiku\n  mini_harness history && mini_harness -c"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -235,6 +244,16 @@ struct Cli {
     #[cfg(feature = "client")]
     #[arg(long, default_value_t = false)]
     allow_agent_tools: bool,
+
+    /// Restrict available harness tools to a named toolset
+    #[cfg(feature = "client")]
+    #[arg(long, value_enum)]
+    toolset: Option<Toolset>,
+
+    /// Comma-separated list of harness tools, groups, or toolsets
+    #[cfg(feature = "client")]
+    #[arg(long, value_name = "SPEC")]
+    tools: Option<String>,
 
     #[cfg(feature = "client")]
     #[arg(long, default_value_t = false)]
@@ -365,6 +384,14 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_agent_tools: bool,
 
+        /// Restrict available harness tools to a named toolset
+        #[arg(long, value_enum)]
+        toolset: Option<Toolset>,
+
+        /// Comma-separated list of harness tools, groups, or toolsets
+        #[arg(long, value_name = "SPEC")]
+        tools: Option<String>,
+
         #[arg(long, default_value_t = false)]
         allow_outside_workspace: bool,
 
@@ -417,6 +444,10 @@ enum Commands {
         limit: usize,
     },
 
+    /// Consult an advisor model (one-shot, reads piped stdin as one prompt, tool-less by default)
+    #[cfg(feature = "client")]
+    Advise(AdviseArgs),
+
     /// Run local MCP stdio server rooted at --root
     #[command(name = "mcp-serve")]
     McpServe {
@@ -437,6 +468,10 @@ enum Commands {
     McpProxy {
         #[arg(long)]
         connect: String,
+
+        /// Only expose these tools (comma-separated; supports tool names, groups, or toolsets)
+        #[arg(long, value_delimiter = ',', env = "MINI_HARNESS_MCP_TOOLS")]
+        tools: Option<Vec<String>>,
     },
 
     /// Internal MCP stdio server for the web admin agent
@@ -479,6 +514,60 @@ enum Commands {
 
     /// Direct local tool execution for testing
     Tool(ToolCli),
+}
+
+#[cfg(feature = "client")]
+#[derive(Args, Debug)]
+#[command(
+    after_help = "Modes:\n  Tool-less (default): No MCP or built-in tools; answers directly from prompt and stdin.\n  --read-only:         Mounts read-only harness tools (ls, read, search) in plan mode.\n\nInput & Fallback:\n  Reads piped stdin as a single prompt (appended to -p or positional words when both are provided).\n  Use --fallback <backend>/<model>,... to try backup targets if the primary fails, times out, or returns empty.\n\nExamples:\n  mini_harness advise -p \"Review this architecture\"\n  cat design.md | mini_harness advise --model agy/claude-opus-5-5 --fallback claude/opus\n  mini_harness advise --read-only \"Audit crates/server/src/admin/auth.rs\""
+)]
+struct AdviseArgs {
+    /// Backend preset (agy, gemini, claude, claude-adapter, opencode, custom)
+    #[arg(short = 'b', long, value_parser = parse_backend_name)]
+    backend: Option<BackendPreset>,
+
+    /// Model name or <backend>/<model> (e.g. claude/opus, agy/claude-opus-5-5)
+    #[arg(short = 'm', long)]
+    model: Option<String>,
+
+    /// Reasoning effort level
+    #[arg(long, default_value = "high")]
+    reasoning: String,
+
+    /// Comma-separated fallback targets (<backend>/<model> or <backend>)
+    #[arg(long, value_delimiter = ',')]
+    fallback: Vec<String>,
+
+    /// Allow read-only workspace inspection tools (ls, read, search) in plan mode
+    #[arg(long, alias = "inspect")]
+    read_only: bool,
+
+    /// Working directory for the session
+    #[arg(long, default_value = ".")]
+    cwd: PathBuf,
+
+    /// Custom ACP command
+    #[arg(long)]
+    cmd: Option<String>,
+
+    /// Show agent thoughts on stderr (with --output-filter raw)
+    #[arg(long)]
+    show_thoughts: bool,
+
+    /// Per-target timeout in seconds (0 disables timeout)
+    #[arg(long, default_value_t = 300)]
+    timeout_secs: u64,
+
+    /// One-shot output detail: raw | clean | final
+    #[arg(long, value_enum, default_value_t = OutputFilterArg::Final)]
+    output_filter: OutputFilterArg,
+
+    /// Prompt text (if omitted, reads positional words and/or piped stdin)
+    #[arg(short = 'p', long)]
+    prompt: Option<String>,
+
+    /// Trailing positional prompt words (joined with spaces if -p is omitted)
+    prompt_words: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -788,6 +877,8 @@ async fn real_main() -> anyhow::Result<()> {
             prompt,
             permission,
             allow_agent_tools,
+            toolset,
+            tools,
             allow_outside_workspace,
             show_thoughts,
             repl,
@@ -817,6 +908,19 @@ async fn real_main() -> anyhow::Result<()> {
             let backend_label = backend
                 .map(|b| b.label().to_string())
                 .unwrap_or_else(|| "remote-default".to_string());
+            let use_repl = should_use_repl(repl);
+            let interactive = prompt.is_none()
+                && (use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
+            let default_toolset = if interactive {
+                Toolset::Interactive
+            } else {
+                Toolset::Cli
+            };
+            let allowed_tools = resolve_allowed_tools(
+                toolset,
+                tools.as_deref(),
+                default_toolset,
+            )?;
             let config = HarnessConfig {
                 backend: preset_opt.unwrap_or(BackendPreset::Agy),
                 custom_cmd: None,
@@ -830,10 +934,8 @@ async fn real_main() -> anyhow::Result<()> {
                 disable_mcp: false,
                 resume_session,
                 persist_history: !no_history,
+                allowed_tools: Some(allowed_tools),
             };
-            let use_repl = should_use_repl(repl);
-            let interactive = prompt.is_none()
-                && (use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
             let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
             let switcher = SessionSwitcher {
                 base_config: config,
@@ -866,15 +968,21 @@ async fn real_main() -> anyhow::Result<()> {
         }
         #[cfg(feature = "client")]
         Some(Commands::History { cwd, limit }) => print_history_command(cwd, limit),
+        #[cfg(feature = "client")]
+        Some(Commands::Advise(args)) => run_advise_command(args).await,
         Some(Commands::McpServe {
             root,
             allow_outside_workspace,
             tools,
         }) => {
             let guard = WorkspaceGuard::new(root, allow_outside_workspace)?;
+            let tools = expand_mcp_tools(tools)?;
             run_mcp_stdio_server(guard, tools).await
         }
-        Some(Commands::McpProxy { connect }) => run_mcp_proxy_stdio(&connect).await,
+        Some(Commands::McpProxy { connect, tools }) => {
+            let tools = expand_mcp_tools(tools)?;
+            run_mcp_proxy_stdio_with_tools(&connect, tools).await
+        }
         #[cfg(feature = "admin-web")]
         Some(Commands::AdminMcp { connect }) => {
             mini_harness::admin::tools::run_admin_mcp_stdio(&connect).await
@@ -927,6 +1035,19 @@ async fn real_main() -> anyhow::Result<()> {
                 } else {
                     cli.backend.label().to_string()
                 };
+                let use_repl = should_use_repl(cli.repl);
+                let interactive = cli.prompt.is_none()
+                    && (use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
+                let default_toolset = if interactive {
+                    Toolset::Interactive
+                } else {
+                    Toolset::Cli
+                };
+                let allowed_tools = resolve_allowed_tools(
+                    cli.toolset,
+                    cli.tools.as_deref(),
+                    default_toolset,
+                )?;
                 let config = HarnessConfig {
                     backend: effective_backend,
                     custom_cmd: cli.cmd,
@@ -940,10 +1061,8 @@ async fn real_main() -> anyhow::Result<()> {
                     disable_mcp: cli.no_mcp,
                     resume_session,
                     persist_history: !cli.no_history,
+                    allowed_tools: Some(allowed_tools),
                 };
-                let use_repl = should_use_repl(cli.repl);
-                let interactive = cli.prompt.is_none()
-                    && (use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
                 let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                 let switcher = SessionSwitcher {
                     base_config: config,
@@ -981,6 +1100,12 @@ async fn real_main() -> anyhow::Result<()> {
             }
         }
     }
+}
+
+fn expand_mcp_tools(tools: Option<Vec<String>>) -> anyhow::Result<Option<Vec<String>>> {
+    tools
+        .map(|raw| parse_harness_tool_spec(&raw.join(",")))
+        .transpose()
 }
 
 #[cfg(any(feature = "client", feature = "worker"))]
@@ -1850,4 +1975,538 @@ fn run_settings_command(action: Option<SettingsSubcommand>) -> anyhow::Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdviseTarget {
+    backend: BackendPreset,
+    model: Option<String>,
+}
+
+#[cfg(feature = "client")]
+fn parse_advise_target(
+    backend: Option<BackendPreset>,
+    model_spec: Option<&str>,
+    default_backend: BackendPreset,
+) -> anyhow::Result<AdviseTarget> {
+    let Some(raw) = model_spec else {
+        return Ok(AdviseTarget {
+            backend: backend.unwrap_or(default_backend),
+            model: None,
+        });
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("model specification cannot be empty");
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('/') {
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        if lhs.is_empty() || rhs.is_empty() {
+            bail!("invalid target spec `{trimmed}` (expected <backend>/<model>)");
+        }
+        let parsed_backend = parse_backend_name(lhs)?;
+        if let Some(explicit) = backend
+            && explicit != parsed_backend
+        {
+            bail!(
+                "conflicting backends: `--backend {explicit}` conflicts with target `{trimmed}`"
+            );
+        }
+        return Ok(AdviseTarget {
+            backend: parsed_backend,
+            model: Some(rhs.to_string()),
+        });
+    }
+    Ok(AdviseTarget {
+        backend: backend.unwrap_or(default_backend),
+        model: Some(trimmed.to_string()),
+    })
+}
+
+#[cfg(feature = "client")]
+fn parse_fallback_target(
+    raw: &str,
+    default_backend: BackendPreset,
+) -> anyhow::Result<AdviseTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("fallback target cannot be empty");
+    }
+    if !trimmed.contains('/')
+        && let Ok(backend) = parse_backend_name(trimmed)
+    {
+        return Ok(AdviseTarget {
+            backend,
+            model: None,
+        });
+    }
+    parse_advise_target(None, Some(trimmed), default_backend)
+}
+
+#[cfg(feature = "client")]
+fn resolve_primary_advise_target(
+    cli_backend: Option<BackendPreset>,
+    cli_model: Option<&str>,
+    has_custom_cmd: bool,
+    settings: &HarnessSettings,
+) -> anyhow::Result<AdviseTarget> {
+    let settings_backend = settings
+        .advisor_backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_backend_name)
+        .transpose()?;
+    let default_backend = if has_custom_cmd && cli_backend.is_none() {
+        BackendPreset::Custom
+    } else {
+        settings_backend.unwrap_or(BackendPreset::Agy)
+    };
+
+    if cli_backend.is_some() || cli_model.is_some() {
+        return parse_advise_target(cli_backend, cli_model, default_backend);
+    }
+
+    if let Some(model_spec) = settings
+        .advisor_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_advise_target(settings_backend, Some(model_spec), BackendPreset::Agy);
+    }
+
+    Ok(AdviseTarget {
+        backend: default_backend,
+        model: None,
+    })
+}
+
+#[cfg(feature = "client")]
+fn read_piped_stdin() -> anyhow::Result<Option<String>> {
+    if io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    let mut buf = String::new();
+    io::stdin()
+        .read_to_string(&mut buf)
+        .context("failed to read prompt from stdin")?;
+    if buf.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(buf))
+    }
+}
+
+#[cfg(feature = "client")]
+fn resolve_advise_prompt(
+    prompt: Option<String>,
+    prompt_words: &[String],
+    piped_stdin: Option<&str>,
+) -> anyhow::Result<String> {
+    let piped = piped_stdin.filter(|s| !s.trim().is_empty());
+    let base = if let Some(p) = prompt {
+        Some(p)
+    } else if !prompt_words.is_empty() {
+        Some(prompt_words.join(" "))
+    } else {
+        None
+    };
+
+    match (base, piped) {
+        (Some(b), Some(s)) if !b.trim().is_empty() => Ok(format!("{b}\n\n{s}")),
+        (Some(b), _) if !b.trim().is_empty() => Ok(b),
+        (_, Some(s)) => Ok(s.to_string()),
+        _ => bail!("advise requires a prompt via -p, positional arguments, or piped stdin"),
+    }
+}
+
+#[cfg(feature = "client")]
+fn format_advise_target(target: &AdviseTarget) -> String {
+    match target.model.as_deref() {
+        Some(m) => format!("{}/{m}", target.backend),
+        None => format!("{}/default", target.backend),
+    }
+}
+
+#[cfg(feature = "client")]
+enum AdviseAttempt {
+    Success,
+    Interrupted,
+    Failed(anyhow::Error),
+}
+
+#[cfg(feature = "client")]
+fn emit_advise_event(
+    ev: HarnessEvent,
+    output_filter: OutputFilterArg,
+    show_thoughts: bool,
+    final_text: &mut String,
+) {
+    match ev {
+        HarnessEvent::PermissionPrompt(pending) => {
+            let title = pending.title;
+            let _ = pending.reply.send(PermissionDecision::Reject);
+            if output_filter == OutputFilter::Raw {
+                eprintln!("[permission rejected in non-interactive mode] {title}");
+            }
+        }
+        HarnessEvent::AgentChunk(chunk) => {
+            final_text.push_str(&chunk);
+            if matches!(output_filter, OutputFilter::Raw | OutputFilter::Clean) {
+                print!("{chunk}");
+                let _ = io::stdout().flush();
+            }
+        }
+        HarnessEvent::Error(err) if output_filter != OutputFilter::Final => {
+            eprintln!("[error] {err}");
+            let _ = io::stderr().flush();
+        }
+        HarnessEvent::ThoughtChunk(chunk) if output_filter == OutputFilter::Raw && show_thoughts => {
+            eprintln!("[thought] {chunk}");
+            let _ = io::stderr().flush();
+        }
+        HarnessEvent::ToolCall { title, status, .. } if output_filter == OutputFilter::Raw => {
+            eprintln!("[tool] {title} ({status})");
+            let _ = io::stderr().flush();
+        }
+        HarnessEvent::ToolUpdate { title, status, .. } if output_filter == OutputFilter::Raw => {
+            let status_str = status.as_deref().unwrap_or("");
+            if matches!(status_str, "completed" | "failed" | "error" | "cancelled") {
+                let title_str = title.as_deref().unwrap_or("tool");
+                eprintln!("[tool] {title_str} ({status_str})");
+                let _ = io::stderr().flush();
+            }
+        }
+        HarnessEvent::BlockedBuiltinTool { title } if output_filter == OutputFilter::Raw => {
+            eprintln!("[blocked built-in tool] {title}");
+            let _ = io::stderr().flush();
+        }
+        HarnessEvent::HarnessToolExecuted {
+            name,
+            summary,
+            is_error,
+        } if output_filter == OutputFilter::Raw => {
+            if is_error {
+                eprintln!("[err] [harness:{name}] {summary}");
+            } else {
+                eprintln!("[harness:{name}] {summary}");
+            }
+            let _ = io::stderr().flush();
+        }
+        HarnessEvent::Status(status) if output_filter == OutputFilter::Raw => {
+            eprintln!("[status] {status}");
+            let _ = io::stderr().flush();
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "client")]
+async fn run_advise_attempt(
+    config: &HarnessConfig,
+    guard: &WorkspaceGuard,
+    prompt: &str,
+    show_thoughts: bool,
+    output_filter: OutputFilterArg,
+    timeout_secs: u64,
+    require_requested_model: bool,
+) -> AdviseAttempt {
+    let deadline = (timeout_secs > 0)
+        .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs));
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let connect_fut = AcpSession::connect_local(config, guard.clone(), events_tx, false);
+    let mut session = match deadline {
+        Some(d) => match tokio::time::timeout_at(d, connect_fut).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => return AdviseAttempt::Failed(err),
+            Err(_) => {
+                return AdviseAttempt::Failed(anyhow::anyhow!("timed out after {timeout_secs}s"));
+            }
+        },
+        None => match connect_fut.await {
+            Ok(s) => s,
+            Err(err) => return AdviseAttempt::Failed(err),
+        },
+    };
+
+    if require_requested_model && let Some(err) = session.model_selection_error() {
+        let msg = err.to_string();
+        session.shutdown().await;
+        return AdviseAttempt::Failed(anyhow::anyhow!(msg));
+    }
+
+    let event_task = tokio::spawn(async move {
+        let mut final_text = String::new();
+        while let Some(ev) = events_rx.recv().await {
+            emit_advise_event(ev, output_filter, show_thoughts, &mut final_text);
+        }
+        final_text
+    });
+
+    enum PromptOutcome {
+        Completed(anyhow::Result<String>),
+        TimedOut,
+        Interrupted,
+    }
+
+    let outcome = tokio::select! {
+        res = session.prompt(prompt) => PromptOutcome::Completed(res),
+        _ = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            let _ = session.cancel().await;
+            PromptOutcome::TimedOut
+        }
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\n[cancelling...]");
+            let _ = session.cancel().await;
+            PromptOutcome::Interrupted
+        }
+    };
+
+    session.shutdown().await;
+    drop(session);
+    let final_text = event_task.await.unwrap_or_default();
+
+    match outcome {
+        PromptOutcome::Interrupted => return AdviseAttempt::Interrupted,
+        PromptOutcome::TimedOut => {
+            return AdviseAttempt::Failed(anyhow::anyhow!("timed out after {timeout_secs}s"));
+        }
+        PromptOutcome::Completed(Err(err)) => return AdviseAttempt::Failed(err),
+        PromptOutcome::Completed(Ok(_)) => {}
+    }
+
+    if final_text.trim().is_empty() {
+        return AdviseAttempt::Failed(anyhow::anyhow!("advisor returned an empty response"));
+    }
+
+    if output_filter == OutputFilter::Final {
+        print!("{final_text}");
+        if !final_text.ends_with('\n') {
+            println!();
+        }
+        let _ = io::stdout().flush();
+    } else {
+        println!();
+    }
+
+    AdviseAttempt::Success
+}
+
+#[cfg(feature = "client")]
+async fn run_advise_command(args: AdviseArgs) -> anyhow::Result<()> {
+    let guard = WorkspaceGuard::new(args.cwd.clone(), false)?;
+    let piped_stdin = read_piped_stdin()?;
+    let prompt =
+        resolve_advise_prompt(args.prompt.clone(), &args.prompt_words, piped_stdin.as_deref())?;
+
+    let settings = load_settings();
+    let primary = resolve_primary_advise_target(
+        args.backend,
+        args.model.as_deref(),
+        args.cmd.is_some(),
+        &settings,
+    )?;
+    let mut targets = Vec::with_capacity(1 + args.fallback.len());
+    targets.push(primary.clone());
+    for raw in &args.fallback {
+        targets.push(parse_fallback_target(raw, primary.backend)?);
+    }
+
+    let reasoning = Some(args.reasoning.trim().to_string()).filter(|s| !s.is_empty());
+    let (disable_mcp, allowed_tools) = if args.read_only {
+        (false, Some(Toolset::ReadOnly.harness_tools()))
+    } else {
+        (true, Some(Vec::new()))
+    };
+
+    for (idx, target) in targets.iter().enumerate() {
+        let has_more = idx + 1 < targets.len();
+        let custom_cmd = if idx == 0 || target.backend == BackendPreset::Custom {
+            args.cmd.clone()
+        } else {
+            None
+        };
+        let config = HarnessConfig {
+            backend: target.backend,
+            custom_cmd,
+            cwd: guard.root().to_path_buf(),
+            permission: PermissionMode::Plan,
+            allow_agent_tools: false,
+            allow_outside_workspace: false,
+            show_thoughts: args.show_thoughts,
+            disable_mcp,
+            model: target.model.clone(),
+            reasoning: reasoning.clone(),
+            resume_session: None,
+            persist_history: false,
+            allowed_tools: allowed_tools.clone(),
+        };
+
+        match run_advise_attempt(
+            &config,
+            &guard,
+            &prompt,
+            args.show_thoughts,
+            args.output_filter,
+            args.timeout_secs,
+            target.model.is_some(),
+        )
+        .await
+        {
+            AdviseAttempt::Success => return Ok(()),
+            AdviseAttempt::Interrupted => bail!("advise interrupted"),
+            AdviseAttempt::Failed(err) => {
+                let label = format_advise_target(target);
+                if has_more {
+                    eprintln!("[advise] {label} failed ({err}); falling back to next target...");
+                } else {
+                    return Err(err).with_context(|| format!("advise failed on {label}"));
+                }
+            }
+        }
+    }
+
+    unreachable!("targets always contains at least the primary target")
+}
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_advise_target_supports_backend_slash_model_bare_model_and_conflicts() {
+        assert_eq!(
+            parse_advise_target(None, Some("claude/opus"), BackendPreset::Agy).unwrap(),
+            AdviseTarget {
+                backend: BackendPreset::Claude,
+                model: Some("opus".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_advise_target(None, Some("agy/claude-opus-5-5"), BackendPreset::Agy).unwrap(),
+            AdviseTarget {
+                backend: BackendPreset::Agy,
+                model: Some("claude-opus-5-5".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_advise_target(None, Some("claude-opus-5-5"), BackendPreset::Agy).unwrap(),
+            AdviseTarget {
+                backend: BackendPreset::Agy,
+                model: Some("claude-opus-5-5".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_advise_target(
+                Some(BackendPreset::Claude),
+                Some("opus"),
+                BackendPreset::Agy
+            )
+            .unwrap(),
+            AdviseTarget {
+                backend: BackendPreset::Claude,
+                model: Some("opus".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_advise_target(
+                Some(BackendPreset::Claude),
+                Some("claude/opus"),
+                BackendPreset::Agy
+            )
+            .unwrap(),
+            AdviseTarget {
+                backend: BackendPreset::Claude,
+                model: Some("opus".to_string()),
+            }
+        );
+
+        let err = parse_advise_target(
+            Some(BackendPreset::Agy),
+            Some("claude/opus"),
+            BackendPreset::Agy,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicting backends"), "{err}");
+    }
+
+    #[test]
+    fn parse_fallback_target_supports_backend_only_and_backend_slash_model() {
+        assert_eq!(
+            parse_fallback_target("claude/opus", BackendPreset::Agy).unwrap(),
+            AdviseTarget {
+                backend: BackendPreset::Claude,
+                model: Some("opus".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_fallback_target("claude", BackendPreset::Agy).unwrap(),
+            AdviseTarget {
+                backend: BackendPreset::Claude,
+                model: None,
+            }
+        );
+    }
+
+    #[test]
+    fn advise_args_cli_parsing() {
+        let cli = Cli::try_parse_from(["mini_harness", "advise", "Review", "this"]).unwrap();
+        let Some(Commands::Advise(args)) = cli.command else {
+            panic!("expected Advise subcommand");
+        };
+        assert_eq!(args.prompt, None);
+        assert_eq!(args.prompt_words, vec!["Review", "this"]);
+        assert!(!args.read_only);
+        assert_eq!(args.output_filter, OutputFilterArg::Final);
+        assert_eq!(args.reasoning, "high");
+        assert_eq!(args.timeout_secs, 300);
+
+        let cli = Cli::try_parse_from([
+            "mini_harness",
+            "advise",
+            "--read-only",
+            "--model",
+            "agy/claude-opus-5-5",
+            "--fallback",
+            "claude/opus,gemini",
+            "-p",
+            "Audit auth",
+        ])
+        .unwrap();
+        let Some(Commands::Advise(args)) = cli.command else {
+            panic!("expected Advise subcommand");
+        };
+        assert!(args.read_only);
+        assert_eq!(args.model.as_deref(), Some("agy/claude-opus-5-5"));
+        assert_eq!(args.fallback, vec!["claude/opus", "gemini"]);
+        assert_eq!(args.prompt.as_deref(), Some("Audit auth"));
+        assert_eq!(args.output_filter, OutputFilterArg::Final);
+    }
+
+    #[test]
+    fn resolve_advise_prompt_combines_and_requires_input() {
+        assert_eq!(
+            resolve_advise_prompt(Some("Review this".into()), &[], Some("doc body")).unwrap(),
+            "Review this\n\ndoc body"
+        );
+        assert_eq!(
+            resolve_advise_prompt(None, &["Audit".into(), "auth.rs".into()], None).unwrap(),
+            "Audit auth.rs"
+        );
+        assert_eq!(
+            resolve_advise_prompt(None, &[], Some("piped prompt")).unwrap(),
+            "piped prompt"
+        );
+        assert!(resolve_advise_prompt(None, &[], None).is_err());
+        assert!(resolve_advise_prompt(None, &[], Some("   \n")).is_err());
+    }
 }

@@ -223,6 +223,7 @@ struct Forward {
     spec: SubagentArgs,
     workspace_root: std::path::PathBuf,
     allow_outside: bool,
+    allowed_tools: Option<Vec<String>>,
 }
 
 /// Role/reasoning facts reported in result headers.
@@ -343,6 +344,25 @@ pub async fn run_subagent_with_full_context(
     remote: Option<RemoteSubagentTarget>,
     advisor_runtime: Option<Arc<AdvisorRuntime>>,
 ) -> anyhow::Result<String> {
+    run_subagent_with_allowed(
+        guard,
+        args,
+        current_depth,
+        remote,
+        advisor_runtime,
+        None,
+    )
+    .await
+}
+
+pub async fn run_subagent_with_allowed(
+    guard: &WorkspaceGuard,
+    args: SubagentArgs,
+    current_depth: usize,
+    remote: Option<RemoteSubagentTarget>,
+    advisor_runtime: Option<Arc<AdvisorRuntime>>,
+    parent_allowed_tools: Option<Vec<String>>,
+) -> anyhow::Result<String> {
     let action = args
         .action
         .as_deref()
@@ -406,17 +426,20 @@ pub async fn run_subagent_with_full_context(
                 )
                 .await;
             }
-            let mut prepared = prepare_run(guard, &args, current_depth, remote)?;
+            let mut prepared =
+                prepare_run_with_allowed(guard, &args, current_depth, remote, parent_allowed_tools)?;
             if prepared.remote.is_none()
                 && let Some(client) = BrokerClient::from_env()
             {
                 // The root staggers and pools; this process only relays.
                 prepared.stagger_enabled = false;
+                let forwarded_allowed = prepared.config.allowed_tools.clone();
                 prepared.forward = Some(Forward {
                     client,
                     spec: args.clone(),
                     workspace_root: guard.root().to_path_buf(),
                     allow_outside: guard.allow_outside(),
+                    allowed_tools: forwarded_allowed,
                 });
             }
             if args.background == Some(true) {
@@ -489,6 +512,7 @@ async fn open_advisor_session(
         reasoning: policy.reasoning.clone(),
         resume_session: None,
         persist_history: false,
+        allowed_tools: None,
     };
 
     let sub_guard = guard.clone();
@@ -737,11 +761,22 @@ fn select_role(args: &SubagentArgs, remote_or_worker: bool) -> anyhow::Result<Ro
     )
 }
 
+#[cfg(test)]
 fn prepare_run(
     guard: &WorkspaceGuard,
     args: &SubagentArgs,
     current_depth: usize,
     remote: Option<RemoteSubagentTarget>,
+) -> anyhow::Result<PreparedRun> {
+    prepare_run_with_allowed(guard, args, current_depth, remote, None)
+}
+
+fn prepare_run_with_allowed(
+    guard: &WorkspaceGuard,
+    args: &SubagentArgs,
+    current_depth: usize,
+    remote: Option<RemoteSubagentTarget>,
+    parent_allowed_tools: Option<Vec<String>>,
 ) -> anyhow::Result<PreparedRun> {
     if args.prompt.trim().is_empty() {
         bail!("subagent prompt cannot be empty");
@@ -823,6 +858,25 @@ fn prepare_run(
         ));
     }
 
+    let cli_tools = super::Toolset::Cli.harness_tools();
+    let child_allowed_tools = match parent_allowed_tools {
+        Some(parent) => {
+            let normalized: Vec<String> = parent
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let canonical_parent: Vec<String> = super::HARNESS_TOOL_NAMES
+                .iter()
+                .copied()
+                .filter(|t| normalized.iter().any(|p| p == t))
+                .map(str::to_string)
+                .collect();
+            super::intersect_tools(&cli_tools, &canonical_parent)
+        }
+        None => cli_tools,
+    };
+
     let config = HarnessConfig {
         backend,
         custom_cmd,
@@ -836,6 +890,7 @@ fn prepare_run(
         reasoning: selection.reasoning.clone(),
         resume_session,
         persist_history: false,
+        allowed_tools: Some(child_allowed_tools),
     };
 
     Ok(PreparedRun {
@@ -971,8 +1026,9 @@ pub(crate) async fn run_forwarded(
     run: ForwardedRun,
 ) -> (anyhow::Result<String>, crate::acp::TokenUsage) {
     let mut used = crate::acp::TokenUsage::default();
-    let prepared = WorkspaceGuard::new(run.workspace_root.clone(), run.allow_outside)
-        .and_then(|guard| prepare_run(&guard, &run.spec, run.depth, None));
+    let prepared = WorkspaceGuard::new(run.workspace_root.clone(), run.allow_outside).and_then(
+        |guard| prepare_run_with_allowed(&guard, &run.spec, run.depth, None, run.allowed_tools),
+    );
     let result = match prepared {
         Ok(mut prepared) => {
             prepared.parent_task = None;
@@ -992,7 +1048,13 @@ async fn execute_prepared_run(
         let depth = prepared.next_depth - 1;
         match fwd
             .client
-            .run(&fwd.spec, &fwd.workspace_root, fwd.allow_outside, depth)
+            .run_with_allowed(
+                &fwd.spec,
+                &fwd.workspace_root,
+                fwd.allow_outside,
+                depth,
+                fwd.allowed_tools.as_deref(),
+            )
             .await
         {
             Ok((output, _usage)) => return Ok(output),
@@ -1037,6 +1099,7 @@ async fn execute_admitted(
         && prepared.config.custom_cmd.is_none()
         && prepared.advisor.is_none()
         && !prepared.pool_ttl.is_zero();
+    let canonical_tools = prepared.config.canonical_allowed_tools();
     let key_for = |session_id: &str| {
         subagent_pool::pool_key(
             &prepared.backend_label,
@@ -1045,6 +1108,7 @@ async fn execute_admitted(
             &prepared.config.cwd,
             &prepared.config.permission.to_string(),
             prepared.config.allow_agent_tools,
+            canonical_tools.as_deref(),
             "",
             session_id,
         )
@@ -2065,6 +2129,7 @@ done
             spec: args.clone(),
             workspace_root: guard.root().to_path_buf(),
             allow_outside: false,
+            allowed_tools: prepared.config.allowed_tools.clone(),
         });
         let local = execute_prepared_run(prepared, None).await.unwrap();
         assert!(local.contains("session=broker-e2e"), "{local}");
@@ -2658,5 +2723,38 @@ done
             max_calls: 3,
         });
         rt.shutdown().await;
+    }
+
+    #[test]
+    fn prepare_run_with_allowed_defaults_to_cli_and_never_escalates() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let args = SubagentArgs {
+            backend: Some("claude".into()),
+            prompt: "hi".into(),
+            ..Default::default()
+        };
+
+        let default_run = prepare_run_with_allowed(&guard, &args, 0, None, None).unwrap();
+        assert_eq!(
+            default_run.config.allowed_tools,
+            Some(crate::tools::Toolset::Cli.harness_tools())
+        );
+
+        let interactive_parent = crate::tools::Toolset::Interactive.harness_tools();
+        let from_interactive =
+            prepare_run_with_allowed(&guard, &args, 0, None, Some(interactive_parent)).unwrap();
+        assert_eq!(
+            from_interactive.config.allowed_tools,
+            Some(crate::tools::Toolset::Cli.harness_tools()),
+            "subagent should not inherit fleet by default"
+        );
+
+        let ro_parent = vec!["read".to_string(), "ls".to_string()];
+        let from_ro = prepare_run_with_allowed(&guard, &args, 0, None, Some(ro_parent)).unwrap();
+        assert_eq!(
+            from_ro.config.allowed_tools,
+            Some(vec!["ls".to_string(), "read".to_string()])
+        );
     }
 }

@@ -54,7 +54,8 @@ def run_mcp_roundtrip(mcp_cfg):
         assert "result" in init, f"mcp init failed: {init}"
         tools = mcp_req(2, "tools/list", {})
         names = sorted([t["name"] for t in tools["result"]["tools"]])
-        assert names == ["edit", "fleet", "ls", "read", "search", "shell", "subagent"], f"unexpected tools: {names}"
+        for core_tool in ["edit", "ls", "read", "search", "shell"]:
+            assert core_tool in names, f"missing core tool {core_tool} in {names}"
 
         ls_res = mcp_req(3, "tools/call", {"name": "ls", "arguments": {"path": "."}})
         read_res = mcp_req(4, "tools/call", {"name": "read", "arguments": {"path": "client_only.txt"}})
@@ -70,6 +71,7 @@ def run_mcp_roundtrip(mcp_cfg):
         shell_res = mcp_req(6, "tools/call", {"name": "shell", "arguments": {"command": "pwd"}})
         search_res = mcp_req(7, "tools/call", {"name": "search", "arguments": {"query": "secret-client-data"}})
         return {
+            "tools": names,
             "ls": ls_res["result"]["content"][0]["text"],
             "read": read_res["result"]["content"][0]["text"],
             "edit": edit_res["result"]["content"][0]["text"],
@@ -401,6 +403,11 @@ async fn e2e_local_acp_blocks_builtins_and_runs_mcp_tools() {
 
     let parsed: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("stdout should contain mock agent JSON output");
+    assert_eq!(
+        parsed["tools"],
+        serde_json::json!(["edit", "ls", "read", "search", "shell", "subagent"]),
+        "one-shot CLI mode should default to Toolset::Cli (no fleet)"
+    );
     assert!(parsed["ls"].as_str().unwrap().contains("client_only.txt"));
     assert!(
         parsed["read"]
@@ -452,6 +459,7 @@ async fn e2e_remote_server_executes_tools_on_client_and_enforces_auth() {
         allow_outside_workspace: false,
         show_thoughts: false,
         disable_mcp: false,
+        allowed_tools: None,
         resume_session: None,
         persist_history: false,
     };
@@ -526,6 +534,10 @@ async fn e2e_remote_server_executes_tools_on_client_and_enforces_auth() {
 
     let parsed: serde_json::Value =
         serde_json::from_str(agent_text.trim()).expect("agent text should be JSON");
+    assert_eq!(
+        parsed["tools"],
+        serde_json::json!(["edit", "fleet", "ls", "read", "search", "shell", "subagent"])
+    );
     assert!(parsed["ls"].as_str().unwrap().contains("client_only.txt"));
     assert!(
         parsed["read"]
@@ -805,6 +817,7 @@ async fn e2e_model_switching_config_option_and_legacy_fallback() {
         allow_outside_workspace: false,
         show_thoughts: false,
         disable_mcp: true,
+        allowed_tools: None,
         resume_session: None,
         persist_history: false,
     };
@@ -837,6 +850,7 @@ async fn e2e_model_switching_config_option_and_legacy_fallback() {
         allow_outside_workspace: false,
         show_thoughts: false,
         disable_mcp: true,
+        allowed_tools: None,
         resume_session: None,
         persist_history: false,
     };
@@ -1207,6 +1221,7 @@ async fn e2e_remote_subagent_routes_through_server_and_executes_tools_on_client(
         allow_outside_workspace: false,
         show_thoughts: false,
         disable_mcp: false,
+        allowed_tools: None,
         resume_session: None,
         persist_history: false,
     };

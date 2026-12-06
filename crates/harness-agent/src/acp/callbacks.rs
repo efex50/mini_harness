@@ -21,7 +21,8 @@ use crate::tools::edit::write_atomic;
 use crate::tools::read::read_raw_slice;
 use crate::tools::shell::TerminalManager;
 use crate::tools::{
-    AdvisorRuntime, HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard, execute_tool_full,
+    AdvisorRuntime, HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard,
+    execute_tool_with_allowed,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +95,7 @@ pub struct CallbackHandler {
     permission_mode: Arc<RwLock<PermissionMode>>,
     models: Arc<RwLock<SessionModels>>,
     allow_agent_tools: bool,
+    allowed_tools: Option<HashSet<String>>,
     always_allowed: Arc<Mutex<HashSet<String>>>,
     /// One-shot ACP approvals keyed by (tool name, canonical args digest). Consumed by
     /// `authorize_local_action` so an approved harness MCP call is not prompted twice.
@@ -131,6 +133,7 @@ impl CallbackHandler {
             permission_mode,
             models,
             allow_agent_tools,
+            allowed_tools: None,
             always_allowed: Arc::new(Mutex::new(HashSet::new())),
             preapproved: StdMutex::new(HashMap::new()),
             events,
@@ -161,6 +164,34 @@ impl CallbackHandler {
             .filter(|p| p.enabled)
             .map(|p| Arc::new(AdvisorRuntime::new(p)));
         self
+    }
+
+    pub fn with_allowed_tools(mut self, tools: Option<Vec<String>>) -> Self {
+        self.allowed_tools = tools.map(|list| {
+            list.into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        self
+    }
+
+    fn is_tool_allowed(&self, name: &str) -> bool {
+        match &self.allowed_tools {
+            None => true,
+            Some(set) => set.contains(name),
+        }
+    }
+
+    fn allowed_tools_vec(&self) -> Option<Vec<String>> {
+        self.allowed_tools.as_ref().map(|set| {
+            HARNESS_TOOL_NAMES
+                .iter()
+                .copied()
+                .filter(|t| set.contains(*t))
+                .map(str::to_string)
+                .collect()
+        })
     }
 
     pub fn advisor_runtime(&self) -> Option<Arc<AdvisorRuntime>> {
@@ -379,6 +410,15 @@ impl CallbackHandler {
 
         // Strict built-in tool blocking when agent built-in tools are disabled.
         if !self.allow_agent_tools && matched_harness.is_none() {
+            self.emit(HarnessEvent::BlockedBuiltinTool {
+                title: title.to_string(),
+            });
+            return Ok(reject_permission_response(&options));
+        }
+
+        if let Some(name) = matched_harness
+            && !self.is_tool_allowed(name)
+        {
             self.emit(HarnessEvent::BlockedBuiltinTool {
                 title: title.to_string(),
             });
@@ -718,6 +758,12 @@ impl CallbackHandler {
         if !HARNESS_TOOL_NAMES.contains(&name.as_str()) {
             return Err((-32602, format!("unknown harness tool: {name}")));
         }
+        if !self.is_tool_allowed(&name) {
+            return Err((
+                -32602,
+                format!("tool `{name}` is not enabled in the active toolset"),
+            ));
+        }
         let mut arguments = params
             .get("arguments")
             .cloned()
@@ -774,16 +820,18 @@ impl CallbackHandler {
         }
 
         let task = Some(self.broker_task.load(Ordering::SeqCst)).filter(|t| *t != 0);
+        let parent_allowed_tools = self.allowed_tools_vec();
         let res = crate::tools::subagent_broker::CURRENT_TASK
             .scope(
                 task,
-                Box::pin(execute_tool_full(
+                Box::pin(execute_tool_with_allowed(
                     &self.guard,
                     &name,
                     arguments.clone(),
                     self.subagent_depth,
                     self.remote_target.clone(),
                     self.advisor_runtime.clone(),
+                    parent_allowed_tools,
                 )),
             )
             .await;
@@ -1934,5 +1982,97 @@ mod tests {
             canonical_args_digest(&a),
             canonical_args_digest(&json!({ "path": "b.txt", "offset": 1 }))
         );
+    }
+
+    #[tokio::test]
+    async fn allowed_tools_rejects_disallowed_in_request_permission_under_all_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [
+            PermissionMode::AutoAll,
+            PermissionMode::AutoRead,
+            PermissionMode::Plan,
+        ] {
+            let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let handler = CallbackHandler::new(
+                guard,
+                Arc::new(RwLock::new(mode)),
+                Arc::new(RwLock::new(SessionModels::default())),
+                false,
+                tx,
+                false,
+                Arc::new(Mutex::new(String::new())),
+                None,
+                0,
+            )
+            .with_allowed_tools(Some(vec!["read".into()]));
+
+            let denied = handler
+                .handle_request_permission(&permission_request(
+                    "mini-harness/search",
+                    "read",
+                    json!({ "query": "foo" }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                denied["outcome"]["optionId"], "reject_once",
+                "mode {mode} must reject disallowed tool"
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                HarnessEvent::BlockedBuiltinTool { ref title } if title == "mini-harness/search"
+            ));
+
+            let allowed = handler
+                .handle_request_permission(&permission_request(
+                    "mini-harness/read",
+                    "read",
+                    json!({ "path": "a.txt" }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                allowed["outcome"]["optionId"], "allow_once",
+                "mode {mode} should allow enabled read tool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn allowed_tools_rejects_disallowed_in_handle_harness_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::AutoAll)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            false,
+            tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        )
+        .with_allowed_tools(Some(vec!["read".into()]));
+
+        let ok = handler
+            .handle_harness_tool_call(&json!({ "name": "read", "arguments": { "path": "a.txt" } }))
+            .await
+            .unwrap();
+        assert_eq!(ok["isError"], false);
+
+        let err = handler
+            .handle_harness_tool_call(&json!({
+                "name": "edit",
+                "arguments": { "path": "b.txt", "content": "x", "overwrite": true }
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, -32602);
+        assert!(err.1.contains("not enabled in the active toolset"), "{}", err.1);
+        assert!(!dir.path().join("b.txt").exists());
     }
 }

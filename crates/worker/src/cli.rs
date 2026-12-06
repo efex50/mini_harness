@@ -184,6 +184,8 @@ pub struct WorkerArgs {
     #[arg(long, default_value_t = false)]
     pub allow_outside_workspace: bool,
 
+    /// Comma-separated tool names, group names (e.g. `workspace-read`, `workspace`, `exec`),
+    /// or toolset names (e.g. `worker`, `read-only`).
     #[arg(long)]
     pub allow_tools: Option<String>,
 
@@ -459,13 +461,14 @@ impl WorkerArgs {
             };
             if opts.is_enabled() { Some(opts) } else { None }
         };
-        let allow_tools = self.allow_tools.map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        });
+        let allow_tools = match self.allow_tools {
+            Some(raw) if raw.trim().is_empty() => Some(Vec::new()),
+            Some(raw) => Some(
+                harness_core::tools::parse_harness_tool_spec(&raw)
+                    .context("invalid --allow-tools")?,
+            ),
+            None => None,
+        };
         let permission: PermissionMode = self.permission.into();
         let max_permission = self.max_permission.map(Into::into).unwrap_or(permission);
         let managed_config_file = self.managed_config_file.or_else(|| {
@@ -548,9 +551,59 @@ impl WorkerArgs {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: super::WorkerArgs,
+    }
+
     #[test]
     fn formats_utc_timestamps() {
         assert_eq!(super::format_utc(0), "1970-01-01 00:00:00Z");
         assert_eq!(super::format_utc(1_709_251_199), "2024-02-29 23:59:59Z");
+    }
+
+    #[test]
+    fn into_config_expands_allow_tools_groups_and_rejects_invalid() {
+        let cli = TestCli::try_parse_from([
+            "worker",
+            "127.0.0.1",
+            "--allow-tools",
+            "workspace-read,exec",
+        ])
+        .unwrap();
+        let cfg = cli.args.into_config().unwrap();
+        assert_eq!(
+            cfg.allow_tools,
+            Some(vec![
+                "ls".to_string(),
+                "read".to_string(),
+                "shell".to_string(),
+                "search".to_string(),
+            ])
+        );
+
+        let ro = TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "read-only"])
+            .unwrap();
+        let ro_cfg = ro.args.into_config().unwrap();
+        assert_eq!(
+            ro_cfg.allow_tools,
+            Some(vec![
+                "ls".to_string(),
+                "read".to_string(),
+                "search".to_string(),
+            ])
+        );
+
+        let empty = TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "   "])
+            .unwrap();
+        let empty_cfg = empty.args.into_config().unwrap();
+        assert_eq!(empty_cfg.allow_tools, Some(Vec::new()));
+
+        let bad = TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "bogus"])
+            .unwrap();
+        assert!(bad.args.into_config().is_err());
     }
 }

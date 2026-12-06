@@ -237,6 +237,27 @@ pub async fn execute_tool_full(
     remote: Option<RemoteSubagentTarget>,
     advisor_runtime: Option<std::sync::Arc<AdvisorRuntime>>,
 ) -> ToolResult {
+    execute_tool_with_allowed(
+        guard,
+        name,
+        args,
+        subagent_depth,
+        remote,
+        advisor_runtime,
+        None,
+    )
+    .await
+}
+
+pub async fn execute_tool_with_allowed(
+    guard: &WorkspaceGuard,
+    name: &str,
+    args: serde_json::Value,
+    subagent_depth: usize,
+    remote: Option<RemoteSubagentTarget>,
+    advisor_runtime: Option<std::sync::Arc<AdvisorRuntime>>,
+    parent_allowed_tools: Option<Vec<String>>,
+) -> ToolResult {
     let result = match name {
         "subagent" => {
             let parsed: subagent::SubagentArgs = match serde_json::from_value(args) {
@@ -245,12 +266,13 @@ pub async fn execute_tool_full(
                     return ToolResult::err(format!("invalid arguments for subagent: {e}"));
                 }
             };
-            subagent::run_subagent_with_full_context(
+            subagent::run_subagent_with_allowed(
                 guard,
                 parsed,
                 subagent_depth,
                 remote,
                 advisor_runtime,
+                parent_allowed_tools,
             )
             .await
         }

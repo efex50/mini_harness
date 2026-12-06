@@ -44,15 +44,15 @@ use crate::history::{HistoryEntry, HistoryStore, SessionSummary};
 use crate::log_forwarder::{LogForwarder, LogSubscription};
 use crate::pty_relay::{PtyEvent, PtyRelay};
 use crate::session::{
-    SessionSwitcher, compact_active_session, compact_preview, resolve_session_target,
-    try_native_compact,
+    SessionSwitcher, compact_active_session, compact_preview, resolve_allowed_tools,
+    resolve_session_target, try_native_compact,
 };
 use crate::settings::{
     apply_role_command, default_settings_path, format_roles_setting, load_settings,
     load_settings_from, save_settings_to,
 };
 use crate::tls::TlsClientOptions;
-use crate::tools::WorkspaceGuard;
+use crate::tools::{Toolset, WorkspaceGuard};
 use crate::tools::ls::{LsArgs, run_ls};
 use crate::tools::read::{ReadArgs, run_read};
 use crate::tools::subagent::{SubagentArgs, run_subagent};
@@ -4661,6 +4661,12 @@ pub struct BridgeArgs {
     pub fleet_server: Option<String>,
     #[arg(long)]
     pub allow_agent_tools: bool,
+    /// Restrict available harness tools to a named toolset
+    #[arg(long, value_enum)]
+    pub toolset: Option<Toolset>,
+    /// Comma-separated list of harness tools, groups, or toolsets
+    #[arg(long, value_name = "SPEC")]
+    pub tools: Option<String>,
     #[arg(long)]
     pub allow_outside_workspace: bool,
     #[arg(long)]
@@ -4704,6 +4710,11 @@ impl BridgeArgs {
         if permission == PermissionMode::AutoAll && self.deny_auto_all {
             bail!("--permission auto-all conflicts with --deny-auto-all; drop one of them");
         }
+        let allowed_tools = resolve_allowed_tools(
+            self.toolset,
+            self.tools.as_deref(),
+            Toolset::Interactive,
+        )?;
         let preset = self
             .backend
             .as_deref()
@@ -4733,6 +4744,7 @@ impl BridgeArgs {
                 disable_mcp: false,
                 resume_session: None,
                 persist_history: !self.no_history,
+                allowed_tools: Some(allowed_tools),
             };
             Some(SessionSpec {
                 config,
@@ -7252,5 +7264,74 @@ done
         assert_eq!(args.backend, None);
         assert_eq!(args.prompt, "explain the build");
         assert!(parse_subagent_slash("").is_err());
+    }
+
+    #[test]
+    fn bridge_args_into_config_wires_toolsets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        // Default is Toolset::Interactive.
+        let cfg = BridgeArgs::parse_args(&["--cwd".into(), cwd.clone()])
+            .unwrap()
+            .into_config()
+            .unwrap();
+        assert_eq!(
+            cfg.session.unwrap().config.allowed_tools,
+            Some(Toolset::Interactive.harness_tools())
+        );
+
+        // Explicit --toolset read-only.
+        let cfg = BridgeArgs::parse_args(&[
+            "--cwd".into(),
+            cwd.clone(),
+            "--toolset".into(),
+            "read-only".into(),
+        ])
+        .unwrap()
+        .into_config()
+        .unwrap();
+        assert_eq!(
+            cfg.session.unwrap().config.allowed_tools,
+            Some(vec!["ls".into(), "read".into(), "search".into()])
+        );
+
+        // Explicit --tools group spec.
+        let cfg = BridgeArgs::parse_args(&[
+            "--cwd".into(),
+            cwd.clone(),
+            "--tools".into(),
+            "workspace-read,exec".into(),
+        ])
+        .unwrap()
+        .into_config()
+        .unwrap();
+        assert_eq!(
+            cfg.session.unwrap().config.allowed_tools,
+            Some(vec![
+                "ls".into(),
+                "read".into(),
+                "shell".into(),
+                "search".into(),
+            ])
+        );
+
+        // Combining --toolset and --tools fails.
+        let err = BridgeArgs::parse_args(&[
+            "--cwd".into(),
+            cwd,
+            "--toolset".into(),
+            "read-only".into(),
+            "--tools".into(),
+            "read".into(),
+        ])
+        .unwrap()
+        .into_config()
+        .err()
+        .expect("combining --toolset and --tools must fail");
+        assert!(
+            err.to_string()
+                .contains("--toolset and --tools cannot be combined")
+        );
     }
 }

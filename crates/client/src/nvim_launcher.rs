@@ -1126,4 +1126,53 @@ mod tests {
             .collect();
         assert!(output.contains("hi_cinema"), "output was: {output:?}");
     }
+
+    #[test]
+    fn ui_args_forward_toolset_and_tools_to_bridge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let parsed_ui = parse_ui_args(&[
+            "--cwd".into(),
+            cwd.clone(),
+            "--toolset".into(),
+            "read-only".into(),
+            "--".into(),
+            "--headless".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed_ui.bridge_args,
+            ["--cwd", &cwd, "--toolset", "read-only"]
+        );
+        let bridge = BridgeArgs::parse_args(&parsed_ui.bridge_args).unwrap();
+        let cfg = bridge.into_config().unwrap();
+        assert_eq!(
+            cfg.session.unwrap().config.allowed_tools,
+            Some(vec!["ls".into(), "read".into(), "search".into()])
+        );
+
+        let parsed_ui = parse_ui_args(&[
+            "--cwd".into(),
+            cwd.clone(),
+            "--tools".into(),
+            "workspace-read,exec".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed_ui.bridge_args,
+            ["--cwd", &cwd, "--tools", "workspace-read,exec"]
+        );
+        let bridge = BridgeArgs::parse_args(&parsed_ui.bridge_args).unwrap();
+        let cfg = bridge.into_config().unwrap();
+        assert_eq!(
+            cfg.session.unwrap().config.allowed_tools,
+            Some(vec![
+                "ls".into(),
+                "read".into(),
+                "shell".into(),
+                "search".into(),
+            ])
+        );
+    }
 }

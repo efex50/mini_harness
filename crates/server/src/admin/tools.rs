@@ -196,6 +196,16 @@ fn parse_exact_prefixed_admin_tool(text: &str) -> Option<&'static str> {
     None
 }
 
+fn parse_title_prefixed_admin_tool(title: &str) -> Option<&'static str> {
+    let trimmed = title.trim();
+    parse_exact_prefixed_admin_tool(trimmed).or_else(|| {
+        let rest = trimmed
+            .strip_prefix("Run ")
+            .or_else(|| trimmed.strip_prefix("run "))?;
+        parse_exact_prefixed_admin_tool(rest)
+    })
+}
+
 /// Checks whether a `session/request_permission` targets one of `ADMIN_TOOL_NAMES`
 /// on our `mini-harness-admin` MCP server, returning `None` for agent built-ins or other servers.
 pub fn is_admin_mcp_tool(
@@ -258,13 +268,17 @@ pub fn is_admin_mcp_tool(
         }
     }
 
-    let found = parse_exact_prefixed_admin_tool(title)?;
-    if let Some(raw_obj) = raw_input.as_object()
-        && raw_obj.contains_key("command")
-        && (found != "fleet"
-            || (!raw_obj.contains_key("action") && !raw_obj.contains_key("selector")))
-    {
-        return None;
+    let found = parse_title_prefixed_admin_tool(title)?;
+    if let Some(raw_obj) = raw_input.as_object() {
+        if raw_obj.contains_key("CommandLine") {
+            return None;
+        }
+        if raw_obj.contains_key("command")
+            && (found != "fleet"
+                || (!raw_obj.contains_key("action") && !raw_obj.contains_key("selector")))
+        {
+            return None;
+        }
     }
     Some(found)
 }
@@ -362,6 +376,14 @@ mod tests {
     }
 
     #[test]
+    fn admin_tool_names_matches_core_toolset() {
+        assert_eq!(
+            harness_core::tools::Toolset::Admin.tool_names(),
+            ADMIN_TOOL_NAMES
+        );
+    }
+
+    #[test]
     fn is_admin_mcp_tool_matches_admin_server_and_blocks_builtins() {
         let null = Value::Null;
         assert_eq!(
@@ -375,6 +397,14 @@ mod tests {
         assert_eq!(
             is_admin_mcp_tool("MCP__MINI_HARNESS_ADMIN__FLEET", &null, None),
             Some("fleet")
+        );
+        assert_eq!(
+            is_admin_mcp_tool("Run mcp_mini-harness-admin_fleet", &null, None),
+            Some("fleet")
+        );
+        assert_eq!(
+            is_admin_mcp_tool("Run mcp_mini-harness-admin_admin_tokens", &null, None),
+            Some("admin_tokens")
         );
 
         let meta_with_server =
@@ -428,6 +458,8 @@ mod tests {
             "mini-harness-admin/fleet && id",
             "Bash: mini-harness-admin/fleet",
             "mini-harness-admin/ fleet",
+            "Run mcp_mini-harness-admin_fleet && id",
+            "Run fleet",
         ] {
             assert_eq!(
                 is_admin_mcp_tool(spoof, &null, None),

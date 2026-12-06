@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -56,6 +56,8 @@ struct HelloMessage {
     fleet_task: Option<String>,
     #[serde(default)]
     ticket: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -261,6 +263,21 @@ where
         return Ok(());
     }
 
+    let validated_tools = match hello.tools.as_deref() {
+        Some(list) => match crate::tools::canonicalize_harness_tools(list) {
+            Ok(tools) => Some(tools),
+            Err(err) => {
+                let _ = write_json_line(
+                    &mut tcp_writer,
+                    &json!({ "type": "welcome", "ok": false, "error": format!("invalid tools: {err}") }),
+                )
+                .await;
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+
     let backend = hello.backend.unwrap_or(cfg.default_backend);
 
     let (worker_scope, ticket_permit, mut kill_rx, mut ticket_kill_rx, _conn_guard) =
@@ -405,6 +422,32 @@ where
     let (timer_tx, mut timer_rx) = mpsc::unbounded_channel();
     let file_transfers =
         file_transfer::FileTransferStore::new(neutral_dir.join(".file_transfers"))?;
+    let allowed_tools = validated_tools
+        .as_ref()
+        .map(|tools| tools.iter().cloned().collect::<HashSet<String>>());
+    let proxy_server = match validated_tools.as_ref() {
+        Some(tools) if tools.is_empty() => None,
+        Some(tools) => Some(mcp_server_stdio(
+            HARNESS_MCP_SERVER_NAME,
+            &exe_str,
+            vec![
+                "mcp-proxy".to_string(),
+                "--connect".to_string(),
+                bridge_addr,
+                "--tools".to_string(),
+                tools.join(","),
+            ],
+        )),
+        None => Some(mcp_server_stdio(
+            HARNESS_MCP_SERVER_NAME,
+            &exe_str,
+            vec![
+                "mcp-proxy".to_string(),
+                "--connect".to_string(),
+                bridge_addr,
+            ],
+        )),
+    };
     let mut bridge = Bridge {
         launch: Arc::new(AgentLaunch {
             program,
@@ -419,15 +462,8 @@ where
             Duration::ZERO
         },
         session_cwd: neutral_dir_str,
-        proxy_server: mcp_server_stdio(
-            HARNESS_MCP_SERVER_NAME,
-            &exe_str,
-            vec![
-                "mcp-proxy".to_string(),
-                "--connect".to_string(),
-                bridge_addr,
-            ],
-        ),
+        proxy_server,
+        allowed_tools,
         allow_agent_tools: cfg.allow_agent_tools,
         state: ConnState::default(),
         slot: SlotState::Idle,
@@ -665,7 +701,8 @@ struct Bridge {
     launch: Arc<AgentLaunch>,
     idle_release: Duration,
     session_cwd: String,
-    proxy_server: Value,
+    proxy_server: Option<Value>,
+    allowed_tools: Option<HashSet<String>>,
     allow_agent_tools: bool,
     state: ConnState,
     slot: SlotState,
@@ -786,10 +823,11 @@ impl Bridge {
                 }
                 if let Some(params_obj) = params.as_object_mut() {
                     params_obj.insert("cwd".to_string(), Value::String(self.session_cwd.clone()));
-                    params_obj.insert(
-                        "mcpServers".to_string(),
-                        Value::Array(vec![self.proxy_server.clone()]),
-                    );
+                    let mcp_servers = match self.proxy_server {
+                        Some(ref srv) => vec![srv.clone()],
+                        None => Vec::<Value>::new(),
+                    };
+                    params_obj.insert("mcpServers".to_string(), Value::Array(mcp_servers));
                     // G5: the client is untrusted; strip smuggled `_meta` (e.g.
                     // `permissionMode: "bypassPermissions"`) and inject strict meta
                     // when the bridge runs without agent tools.
@@ -821,7 +859,8 @@ impl Bridge {
         };
         if let Ok(mut val) = serde_json::from_str::<Value>(line.trim()) {
             if !self.allow_agent_tools
-                && let Some((id_key, reject_opt)) = inspect_blocked_permission_request(&val)
+                && let Some((id_key, reject_opt)) =
+                    inspect_blocked_permission_request(&val, self.allowed_tools.as_ref())
             {
                 self.blocked_perm_reqs.insert(id_key, reject_opt);
             }
@@ -970,8 +1009,12 @@ fn jsonrpc_id_key(id: &Value) -> Option<String> {
 }
 
 /// Inspects an outgoing ACP agent JSON-RPC request and returns `(id_key, reject_option_id)`
-/// when `method == "session/request_permission"` for a non-mini-harness built-in tool.
-fn inspect_blocked_permission_request(val: &Value) -> Option<(String, Option<String>)> {
+/// when `method == "session/request_permission"` for a non-mini-harness built-in tool or a
+/// harness tool excluded from `allowed_tools`.
+fn inspect_blocked_permission_request(
+    val: &Value,
+    allowed_tools: Option<&HashSet<String>>,
+) -> Option<(String, Option<String>)> {
     if val.get("method").and_then(Value::as_str) != Some("session/request_permission") {
         return None;
     }
@@ -992,7 +1035,9 @@ fn inspect_blocked_permission_request(val: &Value) -> Option<(String, Option<Str
         .or_else(|| params.get("_meta"))
         .unwrap_or(&Value::Null);
 
-    if is_harness_mcp_tool(title, raw_input, meta).is_some() {
+    if let Some(name) = is_harness_mcp_tool(title, raw_input, meta)
+        && allowed_tools.is_none_or(|set| set.contains(name))
+    {
         return None;
     }
 
@@ -1735,9 +1780,11 @@ mod idle_release_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{
-        inspect_blocked_permission_request, resolve_neutral_dir, resolve_scoped_neutral_dir,
-        rewrite_blocked_permission_response,
+        HelloMessage, inspect_blocked_permission_request, resolve_neutral_dir,
+        resolve_scoped_neutral_dir, rewrite_blocked_permission_response,
     };
     use serde_json::{Value, json};
 
@@ -1812,7 +1859,7 @@ mod tests {
                 ]
             }
         });
-        let (id_key, reject_opt) = inspect_blocked_permission_request(&bash_req).unwrap();
+        let (id_key, reject_opt) = inspect_blocked_permission_request(&bash_req, None).unwrap();
         assert_eq!(id_key, "n:7");
         assert_eq!(reject_opt.as_deref(), Some("reject_once"));
 
@@ -1888,7 +1935,7 @@ mod tests {
                 ]
             }
         });
-        assert!(inspect_blocked_permission_request(&mcp_req).is_none());
+        assert!(inspect_blocked_permission_request(&mcp_req, None).is_none());
         let _: Value = mcp_req;
     }
 
@@ -1919,7 +1966,7 @@ mod tests {
             "mini-harness/read && id",
         ] {
             let req = make_req(spoof_title, json!({ "command": spoof_title }), Value::Null);
-            let blocked = inspect_blocked_permission_request(&req);
+            let blocked = inspect_blocked_permission_request(&req, None);
             assert!(
                 blocked.is_some(),
                 "expected spoofed title `{spoof_title}` to be blocked"
@@ -1932,6 +1979,71 @@ mod tests {
             json!({ "command": "id" }),
             json!({ "claudeCode": { "toolName": "Bash" } }),
         );
-        assert!(inspect_blocked_permission_request(&bash_meta_req).is_some());
+        assert!(inspect_blocked_permission_request(&bash_meta_req, None).is_some());
+    }
+
+    #[test]
+    fn hello_message_deserializes_with_and_without_tools() {
+        let without_tools: HelloMessage =
+            serde_json::from_str(r#"{"type":"hello","token":"secret"}"#).unwrap();
+        assert_eq!(without_tools.msg_type, "hello");
+        assert!(without_tools.tools.is_none());
+
+        let with_tools: HelloMessage =
+            serde_json::from_str(r#"{"type":"hello","token":"secret","tools":["ls","read"]}"#)
+                .unwrap();
+        assert_eq!(
+            with_tools.tools,
+            Some(vec!["ls".to_string(), "read".to_string()])
+        );
+
+        let empty_tools: HelloMessage =
+            serde_json::from_str(r#"{"type":"hello","tools":[]}"#).unwrap();
+        assert_eq!(empty_tools.tools, Some(Vec::new()));
+    }
+
+    #[test]
+    fn inspect_blocked_permission_request_enforces_allowed_tools() {
+        let make_mcp_req = |id: &str, tool: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "title": format!("mcp__mini-harness__{tool}"),
+                        "rawInput": {}
+                    },
+                    "options": [
+                        { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+                        { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                    ]
+                }
+            })
+        };
+
+        let worker_tools: HashSet<String> = crate::tools::Toolset::Worker
+            .harness_tools()
+            .into_iter()
+            .collect();
+
+        // Enabled harness tool (read) is allowed under Toolset::Worker.
+        let read_req = make_mcp_req("req-read", "read");
+        assert!(inspect_blocked_permission_request(&read_req, Some(&worker_tools)).is_none());
+
+        // Excluded harness tool (fleet) is rejected under Toolset::Worker.
+        let fleet_req = make_mcp_req("req-fleet", "fleet");
+        let blocked = inspect_blocked_permission_request(&fleet_req, Some(&worker_tools));
+        assert_eq!(
+            blocked,
+            Some(("s:req-fleet".to_string(), Some("reject_once".to_string())))
+        );
+
+        // Empty allowed_tools set rejects all harness MCP tools.
+        let empty_tools = HashSet::new();
+        assert_eq!(
+            inspect_blocked_permission_request(&read_req, Some(&empty_tools)),
+            Some(("s:req-read".to_string(), Some("reject_once".to_string())))
+        );
     }
 }

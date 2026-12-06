@@ -68,7 +68,7 @@ use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 #[cfg(feature = "acp")]
 use crate::tools::RemoteSubagentTarget;
 use crate::tools::shell::{ShellArgs, ShellChunk, run_shell_streaming};
-use crate::tools::{HARNESS_TOOL_NAMES, WorkspaceGuard};
+use crate::tools::{HARNESS_TOOL_NAMES, Toolset, WorkspaceGuard};
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -362,16 +362,22 @@ pub fn default_worker_id() -> String {
 }
 
 fn advertised_tools(cfg: &WorkerConfig) -> Vec<String> {
-    HARNESS_TOOL_NAMES
-        .iter()
+    let base = match cfg.allow_tools {
+        Some(ref allowed) => HARNESS_TOOL_NAMES
+            .iter()
+            .filter(|name| allowed.iter().any(|a| a == *name))
+            .map(|name| (*name).to_string())
+            .collect(),
+        None => Toolset::Worker.harness_tools(),
+    };
+    base.into_iter()
         // worker-lite has no agent tools (subagent / fleet).
-        .filter(|name| cfg!(feature = "acp") || !matches!(**name, "subagent" | "fleet"))
-        .filter(|name| match cfg.allow_tools {
-            Some(ref allowed) => allowed.iter().any(|a| a == *name),
-            None => true,
-        })
-        .map(|name| (*name).to_string())
+        .filter(|name| cfg!(feature = "acp") || !matches!(name.as_str(), "subagent" | "fleet"))
         .collect()
+}
+
+fn effective_allowed_tools(cfg: &WorkerConfig) -> Vec<String> {
+    advertised_tools(cfg)
 }
 
 pub const WORKER_LOG_MAX_LINES: usize = 1000;
@@ -945,6 +951,7 @@ impl WorkerRuntime {
                 None,
                 0,
             )
+            .with_allowed_tools(Some(advertised_tools(&cfg)))
             .with_remote_target(Some(RemoteSubagentTarget {
                 server_addr: cfg.server.clone(),
                 token: cfg.token.clone(),
@@ -1796,9 +1803,7 @@ impl WorkerRuntime {
     }
 
     fn check_tool_allowed(&self, tool: &str) -> Result<(), (i64, String)> {
-        if let Some(ref allowed) = self.cfg.allow_tools
-            && !allowed.iter().any(|a| a == tool)
-        {
+        if !effective_allowed_tools(&self.cfg).iter().any(|a| a == tool) {
             return Err((
                 ERR_DENIED,
                 format!("tool '{tool}' is disabled on this worker"),
@@ -2126,13 +2131,11 @@ impl WorkerRuntime {
             }
         };
 
-        if let Some(ref allowed) = self.cfg.allow_tools
-            && !allowed.iter().any(|a| a == &params.name)
-        {
+        if let Err((_, msg)) = self.check_tool_allowed(&params.name) {
             let _ = req
                 .responder
                 .ok(json!({
-                    "output": format!("tool '{}' is disabled on this worker", params.name),
+                    "output": msg,
                     "isError": true
                 }))
                 .await;
@@ -2342,13 +2345,8 @@ impl WorkerRuntime {
                 .await;
             return;
         }
-        if let Some(ref allowed) = self.cfg.allow_tools
-            && !allowed.iter().any(|a| a == "shell")
-        {
-            let _ = req
-                .responder
-                .err(ERR_DENIED, "tool 'shell' is disabled on this worker")
-                .await;
+        if let Err((code, msg)) = self.check_tool_allowed("shell") {
+            let _ = req.responder.err(code, msg).await;
             return;
         }
         // auto-all runs directly; ask is routed to the F18 approval queue; everything else is
@@ -3678,6 +3676,7 @@ async fn execute_fleet_task(
         cwd: rt.guard.root().to_path_buf(),
         permission,
         allow_agent_tools: false,
+        allowed_tools: Some(advertised_tools(&rt.cfg)),
         allow_outside_workspace: rt.cfg.allow_outside_workspace,
         show_thoughts: params.show_thoughts,
         disable_mcp: false,
@@ -7600,6 +7599,54 @@ argv = ["/usr/bin/true"]
         rpc_err(&peer, "worker/action", json!({ "action": "x" })).await;
         rpc_err(&peer, "worker/lease_grant", test_lease("l", "t", "shell")).await;
         rpc_err(&peer, "worker/policy_update", json!({})).await;
+        task.abort();
+    }
+
+    #[test]
+    fn advertised_tools_defaults_to_worker_toolset() {
+        let cfg = test_worker_config(PathBuf::from("."), PermissionMode::AutoRead);
+        let tools = advertised_tools(&cfg);
+        let mut expected = vec![
+            "ls".to_string(),
+            "read".to_string(),
+            "edit".to_string(),
+            "shell".to_string(),
+            "search".to_string(),
+        ];
+        if cfg!(feature = "acp") {
+            expected.push("subagent".to_string());
+        }
+        assert_eq!(tools, expected);
+        assert!(!tools.iter().any(|t| t == "fleet"));
+    }
+
+    #[test]
+    fn advertised_tools_respects_explicit_allow_tools() {
+        let mut cfg = test_worker_config(PathBuf::from("."), PermissionMode::AutoRead);
+        cfg.allow_tools = Some(vec!["read".to_string(), "ls".to_string()]);
+        assert_eq!(
+            advertised_tools(&cfg),
+            vec!["ls".to_string(), "read".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_worker_rejects_fleet_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+        let (peer, task) = spawn_test_runtime(cfg).await;
+        let denied = peer
+            .request(
+                "harness/tool_call",
+                json!({
+                    "name": "fleet",
+                    "arguments": {}
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied["isError"], true);
+        assert_eq!(denied["output"], "tool 'fleet' is disabled on this worker");
         task.abort();
     }
 }

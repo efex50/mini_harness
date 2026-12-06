@@ -17,7 +17,7 @@ use crate::settings::{
     use_native_compact,
 };
 use crate::tls::TlsClientOptions;
-use crate::tools::WorkspaceGuard;
+use crate::tools::{Toolset, WorkspaceGuard, parse_harness_tool_spec};
 
 #[derive(Clone)]
 pub struct SessionSwitcher {
@@ -165,6 +165,26 @@ impl SessionSwitcher {
             self.base_config.disable_mcp,
         )
         .await
+    }
+}
+
+/// Resolves `--toolset` and `--tools` against a mode-specific default toolset.
+pub fn resolve_allowed_tools(
+    toolset: Option<Toolset>,
+    tools_spec: Option<&str>,
+    default_toolset: Toolset,
+) -> anyhow::Result<Vec<String>> {
+    if toolset.is_some() && tools_spec.is_some() {
+        anyhow::bail!(
+            "--toolset and --tools cannot be combined; pass toolset or group names inside --tools"
+        );
+    }
+    if let Some(spec) = tools_spec {
+        parse_harness_tool_spec(spec)
+    } else if let Some(ts) = toolset {
+        Ok(ts.harness_tools())
+    } else {
+        Ok(default_toolset.harness_tools())
     }
 }
 
@@ -1340,6 +1360,7 @@ for line in sys.stdin:
             reasoning: None,
             resume_session: None,
             persist_history: false,
+            allowed_tools: None,
         };
         let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1502,5 +1523,38 @@ for line in sys.stdin:
                 "final must suppress {event:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_allowed_tools_defaults_explicit_and_conflict() {
+        let interactive = resolve_allowed_tools(None, None, Toolset::Interactive).unwrap();
+        assert_eq!(
+            interactive,
+            vec!["ls", "read", "edit", "shell", "search", "subagent", "fleet"]
+        );
+
+        let cli = resolve_allowed_tools(None, None, Toolset::Cli).unwrap();
+        assert_eq!(
+            cli,
+            vec!["ls", "read", "edit", "shell", "search", "subagent"]
+        );
+
+        let ro = resolve_allowed_tools(Some(Toolset::ReadOnly), None, Toolset::Interactive)
+            .unwrap();
+        assert_eq!(ro, vec!["ls", "read", "search"]);
+
+        let spec = resolve_allowed_tools(None, Some("workspace-read,exec"), Toolset::Cli).unwrap();
+        assert_eq!(spec, vec!["ls", "read", "shell", "search"]);
+
+        let err = resolve_allowed_tools(
+            Some(Toolset::ReadOnly),
+            Some("read"),
+            Toolset::Interactive,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--toolset and --tools cannot be combined")
+        );
     }
 }

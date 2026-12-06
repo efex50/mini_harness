@@ -4,6 +4,9 @@ pub mod ls;
 pub mod read;
 pub mod search;
 pub mod shell;
+pub mod toolset;
+
+pub use toolset::*;
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};

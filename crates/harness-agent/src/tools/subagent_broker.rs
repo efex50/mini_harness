@@ -423,6 +423,7 @@ pub struct ForwardedRun {
     pub allow_outside: bool,
     pub task_id: u64,
     pub depth: usize,
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 pub type RunnerFuture = Pin<Box<dyn Future<Output = (anyhow::Result<String>, TokenUsage)> + Send>>;
@@ -480,13 +481,27 @@ impl BrokerClient {
 
     /// Runs `spec` on the root harness. Dropping the future closes the socket, which cancels
     /// the run there.
-    #[cfg(unix)]
     pub async fn run(
         &self,
         spec: &SubagentArgs,
         workspace_root: &Path,
         allow_outside: bool,
         depth: usize,
+    ) -> Result<(String, TokenUsage), ForwardError> {
+        self.run_with_allowed(spec, workspace_root, allow_outside, depth, None)
+            .await
+    }
+
+    /// Runs `spec` on the root harness with an explicit `allowed_tools` constraint inherited
+    /// from the caller.
+    #[cfg(unix)]
+    pub async fn run_with_allowed(
+        &self,
+        spec: &SubagentArgs,
+        workspace_root: &Path,
+        allow_outside: bool,
+        depth: usize,
+        allowed_tools: Option<&[String]>,
     ) -> Result<(String, TokenUsage), ForwardError> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -505,6 +520,7 @@ impl BrokerClient {
                 "spec": spec,
                 "workspace_root": workspace_root,
                 "allow_outside": allow_outside,
+                "allowed_tools": allowed_tools,
             }
         });
         let fail = |e: std::io::Error| ForwardError::Failed(anyhow!("subagent broker I/O: {e}"));
@@ -539,12 +555,13 @@ impl BrokerClient {
     }
 
     #[cfg(not(unix))]
-    pub async fn run(
+    pub async fn run_with_allowed(
         &self,
         _spec: &SubagentArgs,
         _workspace_root: &Path,
         _allow_outside: bool,
         _depth: usize,
+        _allowed_tools: Option<&[String]>,
     ) -> Result<(String, TokenUsage), ForwardError> {
         Err(ForwardError::Unreachable(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -863,6 +880,12 @@ mod server {
             .as_u64()
             .and_then(|d| usize::try_from(d).ok())
             .context("missing depth")?;
+        let allowed_tools: Option<Vec<String>> = match params.get("allowed_tools") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value(val.clone()).context("invalid allowed_tools")?,
+            ),
+        };
         let ticket = broker.admit(params["parent_task"].as_u64(), depth).await?;
         let run = runner(ForwardedRun {
             spec,
@@ -870,6 +893,7 @@ mod server {
             allow_outside: granted && params["allow_outside"].as_bool() == Some(true),
             task_id: ticket.id(),
             depth: ticket.depth(),
+            allowed_tools,
         });
         let cancelled = ticket.cancelled();
         let (result, usage) = tokio::select! {
@@ -1096,5 +1120,30 @@ mod tests {
             .run(&SubagentArgs::default(), dir.path(), false, 1)
             .await;
         assert!(matches!(res, Err(ForwardError::Unreachable(_))), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn run_with_allowed_forwards_allowed_tools() {
+        let runner: Runner = Arc::new(|run: ForwardedRun| {
+            Box::pin(async move {
+                let tools = run
+                    .allowed_tools
+                    .map(|t| t.join(","))
+                    .unwrap_or_else(|| "none".to_string());
+                (Ok(format!("tools={tools}")), usage(1))
+            })
+        });
+        let fx = Fixture::new(budget(3, 0, 0, 2), runner);
+        let spec = SubagentArgs {
+            prompt: "hi".into(),
+            ..Default::default()
+        };
+        let allowed = vec!["ls".to_string(), "read".to_string()];
+        let (out, _) = fx
+            .client(None)
+            .run_with_allowed(&spec, fx.dir.path(), false, 1, Some(&allowed))
+            .await
+            .unwrap();
+        assert_eq!(out, "tools=ls,read");
     }
 }

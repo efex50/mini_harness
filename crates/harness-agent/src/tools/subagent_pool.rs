@@ -572,11 +572,28 @@ pub fn pool_key(
     cwd: &std::path::Path,
     permission: &str,
     allow_agent_tools: bool,
+    allowed_tools: Option<&[String]>,
     advisor: &str,
     session_id: &str,
 ) -> String {
+    let tools_part = match allowed_tools {
+        None => "*".to_string(),
+        Some(list) => {
+            let normalized: Vec<String> = list
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            super::HARNESS_TOOL_NAMES
+                .iter()
+                .copied()
+                .filter(|name| normalized.iter().any(|n| n == name))
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    };
     format!(
-        "{backend}|{}|{}|{}|{permission}|{allow_agent_tools}|{advisor}|{session_id}",
+        "{backend}|{}|{}|{}|{permission}|{allow_agent_tools}|{tools_part}|{advisor}|{session_id}",
         model.unwrap_or(""),
         reasoning.unwrap_or(""),
         cwd.display()
@@ -897,5 +914,50 @@ mod tests {
         };
         drop(GateGuard(Arc::clone(&gate)));
         assert!(gate.is_signaled());
+    }
+
+    #[test]
+    fn pool_key_separates_toolsets_and_canonicalizes_order() {
+        let cwd = std::path::Path::new("/w");
+        let k_none = pool_key("claude", None, None, cwd, "auto-read", false, None, "", "s1");
+        let k_empty = pool_key(
+            "claude",
+            None,
+            None,
+            cwd,
+            "auto-read",
+            false,
+            Some(&[]),
+            "",
+            "s1",
+        );
+        let ro_a = vec!["read".to_string(), "ls".to_string()];
+        let ro_b = vec!["ls".to_string(), "read".to_string()];
+        let k_ro_a = pool_key(
+            "claude",
+            None,
+            None,
+            cwd,
+            "auto-read",
+            false,
+            Some(&ro_a),
+            "",
+            "s1",
+        );
+        let k_ro_b = pool_key(
+            "claude",
+            None,
+            None,
+            cwd,
+            "auto-read",
+            false,
+            Some(&ro_b),
+            "",
+            "s1",
+        );
+        assert_ne!(k_none, k_empty);
+        assert_ne!(k_none, k_ro_a);
+        assert_ne!(k_empty, k_ro_a);
+        assert_eq!(k_ro_a, k_ro_b);
     }
 }

@@ -373,6 +373,7 @@ fn canonical_harness_tool(name: &str) -> Option<&'static str> {
         "search" => Some("search"),
         "shell" => Some("shell"),
         "subagent" => Some("subagent"),
+        "fleet" => Some("fleet"),
         _ => None,
     }
 }
@@ -406,8 +407,22 @@ fn parse_exact_prefixed_harness_tool(text: &str) -> Option<&'static str> {
     None
 }
 
+fn parse_title_prefixed_harness_tool(title: &str) -> Option<&'static str> {
+    let trimmed = title.trim();
+    parse_exact_prefixed_harness_tool(trimmed).or_else(|| {
+        // Some ACP backends (e.g. `agy acp`) format MCP tool call titles as
+        // `"Run mcp_mini-harness_<tool>"`. Only allow an exact leading `"Run "`
+        // followed by a single exact-prefixed harness tool name.
+        let rest = trimmed
+            .strip_prefix("Run ")
+            .or_else(|| trimmed.strip_prefix("run "))?;
+        parse_exact_prefixed_harness_tool(rest)
+    })
+}
+
 /// Strictly determines whether an ACP tool call belongs to our `mini-harness`
-/// MCP server (`ls`, `read`, `edit`, `search`, `shell`, `subagent`), returning `None` for agent built-ins.
+/// MCP server (`ls`, `read`, `edit`, `search`, `shell`, `subagent`, `fleet`),
+/// returning `None` for agent built-ins.
 pub fn is_harness_mcp_tool(title: &str, raw_input: &Value, meta: &Value) -> Option<&'static str> {
     if let Some(meta_obj) = meta.as_object() {
         if let Some(cc_obj) = meta_obj.get("claudeCode").and_then(Value::as_object)
@@ -465,13 +480,18 @@ pub fn is_harness_mcp_tool(title: &str, raw_input: &Value, meta: &Value) -> Opti
         }
     }
 
-    let found = parse_exact_prefixed_harness_tool(title)?;
-    if found != "shell"
-        && raw_input
-            .as_object()
-            .is_some_and(|o| o.contains_key("command"))
-    {
-        return None;
+    let found = parse_title_prefixed_harness_tool(title)?;
+    if let Some(raw_obj) = raw_input.as_object() {
+        if raw_obj.contains_key("CommandLine") {
+            return None;
+        }
+        if raw_obj.contains_key("command")
+            && found != "shell"
+            && (found != "fleet"
+                || (!raw_obj.contains_key("action") && !raw_obj.contains_key("selector")))
+        {
+            return None;
+        }
     }
     Some(found)
 }
@@ -1297,6 +1317,26 @@ mod tests {
             is_harness_mcp_tool("MCP__MINI_HARNESS__SEARCH", &null, &null),
             Some("search")
         );
+        assert_eq!(
+            is_harness_mcp_tool("Run mcp_mini-harness_ls", &null, &null),
+            Some("ls")
+        );
+        assert_eq!(
+            is_harness_mcp_tool("Run mcp_mini-harness_shell", &json!({ "command": "pwd" }), &null),
+            Some("shell")
+        );
+        assert_eq!(
+            is_harness_mcp_tool("Run mcp_mini-harness_fleet", &json!({ "action": "list" }), &null),
+            Some("fleet")
+        );
+        assert_eq!(
+            is_harness_mcp_tool(
+                "Run mcp_mini-harness_fleet",
+                &json!({ "action": "exec", "selector": "all", "command": "uptime" }),
+                &null
+            ),
+            Some("fleet")
+        );
 
         let meta = json!({ "serverName": "mini-harness", "toolName": "edit" });
         assert_eq!(is_harness_mcp_tool("Edit file", &null, &meta), Some("edit"));
@@ -1366,6 +1406,8 @@ mod tests {
             "mini-harness/read && id",
             "Bash: mini-harness/read",
             "mini-harness/ read",
+            "Run mcp_mini-harness_ls && id",
+            "Run ls",
         ] {
             assert_eq!(
                 is_harness_mcp_tool(spoof, &null, &null),
@@ -1373,6 +1415,15 @@ mod tests {
                 "expected spoofed title `{spoof}` to be rejected"
             );
         }
+
+        assert_eq!(
+            is_harness_mcp_tool(
+                "Run mcp_mini-harness_shell",
+                &json!({ "CommandLine": "mcp_mini-harness_shell" }),
+                &null
+            ),
+            None
+        );
 
         assert_eq!(
             is_harness_mcp_tool(

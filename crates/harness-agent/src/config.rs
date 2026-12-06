@@ -62,6 +62,7 @@ pub struct HarnessConfig {
     pub reasoning: Option<String>,
     pub resume_session: Option<String>,
     pub persist_history: bool,
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 impl Default for HarnessConfig {
@@ -79,6 +80,7 @@ impl Default for HarnessConfig {
             reasoning: None,
             resume_session: None,
             persist_history: true,
+            allowed_tools: None,
         }
     }
 }
@@ -86,6 +88,32 @@ impl Default for HarnessConfig {
 impl HarnessConfig {
     pub fn resolve_agent_command(&self) -> anyhow::Result<(String, Vec<String>)> {
         resolve_backend_command(self.backend, self.custom_cmd.as_deref())
+    }
+
+    pub fn with_toolset(mut self, toolset: crate::tools::Toolset) -> Self {
+        self.allowed_tools = Some(toolset.harness_tools());
+        self
+    }
+
+    pub fn with_allowed_tools(mut self, tools: Option<Vec<String>>) -> Self {
+        self.allowed_tools = tools;
+        self
+    }
+
+    pub fn canonical_allowed_tools(&self) -> Option<Vec<String>> {
+        let list = self.allowed_tools.as_ref()?;
+        let normalized: Vec<String> = list
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let canonical = crate::tools::HARNESS_TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| normalized.iter().any(|n| n == name))
+            .map(str::to_string)
+            .collect();
+        Some(canonical)
     }
 }
 
@@ -447,5 +475,32 @@ mod tests {
         .unwrap();
         assert_eq!(p, "claude-agent-acp");
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn allowed_tools_helpers_canonicalize_and_preserve_empty() {
+        let default_cfg = HarnessConfig::default();
+        assert_eq!(default_cfg.allowed_tools, None);
+        assert_eq!(default_cfg.canonical_allowed_tools(), None);
+
+        let ro_cfg = HarnessConfig::default().with_toolset(crate::tools::Toolset::ReadOnly);
+        assert_eq!(
+            ro_cfg.canonical_allowed_tools(),
+            Some(vec!["ls".into(), "read".into(), "search".into()])
+        );
+
+        let custom = HarnessConfig::default().with_allowed_tools(Some(vec![
+            " SHELL ".into(),
+            "unknown_tool".into(),
+            "read".into(),
+            "read".into(),
+        ]));
+        assert_eq!(
+            custom.canonical_allowed_tools(),
+            Some(vec!["read".into(), "shell".into()])
+        );
+
+        let empty = HarnessConfig::default().with_allowed_tools(Some(Vec::new()));
+        assert_eq!(empty.canonical_allowed_tools(), Some(Vec::new()));
     }
 }

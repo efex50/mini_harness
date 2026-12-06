@@ -29,6 +29,26 @@ use crate::usage::{self, UsageKind};
 
 pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools.\n\n";
 
+/// Formats the first-turn strict tools directive for the active `allowed_tools` allowlist.
+pub fn strict_tools_directive(allowed_tools: Option<&[String]>) -> std::borrow::Cow<'static, str> {
+    match allowed_tools {
+        None => std::borrow::Cow::Borrowed(STRICT_TOOLS_DIRECTIVE),
+        Some([]) => std::borrow::Cow::Borrowed(
+            "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. No `mini-harness` MCP tools are enabled for this session. Do not attempt any tool calls; answer directly from the provided prompt and context.\n\n",
+        ),
+        Some(tools) => {
+            let formatted = tools
+                .iter()
+                .map(|t| format!("`{t}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            std::borrow::Cow::Owned(format!(
+                "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the enabled `mini-harness` MCP tools ({formatted}) for all allowed operations. Do not invoke any built-in tools or tools outside this list.\n\n"
+            ))
+        }
+    }
+}
+
 /// Prepended to every user turn while in plan mode (kept constant for prompt caching).
 pub const PLAN_MODE_DIRECTIVE: &str = "[Plan mode] Investigate with read-only tools and reply with a concrete step-by-step implementation plan. Do not modify files or run commands.\n\n";
 /// Prepended once on the first turn after leaving plan mode.
@@ -84,6 +104,7 @@ pub struct AcpSession {
     permission_mode: Arc<RwLock<PermissionMode>>,
     models: Arc<RwLock<SessionModels>>,
     allow_agent_tools: bool,
+    allowed_tools: Option<Vec<String>>,
     first_turn: AtomicBool,
     /// Local ACP process hosting this session (`None` for remote sessions).
     process: Option<Arc<AcpProcess>>,
@@ -369,6 +390,7 @@ impl AcpSession {
                     .and_then(|v| v.trim().parse::<usize>().ok())
             })
             .unwrap_or(0);
+        let canonical_tools = effective_allowed_tools(config);
         let handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
@@ -381,23 +403,29 @@ impl AcpSession {
                 history_recorder,
                 subagent_depth,
             )
+            .with_allowed_tools(canonical_tools.clone())
             .with_advisor_policy(advisor)
             .with_usage_stats(Arc::clone(&usage)),
         );
 
         let mut tasks = Vec::new();
         let mut mcp_servers = Vec::new();
-        if !config.disable_mcp {
+        let skip_mcp_empty = matches!(canonical_tools.as_deref(), Some([]));
+        if !config.disable_mcp && !skip_mcp_empty {
             let exe = std::env::current_exe()
                 .context("failed to resolve current mini_harness executable")?;
             let exe_str = exe.to_string_lossy().into_owned();
             let (bridge_addr, bridge_task) = spawn_local_mcp_bridge(Arc::clone(&handler)).await?;
             tasks.push(bridge_task);
-            let mcp_args = vec![
+            let mut mcp_args = vec![
                 "mcp-proxy".to_string(),
                 "--connect".to_string(),
                 bridge_addr,
             ];
+            if let Some(ref tools) = canonical_tools {
+                mcp_args.push("--tools".to_string());
+                mcp_args.push(tools.join(","));
+            }
             let mut mcp_server =
                 types::mcp_server_stdio(HARNESS_MCP_SERVER_NAME, &exe_str, mcp_args);
             if !extra_env.is_empty()
@@ -545,6 +573,7 @@ impl AcpSession {
             permission_mode,
             models,
             allow_agent_tools: config.allow_agent_tools,
+            allowed_tools: canonical_tools,
             // A fork inherits the base conversation, including the directive and primer.
             first_turn: AtomicBool::new(!forked),
             process: Some(Arc::clone(process)),
@@ -692,6 +721,7 @@ impl AcpSession {
             })?;
         let (reader, mut writer) = tokio::io::split(transport);
 
+        let canonical_tools = effective_allowed_tools(config);
         let client_cwd = guard.root().to_string_lossy().into_owned();
         let mut hello = json!({
             "type": "hello",
@@ -699,11 +729,14 @@ impl AcpSession {
             "backend": backend_override,
             "cwd": &client_cwd,
         });
-        if let Some(ref ft) = target.fleet
-            && let Some(obj) = hello.as_object_mut()
-        {
-            obj.insert("fleet_task".to_string(), json!(ft.task_id));
-            obj.insert("ticket".to_string(), json!(ft.ticket));
+        if let Some(obj) = hello.as_object_mut() {
+            if let Some(ref tools) = canonical_tools {
+                obj.insert("tools".to_string(), json!(tools));
+            }
+            if let Some(ref ft) = target.fleet {
+                obj.insert("fleet_task".to_string(), json!(ft.task_id));
+                obj.insert("ticket".to_string(), json!(ft.ticket));
+            }
         }
         let mut hello_line = serde_json::to_string(&hello)?;
         hello_line.push('\n');
@@ -752,6 +785,7 @@ impl AcpSession {
                 history_recorder,
                 subagent_depth,
             )
+            .with_allowed_tools(canonical_tools.clone())
             .with_remote_target(Some(target.clone()))
             .with_advisor_policy(target.advisor.clone())
             .with_usage_stats(Arc::clone(&usage)),
@@ -811,6 +845,7 @@ impl AcpSession {
             permission_mode,
             models,
             allow_agent_tools: config.allow_agent_tools,
+            allowed_tools: canonical_tools,
             first_turn: AtomicBool::new(true),
             process: None,
             slot: Slot::Private,
@@ -886,6 +921,10 @@ impl AcpSession {
 
     pub fn allow_agent_tools(&self) -> bool {
         self.allow_agent_tools
+    }
+
+    pub fn allowed_tools(&self) -> Option<&[String]> {
+        self.allowed_tools.as_deref()
     }
 
     pub fn restored_entries(&self) -> &[HistoryEntry] {
@@ -1161,7 +1200,7 @@ impl AcpSession {
         }
         if self.first_turn.swap(false, Ordering::SeqCst) {
             if !self.allow_agent_tools {
-                prompt_text.push_str(STRICT_TOOLS_DIRECTIVE);
+                prompt_text.push_str(&strict_tools_directive(self.allowed_tools.as_deref()));
             }
             if let Some(primer) = self.primer.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 prompt_text.push_str(&primer);
@@ -1349,6 +1388,15 @@ impl Drop for AcpSession {
     }
 }
 
+/// Returns the effective `allowed_tools` list for a session, collapsing `--no-mcp` to `Some([])`.
+fn effective_allowed_tools(config: &HarnessConfig) -> Option<Vec<String>> {
+    if config.disable_mcp {
+        Some(Vec::new())
+    } else {
+        config.canonical_allowed_tools()
+    }
+}
+
 /// Everything fixed when an ACP process is spawned or that must not differ between its sessions.
 fn pool_key_for(
     config: &HarnessConfig,
@@ -1360,6 +1408,7 @@ fn pool_key_for(
     use std::hash::{Hash, Hasher};
     let mut env = extra_env.to_vec();
     env.sort();
+    let canonical_tools = effective_allowed_tools(config);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (
         program,
@@ -1368,6 +1417,7 @@ fn pool_key_for(
         config.allow_agent_tools,
         config.allow_outside_workspace,
         config.disable_mcp,
+        canonical_tools,
     )
         .hash(&mut hasher);
     PoolKey {
@@ -1771,6 +1821,64 @@ mod plan_tests {
             session_meta_for(BackendPreset::ClaudeAdapter, false),
             expected
         );
+    }
+
+    #[test]
+    fn strict_tools_directive_adapts_to_allowed_tools() {
+        assert_eq!(strict_tools_directive(None).as_ref(), STRICT_TOOLS_DIRECTIVE);
+
+        let empty = strict_tools_directive(Some(&[]));
+        assert!(empty.contains("No `mini-harness` MCP tools are enabled"), "{empty}");
+        assert!(
+            empty.contains("Do not attempt any tool calls; answer directly from the provided prompt and context."),
+            "{empty}"
+        );
+
+        let ro = strict_tools_directive(Some(&["ls".into(), "read".into(), "search".into()]));
+        assert!(ro.contains("(`ls`, `read`, `search`)"), "{ro}");
+        assert!(!ro.contains("`shell`"), "{ro}");
+        assert!(!ro.contains("`edit`"), "{ro}");
+    }
+
+    #[test]
+    fn effective_allowed_tools_collapses_disable_mcp_to_empty() {
+        let mut cfg = HarnessConfig::default();
+        assert_eq!(effective_allowed_tools(&cfg), None);
+
+        cfg.disable_mcp = true;
+        assert_eq!(effective_allowed_tools(&cfg), Some(Vec::new()));
+
+        cfg = cfg.with_toolset(crate::tools::Toolset::ReadOnly);
+        assert_eq!(effective_allowed_tools(&cfg), Some(Vec::new()));
+
+        cfg.disable_mcp = false;
+        assert_eq!(
+            effective_allowed_tools(&cfg),
+            Some(crate::tools::Toolset::ReadOnly.harness_tools())
+        );
+    }
+
+    #[test]
+    fn pool_key_for_isolates_different_allowed_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = HarnessConfig {
+            cwd: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let ro = base.clone().with_toolset(crate::tools::Toolset::ReadOnly);
+        let cli = base.clone().with_toolset(crate::tools::Toolset::Cli);
+
+        let k_none = pool_key_for(&base, dir.path(), "agy", &[], &[]);
+        let k_ro = pool_key_for(&ro, dir.path(), "agy", &[], &[]);
+        let k_cli = pool_key_for(&cli, dir.path(), "agy", &[], &[]);
+        assert_ne!(k_none, k_ro);
+        assert_ne!(k_none, k_cli);
+        assert_ne!(k_ro, k_cli);
+
+        let ro_unordered = base
+            .clone()
+            .with_allowed_tools(Some(vec!["search".into(), "read".into(), "ls".into()]));
+        assert_eq!(k_ro, pool_key_for(&ro_unordered, dir.path(), "agy", &[], &[]));
     }
 }
 

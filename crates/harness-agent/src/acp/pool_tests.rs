@@ -80,6 +80,7 @@ impl Fixture {
             reasoning: None,
             resume_session: None,
             persist_history: false,
+            allowed_tools: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let session = AcpSession::connect_pooled(&config, self.guard(), tx, &[], None, primer)
@@ -186,7 +187,11 @@ async fn fork_failure_falls_back_to_the_static_primer_prefix() {
     session.set_primer(crate::primer::prompt_block(&primer));
     let text = echo(&session, &mut rx).await;
     let body = text.split_once('\n').unwrap().1;
-    let expected = format!("{STRICT_TOOLS_DIRECTIVE}{}\ntask-text", primer.text);
+    let expected = format!(
+        "{}{}\ntask-text",
+        strict_tools_directive(Some(&[])),
+        primer.text
+    );
     assert_eq!(body, expected);
 
     // The failed capability is not retried on this process.

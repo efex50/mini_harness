@@ -7,9 +7,9 @@ use clap::{Parser, Subcommand};
 use client::config::{BackendPreset, HarnessConfig, parse_backend_name};
 use client::permission::PermissionMode;
 use client::repl::run_repl;
-use client::session::{OutputFilter, SessionSwitcher, run_oneshot};
+use client::session::{OutputFilter, SessionSwitcher, resolve_allowed_tools, run_oneshot};
 use client::tls::TlsClientOptions;
-use client::tools::WorkspaceGuard;
+use client::tools::{Toolset, WorkspaceGuard, parse_harness_tool_spec};
 
 const DEFAULT_SERVER_PORT: u16 = 7878;
 
@@ -77,6 +77,12 @@ struct Cli {
     permission: String,
     #[arg(long, default_value_t = false)]
     allow_agent_tools: bool,
+    /// Restrict available harness tools to a named toolset
+    #[arg(long, value_enum)]
+    toolset: Option<Toolset>,
+    /// Comma-separated list of harness tools, groups, or toolsets
+    #[arg(long, value_name = "SPEC")]
+    tools: Option<String>,
     #[arg(long, default_value_t = false)]
     allow_outside_workspace: bool,
     #[arg(long, default_value_t = false)]
@@ -132,6 +138,9 @@ enum Commands {
     McpProxy {
         #[arg(long)]
         connect: String,
+        /// Only expose these tools (comma-separated; supports tool names, groups, or toolsets)
+        #[arg(long, value_delimiter = ',', env = "MINI_HARNESS_MCP_TOOLS")]
+        tools: Option<Vec<String>>,
     },
 }
 
@@ -165,8 +174,11 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::NvimBridge { args }) => {
             return client::nvim_bridge::run_from_args(&args).await;
         }
-        Some(Commands::McpProxy { connect }) => {
-            return client::mcp::run_mcp_proxy_stdio(&connect).await;
+        Some(Commands::McpProxy { connect, tools }) => {
+            let tools = tools
+                .map(|raw| parse_harness_tool_spec(&raw.join(",")))
+                .transpose()?;
+            return client::mcp::run_mcp_proxy_stdio_with_tools(&connect, tools).await;
         }
         None => {}
     }
@@ -193,6 +205,18 @@ async fn main() -> anyhow::Result<()> {
         if o.is_enabled() { Some(o) } else { None }
     };
     let guard = WorkspaceGuard::new(cli.cwd, cli.allow_outside_workspace)?;
+    let interactive = cli.prompt.is_none()
+        && (cli.repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
+    let default_toolset = if interactive {
+        Toolset::Interactive
+    } else {
+        Toolset::Cli
+    };
+    let allowed_tools = resolve_allowed_tools(
+        cli.toolset,
+        cli.tools.as_deref(),
+        default_toolset,
+    )?;
     let config = HarnessConfig {
         backend: preset.unwrap_or(BackendPreset::Agy),
         custom_cmd: None,
@@ -206,9 +230,8 @@ async fn main() -> anyhow::Result<()> {
         disable_mcp: false,
         resume_session: None,
         persist_history: !cli.no_history,
+        allowed_tools: Some(allowed_tools),
     };
-    let interactive = cli.prompt.is_none()
-        && (cli.repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
     let switcher = SessionSwitcher {
         base_config: config,
