@@ -13,12 +13,20 @@ use crate::config::{
     BackendPreset, HarnessConfig, PermissionMode, parse_backend_name, resolve_backend_command,
 };
 use crate::primer::{self, Primer};
+use crate::skills::SkillIndex;
 use crate::usage;
 
-use super::WorkspaceGuard;
 use super::roles::{self, RoleSelection};
-use super::subagent_broker::{self, BrokerClient, ForwardError, ForwardedRun};
+use super::subagent_broker::{
+    self, BrokerClient, BrokerProgress, EscalationBinding, EscalationContext, EscalationDecision,
+    EscalationKind, EscalationRequest, ForwardError, ForwardedRun, ParentDecider,
+};
 use super::subagent_pool::{self, GateGuard, PooledSession, StaggerGate, StaggerRole};
+use super::{
+    GrantOrigin, MCP_EXTRA_TOOLS_ENV, SCOPE_GRANT_MAX_TTL_SECS, SCOPE_REQUEST_TOOL, ScopeAccess,
+    ScopeGrantSpec, WorkspaceGuard,
+};
+use crate::acp::callbacks::{PendingPermission, PermissionDecision};
 
 pub const DEPTH_ENV: &str = "MINI_HARNESS_SUBAGENT_DEPTH";
 pub const MAX_DEPTH_ENV: &str = "MINI_HARNESS_MAX_SUBAGENT_DEPTH";
@@ -113,6 +121,78 @@ pub struct SubagentArgs {
     pub advisor_role: Option<String>,
     #[serde(default)]
     pub advisor_max_calls: Option<usize>,
+    /// Pending escalation answered by `action: "grant" | "deny"`.
+    #[serde(default)]
+    pub request_id: Option<String>,
+    /// Paths delegated to the child at spawn; each must be within the caller's own scope.
+    #[serde(default, deserialize_with = "deserialize_scope_grants")]
+    pub scope_grants: Option<Vec<ScopeGrantSpec>>,
+}
+
+const MAX_SPAWN_GRANTS: usize = 16;
+
+/// An LLM only names path, access and lifetime; ids and origin are assigned by the harness.
+fn deserialize_scope_grants<'de, D>(de: D) -> Result<Option<Vec<ScopeGrantSpec>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    struct Wire {
+        path: String,
+        access: ScopeAccess,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        max_uses: Option<u32>,
+    }
+    let wire: Option<Vec<Wire>> = serde::Deserialize::deserialize(de)?;
+    Ok(wire.map(|list| {
+        list.into_iter()
+            .map(|w| ScopeGrantSpec {
+                grant_id: String::new(),
+                path: w.path,
+                access: w.access,
+                origin: GrantOrigin::Parent,
+                task_id: String::new(),
+                ttl_secs: w.ttl_secs.unwrap_or(SCOPE_GRANT_MAX_TTL_SECS),
+                max_uses: w.max_uses,
+            })
+            .collect()
+    }))
+}
+
+/// Canonicalizes spawn-time grants and checks that the caller may delegate each one.
+fn attenuated_grants(
+    guard: &WorkspaceGuard,
+    child_cwd: &Path,
+    requested: &[ScopeGrantSpec],
+) -> anyhow::Result<Vec<ScopeGrantSpec>> {
+    if requested.len() > MAX_SPAWN_GRANTS {
+        bail!("at most {MAX_SPAWN_GRANTS} scope_grants per subagent");
+    }
+    let probe = guard.scope().attenuate(child_cwd);
+    requested
+        .iter()
+        .map(|spec| {
+            let path = super::scope::canonical_target(guard.root(), &spec.path)?;
+            if !guard.allow_outside() && !guard.can_delegate(&path, spec.access) {
+                bail!(
+                    "scope_grants: {} is outside your own scope; you cannot delegate it",
+                    path.display()
+                );
+            }
+            let spec = ScopeGrantSpec {
+                grant_id: subagent_broker::new_id("grant"),
+                path: path.to_string_lossy().into_owned(),
+                origin: GrantOrigin::Parent,
+                task_id: "spawn".to_string(),
+                ttl_secs: spec.ttl_secs.min(SCOPE_GRANT_MAX_TTL_SECS),
+                ..spec.clone()
+            };
+            probe.insert(spec.to_grant(Instant::now())?)?;
+            Ok(spec)
+        })
+        .collect()
 }
 
 type SessionTurns = Vec<(String, String)>;
@@ -166,6 +246,8 @@ struct BackgroundSubagentJob {
     live_output: Mutex<String>,
     /// Completed turns of the worker session (0 until the first one finishes).
     turns: AtomicUsize,
+    /// Broker task of the run (0 until admitted).
+    task_id: AtomicU64,
 }
 
 impl BackgroundSubagentJob {
@@ -212,10 +294,17 @@ struct PreparedRun {
     stagger_enabled: bool,
     stagger_leader: Option<Arc<StaggerGate>>,
     primer: Option<Primer>,
+    /// Role-filtered skills; `None` when there are none.
+    skills: Option<Arc<SkillIndex>>,
     /// Broker task that asked for this run (C13).
     parent_task: Option<u64>,
     /// Set in a nested harness: run on the root broker instead of locally.
     forward: Option<Forward>,
+    /// Guard of the caller, the child's possible L1 decider.
+    parent_guard: WorkspaceGuard,
+    scope_grants: Vec<ScopeGrantSpec>,
+    /// Root decider inherited from the caller.
+    context: Option<EscalationContext>,
 }
 
 struct Forward {
@@ -344,15 +433,7 @@ pub async fn run_subagent_with_full_context(
     remote: Option<RemoteSubagentTarget>,
     advisor_runtime: Option<Arc<AdvisorRuntime>>,
 ) -> anyhow::Result<String> {
-    run_subagent_with_allowed(
-        guard,
-        args,
-        current_depth,
-        remote,
-        advisor_runtime,
-        None,
-    )
-    .await
+    run_subagent_with_allowed(guard, args, current_depth, remote, advisor_runtime, None).await
 }
 
 pub async fn run_subagent_with_allowed(
@@ -381,6 +462,16 @@ pub async fn run_subagent_with_allowed(
         "status" => subagent_status(args.job_id.as_deref()).await,
         "wait" => subagent_wait(args.job_id.as_deref(), args.timeout_ms).await,
         "cancel" => subagent_cancel(args.job_id.as_deref()).await,
+        "grant" | "deny" => {
+            let request_id = non_empty_opt(args.request_id.as_deref())
+                .with_context(|| format!("action \"{action}\" requires request_id"))?;
+            subagent_broker::broker().decide(
+                &request_id,
+                subagent_broker::current_task(),
+                guard,
+                action == "grant",
+            )
+        }
         "advise" => handle_advise(guard, &args, current_depth, remote, advisor_runtime).await,
         "run" => {
             if args.dry_run == Some(true) {
@@ -394,6 +485,9 @@ pub async fn run_subagent_with_allowed(
             {
                 if args.prompt.trim().is_empty() {
                     bail!("subagent prompt cannot be empty");
+                }
+                if args.scope_grants.as_ref().is_some_and(|g| !g.is_empty()) {
+                    bail!("scope_grants cannot be delegated to a remote worker");
                 }
                 // Roles resolve locally; availability of backends on the worker is unknown, so
                 // none is assumed missing (no fallback).
@@ -426,8 +520,13 @@ pub async fn run_subagent_with_allowed(
                 )
                 .await;
             }
-            let mut prepared =
-                prepare_run_with_allowed(guard, &args, current_depth, remote, parent_allowed_tools)?;
+            let mut prepared = prepare_run_with_allowed(
+                guard,
+                &args,
+                current_depth,
+                remote,
+                parent_allowed_tools,
+            )?;
             if prepared.remote.is_none()
                 && let Some(client) = BrokerClient::from_env()
             {
@@ -448,7 +547,7 @@ pub async fn run_subagent_with_allowed(
             execute_prepared_run(prepared, None).await
         }
         other => bail!(
-            "unknown subagent action `{other}` (expected 'run', 'advise', 'list', 'list_backends', 'status', 'wait', 'cancel', or 'primer')"
+            "unknown subagent action `{other}` (expected 'run', 'advise', 'list', 'list_backends', 'status', 'wait', 'cancel', 'grant', 'deny', or 'primer')"
         ),
     }
 }
@@ -799,6 +898,11 @@ fn prepare_run_with_allowed(
         );
     }
 
+    // A child owns its cwd for writing, so a read-only grant cannot become one.
+    if !guard.allow_outside() && !guard.can_delegate(&requested_cwd, ScopeAccess::Write) {
+        bail!("cwd is only readable for you; a subagent needs write scope on its cwd");
+    }
+
     // C8: optionally open the subagent at the workspace root and pass the sub-directory in the
     // prompt. Trade-offs: the root cwd gives every subagent the same ACP cwd, so the agent's
     // system prompt (which embeds the cwd) is byte-identical and the provider prompt cache can be
@@ -812,7 +916,16 @@ fn prepare_run_with_allowed(
     } else {
         (requested_cwd, None)
     };
-    let sub_guard = WorkspaceGuard::new(cwd.clone(), guard.allow_outside())?;
+    let sub_guard = WorkspaceGuard::with_scope(
+        cwd.clone(),
+        guard.allow_outside(),
+        guard.scope().attenuate(&cwd),
+    )?;
+    let scope_grants = attenuated_grants(
+        guard,
+        &cwd,
+        args.scope_grants.as_deref().unwrap_or_default(),
+    )?;
 
     let selection = select_role(args, remote.is_some())?;
     let (backend, custom_cmd) = resolve_backend_and_cmd(args, &selection)?;
@@ -877,6 +990,18 @@ fn prepare_run_with_allowed(
         None => cli_tools,
     };
 
+    // `manager` resolves to `designer` for models but keeps its own skill audience.
+    let skill_role = match args.role.as_deref().map(roles::split_role_spec) {
+        Some((role, _)) if role == "manager" => role,
+        _ => selection.role.clone(),
+    };
+    let skills = Some(
+        SkillIndex::load_local(guard.root(), &settings)
+            .filtered(&skill_role, Some(&child_allowed_tools)),
+    )
+    .filter(|index| !index.is_empty())
+    .map(Arc::new);
+
     let config = HarnessConfig {
         backend,
         custom_cmd,
@@ -910,9 +1035,24 @@ fn prepare_run_with_allowed(
         stagger_enabled: settings.stagger_enabled(),
         stagger_leader: None,
         primer: primer::for_prompt(guard.root(), settings.primer_enabled()),
+        skills,
         parent_task: subagent_broker::current_task(),
         forward: None,
+        parent_guard: guard.clone(),
+        scope_grants,
+        context: subagent_broker::current_escalation_context(),
     })
+}
+
+/// Places `block` between the leading role directive (if any) and the rest of `prompt`.
+fn insert_after_directive(prompt: &str, directive: Option<&str>, block: &str) -> String {
+    let split = directive
+        .filter(|d| prompt.starts_with(d))
+        .and_then(|d| prompt[d.len()..].strip_prefix("\n\n"));
+    match (directive, split) {
+        (Some(directive), Some(rest)) => format!("{directive}\n\n{block}{rest}"),
+        _ => format!("{block}{prompt}"),
+    }
 }
 
 fn resolve_backend_and_cmd(
@@ -933,6 +1073,104 @@ fn resolve_backend_and_cmd(
     Ok((backend, custom_cmd))
 }
 
+const PROGRESS_DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const PROGRESS_DELTA_FLUSH_BYTES: usize = 256;
+const PROGRESS_MAX_TEXT_BYTES: usize = 512;
+
+fn now_ts_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+struct ProgressEmitter {
+    tx: mpsc::Sender<BrokerProgress>,
+    task_id: u64,
+    depth: u32,
+    delta_buf: String,
+    delta_since: Option<tokio::time::Instant>,
+}
+
+impl ProgressEmitter {
+    fn new(tx: mpsc::Sender<BrokerProgress>, task_id: u64, depth: usize) -> Self {
+        Self {
+            tx,
+            task_id,
+            depth: u32::try_from(depth).unwrap_or(u32::MAX),
+            delta_buf: String::new(),
+            delta_since: None,
+        }
+    }
+
+    fn flush_deadline(&self) -> Option<tokio::time::Instant> {
+        if self.delta_buf.is_empty() {
+            return None;
+        }
+        self.delta_since
+            .map(|since| since + PROGRESS_DELTA_FLUSH_INTERVAL)
+    }
+
+    fn emit(
+        &self,
+        kind: &str,
+        tool: Option<String>,
+        summary: Option<String>,
+        text: Option<String>,
+        is_error: bool,
+    ) {
+        let progress = BrokerProgress {
+            task_id: self.task_id,
+            depth: self.depth,
+            ts_ms: now_ts_ms(),
+            kind: kind.to_string(),
+            tool,
+            summary: summary.map(|s| clamp_utf8_bytes(&s, PROGRESS_MAX_TEXT_BYTES)),
+            text: text.map(|s| clamp_utf8_bytes(&s, PROGRESS_MAX_TEXT_BYTES)),
+            is_error,
+        };
+        // Never block the collector on a slow consumer; drop if bounded channel is full.
+        let _ = self.tx.try_send(progress);
+    }
+
+    fn push_text_delta(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.delta_buf.is_empty() {
+            self.delta_since = Some(tokio::time::Instant::now());
+        }
+        self.delta_buf.push_str(chunk);
+        if self.delta_buf.len() >= PROGRESS_DELTA_FLUSH_BYTES
+            || self
+                .delta_since
+                .is_some_and(|t| t.elapsed() >= PROGRESS_DELTA_FLUSH_INTERVAL)
+        {
+            self.flush_text_delta();
+        }
+    }
+
+    fn flush_text_delta(&mut self) {
+        if self.delta_buf.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.delta_buf);
+        self.delta_since = None;
+        self.emit("text_delta", None, None, Some(text), false);
+    }
+}
+
 /// Collects subagent events until told to stop, then hands the channel back so a pooled
 /// session can keep using it.
 async fn collect_events(
@@ -940,17 +1178,56 @@ async fn collect_events(
     collected: Arc<Mutex<CollectedSubagentEvents>>,
     bg: Option<Arc<BackgroundSubagentJob>>,
     gate: Option<Arc<StaggerGate>>,
+    mut progress: Option<ProgressEmitter>,
+    mut approvals: Approvals,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> mpsc::UnboundedReceiver<HarnessEvent> {
     loop {
+        let flush_deadline = progress.as_ref().and_then(ProgressEmitter::flush_deadline);
         tokio::select! {
             ev = rx.recv() => match ev {
-                Some(event) => handle_collected_event(event, &collected, bg.as_deref(), gate.as_deref()).await,
-                None => break,
+                Some(HarnessEvent::PermissionPrompt(pending)) => approvals.escalate(pending),
+                Some(event) => {
+                    handle_collected_event(
+                        event,
+                        &collected,
+                        bg.as_deref(),
+                        gate.as_deref(),
+                        progress.as_mut(),
+                    )
+                    .await;
+                }
+                None => {
+                    if let Some(p) = progress.as_mut() {
+                        p.flush_text_delta();
+                    }
+                    break;
+                }
+            },
+            _ = async {
+                match flush_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(p) = progress.as_mut() {
+                    p.flush_text_delta();
+                }
             },
             _ = &mut stop => {
                 while let Ok(event) = rx.try_recv() {
-                    handle_collected_event(event, &collected, bg.as_deref(), gate.as_deref()).await;
+                    // A prompt arriving after the turn is dropped, which rejects it.
+                    handle_collected_event(
+                        event,
+                        &collected,
+                        bg.as_deref(),
+                        gate.as_deref(),
+                        progress.as_mut(),
+                    )
+                    .await;
+                }
+                if let Some(p) = progress.as_mut() {
+                    p.flush_text_delta();
                 }
                 break;
             }
@@ -959,11 +1236,83 @@ async fn collect_events(
     rx
 }
 
+/// Answers the permission prompts of a running subagent through its escalation route.
+/// Dropping it (the run ended) withdraws whatever is still pending, which rejects the prompt.
+struct Approvals {
+    binding: EscalationBinding,
+    tasks: tokio::task::JoinSet<()>,
+}
+
+impl Approvals {
+    fn new(binding: EscalationBinding) -> Self {
+        Self {
+            binding,
+            tasks: tokio::task::JoinSet::new(),
+        }
+    }
+
+    fn escalate(&mut self, mut pending: PendingPermission) {
+        while self.tasks.try_join_next().is_some() {}
+        if self.binding.context.is_none() {
+            let _ = pending.reply.send(PermissionDecision::Reject);
+            return;
+        }
+        let binding = self.binding.clone();
+        self.tasks.spawn(async move {
+            let request = EscalationRequest::new(
+                binding.task_id,
+                binding.depth,
+                EscalationKind::Tool {
+                    title: pending.title.clone(),
+                    summary: pending.summary.clone(),
+                    args_hash: subagent_broker::sha256_hex(pending.input.to_string().as_bytes()),
+                },
+                "",
+            );
+            let broker = subagent_broker::broker();
+            let decision = tokio::select! {
+                decision = broker.escalate(&binding, request) => decision,
+                _ = pending.reply.closed() => return,
+            };
+            let reply = match decision {
+                EscalationDecision::Grant { .. } => pending
+                    .options
+                    .iter()
+                    .find(|o| o.kind == "allow_once")
+                    .or_else(|| {
+                        pending
+                            .options
+                            .iter()
+                            .find(|o| !o.kind.starts_with("reject") && o.kind != "allow_always")
+                    })
+                    .map_or(PermissionDecision::Reject, |o| {
+                        PermissionDecision::SelectOption(o.option_id.clone())
+                    }),
+                _ => PermissionDecision::Reject,
+            };
+            let _ = pending.reply.send(reply);
+        });
+    }
+}
+
+/// Revokes the grants of one run when it ends, however it ends.
+struct TaskGrants {
+    guard: WorkspaceGuard,
+    task: String,
+}
+
+impl Drop for TaskGrants {
+    fn drop(&mut self) {
+        self.guard.scope().end_task(&self.task);
+    }
+}
+
 async fn handle_collected_event(
     event: HarnessEvent,
     collected: &Mutex<CollectedSubagentEvents>,
     bg: Option<&BackgroundSubagentJob>,
     gate: Option<&StaggerGate>,
+    progress: Option<&mut ProgressEmitter>,
 ) {
     match event {
         HarnessEvent::AgentChunk(text) => {
@@ -974,9 +1323,24 @@ async fn handle_collected_event(
             if let Some(job) = bg {
                 job.live_output.lock().await.push_str(&text);
             }
+            if let Some(p) = progress {
+                p.push_text_delta(&text);
+            }
         }
         HarnessEvent::BlockedBuiltinTool { title } => {
             collected.lock().await.blocked_tools.push(title);
+        }
+        HarnessEvent::ToolCall { title, status, .. } => {
+            if let Some(p) = progress {
+                p.flush_text_delta();
+                p.emit(
+                    "tool_start",
+                    Some(title),
+                    (!status.is_empty()).then_some(status),
+                    None,
+                    false,
+                );
+            }
         }
         HarnessEvent::HarnessToolExecuted {
             name,
@@ -993,15 +1357,33 @@ async fn handle_collected_event(
             if let Some(job) = bg {
                 job.live_tools.lock().await.push(entry);
             }
+            if let Some(p) = progress {
+                p.flush_text_delta();
+                p.emit(
+                    "tool_end",
+                    Some(name),
+                    (!summary.is_empty()).then_some(summary),
+                    None,
+                    is_error,
+                );
+            }
+        }
+        HarnessEvent::Status(msg) => {
+            if let Some(p) = progress {
+                p.flush_text_delta();
+                p.emit("status", None, None, Some(msg), false);
+            }
         }
         HarnessEvent::Error(err) => {
-            collected.lock().await.errors.push(err);
+            collected.lock().await.errors.push(err.clone());
+            if let Some(p) = progress {
+                p.flush_text_delta();
+                p.emit("error", None, None, Some(err), true);
+            }
         }
         HarnessEvent::ThoughtChunk(_)
-        | HarnessEvent::ToolCall { .. }
         | HarnessEvent::ToolUpdate { .. }
-        | HarnessEvent::PermissionPrompt(_)
-        | HarnessEvent::Status(_) => {}
+        | HarnessEvent::PermissionPrompt(_) => {}
     }
 }
 
@@ -1021,18 +1403,38 @@ async fn finish_collector(
 }
 
 /// Runs a request received by the root broker, which has already admitted it.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn run_forwarded(
     run: ForwardedRun,
 ) -> (anyhow::Result<String>, crate::acp::TokenUsage) {
     let mut used = crate::acp::TokenUsage::default();
-    let prepared = WorkspaceGuard::new(run.workspace_root.clone(), run.allow_outside).and_then(
-        |guard| prepare_run_with_allowed(&guard, &run.spec, run.depth, None, run.allowed_tools),
-    );
+    let broker = subagent_broker::broker();
+    // A forwarded run stays attenuated by the task that asked for it.
+    let parent = broker
+        .task(run.task_id)
+        .and_then(|t| t.parent)
+        .and_then(|p| broker.task_binding(p));
+    let inherited = parent
+        .as_ref()
+        .and_then(|b| b.guard.as_ref())
+        .filter(|g| g.can_delegate(&run.workspace_root, ScopeAccess::Write));
+    let guard = match inherited {
+        Some(g) => WorkspaceGuard::with_scope(
+            run.workspace_root.clone(),
+            run.allow_outside,
+            g.scope().attenuate(&run.workspace_root),
+        ),
+        None => WorkspaceGuard::new(run.workspace_root.clone(), run.allow_outside),
+    };
+    let prepared = guard.and_then(|guard| {
+        prepare_run_with_allowed(&guard, &run.spec, run.depth, None, run.allowed_tools)
+    });
     let result = match prepared {
         Ok(mut prepared) => {
             prepared.parent_task = None;
-            execute_admitted(prepared, None, run.task_id, &mut used).await
+            if let Some(context) = parent.and_then(|b| b.context) {
+                prepared.context = Some(context);
+            }
+            execute_admitted(prepared, None, run.task_id, run.progress_tx, &mut used).await
         }
         Err(err) => Err(err),
     };
@@ -1071,7 +1473,7 @@ async fn execute_prepared_run(
     let mut used = crate::acp::TokenUsage::default();
     let cancelled = ticket.cancelled();
     let result = tokio::select! {
-        result = execute_admitted(prepared, bg_job, ticket.id(), &mut used) => result,
+        result = execute_admitted(prepared, bg_job, ticket.id(), None, &mut used) => result,
         _ = cancelled => bail!("subagent task was cancelled with its parent"),
     };
     ticket.finish(used).await;
@@ -1082,6 +1484,7 @@ async fn execute_admitted(
     prepared: PreparedRun,
     bg_job: Option<Arc<BackgroundSubagentJob>>,
     task_id: u64,
+    progress_tx: Option<mpsc::Sender<BrokerProgress>>,
     used: &mut crate::acp::TokenUsage,
 ) -> anyhow::Result<String> {
     // Releases followers of a stagger gate when this run produced output, ended or was aborted.
@@ -1109,7 +1512,12 @@ async fn execute_admitted(
             &prepared.config.permission.to_string(),
             prepared.config.allow_agent_tools,
             canonical_tools.as_deref(),
-            "",
+            // Keeps a parked guard from being reused under a different parent.
+            &format!(
+                "{}:{}",
+                prepared.parent_guard.root().display(),
+                prepared.parent_guard.allow_outside()
+            ),
             session_id,
         )
     };
@@ -1167,14 +1575,26 @@ async fn execute_admitted(
                 Some(task_id),
                 prepared.next_depth,
             ));
+            if prepared.context.is_some() || bg_job.is_some() {
+                extra_env.push((
+                    MCP_EXTRA_TOOLS_ENV.to_string(),
+                    SCOPE_REQUEST_TOOL.to_string(),
+                ));
+            }
             // C11/C12: reuse a warm process when one has a free session slot.
-            AcpSession::connect_pooled(
-                &prepared.config,
-                prepared.sub_guard.clone(),
-                sub_events_tx,
-                &extra_env,
-                prepared.advisor.clone(),
-                prepared.primer.as_ref(),
+            subagent_broker::with_escalation_context(
+                prepared.context.clone(),
+                crate::skills::with_skill_index(
+                    prepared.skills.clone(),
+                    AcpSession::connect_pooled(
+                        &prepared.config,
+                        prepared.sub_guard.clone(),
+                        sub_events_tx,
+                        &extra_env,
+                        prepared.advisor.clone(),
+                        prepared.primer.as_ref(),
+                    ),
+                ),
             )
             .await
             .with_context(|| format!("failed to launch `{}` subagent", prepared.backend_label))?
@@ -1218,6 +1638,48 @@ async fn execute_admitted(
 
     session.mark_subagent();
     session.set_broker_task(task_id);
+    // Only a background parent is free to answer; a foreground one is blocked on this run.
+    let parent_decider = bg_job.as_ref().map(|job| {
+        job.task_id.store(task_id, Ordering::SeqCst);
+        let job = Arc::clone(job);
+        ParentDecider {
+            task: prepared.parent_task,
+            notify: Arc::new(move |_| job.notify.notify_waiters()),
+        }
+    });
+    let mut binding = EscalationBinding::subagent(
+        task_id,
+        u32::try_from(prepared.next_depth.saturating_sub(1)).unwrap_or(u32::MAX),
+        session.guard().clone(),
+        prepared.parent_guard.clone(),
+        parent_decider,
+        prepared.context.clone(),
+    );
+    // A nested harness hears about escalations through its progress stream.
+    if let (Some(parent), Some(tx)) = (binding.parent.as_mut(), progress_tx.clone()) {
+        let local = Arc::clone(&parent.notify);
+        parent.notify = Arc::new(move |note: BrokerProgress| {
+            let _ = tx.try_send(note.clone());
+            local(note);
+        });
+    }
+    session.set_escalation(binding.clone());
+    subagent_broker::broker().bind_task(task_id, binding.clone());
+    let _task_grants = TaskGrants {
+        guard: session.guard().clone(),
+        task: format!("task-{task_id}"),
+    };
+    for spec in &prepared.scope_grants {
+        let mut spec = spec.clone();
+        spec.task_id = format!("task-{task_id}");
+        let inserted = spec
+            .to_grant(Instant::now())
+            .and_then(|g| session.guard().scope().insert(g));
+        if let Err(err) = inserted {
+            session.shutdown().await;
+            return Err(err.context("failed to delegate scope_grants"));
+        }
+    }
     // A pooled, forked or natively loaded session already carries the primer.
     if !from_pool
         && !session.forked()
@@ -1244,6 +1706,24 @@ async fn execute_admitted(
         *job.session_id.lock().unwrap() = Some(session_id.clone());
     }
 
+    // The index goes after the primer and role directive, never into the shared primer. Pooled
+    // and natively loaded sessions have already seen it; forked ones have not.
+    let task_prompt = match &prepared.skills {
+        Some(index)
+            if !from_pool
+                && session.has_skill_read()
+                && session.resumed_mode() != Some("native session/load") =>
+        {
+            session.set_skill_index(Arc::clone(index), String::new());
+            insert_after_directive(
+                &prepared.prompt,
+                roles::role_directive(&prepared.selection.role),
+                &crate::skills::render_index(index, &prepared.prompt),
+            )
+        }
+        _ => prepared.prompt.clone(),
+    };
+
     // A pooled session still holds the conversation natively: no replay needed.
     let effective_prompt = if prepared.has_resume
         && !from_pool
@@ -1255,12 +1735,12 @@ async fn execute_admitted(
             crate::settings::load_settings().replay_subagent_chars(),
         );
         if replay.is_empty() {
-            prepared.prompt.clone()
+            task_prompt
         } else {
-            format!("{replay}{}", prepared.prompt)
+            format!("{replay}{task_prompt}")
         }
     } else {
-        prepared.prompt.clone()
+        task_prompt
     };
 
     // Defense-in-depth: drain any pre-prompt buffered events (e.g. session/load replay)
@@ -1268,12 +1748,16 @@ async fn execute_admitted(
     while sub_events_rx.try_recv().is_ok() {}
 
     let collected = Arc::new(Mutex::new(CollectedSubagentEvents::default()));
+    let progress = progress_tx
+        .map(|tx| ProgressEmitter::new(tx, task_id, prepared.next_depth.saturating_sub(1)));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let collector_task = tokio::spawn(collect_events(
         sub_events_rx,
         Arc::clone(&collected),
         bg_job.clone(),
         stagger_gate,
+        progress,
+        Approvals::new(binding),
         stop_rx,
     ));
 
@@ -1436,6 +1920,7 @@ async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::Result<Strin
         live_tools: Mutex::new(Vec::new()),
         live_output: Mutex::new(String::new()),
         turns: AtomicUsize::new(0),
+        task_id: AtomicU64::new(0),
     });
     let label = job.label();
     let note = prepared.selection.note.clone();
@@ -1507,6 +1992,7 @@ async fn handle_background_list_jobs() -> anyhow::Result<String> {
         let status_label = job.status.read().await.label();
         let tools_count = job.live_tools.lock().await.len();
         let elapsed_ms = job.elapsed_ms();
+        let escalations = pending_escalation_lines(&job);
         lines.push(format!(
             "- job_id={} role={} backend={} model={} label={} status={} elapsed={}ms tools={} turns={}",
             job.id,
@@ -1519,6 +2005,7 @@ async fn handle_background_list_jobs() -> anyhow::Result<String> {
             tools_count,
             job.turns.load(Ordering::Relaxed)
         ));
+        lines.extend(escalations);
     }
     Ok(lines.join("\n"))
 }
@@ -1540,6 +2027,10 @@ async fn subagent_wait(job_id: Option<&str>, timeout_ms: Option<u64>) -> anyhow:
             JobStatus::Completed(output) => return Ok(output),
             JobStatus::Failed(err) => bail!("{err}"),
             JobStatus::Cancelled => return Ok(format_single_job_status(&job).await),
+            // The child is waiting on the caller: hand control back to it.
+            JobStatus::Running if !pending_escalation_lines(&job).is_empty() => {
+                return Ok(format_single_job_status(&job).await);
+            }
             JobStatus::Running => {}
         }
 
@@ -1618,6 +2109,11 @@ async fn format_single_job_status(job: &BackgroundSubagentJob) -> String {
         elapsed_ms
     );
 
+    for line in pending_escalation_lines(job) {
+        out.push('\n');
+        out.push_str(&line);
+    }
+
     if !tools.is_empty() {
         out.push_str("\ntools: ");
         out.push_str(&tools.join("; "));
@@ -1647,6 +2143,35 @@ async fn format_single_job_status(job: &BackgroundSubagentJob) -> String {
     }
 
     out
+}
+
+/// L1 requests of a background job that its parent agent still has to answer.
+fn pending_escalation_lines(job: &BackgroundSubagentJob) -> Vec<String> {
+    let task = job.task_id.load(Ordering::SeqCst);
+    if task == 0 {
+        return Vec::new();
+    }
+    subagent_broker::broker()
+        .pending_escalations(task)
+        .into_iter()
+        .filter_map(|p| {
+            let req = p.request;
+            let EscalationKind::Scope {
+                path_canon, access, ..
+            } = &req.kind
+            else {
+                return None;
+            };
+            let access = match access {
+                ScopeAccess::Read => "read",
+                ScopeAccess::Write => "write",
+            };
+            Some(format!(
+                "pending escalation request_id={} access={access} path={path_canon:?} untrusted_reason={:?} (answer with subagent action=\"grant\" or \"deny\")",
+                req.request_id, req.reason
+            ))
+        })
+        .collect()
 }
 
 fn parse_job_num(id: &str) -> u64 {
@@ -2093,7 +2618,10 @@ mod tests {
   case "$line" in
     *'"initialize"'*) r='{"protocolVersion":1}' ;;
     *'"session/new"'*) r='{"sessionId":"broker-e2e"}' ;;
-    *'"session/prompt"'*) r='{"stopReason":"end_turn"}' ;;
+    *'"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"broker-e2e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"streamed-reply"}}}}\n'
+      r='{"stopReason":"end_turn"}'
+      ;;
     *) continue ;;
   esac
   printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
@@ -2117,8 +2645,23 @@ done
             parent_task: None,
             depth: 0,
         };
-        let (out, _) = client.run(&args, guard.root(), false, 0).await.unwrap();
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
+        let (out, _) = client
+            .run_with_allowed_and_progress(&args, guard.root(), false, 0, None, Some(prog_tx))
+            .await
+            .unwrap();
         assert!(out.contains("session=broker-e2e"), "{out}");
+        assert!(out.contains("streamed-reply"), "{out}");
+        let mut deltas = Vec::new();
+        while let Ok(ev) = prog_rx.try_recv() {
+            if ev.kind == "text_delta" {
+                deltas.push(ev.text.unwrap_or_default());
+            }
+        }
+        assert!(
+            deltas.concat().contains("streamed-reply"),
+            "expected broker/progress text_delta, got {deltas:?}"
+        );
 
         let mut prepared = prepare_run(&guard, &args, 0, None).unwrap();
         prepared.forward = Some(Forward {
@@ -2348,6 +2891,7 @@ done
             live_tools: Mutex::new(Vec::new()),
             live_output: Mutex::new(String::new()),
             turns: AtomicUsize::new(0),
+            task_id: AtomicU64::new(0),
         };
 
         assert!(job.elapsed_ms() >= 50);
@@ -2756,5 +3300,174 @@ done
             from_ro.config.allowed_tools,
             Some(vec!["ls".to_string(), "read".to_string()])
         );
+    }
+
+    #[test]
+    fn child_guards_are_attenuated_and_spawn_grants_cannot_widen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["parent/child", "parent/sibling", "shared", "secret"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let guard = WorkspaceGuard::new(base.join("parent"), false).unwrap();
+        let grant = ScopeGrantSpec {
+            grant_id: "g".into(),
+            path: base.join("shared").to_string_lossy().into_owned(),
+            access: ScopeAccess::Read,
+            origin: GrantOrigin::Human,
+            task_id: "t".into(),
+            ttl_secs: 60,
+            max_uses: None,
+        };
+        guard
+            .scope()
+            .insert(grant.to_grant(Instant::now()).unwrap())
+            .unwrap();
+
+        let args = |cwd: &str, grants: serde_json::Value| -> SubagentArgs {
+            serde_json::from_value(serde_json::json!({
+                "prompt": "p", "cwd": cwd, "scope_grants": grants
+            }))
+            .unwrap()
+        };
+        let ok = prepare_run(
+            &guard,
+            &args(
+                "child",
+                serde_json::json!([{ "path": "../parent/sibling", "access": "write" }]),
+            ),
+            0,
+            None,
+        )
+        .unwrap();
+        // The child inherits the parent's grants, not its root.
+        assert!(
+            ok.sub_guard
+                .can_delegate(&base.join("shared"), ScopeAccess::Read)
+        );
+        assert!(
+            !ok.sub_guard
+                .can_delegate(&base.join("shared"), ScopeAccess::Write)
+        );
+        assert!(
+            !ok.sub_guard
+                .can_delegate(&base.join("parent/sibling"), ScopeAccess::Read)
+        );
+        assert_eq!(ok.scope_grants.len(), 1);
+        assert_eq!(ok.scope_grants[0].origin, GrantOrigin::Parent);
+
+        for (path, access) in [("../secret", "read"), ("../shared", "write")] {
+            let err = prepare_run(
+                &guard,
+                &args(
+                    "child",
+                    serde_json::json!([{ "path": path, "access": access }]),
+                ),
+                0,
+                None,
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("cannot delegate"), "{err}");
+        }
+        let shared = base.join("shared").to_string_lossy().into_owned();
+        let err = prepare_run(&guard, &args(&shared, serde_json::json!([])), 0, None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("only readable"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn progress_emitter_coalesces_clamps_utf8_and_drops_when_full() {
+        // UTF-8 safe byte clamping
+        let utf8 = format!("a{}", "🦀".repeat(200));
+        let clamped = clamp_utf8_bytes(&utf8, PROGRESS_MAX_TEXT_BYTES);
+        assert!(clamped.len() <= PROGRESS_MAX_TEXT_BYTES);
+        assert_eq!(clamped.len(), 509);
+        assert!(clamped.starts_with("a🦀"));
+
+        // Coalescing by byte threshold (>= 256 bytes), flushing before tool events, and error/status
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (prog_tx, mut prog_rx) = mpsc::channel(16);
+        let collected = Arc::new(Mutex::new(CollectedSubagentEvents::default()));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let emitter = ProgressEmitter::new(prog_tx, 7, 2);
+        let task = tokio::spawn(collect_events(
+            ev_rx,
+            Arc::clone(&collected),
+            None,
+            None,
+            Some(emitter),
+            Approvals::new(EscalationBinding::top_level(
+                WorkspaceGuard::new(std::env::temp_dir(), false).unwrap(),
+                None,
+            )),
+            stop_rx,
+        ));
+
+        // Two small chunks under 256 bytes coalesced, flushed by ToolCall
+        ev_tx.send(HarnessEvent::AgentChunk("hel".into())).unwrap();
+        ev_tx.send(HarnessEvent::AgentChunk("lo".into())).unwrap();
+        ev_tx
+            .send(HarnessEvent::ToolCall {
+                id: "1".into(),
+                title: "read".into(),
+                status: "running".into(),
+            })
+            .unwrap();
+        ev_tx
+            .send(HarnessEvent::HarnessToolExecuted {
+                name: "read".into(),
+                summary: "x".repeat(700),
+                is_error: false,
+            })
+            .unwrap();
+        // Large chunk >= 256 bytes flushes immediately and clamps to 512 bytes
+        ev_tx
+            .send(HarnessEvent::AgentChunk("z".repeat(600)))
+            .unwrap();
+        ev_tx.send(HarnessEvent::Status("working".into())).unwrap();
+        ev_tx.send(HarnessEvent::Error("boom".into())).unwrap();
+        // Trailing small chunk flushed on stop
+        ev_tx.send(HarnessEvent::AgentChunk("tail".into())).unwrap();
+        drop(ev_tx);
+
+        let _ = finish_collector(stop_tx, task).await;
+        let mut events = Vec::new();
+        while let Ok(p) = prog_rx.try_recv() {
+            events.push(p);
+        }
+        assert_eq!(events.len(), 7, "got {events:?}");
+        assert_eq!(events[0].kind, "text_delta");
+        assert_eq!(events[0].text.as_deref(), Some("hello"));
+        assert_eq!((events[0].task_id, events[0].depth), (7, 2));
+        assert_eq!(events[1].kind, "tool_start");
+        assert_eq!(events[1].tool.as_deref(), Some("read"));
+        assert_eq!(events[2].kind, "tool_end");
+        assert_eq!(
+            events[2].summary.as_deref().map(str::len),
+            Some(PROGRESS_MAX_TEXT_BYTES)
+        );
+        assert_eq!(events[3].kind, "text_delta");
+        assert_eq!(
+            events[3].text.as_deref().map(str::len),
+            Some(PROGRESS_MAX_TEXT_BYTES)
+        );
+        assert_eq!(events[4].kind, "status");
+        assert_eq!(events[4].text.as_deref(), Some("working"));
+        assert_eq!(events[5].kind, "error");
+        assert!(events[5].is_error);
+        assert_eq!(events[6].kind, "text_delta");
+        assert_eq!(events[6].text.as_deref(), Some("tail"));
+
+        // Bounded full channel never blocks (try_send drops excess)
+        let (full_tx, mut full_rx) = mpsc::channel(1);
+        let full_emitter = ProgressEmitter::new(full_tx, 9, 1);
+        for i in 0..10 {
+            full_emitter.emit("status", None, None, Some(format!("msg-{i}")), false);
+        }
+        let first = full_rx.try_recv().unwrap();
+        assert_eq!(first.text.as_deref(), Some("msg-0"));
+        assert!(full_rx.try_recv().is_err());
     }
 }

@@ -23,7 +23,10 @@ It supplies the pieces that must behave identically on both sides of a connectio
 - Signed binary update manifests.
 - PROXY protocol v1/v2 handling for trusted upstream proxies.
 - Workspace-confined file tools (ls, read, edit, search, shell), including sandboxing.
-- Telemetry/privacy helpers: health metrics, secret redaction, detailed inventory.
+- Scope grants (`ScopeSet`): time-boxed, validated permissions to reach paths outside a workspace root.
+- Tool presets (`Toolset`, `ToolGroup`), including the opt-in `telegram` group.
+- A minimal HTTP/1.1 client (`httpc`) over rustls; callers supply socket addresses and redirects are never followed.
+- Telemetry/privacy helpers: health metrics, secret redaction (including Telegram bot URLs), detailed inventory.
 - The asciinema v2 (.cast) format: types, bounded reader and size-capped writer.
 - The console-ownership flag that lets a frontend suppress raw stderr diagnostics.
 
@@ -70,9 +73,10 @@ Isolation boundaries are deliberate:
 
 | File | Responsibility |
 |---|---|
-| src/lib.rs | Public module declarations: cast, console, fleet, inventory_detail, kvkk, lease, permission, policy, proxy_proto, rpc, tls, tools, update. |
+| src/lib.rs | Public module declarations: cast, console, fleet, httpc, inventory_detail, kvkk, lease, permission, policy, proxy_proto, rpc, tls, tools, update. |
 | src/cast.rs | asciinema v2 (.cast) format: CastHeader, CastEvent/CastEventKind, event-line formatting, resize parsing, Utf8ChunkDecoder, bounded streaming CastReader (CastLimits) and size-capped CastWriter with a truncation marker. Generic over BufRead/Write; no filesystem or async code. |
 | src/console.rs | Process-wide set_owned()/owned() flag; while a frontend owns diagnostic output, raw stderr warnings are suppressed. |
+| src/httpc.rs | Minimal HTTP/1.1 client over rustls: caller-chosen socket addresses, is_public_ip check helper, redirects refused, response cap (256 KiB default), timeouts (10 s default), and errors that omit URL paths, queries and bodies. |
 | src/inventory_detail.rs | DetailedInventory (hardware, OS, software, users), bound constants (MAX_SOFTWARE, MAX_DEVICES, MAX_USERS, MAX_FIELD_CHARS), sanitize() and volatile-field-insensitive content_hash(). |
 | src/kvkk.rs | KVKK (Law 6698) KvkkPolicy, default disclosure notice, retention validation, and the append-only hash-chained LocalAccessLog (AccessEntry, purge, verify_chain). |
 | src/lease.rs | TaskLease, LeaseRef, LeaseStore, ActiveLease, LeaseUse; also the private-mode, hash-chained AuditChain and verify_chain() for the worker audit log. |
@@ -92,19 +96,20 @@ Isolation boundaries are deliberate:
 | src/fleet/identity.rs | Ed25519 key generation, PKCS#8/public-key handling, domain-separated auth transcript signing/verification, WorkerCredentialFile load/save (0600, atomic), default identity path resolution, worker-ID sanitization and generation. |
 | src/fleet/health.rs | WorkerHealth optional metrics, Linux /proc parsers, statvfs disk metrics, and health_level (ok/warn/crit). |
 | src/fleet/hints.rs | Keyword-based next-step hints for identity, activation-token, approval and token-status errors; idempotent with_hint. |
-| src/fleet/redact.rs | Secret redaction for session previews/history: PEM private-key blocks, bearer tokens, sensitive key/value pairs, and known token prefixes. |
+| src/fleet/redact.rs | Secret redaction for session previews/history: PEM private-key blocks, bearer tokens, sensitive key/value pairs, known token prefixes, and Telegram bot tokens in URL paths. |
 
 ### Tool modules (src/tools/mod.rs)
 
 | File | Responsibility |
 |---|---|
-| src/tools/mod.rs | Tool registry (HARNESS_TOOL_NAMES), JSON schemas for ls/read/edit/shell/search, execute_core_tool dispatch, ToolResult/ToolOutput, WorkspaceGuard, process-wide ToolOutputLimits, and the FNV-1a 64 ContentHasher. |
+| src/tools/mod.rs | Tool registry (HARNESS_TOOL_NAMES), JSON schemas for ls/read/edit/shell/search, execute_core_tool dispatch, ToolResult/ToolOutput, WorkspaceGuard, ScopeSet/ScopeGrant/ScopeGrantSpec (validated, time-boxed grants; attenuation for child sets), process-wide ToolOutputLimits, and the FNV-1a 64 ContentHasher. |
 | src/tools/ignore.rs | IgnoreMatcher for .gitignore plus default ignored directories (.git, target, node_modules, __pycache__, .venv, .hg, .svn), and a memoized star/double-star/question-mark glob matcher. |
 | src/tools/ls.rs | Tree listing with depth 1..4, hidden-file control, entry caps, directory-first sorting, ignore rules, and truncation reporting. |
 | src/tools/read.rs | UTF-8 line-numbered reads with offset/limit, per-line character truncation, binary/BOM/non-UTF-8 rejection, CRLF/mixed/BOM/no-final-newline markers, content hash, and read_raw_slice for bounded raw text. |
 | src/tools/edit.rs | Atomic whole-file writes, create/overwrite modes, single and atomic multi-edit replacement, expected_hash staleness checks, CRLF-aware matching/preservation, no-op rejection, protected .git paths, and a unified-diff preview. |
 | src/tools/search.rs | Content and path-glob search, gitignore support, case-insensitive default, context lines, files_only, result/byte caps, binary/large-file skipping, and a pure-Rust Thompson-NFA MiniRegex. |
 | src/tools/shell.rs | sh -c execution, timeout and head/tail output capture, bwrap sandbox construction, worktree/Rust-toolchain binds, optional rtk wrapping, streaming execution with backpressure gaps/cancel, and TerminalManager for buffered child processes. |
+| src/tools/toolset.rs | Opt-in tool names (scope_request, design_review, design_edit, skill_read; not in HARNESS_TOOL_NAMES), ToolGroup (including opt-in Telegram), Toolset presets and the @group tool-spec parser. |
 
 ### Tests
 
@@ -154,7 +159,7 @@ transcript, signature verification, and credential-file mechanics.
 
 fleet/proto.rs defines the request/notification payloads used by the rest of the workspace:
 
-- Prompt/task: RunTaskParams (backend/model/reasoning/timeout/thoughts/advisor/resume).
+- Prompt/task: RunTaskParams (backend/model/reasoning/timeout/thoughts/advisor/resume/skills). Pushed skills (PushedSkill) require WorkerCaps.skills.
 - Streaming exec: ExecStreamParams, ExecCancelParams, fleet/exec_out chunks.
 - PTY shell: shell/open, attach, detach, close, input, resize, ack.
 - Introspection: worker/logs, worker/processes, worker/kill.
@@ -222,7 +227,7 @@ Policy/lease flow:
 - Updates: UpdateManifest, UpdateArtifact, Version.
 - Recording: CastHeader, CastEvent, CastEventKind, CastLimits, CastReader, CastWriter,
   Utf8ChunkDecoder.
-- Tools: WorkspaceGuard, ToolOutputLimits, ToolResult, ContentHasher, LsArgs, ReadArgs,
+- Tools: WorkspaceGuard, ScopeSet, ScopeGrant, ScopeGrantSpec, ScopeAccess, GrantOrigin, Toolset, ToolGroup, ToolOutputLimits, ToolResult, ContentHasher, LsArgs, ReadArgs,
   EditArgs/TextEdit, SearchArgs, ShellArgs, ShellChunk, StreamedExit.
 
 ## 5. Security & Operational Invariants
@@ -355,6 +360,14 @@ Policy/lease flow:
 - Optional rtk wrapping is controlled by MINI_HARNESS_RTK, MINI_HARNESS_RTK_BIN, or
   set_rtk_enabled; commands with shell syntax/builtins are not wrapped.
 
+### Scope grants
+
+- ScopeSet holds ScopeGrant entries with read or write access, an absolute expiry and optional max_uses. TTL is capped at 3600 s (SCOPE_GRANT_MAX_TTL_SECS) and a set holds at most 64 grants (SCOPE_MAX_GRANTS).
+- insert validates a grant before storing it: the path must be absolute, canonical and existing (no symlink); it cannot be the filesystem root, $HOME or an ancestor of it, .git/hooks or .git/config, or overlap a credential directory (.ssh, .gnupg, .aws, .kube, ~/.config/mini_harness and similar).
+- Grants of origin other than Parent may not cover a registered workspace root. Parent-origin grants may widen a child set (attenuate) up to its parent's scope.
+- Writes into .mini_harness/skills and .mini_harness/manager/skills are refused even when granted.
+- sweep_expired drops expired grants, end_task drops a task's grants, and active_grants lists the live ones.
+
 ### Recording format limits
 
 - Only asciicast version 2 with a non-zero terminal size is accepted.
@@ -382,9 +395,9 @@ Policy/lease flow:
 
 The crate is tested primarily with module-local unit tests and one integration test:
 
-- 132 #[test] / #[tokio::test] functions live under src/, plus 1 integration test.
-- fleet/proto.rs (17), proxy_proto.rs (17), tools/shell.rs (21), policy.rs (8),
-  tools/edit.rs (8), rpc.rs (6), cast.rs (6), lease.rs (6), fleet/redact.rs (6), tools/read.rs (5),
+- 167 #[test] / #[tokio::test] functions live under src/, plus 1 integration test.
+- fleet/proto.rs (17), proxy_proto.rs (17), tools/shell.rs (24), policy.rs (8),
+  tools/edit.rs (8), rpc.rs (6), cast.rs (6), lease.rs (11), fleet/redact.rs (8), tools/read.rs (5),
   update.rs (5), and the remaining modules cover their local invariants.
 - Cast tests cover header validation, event round trips, skipped/malformed lines, split UTF-8,
   reader limits and writer truncation.

@@ -198,9 +198,9 @@ mod platform {
                 });
             }
 
-            let child = command.spawn().with_context(|| {
-                format!("failed to spawn PTY shell in {}", cwd.display())
-            })?;
+            let child = command
+                .spawn()
+                .with_context(|| format!("failed to spawn PTY shell in {}", cwd.display()))?;
             drop(command);
             let pgid = child.id() as i32;
             let read_master = master
@@ -315,14 +315,8 @@ mod platform {
         pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
             let window = winsize(cols, rows);
             #[allow(clippy::useless_conversion)]
-            cvt(unsafe {
-                libc::ioctl(
-                    self.master.as_raw_fd(),
-                    libc::TIOCSWINSZ.into(),
-                    &window,
-                )
-            })
-            .context("TIOCSWINSZ failed")?;
+            cvt(unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ.into(), &window) })
+                .context("TIOCSWINSZ failed")?;
             record_event(
                 &self.recorder,
                 self.record_start,
@@ -520,16 +514,12 @@ mod tests {
 
     #[test]
     fn runs_command_and_exits_zero() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = tempfile::tempdir().expect("tempdir");
-        let relay = PtyRelay::spawn(
-            Some("echo hello_pty"),
-            directory.path(),
-            80,
-            24,
-            None,
-        )
-        .expect("spawn pty");
+        let relay = PtyRelay::spawn(Some("echo hello_pty"), directory.path(), 80, 24, None)
+            .expect("spawn pty");
         let (output, code) = read_until_exit(&relay);
         let text = String::from_utf8_lossy(&output);
         assert_eq!(code, 0, "{text}");
@@ -571,7 +561,9 @@ mod tests {
 
     #[test]
     fn resizes_without_error_and_updates_stty() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = tempfile::tempdir().expect("tempdir");
         let relay = PtyRelay::spawn(
             Some("read line; stty size; echo RESIZED"),
@@ -592,11 +584,14 @@ mod tests {
 
     #[test]
     fn sanitizes_hostile_terminal_output() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = tempfile::tempdir().expect("tempdir");
-        let command = "printf 'A\\033]52;c;ZXZpbA==\\007B\\033[?1000h\\033[6nC\\033Pdcs\\033\\\\D\\n'";
-        let relay = PtyRelay::spawn(Some(command), directory.path(), 80, 24, None)
-            .expect("spawn pty");
+        let command =
+            "printf 'A\\033]52;c;ZXZpbA==\\007B\\033[?1000h\\033[6nC\\033Pdcs\\033\\\\D\\n'";
+        let relay =
+            PtyRelay::spawn(Some(command), directory.path(), 80, 24, None).expect("spawn pty");
         let (output, code) = read_until_exit(&relay);
         let text = String::from_utf8_lossy(&output);
         assert_eq!(code, 0, "{text}");
@@ -612,7 +607,9 @@ mod tests {
 
     #[test]
     fn records_a_valid_v2_cast_without_input_events() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("session.cast");
         {
@@ -629,8 +626,8 @@ mod tests {
         }
 
         let data = std::fs::read(&path).expect("read cast");
-        let mut reader = CastReader::new(data.as_slice(), CastLimits::default())
-            .expect("parse cast header");
+        let mut reader =
+            CastReader::new(data.as_slice(), CastLimits::default()).expect("parse cast header");
         assert_eq!(reader.header().version, 2);
         assert_eq!(reader.header().width, 90);
         assert_eq!(reader.header().height, 30);

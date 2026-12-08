@@ -1298,6 +1298,9 @@ mod tests {
                 permission: "auto-read".to_string(),
                 allow_outside_workspace: false,
                 caps: WorkerCaps {
+                    subdir: false,
+                    scope: false,
+                    backends: Vec::new(),
                     tools: vec!["shell".to_string()],
                     prompt: false,
                     max_tasks: 1,
@@ -1313,6 +1316,7 @@ mod tests {
                     files: false,
                     upload: false,
                     ed25519_auth: false,
+                    skills: false,
                 },
                 auth_mode: None,
                 pubkey: None,

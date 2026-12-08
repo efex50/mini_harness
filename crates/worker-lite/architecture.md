@@ -44,11 +44,12 @@ Because `worker-lite` sets `default-features = false` and enables neither featur
 - **No ACP runtime.** The optional `harness-agent` dependency is absent, so ACP sessions, backends, history store, MCP plumbing, and agent tools are not compiled into the lite build.
 - **No PTY implementation.** `crates/worker/src/fleet/mod.rs` gates `pub mod pty` behind `#[cfg(all(unix, feature = "shell-pty"))]`; the PTY process type and all PTY code paths are compiled out. The `shell/*` RPC handlers still exist, but their non-`shell-pty` branches deny the request.
 - **No prompt-task/session surface.** `fleet/run_task`, `sessions/list`, and `sessions/history` are compiled only under `acp`; in the lite build they return `ERR_INVALID_PARAMS: "not supported by worker-lite"`.
+- **No scope or skills capabilities.** `connection.rs` sets `scope` and `skills` to `cfg!(feature = "acp")`, so the lite worker advertises both as `false`. `subdir` is advertised unconditionally, but subdir tasks run through `fleet/run_task`, which is unsupported here.
 - **No agent tool exports.** `crates/worker/src/lib.rs` re-exports `harness_agent::{acp, config, history, tools}` only with `acp`; otherwise it re-exports `harness_core::tools`, which contains only core tools.
 
 ### What remains
 
-The lite binary still contains the shared worker runtime: `fleet/worker.rs`, TLS and Ed25519 authentication, workspace guard, policy/audit, managed configuration, inventory, desktop consent, port tunnels, self-update, OS-update handling, `install`, `update`, `policy_cli`, and `platform`. It also links `harness-core`'s core tools and fleet protocol.
+The lite binary still contains the shared worker runtime: `fleet/worker.rs` and its `fleet/worker/` submodules, TLS and Ed25519 authentication, workspace guard, policy/audit, managed configuration, inventory, desktop consent, port tunnels, self-update, OS-update handling, `install`, `update`, `policy_cli`, and `platform`. It also links `harness-core`'s core tools and fleet protocol.
 
 `harness-core` also brings in the `tracing` facade (with `tracing-core`) transitively. No `tracing-subscriber`, `harness-diag` or `repl-core` is in the graph.
 
@@ -104,6 +105,7 @@ The shared `install` path also understands the two profiles: without `--full` it
 | Policy, audit, managed config, KVKK | Shared implementation | Same |
 | Prompt tasks (`fleet/run_task`) | No; returns "not supported by worker-lite" | Yes with ACP |
 | Session list/history | No; returns "not supported by worker-lite" | Yes with ACP |
+| Project scope (`scope` cap) and pushed skills (`skills` cap) | No; capabilities advertised as `false` | Yes with ACP |
 | Agent tools (`subagent`, `fleet`) | Not advertised or exported | Yes with ACP |
 | Interactive permission approvals | No general approval UI; Ask mode only forwards exec approvals to the fleet server | Full ACP permission flow |
 | Tool permission behavior | `ls`/`read`/`search` allowed; `edit`/`shell` only in `auto-all`, or `shell` in `ask` after remote approval. `plan` and `auto-read` deny mutation/exec. In `ask`, non-shell tool calls are denied outright. | Agent runtime applies its own permission flow |

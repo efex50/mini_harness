@@ -27,6 +27,16 @@ enum Command {
         #[arg(long = "san")]
         sans: Vec<String>,
     },
+    /// Internal MCP stdio server for the admin agent
+    #[command(name = "admin-mcp", hide = true)]
+    AdminMcp {
+        #[arg(long)]
+        connect: String,
+        #[arg(long = "telegram-safe", default_value_t = false)]
+        telegram_safe: bool,
+        #[arg(long = "with-ask-human", default_value_t = false)]
+        with_ask_human: bool,
+    },
 }
 
 #[tokio::main]
@@ -45,6 +55,20 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Serve(args) => {
             serve_cli::run(*args, serve_has_flags(std::env::args_os()), true).await
+        }
+        Command::AdminMcp {
+            connect,
+            telegram_safe,
+            with_ask_human,
+        } => {
+            server::admin::tools::run_admin_mcp_stdio_with_opts(
+                &connect,
+                server::admin::tools::AdminMcpOptions {
+                    telegram_safe,
+                    with_ask_human,
+                },
+            )
+            .await
         }
     }
 }

@@ -32,6 +32,16 @@ for line in sys.stdin:
     elif method == "session/prompt":
         sid = params["sessionId"]
         text = "pid=%d sid=%s\n%s" % (os.getpid(), sid, params["prompt"][0]["text"])
+        if mode == "perm":
+            send({"jsonrpc": "2.0", "id": "perm", "method": "session/request_permission",
+                  "params": {"sessionId": sid,
+                             "toolCall": {"title": "mcp__mini-harness__edit",
+                                          "rawInput": {"path": "a"}},
+                             "options": [
+                                 {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                                 {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}})
+            answer = json.loads(sys.stdin.readline())
+            text = "chosen=" + answer["result"]["outcome"]["optionId"]
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
               "update": {"sessionUpdate": "agent_message_chunk",
                          "content": {"type": "text", "text": text}}}})
@@ -247,4 +257,63 @@ async fn subagent_runs_reuse_processes_and_report_turns_and_cache_hits() {
     assert_eq!((entry.turns, entry.kind), (1, UsageKind::Subagent));
     let doc: Value = usage::tracker().to_json();
     assert!(doc["subagent_total"]["cache_read"].as_u64().unwrap() >= 240);
+}
+
+#[tokio::test]
+async fn subagent_permission_prompts_reach_the_root_decider() {
+    use crate::tools::subagent_broker::{
+        ChannelEscalator, EscalationContext, EscalationDecision, EscalationKind,
+        with_escalation_context,
+    };
+    let fx = Fixture::new("perm");
+    let run = |prompt: &str| {
+        let args = SubagentArgs {
+            cmd: Some(fx.cmd.clone()),
+            prompt: prompt.to_string(),
+            timeout_ms: Some(20_000),
+            ..Default::default()
+        };
+        let guard = fx.guard();
+        async move { run_subagent(&guard, args).await.unwrap() }
+    };
+    // No decider: rejected at once instead of hanging.
+    assert!(run("one").await.contains("chosen=no"));
+
+    for (decision, expected) in [
+        (EscalationDecision::Grant { grant: None }, "chosen=yes"),
+        (EscalationDecision::deny("no"), "chosen=no"),
+    ] {
+        let (escalator, mut requests) = ChannelEscalator::new();
+        let decider = tokio::spawn(async move {
+            let (req, reply) = requests.recv().await.unwrap();
+            let _ = reply.send(decision);
+            req
+        });
+        let context = Some(EscalationContext::new(escalator, None));
+        let out = with_escalation_context(context, run("two")).await;
+        assert!(out.contains(expected), "{out}");
+        let req = decider.await.unwrap();
+        assert!(req.task_id > 0);
+        assert!(matches!(req.kind, EscalationKind::Tool { ref title, .. }
+            if title == "mcp__mini-harness__edit"));
+    }
+}
+
+#[test]
+fn scope_request_is_only_offered_to_sessions_that_can_act_and_escalate() {
+    use crate::tools::Toolset;
+    let env = |v: &str| vec![(MCP_EXTRA_TOOLS_ENV.to_string(), v.to_string())];
+    let cli = HarnessConfig::default().with_toolset(Toolset::Cli);
+    assert!(session_extra_tools(&cli, &[], false).is_empty());
+    assert_eq!(session_extra_tools(&cli, &[], true), ["scope_request"]);
+    let mut plan = cli.clone();
+    plan.permission = PermissionMode::Plan;
+    assert!(session_extra_tools(&plan, &[], true).is_empty());
+    let ro = HarnessConfig::default().with_toolset(Toolset::ReadOnly);
+    assert!(session_extra_tools(&ro, &env("scope_request"), true).is_empty());
+    let review = HarnessConfig::default().with_toolset(Toolset::DesignReview);
+    assert_eq!(
+        session_extra_tools(&review, &env("design_review"), true),
+        ["design_review"]
+    );
 }

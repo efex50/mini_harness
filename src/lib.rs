@@ -1,10 +1,15 @@
 //! Thin facade re-exporting the workspace crates under the historical `mini_harness::*` paths.
 
 #[cfg(feature = "server")]
-pub use server::{admin, profile, remote, serve_cli, serve_config, server_settings};
+pub use server::{
+    admin, main_agent, profile, projects, provision, remote, serve_cli, serve_config,
+    server_settings, telegram,
+};
 
 #[cfg(feature = "client")]
-pub use client::{diag, nvim_bridge, nvim_launcher, repl, session};
+pub use client::{
+    admin_http, design, diag, escalation, main_client, nvim_bridge, nvim_launcher, repl, session,
+};
 
 pub use harness_agent::{acp, backends, config, history, mcp, primer, settings, tools, usage};
 pub use harness_core::{permission, proxy_proto, rpc};
@@ -20,7 +25,8 @@ pub mod fleet {
 
     #[cfg(feature = "server")]
     pub use ::server::fleet::{
-        AdminCore, audit, inventory, registry, runbooks, server, task_history, tokens,
+        AdminCore, FleetEvent, audit, events, inventory, registry, runbooks, server, task_history,
+        tokens,
     };
     #[cfg(all(unix, feature = "shell-pty"))]
     pub use ::worker::fleet::pty;

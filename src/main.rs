@@ -1,3 +1,5 @@
+mod agent_help;
+
 #[cfg(not(any(feature = "worker", feature = "client", feature = "server")))]
 compile_error!("enable at least one of: worker, client, server");
 
@@ -207,7 +209,7 @@ type OutputFilterArg = OutputFilter;
     name = "mini_harness",
     version,
     about = "Minimal ACP CLI harness",
-    after_help = "Examples:\n  mini_harness --backend agy\n  mini_harness --backend claude --model sonnet --reasoning high --repl\n  mini_harness advise -p \"Review this architecture\"\n  cat design.md | mini_harness advise --model agy/claude-opus-5-5 --fallback claude/opus\n  mini_harness advise --read-only \"Audit crates/server/src/admin/auth.rs\"\n  mini_harness tls-keygen --out-dir ./certs --san 127.0.0.1 --san myhost\n  mini_harness serve --listen 0.0.0.0:7878 --token secret --worker-token wsec --ctl-token csec --tls-cert ./certs/server.crt --tls-key ./certs/server.key\n  mini_harness connect 127.0.0.1:7878 --token secret --tls-ca ./certs/server.crt --reasoning medium\n  mini_harness worker 127.0.0.1:7878 --token wsec --tls-ca ./certs/server.crt --tag gpu --cwd /path/to/repo\n  mini_harness fleet -s 127.0.0.1:7878 --token csec --tls-ca ./certs/server.crt list\n  mini_harness fleet -s 127.0.0.1:7878 exec all -- uname -a\n  mini_harness fleet -s 127.0.0.1:7878 prompt tag:gpu --reasoning high -p \"check gpu status\"\n  mini_harness settings compact-model claude/haiku\n  mini_harness history && mini_harness -c"
+    after_help = "Agent Guide:\n  Run 'mini_harness -h agent' (or 'mini_harness help agent' / '--help-agent') for an AI-agent guide covering one-shot automation, subagents, toolsets, sandbox, and fleet.\n\nExamples:\n  mini_harness --backend agy\n  mini_harness --backend claude --model sonnet --reasoning high --repl\n  mini_harness advise -p \"Review this architecture\"\n  cat design.md | mini_harness advise --model agy/claude-opus-5-5 --fallback claude/opus\n  mini_harness advise --read-only \"Audit crates/server/src/admin/auth.rs\"\n  mini_harness tls-keygen --out-dir ./certs --san 127.0.0.1 --san myhost\n  mini_harness serve --listen 0.0.0.0:7878 --token secret --worker-token wsec --ctl-token csec --tls-cert ./certs/server.crt --tls-key ./certs/server.key\n  mini_harness connect 127.0.0.1:7878 --token secret --tls-ca ./certs/server.crt --reasoning medium\n  mini_harness worker 127.0.0.1:7878 --token wsec --tls-ca ./certs/server.crt --tag gpu --cwd /path/to/repo\n  mini_harness fleet -s 127.0.0.1:7878 --token csec --tls-ca ./certs/server.crt list\n  mini_harness fleet -s 127.0.0.1:7878 exec all -- uname -a\n  mini_harness fleet -s 127.0.0.1:7878 prompt tag:gpu --reasoning high -p \"check gpu status\"\n  mini_harness settings compact-model claude/haiku\n  mini_harness history && mini_harness -c"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -435,6 +437,61 @@ enum Commands {
         no_rtk: bool,
     },
 
+    /// Attach to the Main Agent on a server
+    #[cfg(feature = "client")]
+    Main {
+        /// Server address as host[:port]
+        #[arg(value_name = "HOST[:PORT]")]
+        server: String,
+
+        #[arg(long, env = "MINI_HARNESS_MAIN_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+
+        #[command(flatten)]
+        tls: TlsClientArgs,
+    },
+
+    /// Run a design panel on a brief
+    #[cfg(feature = "client")]
+    Design {
+        /// What to design
+        #[arg(value_name = "BRIEF", conflicts_with = "prompt")]
+        brief: Vec<String>,
+
+        /// What to design (alternative to positional BRIEF)
+        #[arg(short = 'p', long)]
+        prompt: Option<String>,
+
+        /// Panel from `design.panels` in settings.json
+        #[arg(long)]
+        panel: Option<String>,
+
+        /// Reviewer as `[id=]backend/model`; repeat to replace the panel's reviewers
+        #[arg(long = "panelist", value_name = "[ID=]TARGET")]
+        panelists: Vec<String>,
+
+        /// Chair/editor: `backend/model`, or the id of a panelist
+        #[arg(long)]
+        chair: Option<String>,
+
+        /// Let reviewers read the workspace in plan mode
+        #[arg(long)]
+        read_only: bool,
+
+        #[arg(long)]
+        max_rounds: Option<u32>,
+
+        #[arg(long)]
+        budget_usd: Option<f64>,
+
+        /// Copy the approved plan here once you adopt it (inside the workspace)
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+
     /// List saved conversation sessions
     #[cfg(feature = "client")]
     History {
@@ -480,6 +537,10 @@ enum Commands {
     AdminMcp {
         #[arg(long)]
         connect: String,
+        #[arg(long = "telegram-safe", default_value_t = false)]
+        telegram_safe: bool,
+        #[arg(long = "with-ask-human", default_value_t = false)]
+        with_ask_human: bool,
     },
 
     /// Connect to a fleet server as a worker node
@@ -843,6 +904,10 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn real_main() -> anyhow::Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if agent_help::maybe_print_agent_help(&raw_args) {
+        return Ok(());
+    }
     let cli = Cli::parse();
     #[cfg(feature = "client")]
     mini_harness::diag::init_global();
@@ -967,6 +1032,35 @@ async fn real_main() -> anyhow::Result<()> {
             .await
         }
         #[cfg(feature = "client")]
+        Some(Commands::Main { server, token, tls }) => {
+            mini_harness::main_client::run_main_repl(&server, token, tls.into_options()).await
+        }
+        #[cfg(feature = "client")]
+        Some(Commands::Design {
+            brief,
+            prompt,
+            panel,
+            panelists,
+            chair,
+            read_only,
+            max_rounds,
+            budget_usd,
+            out,
+            cwd,
+        }) => {
+            let args = mini_harness::design::DesignArgs {
+                brief: prompt.map_or(brief, |p| vec![p]),
+                panel,
+                panelists,
+                chair,
+                read_only,
+                max_rounds,
+                budget_usd,
+                out,
+            };
+            mini_harness::design::run_design_cli(args, &cwd).await
+        }
+        #[cfg(feature = "client")]
         Some(Commands::History { cwd, limit }) => print_history_command(cwd, limit),
         #[cfg(feature = "client")]
         Some(Commands::Advise(args)) => run_advise_command(args).await,
@@ -984,8 +1078,19 @@ async fn real_main() -> anyhow::Result<()> {
             run_mcp_proxy_stdio_with_tools(&connect, tools).await
         }
         #[cfg(feature = "admin-web")]
-        Some(Commands::AdminMcp { connect }) => {
-            mini_harness::admin::tools::run_admin_mcp_stdio(&connect).await
+        Some(Commands::AdminMcp {
+            connect,
+            telegram_safe,
+            with_ask_human,
+        }) => {
+            mini_harness::admin::tools::run_admin_mcp_stdio_with_opts(
+                &connect,
+                mini_harness::admin::tools::AdminMcpOptions {
+                    telegram_safe,
+                    with_ask_human,
+                },
+            )
+            .await
         }
         #[cfg(feature = "worker")]
         Some(Commands::Worker { args, action }) => {
@@ -1391,6 +1496,8 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
                     advisor_model,
                     advisor_role: None,
                     advisor_max_calls: None,
+                    request_id: None,
+                    scope_grants: None,
                 },
             )
             .await?

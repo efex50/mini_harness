@@ -314,6 +314,7 @@ fn make_agent(script_path: &Path, autoapprove: bool) -> (Arc<FleetState>, Arc<Ad
         fleet_addr: "127.0.0.1:7878".to_string(),
         fleet_tls: None,
         autoapprove,
+        ..AdminAgentConfig::default()
     };
     let agent = AdminAgent::new(admin, cfg);
     (state, agent)

@@ -1,0 +1,696 @@
+use super::*;
+
+pub(super) enum ConnectionExit {
+    Fatal(i32),
+    Shutdown,
+    Disconnected {
+        reason: String,
+        healthy_uptime: bool,
+    },
+}
+
+pub(super) async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+pub(super) async fn wait_shutdown_flag(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Runs the persistent fleet worker daemon with automatic reconnect, heartbeat watchdog,
+/// strict workspace/permission enforcement, and graceful signal shutdown.
+pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
+    validate_worker_id(&cfg.id)?;
+    if cfg.managed {
+        apply_managed_file(&mut cfg);
+    }
+    let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace)?;
+    let nonce = random_hex(16);
+    let log = WorkerLog::new();
+    let policy_host = PolicyHost::load(&cfg)?;
+    if let Some(host) = &policy_host {
+        wlog!(
+            log,
+            "local policy active serial={} audit={}",
+            host.policy().serial,
+            host.audit.path().display()
+        );
+    }
+
+    let mut update_deadline: Option<Instant> = None;
+    let pending_update_path = default_update_pending_path(&cfg);
+    if let Ok(current_exe) = std::env::current_exe() {
+        match crate::update::recover_pending(&pending_update_path, &current_exe) {
+            Ok(crate::update::RecoveryOutcome::None) => {}
+            Ok(crate::update::RecoveryOutcome::AwaitingCommit(p)) => {
+                update_deadline = Some(Instant::now() + Duration::from_secs(90));
+                wlog!(
+                    log,
+                    "update to {} is pending; commit after a healthy connection",
+                    p.to
+                );
+            }
+            Ok(crate::update::RecoveryOutcome::RolledBack { from, to }) => {
+                wlog!(
+                    log,
+                    warn: "update {from} -> {to} did not become healthy; rolled back to {from}"
+                );
+            }
+            Err(err) => wlog!(log, warn: "failed to recover pending update: {err:#}"),
+        }
+    }
+
+    let desktop_host = DesktopHost::load(&cfg)?;
+    desktop_host.purge();
+    let purge_host = Arc::clone(&desktop_host);
+    let purge_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+            purge_host.purge();
+        }
+    });
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+        wait_for_shutdown_signal().await;
+        std::process::exit(130);
+    });
+
+    let mut pending_activation_token = cfg
+        .activation_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut pending_rotate = cfg.rotate_key;
+    let mut pending_reactivate = cfg.reactivate;
+    let identity_path: Option<PathBuf> = cfg.identity_file.clone().or_else(|| {
+        (pending_activation_token.is_some() || pending_rotate || pending_reactivate)
+            .then(default_worker_identity_path)
+    });
+
+    let mut attempt: u32 = 0;
+    let exit_code = loop {
+        if *shutdown_rx.borrow() {
+            break 0;
+        }
+        if cfg.managed {
+            apply_managed_file(&mut cfg);
+        }
+
+        match run_worker_connection(
+            &cfg,
+            &guard,
+            &nonce,
+            &log,
+            &mut shutdown_rx,
+            identity_path.as_deref(),
+            &mut pending_activation_token,
+            &mut pending_rotate,
+            &mut pending_reactivate,
+            policy_host.clone(),
+            Arc::clone(&desktop_host),
+        )
+        .await
+        {
+            Ok(ConnectionExit::Fatal(code)) => break code,
+            Ok(ConnectionExit::Shutdown) => break 0,
+            Ok(ConnectionExit::Disconnected {
+                reason,
+                healthy_uptime,
+            }) => {
+                wlog!(log, warn: "disconnected: {reason}");
+                if healthy_uptime {
+                    attempt = 0;
+                }
+            }
+            Err(err) => {
+                wlog!(log, error: "connection error: {err:#}");
+            }
+        }
+
+        // F8: a pending update that cannot establish a healthy connection within 90 s is
+        // rolled back and the supervisor restarts the old binary (exit 75).
+        if let Some(deadline) = update_deadline
+            && Instant::now() >= deadline
+        {
+            match crate::update::read_pending(&pending_update_path) {
+                Ok(Some(pending)) => {
+                    if let Ok(current_exe) = std::env::current_exe() {
+                        match crate::update::rollback(&pending_update_path, &current_exe, &pending)
+                        {
+                            Ok(()) => wlog!(
+                                log,
+                                warn: "update {} -> {} failed the health check; rolled back",
+                                pending.from,
+                                pending.to
+                            ),
+                            Err(err) => {
+                                wlog!(log, error: "update rollback failed: {err:#}");
+                            }
+                        }
+                    }
+                    break 75;
+                }
+                Ok(None) => {
+                    update_deadline = None;
+                }
+                Err(err) => wlog!(log, warn: "failed to read pending update: {err:#}"),
+            }
+        }
+
+        let delay = backoff_delay(attempt).min(Duration::from_secs(60));
+        attempt = attempt.saturating_add(1);
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = wait_shutdown_flag(&mut shutdown_rx) => break 0,
+        }
+    };
+
+    signal_task.abort();
+    purge_task.abort();
+    Ok(exit_code)
+}
+
+pub(super) enum ChallengeOrWelcome {
+    Challenge(AuthChallenge),
+    Welcome(Welcome),
+}
+
+pub(super) async fn read_challenge_or_welcome<R: tokio::io::AsyncBufRead + Unpin>(
+    buf_reader: &mut R,
+) -> anyhow::Result<ChallengeOrWelcome> {
+    let line = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_line_capped(buf_reader, 64 * 1024),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out waiting for fleet auth challenge"))??
+    .ok_or_else(|| anyhow!("fleet server closed connection during auth handshake"))?;
+    let trimmed = line.trim();
+    let first: FirstLine =
+        serde_json::from_str(trimmed).context("invalid handshake JSON from fleet server")?;
+    match first.msg_type.as_str() {
+        "auth_challenge" => {
+            let chal: AuthChallenge = serde_json::from_str(trimmed)
+                .context("invalid auth_challenge JSON from fleet server")?;
+            Ok(ChallengeOrWelcome::Challenge(chal))
+        }
+        "welcome" => {
+            let welcome: Welcome =
+                serde_json::from_str(trimmed).context("invalid welcome JSON from fleet server")?;
+            Ok(ChallengeOrWelcome::Welcome(welcome))
+        }
+        other => anyhow::bail!("unexpected handshake message type `{other}`"),
+    }
+}
+
+pub(super) async fn read_welcome<R: tokio::io::AsyncBufRead + Unpin>(
+    buf_reader: &mut R,
+) -> anyhow::Result<Welcome> {
+    let welcome_line = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_line_capped(buf_reader, 64 * 1024),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out waiting for fleet welcome handshake"))??
+    .ok_or_else(|| anyhow!("fleet server closed connection during handshake"))?;
+
+    serde_json::from_str(welcome_line.trim())
+        .context("invalid welcome handshake JSON from fleet server")
+}
+
+pub(super) async fn write_json_line<W: tokio::io::AsyncWriteExt + Unpin, T: serde::Serialize>(
+    writer: &mut W,
+    msg: &T,
+) -> anyhow::Result<()> {
+    let mut line = serde_json::to_string(msg)?;
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_worker_connection(
+    cfg: &WorkerConfig,
+    guard: &WorkspaceGuard,
+    nonce: &str,
+    log: &WorkerLog,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    identity_path: Option<&Path>,
+    pending_activation_token: &mut Option<String>,
+    pending_rotate: &mut bool,
+    pending_reactivate: &mut bool,
+    policy_host: Option<Arc<PolicyHost>>,
+    desktop_host: Arc<DesktopHost>,
+) -> anyhow::Result<ConnectionExit> {
+    let transport = tokio::select! {
+        res = crate::tls::connect_stream(&cfg.server, cfg.tls.as_ref()) => {
+            res.with_context(|| format!("failed to connect to fleet server `{}`", cfg.server))?
+        }
+        _ = wait_shutdown_flag(shutdown_rx) => return Ok(ConnectionExit::Shutdown),
+    };
+    let (reader, mut writer) = tokio::io::split(transport);
+    let mut buf_reader = BufReader::new(reader);
+
+    let caps = WorkerCaps {
+        tools: advertised_tools(cfg),
+        prompt: cfg!(feature = "acp") && cfg.allow_prompt,
+        max_tasks: cfg.max_tasks,
+        max_inflight: cfg.max_inflight,
+        control: cfg.allow_remote_control,
+        exec_stream: true,
+        shell_pty: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
+        shell_reattach: cfg.allow_remote_shell && cfg!(all(unix, feature = "shell-pty")),
+        introspect: true,
+        // Ask-mode exec approvals are forwarded to the F18 queue by both the full worker and
+        // worker-lite, so advertise the capability whenever the effective mode is ask.
+        remote_approval: cfg.permission == PermissionMode::Ask,
+        sessions: cfg!(feature = "acp") && cfg.persist_history,
+        files: true,
+        upload: cfg.allow_remote_upload,
+        ed25519_auth: true,
+        configure: cfg.managed,
+        subdir: true,
+        scope: cfg!(feature = "acp"),
+        skills: cfg!(feature = "acp"),
+        backends: installed_backends(),
+    };
+
+    let make_hello = |token: Option<String>,
+                      id: String,
+                      auth_mode: Option<&str>,
+                      pubkey: Option<String>,
+                      new_pubkey: Option<String>,
+                      worker_name: Option<String>| WorkerHello {
+        msg_type: "worker_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token,
+        id,
+        nonce: nonce.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        hostname: read_hostname_raw(),
+        cwd: guard.root().to_string_lossy().into_owned(),
+        tags: cfg.tags.clone(),
+        permission: cfg.permission.to_string(),
+        allow_outside_workspace: cfg.allow_outside_workspace,
+        caps: caps.clone(),
+        auth_mode: auth_mode.map(ToString::to_string),
+        pubkey,
+        new_pubkey,
+        worker_name,
+    };
+
+    let mut effective_worker_id = cfg.id.clone();
+    let welcome = if let Some(id_path) = identity_path {
+        let existing_cred = if *pending_reactivate {
+            None
+        } else {
+            load_credential_file(id_path)?
+        };
+
+        if let Some(cred) = existing_cred {
+            effective_worker_id = cred.worker_id.clone();
+            if *pending_rotate {
+                let (new_pkcs8, new_pub) = generate_ed25519_keypair()?;
+                let new_pkcs8_b64 = b64_encode(&new_pkcs8);
+                let new_pub_b64 = b64_encode(&new_pub);
+                let hello = make_hello(
+                    None,
+                    cred.worker_id.clone(),
+                    Some(WORKER_AUTH_ROTATE),
+                    Some(cred.pubkey_b64.clone()),
+                    Some(new_pub_b64.clone()),
+                    cfg.worker_name.clone(),
+                );
+                write_json_line(&mut writer, &hello).await?;
+
+                match read_challenge_or_welcome(&mut buf_reader).await? {
+                    ChallengeOrWelcome::Welcome(w) => w,
+                    ChallengeOrWelcome::Challenge(chal) => {
+                        let sig = sign_auth_challenge(
+                            &cred.pkcs8_b64,
+                            &cred.worker_id,
+                            &chal.challenge,
+                            nonce,
+                            Some(&new_pub_b64),
+                        )?;
+                        write_json_line(
+                            &mut writer,
+                            &AuthResponse {
+                                msg_type: "auth_response".to_string(),
+                                signature: sig,
+                            },
+                        )
+                        .await?;
+                        let w = read_welcome(&mut buf_reader).await?;
+                        if w.ok {
+                            let new_cred = WorkerCredentialFile {
+                                version: WORKER_CREDENTIAL_VERSION,
+                                worker_id: cred.worker_id.clone(),
+                                server: cfg.server.clone(),
+                                pkcs8_b64: new_pkcs8_b64,
+                                pubkey_b64: new_pub_b64,
+                                created_at: now_ms() / 1000,
+                            };
+                            save_credential_file(id_path, &new_cred)?;
+                            *pending_rotate = false;
+                        }
+                        w
+                    }
+                }
+            } else {
+                let hello = make_hello(
+                    None,
+                    cred.worker_id.clone(),
+                    Some(WORKER_AUTH_ED25519),
+                    Some(cred.pubkey_b64.clone()),
+                    None,
+                    cfg.worker_name.clone(),
+                );
+                write_json_line(&mut writer, &hello).await?;
+
+                match read_challenge_or_welcome(&mut buf_reader).await? {
+                    ChallengeOrWelcome::Welcome(w) => w,
+                    ChallengeOrWelcome::Challenge(chal) => {
+                        let sig = sign_auth_challenge(
+                            &cred.pkcs8_b64,
+                            &cred.worker_id,
+                            &chal.challenge,
+                            nonce,
+                            None,
+                        )?;
+                        write_json_line(
+                            &mut writer,
+                            &AuthResponse {
+                                msg_type: "auth_response".to_string(),
+                                signature: sig,
+                            },
+                        )
+                        .await?;
+                        read_welcome(&mut buf_reader).await?
+                    }
+                }
+            }
+        } else if let Some(act_tok) = pending_activation_token.as_ref() {
+            let (pkcs8, pubkey) = generate_ed25519_keypair()?;
+            let pkcs8_b64 = b64_encode(&pkcs8);
+            let pub_b64 = b64_encode(&pubkey);
+            let hello = make_hello(
+                Some(act_tok.clone()),
+                cfg.id.clone(),
+                Some(WORKER_AUTH_ACTIVATE),
+                Some(pub_b64.clone()),
+                None,
+                cfg.worker_name.clone().or_else(|| Some(cfg.id.clone())),
+            );
+            write_json_line(&mut writer, &hello).await?;
+
+            match read_challenge_or_welcome(&mut buf_reader).await? {
+                ChallengeOrWelcome::Welcome(w) => w,
+                ChallengeOrWelcome::Challenge(chal) => {
+                    let sig = sign_auth_challenge(
+                        &pkcs8_b64,
+                        "__activate__",
+                        &chal.challenge,
+                        nonce,
+                        None,
+                    )?;
+                    write_json_line(
+                        &mut writer,
+                        &AuthResponse {
+                            msg_type: "auth_response".to_string(),
+                            signature: sig,
+                        },
+                    )
+                    .await?;
+                    let w = read_welcome(&mut buf_reader).await?;
+                    if let Some(ref assigned_id) = w.worker_id
+                        && (w.ok || w.error.as_deref() == Some("pending_approval"))
+                    {
+                        let cred = WorkerCredentialFile {
+                            version: WORKER_CREDENTIAL_VERSION,
+                            worker_id: assigned_id.clone(),
+                            server: cfg.server.clone(),
+                            pkcs8_b64,
+                            pubkey_b64: pub_b64,
+                            created_at: now_ms() / 1000,
+                        };
+                        save_credential_file(id_path, &cred)?;
+                        remove_activation_token_file(cfg, log);
+                        *pending_activation_token = None;
+                        *pending_reactivate = false;
+                        effective_worker_id = assigned_id.clone();
+                    }
+                    w
+                }
+            }
+        } else if *pending_rotate {
+            wlog!(
+                log,
+                error: "cannot rotate key: no worker identity file at {}",
+                id_path.display()
+            );
+            return Ok(ConnectionExit::Fatal(2));
+        } else if *pending_reactivate {
+            wlog!(log, error: "--reactivate requires --activation-token");
+            return Ok(ConnectionExit::Fatal(2));
+        } else {
+            wlog!(
+                log,
+                error: "{}",
+                with_hint(format!(
+                    "no worker identity file at {} and no --activation-token provided",
+                    id_path.display()
+                ))
+            );
+            return Ok(ConnectionExit::Fatal(2));
+        }
+    } else {
+        let hello = make_hello(
+            cfg.token.clone(),
+            cfg.id.clone(),
+            None,
+            None,
+            None,
+            cfg.worker_name.clone(),
+        );
+        write_json_line(&mut writer, &hello).await?;
+        read_welcome(&mut buf_reader).await?
+    };
+
+    if welcome.msg_type != "welcome" {
+        return Ok(ConnectionExit::Disconnected {
+            reason: format!("unexpected handshake message type `{}`", welcome.msg_type),
+            healthy_uptime: false,
+        });
+    }
+    if !welcome.ok {
+        return match welcome.error.as_deref() {
+            Some("unauthorized") => {
+                let msg = format!(
+                    "authentication failed (unauthorized): {}",
+                    welcome
+                        .message
+                        .as_deref()
+                        .unwrap_or("server rejected the credentials")
+                );
+                wlog!(log, error: "{}", with_hint(msg));
+                Ok(ConnectionExit::Fatal(2))
+            }
+            Some("invalid hello") | Some("proto_unsupported") => {
+                wlog!(
+                    log,
+                    error: "fatal handshake error: {}",
+                    welcome.message.as_deref().unwrap_or("invalid hello")
+                );
+                Ok(ConnectionExit::Fatal(4))
+            }
+            Some("id_conflict") => Ok(ConnectionExit::Disconnected {
+                reason: "worker id conflict; retrying".to_string(),
+                healthy_uptime: false,
+            }),
+            Some("worker_frozen") => {
+                wlog!(
+                    log,
+                    warn: "worker identity `{}` is frozen; retrying",
+                    effective_worker_id
+                );
+                Ok(ConnectionExit::Disconnected {
+                    reason: welcome
+                        .message
+                        .unwrap_or_else(|| "worker identity is frozen".to_string()),
+                    healthy_uptime: false,
+                })
+            }
+            Some("pending_approval") => {
+                wlog!(
+                    log,
+                    warn: "waiting for admin approval (worker id `{}` is pending); retrying",
+                    effective_worker_id
+                );
+                Ok(ConnectionExit::Disconnected {
+                    reason: welcome
+                        .message
+                        .unwrap_or_else(|| "worker is waiting for admin approval".to_string()),
+                    healthy_uptime: false,
+                })
+            }
+            other => {
+                let code = other.unwrap_or("unknown error");
+                let detail = welcome.message.as_deref().unwrap_or(code);
+                let reason = with_hint(format!("handshake rejected ({code}): {detail}"));
+                wlog!(log, error: "{reason}");
+                Ok(ConnectionExit::Disconnected {
+                    reason,
+                    healthy_uptime: false,
+                })
+            }
+        };
+    }
+
+    // The one-time token is no longer needed after a successful handshake.
+    remove_activation_token_file(cfg, log);
+    let connected_id = welcome
+        .worker_id
+        .clone()
+        .unwrap_or_else(|| effective_worker_id.clone());
+    wlog!(log, "connected to {} as {}", cfg.server, connected_id);
+
+    // F8: the new binary proved it can start and authenticate; drop the rollback backup.
+    if let Ok(current_exe) = std::env::current_exe() {
+        match crate::update::commit_pending(&default_update_pending_path(cfg), &current_exe) {
+            Ok(true) => wlog!(log, "pending update committed after a healthy connection"),
+            Ok(false) => {}
+            Err(err) => wlog!(log, warn: "failed to commit pending update: {err:#}"),
+        }
+    }
+
+    let up_since = Instant::now();
+    let heartbeat_secs = welcome.heartbeat_secs.unwrap_or(15);
+    let watchdog_timeout = Duration::from_secs(heartbeat_secs.saturating_mul(3).max(15));
+
+    let (rpc, mut req_rx, mut notif_rx) =
+        RpcClient::spawn_with_limit(buf_reader, writer, 4 * 1024 * 1024);
+    let mut runtime_cfg = cfg.clone();
+    runtime_cfg.id = connected_id;
+    let running_tasks = RunningTaskStore::new(default_running_tasks_path(cfg));
+    let runtime = WorkerRuntime::with_log(
+        runtime_cfg,
+        guard.clone(),
+        rpc.clone(),
+        log.clone(),
+        policy_host,
+        desktop_host,
+        running_tasks.clone(),
+    );
+
+    // F24: report tasks left over from a previous crash/restart, then clear the journal.
+    let leftover = running_tasks.load();
+    if !leftover.is_empty() {
+        let count = leftover.len();
+        match rpc
+            .notify(
+                "worker/interrupted_tasks",
+                json!({ "reason": "restart", "tasks": leftover }),
+            )
+            .await
+        {
+            Ok(()) => {
+                let _ = running_tasks.clear();
+                wlog!(log, warn: "reported {count} interrupted task(s) after restart");
+            }
+            Err(err) => {
+                wlog!(log, warn: "failed to report interrupted tasks: {err:#}");
+            }
+        }
+    }
+
+    let mut exit_rx = runtime.exit_tx.subscribe();
+
+    let disconnect_reason = loop {
+        let elapsed = runtime.last_ping.lock().await.elapsed();
+        let remaining = watchdog_timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            break "heartbeat watchdog expired".to_string();
+        }
+
+        tokio::select! {
+            maybe_req = req_rx.recv() => {
+                let Some(req) = maybe_req else {
+                    break "RPC stream closed".to_string();
+                };
+                let rt = Arc::clone(&runtime);
+                tokio::spawn(async move {
+                    rt.handle_request(req).await;
+                });
+            }
+            maybe_notif = notif_rx.recv() => {
+                let Some(notif) = maybe_notif else {
+                    break "RPC notification channel closed".to_string();
+                };
+                runtime.handle_notification(notif).await;
+            }
+            _ = tokio::time::sleep(remaining) => {
+                if runtime.last_ping.lock().await.elapsed() >= watchdog_timeout {
+                    break "heartbeat watchdog expired".to_string();
+                }
+            }
+            res = exit_rx.changed() => {
+                if res.is_ok() && let Some(code) = *exit_rx.borrow() {
+                    runtime.cancel_all_and_drain(Duration::from_secs(5)).await;
+                    let _ = rpc
+                        .notify("worker/goodbye", json!({ "reason": "remote_control" }))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    return Ok(if code == 0 {
+                        ConnectionExit::Shutdown
+                    } else {
+                        ConnectionExit::Fatal(code)
+                    });
+                }
+            }
+            _ = wait_shutdown_flag(shutdown_rx) => {
+                runtime.cancel_all_and_drain(Duration::from_secs(5)).await;
+                let _ = rpc
+                    .notify("worker/goodbye", json!({ "reason": "signal" }))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                return Ok(ConnectionExit::Shutdown);
+            }
+        }
+    };
+
+    runtime.cancel_all_and_drain(Duration::from_secs(1)).await;
+    Ok(ConnectionExit::Disconnected {
+        reason: disconnect_reason,
+        healthy_uptime: up_since.elapsed() >= Duration::from_secs(60),
+    })
+}

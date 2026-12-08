@@ -602,13 +602,26 @@ impl WorkerInventory {
 
     /// Approves a worker record, clearing `pending_since`. Returns `None` if unknown.
     pub fn approve(&self, id: &str) -> Option<WorkerRecord> {
+        self.approve_pending(id).map(|(rec, _)| rec)
+    }
+
+    /// Approves a worker record, returning `(record, was_pending)`.
+    ///
+    /// When the worker was already approved, `was_pending` is `false` and the file is not rewritten,
+    /// allowing concurrent Web UI and Telegram approvals to detect already-resolved enrollments.
+    pub fn approve_pending(&self, id: &str) -> Option<(WorkerRecord, bool)> {
         let mut inner = self.lock();
         let rec = inner.records.get_mut(id)?;
-        rec.approved = true;
-        rec.pending_since = None;
-        let out = rec.clone();
-        self.flush(&mut inner);
-        Some(out)
+        let was_pending = !rec.approved;
+        if was_pending {
+            rec.approved = true;
+            rec.pending_since = None;
+            let out = rec.clone();
+            self.flush(&mut inner);
+            Some((out, true))
+        } else {
+            Some((rec.clone(), false))
+        }
     }
 
     /// Periodic accounting while a worker is online (disk flush is throttled).

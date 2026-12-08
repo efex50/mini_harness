@@ -81,9 +81,11 @@ async fn rmm_routes_and_group_scope_are_enforced() {
             fleet_addr: "127.0.0.1:1".to_string(),
             fleet_tls: None,
             autoapprove: false,
+            ..AdminAgentConfig::default()
         },
         shell_recording: ShellRecording::Optional,
         shell_record_input: false,
+        rate_limit_rpm: None,
     };
     let agent = AdminAgent::new(core.clone(), cfg.agent_cfg.clone());
     let server = tokio::spawn(serve_admin_with_listener(

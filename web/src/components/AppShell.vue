@@ -2,29 +2,54 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import CommandPalette from '@/components/CommandPalette.vue';
+import { formatRelativeTime, formatTimestamp } from '@/lib/format';
 import { useAgentStore } from '@/stores/agent';
 import { useBulkExecStore } from '@/stores/bulkExec';
 import { useFleetStore } from '@/stores/fleet';
+import { ALERT_EVENT_KINDS, useNotificationsStore } from '@/stores/notifications';
 import { useSessionStore } from '@/stores/session';
+import { useToastsStore } from '@/stores/toasts';
 
 const route = useRoute();
 const session = useSessionStore();
 const fleet = useFleetStore();
 const agent = useAgentStore();
 const bulkExec = useBulkExecStore();
+const notifications = useNotificationsStore();
+const toasts = useToastsStore();
 
 const mobileMenuOpen = ref(false);
+const alertsTrayOpen = ref(false);
+const alertsTrayRef = ref<HTMLElement | null>(null);
 const nowMs = ref(Date.now());
 let verifiedTimer: number | null = null;
+
+function handleDocumentClick(event: MouseEvent): void {
+  if (!alertsTrayOpen.value) return;
+  const target = event.target as Node | null;
+  if (alertsTrayRef.value && target && !alertsTrayRef.value.contains(target)) {
+    alertsTrayOpen.value = false;
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && alertsTrayOpen.value) {
+    alertsTrayOpen.value = false;
+  }
+}
 
 onMounted(() => {
   verifiedTimer = window.setInterval(() => {
     nowMs.value = Date.now();
   }, 15_000);
+  window.addEventListener('click', handleDocumentClick);
+  window.addEventListener('keydown', handleDocumentKeydown);
 });
 
 onBeforeUnmount(() => {
   if (verifiedTimer !== null) window.clearInterval(verifiedTimer);
+  window.removeEventListener('click', handleDocumentClick);
+  window.removeEventListener('keydown', handleDocumentKeydown);
 });
 
 const verifiedLabel = computed(() => {
@@ -39,11 +64,47 @@ const totalTokens = computed(
 
 const pendingApprovalCount = computed(() => agent.pendingApprovals.length);
 
+const notifButtonLabel = computed(() => {
+  if (!notifications.isSupported) return 'Alerts unavailable';
+  if (notifications.permission === 'denied') return 'Alerts blocked';
+  if (notifications.enabled) return 'Alerts on';
+  return 'Enable alerts';
+});
+
 function closeMobileMenu(): void {
   mobileMenuOpen.value = false;
 }
 
+function toggleAlertsTray(): void {
+  alertsTrayOpen.value = !alertsTrayOpen.value;
+  if (alertsTrayOpen.value) {
+    notifications.syncPermission();
+    notifications.markAllRead();
+  }
+}
+
+async function handleToggleBrowserNotifications(): Promise<void> {
+  if (!notifications.isSupported) {
+    toasts.pushToast('Notifications unavailable', 'This browser does not support desktop notifications.', 'warning');
+    return;
+  }
+  const active = await notifications.toggleEnabled();
+  if (active) {
+    toasts.pushToast('Browser notifications enabled', 'Fleet alerts will notify you.', 'success', 3500);
+  } else if (notifications.permission === 'denied') {
+    toasts.pushToast(
+      'Notification permission blocked',
+      'Allow notifications for this site in your browser settings.',
+      'warning'
+    );
+  } else {
+    toasts.pushToast('Browser notifications paused', 'Desktop alerts disabled.', 'info', 3000);
+  }
+}
+
 async function handleLogout(): Promise<void> {
+  alertsTrayOpen.value = false;
+  notifications.clearRecent();
   fleet.reset();
   agent.clearLocal();
   bulkExec.reset();
@@ -140,6 +201,34 @@ async function handleLogout(): Promise<void> {
         </RouterLink>
 
         <RouterLink
+          to="/inventory"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+            <path d="m3.3 7 8.7 5 8.7-5M12 22V12" />
+          </svg>
+          <span class="nav-label">Inventory</span>
+        </RouterLink>
+
+        <RouterLink
+          to="/usage"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M3 3v18h18" />
+            <rect x="7" y="12" width="3" height="6" rx="0.5" />
+            <rect x="12" y="8" width="3" height="10" rx="0.5" />
+            <rect x="17" y="5" width="3" height="13" rx="0.5" />
+          </svg>
+          <span class="nav-label">Usage</span>
+        </RouterLink>
+
+        <RouterLink
           to="/tasks"
           class="nav-item"
           active-class="nav-item-active"
@@ -221,6 +310,62 @@ async function handleLogout(): Promise<void> {
         </RouterLink>
 
         <RouterLink
+          v-if="session.isAdmin"
+          to="/telegram"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M22 2 11 13" />
+            <path d="m22 2-7 20-4-9-9-4 20-7z" />
+          </svg>
+          <span class="nav-label">Telegram</span>
+        </RouterLink>
+
+        <RouterLink
+          to="/security"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+          <span class="nav-label">Security (2FA)</span>
+          <span v-if="session.totpEnrolled" class="nav-badge badge-emerald" title="2FA enabled">ON</span>
+        </RouterLink>
+
+        <RouterLink
+          v-if="session.canOperate"
+          to="/main"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="9" />
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 3v6M12 15v6M3 12h6M15 12h6" />
+          </svg>
+          <span class="nav-label">Main Agent</span>
+        </RouterLink>
+
+        <RouterLink
+          v-if="session.canOperate"
+          to="/projects"
+          class="nav-item"
+          active-class="nav-item-active"
+          @click="closeMobileMenu"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+          </svg>
+          <span class="nav-label">Projects</span>
+        </RouterLink>
+
+        <RouterLink
           to="/agent"
           class="nav-item"
           active-class="nav-item-active"
@@ -265,19 +410,156 @@ async function handleLogout(): Promise<void> {
     <div v-if="mobileMenuOpen" class="mobile-backdrop" @click="closeMobileMenu"></div>
 
     <div class="app-main">
-      <header class="mobile-topbar">
+      <header class="app-topbar">
         <button
           type="button"
-          class="btn btn-ghost btn-sm"
+          class="btn btn-ghost btn-sm mobile-menu-trigger"
           aria-label="Open navigation"
           @click="mobileMenuOpen = true"
         >
           Menu
         </button>
-        <span class="mobile-page-title">{{ route.meta.title ?? 'mini-harness' }}</span>
-        <span v-if="session.level" class="badge-subtle role-badge">{{ session.level }}</span>
-        <span v-if="verifiedLabel" class="badge-subtle verified-badge">verified {{ verifiedLabel }}</span>
-        <span v-if="agent.busy" class="pulse-dot" title="Agent running"></span>
+        <span class="app-topbar-title">{{ route.meta.title ?? 'mini-harness' }}</span>
+        <span v-if="session.level" class="badge-subtle role-badge mobile-only-badge">{{ session.level }}</span>
+        <span v-if="verifiedLabel" class="badge-subtle verified-badge mobile-only-badge">verified {{ verifiedLabel }}</span>
+        <span v-if="agent.busy" class="pulse-dot mobile-only-badge" title="Agent running"></span>
+
+        <div ref="alertsTrayRef" class="topbar-actions">
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="notifications.enabled ? 'btn-emerald' : 'btn-ghost'"
+            :disabled="!notifications.isSupported"
+            :title="
+              notifications.permission === 'denied'
+                ? 'Browser notifications blocked in site settings'
+                : 'Toggle browser desktop notifications for fleet alerts'
+            "
+            @click="handleToggleBrowserNotifications"
+          >
+            {{ notifButtonLabel }}
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs alerts-bell-btn"
+            aria-label="Fleet alerts and notification preferences"
+            :aria-expanded="alertsTrayOpen"
+            @click.stop="toggleAlertsTray"
+          >
+            <svg class="bell-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            <span class="alerts-bell-label">Alerts</span>
+            <span
+              v-if="notifications.unreadCount > 0"
+              class="nav-badge badge-amber"
+            >
+              {{ notifications.unreadCount }}
+            </span>
+          </button>
+
+          <div
+            v-if="alertsTrayOpen"
+            class="alerts-tray"
+            role="dialog"
+            aria-label="Fleet alerts tray"
+            @click.stop
+          >
+            <div class="alerts-tray-head">
+              <strong>Fleet Alerts</strong>
+              <div class="rmm-action-row">
+                <button
+                  v-if="notifications.recentAlerts.length > 0"
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  @click="notifications.clearRecent()"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  aria-label="Close alerts tray"
+                  @click="alertsTrayOpen = false"
+                >
+                  &times;
+                </button>
+              </div>
+            </div>
+
+            <div class="alerts-prefs-box">
+              <div class="alerts-prefs-row">
+                <span class="text-xs">
+                  Desktop notifications
+                  <span class="mono text-muted">({{ notifications.permission }})</span>
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :class="notifications.enabled ? 'btn-emerald' : 'btn-secondary'"
+                  :disabled="!notifications.isSupported"
+                  @click="handleToggleBrowserNotifications"
+                >
+                  {{ notifications.enabled ? 'Disable' : 'Enable' }}
+                </button>
+              </div>
+
+              <label class="files-checkbox-label text-xs">
+                <input
+                  type="checkbox"
+                  :checked="notifications.onlyWhenHidden"
+                  @change="notifications.setOnlyWhenHidden(($event.target as HTMLInputElement).checked)"
+                />
+                <span>Only notify when tab is hidden</span>
+              </label>
+
+              <div class="alerts-mute-section">
+                <div class="text-xs text-muted">Mute events:</div>
+                <div class="alerts-mute-grid">
+                  <label
+                    v-for="ev in ALERT_EVENT_KINDS"
+                    :key="ev.kind"
+                    class="files-checkbox-label text-xs"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="notifications.isMuted(ev.kind)"
+                      @change="notifications.toggleMute(ev.kind)"
+                    />
+                    <span class="mono">{{ ev.kind }}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="alerts-list">
+              <div v-if="notifications.recentAlerts.length === 0" class="alerts-empty text-xs text-muted">
+                No recent alerts in this session.
+              </div>
+              <div
+                v-for="alert in notifications.recentAlerts"
+                :key="alert.uid"
+                class="alert-tray-item"
+              >
+                <div class="alert-tray-item-head">
+                  <span class="cell-primary text-xs">{{ alert.title }}</span>
+                  <span class="text-xs text-muted" :title="formatTimestamp(alert.ts_ms)">
+                    {{ formatRelativeTime(alert.ts_ms) }}
+                  </span>
+                </div>
+                <div class="text-xs text-secondary">{{ alert.body }}</div>
+                <div class="alert-tray-tags">
+                  <span class="nav-badge mono">{{ alert.kind }}</span>
+                  <span v-if="alert.worker_id" class="nav-badge badge-indigo mono">
+                    {{ alert.worker_id }}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </header>
 
       <main class="main-content">

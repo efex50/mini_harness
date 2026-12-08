@@ -35,6 +35,9 @@ pub struct OidcConfig {
     /// IdP group -> panel role. Users matching no group are refused.
     #[serde(default)]
     pub group_role_map: HashMap<String, AdminLevel>,
+    /// Optional custom PEM CA bundle for private/self-hosted IdPs.
+    #[serde(default)]
+    pub ca_cert: Option<PathBuf>,
 }
 
 fn default_scopes() -> Vec<String> {
@@ -273,6 +276,7 @@ pub struct Discovery {
 
 /// HTTPS-only request to the configured identity provider.
 async fn idp_request(
+    cfg: &OidcConfig,
     url: &str,
     method: &str,
     headers: &[(String, String)],
@@ -283,9 +287,18 @@ async fn idp_request(
         return Err("identity provider endpoints must be https".to_string());
     }
     let addrs = url.resolve().await.map_err(|e| format!("{e:#}"))?;
-    let resp = httpc::request(&url, &addrs, method, headers, body)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let resp = if let Some(ref ca_cert) = cfg.ca_cert {
+        let mut opts = httpc::HttpClientOptions::default();
+        opts.tls.enabled = true;
+        opts.tls.ca_cert = Some(ca_cert.clone());
+        httpc::request_with_options(&url, &addrs, method, headers, body, &opts)
+            .await
+            .map_err(|e| format!("{e:#}"))?
+    } else {
+        httpc::request(&url, &addrs, method, headers, body)
+            .await
+            .map_err(|e| format!("{e:#}"))?
+    };
     if resp.status != 200 {
         return Err(format!("identity provider answered HTTP {}", resp.status));
     }
@@ -297,7 +310,7 @@ pub async fn discover(cfg: &OidcConfig) -> Result<Discovery, String> {
         "{}/.well-known/openid-configuration",
         cfg.issuer.trim_end_matches('/')
     );
-    let doc: Discovery = serde_json::from_value(idp_request(&url, "GET", &[], b"").await?)
+    let doc: Discovery = serde_json::from_value(idp_request(cfg, &url, "GET", &[], b"").await?)
         .map_err(|e| format!("bad discovery document: {e}"))?;
     if doc.issuer != cfg.issuer {
         return Err("discovery issuer does not match the configured issuer".to_string());
@@ -329,7 +342,14 @@ pub async fn exchange_code(
         "Content-Type".to_string(),
         "application/x-www-form-urlencoded".to_string(),
     )];
-    let reply = idp_request(token_endpoint, "POST", &headers, form(&pairs).as_bytes()).await?;
+    let reply = idp_request(
+        cfg,
+        token_endpoint,
+        "POST",
+        &headers,
+        form(&pairs).as_bytes(),
+    )
+    .await?;
     reply
         .get("id_token")
         .and_then(Value::as_str)

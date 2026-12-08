@@ -19,6 +19,7 @@ import type {
   CreateTokenResponse,
   EnrollWorkerRequest,
   EnrollWorkerResponse,
+  FleetAlertEvent,
   Overview,
   TokenActionResponse,
   TokenRole,
@@ -30,6 +31,7 @@ import type {
   WorkersResponse,
   WorkerUnfreezeResponse,
 } from '@/types/api';
+import { useNotificationsStore } from './notifications';
 import { useToastsStore } from './toasts';
 
 export const useFleetStore = defineStore('fleet', () => {
@@ -125,6 +127,17 @@ export const useFleetStore = defineStore('fleet', () => {
 
     es.addEventListener('token', () => {
       scheduleRefresh();
+    });
+
+    es.addEventListener('alert', (ev) => {
+      try {
+        const raw = (ev as MessageEvent<string>).data;
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as FleetAlertEvent;
+        useNotificationsStore().handleAlert(parsed);
+      } catch {
+        // Ignore malformed SSE alert payloads.
+      }
     });
   }
 

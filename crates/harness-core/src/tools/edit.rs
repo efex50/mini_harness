@@ -36,7 +36,31 @@ pub struct EditArgs {
 }
 
 pub fn write_atomic(guard: &WorkspaceGuard, path: &str, content: &str) -> anyhow::Result<PathBuf> {
-    let target = guard.resolve_for_write(path)?;
+    write_resolved(guard, guard.resolve_for_write(path)?, content)
+}
+
+/// Write step of [`run_edit`], whose `resolve_for_write` already authorized `target` (and spent
+/// any scope-grant use): only verifies that no symlink has been swapped into the path since.
+fn rewrite_atomic(
+    guard: &WorkspaceGuard,
+    target: &std::path::Path,
+    content: &str,
+) -> anyhow::Result<PathBuf> {
+    let existing = target.ancestors().find(|p| p.symlink_metadata().is_ok());
+    if !existing.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|c| c == p)) {
+        bail!(
+            "path changed while editing: {}",
+            guard.display_rel(target)
+        );
+    }
+    write_resolved(guard, target.to_path_buf(), content)
+}
+
+fn write_resolved(
+    guard: &WorkspaceGuard,
+    target: PathBuf,
+    content: &str,
+) -> anyhow::Result<PathBuf> {
     if std::fs::metadata(&target).is_ok_and(|meta| meta.is_dir()) {
         bail!("target path is a directory: {}", guard.display_rel(&target));
     }
@@ -124,7 +148,7 @@ pub fn run_edit(guard: &WorkspaceGuard, args: EditArgs) -> anyhow::Result<String
         let new_content = args.content.as_deref().unwrap_or(&args.new_text);
         if !target.exists() {
             check_expected_hash(expected_hash, None, &rel)?;
-            let written = write_atomic(guard, &args.path, new_content)?;
+            let written = rewrite_atomic(guard, &target, new_content)?;
             let new_hash = crate::tools::content_hash(new_content.as_bytes());
             let line_count = new_content.lines().count();
             let line_unit = line_unit(line_count);
@@ -140,7 +164,7 @@ pub fn run_edit(guard: &WorkspaceGuard, args: EditArgs) -> anyhow::Result<String
             .with_context(|| format!("failed to read existing file: {rel}"))?;
         check_expected_hash(expected_hash, Some(&existing_bytes), &rel)?;
         let old_len = existing_bytes.len();
-        write_atomic(guard, &args.path, new_content)?;
+        rewrite_atomic(guard, &target, new_content)?;
         let new_hash = crate::tools::content_hash(new_content.as_bytes());
         let line_count = new_content.lines().count();
         let line_unit = line_unit(line_count);
@@ -194,7 +218,7 @@ pub fn run_edit(guard: &WorkspaceGuard, args: EditArgs) -> anyhow::Result<String
             total_replaced += count;
         }
 
-        write_atomic(guard, &args.path, &current)?;
+        rewrite_atomic(guard, &target, &current)?;
         let new_hash = crate::tools::content_hash(current.as_bytes());
         let delta = current.len() as isize - original.len() as isize;
         let preview = format_context_diff(&original, &current);
@@ -216,7 +240,7 @@ pub fn run_edit(guard: &WorkspaceGuard, args: EditArgs) -> anyhow::Result<String
     if !target.exists() {
         check_expected_hash(expected_hash, None, &rel)?;
         if args.create_if_missing == Some(true) && args.old_text.is_empty() {
-            let written = write_atomic(guard, &args.path, &args.new_text)?;
+            let written = rewrite_atomic(guard, &target, &args.new_text)?;
             let new_hash = crate::tools::content_hash(args.new_text.as_bytes());
             let line_count = args.new_text.lines().count();
             let line_unit = line_unit(line_count);
@@ -258,7 +282,7 @@ pub fn run_edit(guard: &WorkspaceGuard, args: EditArgs) -> anyhow::Result<String
         None,
     )?;
 
-    write_atomic(guard, &args.path, &updated)?;
+    rewrite_atomic(guard, &target, &updated)?;
     let new_hash = crate::tools::content_hash(updated.as_bytes());
 
     let delta = updated.len() as isize - original.len() as isize;

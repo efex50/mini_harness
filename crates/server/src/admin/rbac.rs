@@ -75,6 +75,9 @@ pub fn scope_rule<'a>(method: &str, path: &'a str) -> ScopeRule<'a> {
     let segs: Vec<&'a str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     match (method, segs.as_slice()) {
         ("GET", ["session"]) | ("POST", ["login" | "logout" | "reauth"]) => ScopeRule::Open,
+        ("GET", ["totp", "status"]) | ("POST", ["totp", "enroll" | "confirm" | "disable"]) => {
+            ScopeRule::Open
+        }
         ("GET", ["runbooks"] | ["runbooks", _]) => ScopeRule::Open,
         ("GET", ["workers"] | ["inventory"] | ["usage"] | ["device-owners"]) => ScopeRule::Filtered,
         ("POST", ["exec"] | ["runbooks", _, "run"]) => ScopeRule::Filtered,
@@ -115,11 +118,15 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
                 | "device-owners",
             ]
             | ["tokens", "presets"]
+            | ["totp", "status"]
             | ["tasks", _]
             | ["runbooks", _]
             | ["agent", "config" | "stream"],
         ) if path.starts_with("/api/") => AdminLevel::Viewer,
-        ("POST", ["logout"] | ["reauth"]) => AdminLevel::Viewer,
+        ("POST", ["logout"] | ["reauth"] | ["totp", "enroll" | "confirm" | "disable"]) => {
+            AdminLevel::Viewer
+        }
+        ("DELETE", ["totp", _]) => AdminLevel::Admin,
         ("POST", ["agent", "prompt" | "cancel" | "reset" | "approve"]) => AdminLevel::Operator,
         ("POST", ["connections", _, "disconnect"]) => AdminLevel::Operator,
         // Worker inventory: tag/notes editing and lifecycle actions are operator; shutdown and
@@ -186,6 +193,28 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             AdminLevel::Admin
         }
         ("PATCH", ["settings"]) => AdminLevel::Admin,
+        // Main Agent: its history and memory carry fleet content, so reads are operator too.
+        (
+            "GET",
+            [
+                "main",
+                "prompt" | "history" | "memory" | "handoffs" | "designs" | "stream",
+            ]
+            | ["provision"]
+            | ["projects"]
+            | ["projects", _],
+        ) => AdminLevel::Operator,
+        ("POST", ["main", "prompt" | "cancel" | "approve"] | ["main", "ask", _]) => {
+            AdminLevel::Operator
+        }
+        // Skills steer agents: reading and writing them is admin.
+        ("GET", ["main", "skills"] | ["projects", _, "skills"])
+        | ("PUT" | "DELETE", ["main", "skills", _] | ["projects", _, "skills", _]) => {
+            AdminLevel::Admin
+        }
+        // Provision decisions/claims and project mutations are admin.
+        ("POST", ["provision", _, "approve" | "deny" | "claim"]) => AdminLevel::Admin,
+        ("POST", ["projects"]) | ("PUT" | "DELETE", ["projects", _]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
     }
 }
@@ -256,6 +285,8 @@ mod tests {
             ("POST", "/api/jobs"),
             ("POST", "/api/enroll"),
             ("POST", "/api/tasks/t/rerun"),
+            ("DELETE", "/api/totp/cli:admin"),
+            ("DELETE", "/api/totp/cli%3Aadmin"),
             ("GET", "/api/brand-new"),
         ] {
             assert_eq!(scope_rule(m, p), ScopeRule::Deny, "{m} {p}");
@@ -285,6 +316,12 @@ mod tests {
             ("GET", "/api/agent/secret", Admin),
             ("POST", "/api/logout", Viewer),
             ("POST", "/api/reauth", Viewer),
+            ("GET", "/api/totp/status", Viewer),
+            ("POST", "/api/totp/enroll", Viewer),
+            ("POST", "/api/totp/confirm", Viewer),
+            ("POST", "/api/totp/disable", Viewer),
+            ("DELETE", "/api/totp/cli%3Aadmin", Admin),
+            ("POST", "/api/totp/other", Admin),
             ("POST", "/api/agent/prompt", Operator),
             ("POST", "/api/agent/cancel", Operator),
             ("POST", "/api/agent/reset", Operator),
@@ -398,6 +435,17 @@ mod tests {
             ("GET", "/api/webhooks", Admin),
             ("POST", "/api/webhooks", Admin),
             ("DELETE", "/api/webhooks/wh_1", Admin),
+            ("GET", "/api/telegram", Admin),
+            ("PUT", "/api/telegram", Admin),
+            ("POST", "/api/telegram/test", Admin),
+            ("GET", "/api/telegram/commands", Admin),
+            ("PUT", "/api/telegram/commands", Admin),
+            ("GET", "/api/main/skills", Admin),
+            ("PUT", "/api/main/skills/a", Admin),
+            ("DELETE", "/api/main/skills/a", Admin),
+            ("GET", "/api/projects/p/skills", Admin),
+            ("PUT", "/api/projects/p/skills/a", Admin),
+            ("DELETE", "/api/projects/p/skills/a", Admin),
             // Unknown mutating routes fail closed to admin.
             ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),

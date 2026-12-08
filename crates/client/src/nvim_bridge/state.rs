@@ -1,0 +1,466 @@
+use super::*;
+
+impl TabState {
+    pub(super) fn new(spec: Option<SessionSpec>, profile: Option<String>) -> Self {
+        let config = spec.as_ref().map(|s| &s.config);
+        let mut tab = Self {
+            core: ReplCore::new(),
+            lock: None,
+            session: None,
+            status: StatusSnapshot::default(),
+            rev: 0,
+            profile,
+            permission: config.map_or(PermissionMode::AutoRead, |c| c.permission),
+            show_thoughts: config.is_some_and(|c| c.show_thoughts),
+            info: SessionInfo {
+                backend: config.map(|c| c.backend.to_string()).unwrap_or_default(),
+                model: config.and_then(|c| c.model.clone()),
+                reasoning: config.and_then(|c| c.reasoning.clone()),
+                ..SessionInfo::default()
+            },
+            connecting: false,
+            turn: 0,
+            turn_started_at: None,
+            pending_prompt: None,
+            done_tx: None,
+            tasks: Vec::new(),
+            approvals: BTreeMap::new(),
+            next_approval: 0,
+            pick: None,
+            history: Vec::new(),
+            slash_alias: None,
+            session_pick: None,
+            local_blocks: Vec::new(),
+            next_local: 0,
+            generation: 0,
+            compacting: false,
+            recorder: None,
+            main: None,
+            spec,
+        };
+        // Nobody is listening yet; the effects are re-derived from the core on demand.
+        let status = tab.status_input();
+        tab.core
+            .handle(CoreInput::Cmd(ReplCommand::SetStatus(status.clone())));
+        tab.status = status;
+        let catalog = tab.catalog_input();
+        tab.core
+            .handle(CoreInput::Cmd(ReplCommand::UpdateCatalog(catalog)));
+        tab
+    }
+
+    pub(super) fn status_input(&self) -> StatusSnapshot {
+        StatusSnapshot {
+            backend: self.info.backend.clone(),
+            model: self.info.model.clone(),
+            reasoning: self.info.reasoning.clone(),
+            mode: Some(self.permission),
+            session_id: (!self.info.session_id.is_empty()).then(|| self.info.session_id.clone()),
+            busy: self.status.busy,
+            queued: self.status.queued,
+        }
+    }
+
+    pub(super) fn catalog_input(&self) -> Catalog {
+        let items = |values: &[&str]| -> Vec<CatalogItem> {
+            values.iter().map(|v| CatalogItem::new(*v, "")).collect()
+        };
+        let owned = |values: &[String]| -> Vec<CatalogItem> {
+            values
+                .iter()
+                .map(|v| CatalogItem::new(v.clone(), ""))
+                .collect()
+        };
+        let backends = [
+            BackendPreset::Agy,
+            BackendPreset::Claude,
+            BackendPreset::OpenCode,
+        ]
+        .into_iter()
+        .filter_map(crate::backends::provider_for)
+        .map(|p| CatalogItem::new(p.id(), p.display_name()))
+        .collect();
+        let models = if self.info.models.is_empty() {
+            crate::backends::provider_for(
+                parse_backend_name(&self.info.backend).unwrap_or(BackendPreset::Agy),
+            )
+            .map(|p| {
+                p.default_models()
+                    .iter()
+                    .map(|m| CatalogItem::new(m.id, m.description))
+                    .collect()
+            })
+            .unwrap_or_default()
+        } else {
+            owned(&self.info.models)
+        };
+        Catalog {
+            backends,
+            models,
+            reasoning: owned(&self.info.reasoning_levels),
+            modes: items(&["auto-read", "plan", "ask", "auto-all"]),
+            ..Catalog::default()
+        }
+    }
+
+    pub(super) fn server(&self) -> Option<&str> {
+        self.spec.as_ref().and_then(|s| s.remote_addr.as_deref())
+    }
+
+    pub(super) fn status_json_with_settings(&self, settings: &HarnessSettings) -> Value {
+        let s = &self.status;
+        json!({
+            "backend": s.backend,
+            "model": s.model,
+            "reasoning": s.reasoning,
+            "mode": s.mode.map(|m| m.to_string()),
+            "session_id": s.session_id,
+            "busy": s.busy,
+            "connecting": self.connecting,
+            "queued": s.queued,
+            "server": self.server(),
+            "profile": self.profile,
+            "show_thoughts": self.show_thoughts,
+            "thoughts": self.show_thoughts,
+            "rtk": settings.rtk_condense,
+            "rtk_condensing": settings.rtk_condense,
+            "compact_native": settings.native_compact,
+            "native_compact": settings.native_compact,
+            "settings": {
+                "show_thoughts": self.show_thoughts,
+                "thoughts": self.show_thoughts,
+                "rtk": settings.rtk_condense,
+                "rtk_condensing": settings.rtk_condense,
+                "compact_native": settings.native_compact,
+                "native_compact": settings.native_compact,
+            },
+        })
+    }
+
+    pub(super) fn active_model(&self) -> Option<&str> {
+        self.status
+            .model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| self.info.model.as_deref().filter(|m| !m.trim().is_empty()))
+    }
+}
+
+impl AppState {
+    pub(super) fn new(cfg: &BridgeConfig) -> Self {
+        let settings_path = cfg
+            .settings_path
+            .clone()
+            .unwrap_or_else(default_settings_path);
+        let (settings_data, settings_thoughts, settings_lines) =
+            load_settings_with_ui(&settings_path);
+        if settings_data.rtk_condense {
+            crate::tools::shell::set_rtk_enabled(true);
+        }
+        let spec = cfg.session.as_ref().map(|s| &s.config);
+        let mut first = match &cfg.main {
+            Some(_) => {
+                let mut tab = TabState::new(None, None);
+                tab.info.backend = "main".into();
+                tab.status = tab.status_input();
+                tab.main = Some(orchestrator::MainTab::default());
+                tab
+            }
+            None => TabState::new(cfg.session.clone(), None),
+        };
+        if !first.show_thoughts
+            && let Some(thoughts) = settings_thoughts
+        {
+            first.show_thoughts = thoughts;
+        }
+        Self {
+            tabs: BTreeMap::from([(DEFAULT_TAB.to_string(), first)]),
+            designs: BTreeMap::new(),
+            active_tab: DEFAULT_TAB.to_string(),
+            next_tab: 2,
+            native: false,
+            initialized: false,
+            session: None,
+            connecting: false,
+            busy: false,
+            queued_prompt: None,
+            backend: spec.map(|c| c.backend.to_string()).unwrap_or_default(),
+            model: spec.and_then(|c| c.model.clone()),
+            reasoning: spec.and_then(|c| c.reasoning.clone()),
+            permission: spec.map_or(PermissionMode::AutoRead, |c| c.permission),
+            available_models: Vec::new(),
+            usage: Vec::new(),
+            chat: Vec::new(),
+            workers: None,
+            workers_error: None,
+            workers_loading: false,
+            admin_workers: None,
+            admin_workers_error: None,
+            admin_workers_loading: false,
+            admin_approvals: Vec::new(),
+            admin_approvals_error: None,
+            admin_recordings: Vec::new(),
+            admin_recordings_error: None,
+            admin_tokens: Vec::new(),
+            admin_tokens_error: None,
+            admin_connections: Vec::new(),
+            admin_connections_error: None,
+            admin_audit: Vec::new(),
+            admin_audit_error: None,
+            approvals: Vec::new(),
+            settings: settings_lines,
+            settings_data,
+            settings_thoughts,
+            logs: VecDeque::new(),
+            panels: Panel::ALL
+                .into_iter()
+                .map(|p| (p, PanelState::default()))
+                .collect(),
+            casts: HashMap::new(),
+            shells: HashMap::new(),
+            next_media: 0,
+        }
+    }
+
+    pub(super) fn dirty(&mut self, panel: Panel) {
+        if let Some(p) = self.panels.get_mut(&panel) {
+            p.dirty = true;
+        }
+    }
+
+    pub(super) fn log(&mut self, msg: impl AsRef<str>) {
+        for line in msg.as_ref().lines() {
+            if self.logs.len() >= MAX_LOG_LINES {
+                self.logs.pop_front();
+            }
+            self.logs.push_back(line.to_string());
+        }
+        self.dirty(Panel::Logs);
+    }
+
+    pub(super) fn push_chat(&mut self, kind: ChatKind, id: &str, text: &str, status: &str) {
+        if self.chat.len() >= MAX_CHAT_ENTRIES {
+            self.chat.drain(..MAX_CHAT_ENTRIES / 4);
+        }
+        self.chat.push(ChatEntry {
+            kind,
+            id: id.to_string(),
+            text: text.to_string(),
+            status: status.to_string(),
+        });
+        self.dirty(Panel::Chat);
+    }
+
+    pub(super) fn append_stream(&mut self, kind: ChatKind, chunk: &str) {
+        match self.chat.last_mut() {
+            Some(last) if last.kind == kind => {
+                last.text.push_str(chunk);
+                self.dirty(Panel::Chat);
+            }
+            _ => self.push_chat(kind, "", chunk, ""),
+        }
+    }
+
+    pub(super) fn update_tool(&mut self, id: &str, title: Option<String>, status: Option<String>) {
+        if let Some(entry) = self
+            .chat
+            .iter_mut()
+            .rev()
+            .find(|e| e.kind == ChatKind::Tool && e.id == id)
+        {
+            if let Some(title) = title {
+                entry.text = title;
+            }
+            if let Some(status) = status {
+                entry.status = status;
+            }
+            self.dirty(Panel::Chat);
+        }
+    }
+
+    pub(super) fn render(&self, panel: Panel) -> Vec<RenderLine> {
+        let mut out = Vec::new();
+        let mut line = |text: &str, hl: Option<&'static str>| {
+            // `nvim_buf_set_lines` rejects embedded newlines.
+            for part in text.split('\n') {
+                out.push(RenderLine {
+                    text: part.trim_end_matches('\r').replace('\r', " "),
+                    hl,
+                });
+            }
+        };
+        match panel {
+            Panel::Chat => {
+                for e in &self.chat {
+                    match e.kind {
+                        ChatKind::User => {
+                            line("● You", Some("MhUser"));
+                            line(&e.text, None);
+                            line("", None);
+                        }
+                        ChatKind::Assistant => {
+                            line("● Assistant", Some("MhAssistant"));
+                            line(&e.text, None);
+                            line("", None);
+                        }
+                        ChatKind::Thought => line(&e.text, Some("MhDim")),
+                        ChatKind::Tool => {
+                            line(&format!("⚙ {} ({})", e.text, e.status), Some("MhTool"));
+                        }
+                        ChatKind::Info => line(&e.text, Some("MhDim")),
+                        ChatKind::Error => line(&e.text, Some("MhErr")),
+                    }
+                }
+                if self.busy {
+                    line("… working", Some("MhDim"));
+                }
+            }
+            Panel::Workers => {
+                line(
+                    "# workers — t shell · d drain · p pause · r resume · R restart",
+                    Some("MhDim"),
+                );
+                if let Some(err) = &self.workers_error {
+                    line(&format!("# {err}"), Some("MhErr"));
+                }
+                match &self.workers {
+                    Some(snap) => {
+                        line(
+                            &format!("# ACP slots {}/{}", snap.acp_active, snap.acp_max),
+                            Some("MhDim"),
+                        );
+                        for w in &snap.workers {
+                            let hl = if w.draining { "MhWarn" } else { "MhOk" };
+                            let draining = if w.draining { " draining" } else { "" };
+                            line(
+                                &format!(
+                                    "{}  {}{draining}  {}  {}/{}  tasks={}  [{}]",
+                                    w.id,
+                                    w.status,
+                                    w.hostname,
+                                    w.os,
+                                    w.arch,
+                                    w.active_tasks,
+                                    w.tags.join(",")
+                                ),
+                                Some(hl),
+                            );
+                        }
+                        if snap.workers.is_empty() {
+                            line("# no workers connected", Some("MhDim"));
+                        }
+                    }
+                    None if self.workers_loading => line("# loading…", Some("MhDim")),
+                    None => {}
+                }
+            }
+            Panel::Approvals => {
+                line("# approvals — <CR> opens the diff", Some("MhDim"));
+                for a in &self.approvals {
+                    let left = a
+                        .expires
+                        .saturating_duration_since(Instant::now())
+                        .as_secs();
+                    line(
+                        &format!(
+                            "{}  {}  [{}]  expires in {}m",
+                            a.id,
+                            a.title.replace('\n', " "),
+                            a.kind.as_deref().unwrap_or("tool"),
+                            left.div_ceil(60)
+                        ),
+                        Some("MhWarn"),
+                    );
+                }
+                if self.approvals.is_empty() {
+                    line("# nothing pending", Some("MhDim"));
+                }
+            }
+            Panel::Settings => {
+                let or_default = |v: &Option<String>| v.clone().unwrap_or_else(|| "default".into());
+                line(&format!("backend:    {}", self.backend), None);
+                line(&format!("model:      {}", or_default(&self.model)), None);
+                line(
+                    &format!("reasoning:  {}", or_default(&self.reasoning)),
+                    None,
+                );
+                line(&format!("permission: {}", self.permission), None);
+                line("", None);
+                line("# available models", Some("MhDim"));
+                for m in &self.available_models {
+                    line(m, None);
+                }
+                line("", None);
+                line("# usage", Some("MhDim"));
+                for u in &self.usage {
+                    line(u, None);
+                }
+                line("", None);
+                line("# settings.json", Some("MhDim"));
+                for s in &self.settings {
+                    line(s, None);
+                }
+            }
+            Panel::Logs => {
+                for l in &self.logs {
+                    line(l, None);
+                }
+            }
+        }
+        out
+    }
+
+    /// Builds the next `view/patch` for `panel`, or `None` when nothing changed.
+    pub(super) fn patch(&mut self, panel: Panel) -> Option<Value> {
+        let lines = self.render(panel);
+        let state = self.panels.get_mut(&panel)?;
+        let full = std::mem::take(&mut state.full) || state.rev == 0;
+        state.dirty = false;
+        let start = if full {
+            0
+        } else {
+            let common = lines
+                .iter()
+                .zip(&state.sent)
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common == lines.len() && common == state.sent.len() {
+                return None;
+            }
+            // An empty buffer still holds one blank line, so rewrite from the top.
+            if state.sent.is_empty() { 0 } else { common }
+        };
+        state.rev += 1;
+        let marks: Vec<Value> = lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter_map(|(i, l)| {
+                let hl = l.hl?;
+                (!l.text.is_empty()).then(|| {
+                    json!({"line": i, "col": 0, "end_line": i, "end_col": l.text.len(), "hl": hl})
+                })
+            })
+            .collect();
+        let texts: Vec<&str> = lines[start..].iter().map(|l| l.text.as_str()).collect();
+        let params = json!({
+            "panel": panel.name(),
+            "rev": state.rev,
+            "start": start,
+            "end": -1,
+            "lines": texts,
+            // `clear` applies from `start` to the end of the buffer.
+            "extmarks": {"clear": true, "marks": marks},
+        });
+        state.sent = lines;
+        Some(notification("view/patch", params))
+    }
+}
+
+pub(super) fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+pub(super) fn error_response(id: Value, (code, message): RpcError) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}

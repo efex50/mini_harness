@@ -74,12 +74,7 @@ fn profile_flags(full: bool) -> &'static [&'static str] {
             "--allow-remote-control",
         ]
     } else {
-        &[
-            "--permission",
-            "auto-read",
-            "--max-permission",
-            "auto-read",
-        ]
+        &["--permission", "auto-read", "--max-permission", "auto-read"]
     }
 }
 
@@ -157,9 +152,7 @@ fn resolve_source(full: bool) -> anyhow::Result<(PathBuf, String, bool)> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("mini_harness");
-    if !full
-        && let Some(parent) = current.parent()
-    {
+    if !full && let Some(parent) = current.parent() {
         let lite = parent.join("worker-lite");
         if lite.is_file() {
             return Ok((lite, "worker-lite".to_string(), false));
@@ -386,12 +379,19 @@ mod tests {
         assert!(report.binary_path.is_file());
         assert!(report.unit_path.is_file());
         assert!(report.token_path.is_file());
-        assert_eq!(fs::read_to_string(&report.token_path).unwrap().trim(), "mht_secret");
+        assert_eq!(
+            fs::read_to_string(&report.token_path).unwrap().trim(),
+            "mht_secret"
+        );
         let mode = {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::metadata(&report.token_path).unwrap().permissions().mode() & 0o777
+                fs::metadata(&report.token_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
             }
             #[cfg(not(unix))]
             {

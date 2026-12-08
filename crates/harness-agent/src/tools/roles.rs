@@ -39,21 +39,6 @@ fn primary_backend_id(raw: &str) -> anyhow::Result<&'static str> {
     }
 }
 
-/// Built-in role defaults for `opencode` (the settings role table only keys `agy`/`claude`;
-/// explicit `/role`-style settings overrides are not available for opencode yet).
-fn opencode_role_default(role: &str) -> Option<crate::settings::RoleModel> {
-    let (model, reasoning) = match role {
-        "coder" => ("opencode/big-pickle", "high"),
-        "designer" => ("opencode/nemotron-3.5-super-vl-free", "high"),
-        "fast" => ("opencode/deepseek-v4.1-flash-free", "medium"),
-        _ => return None,
-    };
-    Some(crate::settings::RoleModel {
-        model: model.to_string(),
-        reasoning: Some(reasoning.to_string()),
-    })
-}
-
 /// True when the primary backend's launch command is available on this machine.
 pub fn backend_command_installed(id: &str) -> bool {
     let Ok(preset) = parse_backend_name(id) else {
@@ -165,32 +150,26 @@ pub fn resolve_role(
             _ => "agy",
         },
     };
-    let other = ROLE_BACKENDS
-        .iter()
-        .copied()
-        .find(|b| *b != chosen)
-        .ok_or_else(|| anyhow!("no alternate backend"))?;
-
     let mut note = None;
-    let (final_backend, model_override, reasoning_override) =
-        if !installed(chosen) && installed(other) {
-            let mut n = format!("backend `{chosen}` is not installed; fell back to `{other}`");
-            if model.is_some() {
-                n.push_str(" (explicit model override ignored: model ids are backend-specific)");
-            }
-            note = Some(n);
-            (other, None, reasoning.clone())
-        } else {
-            (chosen, model.clone(), reasoning.clone())
-        };
+    let (final_backend, model_override, reasoning_override) = if !installed(chosen)
+        && let Some(other) = ROLE_BACKENDS
+            .iter()
+            .copied()
+            .filter(|b| *b != chosen)
+            .find(|b| installed(b))
+    {
+        let mut n = format!("backend `{chosen}` is not installed; fell back to `{other}`");
+        if model.is_some() {
+            n.push_str(" (explicit model override ignored: model ids are backend-specific)");
+        }
+        note = Some(n);
+        (other, None, reasoning.clone())
+    } else {
+        (chosen, model.clone(), reasoning.clone())
+    };
 
     let defaults = settings
         .role_model(&role_name, final_backend)
-        .or_else(|| {
-            (final_backend == "opencode")
-                .then(|| opencode_role_default(&role_name))
-                .flatten()
-        })
         .ok_or_else(|| {
             anyhow!("no model configured for role `{role_name}` on `{final_backend}`")
         })?;
@@ -260,7 +239,7 @@ mod tests {
             ("coder", "claude", "sonnet", "high"),
             ("designer", "agy", "gemini-4-neon", "high"),
             ("designer", "claude", "opus", "high"),
-            ("fast", "agy", "gemini-3.8-flash", "medium"),
+            ("fast", "agy", "gemini-4-hydrogen", "low"),
             ("fast", "claude", "haiku", "medium"),
         ];
         for (role, be, model, reasoning) in cases {
@@ -412,6 +391,49 @@ mod tests {
         let s = res(Some("fast"), None, None, &none).unwrap();
         assert_eq!(s.backend.as_deref(), Some("agy"));
         assert!(s.note.is_none());
+    }
+
+    #[test]
+    fn three_backend_fallback_and_opencode_settings_override() {
+        // agy and claude missing, only opencode installed -> falls back to opencode
+        let only_opencode = |b: &str| b == "opencode";
+        let s = res(Some("coder"), Some("agy"), None, &only_opencode).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("opencode"));
+        assert_eq!(s.model.as_deref(), Some("opencode/big-pickle"));
+        assert_eq!(s.reasoning.as_deref(), Some("high"));
+        assert!(s.note.unwrap().contains("fell back to `opencode`"));
+
+        // opencode requested, only claude installed -> skips missing agy and falls back to claude
+        let only_claude = |b: &str| b == "claude";
+        let s = res(
+            Some("fast"),
+            Some("opencode"),
+            Some("opencode/x"),
+            &only_claude,
+        )
+        .unwrap();
+        assert_eq!(s.backend.as_deref(), Some("claude"));
+        assert_eq!(s.model.as_deref(), Some("haiku"));
+        let note = s.note.unwrap();
+        assert!(note.contains("fell back to `claude`"), "{note}");
+        assert!(note.contains("ignored"), "{note}");
+
+        // opencode requested, only agy installed -> falls back to agy
+        let only_agy = |b: &str| b == "agy";
+        let s = res(Some("designer"), Some("opencode"), None, &only_agy).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("agy"));
+        assert_eq!(s.model.as_deref(), Some("gemini-4-neon"));
+        assert!(s.note.unwrap().contains("fell back to `agy`"));
+
+        // /role coder opencode override + default-backend opencode
+        let mut settings = HarnessSettings::default();
+        crate::settings::apply_role_command(&mut settings, "coder opencode opencode/custom-m max")
+            .unwrap();
+        crate::settings::apply_subagent_setting(&mut settings, "default-backend opencode").unwrap();
+        let s = resolve_role(Some("coder"), None, None, None, false, &settings, &all).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("opencode"));
+        assert_eq!(s.model.as_deref(), Some("opencode/custom-m"));
+        assert_eq!(s.reasoning.as_deref(), Some("max"));
     }
 
     #[test]

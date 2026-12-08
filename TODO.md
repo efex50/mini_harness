@@ -1,42 +1,65 @@
 # TODO
 
-> Son güncelleme: 2026-12-06 (`feat/nvim-repl-ui`). Yalnızca açık işler tutulur; tamamlanan maddelerin ayrıntıları git geçmişindedir.
+> Son güncelleme: 2026-12-08 (`main`).
+> **Tamamlanan ana fazlar (arşivden düşüldü):** Orchestrator Faz 1–7 (ScopeSet, Subagent Escalation, Worker→Server→Human Escalation, MainAgent, ProvisionBroker, Projects/Middle Manager, İzole Skill Sistemi Faz 5b, Workflow Core + Design Loop Faz 6/6b), Telegram Bot API Faz 1–7 (`ToolGroup::Telegram`, medya deposu, `agy` izole geçici dizin ses transkripti, `/mode` + `MainApprovalMode`, event-driven handoff completion trigger, `schedule`), Neovim Admin TUI, Web Envanter/Usage/TOTP 2FA, 1. Dalga Godfile bölmesi (`server.rs`, `nvim_bridge.rs`, `worker.rs`, `api.rs`, `repl.rs`), `architecture.md` güncellemesi ve `mini_harness -h agent`.
 
-## Telegram Bot API (`crates/server`)
+---
 
-> Mimari plan: [`docs/telegram_api_plan.md`](docs/telegram_api_plan.md) (`agy/claude-opus-5-5` ile tasarlandı, mevcut `server`/`harness-core` arayüzleriyle doğrulandı).
+## Sıradaki İşler
 
-- [ ] **Faz 1 — Outbound Bildirimler & İstemci:** `httpc::request_with_timeout` (+ URL/token sızdırmayan hata formatı), `BotToken` redaction, `telegram/{client,ratelimit,render,config,notify}.rs`, `FleetEvent` broadcast fan-out, `notify` rolündeki `chat_id`'ler, `POST /api/telegram/test`, `serve.toml` / CLI / `MINI_HARNESS_TELEGRAM_BOT_TOKEN` yapılandırması (`0600` token dosyası kontrolü).
-- [ ] **Faz 2 — Inbound Long-Polling, Kimlik/RBAC & Onaylar:** `getUpdates` poller, `telegram_state.json` `update_id` kalıcılığı + `flock` tekillik kilidi (`409`/`429` yönetimi), yalnızca `Admin` ve `Notify` rolleri (`Notify` yalnızca outbound; yetkisiz hiçbir kullanıcı/sohbet hiçbir toola/komuta/ajana erişemez — sessiz ret + `tg.denied` audit; gruplarda `chat.id` + `from.id ∈ chat.users` zorunlu), salt-okunur komutlar (`/status`, `/workers`, `/tasks`, `/approvals`), `interact.rs` tek kullanımlık nonce'larla `apr_*` / `ap-*` / worker enrollment inline onay butonları ve Web UI yarış senkronizasyonu.
-- [ ] **Faz 3 — İstek/Geri Dönüş (Request-Response) & Ajan Köprüsü:** Web UI'dan izole Telegram oturum havuzu (`admin_events_tx`'e kesinlikle abone olmadan, secret üreten tool'lar hariç), `/ask` + DM/mention yönlendirmesi, throttled `editMessageText` akışı + `typing`, `/cancel`, HTML 3900-karakter parçalama + `sendDocument`, `/run` ve `/exec` için 60 sn step-up onay butonları, programatik `TelegramHub::ask` ve `ask_human` MCP aracı.
-- [ ] **Faz 4 — Web UI Yönetimi & Webhook Modu:** Admin Web panelinde Telegram kullanıcı/chat/olay yönetimi (`GET/PUT /api/telegram`), `internet` profili için opsiyonel `POST /telegram/webhook/<id>` (`X-Telegram-Bot-Api-Secret-Token` sabit zamanlı doğrulama), `--telegram-reset-webhook` ve metrikler.
-- [ ] **Faz 5 — Sertleştirme & Doğrulama:** `types.rs` / `render.rs` fuzz testleri, localhost mock Telegram sunucusu ile 429/409/çökme-tekrarı testleri, token redaction & `admin_events_tx.receiver_count()` güvenlik testleri.
+- [ ] **Auto-Compact İyileştirmesi (Stale / İnaktiflik TTL + Backend-Bağımsız Compact):**
+  - **Bağlam:** Şu an Middle Manager (`crates/worker/src/fleet/worker/fleet_task.rs`, `compact_oversized_resume`: `>40` kayıt / `>48K` karakter) yalnızca `claude`/`claude-adapter` için `/compact` gönderiyor; `MainAgentHub` (`crates/server/src/main_agent/mod.rs`, `maybe_compact`: `>30` turn / `>40K` karakter) ise sadece uzunluğa bakıyor. İkisinde de zaman/inaktiflik kontrolü yok.
+  - **Yapılacak:**
+    1. Yapılandırılabilir inaktiflik eşiği (örn. 24–48 saat): oturumdaki son kaydın üstünden X saat geçtiyse (prompt cache zaten bayatlamıştır) otomatik sıkıştırma veya özetli taze oturuma geçiş.
+    2. Backend-bağımsız Middle Manager compact: `agy`/`opencode` backend'lerinde de eşik aşılınca veya oturum bayatlayınca kısa checkpoint/özet üretip yeni `session_id` ile devam etme.
 
-## Neovim UI & Bridge
+- [ ] **Faz 4d — Eşleştirme Kodu (`worker --pair`):**
+  - **Bağlam:** Şu an yeni worker kurulumu `ProvisionBroker` üzerinden aktivasyon token'ı claim ederek yapılıyor (`crates/server/src/provision.rs`).
+  - **Yapılacak:** Telegram'dan tamamen sırsız kurulum için device-code tarzı `worker --pair` kaydı (kısa kod + host-key parmak izi onayı, kimlik bilgisinin doğrudan worker TLS hattından iletilmesi).
 
-- [ ] `wire_op` (`crates/client/src/nvim_bridge.rs`): `begin` op'unda aktif `model` gönderilsin; assistant başlığı `━━ Assistant · <model> · HH:MM ━━` görünsün (`chat.lua` `opts.model`'i zaten destekliyor).
-- [ ] `nvim_bridge.rs`: `/settings <key> <val>` argümanları kalıcı olarak yazılsın (şu an argümanlar yok sayılıp yalnızca panel yenileniyor); Volt Dashboard Settings onay kutuları kalıcı olsun.
-- [ ] Canlı etkileşimli doğrulama: `<Space>h` (`sessions/*`), `/compact`, `/subagent` ve native `session/load`.
-- [ ] `crates/client/nvim/init.lua`: Chat penceresi (`mh_chat`) kapatıldığında aynı tab'daki prompt penceresi (`mh_prompt`) de kapansın; prompt penceresi kapatıldığında ise chat penceresi açık kalsın (mevcut `i/a/o` ile geri açma korunsun).
-- [ ] **Neovim Admin TUI (Rust `AdminHttpClient` → `nvim-bridge` → Neovim panelleri):**
-  - `crates/server/src/fleet/httpc.rs` istemcisini `harness-core`'a taşıyıp `--tls-ca` (custom CA) + `request_with_timeout` desteği ekle (Telegram Faz 1 ile ortak temel).
-  - `crates/client` içinde Bearer token'lı `AdminHttpClient` (`--admin-url`, `MINI_HARNESS_ADMIN_TOKEN`; token asla Lua'ya veya `argv`'ye geçmez) oluştur.
-  - `nvim_bridge.rs` üzerinden `WorkerControl` (`restart`/`shutdown`/`update`/enrollment `approve`/`reject`), sunucu genelindeki `/api/approvals`, sunucu `.cast` kayıtları, `/api/tokens`, `/api/connections` ve `/api/audit` görünümlerini mevcut Neovim panellerine + Volt Dashboard'a bağla.
+- [ ] **Opus Güvenlik Sertleştirme Notları (Orta / Düşük — bloklayıcı değil):**
+  - `crates/server/src/main_agent/workflow.rs`: `data_block` kaçışını büyük/küçük harf duyarsız yap; `PromptMain` (`Adopted`) için idle bekleme ekle ve `adopt()` takip handoff'una ebeveyn `reply_chat_id` değerini aktar.
+  - `crates/server/src/main_agent/mod.rs`: `MainApprovalMode::AutoAll` için opsiyonel TTL veya restart sonrası `Ask`'a sıfırlama.
+  - `crates/server/src/telegram/media.rs`: `unsupported_note` içinde `mime` alanını `[A-Za-z0-9/+.-]` ve uzunluk tavanıyla sanitize et.
+  - `crates/server/src/main_agent/schedule.rs`: zamanlayıcı tetiklendiğinde oluşturan token'ın iptal edilip edilmediğini yeniden doğrula ve `schedule.cancel` için sahiplik kontrolü ekle.
+  - `crates/harness-core/src/tools/shell.rs` & `crates/harness-agent/src/skills/discover.rs`: `--ro-bind` öncesi `.mini_harness/{,manager/}skills` dizinlerini ön-oluştur; `changed_since_index == true` iken `Repo`-tier `skill_read` reddet.
 
-## Admin Web Paneli & RMM
+- [ ] **2. Dalga Godfile Bölmesi (Opsiyonel):**
+  - **Bağlam:** 1. dalga (5 dev dosya, ~40.4K satır → 3.9K kök) tamamlandı. Kalan 2.000–3.500 satırlık adaylar: `crates/workflow-core/src/design_loop.rs` (3.547), `crates/harness-agent/src/tools/subagent.rs` (3.470), `crates/server/src/admin/agent.rs` (2.975), `crates/server/src/fleet/tokens.rs` (2.847), `crates/harness-agent/src/tools/subagent_broker.rs` (2.660), `crates/harness-agent/src/fleet/ctl.rs` (2.565).
 
-- [ ] Envanter tablosu görünümü (backend `GET /api/inventory` hazır).
-- [ ] `GET /api/usage` toplam görünümü ve token bazlı hız sınırı.
-- [ ] Tarayıcı bildirimi (webhook tarafı hazır).
-- [ ] Step-up auth için TOTP 2FA.
-- [ ] OIDC / SSO: gerçek bir IdP ile canlı doğrulama.
+---
 
-## Backend / Subagent
+## Canlı Doğrulama (Otomatik testler yeşil, manuel smoke test kalanlar)
 
-- [ ] Gerçek backend'lerle canlı doğrulama:
+- [ ] **OIDC / SSO:** Gerçek bir dış IdP ile canlı doğrulama *(localhost HTTPS mock IdP E2E testi geçiyor)*.
+- [ ] **Gerçek Backend'ler:**
   - `native_compact` (`claude-agent-acp`)
-  - süreç başına çoklu oturum
-  - `session/fork` primer (cache isabeti de ölçülecek)
-  - boşta uzak slot bırakma / lazy acquire (`connect`)
-- [ ] `/role` komutu settings tarafında `opencode` backend'ini de desteklesin (`ROLE_BACKENDS` şu an yalnızca `agy`, `claude`).
-- [ ] `subagent_broker`: `broker/progress` akışı ve Windows desteği.
+  - `session/fork` primer (cache isabet oranı ölçümü)
+  - Boşta uzak slot bırakma / lazy acquire (`connect`)
+  *(Not: Neovim etkileşimli terminal smoke testi `<Space>h`, `session/load`, `/compact`, `/subagent` `--debug-cinema` + PTY ile doğrulandı; süreç başına çoklu oturum `agy acp` ile canlı doğrulandı ve `session_cap = 5` yapıldı.)*
+
+---
+
+## Gelecek Fikirler (Kullanıcı Onayı Olmadan Başlanmayacak)
+
+> **⚠️ ÖNEMLİ NOT:** Aşağıdaki maddeler yalnızca mimari fikir/not olarak kaydedilmiştir. **Kullanıcı açıkça istemeden hiçbir şekilde tasarım, kodlama veya bağımlılık ekleme işlemine başlanmayacaktır.**
+
+- [ ] **Telegram Direkt Middle Manager Kanalı (Opsiyonel):**
+  - Varsayılan akış `MainAgent` kalmak üzere, sık çalışılan projeler için **Telegram Forum Topic ↔ Proje eşlemesi** (her topic = 1 proje Middle Manager'ı, `General` = `MainAgent`) veya kısa `/p <proje> <mesaj>` yönlendirmesi.
+  - Proje bazlı oturum kilidi/kuyruğu (aktif handoff ile çakışmayı önlemek için) ve direct tur sonrası kısa özetin proje durumuna kaydedilmesi (`MainAgent` bağlam kopukluğunu önlemek için).
+
+- [ ] **MainAgent Bilgi Bankası & İndeksli Proje Wiki / Arama Motoru *(ONAYSIZ BAŞLAMA)*:**
+  - **Amaç:** Middle Manager'ların proje mimarisini, çalışma şeklini ve tarih/sürüm (`git_sha`) bazlı değişiklik özetlerini kalıcı bilgi deposuna kaydetmesi; `MainAgent`'ın Middle Manager'ı uyandırmadan bu depodan anında cevap verebilmesi ve auto-compact sırasında bağlam/karar kaybının en aza indirilmesi.
+  - **İndeksli Wiki & Parçalama:** Tek dev dosya yerine proje başına hiyerarşik/indeksli wiki yapısı (ana özet + konu linkleri içeren küçük bir `index` sayfası ve boyut sınırına göre parçalara bölünmüş alt konu/sürüm sayfaları; mevcut `architecture.md` + `crates/*/architecture.md` dosyaları doğrudan birincil kaynak olarak taranabilir). `MainAgent` önce indeksi veya arama sonuçlarını görüp yalnızca ilgili parçayı (`knowledge_get`) okur.
+  - **Hibrit Arama:** Varsayılan olarak sıfır ekstra servis/RAM gerektiren **SQLite FTS5 (BM25)** + metadata filtreleri (`project_id`, `date`, `git_sha`, `kind`); opsiyonel ikinci katman olarak yerel/harici embedding modeli ile vektörel arama (RRF birleştirme; embedding kapalıyken FTS5 tek başına çalışır).
+  - **Besleme & Güvenlik:** Biten `handoff` raporlarının otomatik tarihli indekslenmesi + Middle Manager'lar için parça-parça doküman yayınlama aracı; indeksleme öncesi zorunlu `redact_secrets`, boyut kotaları ve `MainAgent`'a dönerken `<data>` çerçevelemesi.
+
+- [ ] **Büke (`efeengine/crates/buke`) + `efevm` Dinamik Komut / Mod Sistemi *(ONAYSIZ BAŞLAMA)*:**
+  - **Amaç:** Sunucuyu yeniden derlemeden / restart etmeden yeni Telegram `/komut` ve olay-tabanlı (`@command`, `@event`) otomasyonlar ekleyebilen, kendi kendini evrimleştirebilen güvenli eklenti mimarisi.
+  - **Kaynak:** `/home/efe/remote-builds/efeengine/crates/{buke,efevm,efemod}` (`efevm` tek bağımlılık `crc32fast`, saf Rust, ham pointer / FS / ağ / `env` erişimi yok, yakıt + bellek kotalı).
+  - **Güvenlik Sınırları:** Yalnızca `crates/server` tarafında çalışır (`worker-lite` tamamen izole); `.buke` modülleri `<data>/main_agent/mods/` altında yalnızca insan onayı + SHA-256 sabitleme ile aktif olur; yalnızca açıkça bağlanan `harness.*` host API'lerini çağırabilir (sunucu sırlarına/dosyalarına fiziksel erişim imkânsız); yerleşik çekirdek komutlar (`/status`, `/approvals`, `/cancel`, `/mode`) ezilemez.
+  - **Otomatik Menü:** Onaylanan `@command` modülleri derlenip belleğe alındığında Telegram'a otomatik `setMyCommands` senkronu yapılır.
+
+- [ ] **İsteğe Bağlı Küçük Takip İşleri (Düşük Öncelik):**
+  - Skill UI kısayolları: Web `SkillsView.vue`, REPL/nvim `/skills` ve `serve skills` CLI alt komutları *(HTTP API `GET/PUT/DELETE /api/main/skills` ve `/api/projects/:id/skills` aktif)*.
+  - Google Drive köprüsü (`ToolGroup::Drive`): tek `folder_id` kilitli yükleme/okuma, `redact_secrets`, herkese açık link için zorunlu insan onayı.

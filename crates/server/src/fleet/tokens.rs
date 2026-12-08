@@ -163,7 +163,7 @@ pub const MAX_ENROLL_TTL_SECS: u64 = 86_400;
 /// tools have their own actions (`edit`, `subagent`) and `shell` always requires `exec`
 /// (see `scope_check_action`), so a `tool`-scoped token can no longer write files or spawn
 /// subagents (G6).
-pub const SCOPE_ACTIONS: [&str; 10] = [
+pub const SCOPE_ACTIONS: [&str; 11] = [
     "list",
     "exec",
     "tool",
@@ -174,6 +174,8 @@ pub const SCOPE_ACTIONS: [&str; 10] = [
     "files",
     "files.write",
     "tunnel",
+    // `main/*`: attach to the server Main Agent. Must be listed explicitly.
+    "main",
 ];
 
 /// Harness tool names considered read-only for the ctl `tool` action.
@@ -353,6 +355,10 @@ pub struct TokenView {
     pub name: String,
     pub role: Role,
     pub status: TokenStatus,
+    /// What the token can actually do now: `status`, except that an `active` token past its
+    /// expiry or use limit reads `expired` / `exhausted`.
+    #[serde(default)]
+    pub effective_status: String,
     pub source: TokenSource,
     pub created_at: u64,
     pub last_used_at: Option<u64>,
@@ -558,6 +564,7 @@ impl CliTokenEntry {
             name: self.name.to_string(),
             role: self.role,
             status: self.status,
+            effective_status: effective_status(self.status, false, false),
             source: TokenSource::Cli,
             created_at: self.created_at,
             last_used_at: self.last_used_at,
@@ -1523,12 +1530,25 @@ fn record_to_view(rec: &TokenRecord) -> TokenView {
     record_to_view_at(rec, now_secs())
 }
 
+fn effective_status(status: TokenStatus, expired: bool, exhausted: bool) -> String {
+    match status {
+        TokenStatus::Active if expired => "expired".to_string(),
+        TokenStatus::Active if exhausted => "exhausted".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn record_to_view_at(rec: &TokenRecord, now: u64) -> TokenView {
     TokenView {
         id: rec.id.clone(),
         name: rec.name.clone(),
         role: rec.role,
         status: rec.status,
+        effective_status: effective_status(
+            rec.status,
+            rec.expires_at.is_some_and(|e| now >= e),
+            rec.max_uses.is_some_and(|m| rec.uses_count >= m),
+        ),
         source: TokenSource::Managed,
         created_at: rec.created_at,
         last_used_at: rec.last_used_at,

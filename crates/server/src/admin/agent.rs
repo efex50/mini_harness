@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fleet::audit::{AuditActor, AuditOutcome, truncate_detail};
@@ -21,8 +21,9 @@ use crate::acp::types::{
 };
 use crate::admin::auth::AdminPrincipal;
 use crate::admin::tools::{
-    ADMIN_BRIDGE_SECRET_ENV, ADMIN_MCP_SERVER_NAME, ADMIN_TOOL_NAMES, AGENT_MAX_TOKEN_TTL_SECS,
-    is_admin_mcp_tool, is_admin_tool_read_only,
+    ADMIN_BRIDGE_SECRET_ENV, ADMIN_MCP_PROFILE_ENV, ADMIN_MCP_SERVER_NAME, ADMIN_MCP_TELEGRAM_ENV,
+    ADMIN_TOOL_NAMES, AGENT_MAX_TOKEN_TTL_SECS, ASK_HUMAN_TOOL_NAME, TELEGRAM_TOOL_NAME,
+    exec_telegram_tool, is_admin_mcp_tool, is_admin_tool_read_only,
 };
 use crate::config::{BackendPreset, resolve_backend_command};
 use crate::fleet::ctl::{
@@ -33,6 +34,8 @@ use crate::fleet::proto::{constant_time_eq, random_hex_secure, read_line_capped}
 use crate::fleet::registry::{ConnEntry, ConnGuard, ConnKind};
 use crate::fleet::server::AdminCore;
 use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
+use crate::main_agent::MainAgentHub;
+use crate::main_agent::tools::MAIN_TOOL_NAMES;
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 use crate::tls::TlsClientOptions;
 
@@ -46,6 +49,54 @@ const ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES: usize = 32 * 1024;
 
 const ADMIN_SYSTEM_DIRECTIVE: &str = "You are the mini_harness Server Main Agent (accessible ONLY via the web admin panel). Use ONLY your mini-harness-admin MCP tools (admin_tokens, admin_connections, fleet). Never attempt built-in tools.\n\n";
 
+/// Policy governing tool exposure and secret isolation for an [`AdminAgent`] instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminToolPolicy {
+    pub allow_token_create: bool,
+    pub enable_ask_human: bool,
+    pub seed_autoapprove_setting: bool,
+    pub source_tag: &'static str,
+    /// The Main Agent tool set: `admin_tokens list` only, plus the orchestration tools.
+    pub main_tools: bool,
+}
+
+impl Default for AdminToolPolicy {
+    fn default() -> Self {
+        Self {
+            allow_token_create: true,
+            enable_ask_human: false,
+            seed_autoapprove_setting: true,
+            source_tag: "web",
+            main_tools: false,
+        }
+    }
+}
+
+impl AdminToolPolicy {
+    /// Strict policy for isolated Telegram agent sessions:
+    /// no token creation/rotation, `ask_human` enabled, never mutates global autoapprove setting.
+    pub fn telegram() -> Self {
+        Self {
+            allow_token_create: false,
+            enable_ask_human: true,
+            seed_autoapprove_setting: false,
+            source_tag: "telegram",
+            main_tools: false,
+        }
+    }
+
+    /// Policy of the [`crate::main_agent::MainAgentHub`] agent.
+    pub fn main() -> Self {
+        Self {
+            allow_token_create: false,
+            enable_ask_human: true,
+            seed_autoapprove_setting: false,
+            source_tag: "main",
+            main_tools: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AdminAgentConfig {
     pub default_backend: BackendPreset,
@@ -53,6 +104,20 @@ pub struct AdminAgentConfig {
     pub fleet_addr: String,
     pub fleet_tls: Option<TlsClientOptions>,
     pub autoapprove: bool,
+    pub policy: AdminToolPolicy,
+}
+
+impl Default for AdminAgentConfig {
+    fn default() -> Self {
+        Self {
+            default_backend: BackendPreset::Agy,
+            custom_cmd: None,
+            fleet_addr: "127.0.0.1:7878".to_string(),
+            fleet_tls: None,
+            autoapprove: false,
+            policy: AdminToolPolicy::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,9 +162,15 @@ pub struct AdminAgentStatus {
     pub turn_started_at_ms: Option<u64>,
 }
 
+struct ApprovalDecision {
+    allowed: bool,
+    by: String,
+    source: String,
+}
+
 struct PendingApprovalEntry {
     view: PendingApprovalView,
-    reply: oneshot::Sender<bool>,
+    reply: oneshot::Sender<ApprovalDecision>,
 }
 
 struct StatusState {
@@ -115,6 +186,8 @@ struct ActiveAdminSession {
     child: Option<Child>,
     tasks: Vec<JoinHandle<()>>,
     _conn_guard: ConnGuard,
+    /// `agentCapabilities.promptCapabilities` from `initialize`.
+    prompt_capabilities: Value,
 }
 
 impl ActiveAdminSession {
@@ -150,6 +223,9 @@ pub struct AdminAgent {
     turn_generation: AtomicU64,
     current_turn: AtomicU64,
     turn_started_at_ms: AtomicU64,
+    main_hub: OnceLock<Weak<MainAgentHub>>,
+    /// Extra ACP content blocks for the next turn.
+    attachments: Mutex<Vec<Value>>,
 }
 
 impl AdminAgent {
@@ -158,7 +234,7 @@ impl AdminAgent {
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (admin_events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let default_backend = cfg.default_backend;
-        if cfg.autoapprove {
+        if cfg.autoapprove && cfg.policy.seed_autoapprove_setting {
             admin
                 .fleet
                 .settings
@@ -185,7 +261,51 @@ impl AdminAgent {
             turn_generation: AtomicU64::new(0),
             current_turn: AtomicU64::new(0),
             turn_started_at_ms: AtomicU64::new(0),
+            main_hub: OnceLock::new(),
+            attachments: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn set_main_hub(&self, hub: Weak<MainAgentHub>) {
+        let _ = self.main_hub.set(hub);
+    }
+
+    fn main_hub(&self) -> Option<Arc<MainAgentHub>> {
+        self.main_hub.get().and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn set_attachments(&self, blocks: Vec<Value>) {
+        *self.attachments.lock().expect("attachments lock poisoned") = blocks;
+    }
+
+    /// Prompt capabilities of the live session, starting one if needed.
+    pub(crate) async fn prompt_capabilities(self: &Arc<Self>) -> Result<Value> {
+        let backend = self
+            .status_state
+            .lock()
+            .expect("status_state lock poisoned")
+            .backend;
+        let mut guard = self.session.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.spawn_session(backend).await?);
+        }
+        Ok(guard
+            .as_ref()
+            .map(|s| s.prompt_capabilities.clone())
+            .unwrap_or(Value::Null))
+    }
+
+    /// Creates a Telegram-isolated `AdminAgent` with secret creation disabled,
+    /// `seed_autoapprove_setting: false`, `autoapprove: false`, and `ask_human` enabled.
+    pub fn new_for_telegram(admin: AdminCore, mut cfg: AdminAgentConfig) -> Arc<Self> {
+        cfg.autoapprove = false;
+        cfg.policy = AdminToolPolicy::telegram();
+        Self::new(admin, cfg)
+    }
+
+    /// Number of active subscribers on the privileged `admin_events_tx` secret stream.
+    pub fn admin_events_receiver_count(&self) -> usize {
+        self.admin_events_tx.receiver_count()
     }
 
     fn emit(&self, payload: Value) {
@@ -203,6 +323,9 @@ impl AdminAgent {
     }
 
     fn emit_secret(&self, full: Value, redacted: Value) -> bool {
+        if !self.cfg.policy.allow_token_create {
+            return false;
+        }
         let mut buf = self.events_buf.lock().expect("events_buf lock poisoned");
         let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
         let ts_ms = now_ms();
@@ -293,6 +416,17 @@ impl AdminAgent {
     /// The approver's level must satisfy the entry's `required_level` (token mutations need
     /// admin); otherwise the entry is left pending and `Forbidden` is returned.
     pub fn approve(&self, req_id: &str, allow: bool, approver: &AdminPrincipal) -> ApproveOutcome {
+        self.approve_with_source(req_id, allow, approver, self.cfg.policy.source_tag)
+    }
+
+    /// Resolves a pending operator approval gate with an explicit `source` tag (e.g. `"web"` or `"telegram"`).
+    pub fn approve_with_source(
+        &self,
+        req_id: &str,
+        allow: bool,
+        approver: &AdminPrincipal,
+        source: &str,
+    ) -> ApproveOutcome {
         let entry = {
             let mut pending = self
                 .pending_approvals
@@ -310,7 +444,11 @@ impl AdminAgent {
             pending.remove(req_id)
         };
         if let Some(entry) = entry {
-            let _ = entry.reply.send(allow);
+            let _ = entry.reply.send(ApprovalDecision {
+                allowed: allow,
+                by: approver.token_name.clone(),
+                source: source.to_string(),
+            });
             ApproveOutcome::Resolved
         } else {
             ApproveOutcome::Unknown
@@ -318,7 +456,7 @@ impl AdminAgent {
     }
 
     fn reject_all_pending_approvals(&self, emit_events: bool) {
-        let drained: Vec<(String, oneshot::Sender<bool>)> = {
+        let drained: Vec<(String, oneshot::Sender<ApprovalDecision>)> = {
             let mut pending = self
                 .pending_approvals
                 .lock()
@@ -336,6 +474,8 @@ impl AdminAgent {
                     "kind": "approval_resolved",
                     "req_id": req_id,
                     "allowed": false,
+                    "by": "system",
+                    "source": "cancelled",
                 }));
             }
         }
@@ -428,6 +568,25 @@ impl AdminAgent {
     /// Terminates any active ACP session, aborts any running turn, clears history, and emits `reset`.
     pub async fn reset(&self) -> Result<()> {
         self.reset_inner(true).await
+    }
+
+    /// Drops the idle ACP session so the next turn opens a fresh one. Unlike
+    /// [`AdminAgent::reset`] it keeps the event buffer and emits nothing. No-op while busy.
+    pub(crate) async fn recycle_session(&self) -> bool {
+        let old = {
+            let mut guard = self.session.lock().await;
+            if self.busy.load(Ordering::SeqCst) {
+                return false;
+            }
+            guard.take()
+        };
+        match old {
+            Some(session) => {
+                session.shutdown().await;
+                true
+            }
+            None => false,
+        }
     }
 
     async fn reset_inner(&self, clear_busy: bool) -> Result<()> {
@@ -544,17 +703,21 @@ impl AdminAgent {
         }
 
         let prompt_text = if is_first_turn {
-            format!("{ADMIN_SYSTEM_DIRECTIVE}{text}")
+            match self.main_hub() {
+                Some(hub) => format!("{}{text}", hub.preamble()),
+                None => format!("{ADMIN_SYSTEM_DIRECTIVE}{text}"),
+            }
         } else {
             text.to_string()
         };
 
-        let res = rpc
-            .request(
-                "session/prompt",
-                crate::acp::types::prompt_params(&session_id, &prompt_text),
-            )
-            .await?;
+        let mut params = crate::acp::types::prompt_params(&session_id, &prompt_text);
+        let attachments =
+            std::mem::take(&mut *self.attachments.lock().expect("attachments lock poisoned"));
+        if let Some(blocks) = params.get_mut("prompt").and_then(Value::as_array_mut) {
+            blocks.extend(attachments);
+        }
+        let res = rpc.request("session/prompt", params).await?;
 
         Ok(res
             .get("stopReason")
@@ -674,25 +837,37 @@ impl AdminAgent {
                 ));
             }
         };
-        let _ = init_res;
+        let prompt_capabilities = init_res
+            .pointer("/agentCapabilities/promptCapabilities")
+            .cloned()
+            .unwrap_or(Value::Null);
 
         let exe =
             std::env::current_exe().context("failed to resolve current mini_harness executable")?;
         let exe_str = exe.to_string_lossy().into_owned();
-        let mcp_args = vec![
+        let mut mcp_args = vec![
             "admin-mcp".to_string(),
             "--connect".to_string(),
             bridge_addr,
         ];
+        if !self.cfg.policy.allow_token_create {
+            mcp_args.push("--telegram-safe".to_string());
+        }
+        if self.cfg.policy.enable_ask_human {
+            mcp_args.push("--with-ask-human".to_string());
+        }
+        let mut mcp_env = vec![json!({
+            "name": ADMIN_BRIDGE_SECRET_ENV,
+            "value": bridge_secret,
+        })];
+        if self.cfg.policy.main_tools {
+            mcp_env.push(json!({ "name": ADMIN_MCP_PROFILE_ENV, "value": "main" }));
+        } else if self.admin.telegram_hub().is_some() {
+            mcp_env.push(json!({ "name": ADMIN_MCP_TELEGRAM_ENV, "value": "1" }));
+        }
         let mut mcp_server = mcp_server_stdio(ADMIN_MCP_SERVER_NAME, &exe_str, mcp_args);
         if let Some(obj) = mcp_server.as_object_mut() {
-            obj.insert(
-                "env".to_string(),
-                json!([{
-                    "name": ADMIN_BRIDGE_SECRET_ENV,
-                    "value": bridge_secret,
-                }]),
-            );
+            obj.insert("env".to_string(), Value::Array(mcp_env));
         }
 
         let cwd_str = admin_dir.to_string_lossy().into_owned();
@@ -782,6 +957,7 @@ impl AdminAgent {
             child: Some(child),
             tasks,
             _conn_guard: conn_guard,
+            prompt_capabilities,
         })
     }
 
@@ -1040,13 +1216,37 @@ impl AdminAgent {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'name' parameter".to_string()))?;
-        if !ADMIN_TOOL_NAMES.contains(&name) {
+        let main = self.cfg.policy.main_tools;
+        let is_ask_human = name == ASK_HUMAN_TOOL_NAME && self.cfg.policy.enable_ask_human;
+        let known = if main {
+            MAIN_TOOL_NAMES.contains(&name)
+        } else {
+            ADMIN_TOOL_NAMES.contains(&name)
+                || is_ask_human
+                || (name == TELEGRAM_TOOL_NAME && self.admin.telegram_hub().is_some())
+        };
+        if !known {
             return Err((-32602, format!("unknown admin tool: {name}")));
         }
         let args = params
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if main && name == "admin_tokens" && !is_admin_tool_read_only(name, &args) {
+            let msg = "The Main Agent can only list tokens; humans manage them in the Web UI.";
+            self.audit_agent_refusal(name, &summarize_admin_call(name, &args), msg);
+            return Ok(json!({ "output": msg, "isError": true }));
+        }
+        let orchestration = main && !matches!(name, "admin_tokens" | "fleet");
+        let gate = if orchestration {
+            crate::main_agent::tools::required_approval(name, &args)
+        } else if is_ask_human || is_admin_tool_read_only(name, &args) {
+            None
+        } else if is_token_mutation(name, &args) || name == TELEGRAM_TOOL_NAME {
+            Some(AdminLevel::Admin)
+        } else {
+            Some(AdminLevel::Operator)
+        };
 
         let summary = summarize_admin_call(name, &args);
         let token_mutation = is_token_mutation(name, &args);
@@ -1061,22 +1261,57 @@ impl AdminAgent {
             }));
             return Ok(json!({ "output": msg, "isError": true }));
         }
-        if !is_admin_tool_read_only(name, &args) {
+        if orchestration
+            && let Some(hub) = self.admin.fleet.main_hub()
+            && let Err(err) = hub.prevalidate_tool_call(name, &args)
+        {
+            let msg = format!("{err:#}");
+            self.emit(json!({
+                "kind": "tool",
+                "name": name,
+                "summary": msg,
+                "is_error": true,
+            }));
+            return Ok(json!({ "output": msg, "isError": true }));
+        }
+        if let Some(required_level) = gate {
             // G11: `--admin-agent-autoapprove` covers only strictly read-only tool calls;
             // anything else (fleet exec / prompt / writes / token mutations) always needs a
             // human approval, so the agent can never run commands unattended.
-            let needs_approval = true;
-            let required_level = if token_mutation {
-                AdminLevel::Admin
+            // The one exception is the Main Agent's orchestration tools under a
+            // human-selected `MainApprovalMode`, and never above the prompting principal's level.
+            let level_satisfied = self
+                .prompting_level()
+                .is_some_and(|level| level >= required_level);
+            let auto_mode = if orchestration && level_satisfied {
+                self.admin
+                    .fleet
+                    .main_hub()
+                    .filter(|hub| hub.should_auto_approve_tool(name, &args))
+                    .map(|hub| hub.approval_mode())
             } else {
-                AdminLevel::Operator
+                None
             };
-            if needs_approval {
+            if let Some(mode) = auto_mode {
+                self.admin.audit.ok(
+                    "admin_agent.approval",
+                    Self::audit_actor(),
+                    Some(name.to_string()),
+                    json!({
+                        "tool": name,
+                        "summary": truncate_detail(&summary),
+                        "allowed": true,
+                        "by": "policy",
+                        "source": format!("main-mode:{mode}"),
+                        "on_behalf_of": self.on_behalf_of(),
+                    }),
+                );
+            } else {
                 let req_id = format!(
                     "apr_{}",
                     self.next_approval_id.fetch_add(1, Ordering::Relaxed)
                 );
-                let (tx, rx) = oneshot::channel::<bool>();
+                let (tx, rx) = oneshot::channel::<ApprovalDecision>();
                 {
                     let mut pending = self
                         .pending_approvals
@@ -1114,7 +1349,11 @@ impl AdminAgent {
                         .expect("pending_approvals lock poisoned");
                     pending.remove(&req_id);
                 }
-                let allowed = matches!(wait_res, Ok(Ok(true)));
+                let (allowed, resolved_by, resolved_source) = match &wait_res {
+                    Ok(Ok(dec)) => (dec.allowed, dec.by.clone(), dec.source.clone()),
+                    Ok(Err(_)) => (false, "system".to_string(), "cancelled".to_string()),
+                    Err(_) => (false, "system".to_string(), "timeout".to_string()),
+                };
                 let timed_out = wait_res.is_err();
                 let cancelled = matches!(wait_res, Ok(Err(_)));
                 self.admin.audit.record(
@@ -1133,6 +1372,8 @@ impl AdminAgent {
                         "timed_out": timed_out,
                         "cancelled": cancelled,
                         "req_id": req_id,
+                        "by": resolved_by,
+                        "source": resolved_source,
                         "on_behalf_of": self.on_behalf_of(),
                     }),
                     (!allowed).then(|| {
@@ -1149,6 +1390,8 @@ impl AdminAgent {
                     "kind": "approval_resolved",
                     "req_id": req_id,
                     "allowed": allowed,
+                    "by": resolved_by,
+                    "source": resolved_source,
                 }));
 
                 if !allowed {
@@ -1164,24 +1407,34 @@ impl AdminAgent {
                         "isError": true,
                     }));
                 }
-            } else {
-                self.admin.audit.ok(
-                    "admin_agent.auto_approve",
-                    Self::audit_actor(),
-                    Some(name.to_string()),
-                    json!({
-                        "tool": name,
-                        "summary": truncate_detail(&summary),
-                        "on_behalf_of": self.on_behalf_of(),
-                    }),
-                );
             }
         }
 
         let exec_res = match name {
+            _ if orchestration => match self.main_hub() {
+                Some(hub) => {
+                    let principal = self
+                        .active_principal
+                        .lock()
+                        .expect("active_principal lock poisoned")
+                        .clone();
+                    hub.call_tool(name, &args, principal).await
+                }
+                None => Err(anyhow!("the Main Agent hub is not running")),
+            },
             "admin_tokens" => self.exec_admin_tokens(&args),
             "admin_connections" => self.exec_admin_connections(&args),
             "fleet" => self.exec_fleet(&args).await,
+            TELEGRAM_TOOL_NAME => {
+                let res = exec_telegram_tool(&self.admin, &args).await;
+                if !is_admin_tool_read_only(name, &args) {
+                    self.audit_mutation("telegram.tool", None, json!({}), &res);
+                }
+                res
+            }
+            ASK_HUMAN_TOOL_NAME if self.cfg.policy.enable_ask_human => {
+                self.exec_ask_human(&args).await
+            }
             _ => Err(anyhow!("unknown admin tool: {name}")),
         };
 
@@ -1243,6 +1496,9 @@ impl AdminAgent {
             );
         }
         let action = normalized_action(args).unwrap_or_default();
+        if !self.cfg.policy.allow_token_create && matches!(action.as_str(), "create" | "rotate") {
+            bail!("token creation and rotation are disabled in Telegram sessions; use the Web UI.");
+        }
         if action == "create" {
             if args.get("debug_unlimited").and_then(Value::as_bool) == Some(true) {
                 bail!("admin agent can never create unlimited/debug tokens");
@@ -1432,6 +1688,9 @@ impl AdminAgent {
 
     fn exec_admin_tokens(&self, args: &Value) -> Result<String> {
         let action = normalized_action(args)?;
+        if !self.cfg.policy.allow_token_create && matches!(action.as_str(), "create" | "rotate") {
+            bail!("token creation and rotation are disabled in Telegram sessions; use the Web UI.");
+        }
         if action != "list" {
             // Defence in depth: re-check right before executing (after any approval wait).
             self.guard_token_mutation(args)?;
@@ -1559,6 +1818,50 @@ impl AdminAgent {
                 "unknown admin_tokens action `{other}`; expected 'list', 'create', 'freeze', 'unfreeze', or 'revoke'"
             ),
         }
+    }
+
+    async fn exec_ask_human(&self, args: &Value) -> Result<String> {
+        let question = require_nonempty_str(args, "question", "ask_human")?;
+        let options_val = args
+            .get("options")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("ask_human requires non-empty 'options' array"))?;
+        let options: Vec<String> = options_val
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if options.is_empty() || options.len() > 8 {
+            bail!("ask_human requires 1..=8 non-empty string options");
+        }
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(120)
+            .clamp(5, 3600);
+        let target = match args.get("chat_id").and_then(Value::as_i64) {
+            Some(chat_id) => crate::telegram::Target::Chat {
+                chat_id,
+                thread_id: None,
+            },
+            None => crate::telegram::Target::ApprovalAdmins,
+        };
+        let hub = self
+            .admin
+            .telegram_hub()
+            .ok_or_else(|| anyhow!("Telegram bridge is not active on this server"))?;
+        let opt_refs: Vec<&str> = options.iter().map(String::as_str).collect();
+        let ans = hub
+            .ask(
+                target,
+                question,
+                &opt_refs,
+                Duration::from_secs(timeout_secs),
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(serde_json::to_string(&ans)?)
     }
 
     fn exec_admin_connections(&self, args: &Value) -> Result<String> {
@@ -1963,8 +2266,8 @@ fn format_fleet_list(snap: &FleetListSnapshot, selector: Option<&str>) -> String
                 w.tags.join(",")
             };
             lines.push(format!(
-                "{} ({}/{}) tags={} perm={} status={} tasks={}/{}",
-                w.id, w.os, w.arch, tags, w.permission, w.status, w.active_tasks, w.inflight
+                "{} ({}/{}) tags={} perm={} cwd={} status={} tasks={}/{}",
+                w.id, w.os, w.arch, tags, w.permission, w.cwd, w.status, w.active_tasks, w.inflight
             ));
         }
     }
@@ -2138,6 +2441,7 @@ mod audit_tests {
                 fleet_addr: "127.0.0.1:1".to_string(),
                 fleet_tls: None,
                 autoapprove,
+                ..AdminAgentConfig::default()
             },
         );
         (state, agent)

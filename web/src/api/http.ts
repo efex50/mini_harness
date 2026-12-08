@@ -10,6 +10,22 @@ import type {
   BulkSnapshotResponse,
   EnrollWorkerRequest,
   EnrollWorkerResponse,
+  InventoryQueryParams,
+  InventoryResponse,
+  ClaimedProvision,
+  MainAnswerAskRequest,
+  MainDesignsResponse,
+  MainHandoffsResponse,
+  MainHistoryResponse,
+  MainMemoryResponse,
+  MainStatusResponse,
+  Project,
+  ProjectDeleteResponse,
+  ProjectSpec,
+  ProjectsResponse,
+  ProvisionListResponse,
+  ProvisionRequest,
+  ReauthRequest,
   ReauthResponse,
   RecordingsQueryParams,
   RecordingsResponse,
@@ -23,12 +39,24 @@ import type {
   TaskRerunResponse,
   TasksQueryParams,
   TasksResponse,
+  TelegramStatusResponse,
+  TelegramTestRequest,
+  TelegramTestResponse,
+  TelegramUpdatePayload,
+  TotpConfirmResponse,
+  TotpDisableRequest,
+  TotpDisableResponse,
+  TotpEnrollResponse,
+  TotpStatusResponse,
+  UsageQueryParams,
+  UsageResponse,
   WorkerApproveResponse,
   WorkerFileDownloadResult,
   WorkerFilesResponse,
   WorkerFileUploadChunkRequest,
   WorkerFileUploadResponse,
   WorkerFreezeResponse,
+  WorkerInventoryRefreshResponse,
   WorkerKillProcessRequest,
   WorkerKillProcessResponse,
   WorkerLogsResponse,
@@ -49,12 +77,14 @@ import type {
 export class ApiError extends Error {
   status: number;
   body: unknown;
+  retryAfterSecs?: number;
 
-  constructor(status: number, message: string, body?: unknown) {
+  constructor(status: number, message: string, body?: unknown, retryAfterSecs?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.body = body;
+    this.retryAfterSecs = retryAfterSecs;
   }
 }
 
@@ -89,14 +119,43 @@ async function parseBody(resp: Response): Promise<unknown> {
   }
 }
 
-function extractErrorMessage(status: number, body: unknown): string {
+function parseRetryAfterSecs(resp: Response | undefined, body: unknown): number | undefined {
+  const headerVal = resp?.headers.get('Retry-After');
+  if (headerVal) {
+    const parsed = Number.parseInt(headerVal.trim(), 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (body && typeof body === 'object') {
+    const raw = (body as Record<string, unknown>).retry_after;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return Math.ceil(raw);
+    }
+  }
+  return undefined;
+}
+
+function extractErrorMessage(status: number, body: unknown, retryAfterSecs?: number): string {
+  let base = '';
   if (body && typeof body === 'object') {
     const rec = body as Record<string, unknown>;
-    if (typeof rec.error === 'string' && rec.error) return rec.error;
-    if (typeof rec.message === 'string' && rec.message) return rec.message;
+    if (typeof rec.error === 'string' && rec.error) base = rec.error;
+    else if (typeof rec.message === 'string' && rec.message) base = rec.message;
+  } else if (typeof body === 'string' && body.trim()) {
+    base = body.trim();
   }
-  if (typeof body === 'string' && body.trim()) return body.trim();
-  return `Request failed with status ${status}`;
+
+  if (status === 429) {
+    const waitText = retryAfterSecs ? ` Please wait ${retryAfterSecs}s and try again.` : ' Please wait and try again.';
+    if (!base) {
+      return `Rate limit exceeded.${waitText}`;
+    }
+    if (retryAfterSecs && !/\b\d+\s*s\b/i.test(base)) {
+      return `${base}.${waitText}`;
+    }
+    return base;
+  }
+
+  return base || `Request failed with status ${status}`;
 }
 
 function isStepUpRequired(status: number, body: unknown): boolean {
@@ -161,7 +220,13 @@ async function requestJson<T>(
 ): Promise<T> {
   const { resp, errorBody } = await executeWithStepUp(url, buildInit, opts);
   if (!resp.ok) {
-    throw new ApiError(resp.status, extractErrorMessage(resp.status, errorBody), errorBody);
+    const retryAfterSecs = resp.status === 429 ? parseRetryAfterSecs(resp, errorBody) : undefined;
+    throw new ApiError(
+      resp.status,
+      extractErrorMessage(resp.status, errorBody, retryAfterSecs),
+      errorBody,
+      retryAfterSecs
+    );
   }
   return (await parseBody(resp)) as T;
 }
@@ -203,8 +268,20 @@ export async function apiPost<T>(url: string, payload: unknown = {}): Promise<T>
   );
 }
 
-export async function apiReauth(token: string): Promise<ReauthResponse> {
-  return apiPost<ReauthResponse>('/api/reauth', { token });
+export async function apiReauth(payload: ReauthRequest | string): Promise<ReauthResponse> {
+  const req: ReauthRequest = typeof payload === 'string' ? { token: payload } : payload;
+  const body: Record<string, unknown> = {};
+  if (req.token !== undefined && req.token !== '') body.token = req.token;
+  if (req.totp_code !== undefined && req.totp_code.trim() !== '') {
+    body.totp_code = req.totp_code.trim();
+  }
+  if (req.recovery_code !== undefined && req.recovery_code.trim() !== '') {
+    body.recovery_code = req.recovery_code.trim();
+  }
+  if (req.remember_session !== undefined) {
+    body.remember_session = Boolean(req.remember_session);
+  }
+  return apiPost<ReauthResponse>('/api/reauth', body);
 }
 
 async function apiMutate<T>(
@@ -271,7 +348,13 @@ export async function fetchTaskOutput(id: string): Promise<string> {
   }));
 
   if (!resp.ok) {
-    throw new ApiError(resp.status, extractErrorMessage(resp.status, errorBody), errorBody);
+    const retryAfterSecs = resp.status === 429 ? parseRetryAfterSecs(resp, errorBody) : undefined;
+    throw new ApiError(
+      resp.status,
+      extractErrorMessage(resp.status, errorBody, retryAfterSecs),
+      errorBody,
+      retryAfterSecs
+    );
   }
 
   return resp.text();
@@ -426,7 +509,13 @@ export async function fetchRecordingCast(id: string): Promise<string> {
   }));
 
   if (!resp.ok) {
-    throw new ApiError(resp.status, extractErrorMessage(resp.status, errorBody), errorBody);
+    const retryAfterSecs = resp.status === 429 ? parseRetryAfterSecs(resp, errorBody) : undefined;
+    throw new ApiError(
+      resp.status,
+      extractErrorMessage(resp.status, errorBody, retryAfterSecs),
+      errorBody,
+      retryAfterSecs
+    );
   }
 
   return resp.text();
@@ -503,7 +592,13 @@ export async function downloadWorkerFile(
   }));
 
   if (!resp.ok) {
-    throw new ApiError(resp.status, extractErrorMessage(resp.status, errorBody), errorBody);
+    const retryAfterSecs = resp.status === 429 ? parseRetryAfterSecs(resp, errorBody) : undefined;
+    throw new ApiError(
+      resp.status,
+      extractErrorMessage(resp.status, errorBody, retryAfterSecs),
+      errorBody,
+      retryAfterSecs
+    );
   }
 
   const sha256 = resp.headers.get('X-Content-SHA256');
@@ -526,4 +621,173 @@ export async function uploadWorkerFileChunk(
     `/api/workers/${encodeURIComponent(id)}/files/upload`,
     payload
   );
+}
+
+// ---------------------------------------------------------------- RMM Inventory
+
+export async function apiInventory(params: InventoryQueryParams = {}): Promise<InventoryResponse> {
+  const qs = new URLSearchParams();
+  if (params.selector?.trim()) qs.set('selector', params.selector.trim());
+  if (params.view === 'software') qs.set('view', 'software');
+  const suffix = qs.toString();
+  return apiGet<InventoryResponse>(suffix ? `/api/inventory?${suffix}` : '/api/inventory');
+}
+
+export function apiInventoryCsvUrl(params: InventoryQueryParams = {}): string {
+  const qs = new URLSearchParams();
+  qs.set('format', 'csv');
+  if (params.selector?.trim()) qs.set('selector', params.selector.trim());
+  if (params.view === 'software') qs.set('view', 'software');
+  return `/api/inventory?${qs.toString()}`;
+}
+
+export async function apiRefreshWorkerInventory(
+  id: string
+): Promise<WorkerInventoryRefreshResponse> {
+  return apiPost<WorkerInventoryRefreshResponse>(
+    `/api/workers/${encodeURIComponent(id)}/inventory`,
+    {}
+  );
+}
+
+// ---------------------------------------------------------------- Usage Aggregates
+
+export async function apiUsage(params: UsageQueryParams = {}): Promise<UsageResponse> {
+  const qs = new URLSearchParams();
+  if (params.group_by) qs.set('group_by', params.group_by);
+  if (params.from !== undefined && Number.isFinite(params.from)) {
+    qs.set('from', String(Math.max(0, Math.floor(params.from))));
+  }
+  if (params.to !== undefined && Number.isFinite(params.to)) {
+    qs.set('to', String(Math.max(0, Math.floor(params.to))));
+  }
+  const suffix = qs.toString();
+  return apiGet<UsageResponse>(suffix ? `/api/usage?${suffix}` : '/api/usage');
+}
+
+// ---------------------------------------------------------------- Telegram Bot Bridge
+
+export async function apiGetTelegram(): Promise<TelegramStatusResponse> {
+  return apiGet<TelegramStatusResponse>('/api/telegram');
+}
+
+export async function apiUpdateTelegram(
+  payload: TelegramUpdatePayload
+): Promise<TelegramStatusResponse> {
+  return apiPut<TelegramStatusResponse>('/api/telegram', payload);
+}
+
+export async function apiTestTelegram(
+  payload: TelegramTestRequest = {}
+): Promise<TelegramTestResponse> {
+  const body: Record<string, unknown> = {};
+  if (typeof payload.chat_id === 'number' && Number.isFinite(payload.chat_id)) {
+    body.chat_id = Math.trunc(payload.chat_id);
+  }
+  return apiPost<TelegramTestResponse>('/api/telegram/test', body);
+}
+
+// ---------------------------------------------------------------- TOTP 2FA
+
+export async function apiTotpStatus(): Promise<TotpStatusResponse> {
+  return apiGet<TotpStatusResponse>('/api/totp/status');
+}
+
+export async function apiTotpEnroll(): Promise<TotpEnrollResponse> {
+  return apiPost<TotpEnrollResponse>('/api/totp/enroll', {});
+}
+
+export async function apiTotpConfirm(code: string): Promise<TotpConfirmResponse> {
+  return apiPost<TotpConfirmResponse>('/api/totp/confirm', { code: code.trim() });
+}
+
+export async function apiTotpDisable(
+  payload: TotpDisableRequest
+): Promise<TotpDisableResponse> {
+  const body: Record<string, unknown> = {};
+  if (payload.code?.trim()) body.code = payload.code.trim();
+  if (payload.recovery_code?.trim()) body.recovery_code = payload.recovery_code.trim();
+  return apiPost<TotpDisableResponse>('/api/totp/disable', body);
+}
+
+// ---------------------------------------------------------------- Main Agent
+
+export function apiMainStatus(): Promise<MainStatusResponse> {
+  return apiGet<MainStatusResponse>('/api/main/prompt');
+}
+
+export function apiMainHistory(): Promise<MainHistoryResponse> {
+  return apiGet<MainHistoryResponse>('/api/main/history');
+}
+
+export function apiMainMemory(): Promise<MainMemoryResponse> {
+  return apiGet<MainMemoryResponse>('/api/main/memory');
+}
+
+export function apiMainHandoffs(): Promise<MainHandoffsResponse> {
+  return apiGet<MainHandoffsResponse>('/api/main/handoffs');
+}
+
+export function apiMainDesigns(): Promise<MainDesignsResponse> {
+  return apiGet<MainDesignsResponse>('/api/main/designs');
+}
+
+export function apiMainPrompt(text: string): Promise<{ accepted: boolean }> {
+  return apiPost<{ accepted: boolean }>('/api/main/prompt', { text });
+}
+
+export function apiMainCancel(): Promise<{ cancelled: boolean }> {
+  return apiPost<{ cancelled: boolean }>('/api/main/cancel', {});
+}
+
+export function apiMainApprove(reqId: string, allow: boolean): Promise<{ resolved: boolean }> {
+  return apiPost<{ resolved: boolean }>('/api/main/approve', { req_id: reqId, allow });
+}
+
+export function apiMainAnswerAsk(
+  askId: string,
+  payload: MainAnswerAskRequest
+): Promise<{ answered: boolean }> {
+  return apiPost<{ answered: boolean }>(`/api/main/ask/${encodeURIComponent(askId)}`, payload);
+}
+
+// ---------------------------------------------------------------- Projects
+
+export function apiListProjects(): Promise<ProjectsResponse> {
+  return apiGet<ProjectsResponse>('/api/projects');
+}
+
+export function apiCreateProject(spec: ProjectSpec): Promise<Project> {
+  return apiPost<Project>('/api/projects', spec);
+}
+
+export function apiUpdateProject(id: string, spec: ProjectSpec): Promise<Project> {
+  return apiPut<Project>(`/api/projects/${encodeURIComponent(id)}`, spec);
+}
+
+export function apiDeleteProject(id: string): Promise<ProjectDeleteResponse> {
+  return apiDelete<ProjectDeleteResponse>(`/api/projects/${encodeURIComponent(id)}`);
+}
+
+// ---------------------------------------------------------------- Provisioning
+
+export function apiListProvisions(): Promise<ProvisionListResponse> {
+  return apiGet<ProvisionListResponse>('/api/provision');
+}
+
+export function apiApproveProvision(id: string, paramsHash: string): Promise<ProvisionRequest> {
+  return apiPost<ProvisionRequest>(`/api/provision/${encodeURIComponent(id)}/approve`, {
+    params_hash: paramsHash,
+  });
+}
+
+export function apiDenyProvision(id: string, paramsHash: string): Promise<ProvisionRequest> {
+  return apiPost<ProvisionRequest>(`/api/provision/${encodeURIComponent(id)}/deny`, {
+    params_hash: paramsHash,
+  });
+}
+
+/** The install command exists only in this HTTP response body. */
+export function apiClaimProvision(id: string): Promise<ClaimedProvision> {
+  return apiPost<ClaimedProvision>(`/api/provision/${encodeURIComponent(id)}/claim`, {});
 }

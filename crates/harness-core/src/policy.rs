@@ -66,6 +66,9 @@ pub struct WorkerPolicy {
     pub allow_free_shell: bool,
     #[serde(default)]
     pub allow_free_files: bool,
+    /// Opt-in for signed L3 path-scoped TaskLease v2 grants outside the worker root.
+    #[serde(default)]
+    pub allow_scope_leases: bool,
     #[serde(default = "default_max_lease_ttl")]
     pub max_lease_ttl_secs: u64,
     /// Capabilities that additionally need an active task lease (G15).

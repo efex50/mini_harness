@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::admin::recording::ShellRecording;
 use crate::fleet::tokens::{MAX_TOKEN_TTL_SECS, MIN_TOKEN_TTL_SECS};
 use crate::profile::{ProfileDefaults, SecurityProfile};
+use crate::telegram::config::TelegramRuntimeSettings;
 
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const MAX_STEP_UP_TTL_SECS: u64 = 12 * 3600;
@@ -32,7 +33,7 @@ const FIELDS: [(&str, bool); 9] = [
 ];
 
 /// Effective settings of the running server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ServerSettings {
     pub profile: Option<SecurityProfile>,
     pub require_worker_approval: bool,
@@ -46,6 +47,9 @@ pub struct ServerSettings {
     pub audit_retention_days: u32,
     /// TTL applied when token creation omits `ttl_secs` (`0` = a TTL must be given).
     pub default_token_ttl_secs: u64,
+    /// Non-secret Telegram Bot bridge runtime overrides (never contains tokens/secrets).
+    #[serde(default, skip_serializing_if = "TelegramRuntimeSettings::is_empty")]
+    pub telegram: TelegramRuntimeSettings,
 }
 
 impl Default for ServerSettings {
@@ -60,12 +64,13 @@ impl Default for ServerSettings {
             shell_recording: ShellRecording::Optional,
             audit_retention_days: 0,
             default_token_ttl_secs: 0,
+            telegram: TelegramRuntimeSettings::default(),
         }
     }
 }
 
 /// A partial update; also the on-disk format of `settings.json`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,6 +91,9 @@ pub struct SettingsPatch {
     pub audit_retention_days: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_token_ttl_secs: Option<u64>,
+    /// Non-secret Telegram Bot bridge runtime overrides (never contains tokens/secrets).
+    #[serde(default, skip_serializing_if = "TelegramRuntimeSettings::is_empty")]
+    pub telegram: TelegramRuntimeSettings,
 }
 
 impl SettingsPatch {
@@ -116,6 +124,7 @@ impl SettingsPatch {
                 "default_token_ttl_secs must be 0 or between {MIN_TOKEN_TTL_SECS} and {MAX_TOKEN_TTL_SECS}"
             );
         }
+        self.telegram.validate()?;
         Ok(())
     }
 
@@ -135,6 +144,7 @@ impl SettingsPatch {
             audit_retention_days,
             default_token_ttl_secs
         );
+        self.telegram.merge(&newer.telegram);
     }
 
     /// Applies the fields that take effect without a restart.
@@ -151,6 +161,7 @@ impl SettingsPatch {
             audit_retention_days,
             default_token_ttl_secs
         );
+        s.telegram.merge(&self.telegram);
     }
 }
 
@@ -288,7 +299,28 @@ impl SettingsStore {
     }
 
     pub fn get(&self) -> ServerSettings {
-        self.inner.read().expect("settings lock poisoned").current
+        self.inner
+            .read()
+            .expect("settings lock poisoned")
+            .current
+            .clone()
+    }
+
+    /// Persists non-secret Telegram runtime settings into `settings.json` (never secrets).
+    pub fn update_telegram(&self, telegram: TelegramRuntimeSettings) -> Result<(), SettingsError> {
+        telegram
+            .validate()
+            .map_err(|e| SettingsError::Invalid(format!("{e:#}")))?;
+        let mut inner = self.inner.write().expect("settings lock poisoned");
+        let mut overrides = inner.overrides.clone();
+        overrides.telegram.merge(&telegram);
+        if let Some(path) = inner.path.as_deref() {
+            save_overrides(path, &overrides)
+                .map_err(|e| SettingsError::Persist(format!("{e:#}")))?;
+        }
+        inner.overrides = overrides;
+        inner.current.telegram.merge(&telegram);
+        Ok(())
     }
 
     /// Seeds a value from the admin server configuration (not persisted).
@@ -316,16 +348,16 @@ impl SettingsStore {
         let invalid = |e: anyhow::Error| SettingsError::Invalid(format!("{e:#}"));
         patch.validate().map_err(invalid)?;
         let mut inner = self.inner.write().expect("settings lock poisoned");
-        let current = inner.current;
+        let current = inner.current.clone();
         let context = inner.context;
 
-        let mut live = current;
+        let mut live = current.clone();
         patch.apply_live(&mut live);
         check_profile_invariants(&live).map_err(invalid)?;
 
-        let mut overrides = inner.overrides;
+        let mut overrides = inner.overrides.clone();
         // What the server will look like once restart-only changes are in effect.
-        let mut projected = live;
+        let mut projected = live.clone();
         if let Some(profile) = patch.profile
             && Some(profile) != current.profile
         {
@@ -392,11 +424,12 @@ impl SettingsStore {
             save_overrides(path, &overrides)
                 .map_err(|e| SettingsError::Persist(format!("{e:#}")))?;
         }
+        let step_up_ttl_changed = current.step_up_ttl_secs != live.step_up_ttl_secs;
         inner.overrides = overrides;
         inner.current = live;
         Ok(ApplyOutcome {
             lowered,
-            step_up_ttl_changed: current.step_up_ttl_secs != live.step_up_ttl_secs,
+            step_up_ttl_changed,
         })
     }
 

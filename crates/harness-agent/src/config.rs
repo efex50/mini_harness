@@ -310,10 +310,12 @@ mod tests {
             BackendPreset::OpenCode
         );
         assert!(parse_backend_name("unknown").is_err());
-        assert!(parse_backend_name("unknown")
-            .unwrap_err()
-            .to_string()
-            .contains("opencode"));
+        assert!(
+            parse_backend_name("unknown")
+                .unwrap_err()
+                .to_string()
+                .contains("opencode")
+        );
     }
 
     #[test]
@@ -347,7 +349,8 @@ mod tests {
     #[test]
     fn resolve_backend_commands() {
         let (p, a) =
-            resolve_backend_command_with_env(BackendPreset::Agy, None, None, None, None, None).unwrap();
+            resolve_backend_command_with_env(BackendPreset::Agy, None, None, None, None, None)
+                .unwrap();
         assert_eq!(p, "agy");
         assert_eq!(a, vec!["acp", "--stdio"]);
 
@@ -362,14 +365,22 @@ mod tests {
             None,
             Some("gemini-cli --experimental-acp"),
             None,
-            None, None)
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(p, "gemini-cli");
         assert_eq!(a, vec!["--experimental-acp"]);
 
-        let (p, a) =
-            resolve_backend_command_with_env(BackendPreset::Gemini, None, Some("  "), None, None, None)
-                .unwrap();
+        let (p, a) = resolve_backend_command_with_env(
+            BackendPreset::Gemini,
+            None,
+            Some("  "),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(p, "agy");
         assert_eq!(a, vec!["acp", "--stdio"]);
 
@@ -384,14 +395,22 @@ mod tests {
             None,
             None,
             Some("custom-claude --acp --stdio"),
-            None, None)
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(p, "custom-claude");
         assert_eq!(a, vec!["--acp", "--stdio"]);
 
-        let (p, a) =
-            resolve_backend_command_with_env(BackendPreset::Claude, None, None, Some("   "), None, None)
-                .unwrap();
+        let (p, a) = resolve_backend_command_with_env(
+            BackendPreset::Claude,
+            None,
+            None,
+            Some("   "),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(p, "npx");
         assert_eq!(a, vec!["-y", "@agentclientprotocol/claude-agent-acp"]);
 
@@ -400,7 +419,9 @@ mod tests {
             Some("my-acp --stdio"),
             None,
             None,
-            None, None)
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(p, "my-acp");
         assert_eq!(a, vec!["--stdio"]);
@@ -410,13 +431,9 @@ mod tests {
                 .is_err()
         );
 
-        let (p, a) = resolve_backend_command_with_env(
-            BackendPreset::OpenCode,
-            None,
-            None,
-            None,
-            None, None)
-        .unwrap();
+        let (p, a) =
+            resolve_backend_command_with_env(BackendPreset::OpenCode, None, None, None, None, None)
+                .unwrap();
         assert_eq!(p, "opencode");
         assert_eq!(a, vec!["acp"]);
 
@@ -426,7 +443,9 @@ mod tests {
             Some("opencode acp --log-level none"),
             None,
             None,
-            None, None)
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(p, "opencode");
         assert_eq!(a, vec!["acp", "--log-level", "none"]);
@@ -437,7 +456,9 @@ mod tests {
             Some("override-bin --flag"),
             None,
             None,
-            None, None)
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(p, "override-bin");
         assert_eq!(a, vec!["--flag"]);
@@ -451,7 +472,9 @@ mod tests {
             None,
             None,
             None,
-            Some(dir.path().as_os_str()), None)
+            Some(dir.path().as_os_str()),
+            None,
+        )
         .unwrap();
         assert_eq!(p, "npx");
         assert_eq!(a, vec!["-y", "@agentclientprotocol/claude-agent-acp"]);
@@ -471,7 +494,9 @@ mod tests {
             None,
             None,
             None,
-            Some(dir.path().as_os_str()), None)
+            Some(dir.path().as_os_str()),
+            None,
+        )
         .unwrap();
         assert_eq!(p, "claude-agent-acp");
         assert!(a.is_empty());

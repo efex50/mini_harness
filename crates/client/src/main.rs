@@ -212,11 +212,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Toolset::Cli
     };
-    let allowed_tools = resolve_allowed_tools(
-        cli.toolset,
-        cli.tools.as_deref(),
-        default_toolset,
-    )?;
+    let allowed_tools = resolve_allowed_tools(cli.toolset, cli.tools.as_deref(), default_toolset)?;
     let config = HarnessConfig {
         backend: preset.unwrap_or(BackendPreset::Agy),
         custom_cmd: None,

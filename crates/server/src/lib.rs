@@ -2,12 +2,16 @@ pub mod admin;
 pub mod fleet;
 #[cfg(test)]
 mod listener_tests;
+pub mod main_agent;
 pub mod profile;
+pub mod projects;
+pub mod provision;
 pub mod remote;
 mod remote_slot;
 pub mod serve_cli;
 pub mod serve_config;
 pub mod server_settings;
+pub mod telegram;
 pub mod tls;
 
 pub use harness_agent::{acp, backends, config, history, mcp, settings, tools};

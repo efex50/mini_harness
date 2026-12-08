@@ -8,6 +8,7 @@ description = "ACP agent runtime, backends, settings, history, MCP and agent too
 
 [dependencies]
 harness-core.workspace = true
+workflow-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ring.workspace = true

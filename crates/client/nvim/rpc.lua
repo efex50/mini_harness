@@ -308,6 +308,75 @@ function M.sessions_resume(tab, id, new_tab, cb)
   return M.request_tab('sessions/resume', tab, { id = id, new_tab = new_tab == true }, cb)
 end
 
+-- Admin HTTP API helpers (all URLs/auth live in Rust; Lua passes domain args only) --
+
+function M.admin_workers_refresh(tab, cb)
+  return M.request_tab('admin/workers_refresh', tab, {}, cb)
+end
+
+function M.admin_worker_control(tab, params, cb)
+  return M.request_tab('admin/worker_control', tab, params, cb)
+end
+
+function M.admin_approval_decide(tab, params, cb)
+  return M.request_tab('admin/approval_decide', tab, params, cb)
+end
+
+function M.admin_recording_open(tab, params, cb)
+  return M.request_tab('admin/recording_open', tab, params, cb)
+end
+
+function M.admin_tokens_list(tab, cb)
+  return M.request_tab('admin/tokens_list', tab, {}, cb)
+end
+
+function M.admin_token_create(tab, params, cb)
+  return M.request_tab('admin/token_create', tab, params, cb)
+end
+
+function M.admin_token_action(tab, params, cb)
+  return M.request_tab('admin/token_action', tab, params, cb)
+end
+
+function M.admin_connections_list(tab, cb)
+  return M.request_tab('admin/connections_list', tab, {}, cb)
+end
+
+function M.admin_connection_disconnect(tab, params, cb)
+  return M.request_tab('admin/connection_disconnect', tab, params, cb)
+end
+
+function M.admin_audit_query(tab, params, cb)
+  return M.request_tab('admin/audit_query', tab, params, cb)
+end
+
+function M.admin_provision_list(tab, cb)
+  return M.request_tab('admin/provision_list', tab, {}, cb)
+end
+
+function M.admin_provision_approve(tab, params, cb)
+  return M.request_tab('admin/provision_approve', tab, params, cb)
+end
+
+function M.admin_provision_deny(tab, params, cb)
+  return M.request_tab('admin/provision_deny', tab, params, cb)
+end
+
+--- The command arrives later as an `admin/provision_claimed` notification.
+function M.admin_provision_claim(tab, params, cb)
+  return M.request_tab('admin/provision_claim', tab, params, cb)
+end
+
+--- `params` is `{ line = ... }` (flags then brief) or `{ brief = ... }`.
+function M.design_start(tab, params, cb)
+  return M.request_tab('design/start', tab, params, cb)
+end
+
+-- A reply is addressed by design id, so it carries no tab.
+function M.design_reply(params, cb)
+  return M.request('design/reply', params, cb)
+end
+
 --- Backward-compatible single-session action helper.
 function M.ui_action(name, args, cb)
   if next(args or {}) == nil then
@@ -365,7 +434,17 @@ function M.start(opts)
     nvim_version = ('%d.%d.%d'):format(version.major, version.minor, version.patch),
     width = vim.o.columns,
     height = vim.o.lines,
-    panels = opts.panels or { 'workers', 'servers', 'approvals', 'recordings', 'debug', 'settings' },
+    panels = opts.panels or {
+      'workers',
+      'servers',
+      'approvals',
+      'recordings',
+      'debug',
+      'settings',
+      'tokens',
+      'connections',
+      'audit',
+    },
     tab = opts.tab,
   }, function(err, result)
     if err then
@@ -408,6 +487,22 @@ M.methods = {
   ['sessions/list'] = M.sessions_list,
   ['sessions/preview'] = M.sessions_preview,
   ['sessions/resume'] = M.sessions_resume,
+  ['admin/workers_refresh'] = M.admin_workers_refresh,
+  ['admin/worker_control'] = M.admin_worker_control,
+  ['admin/approval_decide'] = M.admin_approval_decide,
+  ['admin/recording_open'] = M.admin_recording_open,
+  ['admin/tokens_list'] = M.admin_tokens_list,
+  ['admin/token_create'] = M.admin_token_create,
+  ['admin/token_action'] = M.admin_token_action,
+  ['admin/connections_list'] = M.admin_connections_list,
+  ['admin/connection_disconnect'] = M.admin_connection_disconnect,
+  ['admin/audit_query'] = M.admin_audit_query,
+  ['admin/provision_list'] = M.admin_provision_list,
+  ['admin/provision_approve'] = M.admin_provision_approve,
+  ['admin/provision_deny'] = M.admin_provision_deny,
+  ['admin/provision_claim'] = M.admin_provision_claim,
+  ['design/start'] = M.design_start,
+  ['design/reply'] = M.design_reply,
   ['ui/action'] = M.ui_action,
 }
 

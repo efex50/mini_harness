@@ -2,25 +2,59 @@ use anyhow::bail;
 use serde_json::{Value, json};
 
 pub const ADMIN_BRIDGE_SECRET_ENV: &str = "MINI_HARNESS_ADMIN_BRIDGE_SECRET";
+/// `main` selects the Main Agent schemas; an env var so the `admin-mcp` flags stay unchanged.
+pub const ADMIN_MCP_PROFILE_ENV: &str = "MINI_HARNESS_ADMIN_MCP_PROFILE";
 pub const ADMIN_MCP_SERVER_NAME: &str = "mini-harness-admin";
 pub const ADMIN_TOOL_NAMES: &[&str] = &["admin_tokens", "admin_connections", "fleet"];
+pub const ASK_HUMAN_TOOL_NAME: &str = "ask_human";
+pub const TELEGRAM_TOOL_NAME: &str = "telegram";
+/// Set when a Telegram bridge exists, so `admin-mcp` lists the `telegram` tool.
+pub const ADMIN_MCP_TELEGRAM_ENV: &str = "MINI_HARNESS_ADMIN_MCP_TELEGRAM";
 pub const AGENT_MAX_TOKEN_TTL_SECS: u64 = 30 * 86_400;
+
+/// Options controlling which tools and actions are exposed by `admin-mcp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdminMcpOptions {
+    /// When true, omits secret-creating/rotating actions (`create`, `rotate`) from `admin_tokens`.
+    pub telegram_safe: bool,
+    /// When true, exposes the `ask_human` tool backed by `TelegramHub::ask`.
+    pub with_ask_human: bool,
+}
 
 /// Returns the JSON schemas for the web-only Server Main Agent MCP tools.
 ///
 /// Intentionally excludes any server shell or server filesystem read/write tools.
 pub fn admin_tool_schemas() -> Vec<Value> {
-    vec![
+    admin_tool_schemas_with_opts(AdminMcpOptions::default())
+}
+
+/// Returns the JSON schemas for the Server Main Agent MCP tools according to `opts`.
+pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value> {
+    let token_actions: Value = if opts.telegram_safe {
+        json!(["list", "freeze", "unfreeze", "revoke"])
+    } else {
+        json!(["list", "create", "freeze", "unfreeze", "revoke"])
+    };
+    let token_desc = if opts.telegram_safe {
+        "Manage mini_harness authentication tokens: list tokens, freeze, unfreeze, or revoke an existing token. Token creation and rotation are disabled in Telegram sessions; direct operators to the Web UI."
+    } else {
+        "Manage mini_harness authentication tokens: list tokens, create a new managed token, freeze, unfreeze, or revoke an existing token. Note: when action='create', the plaintext secret is delivered directly to the operator web UI and is NOT returned to the model."
+    };
+    let mut schemas = vec![
         json!({
             "name": "admin_tokens",
-            "description": "Manage mini_harness authentication tokens: list tokens, create a new managed token, freeze, unfreeze, or revoke an existing token. Note: when action='create', the plaintext secret is delivered directly to the operator web UI and is NOT returned to the model.",
+            "description": token_desc,
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "create", "freeze", "unfreeze", "revoke"],
-                        "description": "Token action: 'list' (default), 'create', 'freeze', 'unfreeze', or 'revoke'."
+                        "enum": token_actions,
+                        "description": if opts.telegram_safe {
+                            "Token action: 'list' (default), 'freeze', 'unfreeze', or 'revoke'."
+                        } else {
+                            "Token action: 'list' (default), 'create', 'freeze', 'unfreeze', or 'revoke'."
+                        }
                     },
                     "id": {
                         "type": "string",
@@ -155,7 +189,132 @@ pub fn admin_tool_schemas() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ];
+    if opts.with_ask_human {
+        schemas.push(json!({
+            "name": ASK_HUMAN_TOOL_NAME,
+            "description": "Ask an authorized Telegram admin a question with explicit button options and wait for their selection.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["question", "options"],
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Question or prompt to display to the human admin."
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "description": "Clickable answer choices shown as inline buttons."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 3600,
+                        "description": "Optional timeout in seconds (default 120)."
+                    },
+                    "chat_id": {
+                        "type": "integer",
+                        "description": "Optional target allowlisted Admin Telegram chat_id; defaults to configured approval Admin chats."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }));
+    }
+    schemas
+}
+
+/// Schema of the `telegram` tool. It never exposes the bot token.
+pub fn telegram_tool_schema() -> Value {
+    json!({
+        "name": TELEGRAM_TOOL_NAME,
+        "description": "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message to a configured chat. `force_sync_commands` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. `set_commands`, `force_sync_commands` and `notify` need Admin approval.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["status", "get_commands", "set_commands", "force_sync_commands", "notify"] },
+                "commands": {
+                    "type": "array",
+                    "maxItems": 30,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" },
+                            "description": { "type": "string" }
+                        },
+                        "required": ["command", "description"],
+                        "additionalProperties": false
+                    },
+                    "description": "New menu for 'set_commands' (empty removes it); optional for 'force_sync_commands' (omit to re-sync the built-in defaults)."
+                },
+                "chat_id": { "type": "integer", "description": "Configured chat for 'notify'; defaults to the approval Admin chats." },
+                "text": { "type": "string", "description": "Message for 'notify'." }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+/// `true` for the `telegram` actions that change nothing. Anything else needs Admin approval.
+pub(crate) fn is_telegram_read_action(arguments: &Value) -> bool {
+    matches!(
+        normalized_action(arguments).as_deref(),
+        Some("status" | "get_commands" | "list")
+    )
+}
+
+/// Executes the `telegram` tool; approval has already been handled by the caller.
+pub(crate) async fn exec_telegram_tool(
+    core: &crate::fleet::server::AdminCore,
+    arguments: &Value,
+) -> anyhow::Result<String> {
+    let hub = core
+        .telegram_hub()
+        .ok_or_else(|| anyhow::anyhow!("Telegram bridge is not active on this server"))?;
+    let action =
+        normalized_action(arguments).ok_or_else(|| anyhow::anyhow!("'action' must be a string"))?;
+    Ok(match action.as_str() {
+        "status" | "list" => hub.status_view().to_string(),
+        "get_commands" => json!({ "commands": hub.get_commands().await? }).to_string(),
+        "set_commands" => {
+            let commands: Vec<crate::telegram::types::BotCommand> = serde_json::from_value(
+                arguments
+                    .get("commands")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("`commands` is required"))?,
+            )?;
+            hub.set_commands(&commands).await?;
+            json!({ "updated": commands.len() }).to_string()
+        }
+        "force_sync_commands" => {
+            let commands: Option<Vec<crate::telegram::types::BotCommand>> =
+                match arguments.get("commands") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(serde_json::from_value(value.clone())?),
+                };
+            hub.force_sync_commands(commands)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?
+                .to_string()
+        }
+        "notify" => {
+            let text = arguments
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("`text` is required"))?;
+            let chat_id = arguments.get("chat_id").and_then(Value::as_i64);
+            let sent_to = hub
+                .notify_text(chat_id, text, false)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            json!({ "sent_to": sent_to }).to_string()
+        }
+        other => bail!("unknown telegram action `{other}`"),
+    })
 }
 
 fn canonical_admin_tool(name: &str) -> Option<&'static str> {
@@ -163,6 +322,15 @@ fn canonical_admin_tool(name: &str) -> Option<&'static str> {
         "admin_tokens" => Some("admin_tokens"),
         "admin_connections" => Some("admin_connections"),
         "fleet" => Some("fleet"),
+        "ask_human" => Some(ASK_HUMAN_TOOL_NAME),
+        "provision" => Some("provision"),
+        "project" => Some("project"),
+        "handoff" => Some("handoff"),
+        "main_memory" => Some("main_memory"),
+        "telegram" => Some(TELEGRAM_TOOL_NAME),
+        "schedule" => Some("schedule"),
+        "diagnostics" => Some("diagnostics"),
+        "skill_read" => Some("skill_read"),
         _ => None,
     }
 }
@@ -305,6 +473,7 @@ pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool {
     };
     match name {
         "admin_tokens" | "admin_connections" => action == "list",
+        "telegram" => is_telegram_read_action(arguments),
         "fleet" => match action.as_str() {
             "list" => true,
             "tool" => matches!(
@@ -324,6 +493,14 @@ pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool {
 ///
 /// Fails fast if `MINI_HARNESS_ADMIN_BRIDGE_SECRET` is missing or empty.
 pub async fn run_admin_mcp_stdio(connect_addr: &str) -> anyhow::Result<()> {
+    run_admin_mcp_stdio_with_opts(connect_addr, AdminMcpOptions::default()).await
+}
+
+/// Runs the authenticated admin MCP stdio proxy with explicit policy options.
+pub async fn run_admin_mcp_stdio_with_opts(
+    connect_addr: &str,
+    opts: AdminMcpOptions,
+) -> anyhow::Result<()> {
     let secret = std::env::var(ADMIN_BRIDGE_SECRET_ENV)
         .ok()
         .map(|v| v.trim().to_string())
@@ -343,12 +520,17 @@ pub async fn run_admin_mcp_stdio(connect_addr: &str) -> anyhow::Result<()> {
     })
     .to_string();
 
-    crate::mcp::run_mcp_proxy_stdio_with_schemas(
-        connect_addr,
-        admin_tool_schemas(),
-        Some(auth_line),
-    )
-    .await
+    let schemas = if std::env::var(ADMIN_MCP_PROFILE_ENV).is_ok_and(|v| v == "main") {
+        crate::main_agent::tools::main_tool_schemas()
+    } else {
+        let mut schemas = admin_tool_schemas_with_opts(opts);
+        if std::env::var(ADMIN_MCP_TELEGRAM_ENV).is_ok_and(|v| v == "1") {
+            schemas.push(telegram_tool_schema());
+        }
+        schemas
+    };
+
+    crate::mcp::run_mcp_proxy_stdio_with_schemas(connect_addr, schemas, Some(auth_line)).await
 }
 
 #[cfg(test)]

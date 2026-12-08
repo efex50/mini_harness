@@ -9,7 +9,7 @@
 
 Typical startup is `server serve` (or `mini_harness serve`). `serve_cli` resolves CLI flags/env, `settings.json`, `serve.toml` and profile defaults, binds the fleet listener and optionally starts the admin listener in the same Tokio runtime.
 
-The crate is an orchestrator, not a worker: apart from the web admin agent's own ACP child, it does not run agent tools and only relays/authorises operations performed by workers.
+The crate is an orchestrator, not a worker: apart from its two agents (the web admin assistant in `admin/agent.rs` and the Server Main Agent in `main_agent/`), it does not run agent tools and only relays/authorises operations performed by workers.
 
 ## 2. Dependencies & boundaries
 
@@ -40,7 +40,7 @@ Every file under `crates/server/src/`:
 
 | Module / file | Responsibility |
 |---|---|
-| `lib.rs` | Public module tree; re-exports harness-agent/harness-core modules; declares test-only `listener_tests`. |
+| `lib.rs` | Public module tree (`admin`, `fleet`, `main_agent`, `projects`, `provision`, `remote`, `serve_cli`, `telegram`, …); re-exports harness-agent/harness-core modules; declares test-only `listener_tests`. |
 | `main.rs` | Clap CLI: `serve` (delegates to `serve_cli::run`) and `tls-keygen` (calls `tls::generate_self_signed_cert`). |
 | `profile.rs` | `SecurityProfile` (`dev`, `lan`, `internet`), profile defaults, loopback detection and `check_bind` (loopback/TLS/admin-insecure rules). |
 | `tls.rs` | Re-exports `harness_core::tls`; `accept_client` applies PROXY protocol before optional TLS; self-signed certificate generation. |
@@ -52,7 +52,17 @@ Every file under `crates/server/src/`:
 | `remote_slot.rs` | Per-connection ACP state while no slot is held: stable client session ids, backend mapping, replay transcript, in-flight/agent-request tracking, idle generation. |
 | `remote/idle_release_tests.rs` | End-to-end idle-release tests with a real server, a scripted ACP agent and a raw client. |
 | `fleet/mod.rs` | Re-exports `harness_agent::fleet::*`; declares server-side fleet stores and exports `AdminCore`. |
-| `fleet/server.rs` | `FleetState`, `WorkerHandle`, `AdminCore`; worker and controller handshakes; prompts, exec, PTY shells, approvals, task cancellation, tunnels, inventories and admin facade. |
+| `fleet/server.rs` | `FleetState` (process hub), `WorkerHandle`, `AdminCore` and shared approval/task/exec/shell types; declares the submodules below and re-exports `handle_worker` / `handle_ctl`. |
+| `fleet/server/connection.rs` | `handle_worker`: worker handshake, auth modes, registration, heartbeat and cleanup. |
+| `fleet/server/ctl.rs` | `handle_ctl`: controller RPC channel. |
+| `fleet/server/ctl_ops.rs` | Controller method implementations and per-method token-scope checks. |
+| `fleet/server/tasks.rs` | Prompt task lifecycle and worker cancellation. |
+| `fleet/server/exec.rs` | Exec streaming and results. |
+| `fleet/server/shell.rs` | Remote PTY shell sessions. |
+| `fleet/server/approvals.rs` | Remote permission approvals. |
+| `fleet/server/admin.rs`, `admin_remote.rs` | `AdminCore` methods: inventory views, worker lifecycle and remote-worker operations. |
+| `fleet/server/transport.rs` | Killable stream wrappers and abort handles for worker connections. |
+| `fleet/server/tests.rs` | Fleet server tests (39 test functions). |
 | `fleet/registry.rs` | Live connection registry (`ConnEntry`, `ConnView`, kinds, events, kill/watch handles) and health-history ring. |
 | `fleet/tokens.rs` | `TokenStore`: managed `mht_*` tokens, CLI tokens, roles `worker/client/ctl/admin`, scopes, status, TTLs, activation/enrollment/reactivation, constant-time authentication, persistence. |
 | `fleet/audit.rs` | Append-only JSONL audit log, file rotation, in-memory tail ring, query filters, denial coalescing. |
@@ -64,18 +74,26 @@ Every file under `crates/server/src/`:
 | `fleet/leases.rs` | Ed25519 task-lease signing key and `worker/lease_grant` / `worker/lease_revoke` RPCs. |
 | `fleet/runbooks.rs` | Parameterized saved shell commands (`runbooks.json`), placeholder validation and shell quoting. |
 | `fleet/task_history.rs` | Persistent task history (`tasks.jsonl`), per-task output files, querying, restart-abort finalisation. |
+| `fleet/events.rs` | Internal broadcast `FleetEvent`s (alerts, approvals, enrollments) for decoupled subscribers such as the Telegram bridge. |
 | `fleet/usage.rs` | Hourly usage buckets per worker/token (RPCs, exec seconds, bytes, prompt/cache tokens). |
-| `fleet/httpc.rs` | Minimal HTTP/1.1 client over rustls with caller-pinned addresses, no redirects, timeout and response cap; used by webhooks and OIDC. |
+| `fleet/httpc.rs` | Re-export of `harness_core::httpc`: minimal HTTP/1.1 client over rustls with caller-pinned addresses, no redirects, timeout and response cap; used by webhooks and OIDC. |
 | `fleet/store_util.rs` | Shared JSON persistence helpers: sibling paths, atomic owner-only (0600) replaces, logged saves. |
 | `admin/mod.rs` | Admin module tree; re-exports `AdminServerConfig`, `run_admin_server`, `serve_admin_with_listener`, `ShellRecording`. |
-| `admin/api.rs` | Admin HTTP/HTTPS server, embedded UI, routing, auth/RBAC/step-up gates, all JSON endpoints, SSE streams, shell/tunnel/VNC/RDP WebSockets. |
+| `admin/api.rs` | Admin HTTP/HTTPS server entry: accept loop, bounds, request dispatch, embedded UI and auth/RBAC/step-up gates; endpoints live in `admin/api/`. |
+| `admin/api/routes_access.rs`, `routes_admin.rs`, `routes_jobs.rs`, `routes_workers.rs`, `routes_worker_ops.rs` | Route tables split by area (access/admin, jobs/tasks, workers, worker operations). |
+| `admin/api/handlers.rs`, `helpers.rs` | Shared handler logic and request/response helpers. |
+| `admin/api/audit.rs` | Audit action naming for routed admin requests. |
+| `admin/api/sse.rs` | SSE streams. |
+| `admin/api/shell_ws.rs` | Interactive shell PTY WebSocket. |
+| `admin/api/tunnel_ws.rs` | Tunnel/VNC/RDP WebSocket relay. |
+| `admin/api/tests.rs`, `audit_helper_tests.rs` | Admin API unit tests. |
 | `admin/auth.rs` | Admin credentials/sessions: token hash, cookie sessions, CSRF/Origin/Host checks, login and step-up re-auth, rate limits, SSO session creation, principal validity. |
 | `admin/http.rs` | Bounded HTTP/1.1 request parser and response writer (security headers, JSON/HTML helpers, SSE framing). |
 | `admin/rbac.rs` | Central `(method, path) -> AdminLevel` table, group-scope routing rules, anti-escalation retag rule. |
 | `admin/groups.rs` | Persisted `GroupBinding` store (subject, role, required admin tags); bindings scope principals to workers. |
 | `admin/oidc.rs` | OIDC Authorization Code + PKCE, discovery, token exchange, claim validation, group-to-role mapping, flow store and device-owner store. |
 | `admin/rmm_api.rs` | HTTP handlers for inventory, usage, jobs, groups, webhooks, device owners and OIDC login/callback; R10 scope gate. |
-| `admin/agent.rs` | Web-only Server Main Agent: ACP child, admin MCP bridge, event ring/broadcast, approvals, token mutation guards and prompt lifecycle. |
+| `admin/agent.rs` | Web admin assistant (`AdminAgent`): ACP child, admin MCP bridge, event ring/broadcast, approvals, token mutation guards and prompt lifecycle; the base the Main Agent composes. |
 | `admin/workers.rs` | Per-worker admin console hub: prompt/exec start, bounded event ring and SSE fan-out, cancellation. |
 | `admin/bulk.rs` | Bulk exec across a selector with bounded parallelism, per-worker rows/groups, bounded stream history and SSE. |
 | `admin/shell.rs` | Single-use shell WebSocket tickets (open/reattach/shadow), dimension clamps and WS upgrade helpers. |
@@ -83,6 +101,23 @@ Every file under `crates/server/src/`:
 | `admin/rdp.rs` | Optional RDP through a loopback `guacd`; Guacamole instruction framing, handshake, one-shot splice listener. |
 | `admin/recording.rs` | Shell recording store: `.cast` files, index, retention/size caps and async writer task. Format types, `CastWriter` and `Utf8ChunkDecoder` come from `harness_core::cast` (the decoder is re-exported). |
 | `admin/tools.rs` | JSON schemas for `admin_tokens`, `admin_connections`, `fleet`; read-only classification; stdio MCP bridge entry point. |
+| `admin/main_api.rs` | HTTP handlers for provisioning, projects and Main Agent routes (e.g. `handoffs`). |
+| `admin/ratelimit.rs` | Per-token millitoken-bucket rate limiter for authenticated admin API requests. |
+| `admin/totp.rs` | Step-up TOTP 2FA (RFC 6238) with replay protection and single-use recovery codes. |
+| `projects.rs` | `ProjectRegistry`: which worker directory a Middle Manager owns, plus the human-authored permission and escape policy (`projects.json`). |
+| `provision.rs` | `ProvisionBroker`: deterministic, secret-blind provisioning; agents request, humans approve, activation secret is minted at claim time (`provision.json`). |
+| `main_agent/mod.rs` | `MainAgentHub`, `MainApprovalMode`, Main Agent events and turn lifecycle. |
+| `main_agent/workflow.rs` | Executor for `workflow_core` handoffs and design-loop state; completion reports. |
+| `main_agent/tools.rs` | Main Agent MCP tools; origins, permissions and escape policies come from the server, never model arguments. |
+| `main_agent/schedule.rs` | One-shot and recurring Main Agent prompts. |
+| `main_agent/skills.rs` | Operator-managed `main:` and `project:` skills. |
+| `main_agent/store.rs` | Owner-only, symlink-refusing storage under `<data>/main_agent/`. |
+| `telegram/mod.rs` | Telegram bot runtime and module tree. |
+| `telegram/dispatch.rs` | Command parsing and handling (`status`, `workers`, `tasks`, `task`, `approvals`, `token(s)`, `cancel`, `mode`, `run`, `exec`, `ask`). |
+| `telegram/media.rs` | Inbound media: bounded download, private storage, conversion to prompt text or ACP content blocks. |
+| `telegram/auth.rs` | Principal resolution; runs before any dispatch. |
+| `telegram/client.rs`, `poller.rs`, `ratelimit.rs`, `render.rs`, `session.rs`, `state.rs`, `types.rs`, `notify.rs`, `interact.rs`, `config.rs` | Bot API client, polling, rate limits, HTML rendering, sessions, persisted state, types, notifications, interactive replies and configuration. |
+| `telegram/tests.rs` | Telegram tests. |
 
 ## 4. Runtime architecture
 
@@ -149,6 +184,8 @@ Prompt tasks acquire a global ACP slot (with a queue timeout), create a task ent
 - public routes: `GET /` (embedded UI), `GET /api/session`, `GET /auth/oidc/login`, `GET /auth/oidc/callback`, `POST /api/login`;
 - every other `/api/*` route authenticates via bearer token or `mh_admin` cookie, then applies the central RBAC level and the group-scope gate before dispatch.
 
+Route dispatch is split across `admin/api/routes_*.rs`, with shared logic in `handlers.rs`/`helpers.rs`, SSE in `sse.rs` and WebSockets in `shell_ws.rs`/`tunnel_ws.rs`. Provisioning, project and Main Agent routes are handled by `admin/main_api.rs`.
+
 Major route groups:
 
 - overview/statistics/connections and disconnect;
@@ -159,6 +196,7 @@ Major route groups:
 - recordings: list/download;
 - settings: GET/PATCH with step-up for security-lowering changes;
 - admin agent: config, prompt/cancel/reset/approve, stream;
+- provisioning, projects and Main Agent routes from `main_api` (e.g. `handoffs`, `main prompt`);
 - RMM routes from `rmm_api`: inventory (JSON/CSV), usage, jobs, groups, webhooks, device owners, OIDC SSO.
 
 Streaming endpoints:
@@ -239,6 +277,26 @@ Browser ──/api/* (cookie+CSRF or bearer)──▶ AdminAuth
 - **OIDC**: configuration is `oidc.json` next to the token store. Issuer must be HTTPS; redirect URI must be HTTPS or loopback. Flow state, PKCE verifier and nonce are generated per login and bound to a browser cookie. The id_token is accepted directly from the token endpoint over validated TLS (OIDC Core §3.1.3.7), with `iss`, `aud`/`azp`, `exp` (60 s skew) and `nonce` checked. The configured group claim is mapped through `group_role_map`; a user with no mapped group is refused. SSO sessions last up to 8 hours and create subjects `user:<name>`, `group:<idp group>`, `token:<id>` for group bindings. Device owners are manual or observed from worker inventory; observed ownership never grants access.
 - **RBAC**: three levels, `viewer < operator < admin`. `admin/rbac.rs` is an explicit allowlist; unknown routes and methods default to `admin`. Group bindings require all `scope_tags` to match server-side admin tags (worker-reported tags never grant scope); an empty scope grants nothing. Scoped principals are capped to the binding role, and retagging a worker requires admin on both the old and the new tag set. A principal with no binding keeps fleet-wide token-level access.
 
+### 4.8 Server Main Agent (`main_agent/`)
+
+`MainAgentHub` (`main_agent/mod.rs`) runs one persistent Main Agent built from `AdminAgent` with `AdminToolPolicy::main()`. It reads only its own redacted `events_tx` stream and never subscribes to the web assistant's `admin_events_tx`.
+
+- **`MainApprovalMode`**: `ask` (default), `auto-safe`, `auto-all`; set from Telegram `/mode main <mode>`.
+- **Handoffs** (`workflow.rs`): the executor for the Sans-IO `workflow_core::WorkflowRegistry`. Handoffs persist under `handoffs/`, design-loop state under `designs/<id>/`, and a project may have only one active handoff.
+- **Completion trigger** (event-driven, no polling): when a handoff reaches `done` or `failed`, the hub publishes `handoff_done` and `report_completion` starts a Main Agent turn that reports the result once the agent is idle. Adopted designs are reported through `PromptMain` instead.
+- **Tools** (`tools.rs`): MCP tools whose origins, permissions, escape policies and design targets are never taken from model arguments.
+- **Schedules** (`schedule.rs`): one-shot and recurring Main Agent prompts in `schedules.json`.
+- **Skills** (`skills.rs`): `main:` skills (`<data>/main_agent/skills/`, Main Agent only, never sent to a worker) and `project:` skills (`<data>/projects/<id>/skills/`, pushed only with that project's tasks).
+- **Store** (`store.rs`): owner-only, symlink-refusing storage for history, memory, the handoff ledger and design artifacts.
+
+### 4.9 Projects, provisioning and Telegram
+
+- **Projects** (`projects.rs`): `ProjectRegistry` in `projects.json`. Humans alone write `permission` and `escape` (admin API with fresh step-up, and Telegram `/mode` for `permission`); no model-facing path can change them.
+- **Provisioning** (`provision.rs`): `ProvisionBroker` in `provision.json`. An agent may only request; a human approves; the activation secret is minted at claim time and returned only to the claiming HTTP caller. No record, event or audit line holds a secret.
+- **Telegram** (`telegram/`): commands are parsed and handled in `dispatch.rs`, and only after `auth::resolve_principal` succeeds. `/mode` changes approval modes: `/mode main <ask|auto-safe|auto-all>` and `/mode <project_id> <ask|auto-read|plan|auto-all> [ttl]` (TTL capped at 30 days).
+- **Inbound media** (`media.rs`): bounded download into a private `telegram_media/` directory (swept), sniffed, then converted to `<data>` text blocks or ACP content blocks. Media the Main Agent cannot read goes to the optional `[media_reader] vision` backend from `serve.toml`.
+- **Toolset**: `ToolGroup::Telegram` (`harness-core`) is opt-in only, requested by an explicit `@telegram` spec and never part of a preset.
+
 ## 5. Security, profiles, step-up auth, PROXY protocol, audit/persistence
 
 ### Security posture
@@ -305,12 +363,16 @@ State is persisted next to `tokens.json` when a token store is configured; witho
 | `oidc.json` | SSO configuration |
 | `lease-key.pk8` | Ed25519 lease-signing key |
 | `recordings/` | `index.jsonl`, shell `.cast` files, VNC `.vncrec` files |
+| `projects.json` | project registry (permission/escape policy) |
+| `provision.json` | provisioning requests and state |
+| `main_agent/` | Main Agent history, memory, `handoffs/`, `designs/<id>/`, `schedules.json`, `skills/` |
+| `telegram_media/` | short-lived private Telegram downloads (swept) |
 
 Writes use atomic owner-only replacement where the module owns the file. Task history finalises records left `running` by a server crash as `aborted (server restart)`.
 
 ## 6. Testing
 
-The crate contains **225 test functions** (as counted by `#[test]` / `#[tokio::test]` attributes) in 35 of its 43 source files, mostly inline `#[cfg(test)]` modules:
+The crate contains **272 test functions** (as counted by `#[test]` / `#[tokio::test]` attributes) in 48 of its 94 `.rs` files, mostly inline `#[cfg(test)]` modules:
 
 - `listener_tests.rs` spawns the real fleet and admin listeners and checks PROXY v1/v2 client addresses, fail-closed parsing/spoofing, settings PATCH step-up/remember/audit, and token presets/TTL/expiry/renew.
 - `remote/idle_release_tests.rs` runs a real server, a scripted ACP agent and a raw client to verify lazy release, restore via `session/load`, history replay when load is unsupported, and that zero idle release keeps the slot.

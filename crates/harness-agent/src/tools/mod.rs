@@ -1,10 +1,44 @@
+pub mod design;
 pub mod fleet;
 pub mod roles;
+pub mod scope;
 pub mod subagent;
 pub mod subagent_broker;
 pub mod subagent_pool;
 
 pub use harness_core::tools::*;
+
+/// Env var on an MCP server entry naming the opt-in tools of that session. The `--tools` flag
+/// cannot carry them: it only accepts [`HARNESS_TOOL_NAMES`].
+pub const MCP_EXTRA_TOOLS_ENV: &str = "MINI_HARNESS_MCP_EXTRA_TOOLS";
+
+/// Tools served only to sessions that ask for them; never part of [`tool_schemas`].
+pub const EXTRA_TOOL_NAMES: &[&str] = &[
+    SCOPE_REQUEST_TOOL,
+    DESIGN_REVIEW_TOOL,
+    DESIGN_EDIT_TOOL,
+    SKILL_READ_TOOL,
+];
+
+/// Known names of a comma-separated [`MCP_EXTRA_TOOLS_ENV`] value, in [`EXTRA_TOOL_NAMES`] order.
+pub fn parse_extra_tools(raw: &str) -> Vec<&'static str> {
+    EXTRA_TOOL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| raw.split(',').any(|r| r.trim() == *name))
+        .collect()
+}
+
+pub fn extra_tool_schema(name: &str) -> Option<serde_json::Value> {
+    match name {
+        SCOPE_REQUEST_TOOL => Some(scope::schema()),
+        DESIGN_REVIEW_TOOL => Some(design::review_schema()),
+        DESIGN_EDIT_TOOL => Some(design::edit_schema()),
+        SKILL_READ_TOOL => Some(crate::skills::schema()),
+        _ => None,
+    }
+}
+pub use crate::skills::SKILL_READ_TOOL;
 pub use subagent::{AdvisorRuntime, RemoteSubagentTarget};
 
 pub fn tool_schemas() -> Vec<serde_json::Value> {
@@ -18,11 +52,29 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Subagent action: 'run' (default), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', 'cancel', or 'primer' (project primer; prompt is 'status', 'show' or 'refresh')."
+                        "description": "Subagent action: 'run' (default), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', 'cancel', 'grant' or 'deny' (answer a pending scope escalation of your background subagent), or 'primer' (project primer; prompt is 'status', 'show' or 'refresh')."
                     },
                     "job_id": {
                         "type": "string",
                         "description": "Background subagent job ID for 'status', 'wait', or 'cancel' actions."
+                    },
+                    "request_id": {
+                        "type": "string",
+                        "description": "Pending escalation ID for 'grant' or 'deny' actions (shown by 'status' and 'wait')."
+                    },
+                    "scope_grants": {
+                        "type": "array",
+                        "description": "Paths outside the subagent's cwd to delegate at spawn. Each must be within your own scope.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "access": { "type": "string", "enum": ["read", "write"] },
+                                "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 3600 }
+                            },
+                            "required": ["path", "access"],
+                            "additionalProperties": false
+                        }
                     },
                     "role": {
                         "type": "string",

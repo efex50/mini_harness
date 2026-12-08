@@ -104,12 +104,14 @@ local function notify(msg, level)
 end
 
 local layouts = {}
+local closing_pair = {}
 local tab_ids = {}
 local tab_pages = {}
 local active_pickers = {}
 -- Last full bridge catalog per bridge tab id (prompt.lua keeps names only).
 local catalogs = {}
 local last_catalog
+local last_workers
 local workspace_root
 
 local function key(value)
@@ -185,6 +187,8 @@ local function dashboard_snapshot(tab)
   snap.workers_count = st.workers_count
   if type(info) == 'table' and type(info.workers) == 'table' then
     snap.workers_list = vim.deepcopy(info.workers)
+  elseif type(last_workers) == 'table' then
+    snap.workers_list = vim.deepcopy(last_workers)
   end
   return snap
 end
@@ -640,6 +644,7 @@ function on_status_update(params)
 
   local workers = status.workers
   if type(workers) == 'table' then
+    last_workers = vim.deepcopy(workers)
     store.dispatch({ type = 'workers_count', count = #workers })
   elseif type(workers) == 'number' then
     store.dispatch({ type = 'workers_count', count = workers })
@@ -836,6 +841,249 @@ local function quit_ui(params)
   end)
 end
 
+local token_secret_win
+
+local function close_token_secret()
+  if token_secret_win and vim.api.nvim_win_is_valid(token_secret_win) then
+    pcall(vim.api.nvim_win_close, token_secret_win, true)
+  end
+  token_secret_win = nil
+end
+
+-- Ephemeral one-time float for newly created/renewed token secrets.
+-- Plaintext secrets are NEVER logged or persisted to swap/undo/shada.
+local function show_created_token(params)
+  params = params or {}
+  local secret = params.secret
+  if type(secret) ~= 'string' or secret == '' then
+    return
+  end
+  close_token_secret()
+  local lines = {
+    'New admin/fleet token created (shown ONCE, never logged):',
+    '',
+    '  ID:     ' .. tostring(params.id or ''),
+    '  Name:   ' .. tostring(params.name or ''),
+    '  Role:   ' .. tostring(params.role or ''),
+    '  Secret: ' .. secret,
+    '',
+    '  Copy now — press q or <Esc> to wipe this buffer.',
+  }
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].undolevels = -1
+  vim.bo[buf].modeline = false
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly = true
+  local width = math.max(50, math.min(vim.o.columns - 4, math.max(64, #secret + 14)))
+  local height = math.min(#lines, math.max(6, vim.o.lines - 6))
+  token_secret_win = vim.api.nvim_open_win(buf, true, {
+    relative = 'editor',
+    style = 'minimal',
+    border = 'rounded',
+    title = ' Token Secret (One-Time) ',
+    title_pos = 'center',
+    width = width,
+    height = height,
+    row = math.max(1, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.max(1, math.floor((vim.o.columns - width) / 2) - 1),
+    zindex = 70,
+  })
+  for _, lhs in ipairs({ 'q', '<Esc>' }) do
+    vim.keymap.set('n', lhs, close_token_secret, { buffer = buf, silent = true, nowait = true })
+  end
+end
+
+-- One-time float for a claimed provision command, which embeds a secret.
+-- It is NEVER logged, sent to the chat view or persisted to swap/undo/shada.
+-- An open claim is not replaced by a later one: neither can be fetched again.
+local function show_provision_claim(params)
+  params = params or {}
+  local secret = params.command
+  if type(secret) ~= 'string' or secret == '' then
+    return
+  end
+  local lines = {
+    'Provision command claimed (shown ONCE, never logged):',
+    '',
+    '  ID:      ' .. tostring(params.id or ''),
+    '  Expires: ' .. tostring(params.expires_at or ''),
+    '',
+  }
+  vim.list_extend(lines, vim.split(secret, '\n', { plain = true }))
+  vim.list_extend(lines, { '', '  y copies the command · q or <Esc> wipes this buffer.' })
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].undolevels = -1
+  vim.bo[buf].modeline = false
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly = true
+  local width = math.max(50, math.min(vim.o.columns - 4, 100))
+  local rows = 0
+  for _, line in ipairs(lines) do
+    rows = rows + math.max(1, math.ceil(vim.fn.strdisplaywidth(line) / width))
+  end
+  local height = math.min(rows, math.max(6, vim.o.lines - 6))
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = 'editor',
+    style = 'minimal',
+    border = 'rounded',
+    title = ' Provision Command (One-Time) ',
+    title_pos = 'center',
+    width = width,
+    height = height,
+    row = math.max(1, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.max(1, math.floor((vim.o.columns - width) / 2) - 1),
+    zindex = 70,
+  })
+  vim.wo[win].wrap = true
+  local opts = { buffer = buf, silent = true, nowait = true }
+  vim.keymap.set('n', 'y', function()
+    if pcall(vim.fn.setreg, '+', secret) then
+      notify('provision command copied to the + register')
+    else
+      notify('cannot write the + register', vim.log.levels.ERROR)
+    end
+  end, opts)
+  for _, lhs in ipairs({ 'q', '<Esc>' }) do
+    vim.keymap.set('n', lhs, function()
+      pcall(vim.api.nvim_win_close, win, true)
+    end, opts)
+  end
+end
+
+-- Design loop ----------------------------------------------------------------
+
+-- `asks` holds the open question of each running design, keyed by design id.
+local design_ui = { asks = {} }
+
+function design_ui.close(id)
+  local entry = design_ui.asks[id]
+  if entry and entry.picker then
+    pcall(picker.close, entry.picker, { cancelled = true })
+    entry.picker = nil
+  end
+end
+
+function design_ui.reply(ask, payload)
+  payload.id = ask.id
+  if not payload.cancel then
+    payload.ask_id = ask.ask_id
+  end
+  rpc.design_reply(payload, function(err)
+    if err then
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+      return
+    end
+    local entry = design_ui.asks[ask.id]
+    if entry and entry.ask.ask_id == ask.ask_id then
+      design_ui.asks[ask.id] = nil
+    end
+  end)
+end
+
+-- Dismissing the picker leaves the question open; `:MhDesign` shows it again.
+function design_ui.open(id)
+  local entry = design_ui.asks[id]
+  if not entry then
+    return
+  end
+  design_ui.close(id)
+  local ask = entry.ask
+  local question = tostring(ask.question or '')
+  local items = {}
+  for index, option in ipairs(ask.options or {}) do
+    -- The bridge counts options from zero.
+    items[#items + 1] = { label = tostring(option), choice = index - 1, preview = question }
+  end
+  items[#items + 1] = { label = 'Type an answer…', free_text = true, preview = question }
+  items[#items + 1] = { label = 'Cancel this design', cancel = true, preview = question }
+  entry.picker = picker.open({
+    title = 'design ' .. tostring(id),
+    items = items,
+    on_select = function(item)
+      entry.picker = nil
+      if item.cancel then
+        design_ui.reply(ask, { cancel = true })
+      elseif item.free_text then
+        vim.schedule(function()
+          vim.ui.input({ prompt = question .. ' ' }, function(text)
+            if text and vim.trim(text) ~= '' then
+              design_ui.reply(ask, { text = text })
+            end
+          end)
+        end)
+      else
+        design_ui.reply(ask, { choice = item.choice })
+      end
+    end,
+    on_cancel = function()
+      entry.picker = nil
+      notify('design question left open; run :MhDesign to answer it')
+    end,
+  })
+end
+
+function design_ui.on_ask(params)
+  params = params or {}
+  if params.id == nil or params.ask_id == nil then
+    return
+  end
+  -- The bridge resends open questions whenever it rebuilds the view.
+  local entry = design_ui.asks[params.id]
+  if entry and entry.ask.ask_id == params.ask_id and entry.picker and not entry.picker.closed then
+    return
+  end
+  design_ui.close(params.id)
+  design_ui.asks[params.id] = { ask = params }
+  design_ui.open(params.id)
+end
+
+function design_ui.on_done(params)
+  local id = (params or {}).id
+  if id ~= nil then
+    design_ui.close(id)
+    design_ui.asks[id] = nil
+  end
+end
+
+function design_ui.start(line)
+  rpc.design_start(tab_id(current_tab()), { line = line }, function(err)
+    if err then
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+    end
+  end)
+end
+
+-- `:MhDesign [--flags] <brief>`; bare, it reopens this tab's question or asks for a brief.
+function design_ui.command(args)
+  local line = vim.trim(args or '')
+  if line ~= '' then
+    design_ui.start(line)
+    return
+  end
+  local tab = tab_id(current_tab())
+  for id, entry in pairs(design_ui.asks) do
+    if entry.ask.tab == tab then
+      design_ui.open(id)
+      return
+    end
+  end
+  vim.ui.input({ prompt = 'Design brief: ' }, function(text)
+    if text and vim.trim(text) ~= '' then
+      design_ui.start(vim.trim(text))
+    end
+  end)
+end
+
 local handlers = {
   ['view/patch'] = on_view_patch,
   ['view/snapshot'] = on_view_snapshot,
@@ -898,6 +1146,10 @@ local handlers = {
     shell.on_exit(params, shell.state(resolve_tab(params.tab)))
   end,
   ['notify'] = on_notify,
+  ['admin/token_created'] = show_created_token,
+  ['admin/provision_claimed'] = show_provision_claim,
+  ['design/ask'] = design_ui.on_ask,
+  ['design/done'] = design_ui.on_done,
   -- Legacy notifications keep working while the bridge is migrated.
   ['view/toast'] = on_notify,
   ['view/open_diff'] = on_approval_requested,
@@ -966,6 +1218,246 @@ sidebar.set_panel('debug', {
   end,
 })
 
+local function confirm_action(prompt_text, fn)
+  local hook = _G.mini_harness and _G.mini_harness.confirm
+  if type(hook) == 'function' then
+    if hook(prompt_text) then
+      fn()
+    end
+    return
+  end
+  local ok_c, choice = pcall(vim.fn.confirm, prompt_text, '&No\n&Yes', 1)
+  if ok_c and choice == 2 then
+    fn()
+  end
+end
+
+local function panel_line_at_cursor(buf)
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 then
+    return nil
+  end
+  local row = vim.api.nvim_win_get_cursor(win)[1]
+  local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ''
+  if line == '' or line:sub(1, 1) == '#' then
+    return nil
+  end
+  return line
+end
+
+local function first_token(line)
+  if not line then
+    return nil
+  end
+  return line:match('^%s*(%S+)')
+end
+
+local function run_worker_control(worker_id, action)
+  if not worker_id or worker_id == '' then
+    return
+  end
+  local send = function()
+    rpc.admin_worker_control(tab_id(current_tab()), { worker_id = worker_id, action = action })
+  end
+  if action == 'reject' or action == 'restart' or action == 'shutdown' or action == 'update' then
+    confirm_action(('Confirm %s on worker %s?'):format(action, worker_id), send)
+  else
+    send()
+  end
+end
+
+local function refresh_panel_if_running(panel, tab)
+  if rpc.is_running() then
+    rpc.panel_action(tab_id(tab), { panel = panel })
+  end
+end
+
+sidebar.set_panel('workers', {
+  on_open = function(tab)
+    refresh_panel_if_running('workers', tab)
+  end,
+  on_create = function(buf, tab)
+    local opts = { buffer = buf, silent = true, nowait = true }
+    local function selected_worker()
+      return first_token(panel_line_at_cursor(buf))
+    end
+    vim.keymap.set('n', 'r', logger.wrap('workers refresh', function()
+      rpc.panel_action(tab_id(tab), { panel = 'workers' })
+    end), opts)
+    for lhs, action in pairs({
+      a = 'approve',
+      x = 'reject',
+      R = 'restart',
+      S = 'shutdown',
+      U = 'update',
+    }) do
+      vim.keymap.set('n', lhs, logger.wrap('workers ' .. action, function()
+        local wid = selected_worker()
+        if wid then
+          run_worker_control(wid, action)
+        end
+      end), opts)
+    end
+    for _, lhs in ipairs({ 't', '<CR>' }) do
+      vim.keymap.set('n', lhs, logger.wrap('workers shell', function()
+        local wid = selected_worker()
+        if wid then
+          rpc.action('open_shell', { worker_id = wid })
+        end
+      end), opts)
+    end
+  end,
+})
+
+sidebar.set_panel('approvals', {
+  on_open = function(tab)
+    refresh_panel_if_running('approvals', tab)
+  end,
+  on_create = function(buf, tab)
+    local opts = { buffer = buf, silent = true, nowait = true }
+    local function decide_line(allow)
+      local line = panel_line_at_cursor(buf)
+      if not line then
+        return
+      end
+      local srv_id = line:match('^%[server%]%s+(%S+)')
+      if srv_id then
+        rpc.admin_approval_decide(tab_id(tab), { approval_id = srv_id, allow = allow })
+        return
+      end
+      local local_id = first_token(line)
+      if local_id then
+        rpc.approval_decide(tab_id(tab), {
+          id = local_id,
+          decision = allow and 'AllowOnce' or 'Deny',
+        })
+      end
+    end
+    vim.keymap.set('n', 'y', logger.wrap('approvals allow', function()
+      decide_line(true)
+    end), opts)
+    vim.keymap.set('n', 'n', logger.wrap('approvals deny', function()
+      decide_line(false)
+    end), opts)
+    vim.keymap.set('n', 'r', logger.wrap('approvals refresh', function()
+      rpc.panel_action(tab_id(tab), { panel = 'approvals' })
+    end), opts)
+  end,
+})
+
+sidebar.set_panel('recordings', {
+  on_open = function(tab)
+    refresh_panel_if_running('recordings', tab)
+  end,
+  on_create = function(buf, tab)
+    local opts = { buffer = buf, silent = true, nowait = true }
+    vim.keymap.set('n', '<CR>', logger.wrap('recordings open', function()
+      local line = panel_line_at_cursor(buf)
+      if not line then
+        return
+      end
+      local srv_id = line:match('^%[server%]%s+(%S+)')
+      if srv_id then
+        rpc.admin_recording_open(tab_id(tab), { id = srv_id })
+        return
+      end
+      local name = first_token(line)
+      if name then
+        rpc.cast_open(tab_id(tab), { path = name })
+      end
+    end), opts)
+    vim.keymap.set('n', 'r', logger.wrap('recordings refresh', function()
+      rpc.panel_action(tab_id(tab), { panel = 'recordings' })
+    end), opts)
+  end,
+})
+
+sidebar.set_panel('tokens', {
+  on_open = function(tab)
+    refresh_panel_if_running('tokens', tab)
+  end,
+  on_create = function(buf, tab)
+    local opts = { buffer = buf, silent = true, nowait = true }
+    local function selected_token()
+      return first_token(panel_line_at_cursor(buf))
+    end
+    vim.keymap.set('n', 'r', logger.wrap('tokens refresh', function()
+      rpc.admin_tokens_list(tab_id(tab))
+    end), opts)
+    vim.keymap.set('n', 'c', logger.wrap('tokens create', function()
+      local name = vim.trim(vim.fn.input('Token name: '))
+      if name == '' then
+        return
+      end
+      local role = vim.trim(vim.fn.input('Role (ctl/worker/admin) [ctl]: '))
+      if role == '' then
+        role = 'ctl'
+      end
+      rpc.admin_token_create(tab_id(tab), { name = name, role = role })
+    end), opts)
+    vim.keymap.set('n', 'f', logger.wrap('tokens freeze', function()
+      local id = selected_token()
+      if id then
+        rpc.admin_token_action(tab_id(tab), { id = id, action = 'freeze' })
+      end
+    end), opts)
+    vim.keymap.set('n', 'u', logger.wrap('tokens unfreeze', function()
+      local id = selected_token()
+      if id then
+        rpc.admin_token_action(tab_id(tab), { id = id, action = 'unfreeze' })
+      end
+    end), opts)
+    vim.keymap.set('n', 'x', logger.wrap('tokens revoke', function()
+      local id = selected_token()
+      if id then
+        confirm_action(('Revoke token %s?'):format(id), function()
+          rpc.admin_token_action(tab_id(tab), { id = id, action = 'revoke' })
+        end)
+      end
+    end), opts)
+    vim.keymap.set('n', 'R', logger.wrap('tokens renew', function()
+      local id = selected_token()
+      if id then
+        confirm_action(('Renew/rotate token %s?'):format(id), function()
+          rpc.admin_token_action(tab_id(tab), { id = id, action = 'renew' })
+        end)
+      end
+    end), opts)
+  end,
+})
+
+sidebar.set_panel('connections', {
+  on_open = function(tab)
+    refresh_panel_if_running('connections', tab)
+  end,
+  on_create = function(buf, tab)
+    local opts = { buffer = buf, silent = true, nowait = true }
+    vim.keymap.set('n', 'r', logger.wrap('connections refresh', function()
+      rpc.admin_connections_list(tab_id(tab))
+    end), opts)
+    vim.keymap.set('n', 'd', logger.wrap('connections disconnect', function()
+      local id = tonumber(first_token(panel_line_at_cursor(buf)))
+      if id then
+        confirm_action(('Disconnect connection %d?'):format(id), function()
+          rpc.admin_connection_disconnect(tab_id(tab), { conn_id = id })
+        end)
+      end
+    end), opts)
+  end,
+})
+
+sidebar.set_panel('audit', {
+  on_open = function(tab)
+    refresh_panel_if_running('audit', tab)
+  end,
+  on_create = function(buf, tab)
+    local opts = { buffer = buf, silent = true, nowait = true }
+    vim.keymap.set('n', 'r', logger.wrap('audit refresh', function()
+      rpc.admin_audit_query(tab_id(tab), { limit = 100 })
+    end), opts)
+  end,
+})
+
 shell.setup({
   request = function(method, params, cb)
     rpc.request(method, params, cb)
@@ -995,6 +1487,10 @@ local function command(name, fn, desc)
     run()
   end, { desc = desc })
 end
+
+pcall(vim.api.nvim_create_user_command, 'MhDesign', logger.wrap('command :MhDesign', function(opts)
+  design_ui.command(opts.args)
+end), { nargs = '*', desc = 'mini-harness: start a design or answer its question' })
 
 local function toggle_sidebar()
   local tab = current_tab()
@@ -1098,7 +1594,7 @@ local function open_dashboard(initial_tab)
     end,
     on_toggle = function(key, val)
       if key == 'thoughts' then
-        submit_slash('/thoughts')
+        submit_slash('/settings thoughts ' .. (val and 'on' or 'off'))
       elseif key == 'rtk' then
         submit_slash('/settings rtk ' .. (val and 'on' or 'off'))
       elseif key == 'compact_native' then
@@ -1108,9 +1604,15 @@ local function open_dashboard(initial_tab)
     on_mode_set = function(mode)
       submit_slash('/mode ' .. mode)
     end,
-    on_refresh_workers = refresh,
+    on_refresh_workers = function()
+      rpc.panel_action(tab_id(current_tab()), { panel = 'workers' })
+      refresh()
+    end,
     on_worker_shell = function(id)
       rpc.action('open_shell', { worker_id = id })
+    end,
+    on_worker_control = function(id, action)
+      run_worker_control(id, action)
     end,
   })
 end
@@ -1305,6 +1807,9 @@ local HELP_LINES = {
   '  <Space>4  :MhRecordings  recordings panel',
   '  <Space>5  :MhDebug       debug panel',
   '  <Space>6  :MhSettings    settings panel',
+  '  <Space>7  :MhTokens      admin tokens panel',
+  '  <Space>8  :MhConnections admin connections panel',
+  '  <Space>9  :MhAudit       admin audit panel (read-only)',
   '  <Space>?  :MhHelp        this help',
   '            :MhUiLog       Neovim UI log (read-only)',
   '            :MhClose       close the sidebar, menu, help or log',
@@ -1419,6 +1924,7 @@ local function close_active()
   end
   close_help()
   close_ui_log()
+  close_token_secret()
   sidebar.close(current_tab())
   focus_prompt_window()
 end
@@ -1430,6 +1936,9 @@ local PANEL_COMMANDS = {
   recordings = 'MhRecordings',
   debug = 'MhDebug',
   settings = 'MhSettings',
+  tokens = 'MhTokens',
+  connections = 'MhConnections',
+  audit = 'MhAudit',
 }
 
 for index, name in ipairs(sidebar.PANELS) do
@@ -1467,6 +1976,42 @@ vim.api.nvim_create_autocmd('TabEnter', {
     end
   end),
   desc = 'mini-harness tab focus',
+})
+
+vim.api.nvim_create_autocmd('WinClosed', {
+  callback = logger.wrap('WinClosed', function(ev)
+    local closed_win = tonumber(ev and ev.match)
+    if not closed_win then
+      return
+    end
+    for t, st in pairs(layouts) do
+      if st and st.chat == closed_win then
+        if closing_pair[t] then
+          return
+        end
+        local pwin = st.prompt
+        layouts[t] = nil
+        if pwin and pwin ~= closed_win and vim.api.nvim_win_is_valid(pwin) then
+          closing_pair[t] = true
+          vim.schedule(function()
+            if vim.api.nvim_win_is_valid(pwin) and vim.api.nvim_tabpage_is_valid(t) then
+              local wins = vim.api.nvim_tabpage_list_wins(t)
+              if #wins > 1 or #vim.api.nvim_list_tabpages() > 1 then
+                pcall(vim.api.nvim_win_close, pwin, true)
+              end
+            end
+            closing_pair[t] = nil
+          end)
+        end
+        return
+      elseif st and st.prompt == closed_win then
+        -- Closing prompt keeps the chat window open; i/a/I/A/o/O reopens prompt.
+        st.prompt = nil
+        return
+      end
+    end
+  end),
+  desc = 'mini-harness close prompt when chat closes',
 })
 
 vim.api.nvim_create_autocmd('TabClosed', {
@@ -1575,6 +2120,7 @@ _G.mini_harness = {
   new_tab = new_tab,
   quit = quit_ui,
   on_quit = nil,
+  confirm = nil,
 }
 
 if vim.env.MINI_HARNESS_NO_AUTOSTART ~= '1' then

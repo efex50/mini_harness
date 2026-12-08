@@ -1,0 +1,606 @@
+use super::*;
+
+#[test]
+fn percent_decode_handles_plus_hex_and_garbage() {
+    assert_eq!(percent_decode("a+b"), "a b");
+    assert_eq!(percent_decode("token.%2A"), "token.*");
+    assert_eq!(percent_decode("%C3%A7"), "\u{e7}");
+    assert_eq!(percent_decode("100%"), "100%");
+    assert_eq!(percent_decode("%zz1"), "%zz1");
+    assert_eq!(percent_decode(""), "");
+}
+
+#[test]
+fn admin_audit_action_maps_paths() {
+    assert_eq!(
+        admin_audit_action("POST", "/api/tokens"),
+        ("token.create".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/enroll"),
+        ("token.enroll".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/approve"),
+        ("worker.approve".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/shell/ticket"),
+        ("shell.ticket".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/reject"),
+        ("worker.reject".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/freeze"),
+        ("worker.identity.freeze".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/unfreeze"),
+        (
+            "worker.identity.unfreeze".to_string(),
+            Some("w1".to_string())
+        )
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/revoke"),
+        ("worker.identity.revoke".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/reactivate"),
+        (
+            "worker.identity.reactivate".to_string(),
+            Some("w1".to_string())
+        )
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/tokens/tok_1/revoke"),
+        ("token.revoke".to_string(), Some("tok_1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/connections/7/disconnect"),
+        ("conn.disconnect".to_string(), Some("conn:7".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/agent/prompt"),
+        ("admin_agent.prompt".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/logout"),
+        ("admin.logout".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/prompt"),
+        ("worker.prompt".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/exec"),
+        ("worker.exec".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/cancel"),
+        ("worker.cancel".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/tasks/t-1/rerun"),
+        ("task.rerun".to_string(), Some("t-1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/exec"),
+        ("bulk.exec".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/exec/b-1/cancel"),
+        ("bulk.cancel".to_string(), Some("b-1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/approvals/ap-1"),
+        ("approval.resolve".to_string(), Some("ap-1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("GET", "/api/workers/w1/sessions"),
+        ("session.list".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("GET", "/api/workers/w1/sessions/sess-1"),
+        ("session.history.view".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/sessions/sess-1/resume"),
+        ("session.resume".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/sessions/sess-1/terminate"),
+        ("session.terminate".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/workers/w1/files/upload"),
+        ("file.upload".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("GET", "/api/workers/w1/files/download"),
+        ("file.download".to_string(), Some("w1".to_string()))
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/other/x").0,
+        "admin.other.x"
+    );
+}
+
+#[test]
+fn audit_admin_request_for_enroll_never_logs_secret_or_command() {
+    let audit = crate::fleet::audit::AuditLog::memory();
+    let req = HttpRequest {
+        method: "POST".to_string(),
+        raw_target: "/api/enroll".to_string(),
+        path: "/api/enroll".to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({
+            "name": "gpu-box",
+            "ttl_secs": 900,
+            "tags": ["gpu"],
+            "command": "mht_should_not_be_logged"
+        }))
+        .unwrap(),
+    };
+    let resp = HttpResponse::json(
+        201,
+        &json!({
+            "token": {
+                "id": "tk_deadbeef",
+                "name": "gpu-box",
+                "expires_at": 1_700_000_900u64,
+                "enroll": true,
+            },
+            "secret": "mht_tk_deadbeef_0123456789abcdef",
+            "command": "mini_harness worker --server 127.0.0.1:7878 --token mht_tk_deadbeef_0123456789abcdef --tag gpu",
+            "expires_at": 1_700_000_900u64,
+        }),
+    );
+    let actor = AuditActor::new("admin_bearer");
+    record_admin_audit(&audit, &req, actor, &resp);
+
+    let recs = audit.recent(&AuditQuery::default());
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].action, "token.enroll");
+    assert_eq!(recs[0].detail["token_id"], "tk_deadbeef");
+    assert_eq!(recs[0].detail["expires_at"], 1_700_000_900u64);
+    assert_eq!(recs[0].detail["name"], "gpu-box");
+    let serialized = serde_json::to_string(&recs[0]).unwrap();
+    assert!(
+        !serialized.contains("mht_"),
+        "audit record leaked token secret: {serialized}"
+    );
+    assert!(
+        recs[0].detail.get("secret").is_none() && recs[0].detail.get("command").is_none(),
+        "detail should not contain secret or command: {}",
+        recs[0].detail
+    );
+}
+
+#[test]
+fn audit_admin_request_for_shell_ticket_never_logs_ticket_or_ws_path() {
+    let audit = crate::fleet::audit::AuditLog::memory();
+    let req = HttpRequest {
+        method: "POST".to_string(),
+        raw_target: "/api/workers/w1/shell/ticket".to_string(),
+        path: "/api/workers/w1/shell/ticket".to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({ "cols": 100, "rows": 30 })).unwrap(),
+    };
+    let secret_ticket = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef";
+    let resp = HttpResponse::json(
+        200,
+        &json!({
+            "ticket": secret_ticket,
+            "expires_in": 30,
+            "ws_path": format!("/api/workers/w1/shell?ticket={secret_ticket}"),
+        }),
+    );
+    let actor = AuditActor::new("admin_web");
+    record_admin_audit(&audit, &req, actor, &resp);
+
+    let recs = audit.recent(&AuditQuery::default());
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].action, "shell.ticket");
+    assert_eq!(recs[0].target.as_deref(), Some("w1"));
+    let serialized = serde_json::to_string(&recs[0]).unwrap();
+    assert!(
+        !serialized.contains(secret_ticket),
+        "audit record leaked shell ticket: {serialized}"
+    );
+    assert!(
+        recs[0].detail.get("ticket").is_none() && recs[0].detail.get("ws_path").is_none(),
+        "detail should not contain ticket or ws_path: {}",
+        recs[0].detail
+    );
+}
+
+#[test]
+fn audit_admin_request_records_session_id_for_session_actions() {
+    let audit = crate::fleet::audit::AuditLog::memory();
+    let req = HttpRequest {
+        method: "POST".to_string(),
+        raw_target: "/api/workers/w1/sessions/sess%3A1/resume".to_string(),
+        path: "/api/workers/w1/sessions/sess%3A1/resume".to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({ "text": "continue" })).unwrap(),
+    };
+    let resp = HttpResponse::json(202, &json!({ "task_id": "t-9" }));
+    record_admin_audit(&audit, &req, AuditActor::new("admin_web"), &resp);
+
+    let recs = audit.recent(&AuditQuery::default());
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].action, "session.resume");
+    assert_eq!(recs[0].target.as_deref(), Some("w1"));
+    assert_eq!(recs[0].detail["session_id"], "sess:1");
+    assert_eq!(recs[0].detail["task_id"], "t-9");
+}
+
+#[test]
+fn audit_admin_request_file_upload_skips_intermediate_ok_and_never_logs_b64() {
+    let audit = crate::fleet::audit::AuditLog::memory();
+    let secret_b64 = "U0VDUkVUX0ZJTEVfQ09OVEVOVA==";
+    let mid_req = HttpRequest {
+        method: "POST".to_string(),
+        raw_target: "/api/workers/w1/files/upload".to_string(),
+        path: "/api/workers/w1/files/upload".to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({
+            "upload_id": "up1",
+            "path": "sub/file.bin",
+            "offset": 0,
+            "b64": secret_b64,
+            "final_chunk": false,
+            "total_size": 20,
+            "overwrite": true,
+        }))
+        .unwrap(),
+    };
+    let mid_resp = HttpResponse::json(200, &json!({ "ok": true, "offset": 10 }));
+    record_admin_audit(&audit, &mid_req, AuditActor::new("admin_web"), &mid_resp);
+    assert!(audit.recent(&AuditQuery::default()).is_empty());
+
+    let final_req = HttpRequest {
+        body: serde_json::to_vec(&json!({
+            "upload_id": "up1",
+            "path": "sub/file.bin",
+            "offset": 10,
+            "b64": secret_b64,
+            "final_chunk": true,
+            "sha256": "abc123",
+            "total_size": 20,
+            "overwrite": true,
+        }))
+        .unwrap(),
+        ..mid_req.clone()
+    };
+    let final_resp = HttpResponse::json(
+        200,
+        &json!({ "path": "sub/file.bin", "size": 20, "sha256": "abc123" }),
+    );
+    record_admin_audit(
+        &audit,
+        &final_req,
+        AuditActor::new("admin_web"),
+        &final_resp,
+    );
+    let recs = audit.recent(&AuditQuery::default());
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].action, "file.upload");
+    assert_eq!(recs[0].target.as_deref(), Some("w1"));
+    assert_eq!(recs[0].detail["upload_id"], "up1");
+    assert_eq!(recs[0].detail["path"], "sub/file.bin");
+    assert_eq!(recs[0].detail["size"], 20);
+    assert_eq!(recs[0].detail["total_size"], 20);
+    assert_eq!(recs[0].detail["sha256"], "abc123");
+    assert_eq!(recs[0].detail["overwrite"], true);
+    let serialized = serde_json::to_string(&recs[0]).unwrap();
+    assert!(!serialized.contains(secret_b64));
+    assert!(recs[0].detail.get("b64").is_none());
+
+    // Failed intermediate chunk IS audited.
+    let err_resp = HttpResponse::error_json(400, "unexpected offset");
+    record_admin_audit(&audit, &mid_req, AuditActor::new("admin_web"), &err_resp);
+    assert_eq!(audit.recent(&AuditQuery::default()).len(), 2);
+}
+
+#[test]
+fn sanitize_download_filename_strips_unsafe_chars() {
+    assert_eq!(
+        sanitize_download_filename("dir/sub/he\"ll'o\r\n.txt"),
+        "hello.txt"
+    );
+    assert_eq!(sanitize_download_filename(".."), "download");
+    assert_eq!(sanitize_download_filename("\"\""), "download");
+}
+
+#[test]
+fn audit_admin_request_for_reactivate_never_logs_secret_or_command() {
+    let audit = crate::fleet::audit::AuditLog::memory();
+    let req = HttpRequest {
+        method: "POST".to_string(),
+        raw_target: "/api/workers/w1/reactivate".to_string(),
+        path: "/api/workers/w1/reactivate".to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({ "ttl_secs": 300 })).unwrap(),
+    };
+    let resp = HttpResponse::json(
+        201,
+        &json!({
+            "token": {
+                "id": "tk_cafe1234",
+                "name": "reactivate-w1",
+                "expires_at": 1_700_000_300u64,
+            },
+            "secret": "mht_tk_cafe1234_0123456789abcdef",
+            "command": "mini_harness worker --server 127.0.0.1:7878 --activation-token mht_tk_cafe1234_0123456789abcdef --reactivate",
+            "expires_at": 1_700_000_300u64,
+        }),
+    );
+    record_admin_audit(&audit, &req, AuditActor::new("admin_bearer"), &resp);
+    let recs = audit.recent(&AuditQuery::default());
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].action, "worker.identity.reactivate");
+    assert_eq!(recs[0].target.as_deref(), Some("w1"));
+    assert_eq!(recs[0].detail["token_id"], "tk_cafe1234");
+    assert_eq!(recs[0].detail["expires_at"], 1_700_000_300u64);
+    let serialized = serde_json::to_string(&recs[0]).unwrap();
+    assert!(!serialized.contains("mht_"));
+    assert!(recs[0].detail.get("secret").is_none());
+    assert!(recs[0].detail.get("command").is_none());
+}
+
+#[tokio::test]
+async fn write_agent_sse_event_redacts_token_secret_for_non_admin() {
+    let ev = AdminAgentEvent {
+        id: 7,
+        turn: 1,
+        ts_ms: 1_700_000_000_000,
+        payload: json!({
+            "kind": "token_secret",
+            "id": "tk_12345678",
+            "name": "w",
+            "role": "worker",
+            "secret": "mht_tk_12345678_secretvalue",
+        }),
+    };
+
+    let mut viewer_buf = Vec::new();
+    write_agent_sse_event(&mut viewer_buf, &ev, AdminLevel::Viewer)
+        .await
+        .unwrap();
+    let viewer_txt = String::from_utf8(viewer_buf).unwrap();
+    assert!(!viewer_txt.contains("mht_"));
+    assert!(viewer_txt.contains("\"redacted\":true"));
+
+    let mut op_buf = Vec::new();
+    write_agent_sse_event(&mut op_buf, &ev, AdminLevel::Operator)
+        .await
+        .unwrap();
+    let op_txt = String::from_utf8(op_buf).unwrap();
+    assert!(!op_txt.contains("mht_"));
+    assert!(op_txt.contains("\"redacted\":true"));
+
+    let mut admin_buf = Vec::new();
+    write_agent_sse_event(&mut admin_buf, &ev, AdminLevel::Admin)
+        .await
+        .unwrap();
+    let admin_txt = String::from_utf8(admin_buf).unwrap();
+    assert!(admin_txt.contains("mht_tk_12345678_secretvalue"));
+}
+
+#[tokio::test]
+async fn write_agent_sse_event_redacts_content_keys_for_viewer_g9() {
+    // G9 (neon review): every payload key that can carry worker/agent content is
+    // redacted for Viewers, not just the original four.
+    let ev = AdminAgentEvent {
+        id: 9,
+        turn: 2,
+        ts_ms: 1_700_000_000_000,
+        payload: json!({
+            "kind": "tool",
+            "title": "Bash: cargo build",
+            "summary": "compiled 140 crates",
+            "output": "warning: unused import",
+            "text": "agent said something",
+            "error": "worker offline",
+            "delta": "partial chunk",
+            "prompt": "list workers",
+            "arguments": { "command": "id" },
+            "message": "hello",
+            "detail": "paths /etc/shadow",
+            "reason": "denied by scope",
+            "command": "fleet exec all -- id",
+            "req_id": "req-1",
+        }),
+    };
+
+    let mut buf = Vec::new();
+    write_agent_sse_event(&mut buf, &ev, AdminLevel::Viewer)
+        .await
+        .unwrap();
+    let txt = String::from_utf8(buf).unwrap();
+    for leak in [
+        "cargo build",
+        "compiled 140 crates",
+        "unused import",
+        "agent said something",
+        "worker offline",
+        "partial chunk",
+        "list workers",
+        "hello",
+        "/etc/shadow",
+        "denied by scope",
+        "fleet exec",
+    ] {
+        assert!(!txt.contains(leak), "viewer SSE leaked `{leak}`: {txt}");
+    }
+    // Non-content metadata stays visible.
+    assert!(txt.contains("\"req_id\":\"req-1\""), "{txt}");
+    assert!(txt.contains("\"kind\":\"tool\""), "{txt}");
+
+    // Operator and Admin still see the content.
+    let mut op_buf = Vec::new();
+    write_agent_sse_event(&mut op_buf, &ev, AdminLevel::Operator)
+        .await
+        .unwrap();
+    let op_txt = String::from_utf8(op_buf).unwrap();
+    assert!(op_txt.contains("cargo build"), "{op_txt}");
+}
+
+#[test]
+fn websocket_access_line_strips_the_ticket() {
+    let req = HttpRequest {
+        method: "GET".to_string(),
+        raw_target: "/ws/tunnel?t=SECRET".to_string(),
+        path: "/ws/tunnel".to_string(),
+        query: Some("t=SECRET".to_string()),
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let line = ws_access_line(&req, "127.0.0.1:1".parse().unwrap(), "101");
+    assert!(
+        line.contains("/ws/tunnel") && !line.contains("SECRET"),
+        "{line}"
+    );
+}
+
+#[test]
+fn sanitize_fleet_alert_strips_sensitive_data_and_enforces_scope() {
+    let allowed: HashSet<String> = ["w-in".to_string()].into_iter().collect();
+
+    // WorkerApprovalRequested must never leak command/path in `title`.
+    let approval_in = FleetEvent::WorkerApprovalRequested {
+        approval_id: "ap-42".into(),
+        worker_id: "w-in".into(),
+        task_id: Some("t-1".into()),
+        owner: "admin".into(),
+        title: "Bash: cat /etc/shadow && echo SECRET_PROMPT".into(),
+        created_ms: 12345,
+    };
+    let out = sanitize_fleet_alert(&approval_in, Some(&allowed), AdminLevel::Viewer).unwrap();
+    let s = out.to_string();
+    assert_eq!(out["kind"], "approval.requested");
+    assert_eq!(out["worker_id"], "w-in");
+    assert!(!s.contains("/etc/shadow") && !s.contains("SECRET_PROMPT") && !s.contains("Bash:"));
+
+    // Out-of-scope worker alert is dropped.
+    let approval_out = FleetEvent::WorkerApprovalRequested {
+        approval_id: "ap-43".into(),
+        worker_id: "w-other".into(),
+        task_id: None,
+        owner: "admin".into(),
+        title: "ls".into(),
+        created_ms: 12346,
+    };
+    assert!(sanitize_fleet_alert(&approval_out, Some(&allowed), AdminLevel::Admin).is_none());
+
+    // EnrollmentPending never leaks peer IP and is dropped for non-Admin or scoped sessions.
+    let enroll = FleetEvent::EnrollmentPending {
+        worker_id: "w-new".into(),
+        hostname: "internal.corp".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        peer: "10.99.88.77:54321".into(),
+        tags: vec!["secret-tag".into()],
+        ts_ms: 99999,
+    };
+    assert!(sanitize_fleet_alert(&enroll, Some(&allowed), AdminLevel::Admin).is_none());
+    assert!(sanitize_fleet_alert(&enroll, None, AdminLevel::Operator).is_none());
+    let enroll_out = sanitize_fleet_alert(&enroll, None, AdminLevel::Admin).unwrap();
+    let es = enroll_out.to_string();
+    assert_eq!(enroll_out["kind"], "enrollment.pending");
+    assert!(
+        !es.contains("10.99.88.77") && !es.contains("internal.corp") && !es.contains("secret-tag")
+    );
+
+    // token.expiring is dropped for scoped / non-Admin and never leaks secret fields.
+    let tok_ev = FleetEvent::RmmAlert {
+        event: "token.expiring".into(),
+        data: json!({
+            "token_id": "tk_1234",
+            "name": "ci-bot",
+            "secret": "mht_should_never_leak",
+        }),
+        ts_ms: 55555,
+    };
+    assert!(sanitize_fleet_alert(&tok_ev, Some(&allowed), AdminLevel::Admin).is_none());
+    assert!(sanitize_fleet_alert(&tok_ev, None, AdminLevel::Viewer).is_none());
+    let tok_out = sanitize_fleet_alert(&tok_ev, None, AdminLevel::Admin).unwrap();
+    let ts = tok_out.to_string();
+    assert_eq!(tok_out["kind"], "token.expiring");
+    assert!(ts.contains("tk_1234") && ts.contains("ci-bot") && !ts.contains("mht_"));
+
+    // RmmAlert task.failed never leaks extra command/stdout fields in `data`.
+    let task_ev = FleetEvent::RmmAlert {
+        event: "task.failed".into(),
+        data: json!({
+            "worker": "w-in",
+            "task_id": "t-9",
+            "command": "curl -H 'Authorization: Bearer SECRET_KEY'",
+            "stderr": "password=hunter2",
+        }),
+        ts_ms: 77777,
+    };
+    let task_out = sanitize_fleet_alert(&task_ev, Some(&allowed), AdminLevel::Viewer).unwrap();
+    let ks = task_out.to_string();
+    assert_eq!(task_out["kind"], "task.failed");
+    assert!(!ks.contains("SECRET_KEY") && !ks.contains("hunter2") && !ks.contains("curl"));
+}
+
+#[test]
+fn totp_audit_actions_never_log_secrets_or_codes() {
+    assert_eq!(
+        admin_audit_action("POST", "/api/totp/confirm"),
+        ("totp.enroll".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/totp/disable"),
+        ("totp.disable".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("DELETE", "/api/totp/oidc%3Aalice"),
+        (
+            "totp.admin_reset".to_string(),
+            Some("oidc:alice".to_string())
+        )
+    );
+
+    let audit = crate::fleet::audit::AuditLog::memory();
+    let req = HttpRequest {
+        method: "POST".to_string(),
+        raw_target: "/api/totp/confirm".to_string(),
+        path: "/api/totp/confirm".to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({ "code": "654321" })).unwrap(),
+    };
+    let resp = HttpResponse::json(
+        200,
+        &json!({
+            "enrolled": true,
+            "recovery_codes": ["SECRETRECOV1", "SECRETRECOV2"],
+        }),
+    );
+    record_admin_audit(&audit, &req, AuditActor::new("admin_web"), &resp);
+    let recs = audit.recent(&AuditQuery::default());
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].action, "totp.enroll");
+    let serialized = serde_json::to_string(&recs[0]).unwrap();
+    assert!(!serialized.contains("654321"));
+    assert!(!serialized.contains("SECRETRECOV1"));
+}

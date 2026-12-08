@@ -722,7 +722,7 @@ test('sidebar: responsive thresholds', function()
   eq(sidebar.mode(159), 'narrow')
   eq(sidebar.mode(100), 'narrow')
   eq(sidebar.mode(99), 'overlay')
-  eq(#sidebar.PANELS, 6)
+  eq(#sidebar.PANELS, 9)
 end)
 
 test('sidebar: open, switch and close', function()
@@ -1333,14 +1333,24 @@ end)
 
 local function check_panels()
   local mh, tab, _, pwin = layout()
-  local names = { 'Workers', 'Servers', 'Approvals', 'Recordings', 'Debug', 'Settings' }
+  local names = {
+    'Workers',
+    'Servers',
+    'Approvals',
+    'Recordings',
+    'Debug',
+    'Settings',
+    'Tokens',
+    'Connections',
+    'Audit',
+  }
   for index, name in ipairs(names) do
     local panel = mh.sidebar.PANELS[index]
     vim.cmd('Mh' .. name)
     ok(mh.sidebar.visible(tab), name .. ' did not open')
     eq(mh.sidebar.current_panel(tab), panel)
     local bar = vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true, maxwidth = 32 })
-    eq(bar.str, '[1]W [2]S [3]A [4]R [5]L [6]⚙')
+    eq(bar.str, '1W 2S 3A 4R 5L 6⚙ 7K 8C 9!')
     ok(bar.width <= 32)
     press('q')
     ok(not mh.sidebar.visible(tab))
@@ -2174,6 +2184,239 @@ test('init: MhSessions / <Space>h list, preview, resume here and in a new tab', 
   if vim.api.nvim_tabpage_is_valid(tab) then
     vim.api.nvim_set_current_tabpage(tab)
   end
+  ok(ok_test, err)
+end)
+
+test('init: assistant begin op with model renders Assistant · <model> header', function()
+  local mh, tab = layout()
+  local tid = mh.tab_id(tab)
+  mh.chat.clear(tab)
+  mh.handlers['view/patch']({
+    tab = tid,
+    rev = 1,
+    ops = {
+      { op = 'begin', id = 701, block_kind = 'assistant', model = 'claude-sonnet-4', time = '14:22', text = 'hi' },
+      { op = 'finish', id = 701, status = 'complete' },
+    },
+  })
+  local cbuf = mh.chat.get(tab)
+  local ns = vim.api.nvim_get_namespaces().mh_chat
+  local blk = mh.chat.state(tab).blocks[701]
+  ok(blk ~= nil, 'assistant block not created')
+  local mark = vim.api.nvim_buf_get_extmark_by_id(cbuf, ns, blk.header_mark, { details = true })
+  eq(mark[3].virt_lines[1][1], { '━━ Assistant · claude-sonnet-4 · 14:22 ━━', 'MhAssistant' })
+  mh.chat.clear(tab)
+end)
+
+test('init: WinClosed closes prompt when chat closes, and keeps chat open when prompt closes', function()
+  local mh = _G.mini_harness
+  local origin_tab = vim.api.nvim_get_current_tabpage()
+  pcall(vim.cmd, 'stopinsert')
+
+  -- Case 1: Closing mh_chat in a tab closes mh_prompt too without E444/E855.
+  vim.cmd('tabnew')
+  local t2 = vim.api.nvim_get_current_tabpage()
+  local st2 = mh.layout(t2)
+  local cwin2, pwin2 = st2.chat, st2.prompt
+  ok(vim.api.nvim_win_is_valid(cwin2) and vim.api.nvim_win_is_valid(pwin2))
+  vim.v.errmsg = ''
+  vim.api.nvim_set_current_win(cwin2)
+  vim.cmd('close')
+  ok(vim.wait(500, function()
+    return not vim.api.nvim_win_is_valid(pwin2)
+  end), 'closing mh_chat did not close mh_prompt')
+  eq(mh.layouts[t2], nil)
+  eq(vim.v.errmsg, '', 'WinClosed raised an error: ' .. vim.v.errmsg)
+  eq(vim.api.nvim_get_current_tabpage(), origin_tab)
+
+  -- Case 2: Closing mh_prompt keeps mh_chat open and pressing i reopens mh_prompt.
+  vim.cmd('tabnew')
+  local t3 = vim.api.nvim_get_current_tabpage()
+  local st3 = mh.layout(t3)
+  local cwin3, pwin3 = st3.chat, st3.prompt
+  vim.api.nvim_set_current_win(pwin3)
+  vim.cmd('close')
+  ok(vim.api.nvim_win_is_valid(cwin3), 'closing mh_prompt must leave mh_chat open')
+  ok(not vim.api.nvim_win_is_valid(pwin3))
+  eq(mh.layouts[t3].prompt, nil)
+  vim.api.nvim_set_current_win(cwin3)
+  press('ihello<Esc>')
+  local reopened = mh.layouts[t3] and mh.layouts[t3].prompt
+  ok(reopened and vim.api.nvim_win_is_valid(reopened), 'i in mh_chat did not reopen mh_prompt')
+  eq(mh.prompt.text(mh.prompt.get(t3)), 'hello')
+  mh.prompt.clear(mh.prompt.get(t3))
+
+  vim.api.nvim_set_current_win(cwin3)
+  vim.cmd('close')
+  ok(vim.wait(500, function()
+    return not vim.api.nvim_tabpage_is_valid(t3)
+  end))
+  if vim.api.nvim_tabpage_is_valid(origin_tab) then
+    vim.api.nvim_set_current_tabpage(origin_tab)
+  end
+end)
+
+test('init: Volt Dashboard settings checkboxes persist via /settings and reflect status/update', function()
+  local mh, tab = layout()
+  local tid = mh.tab_id(tab)
+  local submitted = {}
+  local old_submit = mh.rpc.repl_submit
+  mh.rpc.repl_submit = function(_, text)
+    submitted[#submitted + 1] = text
+  end
+
+  local ok_test, err = pcall(function()
+    mh.handlers['status/update']({
+      tab = tid,
+      status = {
+        backend = 'agy',
+        model = 'gemini-4-neon',
+        mode = 'auto-read',
+        show_thoughts = false,
+        rtk = false,
+        compact_native = false,
+      },
+    })
+    mh.open_dashboard(2)
+    ok(mh.dashboard.is_open(), 'dashboard did not open on Settings tab')
+    -- Tab 2 clickables start at the 3 checkboxes: Show Thoughts, RTK, Native Compact.
+    press('<CR>')
+    press('j')
+    press('<CR>')
+    press('j')
+    press('<CR>')
+    eq(submitted, {
+      '/settings thoughts on',
+      '/settings rtk on',
+      '/settings compact native on',
+    })
+    mh.dashboard.close()
+  end)
+  mh.dashboard.close()
+  mh.rpc.repl_submit = old_submit
+  ok(ok_test, err)
+end)
+
+test('init: Admin panels, worker controls with confirmation, and ephemeral token secret float', function()
+  local mh, tab = layout()
+  local tid = mh.tab_id(tab)
+  local calls = {}
+  local old_request = mh.rpc.request
+  local old_confirm = mh.confirm
+  mh.rpc.request = function(method, params, cb)
+    calls[#calls + 1] = { method = method, params = params }
+    if cb then
+      cb(nil, { ok = true })
+    end
+  end
+
+  local ok_test, err = pcall(function()
+    -- Workers panel: approve without prompt, restart with confirmation (cancel then accept).
+    mh.handlers['panel/update']({
+      tab = tid,
+      panel = 'workers',
+      lines = {
+        '# workers',
+        'w-1  online [pending]  host1  linux/x86_64  tasks=0  [prod]',
+      },
+    })
+    vim.cmd('MhWorkers')
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    press('a')
+    eq(calls[#calls].method, 'admin/worker_control')
+    eq(calls[#calls].params.worker_id, 'w-1')
+    eq(calls[#calls].params.action, 'approve')
+
+    local before = #calls
+    mh.confirm = function()
+      return false
+    end
+    press('R')
+    eq(#calls, before, 'cancelled restart must not send RPC')
+
+    mh.confirm = function()
+      return true
+    end
+    press('R')
+    eq(calls[#calls].method, 'admin/worker_control')
+    eq(calls[#calls].params.action, 'restart')
+    press('q')
+
+    -- Approvals panel: [server] approval decided with y.
+    mh.handlers['panel/update']({
+      tab = tid,
+      panel = 'approvals',
+      lines = {
+        '# approvals',
+        '[server] apr_77  worker=w-1  [exec]  run deploy',
+      },
+    })
+    vim.cmd('MhApprovals')
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    press('y')
+    eq(calls[#calls].method, 'admin/approval_decide')
+    eq(calls[#calls].params.approval_id, 'apr_77')
+    eq(calls[#calls].params.allow, true)
+    press('q')
+
+    -- Recordings panel: [server] recording opens via admin/recording_open.
+    mh.handlers['panel/update']({
+      tab = tid,
+      panel = 'recordings',
+      lines = {
+        '# recordings',
+        '[server] rec-99  worker=w-1  1.5s  100B',
+      },
+    })
+    vim.cmd('MhRecordings')
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    press('<CR>')
+    eq(calls[#calls].method, 'admin/recording_open')
+    eq(calls[#calls].params.id, 'rec-99')
+    press('q')
+
+    -- Connections panel: disconnect with confirmation.
+    mh.handlers['panel/update']({
+      tab = tid,
+      panel = 'connections',
+      lines = {
+        '# connections',
+        '42  worker  w-1  127.0.0.1:9000  online  token=ci  5s',
+      },
+    })
+    vim.cmd('MhConnections')
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    press('d')
+    eq(calls[#calls].method, 'admin/connection_disconnect')
+    eq(calls[#calls].params.conn_id, 42)
+    press('q')
+
+    -- Ephemeral token secret float: nofile, wipe, noswapfile, never logged.
+    local secret_val = 'mh_ctl_EPHEMERAL_SECRET_4242'
+    mh.handlers['admin/token_created']({
+      tab = tid,
+      id = 'tk_9',
+      name = 'ops',
+      role = 'ctl',
+      secret = secret_val,
+    })
+    local sec_buf = vim.api.nvim_get_current_buf()
+    eq(vim.bo[sec_buf].buftype, 'nofile')
+    eq(vim.bo[sec_buf].bufhidden, 'wipe')
+    eq(vim.bo[sec_buf].swapfile, false)
+    ok(find(buffer_text(sec_buf), secret_val), 'secret not displayed in ephemeral float')
+    press('q')
+    ok(not vim.api.nvim_buf_is_valid(sec_buf), 'ephemeral secret buffer must wipe on close')
+    local log_path = mh.logger.path()
+    if log_path and vim.fn.filereadable(log_path) == 1 then
+      local log_text = table.concat(vim.fn.readfile(log_path), '\n')
+      ok(not find(log_text, secret_val), 'token secret leaked into UI log!')
+    end
+  end)
+
+  mh.rpc.request = old_request
+  mh.confirm = old_confirm
+  mh.sidebar.close(tab)
   ok(ok_test, err)
 end)
 

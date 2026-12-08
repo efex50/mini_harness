@@ -4,6 +4,15 @@ use anyhow::bail;
 
 use super::HARNESS_TOOL_NAMES;
 
+/// Escalation tool, offered only when a decider exists. Not part of [`HARNESS_TOOL_NAMES`].
+pub const SCOPE_REQUEST_TOOL: &str = "scope_request";
+/// Design-loop panelist verdict tool. Not part of [`HARNESS_TOOL_NAMES`].
+pub const DESIGN_REVIEW_TOOL: &str = "design_review";
+/// Design-loop chair edit tool. Not part of [`HARNESS_TOOL_NAMES`].
+pub const DESIGN_EDIT_TOOL: &str = "design_edit";
+/// Skill read tool. Not part of [`HARNESS_TOOL_NAMES`].
+pub const SKILL_READ_TOOL: &str = "skill_read";
+
 const ADMIN_TOOL_NAMES: &[&str] = &["admin_tokens", "admin_connections"];
 
 /// Logical grouping of built-in harness and admin tools.
@@ -27,6 +36,10 @@ pub enum ToolGroup {
     Subagent,
     Fleet,
     Admin,
+    DesignReview,
+    DesignEdit,
+    /// Opt-in only: never part of a [`Toolset`] preset (explicit `@telegram` spec).
+    Telegram,
 }
 
 impl ToolGroup {
@@ -38,6 +51,9 @@ impl ToolGroup {
             Self::Subagent => "subagent",
             Self::Fleet => "fleet",
             Self::Admin => "admin",
+            Self::DesignReview => "design-review",
+            Self::DesignEdit => "design-edit",
+            Self::Telegram => "telegram",
         }
     }
 
@@ -49,6 +65,7 @@ impl ToolGroup {
             "subagent" => Some(Self::Subagent),
             "fleet" => Some(Self::Fleet),
             "admin" => Some(Self::Admin),
+            "telegram" => Some(Self::Telegram),
             _ => None,
         }
     }
@@ -61,6 +78,9 @@ impl ToolGroup {
             Self::Subagent => &["subagent"],
             Self::Fleet => &["fleet"],
             Self::Admin => ADMIN_TOOL_NAMES,
+            Self::DesignReview => &[DESIGN_REVIEW_TOOL],
+            Self::DesignEdit => &[DESIGN_EDIT_TOOL],
+            Self::Telegram => &["telegram"],
         }
     }
 }
@@ -91,6 +111,12 @@ pub enum Toolset {
     Interactive,
     ReadOnly,
     All,
+    /// Panelist sessions: [`Toolset::ReadOnly`] plus `design_review`. Harness-assigned only.
+    #[value(skip)]
+    DesignReview,
+    /// Chair sessions: [`Toolset::ReadOnly`] plus `design_edit`. Harness-assigned only.
+    #[value(skip)]
+    DesignEdit,
 }
 
 impl Toolset {
@@ -102,6 +128,8 @@ impl Toolset {
             Self::Interactive => "interactive",
             Self::ReadOnly => "read-only",
             Self::All => "all",
+            Self::DesignReview => "design-review",
+            Self::DesignEdit => "design-edit",
         }
     }
 
@@ -113,6 +141,8 @@ impl Toolset {
             "interactive" | "user" | "ui" => Some(Self::Interactive),
             "read-only" | "readonly" => Some(Self::ReadOnly),
             "all" => Some(Self::All),
+            "design-review" => Some(Self::DesignReview),
+            "design-edit" => Some(Self::DesignEdit),
             _ => None,
         }
     }
@@ -140,6 +170,8 @@ impl Toolset {
                 ToolGroup::Fleet,
             ],
             Self::ReadOnly => &[ToolGroup::WorkspaceRead],
+            Self::DesignReview => &[ToolGroup::WorkspaceRead, ToolGroup::DesignReview],
+            Self::DesignEdit => &[ToolGroup::WorkspaceRead, ToolGroup::DesignEdit],
             Self::All => &[
                 ToolGroup::WorkspaceRead,
                 ToolGroup::WorkspaceWrite,
@@ -161,6 +193,15 @@ impl Toolset {
             }
         }
         out
+    }
+
+    /// The design-loop tool this toolset adds, which [`Toolset::harness_tools`] omits.
+    pub fn design_tool(self) -> Option<&'static str> {
+        match self {
+            Self::DesignReview => Some(DESIGN_REVIEW_TOOL),
+            Self::DesignEdit => Some(DESIGN_EDIT_TOOL),
+            _ => None,
+        }
     }
 
     /// Subset of tools present in [`HARNESS_TOOL_NAMES`], in [`HARNESS_TOOL_NAMES`] order.

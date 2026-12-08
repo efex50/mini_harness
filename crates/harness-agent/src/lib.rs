@@ -4,8 +4,10 @@ pub mod config;
 pub mod fleet;
 pub mod history;
 pub mod mcp;
+pub mod oneshot;
 pub mod primer;
 pub mod settings;
+pub mod skills;
 pub mod tools;
 pub mod usage;
 

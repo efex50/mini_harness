@@ -2,7 +2,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::rpc::RpcClient;
-use crate::tools::{ToolResult, WorkspaceGuard, execute_tool, tool_schemas};
+use crate::tools::{
+    MCP_EXTRA_TOOLS_ENV, ToolResult, WorkspaceGuard, execute_tool, extra_tool_schema,
+    parse_extra_tools, tool_schemas,
+};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -120,10 +123,17 @@ pub async fn run_mcp_proxy_stdio_with_tools(
     bridge_addr: &str,
     tools: Option<Vec<String>>,
 ) -> anyhow::Result<()> {
-    let schemas = match tools {
+    let mut schemas = match tools {
         Some(names) => select_tool_schemas(&names)?,
         None => tool_schemas(),
     };
+    if let Ok(raw) = std::env::var(MCP_EXTRA_TOOLS_ENV) {
+        schemas.extend(
+            parse_extra_tools(&raw)
+                .into_iter()
+                .filter_map(extra_tool_schema),
+        );
+    }
     run_mcp_proxy_stdio_with_schemas(bridge_addr, schemas, None).await
 }
 

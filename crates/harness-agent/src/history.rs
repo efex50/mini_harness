@@ -724,11 +724,7 @@ fn summarize_entries(path: &Path, entries: &[HistoryEntry], mtime_secs: u64) -> 
     }
 }
 
-pub fn cwd_matches(
-    stored_cwd: &str,
-    filter: &Path,
-    canonical_filter: Option<&Path>,
-) -> bool {
+pub fn cwd_matches(stored_cwd: &str, filter: &Path, canonical_filter: Option<&Path>) -> bool {
     if stored_cwd.is_empty() {
         return false;
     }

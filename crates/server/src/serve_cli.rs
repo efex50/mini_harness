@@ -22,12 +22,22 @@ use crate::fleet::audit::default_audit_path_for;
 use crate::fleet::proto::{FleetServerConfig, random_hex_secure};
 use crate::fleet::server::FleetState;
 use crate::fleet::tokens::TokenStore;
+use crate::main_agent::workflow::DesignConfig;
+use crate::main_agent::{MainAgentHub, MainAgentOptions};
 use crate::profile::{ProfileDefaults, SecurityProfile, check_bind, is_loopback_listen};
 use crate::remote::{DEFAULT_IDLE_RELEASE_SECS, ServerConfig, serve_with_listener};
 use crate::serve_config::{CONFIG_FILE_NAME, ServeConfig, toml_string};
 use crate::server_settings::{
     RuntimeContext, ServerSettings, SettingsPatch, check_profile_invariants, ensure_private_file,
     load_overrides, settings_path_for, write_new_private,
+};
+use crate::telegram::TelegramHub;
+use crate::telegram::client::{BotToken, TelegramClient};
+use crate::telegram::config::MediaReaderConfig;
+use crate::telegram::config::{
+    DEFAULT_API_BASE, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_COALESCE_WINDOW_SECS,
+    DEFAULT_MAX_SESSIONS, DEFAULT_POLL_TIMEOUT_SECS, TelegramConfig, TelegramMode, TokenSource,
+    read_private_secret_file,
 };
 use crate::tls::{TlsClientOptions, TlsServerOptions, generate_self_signed_cert};
 
@@ -197,6 +207,53 @@ pub struct ServeArgs {
     /// Local guacd for browser RDP, e.g. 127.0.0.1:4822 (loopback only; default: off)
     #[arg(long = "guacd-addr", value_name = "IP:PORT")]
     pub guacd_addr: Option<String>,
+
+    /// Enable the Telegram Bot API bridge (off by default)
+    #[arg(long = "telegram-enabled", num_args = 0..=1, require_equals = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    pub telegram_enabled: Option<bool>,
+
+    /// Telegram update transport mode (poll | webhook)
+    #[arg(long = "telegram-mode", value_enum)]
+    pub telegram_mode: Option<TelegramMode>,
+
+    /// Path to 0600 file containing the Telegram bot token
+    #[arg(long = "telegram-bot-token-file", value_name = "PATH")]
+    pub telegram_bot_token_file: Option<PathBuf>,
+
+    /// Telegram bot token (prefer MINI_HARNESS_TELEGRAM_BOT_TOKEN env or --telegram-bot-token-file)
+    #[arg(
+        long = "telegram-bot-token",
+        value_name = "TOKEN",
+        env = "MINI_HARNESS_TELEGRAM_BOT_TOKEN",
+        hide_env_values = true
+    )]
+    pub telegram_bot_token: Option<String>,
+
+    /// Explicitly call Telegram deleteWebhook before starting long-polling
+    #[arg(long = "telegram-reset-webhook", default_value_t = false)]
+    pub telegram_reset_webhook: bool,
+
+    /// Path to 0600 file containing the Telegram webhook secret token
+    #[arg(long = "telegram-webhook-secret-file", value_name = "PATH")]
+    pub telegram_webhook_secret_file: Option<PathBuf>,
+
+    /// Telegram webhook secret token (prefer MINI_HARNESS_TELEGRAM_WEBHOOK_SECRET env or file)
+    #[arg(
+        long = "telegram-webhook-secret",
+        value_name = "SECRET",
+        env = "MINI_HARNESS_TELEGRAM_WEBHOOK_SECRET",
+        hide_env_values = true
+    )]
+    pub telegram_webhook_secret: Option<String>,
+
+    /// Random URL path segment for POST /telegram/webhook/<id> (auto-generated if omitted)
+    #[arg(long = "telegram-webhook-path-id", value_name = "ID")]
+    pub telegram_webhook_path_id: Option<String>,
+
+    /// Reset enrolled TOTP 2FA for a subject (e.g. cli:admin, tk_..., oidc:...) in totp.json and exit
+    #[arg(long = "reset-totp", value_name = "SUBJECT")]
+    pub reset_totp: Option<String>,
 }
 
 /// Whether any flag followed `serve` on the command line (disables `./serve.toml` detection).
@@ -251,6 +308,9 @@ pub struct ServePlan {
     pub overrides: SettingsPatch,
     pub settings_path: Option<PathBuf>,
     pub context: RuntimeContext,
+    pub telegram: TelegramConfig,
+    pub telegram_reset_webhook: bool,
+    pub design: DesignConfig,
 }
 
 fn read_token_file(path: &Path) -> anyhow::Result<String> {
@@ -372,6 +432,7 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
             .unwrap_or_default(),
         audit_retention_days: overrides.audit_retention_days.unwrap_or(0),
         default_token_ttl_secs: overrides.default_token_ttl_secs.unwrap_or(0),
+        telegram: overrides.telegram.clone(),
     };
     check_profile_invariants(&settings).with_context(|| match &settings_path {
         Some(p) => format!(
@@ -486,6 +547,110 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
         .map(|raw| crate::admin::rdp::parse_guacd_addr(&raw))
         .transpose()
         .context("invalid --guacd-addr")?;
+    let (tg_token, tg_token_source) = match (
+        args.telegram_bot_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        args.telegram_bot_token_file.as_deref(),
+        file.telegram.bot_token_file.as_deref(),
+    ) {
+        (Some(tok), _, _) => (Some(tok.to_string()), TokenSource::Env),
+        (None, Some(path), _) => (Some(read_private_secret_file(path)?), TokenSource::CliFile),
+        (None, None, Some(path)) => (
+            Some(read_private_secret_file(path)?),
+            TokenSource::ConfigFile,
+        ),
+        (None, None, None) => (None, TokenSource::None),
+    };
+    let tg_webhook_secret = match (
+        args.telegram_webhook_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        args.telegram_webhook_secret_file.as_deref(),
+        file.telegram.webhook_secret_file.as_deref(),
+    ) {
+        (Some(s), _, _) => Some(s.to_string()),
+        (None, Some(path), _) => Some(read_private_secret_file(path)?),
+        (None, None, Some(path)) => Some(read_private_secret_file(path)?),
+        (None, None, None) => None,
+    };
+    let tg_enabled = args
+        .telegram_enabled
+        .or(overrides.telegram.enabled)
+        .or(file.telegram.enabled)
+        .unwrap_or(false);
+    let tg_mode = args
+        .telegram_mode
+        .or(file.telegram.mode)
+        .unwrap_or(TelegramMode::Poll);
+    let tg_webhook_path_id = args
+        .telegram_webhook_path_id
+        .or(file.telegram.webhook_path_id)
+        .or_else(|| {
+            (tg_enabled && tg_mode == TelegramMode::Webhook)
+                .then(|| random_hex_secure(16).ok())
+                .flatten()
+        });
+    let tg_data_dir = server
+        .fleet
+        .token_store_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    let media_target = |raw: Option<&String>| {
+        raw.map(|spec| {
+            harness_agent::settings::parse_target_spec(spec, &file.design.custom_backends)
+                .with_context(|| format!("invalid [media_reader] target `{spec}`"))
+        })
+        .transpose()
+    };
+    let media_vision = media_target(file.media_vision.as_ref())?;
+    let media_audio = media_target(file.media_audio.as_ref())?;
+    let mut telegram = TelegramConfig {
+        enabled: tg_enabled,
+        mode: tg_mode,
+        bot_token: tg_token,
+        token_source: tg_token_source,
+        webhook_secret: tg_webhook_secret,
+        webhook_path_id: tg_webhook_path_id,
+        api_base: DEFAULT_API_BASE.to_string(),
+        users: overrides
+            .telegram
+            .users
+            .clone()
+            .unwrap_or(file.telegram.users),
+        chats: overrides
+            .telegram
+            .chats
+            .clone()
+            .unwrap_or(file.telegram.chats),
+        max_sessions: overrides
+            .telegram
+            .max_sessions
+            .or(file.telegram.max_sessions)
+            .unwrap_or(DEFAULT_MAX_SESSIONS),
+        approval_ttl_secs: overrides
+            .telegram
+            .approval_ttl_secs
+            .or(file.telegram.approval_ttl_secs)
+            .unwrap_or(DEFAULT_APPROVAL_TTL_SECS),
+        data_dir: tg_data_dir,
+        poll_timeout_secs: DEFAULT_POLL_TIMEOUT_SECS,
+        coalesce_window_secs: DEFAULT_COALESCE_WINDOW_SECS,
+        route: file.telegram.route.unwrap_or_default(),
+        media_reader: MediaReaderConfig {
+            vision: media_vision,
+            audio: media_audio,
+        },
+    };
+    if telegram.enabled || !telegram.users.is_empty() || !telegram.chats.is_empty() {
+        telegram.validate_and_normalize()?;
+    }
+
     let admin = admin_listen.map(|admin_listen| AdminServerConfig {
         guacd_addr,
         listen: admin_listen,
@@ -505,12 +670,14 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
                 insecure_skip_verify: true,
             }),
             autoapprove: settings.admin_agent_autoapprove,
+            ..AdminAgentConfig::default()
         },
         shell_recording: settings.shell_recording,
         shell_record_input: args
             .shell_record_input
             .or(file.shell_record_input)
             .unwrap_or(false),
+        rate_limit_rpm: None,
     });
 
     Ok(ServePlan {
@@ -520,6 +687,9 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
         overrides,
         settings_path,
         context,
+        telegram,
+        telegram_reset_webhook: args.telegram_reset_webhook,
+        design: file.design,
     })
 }
 
@@ -561,6 +731,29 @@ pub async fn run(
         return run_init(&init);
     }
     let auto_dir = (!has_flags).then_some(Path::new("."));
+    if let Some(subject) = args.reset_totp.take() {
+        let subject = subject.trim().to_string();
+        if subject.is_empty() {
+            bail!("--reset-totp requires a non-empty subject");
+        }
+        let file = load_config(args.config.as_deref(), auto_dir)?.unwrap_or_default();
+        let token_store = args
+            .token_store
+            .or(file.token_store)
+            .unwrap_or_else(TokenStore::default_token_store_path);
+        let totp_path = crate::fleet::store_util::sibling(Some(&token_store), "totp.json");
+        let store = crate::admin::totp::TotpStore::open(totp_path.clone())?;
+        let display_path = totp_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "totp.json".to_string());
+        if store.admin_reset(&subject)? {
+            println!("reset TOTP 2FA for `{subject}` in {display_path}");
+        } else {
+            println!("no TOTP 2FA enrollment found for `{subject}` in {display_path}");
+        }
+        return Ok(());
+    }
     let plan = resolve(args, auto_dir)?;
     if plan.admin.is_some() && !admin_available {
         bail!("--admin-listen requires the `admin-web` feature");
@@ -591,7 +784,25 @@ pub async fn run(
         overrides,
         settings_path,
         context,
+        telegram,
+        telegram_reset_webhook,
+        design,
     } = plan;
+    if telegram_reset_webhook {
+        let Some(ref raw_token) = telegram.bot_token else {
+            bail!("--telegram-reset-webhook requires a configured Telegram bot token");
+        };
+        let cli = TelegramClient::new(
+            BotToken::new(raw_token.clone())?,
+            Some(telegram.api_base.clone()),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        cli.delete_webhook(false)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to delete Telegram webhook: {e}"))?;
+        eprintln!("[telegram] deleted existing webhook via --telegram-reset-webhook");
+    }
+
     let state = Arc::new(FleetState::try_new(
         server.fleet.clone(),
         server.token.clone(),
@@ -599,6 +810,38 @@ pub async fn run(
     state
         .settings
         .install(settings, overrides, settings_path, context);
+
+    {
+        let agent_cfg = admin
+            .as_ref()
+            .map(|a| a.agent_cfg.clone())
+            .unwrap_or_else(|| AdminAgentConfig {
+                default_backend: server.default_backend,
+                custom_cmd: server.custom_cmd.clone(),
+                fleet_addr: loopback_connect_addr(&server.listen),
+                fleet_tls: server.tls.as_ref().map(|t| TlsClientOptions {
+                    enabled: true,
+                    ca_cert: Some(t.cert_path.clone()),
+                    server_name: None,
+                    insecure_skip_verify: true,
+                }),
+                autoapprove: false,
+                ..AdminAgentConfig::default()
+            });
+        let options = MainAgentOptions {
+            root: crate::fleet::store_util::sibling(
+                state.cfg.token_store_path.as_deref(),
+                "main_agent",
+            ),
+            design,
+        };
+        let main = MainAgentHub::new(state.admin_core(), agent_cfg.clone(), options)?;
+        state.set_main_hub(main);
+        if telegram.enabled || telegram.bot_token.is_some() {
+            let hub = TelegramHub::spawn(telegram, state.admin_core(), agent_cfg, None)?;
+            state.set_telegram_hub(Some(hub));
+        }
+    }
 
     let listener = tokio::net::TcpListener::bind(&server.listen)
         .await
@@ -875,5 +1118,33 @@ mod tests {
         assert!(!flags(&["bin", "serve"]));
         assert!(!flags(&["bin", "--x", "serve"]));
         assert!(flags(&["bin", "serve", "--listen", "a"]));
+    }
+
+    #[tokio::test]
+    async fn reset_totp_cli_flag_removes_record_and_exits_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_store = dir.path().join("tokens.json");
+        let totp_path = dir.path().join("totp.json");
+        let store = crate::admin::totp::TotpStore::open(Some(totp_path.clone())).unwrap();
+        let ch = store
+            .start_enroll("cli:admin", "admin", 1_700_000_000)
+            .unwrap();
+        let sec = crate::admin::totp::base32_decode(&ch.secret_b32).unwrap();
+        let code = crate::admin::totp::totp_at_time(&sec, 1_700_000_000);
+        store
+            .confirm_enroll("cli:admin", &code, 1_700_000_000)
+            .unwrap();
+        assert!(store.is_enrolled("cli:admin"));
+
+        let args = parse(&[
+            "--token-store",
+            token_store.to_str().unwrap(),
+            "--reset-totp",
+            "cli:admin",
+        ]);
+        run(args, true, true).await.unwrap();
+
+        let reopened = crate::admin::totp::TotpStore::open(Some(totp_path)).unwrap();
+        assert!(!reopened.is_enrolled("cli:admin"));
     }
 }

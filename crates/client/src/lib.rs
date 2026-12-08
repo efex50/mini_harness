@@ -1,8 +1,12 @@
+pub mod admin_http;
 pub mod ansi_filter;
 pub mod cast_player;
 pub mod debug_cmd;
+pub mod design;
 pub mod diag;
+pub mod escalation;
 pub mod log_forwarder;
+pub mod main_client;
 pub mod nvim_bridge;
 pub mod nvim_launcher;
 pub mod pty_relay;

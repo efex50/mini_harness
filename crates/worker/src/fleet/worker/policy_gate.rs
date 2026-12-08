@@ -6,7 +6,7 @@
 use harness_core::lease::{AuditChain, LeaseRef, LeaseStore, LeaseUse, TaskLease};
 use harness_core::policy::{
     CAP_ACTION_PREFIX, CAP_FILES_READ, CAP_FILES_WRITE, CAP_SHELL, PathAccess, PolicyEnvelope,
-    WorkerPolicy, canonical_policy_path, run_action, verify_policy_envelope, write_atomic_private,
+    WorkerPolicy, run_action, verify_policy_envelope, write_atomic_private,
 };
 
 use super::*;
@@ -43,34 +43,8 @@ impl PolicyHost {
         let policy = WorkerPolicy::load(path)?;
         policy.check_executables()?;
         let path = std::fs::canonicalize(path)?;
-        let identity = cfg
-            .identity_file
-            .clone()
-            .unwrap_or_else(default_worker_identity_path);
-        let audit_path = cfg.audit_log_file.clone().unwrap_or_else(|| {
-            identity
-                .parent()
-                .map_or_else(PathBuf::new, Path::to_path_buf)
-                .join("worker-audit.jsonl")
-        });
-        let audit = AuditChain::open(&audit_path)?;
-        let protected = [
-            Some(path.clone()),
-            cfg.policy_keys_dir.clone(),
-            Some(audit.path().to_path_buf()),
-            Some(identity),
-            cfg.activation_token_file.clone(),
-            cfg.managed_config_file.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|p| {
-            std::path::absolute(&p)
-                .ok()
-                .and_then(|abs| canonical_policy_path(&abs).ok())
-                .unwrap_or(p)
-        })
-        .collect();
+        let audit = AuditChain::open(&scope::audit_log_path(cfg))?;
+        let protected = scope::protected_paths(cfg);
         audit.append(
             "policy_applied",
             None,
@@ -87,6 +61,12 @@ impl PolicyHost {
 
     pub(super) fn policy(&self) -> Arc<WorkerPolicy> {
         Arc::clone(&self.policy.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// L3 opt-in of the active policy.
+    #[cfg(feature = "acp")]
+    pub(super) fn allows_scope_leases(&self) -> bool {
+        self.policy().allow_scope_leases
     }
 
     fn is_protected(&self, canonical: &Path) -> bool {
@@ -395,7 +375,9 @@ impl WorkerRuntime {
             | "worker/policy_update"
             | "worker/lease_grant"
             | "worker/lease_revoke"
-            | "worker/task_ended" => Ok(()),
+            | "worker/task_ended"
+            // Checked against --max-project-escape and [paths].deny by its handler.
+            | "scope/grant" => Ok(()),
             "tunnel/open" => Err(denied(
                 "port forwarding is not available while --policy-file is active",
             )),
@@ -538,6 +520,7 @@ impl WorkerRuntime {
         let removed = self.lease_state().store.revoke(lease_id);
         let keys = self.take_held(|h| h.leases.iter().any(|(id, _)| id == lease_id));
         let found = removed.is_some() || !keys.is_empty();
+        self.revoke_lease_scopes(removed.as_slice()).await;
         self.audit_removed("lease_revoked", removed.as_slice(), "revoked");
         self.close_held(keys).await;
         found
@@ -547,6 +530,7 @@ impl WorkerRuntime {
         let removed = self.lease_state().store.end_task(task_id);
         let keys = self.take_held(|h| h.leases.iter().any(|(_, task)| task == task_id));
         self.audit_removed("lease_revoked", &removed, "task_ended");
+        self.revoke_lease_scopes(&removed).await;
         self.close_held(keys).await;
         removed.len()
     }
@@ -554,21 +538,82 @@ impl WorkerRuntime {
     pub(super) async fn drop_all_leases(&self, reason: &str) {
         let removed = self.lease_state().store.clear();
         self.audit_removed("lease_revoked", &removed, reason);
+        self.revoke_lease_scopes(&removed).await;
         let keys = self.take_held(|_| true);
         self.close_held(keys).await;
     }
 
     pub(super) async fn handle_lease_grant(&self, req: IncomingRequest) {
-        let result = self.grant_lease(req.params);
+        let result = match serde_json::from_value::<TaskLease>(req.params) {
+            Ok(lease) if lease.scope.is_some() => self.grant_scope_lease(lease).await,
+            Ok(lease) => self.grant_lease(lease),
+            Err(err) => Err(invalid(err)),
+        };
         reply(req.responder, result).await;
     }
 
-    fn grant_lease(&self, params: Value) -> Result<Value, Denial> {
+    /// L3: a signed path lease, added to the running task's scope.
+    async fn grant_scope_lease(&self, lease: TaskLease) -> Result<Value, Denial> {
+        // Held while applying so the task cannot end in between.
+        let tasks = self.active_tasks.lock().await;
+        let result = self.admit_scope_lease(
+            &lease,
+            tasks
+                .get(&lease.task_id)
+                .filter(|e| !*e.cancel_tx.borrow())
+                .map(|e| &e.scope),
+        );
+        match result {
+            Ok(ttl) => {
+                wlog!(
+                    self,
+                    "scope lease granted id={} capability={} ttl_secs={ttl}",
+                    lease.lease_id,
+                    lease.capability
+                );
+                Ok(json!({ "lease_id": lease.lease_id, "ttl_secs": ttl }))
+            }
+            Err(err) => {
+                self.audit_scope_lease_denied(&lease, &format!("{err:#}"));
+                Err(denied(format!("lease rejected: {err:#}")))
+            }
+        }
+    }
+
+    fn admit_scope_lease(
+        &self,
+        lease: &TaskLease,
+        scope: Option<&ScopeSet>,
+    ) -> anyhow::Result<u64> {
+        let host = self
+            .host
+            .as_deref()
+            .context("leases need a local policy (--policy-file)")?;
+        let scope = scope.context("the lease's task is not active")?;
+        // Policy is read under the lease lock so an update cannot slip in between.
+        let mut state = self.lease_state();
+        let policy = host.policy();
+        let (path, access) = self.check_scope_lease(&policy, lease)?;
+        let deadline = state.store.grant(
+            lease.clone(),
+            &self.cfg.id,
+            policy.max_lease_ttl_secs,
+            &policy.lease_keys,
+            now_ms() / 1000,
+            Instant::now(),
+        )?;
+        self.apply_scope_lease(scope, lease, path, access, deadline)
+            .inspect_err(|_| {
+                state.store.revoke(&lease.lease_id);
+            })?;
+        Ok(deadline.saturating_duration_since(Instant::now()).as_secs())
+    }
+
+    fn grant_lease(&self, lease: TaskLease) -> Result<Value, Denial> {
         let host = self
             .host
             .as_deref()
             .ok_or_else(|| denied("leases need a local policy (--policy-file)"))?;
-        let lease: TaskLease = serde_json::from_value(params).map_err(invalid)?;
         let now_unix = now_ms() / 1000;
         let (policy, result) = {
             // Policy is read under the lease lock so an update cannot slip in between.
@@ -782,6 +827,7 @@ impl WorkerRuntime {
         match swapped {
             Ok((serial, key_id, removed)) => {
                 self.audit_removed("lease_revoked", &removed, "policy_update");
+                self.revoke_lease_scopes(&removed).await;
                 // Anything already running was allowed by the old policy: stop it.
                 let mut keys: Vec<(HeldKind, String)> = Vec::new();
                 #[cfg(all(unix, feature = "shell-pty"))]

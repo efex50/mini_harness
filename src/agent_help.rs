@@ -1,0 +1,167 @@
+//! Concise, high-signal CLI reference tailored for AI agents invoking `mini_harness`.
+
+/// Returns `true` if `args` (including `argv[0]`) requests the agent help guide.
+///
+/// Recognized forms:
+/// - `mini_harness -h agent` / `mini_harness -h agents`
+/// - `mini_harness --help agent` / `mini_harness --help agents`
+/// - `mini_harness help agent` / `mini_harness help agents`
+/// - `mini_harness --help-agent`
+pub fn is_agent_help_request(args: &[String]) -> bool {
+    let rest = args.get(1..).unwrap_or(&[]);
+    match rest {
+        [flag] => flag == "--help-agent",
+        [first, second] => {
+            matches!(first.as_str(), "-h" | "--help" | "help")
+                && matches!(second.to_ascii_lowercase().as_str(), "agent" | "agents")
+        }
+        _ => false,
+    }
+}
+
+/// Prints the agent guide to stdout if requested and returns `true`.
+pub fn maybe_print_agent_help(args: &[String]) -> bool {
+    if is_agent_help_request(args) {
+        print!("{AGENT_HELP}");
+        true
+    } else {
+        false
+    }
+}
+
+pub const AGENT_HELP: &str = r#"mini_harness — AI Agent Usage Guide
+===================================
+
+1. ONE-SHOT AUTOMATION (non-interactive)
+----------------------------------------
+Run a single autonomous task and exit:
+  mini_harness --backend claude --model sonnet --cwd /path/to/repo \
+    --permission auto-all --output-filter clean --no-history \
+    -p "Your task prompt"
+
+Key flags:
+  --backend <agy|claude|claude-adapter|opencode|gemini|custom>
+  --model <name>                Model override (or backend/model in advise)
+  --reasoning <low|medium|high> Reasoning effort (alias: --effort)
+  --permission <mode>           auto-read (default) | plan | ask | auto-all
+  --output-filter <mode>        raw | clean (text+errors) | final (last answer only)
+                                Shortcuts: --quiet-tools (=clean), --final-only (=final)
+  --no-history                  Do not persist this run to session history
+  -c / -r <id>                  Continue latest or resume specific session
+  --allow-outside-workspace     Needed if shell commands must access paths outside --cwd
+                                (e.g. ~/.cargo, ~/.rustup). Without it, bwrap hides $HOME.
+
+2. SUBAGENT ORCHESTRATION (`subagent` MCP tool)
+-----------------------------------------------
+Inside a harness session (default MCP enabled), the agent can spawn child agents
+in parallel using the `subagent` MCP tool:
+  - action="spawn":   Start a background subagent. Params: prompt, role ("fast"|"coder"|"designer"),
+                      backend ("claude"|"agy"|"opencode"), model, cwd, scope_grants.
+  - action="wait":    Wait for one or more spawned subagents to finish.
+  - action="status":  Inspect running/completed subagents.
+  - action="message": Send a follow-up message to an existing subagent.
+  - action="cancel":  Cancel a running subagent.
+  - action="advise":  Read-only senior advisor consultation (no file edits).
+
+Tips:
+  - Assign disjoint file sets when spawning parallel subagents to avoid edit conflicts.
+  - Check configured roles & per-process session caps: `mini_harness settings`
+  - Multiple subagents on the same backend share pooled ACP processes up to `session_cap`.
+
+3. BUILT-IN HARNESS TOOLS & TOOLSETS
+------------------------------------
+MCP tools exposed to the agent by default:
+  ls, read, edit, search, shell, subagent (+ scope_request, skill_read, design_review)
+
+Restrict capabilities per run:
+  --toolset <read-only|worker|cli|interactive|all>
+  --tools <spec>       Comma-separated tools/groups/toolsets (e.g. "ls,read,search")
+  --no-mcp             Disable harness MCP server completely
+  --allow-agent-tools  Also allow the backend's own native tools alongside harness MCP
+
+Direct deterministic tool execution (no LLM turn):
+  mini_harness tool <ls|read|edit|search|shell|subagent> [args...]
+
+4. SPECIALIZED SUBCOMMANDS FOR AGENTS
+-------------------------------------
+  advise   One-shot consultation (tool-less by default; reads piped stdin):
+           cat plan.md | mini_harness advise --model claude/opus --fallback agy/claude-opus-5-5
+           mini_harness advise --read-only "Audit crates/server/src/admin/auth.rs"
+
+  design   Multi-model architectural review loop (`design_loop`):
+           mini_harness design --help
+
+  fleet    Control remote worker nodes (requires server + ctl token):
+           mini_harness fleet -s HOST:7878 --tls --tls-ca cert.pem list
+           mini_harness fleet -s HOST:7878 exec tag:linux -- uname -a
+           mini_harness fleet -s HOST:7878 prompt <worker> -p "Run tests"
+
+  main     Attach to a server's Main Agent REPL:
+           MINI_HARNESS_MAIN_TOKEN=... mini_harness main HOST:7878 --tls --tls-ca cert.pem
+
+  settings View or configure defaults (roles, compact-model, advisor, session caps):
+           mini_harness settings
+
+5. ENVIRONMENT & PERFORMANCE TIPS
+---------------------------------
+  CLAUDE_ACP_CMD               Path to pre-installed `claude-agent-acp` binary for instant
+                               startup and to avoid parallel `npx` ETXTBSY races.
+  MINI_HARNESS_SERVER          Default server HOST[:PORT]
+  MINI_HARNESS_TOKEN           Client/ctl auth token
+  MINI_HARNESS_TLS_CA          Custom CA PEM path
+  MINI_HARNESS_MAIN_TOKEN      Main Agent token (for `main` / `ui --main`)
+  MINI_HARNESS_ADMIN_TOKEN     Admin HTTP token (for `ui --admin-url`)
+
+Run `mini_harness --help` for full CLI flags or `mini_harness <subcommand> --help` for details.
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn matches_agent_help_invocations() {
+        assert!(is_agent_help_request(&s(&["mini_harness", "-h", "agent"])));
+        assert!(is_agent_help_request(&s(&[
+            "mini_harness",
+            "--help",
+            "agent"
+        ])));
+        assert!(is_agent_help_request(&s(&[
+            "mini_harness",
+            "help",
+            "agent"
+        ])));
+        assert!(is_agent_help_request(&s(&[
+            "mini_harness",
+            "-h",
+            "AGENTS"
+        ])));
+        assert!(is_agent_help_request(&s(&[
+            "mini_harness",
+            "--help-agent"
+        ])));
+    }
+
+    #[test]
+    fn ignores_non_agent_help_invocations() {
+        assert!(!is_agent_help_request(&s(&["mini_harness"])));
+        assert!(!is_agent_help_request(&s(&["mini_harness", "-h"])));
+        assert!(!is_agent_help_request(&s(&["mini_harness", "--help"])));
+        assert!(!is_agent_help_request(&s(&[
+            "mini_harness",
+            "help",
+            "serve"
+        ])));
+        assert!(!is_agent_help_request(&s(&[
+            "mini_harness",
+            "serve",
+            "-h",
+            "agent"
+        ])));
+    }
+}

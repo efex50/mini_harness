@@ -90,9 +90,11 @@ async fn harness(guacd: Option<SocketAddr>) -> Harness {
             fleet_addr: fleet.to_string(),
             fleet_tls: None,
             autoapprove: false,
+            ..AdminAgentConfig::default()
         },
         shell_recording: ShellRecording::Off,
         shell_record_input: false,
+        rate_limit_rpm: None,
     };
     let core = state.admin_core();
     let agent = AdminAgent::new(core.clone(), cfg.agent_cfg.clone());

@@ -162,10 +162,7 @@ mod tests {
             find_backend("OpenCode-ACP").unwrap().preset(),
             BackendPreset::OpenCode
         );
-        assert_eq!(
-            find_backend("opencode").unwrap().id(),
-            "opencode"
-        );
+        assert_eq!(find_backend("opencode").unwrap().id(), "opencode");
         assert!(find_backend("custom").is_none());
         assert!(find_backend("unknown").is_none());
 
@@ -210,9 +207,7 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert!(opencode_ids.contains(&"opencode/big-pickle".to_string()));
-        assert!(opencode_ids
-            .iter()
-            .all(|id| id.starts_with("opencode/")));
+        assert!(opencode_ids.iter().all(|id| id.starts_with("opencode/")));
 
         assert!(catalog_models_for(BackendPreset::Custom).is_empty());
     }
@@ -277,7 +272,9 @@ mod tests {
         assert!(level_ids(BackendPreset::Claude, Some("claude-haiku-4-5-20251001")).is_empty());
         assert_eq!(
             level_ids(BackendPreset::OpenCode, Some("opencode/big-pickle")),
-            vec!["default", "minimal", "low", "medium", "high", "xhigh", "max"]
+            vec![
+                "default", "minimal", "low", "medium", "high", "xhigh", "max"
+            ]
         );
         assert!(level_ids(BackendPreset::Custom, Some("anything")).is_empty());
 
@@ -288,14 +285,15 @@ mod tests {
         assert_eq!(agy_defaults, vec!["low", "medium", "high"]);
         assert!(default_reasoning_levels_for(BackendPreset::Custom).is_empty());
 
-        let opencode_defaults: Vec<String> =
-            default_reasoning_levels_for(BackendPreset::OpenCode)
-                .into_iter()
-                .map(|m| m.id)
-                .collect();
+        let opencode_defaults: Vec<String> = default_reasoning_levels_for(BackendPreset::OpenCode)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         assert_eq!(
             opencode_defaults,
-            vec!["default", "minimal", "low", "medium", "high", "xhigh", "max"]
+            vec![
+                "default", "minimal", "low", "medium", "high", "xhigh", "max"
+            ]
         );
     }
 }

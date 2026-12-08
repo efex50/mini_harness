@@ -1539,19 +1539,16 @@ for line in sys.stdin:
             vec!["ls", "read", "edit", "shell", "search", "subagent"]
         );
 
-        let ro = resolve_allowed_tools(Some(Toolset::ReadOnly), None, Toolset::Interactive)
-            .unwrap();
+        let ro =
+            resolve_allowed_tools(Some(Toolset::ReadOnly), None, Toolset::Interactive).unwrap();
         assert_eq!(ro, vec!["ls", "read", "search"]);
 
         let spec = resolve_allowed_tools(None, Some("workspace-read,exec"), Toolset::Cli).unwrap();
         assert_eq!(spec, vec!["ls", "read", "shell", "search"]);
 
-        let err = resolve_allowed_tools(
-            Some(Toolset::ReadOnly),
-            Some("read"),
-            Toolset::Interactive,
-        )
-        .unwrap_err();
+        let err =
+            resolve_allowed_tools(Some(Toolset::ReadOnly), Some("read"), Toolset::Interactive)
+                .unwrap_err();
         assert!(
             err.to_string()
                 .contains("--toolset and --tools cannot be combined")

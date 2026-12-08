@@ -128,8 +128,7 @@ pub fn save_profiles(path: &Path, profiles: &FleetProfiles) -> anyhow::Result<()
         file.write_all(b"\n")?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed to replace {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
     Ok(())
 }
 
@@ -286,9 +285,15 @@ mod tests {
 
         // A second profile does not steal the default; --set-default does.
         upsert_profile(&path, "lab", profile("10.0.0.5:7878", None), false).unwrap();
-        assert_eq!(load_profiles(&path).unwrap().default.as_deref(), Some("prod"));
+        assert_eq!(
+            load_profiles(&path).unwrap().default.as_deref(),
+            Some("prod")
+        );
         upsert_profile(&path, "lab", profile("10.0.0.5:7878", None), true).unwrap();
-        assert_eq!(load_profiles(&path).unwrap().default.as_deref(), Some("lab"));
+        assert_eq!(
+            load_profiles(&path).unwrap().default.as_deref(),
+            Some("lab")
+        );
     }
 
     #[test]

@@ -9,8 +9,10 @@ use serde_json::{Value, json};
 
 use crate::admin::groups::GroupStore;
 use crate::admin::oidc::{DeviceOwnerStore, FlowStore, OidcConfig};
+use crate::admin::totp::TotpStore;
 use crate::fleet::AdminCore;
 use crate::fleet::audit::AuditActor;
+use crate::fleet::events::FleetEvent;
 use crate::fleet::inventory::DetailedInventoryStore;
 use crate::fleet::proto::Selector;
 use crate::fleet::registry::{HealthHistory, HealthSample};
@@ -40,6 +42,7 @@ pub struct Rmm {
     pub oidc: Option<OidcConfig>,
     pub oidc_flows: FlowStore,
     pub oidc_discovery: tokio::sync::OnceCell<crate::admin::oidc::Discovery>,
+    pub totp: Arc<TotpStore>,
 }
 
 impl Rmm {
@@ -60,6 +63,7 @@ impl Rmm {
             oidc: OidcConfig::load(at("oidc.json").as_deref())?,
             oidc_flows: FlowStore::default(),
             oidc_discovery: Default::default(),
+            totp: Arc::new(TotpStore::open(at("totp.json"))?),
         })
     }
 
@@ -250,7 +254,12 @@ impl AdminCore {
                 );
                 let mut data = detail;
                 data["worker"] = json!(d.worker_id);
-                rmm.webhooks.emit("task.failed", data);
+                rmm.webhooks.emit("task.failed", data.clone());
+                core.emit_fleet_event(FleetEvent::RmmAlert {
+                    event: "task.failed".to_string(),
+                    data,
+                    ts_ms: now_unix().saturating_mul(1000),
+                });
             }
         });
     }
@@ -304,7 +313,13 @@ impl AdminCore {
             .collect();
         for id in gone {
             st.online.remove(&id);
-            rmm.webhooks.emit("worker.offline", json!({ "worker": id }));
+            let data = json!({ "worker": id });
+            rmm.webhooks.emit("worker.offline", data.clone());
+            self.emit_fleet_event(FleetEvent::RmmAlert {
+                event: "worker.offline".to_string(),
+                data,
+                ts_ms: now.saturating_mul(1000),
+            });
         }
         for w in &live {
             let id = w.info.id.clone();
@@ -325,10 +340,13 @@ impl AdminCore {
                 if sample.disk_pct < DISK_HIGH_PCT {
                     st.disk_high.remove(&id);
                 } else if st.disk_high.insert(id.clone()) {
-                    rmm.webhooks.emit(
-                        "disk.high",
-                        json!({ "worker": id, "disk_pct": sample.disk_pct.round() }),
-                    );
+                    let data = json!({ "worker": id, "disk_pct": sample.disk_pct.round() });
+                    rmm.webhooks.emit("disk.high", data.clone());
+                    self.emit_fleet_event(FleetEvent::RmmAlert {
+                        event: "disk.high".to_string(),
+                        data,
+                        ts_ms: now.saturating_mul(1000),
+                    });
                 }
             }
         }
@@ -346,14 +364,17 @@ impl AdminCore {
                 rec.status.as_str(),
                 "failed" | "error" | "timeout" | "partial"
             ) {
-                rmm.webhooks.emit(
-                    "task.failed",
-                    json!({
-                        "task_id": rec.id,
-                        "workers": rec.workers,
-                        "status": rec.status,
-                    }),
-                );
+                let data = json!({
+                    "task_id": rec.id,
+                    "workers": rec.workers,
+                    "status": rec.status,
+                });
+                rmm.webhooks.emit("task.failed", data.clone());
+                self.emit_fleet_event(FleetEvent::RmmAlert {
+                    event: "task.failed".to_string(),
+                    data,
+                    ts_ms: now.saturating_mul(1000),
+                });
             }
         }
         // Keep only ids that can still show up again.
@@ -362,11 +383,19 @@ impl AdminCore {
         if now >= st.last_slow + 60 {
             st.last_slow = now;
             for t in self.tokens.list() {
-                if t.expiring_soon && st.expiring.insert(t.id.clone()) {
-                    rmm.webhooks.emit(
-                        "token.expiring",
-                        json!({ "token_id": t.id, "name": t.name, "expires_at": t.expires_at }),
-                    );
+                if t.expiring_soon
+                    && !t.exhausted
+                    && t.bound_worker.is_none()
+                    && st.expiring.insert(t.id.clone())
+                {
+                    let data =
+                        json!({ "token_id": t.id, "name": t.name, "expires_at": t.expires_at });
+                    rmm.webhooks.emit("token.expiring", data.clone());
+                    self.emit_fleet_event(FleetEvent::RmmAlert {
+                        event: "token.expiring".to_string(),
+                        data,
+                        ts_ms: now.saturating_mul(1000),
+                    });
                 }
             }
             rmm.usage.flush(now);

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,9 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::fleet::proto::{b64_decode, b64_encode, digest_hex};
-use crate::policy::{CLOCK_SKEW_SECS, is_valid_capability, push_field};
+use crate::policy::{
+    CAP_FILES_READ, CAP_FILES_WRITE, CAP_SHELL, CLOCK_SKEW_SECS, is_valid_capability, push_field,
+};
 
 const SIGN_DOMAIN: &[u8] = b"MHLEASEv1";
+/// Domain of path-scoped leases; additionally binds [`TaskLease::scope`].
+const SIGN_DOMAIN_V2: &[u8] = b"MHLEASEv2";
+const MAX_SCOPE_LEN: usize = 4096;
 const MAX_ACTIVE_LEASES: usize = 256;
 const MAX_SEEN_LEASE_IDS: usize = 16 * 1024;
 const MAX_ID_LEN: usize = 128;
@@ -35,6 +40,10 @@ pub struct TaskLease {
     pub expires_at: u64,
     #[serde(default)]
     pub max_uses: Option<u32>,
+    /// Absolute path on the worker this lease widens the task to (v2). A scoped lease is only
+    /// a path grant: [`LeaseStore::authorize`] never accepts it as a plain capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     /// Base64 Ed25519 signature by the server lease key.
     #[serde(default)]
     pub signature: String,
@@ -42,7 +51,11 @@ pub struct TaskLease {
 
 impl TaskLease {
     fn signed_bytes(&self) -> Vec<u8> {
-        let mut out = SIGN_DOMAIN.to_vec();
+        let mut out = match self.scope {
+            Some(_) => SIGN_DOMAIN_V2,
+            None => SIGN_DOMAIN,
+        }
+        .to_vec();
         for field in [
             &self.lease_id,
             &self.task_id,
@@ -56,6 +69,9 @@ impl TaskLease {
         push_field(&mut out, &self.expires_at.to_be_bytes());
         let uses = self.max_uses.map(u32::to_be_bytes);
         push_field(&mut out, uses.as_ref().map_or(&[][..], |u| &u[..]));
+        if let Some(scope) = &self.scope {
+            push_field(&mut out, scope.as_bytes());
+        }
         out
     }
 
@@ -113,7 +129,8 @@ impl LeaseStore {
     }
 
     /// Validates and stores a lease. The caller must already have checked the policy ceiling.
-    /// `trusted_keys` empty means the authenticated server channel is the only authority.
+    /// `trusted_keys` empty means the authenticated server channel is the only authority,
+    /// except for scoped (v2) leases, which always need a trusted signature.
     pub fn grant(
         &mut self,
         lease: TaskLease,
@@ -134,6 +151,25 @@ impl LeaseStore {
         }
         if !trusted_keys.is_empty() && !trusted_keys.iter().any(|k| lease.verify(k)) {
             bail!("lease signature is missing or not from a trusted lease key");
+        }
+        if let Some(scope) = &lease.scope {
+            if trusted_keys.is_empty() {
+                bail!("scoped leases require a trusted lease key");
+            }
+            let path = Path::new(scope);
+            if !path.is_absolute()
+                || scope.len() > MAX_SCOPE_LEN
+                || scope.chars().any(char::is_control)
+                || path.components().any(|c| c == Component::ParentDir)
+            {
+                bail!("invalid lease scope");
+            }
+            if !matches!(
+                lease.capability.as_str(),
+                CAP_FILES_READ | CAP_FILES_WRITE | CAP_SHELL
+            ) {
+                bail!("capability `{}` cannot carry a path scope", lease.capability);
+            }
         }
         if lease.worker_id != worker_id {
             bail!("lease is addressed to a different worker");
@@ -188,7 +224,9 @@ impl LeaseStore {
             .by_task
             .values_mut()
             .flatten()
-            .filter(|a| a.deadline > now && a.lease.capability == capability)
+            .filter(|a| {
+                a.deadline > now && a.lease.capability == capability && a.lease.scope.is_none()
+            })
             .filter(|a| {
                 reference.is_none_or(|r| {
                     r.lease_id == a.lease.lease_id
@@ -391,6 +429,7 @@ mod tests {
             issued_at: 1000,
             expires_at: 1600,
             max_uses: None,
+            scope: None,
             signature: String::new(),
         }
     }
@@ -488,6 +527,22 @@ mod tests {
     }
 
     #[test]
+    fn scoped_lease_smoke() {
+        let (mut s, now) = (LeaseStore::new(), Instant::now());
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        let keys = vec![b64_encode(&public)];
+        let mut l = lease("l1", "t1", "shell");
+        l.scope = Some("/opt/data".into());
+        assert!(grant(&mut s, l.clone(), now).is_err(), "unsigned v2");
+        l.sign(&pkcs8).unwrap();
+        let mut stripped = l.clone();
+        stripped.scope = None;
+        assert!(!stripped.verify(&keys[0]));
+        s.grant(l, "w1", 900, &keys, 1000, now).unwrap();
+        assert!(s.authorize("shell", None, now).is_err());
+    }
+
+    #[test]
     fn audit_chain_is_tamper_evident_and_private() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
@@ -521,5 +576,169 @@ mod tests {
             .collect();
         std::fs::write(&path, without_middle).unwrap();
         assert!(verify_chain(&path).is_err(), "removed entry");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MHLEASEv2 (path-scoped) security coverage
+    // -----------------------------------------------------------------------------------------
+
+    fn scoped(id: &str, cap: &str, scope: &str) -> TaskLease {
+        let mut l = lease(id, "t1", cap);
+        l.scope = Some(scope.into());
+        l
+    }
+
+    #[test]
+    fn v2_domain_separation_and_round_trip() {
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        let key = b64_encode(&public);
+
+        let mut v1 = lease("l1", "t1", "files.read");
+        assert!(v1.signed_bytes().starts_with(b"MHLEASEv1"));
+        v1.sign(&pkcs8).unwrap();
+        assert!(v1.verify(&key), "v1 lease (scope: None) still verifies");
+
+        let mut v2 = scoped("l2", "files.write", "/srv/projB");
+        assert!(v2.signed_bytes().starts_with(b"MHLEASEv2"));
+        v2.sign(&pkcs8).unwrap();
+        assert!(v2.verify(&key));
+
+        // Same fields, different domain: the signed bytes never collide.
+        let mut as_v1 = v2.clone();
+        as_v1.scope = None;
+        assert_ne!(as_v1.signed_bytes(), v2.signed_bytes());
+        assert!(!as_v1.verify(&key), "stripping the scope breaks the signature");
+
+        // A v1 signature cannot be upgraded into a scoped lease.
+        let mut upgraded = v1.clone();
+        upgraded.scope = Some("/".into());
+        assert!(!upgraded.verify(&key));
+
+        // Wrong key, empty and garbage signatures.
+        let (_, other_public) = generate_ed25519_keypair().unwrap();
+        assert!(!v2.verify(&b64_encode(&other_public)));
+        let mut unsigned = v2.clone();
+        unsigned.signature = String::new();
+        assert!(!unsigned.verify(&key));
+        unsigned.signature = "!!not-base64!!".into();
+        assert!(!unsigned.verify(&key));
+        assert!(!v2.verify("!!not-base64!!"));
+    }
+
+    #[test]
+    fn v2_signature_fails_when_scope_is_tampered() {
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        let key = b64_encode(&public);
+        let mut l = scoped("l1", "files.write", "/srv/projB");
+        l.sign(&pkcs8).unwrap();
+        for evil in [
+            "/srv/projB/..",
+            "/srv/projB/../../etc",
+            "/srv",
+            "/",
+            "/srv/projBB",
+            "/srv/projB/",
+            "/srv/projB\0",
+            "/home/user/.ssh",
+        ] {
+            let mut t = l.clone();
+            t.scope = Some(evil.into());
+            assert!(!t.verify(&key), "tampered scope {evil:?} must not verify");
+        }
+        // Every other bound field is still covered under v2.
+        let mut t = l.clone();
+        t.capability = "shell".into();
+        assert!(!t.verify(&key));
+        let mut t = l.clone();
+        t.max_uses = Some(5);
+        assert!(!t.verify(&key));
+        let mut t = l.clone();
+        t.expires_at += 1;
+        assert!(!t.verify(&key));
+        let mut t = l.clone();
+        t.worker_id = "w2".into();
+        assert!(!t.verify(&key));
+
+        // And the store refuses the tampered lease outright.
+        let mut s = LeaseStore::new();
+        let mut t = l.clone();
+        t.scope = Some("/etc".into());
+        assert!(
+            s.grant(t, "w1", 900, &[key.clone()], 1000, Instant::now())
+                .is_err()
+        );
+        assert!(
+            s.grant(l, "w1", 900, &[key], 1000, Instant::now())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn v1_json_backward_compatible() {
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        let key = b64_encode(&public);
+        let mut l = lease("l1", "t1", "shell");
+        l.sign(&pkcs8).unwrap();
+        let wire = serde_json::to_value(&l).unwrap();
+        assert!(wire.get("scope").is_none(), "v1 wire form omits scope");
+
+        // A v1 peer that never heard of `scope`.
+        let legacy = json!({
+            "lease_id": "l1", "task_id": "t1", "principal": "user:alice", "worker_id": "w1",
+            "capability": "shell", "issued_at": 1000, "expires_at": 1600,
+            "signature": l.signature,
+        });
+        let parsed: TaskLease = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.scope, None);
+        assert_eq!(parsed.max_uses, None);
+        assert!(parsed.verify(&key));
+
+        let mut v2 = scoped("l2", "files.read", "/srv/x");
+        v2.sign(&pkcs8).unwrap();
+        let back: TaskLease =
+            serde_json::from_str(&serde_json::to_string(&v2).unwrap()).unwrap();
+        assert_eq!(back, v2);
+        assert!(back.verify(&key));
+
+        let mut unknown = serde_json::to_value(&v2).unwrap();
+        unknown["scope_v3"] = json!("/");
+        assert!(serde_json::from_value::<TaskLease>(unknown).is_err());
+    }
+
+    #[test]
+    fn v2_grant_validation_table() {
+        let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+        let keys = vec![b64_encode(&public)];
+        let long = format!("/{}", "a".repeat(MAX_SCOPE_LEN));
+        let cases: Vec<(TaskLease, bool, &str)> = vec![
+            (scoped("a", "files.read", "/srv/x"), true, "read scope"),
+            (scoped("b", "files.write", "/srv/x"), true, "write scope"),
+            (scoped("c", "shell", "/srv/x"), true, "shell scope"),
+            (scoped("d", "files.read", "srv/x"), false, "relative"),
+            (scoped("e", "files.read", "/srv/../etc"), false, "parent dir"),
+            (scoped("f", "files.read", "/srv/x\n"), false, "control char"),
+            (scoped("g", "files.read", &long), false, "too long"),
+            (scoped("h", "action:deploy", "/srv/x"), false, "action cannot be scoped"),
+        ];
+        let mut s = LeaseStore::new();
+        for (mut l, ok, why) in cases {
+            l.sign(&pkcs8).unwrap();
+            let got = s.grant(l, "w1", 900, &keys, 1000, Instant::now());
+            assert_eq!(got.is_ok(), ok, "{why}: {got:?}");
+        }
+        // Scoped leases never authorize a bare capability, and end with their task.
+        let now = Instant::now();
+        assert!(s.authorize("files.read", None, now).is_err());
+        assert!(s.authorize("shell", None, now).is_err());
+        let ended = s.end_task("t1");
+        assert_eq!(ended.len(), 3);
+        assert!(ended.iter().all(|l| l.scope.as_deref() == Some("/srv/x")));
+        assert_eq!(s.active_count(), 0);
+
+        // Without trusted keys a v2 lease is refused even if signed.
+        let mut l = scoped("z", "files.read", "/srv/x");
+        l.sign(&pkcs8).unwrap();
+        let err = s.grant(l, "w1", 900, &[], 1000, now).unwrap_err();
+        assert!(err.to_string().contains("trusted"), "{err}");
     }
 }

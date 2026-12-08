@@ -1,0 +1,623 @@
+use super::*;
+
+impl UiActor {
+    // ----- per-tab sessions -------------------------------------------------
+
+    pub(super) fn connect_tab(&mut self, id: &str) {
+        if self.is_main_tab(id) {
+            self.connect_main(id);
+            return;
+        }
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        if tab.connecting || tab.session.is_some() {
+            return;
+        }
+        let Some(spec) = tab.spec.clone() else {
+            return;
+        };
+        tab.connecting = true;
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        tab.done_tx = Some(done_tx);
+        tab.tasks.retain(|t| !t.is_finished());
+        tab.tasks.push(tokio::spawn(pump_tab_events(
+            id.to_string(),
+            events_rx,
+            done_rx,
+            spec.guard.clone(),
+            self.inbound.clone(),
+        )));
+        let mut config = spec.config.clone();
+        config.permission = tab.permission;
+        tracing::info!(
+            target: "mh::bridge",
+            tab = %id,
+            backend = %config.backend,
+            model = config.model.as_deref().unwrap_or("default"),
+            remote = spec.remote_addr.as_deref().unwrap_or("local"),
+            "connecting agent session"
+        );
+        let escalation = local_escalation_context(events_tx.clone());
+        let switcher = SessionSwitcher {
+            base_config: config,
+            remote_addr: spec.remote_addr,
+            remote_token: spec.remote_token,
+            remote_tls: spec.remote_tls,
+            remote_backend_override: spec.remote_backend_override,
+            events_tx,
+            interactive: true,
+        };
+        let inbound = self.inbound.clone();
+        let tab_id = id.to_string();
+        tab.tasks.push(tokio::spawn(async move {
+            let connect = switcher.connect_initial(&spec.guard);
+            let event = match with_escalation_context(Some(escalation), connect).await {
+                Ok(session) => {
+                    let info = session_info(&session).await;
+                    TabEvent::Ready(Arc::new(session), info)
+                }
+                Err(err) => TabEvent::Failed(format!("{err:#}")),
+            };
+            let event = Event::Tab { tab: tab_id, event };
+            let _ = inbound.send(Inbound::event(event)).await;
+        }));
+        self.emit_tab_status(id);
+    }
+
+    pub(super) fn start_tab_turn(&mut self, id: &str, text: String) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let (Some(session), Some(done)) = (tab.session.clone(), tab.done_tx.clone()) else {
+            return;
+        };
+        let (turn, permission) = (tab.turn, tab.permission);
+        tab.turn_started_at = Some(Instant::now());
+        tracing::info!(
+            target: "mh::bridge",
+            tab = %id,
+            turn,
+            backend = %tab.info.backend,
+            model = tab.info.model.as_deref().unwrap_or("default"),
+            permission = %permission,
+            prompt_bytes = text.len(),
+            "starting turn"
+        );
+        tab.tasks.retain(|t| !t.is_finished());
+        let tab_id = id.to_string();
+        tab.tasks.push(tokio::spawn(async move {
+            *session.permission_mode().write().await = permission;
+            tracing::info!(
+                target: "mh::bridge",
+                tab = %tab_id,
+                turn,
+                "sending session prompt"
+            );
+            let result = session.prompt(&text).await.map_err(|e| format!("{e:#}"));
+            let _ = done.send((turn, result));
+        }));
+    }
+
+    pub(super) fn send_tab_prompt(&mut self, id: &str, text: String) -> Option<SessionEvent> {
+        let tab = self.state.tabs.get_mut(id)?;
+        tab.turn += 1;
+        if tab.spec.is_none() {
+            return Some(SessionEvent::Error {
+                turn: tab.turn,
+                message: "no agent session; restart `ui` without --no-connect".into(),
+            });
+        }
+        if tab.compacting {
+            // Sent once the compaction has finished.
+            tab.pending_prompt = Some(text);
+        } else if tab.session.is_some() {
+            self.start_tab_turn(id, text);
+        } else {
+            tab.pending_prompt = Some(text);
+            self.connect_tab(id);
+        }
+        None
+    }
+
+    pub(super) fn cancel_tab_turn(&mut self, id: &str) -> Option<SessionEvent> {
+        let tab = self.state.tabs.get_mut(id)?;
+        // A prompt still waiting for the connection was never sent.
+        if tab.pending_prompt.take().is_some() {
+            return Some(SessionEvent::Interrupted { turn: tab.turn });
+        }
+        if let Some(session) = tab.session.clone() {
+            tab.tasks.push(tokio::spawn(async move {
+                let _ = session.cancel().await;
+            }));
+        }
+        None
+    }
+
+    /// Mirrors each tab's permission mode into its session, including during a turn.
+    pub(super) async fn apply_tab_permissions(&self) {
+        for tab in self.state.tabs.values() {
+            if let Some(session) = &tab.session {
+                let mode = session.permission_mode();
+                if *mode.read().await != tab.permission {
+                    *mode.write().await = tab.permission;
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_tab_event(&mut self, id: &str, event: TabEvent) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            // The tab closed meanwhile; never leave the agent waiting.
+            match event {
+                TabEvent::Permission { pending, .. } => {
+                    let _ = pending.reply.send(PermissionDecision::Reject);
+                }
+                TabEvent::Ready(session, _) => {
+                    self.tasks
+                        .push(tokio::spawn(close_session(session, Vec::new(), false)));
+                }
+                TabEvent::Compacted {
+                    result: Ok(Some(c)),
+                    ..
+                } => {
+                    self.tasks
+                        .push(tokio::spawn(close_session(c.session, Vec::new(), false)));
+                }
+                _ => {}
+            }
+            return;
+        };
+        let turn = tab.turn;
+        match event {
+            TabEvent::MainReady {
+                client,
+                history,
+                approvals,
+            } => self.main_ready(id, client, history, approvals),
+            TabEvent::Main(event) => self.main_event(id, event),
+            TabEvent::MainClosed => self.main_closed(id),
+            TabEvent::Design { id: design, update } => self.design_update(id, design, update),
+            TabEvent::Ready(session, info) => {
+                tab.connecting = false;
+                let mut contention = None;
+                let resumed = session.resumed_mode();
+                let requested = tab
+                    .spec
+                    .as_mut()
+                    .and_then(|s| s.config.resume_session.take());
+                // A context seed continues under a new session id, which needs its own lock.
+                if requested.is_some_and(|r| r != session.session_id()) {
+                    tab.lock = None;
+                }
+                if tab.lock.is_none() {
+                    let url = tab.server().unwrap_or("local").to_string();
+                    match SessionLock::try_acquire_as(&url, session.session_id(), "nvim") {
+                        Ok(lock) => tab.lock = Some(lock),
+                        Err(err) => contention = Some(err.to_string()),
+                    }
+                }
+                let name = session.agent_name().to_string();
+                tracing::info!(
+                    target: "mh::bridge",
+                    tab = %id,
+                    backend = %info.backend,
+                    session_id = %info.session_id,
+                    model = info.model.as_deref().unwrap_or("default"),
+                    "agent session ready"
+                );
+                tab.session = Some(session);
+                tab.info = info;
+                let prev_status = tab.status.clone();
+                let queued = tab.pending_prompt.take();
+                self.sync_tab(id);
+                if self
+                    .state
+                    .tabs
+                    .get(id)
+                    .is_some_and(|t| t.status == prev_status)
+                {
+                    self.emit_tab_status(id);
+                }
+                if let Some(warning) = contention {
+                    self.tab_notice(id, NoticeLevel::Warn, warning);
+                }
+                self.tab_notice(id, NoticeLevel::Info, format!("connected to {name}"));
+                if let Some(mode) = resumed {
+                    self.replay_resumed(id, mode);
+                }
+                if let Some(text) = queued {
+                    self.start_tab_turn(id, text);
+                }
+            }
+            TabEvent::Failed(err) => {
+                tab.connecting = false;
+                tab.pending_prompt = None;
+                let prev_status = tab.status.clone();
+                tracing::error!(
+                    target: "mh::bridge",
+                    tab = %id,
+                    error = %err,
+                    "agent connection failed"
+                );
+                let message = format!("agent connection failed: {err} (send a prompt to retry)");
+                self.tab_notice(id, NoticeLevel::Error, message.clone());
+                self.feed(
+                    id,
+                    CoreInput::Session(SessionEvent::Error { turn, message }),
+                );
+                if self
+                    .state
+                    .tabs
+                    .get(id)
+                    .is_some_and(|t| t.status == prev_status)
+                {
+                    self.emit_tab_status(id);
+                }
+            }
+            TabEvent::Harness(event) => self.tab_harness_event(id, event),
+            TabEvent::Permission { pending, diff } => self.add_tab_approval(id, pending, diff),
+            TabEvent::PromptDone { turn, result } => {
+                let elapsed_ms = tab
+                    .turn_started_at
+                    .take()
+                    .map_or(0, |started| started.elapsed().as_millis() as u64);
+                let event = match result {
+                    Ok(reason) if reason == "cancelled" => {
+                        tracing::info!(
+                            target: "mh::bridge",
+                            tab = %id,
+                            turn,
+                            stop_reason = %reason,
+                            elapsed_ms,
+                            "turn finished"
+                        );
+                        SessionEvent::Interrupted { turn }
+                    }
+                    Ok(reason) => {
+                        tracing::info!(
+                            target: "mh::bridge",
+                            tab = %id,
+                            turn,
+                            stop_reason = %reason,
+                            elapsed_ms,
+                            "turn finished"
+                        );
+                        SessionEvent::TurnEnd { turn }
+                    }
+                    Err(message) => {
+                        tracing::error!(
+                            target: "mh::bridge",
+                            tab = %id,
+                            turn,
+                            elapsed_ms,
+                            error = %message,
+                            "turn failed"
+                        );
+                        SessionEvent::Error { turn, message }
+                    }
+                };
+                if let Some(session) = &tab.session {
+                    tab.info.usage = session.usage_stats().report_lines();
+                }
+                self.feed(id, CoreInput::Session(event));
+            }
+            TabEvent::Info(Ok(info)) => {
+                tab.info = info;
+                self.sync_tab(id);
+            }
+            TabEvent::Info(Err(err)) => self.tab_notice(id, NoticeLevel::Error, err),
+            TabEvent::Timer(token) => self.feed(id, CoreInput::Timer(token)),
+            TabEvent::Output {
+                label,
+                lang,
+                result,
+            } => match result {
+                Ok(text) => {
+                    let body = format!("{label}\n{}", fenced(lang, &text));
+                    self.push_block(id, BlockKind::System, &body);
+                    self.tab_notice(id, NoticeLevel::Info, format!("{label} finished"));
+                }
+                Err(err) => {
+                    let message = format!("{label} failed: {err}");
+                    self.push_block(id, BlockKind::Error, &message);
+                    self.tab_notice(id, NoticeLevel::Error, message);
+                }
+            },
+            TabEvent::Compacted {
+                generation,
+                result,
+                done_tx,
+            } => self.finish_compact(id, generation, result, done_tx),
+        }
+    }
+
+    pub(super) fn tab_harness_event(&mut self, id: &str, event: HarnessEvent) {
+        let Some(tab) = self.state.tabs.get(id) else {
+            return;
+        };
+        let turn = tab.turn;
+        let finished = |status: &str| match status {
+            "completed" => Some(true),
+            "failed" => Some(false),
+            _ => None,
+        };
+        let events = match event {
+            HarnessEvent::AgentChunk(text) => vec![SessionEvent::TextDelta { turn, text }],
+            HarnessEvent::ThoughtChunk(text) if tab.show_thoughts => {
+                vec![SessionEvent::ThoughtDelta { turn, text }]
+            }
+            HarnessEvent::ThoughtChunk(_) => Vec::new(),
+            HarnessEvent::ToolCall {
+                id: call_id,
+                title,
+                status,
+            } => {
+                let mut events = vec![SessionEvent::ToolStart {
+                    turn,
+                    call_id: call_id.clone(),
+                    title,
+                }];
+                if let Some(ok) = finished(&status) {
+                    events.push(SessionEvent::ToolEnd { turn, call_id, ok });
+                }
+                events
+            }
+            // Output in an update replaces earlier output, so only the final one is appended.
+            HarnessEvent::ToolUpdate {
+                id: call_id,
+                status,
+                output,
+                ..
+            } => match status.as_deref().and_then(finished) {
+                Some(ok) => {
+                    let mut events = Vec::new();
+                    if let Some(text) = output {
+                        events.push(SessionEvent::ToolDelta {
+                            turn,
+                            call_id: call_id.clone(),
+                            text,
+                        });
+                    }
+                    events.push(SessionEvent::ToolEnd { turn, call_id, ok });
+                    events
+                }
+                None => Vec::new(),
+            },
+            HarnessEvent::BlockedBuiltinTool { title } => {
+                tracing::info!(target: "mh::bridge", "blocked built-in tool: {title}");
+                Vec::new()
+            }
+            HarnessEvent::HarnessToolExecuted {
+                name,
+                summary,
+                is_error,
+            } => {
+                tracing::info!(target: "mh::bridge", is_error, "{name}: {summary}");
+                Vec::new()
+            }
+            HarnessEvent::Status(status) => {
+                tracing::info!(target: "mh::bridge", "{status}");
+                Vec::new()
+            }
+            // Not fatal for the turn, so it must not become `SessionEvent::Error`.
+            HarnessEvent::Error(err) => {
+                self.tab_notice(id, NoticeLevel::Error, err);
+                Vec::new()
+            }
+            // The event pump turns these into `TabEvent::Permission`.
+            HarnessEvent::PermissionPrompt(pending) => {
+                let diff = DiffData {
+                    path: pending.title.clone(),
+                    new: pending.summary.clone(),
+                    ..DiffData::default()
+                };
+                self.add_tab_approval(id, pending, diff);
+                Vec::new()
+            }
+        };
+        for event in events {
+            self.feed(id, CoreInput::Session(event));
+        }
+    }
+
+    // ----- per-tab approvals ------------------------------------------------
+
+    pub(super) fn add_tab_approval(
+        &mut self,
+        id: &str,
+        pending: PendingPermission,
+        diff: DiffData,
+    ) {
+        let expires = Instant::now() + self.cfg.approval_ttl;
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            let _ = pending.reply.send(PermissionDecision::Reject);
+            return;
+        };
+        if tab.approvals.len() >= MAX_APPROVALS {
+            let _ = pending.reply.send(PermissionDecision::Reject);
+            self.tab_notice(
+                id,
+                NoticeLevel::Error,
+                "approval queue full; request rejected",
+            );
+            return;
+        }
+        tab.next_approval += 1;
+        let view = ApprovalView {
+            id: tab.next_approval,
+            tool: pending.kind.clone().unwrap_or_else(|| "tool".into()),
+            summary: pending.title.clone(),
+            diff_hash: Some(diff_hash(&diff)),
+            diff_path: Some(diff.path.clone()),
+        };
+        let turn = tab.turn;
+        tab.approvals.insert(
+            view.id,
+            TabApproval {
+                view: view.clone(),
+                diff,
+                pending,
+                expires,
+            },
+        );
+        self.state.dirty(Panel::Approvals);
+        self.feed(
+            id,
+            CoreInput::Session(SessionEvent::ApprovalRequested { turn, view }),
+        );
+    }
+
+    pub(super) fn reply_approval(&mut self, id: &str, approval: u64, decision: &ApprovalDecision) {
+        let Some(a) = self
+            .state
+            .tabs
+            .get_mut(id)
+            .and_then(|t| t.approvals.remove(&approval))
+        else {
+            return;
+        };
+        let reply = match decision {
+            ApprovalDecision::AllowOnce => approve_decision(&a.pending, ApproveScope::Once),
+            ApprovalDecision::AllowSession => approve_decision(&a.pending, ApproveScope::Session),
+            // Edited content cannot be delivered to the agent; `approval/decide` refuses it.
+            ApprovalDecision::AllowEdited { .. } | ApprovalDecision::Deny => {
+                PermissionDecision::Reject
+            }
+        };
+        tracing::info!(target: "mh::bridge", tab = id, "approval `{}`: {reply:?}", a.view.summary);
+        self.state.dirty(Panel::Approvals);
+        if a.pending.reply.send(reply).is_err() {
+            self.tab_notice(
+                id,
+                NoticeLevel::Warn,
+                "the agent no longer waits for this approval",
+            );
+        }
+    }
+
+    pub(super) fn expire_tab_approvals(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<(String, ApprovalView)> = self
+            .state
+            .tabs
+            .iter()
+            .flat_map(|(id, tab)| {
+                tab.approvals
+                    .values()
+                    .filter(|a| a.expires <= now)
+                    .map(|a| (id.clone(), a.view.clone()))
+            })
+            .collect();
+        for (tab, view) in expired {
+            if self.is_main_tab(&tab) {
+                // Left pending on the server, where another front-end may still answer.
+                self.main_drop_approval(&tab, view.id);
+                continue;
+            }
+            self.tab_notice(
+                &tab,
+                NoticeLevel::Warn,
+                format!("approval for `{}` expired", view.summary),
+            );
+            self.feed(
+                &tab,
+                CoreInput::Cmd(ReplCommand::DecideApproval {
+                    id: view.id,
+                    shown_hash: view.diff_hash,
+                    decision: ApprovalDecision::Deny,
+                }),
+            );
+            // In case the core no longer tracked it.
+            self.reply_approval(&tab, view.id, &ApprovalDecision::Deny);
+        }
+    }
+
+    pub(super) fn decide(&mut self, id: &str, params: &Value) -> Result<Value, RpcError> {
+        let stale = || {
+            (
+                ERR_STALE_APPROVAL,
+                "unknown or expired approval id; refresh the approvals panel".to_string(),
+            )
+        };
+        let raw = params
+            .get("id")
+            .or_else(|| params.get("approval_id"))
+            .ok_or_else(|| invalid_params("missing `id`"))?;
+        let approval = raw
+            .as_u64()
+            .or_else(|| {
+                raw.as_str()?
+                    .strip_prefix(&format!("ap_{id}_"))?
+                    .parse()
+                    .ok()
+            })
+            .ok_or_else(stale)?;
+        let shown = match opt_str(params, "shown")? {
+            Some(hash) => Some(hash),
+            None => opt_str(params, "shown_hash")?,
+        };
+        let decision = req_str(params, "decision")?;
+        self.expire_tab_approvals();
+        let tab = self.state.tabs.get_mut(id).ok_or_else(stale)?;
+        let pending = tab.approvals.get(&approval).ok_or_else(stale)?;
+        let decision = match decision {
+            "AllowOnce" | "allow_once" => ApprovalDecision::AllowOnce,
+            "AllowSession" | "allow_session" => ApprovalDecision::AllowSession,
+            "Deny" | "deny" => ApprovalDecision::Deny,
+            "AllowEdited" | "allow_edited" => {
+                // The permission reply cannot carry replacement content. Approving would run
+                // the original, so only an unchanged "edit" is accepted.
+                if req_str(params, "content")? != pending.diff.new {
+                    return Err((
+                        ERR_DENIED,
+                        "this agent cannot apply edited content; deny and describe the change, or allow the original".into(),
+                    ));
+                }
+                ApprovalDecision::AllowOnce
+            }
+            other => {
+                return Err(invalid_params(format!(
+                    "unknown decision `{other}`; use AllowOnce, AllowSession, AllowEdited or Deny"
+                )));
+            }
+        };
+        if self.is_main_tab(id) {
+            let current = self
+                .state
+                .tabs
+                .get(id)
+                .and_then(|t| t.approvals.get(&approval))
+                .and_then(|a| a.view.diff_hash.clone());
+            if !matches!(decision, ApprovalDecision::Deny) && shown.map(str::to_string) != current {
+                return Err((
+                    ERR_STALE_HASH,
+                    "the shown request does not match the pending one; review it again".into(),
+                ));
+            }
+            self.reply_approval(id, approval, &decision);
+            self.main_drop_approval(id, approval);
+            self.emit(id, ReplEvent::ApprovalResolved { id: approval });
+            return Ok(json!({"ok": true}));
+        }
+        let tab = self.state.tabs.get_mut(id).ok_or_else(stale)?;
+        let effects = tab.core.handle(CoreInput::Cmd(ReplCommand::DecideApproval {
+            id: approval,
+            shown_hash: shown.map(str::to_string),
+            decision,
+        }));
+        let accepted = effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReplyApproval { .. }));
+        self.run_effects(id, effects);
+        if accepted {
+            Ok(json!({"ok": true}))
+        } else {
+            Err((
+                ERR_STALE_HASH,
+                "the shown diff does not match the pending request; review it again".into(),
+            ))
+        }
+    }
+}

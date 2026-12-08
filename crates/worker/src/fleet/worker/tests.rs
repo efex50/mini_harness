@@ -1,0 +1,2741 @@
+use super::*;
+
+fn test_worker_config(cwd: PathBuf, permission: PermissionMode) -> WorkerConfig {
+    WorkerConfig {
+        server: "127.0.0.1:0".to_string(),
+        token: None,
+        activation_token: None,
+        activation_token_file: None,
+        identity_file: None,
+        worker_name: None,
+        rotate_key: false,
+        reactivate: false,
+        tls: None,
+        id: "test-worker".to_string(),
+        tags: vec![],
+        cwd,
+        permission,
+        managed: false,
+        max_permission: permission,
+        managed_config_file: None,
+        allow_outside_workspace: false,
+        max_project_escape: MaxProjectEscape::None,
+        allow_task_subagents: false,
+        allow_project_auto_all: false,
+        allow_tools: None,
+        allow_prompt: true,
+        max_tasks: 2,
+        max_inflight: 4,
+        max_task_secs: 60,
+        approval_timeout_secs: crate::fleet::proto::APPROVAL_DEFAULT_TIMEOUT_SECS,
+        persist_history: false,
+        allow_remote_control: false,
+        allow_remote_shell: false,
+        allow_remote_upload: false,
+        max_shells: 2,
+        shell_idle_secs: 900,
+        shell_max_secs: 0,
+        policy_file: None,
+        policy_keys_dir: None,
+        audit_log_file: None,
+        allow_port_forward: PortAllowlist::default(),
+        allow_unattended_desktop: false,
+        desktop_consent_cmd: None,
+        kvkk_policy_file: None,
+        access_log_file: None,
+        running_tasks_file: None,
+        update_pubkeys: Vec::new(),
+        allow_self_update: true,
+    }
+}
+
+#[test]
+fn running_task_journal_persists_clears_and_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(RUNNING_TASKS_FILE);
+    let store = RunningTaskStore::new(&path);
+    store
+        .add(RunningTaskRecord {
+            id: "t-1".into(),
+            cmd: "build the project".into(),
+            pid: Some(42),
+            started_at: 1_700_000_000,
+            tail: "compiling".into(),
+        })
+        .unwrap();
+    store
+        .add(RunningTaskRecord {
+            id: "t-2".into(),
+            cmd: "run tests".into(),
+            pid: None,
+            started_at: 1_700_000_001,
+            tail: String::new(),
+        })
+        .unwrap();
+    assert_eq!(store.load().len(), 2);
+
+    // A fresh store (simulating a restart) sees the same journal.
+    let reloaded = RunningTaskStore::new(&path);
+    let tasks = reloaded.load();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].id, "t-1");
+    assert_eq!(tasks[0].pid, Some(42));
+    assert!(path.exists());
+
+    // Normal completion removes only that entry; clear empties the journal.
+    reloaded.remove("t-1").unwrap();
+    assert_eq!(reloaded.load().len(), 1);
+    reloaded.clear().unwrap();
+    assert!(RunningTaskStore::new(&path).load().is_empty());
+    assert_eq!(
+        serde_json::from_str::<Vec<RunningTaskRecord>>(&std::fs::read_to_string(&path).unwrap())
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn default_paths_are_derived_from_the_identity_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.identity_file = Some(dir.path().join("state").join("worker-identity.json"));
+    assert_eq!(
+        default_running_tasks_path(&cfg),
+        dir.path().join("state").join(RUNNING_TASKS_FILE)
+    );
+    assert_eq!(
+        default_update_pending_path(&cfg),
+        dir.path()
+            .join("state")
+            .join(crate::update::PENDING_UPDATE_FILE)
+    );
+    cfg.running_tasks_file = Some(dir.path().join("custom.json"));
+    assert_eq!(
+        default_running_tasks_path(&cfg),
+        dir.path().join("custom.json")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tunnel_allowlist_and_desktop_consent_are_enforced_by_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("access.jsonl");
+    let open = |port: u16, id: &str, record: bool| json!({ "tunnel_id": id, "port": port, "requester": "it-admin", "record": record });
+    let make_cfg = |consent: Option<&str>, unattended: bool| {
+        let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+        cfg.allow_port_forward = PortAllowlist::parse("5900,3389").unwrap();
+        cfg.access_log_file = Some(log_path.clone());
+        cfg.desktop_consent_cmd = consent.map(String::from);
+        cfg.allow_unattended_desktop = unattended;
+        cfg
+    };
+
+    // Headless without a hook: deny. Ports outside the allowlist: deny.
+    let (peer, task) = spawn_test_runtime(make_cfg(None, false)).await;
+    let err = peer.request("tunnel/open", open(5900, "t1", false)).await;
+    assert!(err.unwrap_err().to_string().contains("not approved"));
+    let err = peer.request("tunnel/open", open(22, "t2", false)).await;
+    assert!(
+        err.unwrap_err()
+            .to_string()
+            .contains("--allow-port-forward 22")
+    );
+    // Recording is off by default, before the user is even asked.
+    let err = peer.request("tunnel/open", open(5900, "t3", true)).await;
+    assert!(
+        err.unwrap_err()
+            .to_string()
+            .contains("recording is disabled")
+    );
+    task.abort();
+
+    // With consent (or unattended opt-in) the gate passes; whether anything listens on the
+    // port is irrelevant to the decision.
+    for (consent, unattended, want) in [
+        (Some("true"), false, "approved"),
+        (Some("false"), true, "unattended"),
+    ] {
+        let (peer, task) = spawn_test_runtime(make_cfg(consent, unattended)).await;
+        if let Err(err) = peer.request("tunnel/open", open(3389, want, false)).await {
+            assert!(
+                err.to_string().contains("connect to 127.0.0.1:3389"),
+                "{err}"
+            );
+        }
+        task.abort();
+        let log = harness_core::kvkk::LocalAccessLog::new(&log_path);
+        let entries = log.read().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.tunnel_id == want && e.consent == want),
+            "{entries:?}"
+        );
+    }
+    let log = harness_core::kvkk::LocalAccessLog::new(&log_path);
+    assert!(log.verify_chain().unwrap());
+    let entries = log.read().unwrap();
+    assert!(entries.iter().any(|e| e.tunnel_id == "t1"
+        && e.event == "rejected"
+        && e.kind == "desktop"
+        && e.requester == "it-admin"));
+}
+
+async fn spawn_test_runtime(cfg: WorkerConfig) -> (RpcClient, tokio::task::JoinHandle<()>) {
+    let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+    (peer, task)
+}
+
+async fn spawn_test_runtime_rt(
+    cfg: WorkerConfig,
+) -> (RpcClient, tokio::task::JoinHandle<()>, Arc<WorkerRuntime>) {
+    let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+    let (worker_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+    let (w_read, w_write) = tokio::io::split(worker_stream);
+    let (p_read, p_write) = tokio::io::split(peer_stream);
+
+    let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+        RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+    let (peer_rpc, _peer_req_rx, _peer_notif_rx) =
+        RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+
+    let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+    let rt_out = Arc::clone(&rt);
+    let loop_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                maybe_req = worker_req_rx.recv() => {
+                    let Some(req) = maybe_req else { break; };
+                    let r = Arc::clone(&rt);
+                    tokio::spawn(async move {
+                        r.handle_request(req).await;
+                    });
+                }
+                maybe_notif = worker_notif_rx.recv() => {
+                    let Some(notif) = maybe_notif else { break; };
+                    rt.handle_notification(notif).await;
+                }
+            }
+        }
+    });
+    (peer_rpc, loop_task, rt_out)
+}
+
+#[tokio::test]
+async fn exec_stream_streams_output_and_enforces_permission_and_allowlist() {
+    use crate::fleet::proto::b64_decode;
+    let dir = tempfile::tempdir().unwrap();
+
+    let spawn = |cfg: WorkerConfig| {
+        let guard = WorkspaceGuard::new(cfg.cwd.clone(), false).unwrap();
+        let (worker_stream, peer_stream) = tokio::io::duplex(256 * 1024);
+        let (w_read, w_write) = tokio::io::split(worker_stream);
+        let (p_read, p_write) = tokio::io::split(peer_stream);
+        let (worker_rpc, mut worker_req_rx, _wn) =
+            RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+        let (peer_rpc, _pr, peer_notif_rx) =
+            RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+        let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+        tokio::spawn(async move {
+            while let Some(req) = worker_req_rx.recv().await {
+                let r = Arc::clone(&rt);
+                tokio::spawn(async move { r.handle_request(req).await });
+            }
+        });
+        (peer_rpc, peer_notif_rx, _pr, _wn)
+    };
+
+    // auto-read worker refuses exec_stream like it refuses the shell tool.
+    let (peer, _n, _a, _b) = spawn(test_worker_config(
+        dir.path().to_path_buf(),
+        PermissionMode::AutoRead,
+    ));
+    let err = peer
+        .request(
+            "fleet/exec_stream",
+            json!({ "exec_id": "e1", "command": "echo hi" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("permission denied"), "{err:#}");
+
+    // allow_tools without shell refuses too.
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+    cfg.allow_tools = Some(vec!["read".to_string()]);
+    let (peer, _n, _a, _b) = spawn(cfg);
+    let err = peer
+        .request(
+            "fleet/exec_stream",
+            json!({ "exec_id": "e1", "command": "echo hi" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("disabled"), "{err:#}");
+
+    // auto-all streams chunks before the reply.
+    let (peer, mut notifs, _a, _b) = spawn(test_worker_config(
+        dir.path().to_path_buf(),
+        PermissionMode::AutoAll,
+    ));
+    let res = peer
+        .request(
+            "fleet/exec_stream",
+            json!({ "exec_id": "e2", "command": "echo out; echo err >&2; exit 4" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["status"], "failed");
+    assert_eq!(res["exitCode"], 4);
+    let mut out = String::new();
+    let mut err = String::new();
+    while let Ok(n) = notifs.try_recv() {
+        assert_eq!(n.method, "fleet/exec_out");
+        assert_eq!(n.params["exec_id"], "e2");
+        let data = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+        match n.params["stream"].as_str().unwrap() {
+            "stdout" => out.push_str(&String::from_utf8_lossy(&data)),
+            _ => err.push_str(&String::from_utf8_lossy(&data)),
+        }
+    }
+    assert_eq!(out, "out\n");
+    assert_eq!(err, "err\n");
+
+    // exec_cancel stops a long command.
+    let p2 = peer.clone();
+    let run = tokio::spawn(async move {
+        p2.request(
+            "fleet/exec_stream",
+            json!({ "exec_id": "e3", "command": "sleep 20", "timeout_ms": 30000 }),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let c = peer
+        .request("fleet/exec_cancel", json!({ "exec_id": "e3" }))
+        .await
+        .unwrap();
+    assert_eq!(c["cancelled"], true);
+    let res = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(res["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn control_is_denied_without_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    assert!(!cfg.allow_remote_control);
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+    for action in ["drain", "shutdown", "restart"] {
+        let err = peer
+            .request("worker/control", json!({ "action": action }))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("remote control is disabled"),
+            "{err:#}"
+        );
+    }
+    assert!(!rt.draining.load(Ordering::SeqCst));
+    assert!(rt.exit_tx.subscribe().borrow().is_none());
+    task.abort();
+}
+
+#[tokio::test]
+async fn control_drain_undrain_and_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.allow_remote_control = true;
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+    let tool = json!({ "name": "ls", "arguments": {} });
+
+    let pong = peer.request("ping", json!({ "ts": 1 })).await.unwrap();
+    assert_eq!(pong["draining"], false);
+    assert!(pong["health"]["cpus"].as_u64().is_some());
+    assert!(pong["health"]["worker_uptime_secs"].as_u64().is_some());
+    assert_eq!(pong["health"]["acp_tasks"], 0);
+    assert_eq!(pong["health"]["execs"], 0);
+
+    let r = peer
+        .request("worker/control", json!({ "action": "drain" }))
+        .await
+        .unwrap();
+    assert_eq!(r["draining"], true);
+    let pong = peer.request("ping", json!({ "ts": 2 })).await.unwrap();
+    assert_eq!(pong["draining"], true);
+    let err = peer
+        .request("harness/tool_call", tool.clone())
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("draining"));
+
+    let r = peer
+        .request("worker/control", json!({ "action": "undrain" }))
+        .await
+        .unwrap();
+    assert_eq!(r["draining"], false);
+    let ok = peer.request("harness/tool_call", tool).await.unwrap();
+    assert_eq!(ok["isError"], false);
+
+    assert!(
+        peer.request("worker/control", json!({ "action": "bogus" }))
+            .await
+            .is_err()
+    );
+    assert!(rt.exit_tx.subscribe().borrow().is_none());
+
+    let mut exit_rx = rt.exit_tx.subscribe();
+    peer.request("worker/control", json!({ "action": "restart" }))
+        .await
+        .unwrap();
+    exit_rx.changed().await.unwrap();
+    assert_eq!(*exit_rx.borrow(), Some(WORKER_RESTART_EXIT_CODE));
+    assert!(rt.draining.load(Ordering::SeqCst));
+    task.abort();
+}
+
+#[tokio::test]
+async fn auto_read_worker_refuses_shell_and_edit_even_with_permission_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    let shell_res = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "shell",
+                "arguments": {
+                    "command": "echo pwned",
+                    "permission": "auto-all"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shell_res["isError"], true);
+    assert!(
+        shell_res["output"]
+            .as_str()
+            .unwrap()
+            .contains("permission denied")
+    );
+
+    let edit_res = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "edit",
+                "arguments": {
+                    "path": "evil.txt",
+                    "new_text": "bad",
+                    "create_if_missing": true,
+                    "permission": "auto-all"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_res["isError"], true);
+    assert!(
+        edit_res["output"]
+            .as_str()
+            .unwrap()
+            .contains("permission denied")
+    );
+    assert!(!dir.path().join("evil.txt").exists());
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn worker_guard_blocks_parent_traversal_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    let res = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "read",
+                "arguments": {
+                    "path": "../etc/passwd"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["isError"], true);
+    let out = res["output"].as_str().unwrap();
+    assert!(out.contains("escapes workspace root"));
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn allow_tools_filter_rejects_disallowed_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ok.txt"), "hello\n").unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.allow_tools = Some(vec!["read".to_string()]);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    let denied = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "ls",
+                "arguments": {}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied["isError"], true);
+    assert_eq!(denied["output"], "tool 'ls' is disabled on this worker");
+
+    let allowed = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "read",
+                "arguments": { "path": "ok.txt" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed["isError"], false);
+    assert!(allowed["output"].as_str().unwrap().contains("hello"));
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn unknown_json_rpc_method_returns_method_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    let err = peer
+        .request("evil/exec", json!({ "cmd": "id" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("RPC error -32601:"), "got: {err}");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn injected_cwd_and_allow_outside_are_ignored() {
+    let base = tempfile::tempdir().unwrap();
+    let ws = base.path().join("ws");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(ws.join("ws.txt"), "inside\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+
+    let mut cfg = test_worker_config(ws, PermissionMode::AutoRead);
+    cfg.allow_prompt = false;
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    // Injected cwd/allow_outside on ToolCallParams must be ignored.
+    let res = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "read",
+                "cwd": outside.to_string_lossy(),
+                "allow_outside": true,
+                "allow_outside_workspace": true,
+                "arguments": {
+                    "path": "../outside/secret.txt",
+                    "cwd": outside.to_string_lossy(),
+                    "allow_outside": true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["isError"], true);
+    assert!(
+        res["output"]
+            .as_str()
+            .unwrap()
+            .contains("escapes workspace root")
+    );
+
+    // Reading a file inside the worker's fixed workspace still succeeds even with injected cwd.
+    let ok = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "read",
+                "cwd": outside.to_string_lossy(),
+                "allow_outside": true,
+                "arguments": { "path": "ws.txt" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["isError"], false);
+    assert!(ok["output"].as_str().unwrap().contains("inside"));
+
+    // RunTaskParams also deserializes cleanly when injected cwd/allow_outside are present.
+    let parsed_run: RunTaskParams = serde_json::from_value(json!({
+        "task_id": "t1",
+        "ticket": "k1",
+        "prompt": "hi",
+        "cwd": "/etc",
+        "allow_outside": true,
+        "allow_outside_workspace": true
+    }))
+    .unwrap();
+    assert_eq!(parsed_run.task_id, "t1");
+
+    task.abort();
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+#[tokio::test]
+async fn remote_shell_requires_opt_in_and_enforces_limits_and_credit() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let spawn_shell_rt = |cfg: WorkerConfig| {
+        let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+        let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+        let (w_read, w_write) = tokio::io::split(worker_stream);
+        let (p_read, p_write) = tokio::io::split(peer_stream);
+        let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+            RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+        let (peer_rpc, _peer_req_rx, peer_notif_rx) =
+            RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+        let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+        let rt_clone = Arc::clone(&rt);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_req = worker_req_rx.recv() => {
+                        let Some(req) = maybe_req else { break; };
+                        let r = Arc::clone(&rt_clone);
+                        tokio::spawn(async move { r.handle_request(req).await; });
+                    }
+                    maybe_notif = worker_notif_rx.recv() => {
+                        let Some(notif) = maybe_notif else { break; };
+                        rt_clone.handle_notification(notif).await;
+                    }
+                }
+            }
+        });
+        (peer_rpc, peer_notif_rx, task, rt)
+    };
+
+    // 1. Denied when allow_remote_shell=false.
+    let mut denied_cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    denied_cfg.allow_outside_workspace = true;
+    let (peer, _notifs, task, _rt) = spawn_shell_rt(denied_cfg);
+    let err = peer
+        .request(
+            "shell/open",
+            json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("remote shell is disabled"),
+        "{err:#}"
+    );
+    task.abort();
+
+    // 2. Opted in: open, interactive input/output, max_shells, close -> single shell/exit.
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.allow_outside_workspace = true;
+    cfg.allow_remote_shell = true;
+    cfg.max_shells = 1;
+    let (peer, mut notifs, task, _rt) = spawn_shell_rt(cfg);
+
+    let err = peer
+        .request(
+            "shell/open",
+            json!({ "shell_id": "", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("RPC error -32602:"), "{err:#}");
+
+    let opened = peer
+        .request(
+            "shell/open",
+            json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["shell_id"], "s1");
+    assert!(opened["pid"].as_i64().is_some());
+
+    // Duplicate shell_id and max_shells=1 enforcement.
+    let dup_err = peer
+        .request(
+            "shell/open",
+            json!({ "shell_id": "s1", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{dup_err:#}").contains("duplicate shell_id"),
+        "{dup_err:#}"
+    );
+    let busy_err = peer
+        .request(
+            "shell/open",
+            json!({ "shell_id": "s2", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{busy_err:#}").contains("max_shells"),
+        "{busy_err:#}"
+    );
+
+    peer.notify(
+        "shell/input",
+        json!({ "shell_id": "s1", "b64": b64_encode(b"echo hi_$((1+1))\n") }),
+    )
+    .await
+    .unwrap();
+
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !collected.contains("hi_2") {
+        let n = tokio::time::timeout_at(deadline, notifs.recv())
+            .await
+            .expect("timed out waiting for shell/output")
+            .expect("notif channel closed");
+        if n.method == "shell/output" && n.params["shell_id"] == "s1" {
+            let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+            peer.notify(
+                "shell/ack",
+                json!({ "shell_id": "s1", "bytes": raw.len() as u64 }),
+            )
+            .await
+            .unwrap();
+            collected.push_str(&String::from_utf8_lossy(&raw));
+        }
+    }
+    assert!(collected.contains("hi_2"), "{collected}");
+
+    let closed = peer
+        .request("shell/close", json!({ "shell_id": "s1" }))
+        .await
+        .unwrap();
+    assert_eq!(closed["closed"], true);
+
+    // Drain any trailing output and confirm exactly one shell/exit with reason "closed".
+    let mut exits = Vec::new();
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match tokio::time::timeout_at(exit_deadline, notifs.recv()).await {
+            Ok(Some(n)) if n.method == "shell/exit" && n.params["shell_id"] == "s1" => {
+                exits.push(n.params);
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    // Make sure no second shell/exit arrives.
+    if let Ok(Some(extra)) = tokio::time::timeout(Duration::from_millis(100), notifs.recv()).await
+        && extra.method == "shell/exit"
+    {
+        exits.push(extra.params);
+    }
+    assert_eq!(exits.len(), 1, "exits={exits:?}");
+    assert_eq!(exits[0]["reason"], "closed");
+    task.abort();
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+#[tokio::test]
+async fn remote_shell_credit_window_and_idle_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let spawn_shell_rt = |cfg: WorkerConfig| {
+        let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+        let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+        let (w_read, w_write) = tokio::io::split(worker_stream);
+        let (p_read, p_write) = tokio::io::split(peer_stream);
+        let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+            RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+        let (peer_rpc, _peer_req_rx, peer_notif_rx) =
+            RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+        let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+        let rt_clone = Arc::clone(&rt);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_req = worker_req_rx.recv() => {
+                        let Some(req) = maybe_req else { break; };
+                        let r = Arc::clone(&rt_clone);
+                        tokio::spawn(async move { r.handle_request(req).await; });
+                    }
+                    maybe_notif = worker_notif_rx.recv() => {
+                        let Some(notif) = maybe_notif else { break; };
+                        rt_clone.handle_notification(notif).await;
+                    }
+                }
+            }
+        });
+        (peer_rpc, peer_notif_rx, task)
+    };
+
+    // 1. Credit window pauses without acks after ~256 KiB and resumes on ack.
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.allow_outside_workspace = true;
+    cfg.allow_remote_shell = true;
+    let (peer, mut notifs, task) = spawn_shell_rt(cfg);
+    peer.request(
+        "shell/open",
+        json!({ "shell_id": "cw", "cols": 80, "rows": 24 }),
+    )
+    .await
+    .unwrap();
+    peer.notify(
+        "shell/input",
+        json!({ "shell_id": "cw", "b64": b64_encode(b"yes\n") }),
+    )
+    .await
+    .unwrap();
+
+    let mut total_received = 0usize;
+    while let Ok(Some(n)) = tokio::time::timeout(Duration::from_millis(300), notifs.recv()).await {
+        if n.method == "shell/output" && n.params["shell_id"] == "cw" {
+            let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+            total_received += raw.len();
+        }
+    }
+    assert!(
+        total_received >= SHELL_CREDIT_WINDOW as usize,
+        "expected at least 256 KiB before pausing, got {total_received}"
+    );
+    assert!(
+        total_received < SHELL_CREDIT_WINDOW as usize + EXEC_CHUNK_BYTES,
+        "exceeded credit window + 1 chunk: {total_received}"
+    );
+
+    // Send an ack (even larger than sent is clamped, and unblocks reading).
+    peer.notify(
+        "shell/ack",
+        json!({ "shell_id": "cw", "bytes": (total_received as u64) + 10_000_000 }),
+    )
+    .await
+    .unwrap();
+
+    let mut more_received = 0usize;
+    let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while more_received == 0 {
+        let n = tokio::time::timeout_at(resume_deadline, notifs.recv())
+            .await
+            .expect("credit ack did not resume output")
+            .expect("notif channel closed");
+        if n.method == "shell/output" && n.params["shell_id"] == "cw" {
+            let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+            more_received += raw.len();
+        }
+    }
+    assert!(more_received > 0);
+    peer.request("shell/close", json!({ "shell_id": "cw" }))
+        .await
+        .unwrap();
+    task.abort();
+
+    // 2. Idle timeout (1s) kills the shell with reason "idle timeout".
+    let mut idle_cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    idle_cfg.allow_outside_workspace = true;
+    idle_cfg.allow_remote_shell = true;
+    idle_cfg.shell_idle_secs = 1;
+    let (peer2, mut notifs2, task2) = spawn_shell_rt(idle_cfg);
+    peer2
+        .request(
+            "shell/open",
+            json!({ "shell_id": "idle1", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap();
+
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let exit_reason = loop {
+        let n = tokio::time::timeout_at(exit_deadline, notifs2.recv())
+            .await
+            .expect("timed out waiting for idle timeout exit")
+            .expect("notif channel closed");
+        if n.method == "shell/exit" && n.params["shell_id"] == "idle1" {
+            break n.params["reason"].as_str().map(ToString::to_string);
+        }
+    };
+    assert_eq!(exit_reason.as_deref(), Some("idle timeout"));
+    task2.abort();
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+#[tokio::test]
+async fn remote_shell_detach_ring_buffer_and_reattach() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.allow_outside_workspace = true;
+    cfg.allow_remote_shell = true;
+
+    let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+    let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+    let (w_read, w_write) = tokio::io::split(worker_stream);
+    let (p_read, p_write) = tokio::io::split(peer_stream);
+    let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+        RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+    let (peer, _peer_req_rx, mut notifs) =
+        RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+    let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+    let rt_clone = Arc::clone(&rt);
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                maybe_req = worker_req_rx.recv() => {
+                    let Some(req) = maybe_req else { break; };
+                    let r = Arc::clone(&rt_clone);
+                    tokio::spawn(async move { r.handle_request(req).await; });
+                }
+                maybe_notif = worker_notif_rx.recv() => {
+                    let Some(notif) = maybe_notif else { break; };
+                    rt_clone.handle_notification(notif).await;
+                }
+            }
+        }
+    });
+
+    peer.request(
+        "shell/open",
+        json!({ "shell_id": "s-ring", "cols": 80, "rows": 24 }),
+    )
+    .await
+    .unwrap();
+
+    peer.notify(
+        "shell/input",
+        json!({ "shell_id": "s-ring", "b64": b64_encode(b"echo hello-ring\n") }),
+    )
+    .await
+    .unwrap();
+
+    let mut initial_out = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !String::from_utf8_lossy(&initial_out).contains("hello-ring") {
+        let n = tokio::time::timeout_at(deadline, notifs.recv())
+            .await
+            .expect("timed out waiting for hello-ring output")
+            .expect("notif channel closed");
+        if n.method == "shell/output" && n.params["shell_id"] == "s-ring" {
+            let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+            initial_out.extend_from_slice(&raw);
+        }
+    }
+    // Drain any remaining prompt output before detaching.
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(80), notifs.recv()).await {}
+
+    // Detach: new output must NOT be sent while detached.
+    peer.notify("shell/detach", json!({ "shell_id": "s-ring" }))
+        .await
+        .unwrap();
+    // Give the shell loop a brief moment to process Detach before sending input.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    peer.notify(
+        "shell/input",
+        json!({ "shell_id": "s-ring", "b64": b64_encode(b"echo while-detached\n") }),
+    )
+    .await
+    .unwrap();
+
+    let detached_window = tokio::time::Instant::now() + Duration::from_millis(300);
+    while let Ok(Some(n)) = tokio::time::timeout_at(detached_window, notifs.recv()).await {
+        if n.method == "shell/output" && n.params["shell_id"] == "s-ring" {
+            let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+            panic!(
+                "unexpected shell/output while detached: {:?}",
+                String::from_utf8_lossy(&raw)
+            );
+        }
+    }
+
+    // Attach: replay must contain both hello-ring and while-detached.
+    let attach_res = peer
+        .request(
+            "shell/attach",
+            json!({ "shell_id": "s-ring", "cols": 100, "rows": 30 }),
+        )
+        .await
+        .unwrap();
+    let replay_bytes = attach_res["replay_bytes"].as_u64().unwrap() as usize;
+    assert!(replay_bytes > 0, "expected non-empty replay_bytes");
+
+    let mut replay_out = Vec::new();
+    let replay_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while replay_out.len() < replay_bytes {
+        let n = tokio::time::timeout_at(replay_deadline, notifs.recv())
+            .await
+            .expect("timed out waiting for replay output")
+            .expect("notif channel closed");
+        if n.method == "shell/output" && n.params["shell_id"] == "s-ring" {
+            let raw = b64_decode(n.params["b64"].as_str().unwrap()).unwrap();
+            replay_out.extend_from_slice(&raw);
+        }
+    }
+    let replay_text = String::from_utf8_lossy(&replay_out);
+    assert!(
+        replay_text.contains("hello-ring"),
+        "replay missing hello-ring: {replay_text}"
+    );
+    assert!(
+        replay_text.contains("while-detached"),
+        "replay missing while-detached: {replay_text}"
+    );
+
+    // Attach to unknown shell_id -> error.
+    let err = peer
+        .request(
+            "shell/attach",
+            json!({ "shell_id": "s-missing", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{err:#}").contains("unknown shell_id"),
+        "unexpected attach error: {err:#}"
+    );
+
+    peer.request("shell/close", json!({ "shell_id": "s-ring" }))
+        .await
+        .unwrap();
+    task.abort();
+}
+
+#[test]
+fn worker_log_ring_caps_lines_bytes_and_queries() {
+    let log = WorkerLog::new();
+    for i in 0..1100 {
+        log.push_at(1000 + i as u64, "info", format!("line-{i}"));
+    }
+    let lines = log.query(None, None);
+    assert_eq!(lines.len(), WORKER_LOG_MAX_LINES);
+    assert_eq!(lines.first().unwrap().msg, "line-100");
+    assert_eq!(lines.last().unwrap().msg, "line-1099");
+
+    // since_ts_ms and limit filtering.
+    let since = log.query(Some(2097), None);
+    assert_eq!(since.len(), 2);
+    assert_eq!(since[0].msg, "line-1098");
+    assert_eq!(since[1].msg, "line-1099");
+
+    let limited = log.query(None, Some(3));
+    assert_eq!(limited.len(), 3);
+    assert_eq!(limited[0].msg, "line-1097");
+    assert_eq!(limited[2].msg, "line-1099");
+
+    // Byte cap (256 KiB): 300 messages of ~1 KiB each -> evicted so total <= 256 KiB.
+    let byte_log = WorkerLog::new();
+    let payload = "x".repeat(1020);
+    for i in 0..300 {
+        byte_log.push_at(i as u64, "warn", format!("{i:04}{payload}"));
+    }
+    let kept = byte_log.query(None, None);
+    let total_bytes: usize = kept.iter().map(log_line_bytes).sum();
+    assert!(
+        total_bytes <= WORKER_LOG_MAX_BYTES,
+        "total_bytes={total_bytes}"
+    );
+    assert!(kept.len() < 300);
+    assert!(kept.last().unwrap().msg.starts_with("0299"));
+
+    // wlog! records to WorkerLog.
+    wlog!(byte_log, "hello {}", 42);
+    let tail = byte_log.query(None, Some(1));
+    assert_eq!(tail[0].level, "info");
+    assert_eq!(tail[0].msg, "hello 42");
+}
+
+#[tokio::test]
+async fn worker_introspect_logs_processes_and_kill_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+    cfg.allow_remote_control = true;
+    let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+
+    // Start a long exec via fleet/exec_stream.
+    let p2 = peer.clone();
+    let long_cmd = format!("sleep 20 # {}", "a".repeat(250));
+    let exec_fut = tokio::spawn(async move {
+        p2.request(
+            "fleet/exec_stream",
+            json!({ "exec_id": "e-long", "command": long_cmd, "timeout_ms": 30_000 }),
+        )
+        .await
+    });
+
+    // Wait until worker/processes lists the running exec.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let procs = loop {
+        let resp = peer.request("worker/processes", json!({})).await.unwrap();
+        let list = resp["processes"].as_array().unwrap().clone();
+        if !list.is_empty() {
+            break list;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for e-long in worker/processes"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(procs.len(), 1);
+    assert_eq!(procs[0]["kind"], "exec");
+    assert_eq!(procs[0]["id"], "e-long");
+    assert!(procs[0]["started_ms"].as_u64().is_some());
+    assert!(procs[0]["pid"].is_null());
+    let summary = procs[0]["summary"].as_str().unwrap();
+    assert_eq!(summary.chars().count(), PROCESS_SUMMARY_MAX_CHARS);
+    assert!(summary.starts_with("sleep 20 # "));
+
+    // worker/logs captured exec start without leaking the command body.
+    let logs = peer.request("worker/logs", json!({})).await.unwrap();
+    let lines = logs["lines"].as_array().unwrap();
+    assert!(lines.iter().any(|l| {
+        l["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("exec start id=e-long"))
+    }));
+    assert!(
+        lines
+            .iter()
+            .all(|l| { !l["msg"].as_str().unwrap_or("").contains("aaaaaaaaaa") })
+    );
+
+    // Kill exec via worker/kill.
+    let kill_res = peer
+        .request("worker/kill", json!({ "kind": "exec", "id": "e-long" }))
+        .await
+        .unwrap();
+    assert_eq!(kill_res["killed"], true);
+
+    let exec_res = tokio::time::timeout(Duration::from_secs(5), exec_fut)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec_res["status"], "cancelled");
+
+    // Process list is empty now.
+    let after = peer.request("worker/processes", json!({})).await.unwrap();
+    assert_eq!(after["processes"].as_array().unwrap().len(), 0);
+
+    // Unknown id -> killed: false; invalid kind -> -32602; shell kill without opt-in -> denied.
+    let miss = peer
+        .request("worker/kill", json!({ "kind": "exec", "id": "missing" }))
+        .await
+        .unwrap();
+    assert_eq!(miss["killed"], false);
+    let bad_kind = peer
+        .request("worker/kill", json!({ "kind": "bogus", "id": "1" }))
+        .await
+        .unwrap_err();
+    assert!(format!("{bad_kind:#}").contains("-32602"));
+    let denied_shell = peer
+        .request("worker/kill", json!({ "kind": "shell", "id": "s1" }))
+        .await
+        .unwrap_err();
+    assert!(format!("{denied_shell:#}").contains("remote shell is disabled"));
+
+    task.abort();
+}
+
+#[cfg(all(unix, feature = "shell-pty"))]
+#[tokio::test]
+async fn worker_introspect_lists_and_kills_shell_with_admin_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.allow_outside_workspace = true;
+    cfg.allow_remote_shell = true;
+
+    let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+    let (worker_stream, peer_stream) = tokio::io::duplex(512 * 1024);
+    let (w_read, w_write) = tokio::io::split(worker_stream);
+    let (p_read, p_write) = tokio::io::split(peer_stream);
+    let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+        RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+    let (peer, _peer_req_rx, mut notifs) =
+        RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+    let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+    let rt_clone = Arc::clone(&rt);
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                maybe_req = worker_req_rx.recv() => {
+                    let Some(req) = maybe_req else { break; };
+                    let r = Arc::clone(&rt_clone);
+                    tokio::spawn(async move { r.handle_request(req).await; });
+                }
+                maybe_notif = worker_notif_rx.recv() => {
+                    let Some(notif) = maybe_notif else { break; };
+                    rt_clone.handle_notification(notif).await;
+                }
+            }
+        }
+    });
+
+    let opened = peer
+        .request(
+            "shell/open",
+            json!({ "shell_id": "s-kill", "cols": 80, "rows": 24 }),
+        )
+        .await
+        .unwrap();
+    let pid = opened["pid"].as_i64().unwrap();
+
+    let procs = peer.request("worker/processes", json!({})).await.unwrap();
+    let list = procs["processes"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["kind"], "shell");
+    assert_eq!(list[0]["id"], "s-kill");
+    assert_eq!(list[0]["pid"], pid);
+    assert_eq!(list[0]["summary"], opened["sandbox"]);
+
+    let kill = peer
+        .request("worker/kill", json!({ "kind": "shell", "id": "s-kill" }))
+        .await
+        .unwrap();
+    assert_eq!(kill["killed"], true);
+
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let reason = loop {
+        let n = tokio::time::timeout_at(exit_deadline, notifs.recv())
+            .await
+            .expect("timed out waiting for shell/exit")
+            .expect("notif channel closed");
+        if n.method == "shell/exit" && n.params["shell_id"] == "s-kill" {
+            break n.params["reason"].as_str().map(ToString::to_string);
+        }
+    };
+    assert_eq!(reason.as_deref(), Some("killed by admin"));
+
+    let after = peer.request("worker/processes", json!({})).await.unwrap();
+    assert_eq!(after["processes"].as_array().unwrap().len(), 0);
+    task.abort();
+}
+
+#[test]
+fn select_remote_permission_decision_prefers_allow_once_and_never_allow_always() {
+    let opt = |id: &str, kind: &str| PermissionOption {
+        option_id: id.to_string(),
+        name: id.to_string(),
+        kind: kind.to_string(),
+    };
+
+    // allow -> allow_once preferred even if allow_always or another allow* comes first.
+    let opts = vec![
+        opt("opt-always", "allow_always"),
+        opt("opt-session", "allow_session"),
+        opt("opt-once", "allow_once"),
+        opt("opt-reject", "reject_once"),
+    ];
+    match select_remote_permission_decision(true, &opts) {
+        PermissionDecision::SelectOption(id) => assert_eq!(id, "opt-once"),
+        other => panic!("expected SelectOption(opt-once), got {other:?}"),
+    }
+
+    // allow -> fallback to first allow* that is not allow_always.
+    let no_once = vec![
+        opt("opt-always", "allow_always"),
+        opt("opt-session", "allow_session"),
+        opt("opt-reject", "reject_once"),
+    ];
+    match select_remote_permission_decision(true, &no_once) {
+        PermissionDecision::SelectOption(id) => assert_eq!(id, "opt-session"),
+        other => panic!("expected SelectOption(opt-session), got {other:?}"),
+    }
+
+    // allow with only allow_always (and reject) -> Reject (never AllowAlways).
+    let only_always = vec![
+        opt("opt-always", "allow_always"),
+        opt("opt-reject", "reject_once"),
+    ];
+    assert!(matches!(
+        select_remote_permission_decision(true, &only_always),
+        PermissionDecision::Reject
+    ));
+
+    // deny -> Reject even when allow_once is available.
+    assert!(matches!(
+        select_remote_permission_decision(false, &opts),
+        PermissionDecision::Reject
+    ));
+}
+
+#[test]
+fn worker_sessions_list_filters_cwd_redacts_and_includes_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path().join("hist"));
+    let ws1 = dir.path().join("ws1");
+    let ws2 = dir.path().join("ws2");
+    std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+
+    store
+        .init_session("sess-ws1", "agy", "Agy", &ws1, Some("gemini-4"))
+        .unwrap();
+    store
+        .append_turn(
+            "sess-ws1",
+            "user",
+            "debug token=sk-0123456789abcdef please",
+            Some("gemini-4"),
+        )
+        .unwrap();
+    store
+        .init_session("sess-ws2", "claude", "Claude", &ws2, None)
+        .unwrap();
+    store
+        .append_turn("sess-ws2", "user", "other workspace", None)
+        .unwrap();
+
+    let running = vec![
+        RunningSessionInfo {
+            task_id: "t-1".to_string(),
+            session_id: "sess-ws1".to_string(),
+            started_ms: 1_700_000_000_000,
+            summary: "running".to_string(),
+            backend: "agy".to_string(),
+            model: Some("gemini-4".to_string()),
+        },
+        RunningSessionInfo {
+            task_id: "t-2".to_string(),
+            session_id: "sess-live-only".to_string(),
+            started_ms: 1_700_000_100_000,
+            summary: "live prompt with mht_0123456789abcdef secret".to_string(),
+            backend: "claude".to_string(),
+            model: None,
+        },
+    ];
+
+    let listed = list_worker_sessions(&store, &ws1, &running, 50).unwrap();
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(
+        sessions
+            .iter()
+            .all(|s| s["session_id"].as_str() != Some("sess-ws2")),
+        "other cwd session should be excluded: {sessions:?}"
+    );
+
+    let live_only = sessions
+        .iter()
+        .find(|s| s["session_id"] == "sess-live-only")
+        .unwrap();
+    assert_eq!(live_only["active_task_id"], "t-2");
+    let live_preview = live_only["preview"].as_str().unwrap();
+    assert!(!live_preview.contains("mht_0123456789abcdef"));
+    assert!(live_preview.contains("[REDACTED]"));
+
+    let hist_row = sessions
+        .iter()
+        .find(|s| s["session_id"] == "sess-ws1")
+        .unwrap();
+    assert_eq!(hist_row["active_task_id"], "t-1");
+    assert_eq!(hist_row["turn_count"], 1);
+    let hist_preview = hist_row["preview"].as_str().unwrap();
+    assert!(!hist_preview.contains("sk-0123456789abcdef"));
+    assert!(hist_preview.contains("[REDACTED]"));
+
+    // Limit = 1 returns at most 1 item.
+    let one = list_worker_sessions(&store, &ws1, &running, 1).unwrap();
+    assert_eq!(one["sessions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn worker_session_history_sanitizes_redacts_budgets_and_enforces_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path().join("hist"));
+    let ws1 = dir.path().join("ws1");
+    let ws2 = dir.path().join("ws2");
+    std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+
+    // Session in ws2 is denied when queried for ws1.
+    store
+        .init_session("sess-other", "agy", "Agy", &ws2, None)
+        .unwrap();
+    let err = get_worker_session_history(&store, &ws1, "sess-other", SESSION_HISTORY_MAX_BYTES)
+        .unwrap_err();
+    assert_eq!(err.0, ERR_DENIED);
+
+    // Invalid session ids are rejected.
+    for bad in ["", ".dot", "a..b", "a/b", &"x".repeat(129)] {
+        let err =
+            get_worker_session_history(&store, &ws1, bad, SESSION_HISTORY_MAX_BYTES).unwrap_err();
+        assert_eq!(err.0, ERR_INVALID_PARAMS, "bad id `{bad}`");
+    }
+
+    // Session in ws1 with secrets and long text.
+    store
+        .init_session("sess-ok", "agy", "Agy", &ws1, Some("m1"))
+        .unwrap();
+    store
+        .append_entry(
+            "sess-ok",
+            &HistoryEntry::Turn {
+                role: "user".to_string(),
+                text: format!(
+                    "Authorization: Bearer secret_tok_999 {}",
+                    "z".repeat(SESSION_HISTORY_ENTRY_MAX_CHARS + 200)
+                ),
+                model: None,
+                ts_secs: 10,
+            },
+        )
+        .unwrap();
+    store
+        .append_entry(
+            "sess-ok",
+            &HistoryEntry::Tool {
+                name: "shell".to_string(),
+                summary: "DB_PASSWORD=hunter2 ok".to_string(),
+                is_error: false,
+                ts_secs: 11,
+            },
+        )
+        .unwrap();
+    store
+        .append_entry(
+            "sess-ok",
+            &HistoryEntry::Subagent {
+                session_id: "sub-1".to_string(),
+                backend: "claude".to_string(),
+                model: Some("sonnet".to_string()),
+                worker: Some("w1".to_string()),
+                task_summary: "check ghp_0123456789abcdef".to_string(),
+                status: "done".to_string(),
+                ts_secs: 12,
+                role: Some("coder".to_string()),
+            },
+        )
+        .unwrap();
+
+    let full =
+        get_worker_session_history(&store, &ws1, "sess-ok", SESSION_HISTORY_MAX_BYTES).unwrap();
+    assert_eq!(full["truncated"], false);
+    assert_eq!(full["total_entries"], 4);
+    let entries = full["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["kind"], "meta");
+    assert!(entries[0].get("cwd").is_none());
+    assert_eq!(entries[1]["kind"], "turn");
+    let turn_text = entries[1]["text"].as_str().unwrap();
+    assert!(!turn_text.contains("secret_tok_999"));
+    assert!(turn_text.contains("Bearer [REDACTED]"));
+    assert_eq!(turn_text.chars().count(), SESSION_HISTORY_ENTRY_MAX_CHARS);
+    assert_eq!(entries[2]["kind"], "tool");
+    assert_eq!(entries[2]["summary"], "DB_PASSWORD=[REDACTED] ok");
+    assert_eq!(entries[3]["kind"], "subagent");
+    assert_eq!(entries[3]["task_summary"], "check [REDACTED]");
+    assert!(entries[3].get("worker").is_none());
+
+    // Budget truncation keeps newest entries that fit.
+    let one_entry_budget = serde_json::to_vec(&entries[3]).unwrap().len() + 20;
+    let budgeted = get_worker_session_history(&store, &ws1, "sess-ok", one_entry_budget).unwrap();
+    assert_eq!(budgeted["truncated"], true);
+    assert_eq!(budgeted["total_entries"], 4);
+    let kept = budgeted["entries"].as_array().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["kind"], "subagent");
+
+    // Oversized history file in worker cwd is refused.
+    store
+        .init_session("sess-huge", "agy", "Agy", &ws1, None)
+        .unwrap();
+    let huge_path = store.session_path("sess-huge");
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&huge_path)
+        .unwrap();
+    f.set_len(SESSION_HISTORY_FILE_MAX_BYTES + 1).unwrap();
+    let err = get_worker_session_history(&store, &ws1, "sess-huge", SESSION_HISTORY_MAX_BYTES)
+        .unwrap_err();
+    assert_eq!(err.0, ERR_INVALID_PARAMS);
+    assert!(err.1.contains("history too large"));
+}
+
+#[tokio::test]
+async fn worker_rpc_sessions_and_execute_resume_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.persist_history = false;
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+
+    // Invalid session_id rejected by sessions/history RPC.
+    let err = peer
+        .request("sessions/history", json!({ "session_id": "../bad" }))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("-32602"));
+
+    // Unknown session returns denied.
+    let err = peer
+        .request(
+            "sessions/history",
+            json!({ "session_id": "nonexistent-sess-123" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("-32006"));
+
+    // Running task with an active session_id appears in sessions/list.
+    let (cancel_tx, _cancel_rx) = watch::channel(false);
+    rt.active_tasks.lock().await.insert(
+        "t-live".to_string(),
+        ActiveTaskEntry {
+            cancel_tx,
+            started_ms: 1_700_000_500_000,
+            summary: "inspect token=mht_0123456789abcdef".to_string(),
+            backend: "agy".to_string(),
+            model: None,
+            session_id: Arc::new(std::sync::Mutex::new(Some("live-sess-1".to_string()))),
+            scope: ScopeSet::new(),
+        },
+    );
+    let listed = peer
+        .request("sessions/list", json!({ "limit": 10 }))
+        .await
+        .unwrap();
+    let arr = listed["sessions"].as_array().unwrap();
+    let row = arr
+        .iter()
+        .find(|s| s["session_id"] == "live-sess-1")
+        .expect("live session listed");
+    assert_eq!(row["active_task_id"], "t-live");
+    assert!(
+        !row["preview"]
+            .as_str()
+            .unwrap()
+            .contains("mht_0123456789abcdef")
+    );
+
+    // execute_fleet_task rejects invalid resume_session and missing persist_history.
+    let (_ctx, crx) = watch::channel(false);
+    let sid_slot = Arc::new(std::sync::Mutex::new(None));
+    let bad_params = RunTaskParams {
+        task_id: "t-bad".to_string(),
+        ticket: "tk".to_string(),
+        prompt: "hi".to_string(),
+        backend: None,
+        model: None,
+        reasoning: None,
+        timeout_secs: Some(5),
+        show_thoughts: false,
+        advisor: None,
+        resume_session: Some("..".to_string()),
+        subdir: None,
+        scope_grants: Vec::new(),
+        permission: None,
+        skills: Vec::new(),
+    };
+    let (sr, err_msg) =
+        execute_fleet_task(&rt, bad_params, crx, Arc::clone(&sid_slot), &mut None).await;
+    assert!(sr.is_none());
+    assert!(err_msg.unwrap().contains("invalid resume_session id"));
+
+    let (_ctx2, crx2) = watch::channel(false);
+    let no_hist_params = RunTaskParams {
+        task_id: "t-nohist".to_string(),
+        ticket: "tk".to_string(),
+        prompt: "hi".to_string(),
+        backend: None,
+        model: None,
+        reasoning: None,
+        timeout_secs: Some(5),
+        show_thoughts: false,
+        advisor: None,
+        resume_session: Some("valid-sess-1".to_string()),
+        subdir: None,
+        scope_grants: Vec::new(),
+        permission: None,
+        skills: Vec::new(),
+    };
+    let (sr, err_msg) = execute_fleet_task(&rt, no_hist_params, crx2, sid_slot, &mut None).await;
+    assert!(sr.is_none());
+    assert!(err_msg.unwrap().contains("persist_history"));
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn files_list_stat_read_and_security_gates() {
+    let base = tempfile::tempdir().unwrap();
+    let ws = base.path().join("ws");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(ws.join("a.txt"), "alpha").unwrap();
+    std::fs::write(ws.join("sub/b.bin"), vec![42u8; 300_000]).unwrap();
+    std::fs::write(outside.join("secret.txt"), "topsecret").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_link")).unwrap();
+
+    let cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    // List root: dirs first, then files/symlinks by name.
+    let root_list = peer
+        .request("files/list", json!({ "path": "" }))
+        .await
+        .unwrap();
+    assert_eq!(root_list["path"], "");
+    assert_eq!(root_list["truncated"], false);
+    let entries = root_list["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["name"], "sub");
+    assert_eq!(entries[0]["kind"], "dir");
+    assert_eq!(entries[1]["name"], "a.txt");
+    assert_eq!(entries[1]["kind"], "file");
+    assert_eq!(entries[1]["size"], 5);
+    #[cfg(unix)]
+    {
+        assert_eq!(entries[2]["name"], "escape_link");
+        assert_eq!(entries[2]["kind"], "symlink");
+    }
+
+    // List subdir.
+    let sub_list = peer
+        .request("files/list", json!({ "path": "sub" }))
+        .await
+        .unwrap();
+    assert_eq!(sub_list["path"], "sub");
+    assert_eq!(sub_list["entries"][0]["name"], "b.bin");
+
+    // `..` escape denied.
+    let err = peer
+        .request("files/list", json!({ "path": "../outside" }))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("escapes workspace root"));
+
+    // Symlink pointing outside denied for stat and read.
+    #[cfg(unix)]
+    {
+        let err = peer
+            .request(
+                "files/read",
+                json!({ "path": "escape_link", "offset": 0, "len": 64 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("escapes workspace root"));
+    }
+
+    // Stat file sha256 matches, and dir stat has no sha256.
+    let st = peer
+        .request("files/stat", json!({ "path": "sub/b.bin" }))
+        .await
+        .unwrap();
+    assert_eq!(st["kind"], "file");
+    assert_eq!(st["size"], 300_000);
+    let expected_sha = digest_hex(&ring::digest::digest(
+        &ring::digest::SHA256,
+        &vec![42u8; 300_000],
+    ));
+    assert_eq!(st["sha256"], expected_sha);
+
+    let dir_st = peer
+        .request("files/stat", json!({ "path": "sub" }))
+        .await
+        .unwrap();
+    assert_eq!(dir_st["kind"], "dir");
+    assert!(dir_st.get("sha256").is_none());
+
+    // Chunked read reassembles original bytes and reports eof.
+    let mut assembled = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let chunk = peer
+            .request(
+                "files/read",
+                json!({ "path": "sub/b.bin", "offset": offset, "len": FILE_CHUNK_BYTES }),
+            )
+            .await
+            .unwrap();
+        let data = b64_decode(chunk["b64"].as_str().unwrap()).unwrap();
+        assembled.extend_from_slice(&data);
+        offset += data.len() as u64;
+        if chunk["eof"].as_bool().unwrap() {
+            break;
+        }
+    }
+    assert_eq!(assembled, vec![42u8; 300_000]);
+
+    task.abort();
+
+    // allow_tools without `read` denies files/read and files/stat.
+    let mut no_read_cfg = test_worker_config(ws, PermissionMode::AutoRead);
+    no_read_cfg.allow_tools = Some(vec!["ls".to_string()]);
+    let (peer2, task2) = spawn_test_runtime(no_read_cfg).await;
+    assert!(
+        peer2
+            .request("files/list", json!({ "path": "" }))
+            .await
+            .is_ok()
+    );
+    let err = peer2
+        .request(
+            "files/read",
+            json!({ "path": "a.txt", "offset": 0, "len": 16 }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("disabled"));
+    let err_stat = peer2
+        .request("files/stat", json!({ "path": "a.txt" }))
+        .await
+        .unwrap_err();
+    assert!(format!("{err_stat:#}").contains("disabled"));
+    task2.abort();
+}
+
+#[tokio::test]
+async fn files_write_opt_in_checksum_overwrite_and_offset_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+
+    // Disabled by default.
+    let (peer_dis, task_dis) =
+        spawn_test_runtime(test_worker_config(ws.clone(), PermissionMode::AutoAll)).await;
+    let err = peer_dis
+        .request(
+            "files/write",
+            json!({
+                "upload_id": "u1",
+                "path": "x.txt",
+                "offset": 0,
+                "b64": b64_encode(b"hi"),
+                "final_chunk": true,
+                "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"hi")),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("--allow-remote-upload"));
+    task_dis.abort();
+
+    // Enabled worker.
+    let mut cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+    cfg.allow_remote_upload = true;
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    // Happy path: multi-chunk upload with checksum.
+    let part1 = b"hello ";
+    let part2 = b"world!";
+    let full = b"hello world!";
+    let sha = digest_hex(&ring::digest::digest(&ring::digest::SHA256, full));
+    let r1 = peer
+        .request(
+            "files/write",
+            json!({
+                "upload_id": "up_ok",
+                "path": "greeting.txt",
+                "offset": 0,
+                "b64": b64_encode(part1),
+                "final_chunk": false,
+                "overwrite": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1["ok"], true);
+    let r2 = peer
+        .request(
+            "files/write",
+            json!({
+                "upload_id": "up_ok",
+                "path": "greeting.txt",
+                "offset": part1.len() as u64,
+                "b64": b64_encode(part2),
+                "final_chunk": true,
+                "sha256": sha,
+                "total_size": full.len() as u64,
+                "overwrite": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2["path"], "greeting.txt");
+    assert_eq!(r2["size"], full.len() as u64);
+    assert_eq!(r2["sha256"], sha);
+    assert_eq!(std::fs::read(ws.join("greeting.txt")).unwrap(), full);
+
+    // overwrite=false refuses existing target.
+    let err = peer
+        .request(
+            "files/write",
+            json!({
+                "upload_id": "up_exists",
+                "path": "greeting.txt",
+                "offset": 0,
+                "b64": b64_encode(b"new"),
+                "final_chunk": true,
+                "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"new")),
+                "overwrite": false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("target exists"), "{msg}");
+    assert!(
+        msg.contains("-32009"),
+        "target-exists must use ERR_TARGET_EXISTS: {msg}"
+    );
+
+    // Checksum mismatch deletes temp file and creates no target file.
+    let err = peer
+        .request(
+            "files/write",
+            json!({
+                "upload_id": "up_badsha",
+                "path": "bad.txt",
+                "offset": 0,
+                "b64": b64_encode(b"payload"),
+                "final_chunk": true,
+                "sha256": "0".repeat(64),
+                "overwrite": false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("checksum mismatch"));
+    assert!(!ws.join("bad.txt").exists());
+    assert!(!ws.join(".bad.txt.mh-upload-up_badsha").exists());
+
+    // Wrong offset rejected and aborts upload.
+    peer.request(
+        "files/write",
+        json!({
+            "upload_id": "up_off",
+            "path": "off.txt",
+            "offset": 0,
+            "b64": b64_encode(b"abc"),
+            "final_chunk": false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ws.join(".off.txt.mh-upload-up_off").exists());
+    let err = peer
+        .request(
+            "files/write",
+            json!({
+                "upload_id": "up_off",
+                "path": "off.txt",
+                "offset": 99,
+                "b64": b64_encode(b"def"),
+                "final_chunk": true,
+                "sha256": digest_hex(&ring::digest::digest(&ring::digest::SHA256, b"abcdef")),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("unexpected offset"));
+    assert!(!ws.join("off.txt").exists());
+    assert!(!ws.join(".off.txt.mh-upload-up_off").exists());
+
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_write_mkdir_mode_preserve_and_target_exists_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_path_buf();
+    let mut cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+    cfg.allow_remote_upload = true;
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    let upload = |path: &'static str,
+                  upload_id: &'static str,
+                  data: &'static [u8],
+                  overwrite: bool,
+                  mkdir: bool,
+                  mode: Option<u32>| {
+        let sha = digest_hex(&ring::digest::digest(&ring::digest::SHA256, data));
+        let peer = peer.clone();
+        async move {
+            let mut params = json!({
+                "upload_id": upload_id,
+                "path": path,
+                "offset": 0,
+                "b64": b64_encode(data),
+                "final_chunk": true,
+                "sha256": sha,
+                "total_size": data.len() as u64,
+                "overwrite": overwrite,
+                "mkdir": mkdir,
+            });
+            if let Some(mode) = mode {
+                params["mode"] = json!(mode);
+            }
+            peer.request("files/write", params).await
+        }
+    };
+
+    // --mkdir creates missing parent directories inside the workspace.
+    let target = ws.join("nested/deep/new.txt");
+    upload(
+        "nested/deep/new.txt",
+        "up_mkdir",
+        b"nested",
+        false,
+        true,
+        Some(0o640),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"nested");
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    // Existing target without --overwrite uses the dedicated target-exists code.
+    let err = upload(
+        "nested/deep/new.txt",
+        "up_exists2",
+        b"replacement",
+        false,
+        true,
+        None,
+    )
+    .await
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("-32009"), "{msg}");
+    assert!(msg.contains("target exists"), "{msg}");
+
+    // Overwriting without --mode preserves the existing file's permissions.
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o604)).unwrap();
+    upload(
+        "nested/deep/new.txt",
+        "up_preserve",
+        b"preserved",
+        true,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"preserved");
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o604
+    );
+
+    // An explicit --mode overrides the existing permissions.
+    upload(
+        "nested/deep/new.txt",
+        "up_mode",
+        b"explicit",
+        true,
+        true,
+        Some(0o600),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    task.abort();
+}
+
+async fn spawn_test_runtime_with_peer_requests(
+    cfg: WorkerConfig,
+) -> (
+    RpcClient,
+    mpsc::UnboundedReceiver<IncomingRequest>,
+    tokio::task::JoinHandle<()>,
+    Arc<WorkerRuntime>,
+) {
+    let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+    let (worker_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+    let (w_read, w_write) = tokio::io::split(worker_stream);
+    let (p_read, p_write) = tokio::io::split(peer_stream);
+    let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+        RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+    let (peer_rpc, peer_req_rx, _peer_notif_rx) =
+        RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+    let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+    let rt_out = Arc::clone(&rt);
+    let loop_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                maybe_req = worker_req_rx.recv() => {
+                    let Some(req) = maybe_req else { break; };
+                    let r = Arc::clone(&rt);
+                    tokio::spawn(async move { r.handle_request(req).await });
+                }
+                maybe_notif = worker_notif_rx.recv() => {
+                    let Some(notif) = maybe_notif else { break; };
+                    rt.handle_notification(notif).await;
+                }
+            }
+        }
+    });
+    (peer_rpc, peer_req_rx, loop_task, rt_out)
+}
+
+#[tokio::test]
+async fn configure_rejects_unmanaged_and_enforces_permission_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    assert!(!cfg.managed);
+    let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+    let err = peer
+        .request("worker/configure", json!({ "permission": "ask" }))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not managed"), "{err:#}");
+    task.abort();
+
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.managed = true;
+    cfg.max_permission = PermissionMode::AutoRead;
+    cfg.managed_config_file = Some(dir.path().join("worker-managed.json"));
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+    let err = peer
+        .request("worker/configure", json!({ "permission": "auto-all" }))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+    assert_eq!(rt.permission_mode().await, PermissionMode::AutoRead);
+    // A change at/below the ceiling is accepted.
+    let res = peer
+        .request(
+            "worker/configure",
+            json!({ "permission": "auto-read", "max_tasks": 2 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["permission"], "auto-read");
+    assert_eq!(res["max_tasks"], 2);
+    task.abort();
+}
+
+#[tokio::test]
+async fn configure_persists_runtime_settings_with_0600() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("state").join("worker-managed.json");
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.managed = true;
+    cfg.max_permission = PermissionMode::AutoAll;
+    cfg.managed_config_file = Some(config_path.clone());
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+    let res = peer
+        .request(
+            "worker/configure",
+            json!({
+                "permission": "ask",
+                "allow_remote_shell": true,
+                "allow_remote_upload": true,
+                "allow_remote_control": true,
+                "max_tasks": 3,
+                "tags": ["ci", "edge"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["permission"], "ask");
+    assert_eq!(res["max_permission"], "auto-all");
+    assert_eq!(res["tags"], json!(["ci", "edge"]));
+    assert_eq!(rt.permission_mode().await, PermissionMode::Ask);
+    let settings = rt.settings_snapshot();
+    assert!(settings.allow_remote_shell && settings.allow_remote_upload);
+    assert_eq!(settings.max_tasks, 3);
+
+    let persisted = load_managed_settings(&config_path).unwrap().unwrap();
+    assert_eq!(persisted.permission, PermissionMode::Ask);
+    assert_eq!(persisted.tags, vec!["ci", "edge"]);
+    assert_eq!(persisted.max_tasks, 3);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn ask_mode_exec_routes_to_remote_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Ask);
+    cfg.approval_timeout_secs = crate::fleet::proto::APPROVAL_MIN_TIMEOUT_SECS;
+    let (peer, mut peer_rx, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+    let approvals = tokio::spawn(async move {
+        while let Some(req) = peer_rx.recv().await {
+            if req.method == "fleet/permission_request" {
+                let task_id = req.params["task_id"].as_str().unwrap_or_default();
+                assert!(task_id.starts_with("exec:"), "{task_id}");
+                assert_eq!(req.params["kind"], "exec");
+                let _ = req
+                    .responder
+                    .ok(json!({ "decision": "allow", "approval_id": "ap-test" }))
+                    .await;
+                return;
+            }
+        }
+    });
+    let res = peer
+        .request(
+            "fleet/exec_stream",
+            json!({ "exec_id": "e-ask", "command": "echo approved" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["status"], "ok");
+    tokio::time::timeout(Duration::from_secs(2), approvals)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn exec_approval_times_out_to_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Ask);
+    let (peer, mut peer_rx, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+    // Hold the request without answering so the client-side timeout fires.
+    let holder = tokio::spawn(async move {
+        if let Some(req) = peer_rx.recv().await {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(req);
+        }
+    });
+    let approved = WorkerRuntime::request_remote_exec_approval_with_timeout(
+        &peer,
+        "exec:timeout".to_string(),
+        "exec: sleep".to_string(),
+        "sleep 1".to_string(),
+        crate::fleet::proto::APPROVAL_MIN_TIMEOUT_SECS,
+        Duration::from_millis(100),
+    )
+    .await;
+    assert!(!approved, "approval must default to deny on timeout");
+    let _ = tokio::time::timeout(Duration::from_secs(2), holder).await;
+    task.abort();
+}
+
+fn private_write(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    set_private_mode(path).unwrap();
+}
+
+/// Workspace + out-of-workspace policy state; permissive U3 flags so only the policy gates.
+fn policy_config(policy: &str) -> (tempfile::TempDir, tempfile::TempDir, WorkerConfig, PathBuf) {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("pub")).unwrap();
+    std::fs::write(root.join("pub/a.txt"), "hello").unwrap();
+    std::fs::write(root.join("pub/secret.txt"), "s3cret").unwrap();
+    std::fs::write(root.join("other.txt"), "other").unwrap();
+    let policy_path = state.path().join("policy.toml");
+    private_write(
+        &policy_path,
+        &policy.replace("ROOT", root.to_str().unwrap()),
+    );
+    let mut cfg = test_worker_config(root.clone(), PermissionMode::AutoAll);
+    cfg.allow_remote_upload = true;
+    cfg.allow_remote_shell = true;
+    cfg.policy_file = Some(policy_path);
+    cfg.audit_log_file = Some(state.path().join("audit.jsonl"));
+    cfg.identity_file = Some(state.path().join("identity.json"));
+    (work, state, cfg, root)
+}
+
+const BASE_POLICY: &str = r#"
+serial = 1
+max_lease_ttl_secs = 60
+[paths]
+read = ["ROOT/pub", "ROOT/pub/**"]
+write = ["ROOT/pub/**"]
+deny = ["**/secret.txt"]
+[actions.greet]
+capability = "demo.greet"
+argv = ["/usr/bin/printf", "%s", "{who}"]
+params.who = { type = "string" }
+[actions.guarded]
+capability = "demo.guarded"
+argv = ["/usr/bin/true"]
+"#;
+
+fn test_lease(id: &str, task: &str, capability: &str) -> Value {
+    let now = now_ms() / 1000;
+    json!({
+        "lease_id": id, "task_id": task, "principal": "user:alice",
+        "worker_id": "test-worker", "capability": capability,
+        "issued_at": now, "expires_at": now + 600,
+    })
+}
+
+async fn rpc_err(peer: &RpcClient, method: &str, params: Value) -> String {
+    match peer.request(method, params).await {
+        Ok(v) => panic!("{method} unexpectedly succeeded: {v}"),
+        Err(err) => format!("{err:#}"),
+    }
+}
+
+#[tokio::test]
+async fn policy_denies_free_access_and_gates_paths_with_leases() {
+    let (_work, state, cfg, _root) = policy_config(BASE_POLICY);
+    let (peer, task, _rt) = spawn_test_runtime_rt(cfg).await;
+
+    // Free exec / shell stay closed even with permission auto-all, and no lease helps.
+    let exec = json!({ "exec_id": "e1", "command": "id" });
+    assert!(
+        rpc_err(&peer, "fleet/exec_stream", exec)
+            .await
+            .contains("allow_free_exec")
+    );
+    let shell = json!({ "shell_id": "s1", "cols": 80, "rows": 24 });
+    assert!(
+        rpc_err(&peer, "shell/open", shell)
+            .await
+            .contains("allow_free_shell")
+    );
+    let err = rpc_err(&peer, "worker/lease_grant", test_lease("x", "t", "shell")).await;
+    assert!(err.contains("exceeds"), "{err}");
+    let tool = json!({ "name": "shell", "arguments": { "command": "id" } });
+    assert!(
+        rpc_err(&peer, "harness/tool_call", tool)
+            .await
+            .contains("allow_free_exec")
+    );
+    let search = json!({ "name": "search", "arguments": { "query": "s3cret" } });
+    rpc_err(&peer, "harness/tool_call", search).await;
+    rpc_err(&peer, "sessions/list", json!({})).await;
+
+    // U3 cannot lift the ceiling.
+    let mut managed = test_worker_config(_work.path().to_path_buf(), PermissionMode::AutoRead);
+    managed.policy_file = Some(state.path().join("policy.toml"));
+    managed.audit_log_file = Some(state.path().join("audit2.jsonl"));
+    managed.managed = true;
+    managed.max_permission = PermissionMode::AutoAll;
+    managed.managed_config_file = Some(state.path().join("managed.json"));
+    let (mpeer, mtask, _mrt) = spawn_test_runtime_rt(managed).await;
+    for change in [
+        json!({ "permission": "auto-all" }),
+        json!({ "allow_remote_shell": true }),
+    ] {
+        let err = rpc_err(&mpeer, "worker/configure", change).await;
+        assert!(err.contains("ceiling"), "{err}");
+    }
+    mtask.abort();
+
+    // Path allowed by policy, but still needs a lease.
+    let read = json!({ "path": "pub/a.txt", "offset": 0, "len": 100 });
+    assert!(
+        rpc_err(&peer, "files/read", read.clone())
+            .await
+            .contains("no active lease")
+    );
+    peer.request("worker/lease_grant", test_lease("r1", "t1", "files.read"))
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.request("files/read", read.clone()).await.unwrap()["size"],
+        5
+    );
+    // Intersection: a lease never widens [paths]; deny wins.
+    for path in ["other.txt", "pub/secret.txt", "pub/../other.txt"] {
+        let err = rpc_err(
+            &peer,
+            "files/read",
+            json!({ "path": path, "offset": 0, "len": 10 }),
+        )
+        .await;
+        assert!(err.contains("not allowed"), "{path}: {err}");
+    }
+    let listing = peer
+        .request("files/list", json!({ "path": "pub" }))
+        .await
+        .unwrap();
+    assert!(listing.to_string().contains("a.txt"));
+    assert!(!listing.to_string().contains("secret"));
+    // A wrong owner cannot use it.
+    let mut stolen = read.clone();
+    stolen["lease"] = json!({ "task_id": "t1", "principal": "user:eve", "lease_id": "r1" });
+    rpc_err(&peer, "files/read", stolen).await;
+
+    let ended = peer
+        .request("worker/task_ended", json!({ "task_id": "t1" }))
+        .await
+        .unwrap();
+    assert_eq!(ended["revoked"], 1);
+    assert!(
+        rpc_err(&peer, "files/read", read)
+            .await
+            .contains("no active lease")
+    );
+
+    let (entries, _) =
+        harness_core::lease::verify_chain(&state.path().join("audit.jsonl")).unwrap();
+    assert!(entries > 5);
+    let log = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
+    for event in [
+        "policy_applied",
+        "lease_granted",
+        "lease_used",
+        "lease_denied",
+        "lease_revoked",
+    ] {
+        assert!(log.contains(event), "missing {event}");
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn named_actions_leases_revocation_and_disconnect() {
+    let policy = BASE_POLICY.replace(
+        "serial = 1",
+        "serial = 1\nallow_free_exec = true\nrequire_lease = [\"shell\", \"action:guarded\"]",
+    );
+    let (_work, _state, cfg, _root) = policy_config(&policy);
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+
+    let out = peer
+        .request(
+            "worker/action",
+            json!({ "action": "greet", "params": { "who": "bob" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["stdout"], "bob");
+    let bad = json!({ "action": "greet", "params": { "who": "--help" } });
+    assert!(
+        rpc_err(&peer, "worker/action", bad)
+            .await
+            .contains("leading")
+    );
+    rpc_err(&peer, "worker/action", json!({ "action": "rm" })).await;
+
+    let guarded = json!({ "action": "guarded" });
+    assert!(
+        rpc_err(&peer, "worker/action", guarded.clone())
+            .await
+            .contains("lease reference")
+    );
+    let mut lease = test_lease("a1", "t1", "action:guarded");
+    lease["max_uses"] = json!(1);
+    peer.request("worker/lease_grant", lease).await.unwrap();
+    let mut with_ref = guarded.clone();
+    with_ref["lease"] = json!({ "task_id": "t1", "principal": "user:alice", "lease_id": "a1" });
+    assert_eq!(
+        peer.request("worker/action", with_ref.clone())
+            .await
+            .unwrap()["exit_code"],
+        0
+    );
+    rpc_err(&peer, "worker/action", with_ref).await; // max_uses exhausted
+
+    // A running exec is cancelled when its lease is revoked.
+    peer.request("worker/lease_grant", test_lease("s1", "t2", "shell"))
+        .await
+        .unwrap();
+    let running = {
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            peer.request(
+                "fleet/exec_stream",
+                json!({ "exec_id": "long", "command": "sleep 20" }),
+            )
+            .await
+        })
+    };
+    for _ in 0..100 {
+        if rt.active_execs.lock().await.contains_key("long") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let revoked = peer
+        .request("worker/lease_revoke", json!({ "lease_id": "s1" }))
+        .await
+        .unwrap();
+    assert_eq!(revoked["revoked"], true);
+    let done = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("exec must stop")
+        .unwrap()
+        .unwrap();
+    assert_eq!(done["status"], "cancelled");
+
+    // Reusing an id that already finished is still tied to the newer lease.
+    peer.request("worker/lease_grant", test_lease("s3", "t4", "shell"))
+        .await
+        .unwrap();
+    peer.request(
+        "fleet/exec_stream",
+        json!({ "exec_id": "re", "command": "true" }),
+    )
+    .await
+    .unwrap();
+    peer.request("worker/lease_grant", test_lease("s4", "t5", "shell"))
+        .await
+        .unwrap();
+    peer.request("worker/lease_revoke", json!({ "lease_id": "s3" }))
+        .await
+        .unwrap();
+    peer.request(
+        "fleet/exec_stream",
+        json!({ "exec_id": "re", "command": "true" }),
+    )
+    .await
+    .unwrap();
+    let held = rt.lease_state_has_exec_lease("re", "s4");
+    assert!(held, "the newer lease must be tracked");
+    peer.request("worker/lease_revoke", json!({ "lease_id": "s4" }))
+        .await
+        .unwrap();
+
+    // Disconnect drops every lease.
+    peer.request("worker/lease_grant", test_lease("s2", "t3", "shell"))
+        .await
+        .unwrap();
+    rt.cancel_all_and_drain(Duration::from_secs(1)).await;
+    let err = rpc_err(
+        &peer,
+        "fleet/exec_stream",
+        json!({ "exec_id": "e2", "command": "true" }),
+    )
+    .await;
+    assert!(err.contains("no active lease"), "{err}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn signed_policy_updates_only() {
+    let (_work, state, mut cfg, _root) = policy_config(BASE_POLICY);
+    let keys = state.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let (pkcs8, public) = generate_ed25519_keypair().unwrap();
+    private_write(&keys.join("ops.pub"), &b64_encode(&public));
+    cfg.policy_keys_dir = Some(keys);
+    let policy_path = cfg.policy_file.clone().unwrap();
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+    peer.request("worker/lease_grant", test_lease("r1", "t1", "files.read"))
+        .await
+        .unwrap();
+
+    let new_policy = "serial = 2\nallow_scope_leases = true\n";
+    rpc_err(
+        &peer,
+        "worker/policy_update",
+        json!({ "payload": b64_encode(new_policy.as_bytes()) }),
+    )
+    .await;
+    let envelope = harness_core::policy::sign_policy_envelope(
+        &pkcs8,
+        "ops",
+        "test-worker",
+        new_policy,
+        now_ms() / 1000,
+        600,
+    )
+    .unwrap();
+    let envelope = serde_json::to_value(envelope).unwrap();
+    let applied = peer
+        .request("worker/policy_update", envelope.clone())
+        .await
+        .unwrap();
+    assert_eq!(applied["serial"], 2);
+    assert!(rt.host.as_deref().unwrap().policy().allow_scope_leases);
+    assert_eq!(std::fs::read_to_string(&policy_path).unwrap(), new_policy);
+    let err = rpc_err(&peer, "worker/policy_update", envelope).await;
+    assert!(err.contains("replay"), "{err}");
+    // The new policy is in force and old leases are gone.
+    rpc_err(
+        &peer,
+        "files/read",
+        json!({ "path": "pub/a.txt", "offset": 0, "len": 5 }),
+    )
+    .await;
+    rpc_err(
+        &peer,
+        "worker/action",
+        json!({ "action": "greet", "params": { "who": "x" } }),
+    )
+    .await;
+    let log = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
+    assert!(log.contains("policy_rejected"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn without_policy_actions_and_leases_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    rpc_err(&peer, "worker/action", json!({ "action": "x" })).await;
+    rpc_err(&peer, "worker/lease_grant", test_lease("l", "t", "shell")).await;
+    rpc_err(&peer, "worker/policy_update", json!({})).await;
+    task.abort();
+}
+
+async fn insert_active_task(rt: &WorkerRuntime, id: &str) -> (ScopeSet, watch::Receiver<bool>) {
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let scope = ScopeSet::new();
+    rt.active_tasks.lock().await.insert(
+        id.to_string(),
+        ActiveTaskEntry {
+            cancel_tx,
+            started_ms: 0,
+            summary: String::new(),
+            backend: "agy".to_string(),
+            model: None,
+            session_id: Arc::new(std::sync::Mutex::new(None)),
+            scope: scope.clone(),
+        },
+    );
+    (scope, cancel_rx)
+}
+
+fn grant_params(id: &str, path: &Path, access: &str, origin: &str) -> Value {
+    json!({ "task_id": "t1", "grant": {
+        "grant_id": id, "path": path, "access": access, "origin": origin,
+        "task_id": "t1", "ttl_secs": 60, "max_uses": null,
+    }})
+}
+
+#[tokio::test]
+async fn scope_grant_respects_local_ceiling_and_is_audited() {
+    let base = tempfile::tempdir().unwrap();
+    let ws = std::fs::canonicalize(base.path()).unwrap().join("ws");
+    std::fs::create_dir_all(ws.join("projb")).unwrap();
+    std::fs::create_dir_all(ws.join("state")).unwrap();
+    let outside = std::fs::canonicalize(base.path()).unwrap();
+    let mut cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+    cfg.max_project_escape = MaxProjectEscape::Read;
+    cfg.audit_log_file = Some(outside.join("audit.jsonl"));
+    cfg.identity_file = Some(ws.join("state/identity.json"));
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+    let projb = ws.join("projb");
+
+    let ok = grant_params("g1", &projb, "read", "human");
+    assert!(
+        rpc_err(&peer, "scope/grant", ok.clone())
+            .await
+            .contains("not active")
+    );
+    let (scope, _rx) = insert_active_task(&rt, "t1").await;
+    for bad in [
+        grant_params("w", &projb, "write", "human"),
+        grant_params("o", &outside, "read", "human"),
+        grant_params("r", &ws, "read", "human"),
+        grant_params("p", &ws.join("state"), "read", "human"),
+        grant_params("x", &projb, "read", "parent"),
+    ] {
+        rpc_err(&peer, "scope/grant", bad).await;
+    }
+    assert!(scope.active_grants().is_empty());
+    peer.request("scope/grant", ok).await.unwrap();
+    assert_eq!(scope.active_grants().len(), 1);
+    let log = std::fs::read_to_string(outside.join("audit.jsonl")).unwrap();
+    assert!(log.contains("scope_granted") && log.contains("scope_denied"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn scope_lease_needs_opt_in_signature_and_ends_with_the_task() {
+    let outside = tempfile::tempdir().unwrap();
+    let data = std::fs::canonicalize(outside.path()).unwrap().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (pkcs8, public) = crate::fleet::identity::generate_ed25519_keypair().unwrap();
+    let policy = |flag: bool| {
+        format!(
+            "serial = 1\nallow_scope_leases = {flag}\nlease_keys = [\"{}\"]\n[paths]\nread = [\"{}\"]\n",
+            crate::fleet::proto::b64_encode(&public),
+            data.display(),
+        )
+    };
+    let lease = |id: &str, sign: bool| {
+        let mut value = test_lease(id, "t1", "files.read");
+        value["scope"] = json!(data);
+        let mut lease: harness_core::lease::TaskLease = serde_json::from_value(value).unwrap();
+        if sign {
+            lease.sign(&pkcs8).unwrap();
+        }
+        serde_json::to_value(lease).unwrap()
+    };
+
+    let (_work, _state, cfg, _root) = policy_config(&policy(false));
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+    let _keep = insert_active_task(&rt, "t1").await;
+    let err = rpc_err(&peer, "worker/lease_grant", lease("a", true)).await;
+    assert!(err.contains("allow_scope_leases"), "{err}");
+    task.abort();
+
+    let (_work, _state, cfg, _root) = policy_config(&policy(true));
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+    let (scope, _rx) = insert_active_task(&rt, "t1").await;
+    rpc_err(&peer, "worker/lease_grant", lease("b", false)).await;
+    peer.request("worker/lease_grant", lease("c", true))
+        .await
+        .unwrap();
+    assert_eq!(scope.active_grants().len(), 1);
+    let mut copy = scope.active_grants().remove(0);
+    copy.grant_id = "copy".to_string();
+    copy.task_id = "task-0".to_string();
+    scope.insert(copy).unwrap();
+    peer.request("worker/task_ended", json!({ "task_id": "t1" }))
+        .await
+        .unwrap();
+    assert!(scope.active_grants().is_empty());
+    task.abort();
+}
+
+#[cfg(feature = "acp")]
+#[tokio::test]
+async fn escalation_stays_below_the_local_ceiling() {
+    use crate::tools::subagent_broker::{
+        EscalationDecision, EscalationKind, EscalationRequest, Escalator, ScopeLevel,
+    };
+
+    let base = tempfile::tempdir().unwrap();
+    let outside = std::fs::canonicalize(base.path()).unwrap();
+    let ws = outside.join("ws");
+    std::fs::create_dir_all(ws.join("projb")).unwrap();
+    let mut cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
+    cfg.max_project_escape = MaxProjectEscape::Read;
+    cfg.audit_log_file = Some(outside.join("audit.jsonl"));
+    cfg.identity_file = Some(outside.join("identity.json"));
+    let (_peer, mut peer_rx, task, rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+    let (scope, _rx) = insert_active_task(&rt, "t1").await;
+    let server = tokio::spawn(async move {
+        while let Some(req) = peer_rx.recv().await {
+            // Only the one request within the ceiling may reach the server.
+            assert_eq!(req.params["kind"], "scope");
+            assert_eq!(req.params["access"], "read");
+            assert_eq!(req.params["level"], "L2");
+            let _ = req.responder.ok(json!({ "decision": "allow" })).await;
+        }
+    });
+    let escalator = escalation::FleetEscalator {
+        rt: Arc::clone(&rt),
+        task_id: "t1".to_string(),
+        permission: PermissionMode::AutoRead,
+        scope,
+    };
+    let ask = |path: &Path, access, level| {
+        let kind = EscalationKind::Scope {
+            path_canon: path.display().to_string(),
+            access,
+            level,
+            ttl_secs: 60,
+        };
+        escalator.escalate(EscalationRequest::new(0, 0, kind, "why"))
+    };
+
+    let projb = ws.join("projb");
+    let granted = ask(&projb, ScopeAccess::Read, ScopeLevel::L2).await;
+    assert!(
+        matches!(granted, EscalationDecision::Grant { grant: Some(_) }),
+        "{granted:?}"
+    );
+    for refused in [
+        ask(&projb, ScopeAccess::Write, ScopeLevel::L2).await,
+        ask(&outside, ScopeAccess::Read, ScopeLevel::L3).await,
+    ] {
+        assert!(
+            matches!(refused, EscalationDecision::Deny { .. }),
+            "{refused:?}"
+        );
+    }
+    let tool = EscalationKind::Tool {
+        title: "shell".into(),
+        summary: "id".into(),
+        args_hash: String::new(),
+    };
+    let refused = escalator
+        .escalate(EscalationRequest::new(0, 0, tool, ""))
+        .await;
+    assert!(matches!(refused, EscalationDecision::Deny { .. }));
+
+    drop(escalator);
+    task.abort();
+    drop(rt);
+    server.abort();
+    let log = std::fs::read_to_string(outside.join("audit.jsonl")).unwrap();
+    assert!(log.contains("scope_granted"));
+}
+
+#[test]
+fn advertised_tools_defaults_to_worker_toolset() {
+    let cfg = test_worker_config(PathBuf::from("."), PermissionMode::AutoRead);
+    let tools = advertised_tools(&cfg);
+    let mut expected = vec![
+        "ls".to_string(),
+        "read".to_string(),
+        "edit".to_string(),
+        "shell".to_string(),
+        "search".to_string(),
+    ];
+    if cfg!(feature = "acp") {
+        expected.push("subagent".to_string());
+    }
+    assert_eq!(tools, expected);
+    assert!(!tools.iter().any(|t| t == "fleet"));
+}
+
+#[test]
+fn advertised_tools_respects_explicit_allow_tools() {
+    let mut cfg = test_worker_config(PathBuf::from("."), PermissionMode::AutoRead);
+    cfg.allow_tools = Some(vec!["read".to_string(), "ls".to_string()]);
+    assert_eq!(
+        advertised_tools(&cfg),
+        vec!["ls".to_string(), "read".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn default_worker_rejects_fleet_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    let denied = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "fleet",
+                "arguments": {}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied["isError"], true);
+    assert_eq!(denied["output"], "tool 'fleet' is disabled on this worker");
+    task.abort();
+}

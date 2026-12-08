@@ -163,6 +163,7 @@ async fn spawn_admin(trusted: &[&str]) -> Admin {
         fleet_addr: "127.0.0.1:1".to_string(),
         fleet_tls: None,
         autoapprove: false,
+        ..AdminAgentConfig::default()
     };
     let cfg = AdminServerConfig {
         guacd_addr: None,
@@ -175,6 +176,7 @@ async fn spawn_admin(trusted: &[&str]) -> Admin {
         agent_cfg: agent_cfg.clone(),
         shell_recording: ShellRecording::Optional,
         shell_record_input: false,
+        rate_limit_rpm: None,
     };
     let core = state.admin_core();
     let agent = AdminAgent::new(core.clone(), agent_cfg);

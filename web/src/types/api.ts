@@ -9,6 +9,8 @@ export interface SessionResponse {
   step_up_remaining_secs?: number;
   shell_recording?: ShellRecordingPolicy;
   sso_enabled?: boolean;
+  totp_enrolled?: boolean;
+  is_sso?: boolean;
 }
 
 export interface LoginResponse {
@@ -19,8 +21,16 @@ export interface LoginResponse {
   shell_recording?: ShellRecordingPolicy;
 }
 
+export interface ReauthRequest {
+  token?: string;
+  totp_code?: string;
+  recovery_code?: string;
+  remember_session?: boolean;
+}
+
 export interface ReauthResponse {
   ok: boolean;
+  remember_session?: boolean;
   step_up_remaining_secs: number;
 }
 
@@ -1122,4 +1132,412 @@ export interface WorkerFileUploadResponse {
   path?: string;
   size?: number;
   sha256?: string;
+}
+
+// ---------------------------------------------------------------- RMM Detailed Inventory
+
+export interface DiskInfo {
+  name: string;
+  size_bytes: number;
+  model: string;
+}
+
+export interface NicInfo {
+  name: string;
+  mac: string;
+}
+
+export interface HardwareInfo {
+  cpu: string;
+  cores: number;
+  ram_bytes: number;
+  disks: DiskInfo[];
+  nics: NicInfo[];
+  serial: string;
+  model: string;
+}
+
+export interface OsInfo {
+  name: string;
+  version: string;
+  kernel: string;
+  uptime_secs: number;
+}
+
+export interface SoftwareItem {
+  name: string;
+  version: string;
+  source: string;
+}
+
+export interface InventoryUserInfo {
+  logged_in: string[];
+  admins: string[];
+}
+
+export interface DetailedInventory {
+  hw: HardwareInfo;
+  os: OsInfo;
+  software: SoftwareItem[];
+  users: InventoryUserInfo;
+  collected_at_unix: number;
+  sha256: string;
+}
+
+export interface InventoryEntry {
+  worker_id: string;
+  inventory: DetailedInventory;
+}
+
+export type InventoryViewMode = 'host' | 'software';
+
+export interface InventoryQueryParams {
+  selector?: string;
+  view?: InventoryViewMode;
+}
+
+export interface InventoryResponse {
+  inventory: InventoryEntry[];
+}
+
+export interface WorkerInventoryRefreshResponse {
+  changed: boolean;
+  inventory: DetailedInventory | null;
+}
+
+// ---------------------------------------------------------------- Usage Aggregates
+
+export interface UsageCounters {
+  rpc_count: number;
+  exec_secs: number;
+  bytes_in: number;
+  bytes_out: number;
+  prompt_tokens_in: number;
+  prompt_tokens_out: number;
+  cache_read_tokens: number;
+}
+
+export type UsageGroupBy = 'worker' | 'token';
+
+export interface UsageRow {
+  id: string;
+  total: UsageCounters;
+  buckets: [number, UsageCounters][];
+}
+
+export interface UsageRateLimit {
+  rpm: number;
+  burst: number;
+}
+
+export interface UsageQueryParams {
+  group_by?: UsageGroupBy;
+  from?: number;
+  to?: number;
+}
+
+export interface UsageResponse {
+  usage: UsageRow[];
+  total: UsageCounters;
+  timeline: [number, UsageCounters][];
+  group_by: UsageGroupBy;
+  from: number;
+  to: number;
+  row_count: number;
+  rate_limit: UsageRateLimit;
+}
+
+// ---------------------------------------------------------------- Telegram Bot Bridge
+
+export type TelegramChatRole = 'admin' | 'notify';
+export type TelegramMode = 'poll' | 'webhook' | string;
+export type TelegramTokenSource = 'none' | 'env' | 'cli_file' | 'config_file' | 'direct' | string;
+
+export interface TelegramUserRule {
+  id: number;
+  name: string;
+}
+
+export interface TelegramChatRule {
+  id: number;
+  thread_id?: number | null;
+  role: TelegramChatRole;
+  users: number[];
+  events: string[];
+  approvals: boolean;
+}
+
+export interface TelegramMetricsSnapshot {
+  updates_received: number;
+  updates_denied: number;
+  messages_sent: number;
+  alerts_emitted: number;
+  alerts_coalesced: number;
+  conflicts_409: number;
+  rate_limits_429: number;
+  poll_errors: number;
+  webhook_accepted: number;
+  webhook_denied: number;
+  active_sessions: number;
+  pending_interactions: number;
+}
+
+export interface TelegramStatusResponse {
+  enabled: boolean;
+  mode: TelegramMode;
+  token_configured: boolean;
+  source: TelegramTokenSource;
+  bot_username: string | null;
+  users: TelegramUserRule[];
+  chats: TelegramChatRule[];
+  max_sessions: number;
+  approval_ttl_secs: number;
+  metrics: TelegramMetricsSnapshot;
+}
+
+export interface TelegramUpdatePayload {
+  enabled?: boolean;
+  users?: TelegramUserRule[];
+  chats?: TelegramChatRule[];
+  max_sessions?: number;
+  approval_ttl_secs?: number;
+}
+
+export interface TelegramTestRequest {
+  chat_id?: number | null;
+}
+
+export interface TelegramTestResponse {
+  ok: boolean;
+  sent_to: number[];
+}
+
+// ---------------------------------------------------------------- TOTP 2FA
+
+export interface TotpStatusResponse {
+  enrolled: boolean;
+  created_at: number | null;
+  recovery_remaining: number;
+}
+
+export interface TotpEnrollResponse {
+  secret_b32: string;
+  otpauth_uri: string;
+}
+
+export interface TotpConfirmResponse {
+  enrolled: boolean;
+  recovery_codes: string[];
+}
+
+export interface TotpDisableRequest {
+  code?: string;
+  recovery_code?: string;
+}
+
+export interface TotpDisableResponse {
+  enrolled: boolean;
+  ok: boolean;
+}
+
+// ---------------------------------------------------------------- Fleet SSE Alerts
+
+export type KnownAlertEvent =
+  | 'worker.offline'
+  | 'task.failed'
+  | 'disk.high'
+  | 'token.expiring'
+  | 'task.interrupted'
+  | 'approval.requested'
+  | 'enrollment.pending';
+
+export interface FleetAlertEvent {
+  kind: KnownAlertEvent | string;
+  title: string;
+  body: string;
+  tag: string;
+  worker_id?: string;
+  ts_ms: number;
+}
+
+// ---------------------------------------------------------------- Main Agent
+
+export interface MainAsk {
+  ask_id: string;
+  question: string;
+  options: string[];
+  expires_at: number;
+}
+
+/** `handoff_id` is set for workflow asks, which also accept free text. */
+export interface MainPendingAsk {
+  handoff_id?: string;
+  ask: MainAsk;
+}
+
+export interface MainStatusResponse {
+  busy: boolean;
+  backend: string;
+  model: string | null;
+  pending_approvals: PendingApproval[];
+  asks: MainPendingAsk[];
+}
+
+/** One frame of the redacted `/api/main/stream`. */
+export interface MainEvent {
+  id: number;
+  ts_ms: number;
+  kind: string;
+  payload: AgentEventPayload;
+}
+
+export type MainHistoryEntry =
+  | { kind: 'meta' }
+  | { kind: 'turn'; role: string; text: string; model: string | null; ts_secs: number }
+  | { kind: 'tool'; name: string; summary: string; is_error: boolean; ts_secs: number }
+  | { kind: 'subagent'; backend: string; task_summary: string; status: string; ts_secs: number };
+
+export interface MainHistoryResponse {
+  entries: MainHistoryEntry[];
+}
+
+export interface MainMemoryEntry {
+  name: string;
+  body: string;
+}
+
+export interface MainMemoryResponse {
+  memory: MainMemoryEntry[];
+}
+
+export type MainHandoffState = 'running' | 'awaiting_human' | 'done' | 'failed' | 'cancelled';
+
+export interface MainHandoff {
+  id: string;
+  workflow: string;
+  project_id: string | null;
+  title: string;
+  panel: string | null;
+  state: MainHandoffState;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MainHandoffsResponse {
+  handoffs: MainHandoff[];
+}
+
+export interface MainDesign {
+  id: string;
+  files: string[];
+}
+
+export interface MainDesignsResponse {
+  designs: MainDesign[];
+}
+
+export interface MainAnswerAskRequest {
+  choice?: number;
+  text?: string;
+}
+
+// ---------------------------------------------------------------- Projects
+
+export interface ProjectManagerSpec {
+  backend: string | null;
+  model: string | null;
+  reasoning: string | null;
+  role: string | null;
+  max_subagents: number | null;
+}
+
+export type ProjectPermissionMode = 'ask' | 'auto-read' | 'auto-all' | 'plan';
+
+export interface ProjectPermission {
+  mode: ProjectPermissionMode;
+  /** Unix seconds after which `auto-all` falls back to `ask`. */
+  unattended_until: number | null;
+}
+
+export type EscapeMode = 'deny' | 'ask' | 'preapproved';
+
+export interface PreapprovedGrant {
+  path: string;
+  access: 'read' | 'write';
+  ttl_secs: number;
+}
+
+export interface EscapePolicy {
+  mode: EscapeMode;
+  grants: PreapprovedGrant[];
+}
+
+export type ProjectStatus = 'active' | 'paused' | 'archived';
+
+export interface ProjectSpec {
+  id: string;
+  name: string;
+  worker_id: string;
+  subdir: string;
+  manager: ProjectManagerSpec;
+  permission: ProjectPermission;
+  escape: EscapePolicy;
+  workflow_default: string | null;
+  status: ProjectStatus;
+}
+
+export interface Project extends ProjectSpec {
+  manager_session_id: string | null;
+  created_by: string;
+  created_at: number;
+}
+
+export interface ProjectsResponse {
+  projects: Project[];
+}
+
+export interface ProjectDeleteResponse {
+  deleted: boolean;
+}
+
+// ---------------------------------------------------------------- Provisioning
+
+export type ProvisionKind =
+  | { kind: 'worker'; profile: 'restricted' | 'full'; tags: string[] }
+  | { kind: 'worker_batch'; profile: 'restricted' | 'full'; tags: string[]; max_uses: number }
+  | { kind: 'reactivate'; worker_id: string };
+
+export type ProvisionStatus =
+  | { state: 'pending_human' | 'approved' | 'claimed' | 'denied' | 'expired' | 'cancelled' }
+  | { state: 'bound'; worker_id: string };
+
+export interface ProvisionRequest {
+  id: string;
+  kind: ProvisionKind;
+  name: string;
+  ttl_secs: number;
+  origin: { frontend: string; principal_id: string; level: AdminLevel };
+  /** Untrusted free text; render quoted. */
+  note: string;
+  params_hash: string;
+  status: ProvisionStatus;
+  created_at: number;
+  expires_at: number;
+  token_id: string | null;
+  token_expires_at: number | null;
+  bound_workers: string[];
+}
+
+export interface ProvisionListResponse {
+  requests: ProvisionRequest[];
+}
+
+/** One-time claim result. Holds a secret: never store, log or stream it. */
+export interface ClaimedProvision {
+  id: string;
+  secret: string;
+  command: string;
+  token_id: string;
+  expires_at: number | null;
+  max_uses: number | null;
 }

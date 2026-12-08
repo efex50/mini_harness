@@ -96,9 +96,11 @@ async fn spawn_harness_custom(
             fleet_addr: fleet_addr.to_string(),
             fleet_tls: None,
             autoapprove: false,
+            ..AdminAgentConfig::default()
         },
         shell_recording,
         shell_record_input,
+        rate_limit_rpm: None,
     };
     let agent = AdminAgent::new(core.clone(), admin_cfg.agent_cfg.clone());
     let admin_task = tokio::spawn(async move {
@@ -264,6 +266,10 @@ async fn connect_worker_with_shell_reattach(
             files: false,
             upload: false,
             ed25519_auth: false,
+            subdir: false,
+            scope: false,
+            skills: false,
+            backends: Vec::new(),
         },
         auth_mode: None,
         pubkey: None,
@@ -325,6 +331,10 @@ async fn connect_worker_with_caps(
             files: false,
             upload: false,
             ed25519_auth: false,
+            subdir: false,
+            scope: false,
+            skills: false,
+            backends: Vec::new(),
         },
         auth_mode: None,
         pubkey: None,
@@ -654,9 +664,11 @@ async fn refuses_non_loopback_bind_without_tls_or_insecure() {
             fleet_addr: "127.0.0.1:7878".to_string(),
             fleet_tls: None,
             autoapprove: false,
+            ..AdminAgentConfig::default()
         },
         shell_recording: ShellRecording::Optional,
         shell_record_input: false,
+        rate_limit_rpm: None,
     };
     let err = run_admin_server(cfg, core).await.unwrap_err();
     assert!(err.to_string().contains("non-loopback"));
@@ -3148,9 +3160,11 @@ async fn pending_approval_admin_endpoints_and_rbac() {
             fleet_addr: fleet_addr.to_string(),
             fleet_tls: None,
             autoapprove: false,
+            ..AdminAgentConfig::default()
         },
         shell_recording: ShellRecording::Optional,
         shell_record_input: false,
+        rate_limit_rpm: None,
     };
     let agent = AdminAgent::new(core.clone(), admin_cfg.agent_cfg.clone());
     let admin_task = tokio::spawn(async move {
@@ -4993,6 +5007,10 @@ async fn worker_sessions_http_endpoints_step_up_and_audit() {
             files: false,
             upload: false,
             ed25519_auth: false,
+            subdir: false,
+            scope: false,
+            skills: false,
+            backends: Vec::new(),
         },
         auth_mode: None,
         pubkey: None,
@@ -5335,6 +5353,10 @@ async fn worker_files_http_endpoints_rbac_step_up_and_audit() {
             files: true,
             upload: true,
             ed25519_auth: false,
+            subdir: false,
+            scope: false,
+            skills: false,
+            backends: Vec::new(),
         },
         auth_mode: None,
         pubkey: None,
@@ -5756,9 +5778,11 @@ async fn spawn_harness_with_agent_cmd(tempdir: TempDir, custom_cmd: String) -> H
             fleet_addr: fleet_addr.to_string(),
             fleet_tls: None,
             autoapprove: false,
+            ..AdminAgentConfig::default()
         },
         shell_recording: ShellRecording::Optional,
         shell_record_input: false,
+        rate_limit_rpm: None,
     };
     let agent = AdminAgent::new(core.clone(), admin_cfg.agent_cfg.clone());
     let admin_task = tokio::spawn(async move {

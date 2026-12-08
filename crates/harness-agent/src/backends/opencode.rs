@@ -6,8 +6,9 @@ use crate::config::{BackendPreset, split_command_line};
 /// OpenCode exposes reasoning effort as a session config option with values
 /// `minimal|low|medium|high|xhigh|max|default` (see `opencode acp` `session/new`
 /// `configOptions` entry `effort`, category `thought_level`).
-pub const OPENCODE_REASONING_LEVELS: &[&str] =
-    &["default", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const OPENCODE_REASONING_LEVELS: &[&str] = &[
+    "default", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 
 /// Fallback catalog for the picker when no live `configOptions` list is available.
 /// Model ids use OpenCode's `provider/model` format; the live list from the agent
@@ -109,11 +110,7 @@ pub(crate) fn resolve_opencode_command_with_env(
     path_env: Option<&std::ffi::OsStr>,
 ) -> anyhow::Result<(String, Vec<String>)> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    resolve_opencode_command_with_parts(
-        opencode_acp_cmd,
-        path_env,
-        home.as_deref(),
-    )
+    resolve_opencode_command_with_parts(opencode_acp_cmd, path_env, home.as_deref())
 }
 
 /// [`resolve_opencode_command_with_env`] with an injectable home directory so tests stay
@@ -189,8 +186,7 @@ mod tests {
         // No override and no opencode on PATH/home still resolves the plain command
         // (spawn-time failure surfaces a startup error, like the agy backend). Home is
         // injected as None so the test is independent of the machine's install state.
-        let (prog, args) =
-            resolve_opencode_command_with_parts(None, None, None).unwrap();
+        let (prog, args) = resolve_opencode_command_with_parts(None, None, None).unwrap();
         assert_eq!(prog, "opencode");
         assert_eq!(args, vec!["acp"]);
 
@@ -261,12 +257,16 @@ mod tests {
 
     #[test]
     fn catalog_and_reasoning_levels() {
-        assert!(OPENCODE_MODELS
-            .iter()
-            .all(|m| m.id.starts_with("opencode/")));
+        assert!(
+            OPENCODE_MODELS
+                .iter()
+                .all(|m| m.id.starts_with("opencode/"))
+        );
         assert_eq!(
             OPENCODE_REASONING_LEVELS,
-            &["default", "minimal", "low", "medium", "high", "xhigh", "max"]
+            &[
+                "default", "minimal", "low", "medium", "high", "xhigh", "max"
+            ]
         );
         // Every model reports the same effort levels (live configOptions override).
         for model in OPENCODE_MODELS {
@@ -281,8 +281,6 @@ mod tests {
         );
         assert_eq!(OPENCODE_BACKEND.id(), "opencode");
         assert_eq!(OPENCODE_BACKEND.preset(), BackendPreset::OpenCode);
-        assert!(OPENCODE_BACKEND
-            .aliases()
-            .contains(&"opencode-acp"));
+        assert!(OPENCODE_BACKEND.aliases().contains(&"opencode-acp"));
     }
 }

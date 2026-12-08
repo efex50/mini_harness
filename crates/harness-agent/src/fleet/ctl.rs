@@ -1784,7 +1784,16 @@ pub async fn run_fleet_ls(
             _ => "?",
         };
         let suffix = if kind == "dir" { "/" } else { "" };
-        println!("{marker} {size:>12}  {name}{suffix}");
+        if let Err(err) = std::io::Write::write_fmt(
+            &mut std::io::stdout().lock(),
+            format_args!("{marker} {size:>12}  {name}{suffix}\n"),
+        ) {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return EXIT_OK;
+            }
+            eprintln!("stdout write error: {err}");
+            return EXIT_CTL_ERR;
+        }
     }
     if res
         .get("truncated")

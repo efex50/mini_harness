@@ -58,6 +58,9 @@ struct HelloMessage {
     ticket: Option<String>,
     #[serde(default)]
     tools: Option<Vec<String>>,
+    /// Opt-in tools the client serves; only `scope_request` is honored.
+    #[serde(default)]
+    extra_tools: Vec<String>,
 }
 
 #[cfg(test)]
@@ -280,29 +283,65 @@ where
 
     let backend = hello.backend.unwrap_or(cfg.default_backend);
 
-    let (worker_scope, ticket_permit, mut kill_rx, mut ticket_kill_rx, _conn_guard) =
-        match (hello.fleet_task.as_deref(), hello.ticket.as_deref()) {
-            (Some(task_id), Some(ticket)) => match fleet.claim_fleet_ticket(task_id, ticket) {
-                Ok((scope, permit, ticket_rx, token_id, token_name)) => {
-                    let conn_id = fleet.next_conn_id();
-                    let (kill_tx, kill_rx) = watch::channel(false);
-                    let guard = fleet.registry.register(ConnEntry {
-                        conn_id,
-                        kind: ConnKind::FleetSidecar {
-                            task_id: task_id.to_string(),
-                            worker_id: scope.clone(),
-                        },
-                        peer,
-                        token_id: token_id.clone(),
-                        token_name,
-                        connected_at: Instant::now(),
-                        kill: kill_tx,
-                    });
-                    if !fleet.tokens.is_token_active(&token_id) {
-                        return Ok(());
-                    }
-                    (Some(scope), Some(permit), kill_rx, Some(ticket_rx), guard)
+    let (worker_scope, ticket_permit, mut kill_rx, mut ticket_kill_rx, _conn_guard) = match (
+        hello.fleet_task.as_deref(),
+        hello.ticket.as_deref(),
+    ) {
+        (Some(task_id), Some(ticket)) => match fleet.claim_fleet_ticket(task_id, ticket) {
+            Ok((scope, permit, ticket_rx, token_id, token_name)) => {
+                let conn_id = fleet.next_conn_id();
+                let (kill_tx, kill_rx) = watch::channel(false);
+                let guard = fleet.registry.register(ConnEntry {
+                    conn_id,
+                    kind: ConnKind::FleetSidecar {
+                        task_id: task_id.to_string(),
+                        worker_id: scope.clone(),
+                    },
+                    peer,
+                    token_id: token_id.clone(),
+                    token_name,
+                    connected_at: Instant::now(),
+                    kill: kill_tx,
+                });
+                let active = if let Some(wid) = token_id.strip_prefix("wid:") {
+                    fleet.inventory.get(wid).is_some_and(|w| {
+                        w.approved
+                            && w.identity_status == crate::fleet::inventory::IdentityStatus::Active
+                    })
+                } else {
+                    fleet.tokens.is_token_active(&token_id)
+                };
+                if !active {
+                    let _ = write_json_line(
+                            &mut tcp_writer,
+                            &json!({ "type": "welcome", "ok": false, "error": "worker identity or token is inactive" }),
+                        )
+                        .await;
+                    return Ok(());
                 }
+                (Some(scope), Some(permit), kill_rx, Some(ticket_rx), guard)
+            }
+            Err(err_code) => {
+                let _ = write_json_line(
+                    &mut tcp_writer,
+                    &json!({ "type": "welcome", "ok": false, "error": err_code }),
+                )
+                .await;
+                return Ok(());
+            }
+        },
+        (Some(_), None) | (None, Some(_)) => {
+            let _ = write_json_line(
+                &mut tcp_writer,
+                &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
+            )
+            .await;
+            return Ok(());
+        }
+        (None, None) => {
+            let auth = match fleet.authenticate_audited(Role::Client, hello.token.as_deref(), peer)
+            {
+                Ok(auth) => auth,
                 Err(err_code) => {
                     let _ = write_json_line(
                         &mut tcp_writer,
@@ -311,49 +350,28 @@ where
                     .await;
                     return Ok(());
                 }
-            },
-            (Some(_), None) | (None, Some(_)) => {
-                let _ = write_json_line(
-                    &mut tcp_writer,
-                    &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
-                )
-                .await;
+            };
+            let conn_id = fleet.next_conn_id();
+            let (kill_tx, kill_rx) = watch::channel(false);
+            let guard = fleet.registry.register(ConnEntry {
+                conn_id,
+                kind: ConnKind::Client {
+                    backend: backend.to_string(),
+                    cwd: hello.cwd.clone(),
+                },
+                peer,
+                token_id: auth.token_id.clone(),
+                token_name: auth.token_name,
+                connected_at: Instant::now(),
+                kill: kill_tx,
+            });
+            if !fleet.tokens.is_token_active(&auth.token_id) {
                 return Ok(());
             }
-            (None, None) => {
-                let auth =
-                    match fleet.authenticate_audited(Role::Client, hello.token.as_deref(), peer) {
-                        Ok(auth) => auth,
-                        Err(err_code) => {
-                            let _ = write_json_line(
-                                &mut tcp_writer,
-                                &json!({ "type": "welcome", "ok": false, "error": err_code }),
-                            )
-                            .await;
-                            return Ok(());
-                        }
-                    };
-                let conn_id = fleet.next_conn_id();
-                let (kill_tx, kill_rx) = watch::channel(false);
-                let guard = fleet.registry.register(ConnEntry {
-                    conn_id,
-                    kind: ConnKind::Client {
-                        backend: backend.to_string(),
-                        cwd: hello.cwd.clone(),
-                    },
-                    peer,
-                    token_id: auth.token_id.clone(),
-                    token_name: auth.token_name,
-                    connected_at: Instant::now(),
-                    kill: kill_tx,
-                });
-                if !fleet.tokens.is_token_active(&auth.token_id) {
-                    return Ok(());
-                }
-                // C16: an interactive client takes an ACP slot only when it needs one.
-                (None, None, kill_rx, None, guard)
-            }
-        };
+            // C16: an interactive client takes an ACP slot only when it needs one.
+            (None, None, kill_rx, None, guard)
+        }
+    };
 
     write_json_line(&mut tcp_writer, &json!({ "type": "welcome", "ok": true })).await?;
 
@@ -422,10 +440,22 @@ where
     let (timer_tx, mut timer_rx) = mpsc::unbounded_channel();
     let file_transfers =
         file_transfer::FileTransferStore::new(neutral_dir.join(".file_transfers"))?;
-    let allowed_tools = validated_tools
-        .as_ref()
-        .map(|tools| tools.iter().cloned().collect::<HashSet<String>>());
-    let proxy_server = match validated_tools.as_ref() {
+    // Only these extra tools are honored; anything else a client names is ignored.
+    let extra_tools: Vec<&'static str> = [
+        harness_agent::tools::SCOPE_REQUEST_TOOL,
+        harness_agent::tools::SKILL_READ_TOOL,
+    ]
+    .into_iter()
+    .filter(|name| hello.extra_tools.iter().any(|t| t == name))
+    .collect();
+    let allowed_tools = validated_tools.as_ref().map(|tools| {
+        let mut set = tools.iter().cloned().collect::<HashSet<String>>();
+        if !set.is_empty() {
+            set.extend(extra_tools.iter().map(ToString::to_string));
+        }
+        set
+    });
+    let mut proxy_server = match validated_tools.as_ref() {
         Some(tools) if tools.is_empty() => None,
         Some(tools) => Some(mcp_server_stdio(
             HARNESS_MCP_SERVER_NAME,
@@ -448,6 +478,14 @@ where
             ],
         )),
     };
+    if !extra_tools.is_empty()
+        && let Some(server) = proxy_server.as_mut()
+    {
+        server["env"] = json!([{
+            "name": harness_agent::tools::MCP_EXTRA_TOOLS_ENV,
+            "value": extra_tools.join(","),
+        }]);
+    }
     let mut bridge = Bridge {
         launch: Arc::new(AgentLaunch {
             program,

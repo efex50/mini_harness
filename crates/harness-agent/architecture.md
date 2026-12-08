@@ -1,7 +1,7 @@
 # harness-agent Architecture
 
 **Crate:** crates/harness-agent (package harness-agent 0.1.0, edition 2024, publish = false)
-**Size:** 25 Rust files, about 20.5k lines including tests.
+**Size:** 34 Rust files, about 26.4k lines including tests.
 **Kind:** library crate, no binary target.
 
 ## 1. Purpose & Role in Workspace
@@ -12,6 +12,9 @@ harness-agent is the agent-facing runtime of mini_harness. It owns the pieces th
 - ACP session lifecycle, JSON-RPC dispatch, process reuse and multi-session routing;
 - the MCP tool plane (local stdio server, stdio proxy, loopback bridge, tool schemas and dispatch);
 - subagent delegation, background jobs, roles, advisor support, session/process pools and the nested-task broker;
+- escalations (`scope_request` and broker-routed escalations) and their time-boxed scope grants;
+- role-isolated skills (the `[Skills]` index and lazy `skill_read`);
+- one-shot fresh-session runs with an ordered fallback chain, shared by `advise` and the design loop;
 - the fleet controller client and saved fleet profiles;
 - persistent settings, session history, project primer and process-wide usage telemetry.
 
@@ -31,6 +34,7 @@ The crate deliberately does not implement filesystem tools, shell sandboxing, RP
 | Dependency | Role |
 |---|---|
 | harness-core | Supplies permission, rpc, tls, fleet proto/types and all core tools (ls, read, edit, search, shell, ignore, WorkspaceGuard, ToolResult). |
+| workflow-core | Sans-IO `DesignLoop` state machine and its payload types, used by `tools/design.rs`. |
 | anyhow | Error propagation throughout. |
 | clap | ValueEnum derive for BackendPreset. |
 | ring | SHA-256 for primer hashing and fleet file digests; secure random for broker tokens. |
@@ -53,28 +57,32 @@ The crate deliberately does not implement filesystem tools, shell sandboxing, RP
 
 | File | Responsibility |
 |---|---|
-| src/lib.rs | Public module list; re-exports permission, rpc and tls from harness-core. |
+| src/lib.rs | Public module list (acp, backends, config, fleet, history, mcp, oneshot, primer, settings, skills, tools, usage); re-exports permission, rpc and tls from harness-core. |
+| src/oneshot.rs | One prompt, one fresh private ACP session, with an ordered fallback chain and no history or interactive approvals; used by `advise` and the design loop. |
+| src/skills/ | Role-isolated skills: `discover.rs` (user, repo `.mini_harness/skills` gated by `skills_repo`, and hash-checked pushed skills), `parse.rs` (SKILL.md), `render.rs` (`[Skills]` index), `tool.rs` (`skill_read` with a per-session budget of 64 KiB). Skill text is reference only and never grants tools. |
 | src/config.rs | BackendPreset, HarnessConfig, parse_backend_name, resolve_backend_command, shell-like split_command_line. |
-| src/settings.rs | HarnessSettings persistence; role table and subagent settings commands; pool/ttl/timeout/cap getters; replay budgets; compact prompt helpers; settings and REPL-history path resolution and atomic writes. |
+| src/settings.rs | HarnessSettings persistence; role table and subagent settings commands; pool/ttl/timeout/cap getters; replay budgets; compact prompt helpers; repo skill trust (`skills_repo`: ask/on/off); settings and REPL-history path resolution and atomic writes. |
 | src/usage.rs | Process-wide UsageTracker split into top-level sessions and subagents; cache read/write and cache-hit stats; task-tree rollups; fork/fallback counters; JSON and /stats report output. |
 | src/primer.rs | Deterministic project primer: layout walk, selected source files, SHA-256 source hash, stable rendering, caching, symlink refusal, /primer command. |
 | src/history.rs | JSONL session history (Meta/Turn/Tool/Subagent), subagent turn records, session summaries, prefix resolution, cwd matching, replay-context formatting. |
 | src/mcp.rs | MCP 2024-11-05 stdio server and stdio proxy; initialize/ping/tools/list/tools/call; tool allowlist restriction; bridge forwarding via harness/tool_call. |
 | src/acp/mod.rs | AcpSession: local/remote creation, pooled creation, session/new/load/fork, prompt assembly, model/reasoning/mode switching, resume replay, history and usage accounting, park/unpark/shutdown. |
 | src/acp/process.rs | AcpProcess and SessionRouter: child process spawn, initialize, per-session routing, opening-route handling, stderr tail, fork capability, process lifetime. |
-| src/acp/callbacks.rs | CallbackHandler: permission decisions, fs and terminal client methods, harness/tool_call execution, strict-mode blocking, event stream, history recording, local MCP loopback bridge. |
+| src/acp/callbacks.rs | CallbackHandler: permission decisions, fs and terminal client methods, harness/tool_call execution, opt-in extra tools (scope_request, design_review, design_edit, skill_read), escalation binding, strict-mode blocking, event stream, history recording, local MCP loopback bridge. |
 | src/acp/types.rs | ACP wire types and builders: models, modes, session updates, usage parsing/normalization, initialize/session params, strict session meta sanitization, fork/load capability detection. |
 | src/acp/pool_tests.rs | Test-only scripted-Python ACP integration tests for process reuse, session caps, parking, primer forks and subagent pooling. |
 | src/backends/mod.rs | BackendProvider trait, registry, backend lookup, live/catalog model merge, reasoning-level helpers. |
 | src/backends/claude.rs | Claude and Claude Adapter providers, model catalog, reasoning levels, command resolution (CLAUDE_ACP_CMD, installed adapter, npx fallback). |
 | src/backends/gemini.rs | Agy and Gemini providers, model catalog, reasoning levels, command resolution (agy acp --stdio, GEMINI_ACP_CMD). |
 | src/backends/opencode.rs | OpenCode provider, model catalog, reasoning levels, command resolution (opencode acp, PATH or ~/.opencode/bin, OPENCODE_ACP_CMD). |
-| src/tools/mod.rs | Tool schema registry (core + subagent + fleet) and execute_tool_full dispatch to subagent, fleet or core. |
+| src/tools/mod.rs | Tool schema registry (core + subagent + fleet, plus opt-in EXTRA_TOOL_NAMES) and execute_tool_full dispatch to subagent, fleet, extra tools or core. |
 | src/tools/subagent.rs | subagent tool: run/advise/list/list_backends/status/wait/cancel/primer; role and advisor resolution; remote/fleet prompt path; background jobs; session cache; output formatting; recursive-depth guard. |
 | src/tools/subagent_pool.rs | Generic idle session Pool, warm AcpProcess ProcPool (Lease/Parked), pool keys and limits, occupancy JSON, StaggerGate/registry for cache warming. |
-| src/tools/subagent_broker.rs | Tree-wide Broker budget/admission/task tree, Unix-socket BrokerServer, BrokerClient forwarding, child environment and root-broker lifecycle. |
+| src/tools/subagent_broker.rs | Tree-wide Broker budget/admission/task tree, Unix-socket BrokerServer, BrokerClient forwarding, child environment and root-broker lifecycle, and the escalation types (EscalationKind, ScopeLevel, EscalationDecision, Escalator, EscalationContext, EscalationBinding). |
 | src/tools/roles.rs | Role resolution: coder/designer/fast/custom, role/backend short form, installed-backend fallback, role labels and manager directive. |
 | src/tools/fleet.rs | fleet MCP tool: list/exec/tool/prompt; target resolution, worker table rendering, argument validation. |
+| src/tools/scope.rs | `scope_request` tool: validates the requested path, classifies its level (L0-L3), routes it to the escalation decider and turns a grant into a `ScopeGrantSpec`. |
+| src/tools/design.rs | `design_review` / `design_edit` schemas and capture for design-loop sessions; uses the `workflow-core` design-loop payload types. |
 | src/fleet/mod.rs | Re-exports harness-core fleet modules and exposes ctl and profiles. |
 | src/fleet/ctl.rs | Fleet controller client: CtlHello/Welcome handshake, TLS, list/exec/tool/prompt/cancel, ls/cp/pull/push, tunnels/forwarding, exit-code mapping and output formatting. |
 | src/fleet/profiles.rs | Named fleet profiles in ~/.mini_harness/fleet_profiles.json; validation, atomic 0600 save, default selection, connection fallback. |
@@ -110,7 +118,7 @@ The process pool shares one ACP process between several sessions:
 
 - PoolKey contains backend, model, reasoning, canonical cwd, permission and a cfg_hash over program, args, sorted extra env, allow_agent_tools, allow_outside_workspace and disable_mcp.
 - Acquire chooses the fullest live process with a free slot; a per-key async lock prevents parallel launches from spawning duplicates.
-- Per-process session caps default to 4 for claude and opencode, 1 for agy/custom, and are configurable through subagent_session_caps.
+- Per-process session caps default to 5 for claude, opencode and agy, 1 for custom, and are configurable through subagent_session_caps.
 - Defaults: max 8 warm processes, recycle after 32 served sessions, idle TTL 300 s.
 - Lease release frees a slot and keeps the process warm; park converts a slot into a parked claim; unpark re-takes a slot only if the process is alive and below cap; discard marks the process draining; a stale warm process gets one retry on a fresh process.
 - The subagent session pool keeps finished PooledSession values for up to 4 idle sessions and 300 s, keyed with session_id, so resume_session can continue without replay when the process is still alive.
@@ -132,7 +140,7 @@ There are three MCP-related pieces:
 2. **MCP stdio proxy** (mcp.rs): connects to a loopback bridge, optionally writes an initial authentication line, exposes a supplied schema list, and forwards tools/call as harness/tool_call. Non-tool methods are local; unsupported bridge methods return -32601.
 3. **Per-session loopback bridge** (acp/callbacks.rs): each local ACP session starts a bridge on 127.0.0.1:0 and tells the agent to launch the current executable as mcp-proxy --connect <addr>. The bridge accepts only harness/tool_call and routes each call through CallbackHandler.
 
-CallbackHandler.handle_harness_tool_call validates the name against HARNESS_TOOL_NAMES (ls, read, edit, shell, search, subagent, fleet), applies plan-mode and permission checks, executes execute_tool_full, records tool history and emits HarnessToolExecuted. Tool schemas are built in tools/mod.rs from harness-core core_tool_schemas plus the subagent and fleet schemas; execute_tool_full parses subagent/fleet arguments and falls back to execute_core_tool for everything else.
+CallbackHandler.handle_harness_tool_call validates the name against HARNESS_TOOL_NAMES (ls, read, edit, shell, search, subagent, fleet), applies plan-mode and permission checks, executes execute_tool_full, records tool history and emits HarnessToolExecuted. Tool schemas are built in tools/mod.rs from harness-core core_tool_schemas plus the subagent and fleet schemas; execute_tool_full parses subagent/fleet arguments and falls back to execute_core_tool for everything else. Opt-in tools in EXTRA_TOOL_NAMES (scope_request, design_review, design_edit, skill_read) are served only to sessions that were offered them.
 
 CallbackHandler also handles ACP client requests directly: fs/read_text_file, fs/write_text_file and terminal/create/output/wait_for_exit/kill/release, subject to the same permission policy. In strict mode these methods are blocked.
 
@@ -173,6 +181,13 @@ tools/fleet.rs exposes the list/exec/tool/prompt subset as the fleet MCP tool. s
 - harness-agent passes the guard through AcpSession, CallbackHandler, core tools, subagent sub-guards and the broker workspace-root check. allow_outside_workspace is also part of the process pool key, so a confined and an unconfined process are never shared.
 - The shell tool's bwrap behavior is entirely in harness-core. Confined commands use bwrap when available with read-only system paths, a read-write workspace bind, protected .git/hooks and .git/config, and --unshare-net when supported. harness-agent only exposes the shell schema and routes calls to it.
 - rtk is likewise outside this crate's runtime. rtk_condense is a settings field; the client applies it to harness-core's shell rtk flag, and harness-core resolves MINI_HARNESS_RTK_BIN or rtk on PATH and wraps eligible simple commands.
+
+### 4.7 Escalation and scope grants
+
+- `scope_request` (tools/scope.rs) asks to reach a path outside the workspace. The path is canonicalized and classified by `classify_scope_level`: L0 inside the requester's root, L1 inside its parent's root, L2 elsewhere in the worker root, L3 anything else. The broker recomputes the level; a requester-supplied value is ignored.
+- The request becomes an `EscalationRequest` (kind `tool` or `scope`). An L1 request is offered to the parent agent through `ParentDecider`; the parent has `L1_DECISION_TIMEOUT` (120 s) to answer before it is forwarded to the root `EscalationContext`, whose `Escalator` (for example `ChannelEscalator`) decides. Decisions are `Grant` (optionally with a `ScopeGrantSpec`), `Deny { reason }` or `ForwardUp`.
+- Limits per task: `MAX_PENDING_ESCALATIONS` (2) awaiting a decision at once and `MAX_TOTAL_ESCALATIONS` (10) over its lifetime.
+- Granted paths become time-boxed `ScopeSet` entries in harness-core (see harness-core section 5, Scope grants). `ESCALATE_ENV` tells a child process that a decider exists behind `broker/escalate`.
 
 ## 5. Key Types & Data Flow
 
@@ -231,7 +246,7 @@ Subagent recursion flow: parent subagent -> Broker (root socket) -> forward brok
 | Ask | Prompts for every action unless already allow-always. A one-shot ACP approval can pre-approve the matching harness tool and canonical arguments for 60 s. |
 | AutoAll | Allows all actions without prompting. |
 
-Non-interactive sessions reject permission prompts. Allow-always grants are per CallbackHandler/session. Permission prompts are emitted as HarnessEvent::PermissionPrompt and answered with select/allow-always/reject.
+Non-interactive sessions reject permission prompts. Allow-always grants are per CallbackHandler/session. `scope_request` is rejected in Plan mode. Permission prompts are emitted as HarnessEvent::PermissionPrompt and answered with select/allow-always/reject.
 
 ### Strict tool policy
 
@@ -266,7 +281,7 @@ Settings are JSON with atomic writes. Seed paths follow MINI_HARNESS_CONFIG_DIR,
 
 ## 7. Testing
 
-- There are about 150 unit tests spread across 20 modules; six of them form the test-only acp/pool_tests.rs suite.
+- There are 211 `#[test]` / `#[tokio::test]` functions across 27 source files; eight of them form the test-only acp/pool_tests.rs suite. The skills module has its own parser, discovery, render and budget tests (skills/tests.rs and per-file tests).
 - Settings and history tests use a per-process tempfile sandbox so they ignore HOME, XDG_* and MINI_HARNESS_* state.
 - acp/pool_tests.rs runs a scripted Python ACP agent and verifies: warm process reuse across tasks, per-session routing, session cap of one spawning a second process, park/unpark slot behavior, primer fork inheritance, fork-failure fallback to the static prefix, subagent process reuse, turn counts and cache-hit reporting.
 - subagent_pool tests cover idle-session eviction and TTL, process reuse, slot caps, draining, dead-process reaping, park/unpark and pool occupancy.

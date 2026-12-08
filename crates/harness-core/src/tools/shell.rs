@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
-use super::WorkspaceGuard;
+use super::{ScopeAccess, WorkspaceGuard};
 
 const MIN_SHELL_OUTPUT_CAP: usize = 1_024;
 const MAX_SHELL_OUTPUT_CAP: usize = 131_072;
@@ -163,7 +163,7 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
     }
 
     let raw_cwd = args.cwd.as_deref().unwrap_or(".");
-    let cwd = guard.resolve_existing(raw_cwd)?;
+    let cwd = guard.resolve_existing_with(raw_cwd, false)?;
     if !cwd.is_dir() {
         bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
     }
@@ -176,7 +176,8 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
     let started = Instant::now();
     let command = effective_shell_command(&args.command);
 
-    let (mut cmd, sandbox_desc) = build_shell_command(guard, &cwd, &command, args.sandbox).await;
+    let (mut cmd, sandbox_desc) =
+        build_shell_command(guard, &cwd, &command, args.sandbox).await?;
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -306,7 +307,7 @@ pub async fn run_shell_streaming(
         );
     }
     let raw_cwd = args.cwd.as_deref().unwrap_or(".");
-    let cwd = guard.resolve_existing(raw_cwd)?;
+    let cwd = guard.resolve_existing_with(raw_cwd, false)?;
     if !cwd.is_dir() {
         bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
     }
@@ -315,7 +316,8 @@ pub async fn run_shell_streaming(
     let started = Instant::now();
     let command = effective_shell_command(&args.command);
 
-    let (mut cmd, sandbox_desc) = build_shell_command(guard, &cwd, &command, args.sandbox).await;
+    let (mut cmd, sandbox_desc) =
+        build_shell_command(guard, &cwd, &command, args.sandbox).await?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -567,12 +569,55 @@ fn rust_toolchain_bind_args() -> Vec<OsString> {
     args
 }
 
+/// The env-only fallback cannot express path grants, so confined shells need bwrap for them.
+fn require_bwrap_for_grants(confine: bool, bwrap: bool, grants: bool) -> anyhow::Result<()> {
+    if confine && grants && !bwrap {
+        bail!(
+            "shell refused: active scope grants require bubblewrap (bwrap), which is not available"
+        );
+    }
+    Ok(())
+}
+
+fn scope_bind_args(binds: &[(PathBuf, ScopeAccess)]) -> Vec<OsString> {
+    let mut args = Vec::new();
+    let mut push = |flag: &str, path: &Path| {
+        args.push(OsString::from(flag));
+        args.push(path.as_os_str().to_owned());
+        args.push(path.as_os_str().to_owned());
+    };
+    for (path, access) in binds {
+        match access {
+            ScopeAccess::Read => push("--ro-bind", path),
+            ScopeAccess::Write => push("--bind", path),
+        }
+    }
+    // Git hooks and config stay read-only inside writable grants too.
+    for (path, access) in binds {
+        if *access != ScopeAccess::Write {
+            continue;
+        }
+        let git_dir = if path.file_name().is_some_and(|n| n == ".git") {
+            path.clone()
+        } else {
+            path.join(".git")
+        };
+        for name in ["hooks", "config"] {
+            let protected = git_dir.join(name);
+            if protected.exists() {
+                push("--ro-bind", &protected);
+            }
+        }
+    }
+    args
+}
+
 async fn build_shell_command(
     guard: &WorkspaceGuard,
     cwd: &Path,
     command: &str,
     sandbox: Option<bool>,
-) -> (Command, &'static str) {
+) -> anyhow::Result<(Command, &'static str)> {
     build_sandboxed_command(guard, cwd, ShellProgram::Command(command), sandbox).await
 }
 
@@ -596,7 +641,9 @@ pub async fn build_interactive_shell_command(
     if !guard.allow_outside() && !bwrap_caps().await.available {
         return None;
     }
-    Some(build_sandboxed_command(guard, &cwd, ShellProgram::Interactive, None).await)
+    build_sandboxed_command(guard, &cwd, ShellProgram::Interactive, None)
+        .await
+        .ok()
 }
 
 fn interactive_shell_argv() -> Vec<&'static str> {
@@ -624,13 +671,14 @@ async fn build_sandboxed_command(
     cwd: &Path,
     program: ShellProgram<'_>,
     sandbox: Option<bool>,
-) -> (Command, &'static str) {
+) -> anyhow::Result<(Command, &'static str)> {
     let confine = !guard.allow_outside() || sandbox == Some(true);
     let caps = if confine {
         bwrap_caps().await
     } else {
         BwrapCaps::default()
     };
+    require_bwrap_for_grants(confine, caps.available, guard.has_active_grants())?;
 
     if confine && caps.available {
         let mut c = Command::new("bwrap");
@@ -680,7 +728,12 @@ async fn build_sandboxed_command(
         ])
         .arg(guard.root())
         .arg(guard.root());
-        for rel in [".git/hooks", ".git/config"] {
+        for rel in [
+            ".git/hooks",
+            ".git/config",
+            ".mini_harness/skills",
+            ".mini_harness/manager/skills",
+        ] {
             let protected = guard.root().join(rel);
             if protected.exists() {
                 c.arg("--ro-bind").arg(&protected).arg(&protected);
@@ -688,6 +741,8 @@ async fn build_sandboxed_command(
         }
         c.args(worktree_git_bind_args(guard.root()));
         c.args(rust_toolchain_bind_args());
+        // After every other bind, so nothing re-exposes a protected path read-write.
+        c.args(scope_bind_args(&guard.scope().take_shell_binds(guard.root())));
         c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
         match program {
             ShellProgram::Command(command) => {
@@ -707,7 +762,7 @@ async fn build_sandboxed_command(
         } else {
             "bwrap (net=shared)"
         };
-        return (c, label);
+        return Ok((c, label));
     }
 
     let command = match program {
@@ -717,7 +772,7 @@ async fn build_sandboxed_command(
             let mut c = Command::new(argv[0]);
             c.args(&argv[1..]).current_dir(cwd);
             apply_interactive_env(&mut c, guard.root());
-            return (c, if confine { "env-only" } else { "off" });
+            return Ok((c, if confine { "env-only" } else { "off" }));
         }
     };
     #[cfg(windows)]
@@ -737,9 +792,9 @@ async fn build_sandboxed_command(
 
     if confine {
         c.env("HOME", guard.root());
-        (c, "env-only (HOME=workspace; host fs accessible)")
+        Ok((c, "env-only (HOME=workspace; host fs accessible)"))
     } else {
-        (c, "off")
+        Ok((c, "off"))
     }
 }
 
@@ -1882,5 +1937,98 @@ mod tests {
             maybe_wrap_with_rtk("cargo test", Some(bin)),
             "'/opt/rtk tools/rtk' cargo test"
         );
+    }
+
+    #[test]
+    fn active_grants_without_bwrap_fail_closed() {
+        // (confine, bwrap available, active grants) -> allowed
+        let table = [
+            (true, false, true, false),
+            (true, true, true, true),
+            (true, false, false, true),
+            (true, true, false, true),
+            (false, false, true, true),
+            (false, false, false, true),
+        ];
+        for (confine, bwrap, grants, ok) in table {
+            let got = require_bwrap_for_grants(confine, bwrap, grants);
+            assert_eq!(got.is_ok(), ok, "confine={confine} bwrap={bwrap} grants={grants}");
+            if let Err(err) = got {
+                assert!(err.to_string().contains("bwrap"), "{err}");
+            }
+        }
+    }
+
+    fn bind_pos(args: &[OsString], flag: &str, path: &Path) -> Option<usize> {
+        args.windows(3).position(|w| {
+            w[0].as_os_str() == std::ffi::OsStr::new(flag)
+                && w[1].as_os_str() == path.as_os_str()
+                && w[2].as_os_str() == path.as_os_str()
+        })
+    }
+
+    #[test]
+    fn scope_bind_args_map_access_and_keep_git_metadata_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let rw = dir.path().join("rw");
+        let ro = dir.path().join("ro");
+        std::fs::create_dir_all(rw.join(".git/hooks")).unwrap();
+        std::fs::write(rw.join(".git/config"), "").unwrap();
+        std::fs::create_dir_all(ro.join(".git/hooks")).unwrap();
+
+        let args = scope_bind_args(&[(rw.clone(), ScopeAccess::Write), (ro.clone(), ScopeAccess::Read)]);
+        let rw_bind = bind_pos(&args, "--bind", &rw).expect("writable bind");
+        assert!(bind_pos(&args, "--ro-bind", &ro).is_some());
+        assert!(bind_pos(&args, "--bind", &ro).is_none(), "read grant never bound rw");
+        let hooks = bind_pos(&args, "--ro-bind", &rw.join(".git/hooks")).expect("hooks ro");
+        let config = bind_pos(&args, "--ro-bind", &rw.join(".git/config")).expect("config ro");
+        // Later binds win in bwrap: the read-only overlays must follow the writable bind.
+        assert!(hooks > rw_bind && config > rw_bind);
+        assert!(bind_pos(&args, "--ro-bind", &ro.join(".git/hooks")).is_none());
+        assert_eq!(args.len(), 4 * 3);
+
+        // A grant naming the .git directory itself protects its hooks and config too.
+        let git = rw.join(".git");
+        let args = scope_bind_args(&[(git.clone(), ScopeAccess::Write)]);
+        assert!(bind_pos(&args, "--bind", &git).is_some());
+        assert!(bind_pos(&args, "--ro-bind", &git.join("hooks")).is_some());
+        assert!(bind_pos(&args, "--ro-bind", &git.join("config")).is_some());
+        assert_eq!(args.len(), 3 * 3);
+
+        assert!(scope_bind_args(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn confined_shell_with_grants_never_runs_unsandboxed() {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let (ws, other) = (base.join("ws"), base.join("other"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("secret.txt"), "granted").unwrap();
+        let guard = WorkspaceGuard::new(ws, false).unwrap();
+        guard
+            .scope()
+            .insert(crate::tools::ScopeGrant {
+                grant_id: "g".into(),
+                path: other.clone(),
+                access: ScopeAccess::Read,
+                origin: crate::tools::GrantOrigin::Human,
+                task_id: "t".into(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+                max_uses: None,
+                uses: 0,
+            })
+            .unwrap();
+        assert!(guard.has_active_grants());
+        let caps = bwrap_caps().await;
+        let result = build_shell_command(&guard, guard.root(), "true", None).await;
+        if caps.available {
+            let (_, sandbox) = result.expect("bwrap sandbox");
+            assert!(sandbox.contains("bwrap"), "{sandbox}");
+        } else {
+            let err = result.err().expect("must fail closed without bwrap");
+            assert!(format!("{err:#}").contains("bwrap"), "{err:#}");
+        }
     }
 }

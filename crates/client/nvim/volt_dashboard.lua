@@ -201,7 +201,7 @@ local function worker_status_hl(status)
   local s = tostring(status or ''):lower()
   if s == 'ready' or s == 'idle' or s == 'online' or s == 'connected' or s == 'ok' then
     return 'ExGreen'
-  elseif s == 'busy' or s == 'running' or s == 'working' or s == 'warming' then
+  elseif s == 'busy' or s == 'running' or s == 'working' or s == 'warming' or s == 'pending' or s == 'draining' then
     return 'ExYellow'
   elseif s == 'error' or s == 'failed' or s == 'offline' or s == 'dead' or s == 'disconnected' then
     return 'ExRed'
@@ -566,11 +566,12 @@ local function build_workers_sections(inner_w)
             local function open_shell()
               invoke_cb(state.opts.on_worker_shell, wid)
             end
+            local click_spec = { click = open_shell, worker_id = wid }
             tbl[#tbl + 1] = {
-              { { truncate(wid, math.max(10, math.floor(inner_w * 0.25))), 'ExBlue', { click = open_shell } } },
-              { { w.status, worker_status_hl(w.status), { click = open_shell } } },
-              { { truncate(w.tags, math.max(10, math.floor(inner_w * 0.30))), 'Normal', { click = open_shell } } },
-              { { w.load, 'CommentFg', { click = open_shell } } },
+              { { truncate(wid, math.max(10, math.floor(inner_w * 0.25))), 'ExBlue', click_spec } },
+              { { w.status, worker_status_hl(w.status), click_spec } },
+              { { truncate(w.tags, math.max(10, math.floor(inner_w * 0.30))), 'Normal', click_spec } },
+              { { w.load, 'CommentFg', click_spec } },
             }
           end
         end
@@ -585,6 +586,7 @@ local function build_workers_sections(inner_w)
             if row_marks then
               local wid = w.id
               local click_spec = {
+                worker_id = wid,
                 click = function()
                   invoke_cb(state.opts.on_worker_shell, wid)
                 end,
@@ -606,7 +608,7 @@ local function build_workers_sections(inner_w)
       name = 'workers_hint',
       lines = function()
         return {
-          { { 'Press <CR> or click a worker row to open worker shell · r / [Refresh] to reload', 'CommentFg' } },
+          { { '<CR> shell · a approve · x reject · R restart · S shutdown · U update · r refresh', 'CommentFg' } },
         }
       end,
     },
@@ -881,6 +883,37 @@ local function setup_keymaps_and_autocmds(buf)
       invoke_cb(state.opts.on_refresh_workers)
     end
   end, map_opts)
+
+  local function worker_at_cursor()
+    if not is_valid_win(state.win) then
+      return nil
+    end
+    local row = api.nvim_win_get_cursor(state.win)[1]
+    for _, item in ipairs(row_clickables(buf, row)) do
+      if type(item.actions) == 'table' and item.actions.worker_id then
+        return item.actions.worker_id
+      end
+    end
+    return nil
+  end
+
+  for lhs, action in pairs({
+    a = 'approve',
+    x = 'reject',
+    R = 'restart',
+    S = 'shutdown',
+    U = 'update',
+  }) do
+    vim.keymap.set('n', lhs, function()
+      if state.active_tab ~= 3 then
+        return
+      end
+      local wid = worker_at_cursor()
+      if wid then
+        invoke_cb(state.opts.on_worker_control, wid, action)
+      end
+    end, map_opts)
+  end
 
   -- Ensure clean teardown if wiped out externally.
   api.nvim_create_autocmd('BufWipeout', {

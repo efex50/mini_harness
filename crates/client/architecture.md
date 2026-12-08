@@ -43,6 +43,7 @@ Dependencies from **crates/client/Cargo.toml**:
 | **harness-core** | permission modes, **rpc** types, TLS options, fleet helpers, **cast**, **console** |
 | **harness-agent** | **acp**, **backends**, **config**, **fleet**, **history**, **mcp**, **primer**, **settings**, **tools** |
 | **harness-diag** | log store, capture handle, panic hook, **stdio_guard** |
+| **workflow-core** | **DesignLoop** effects run by **design.rs** |
 | **repl-core** | **ReplCore**, approvals, session locks, path confinement, recording (bridge only) |
 | **anyhow** | Error propagation at CLI and I/O boundaries |
 | **clap** | CLI and bridge argument parsing; environment fallbacks |
@@ -73,7 +74,7 @@ client (REPL / one-shot / Neovim bridge)
 
 Key boundary facts:
 
-- **src/lib.rs** is a facade: ten public modules plus re-exports of
+- **src/lib.rs** is a facade: fourteen public modules plus re-exports of
   **harness_agent** and **harness_core** modules.
 - The crate has no dependency on **server** or **worker**.
 - All 35 Lua files are compiled into the binary with **include_str!**; there is
@@ -88,8 +89,8 @@ Key boundary facts:
 | **src/lib.rs** | Declares the public modules; re-exports. |
 | **src/main.rs** | clap CLI; **ui**, **nvim-bridge**, hidden **mcp-proxy**; diagnostics init; REPL vs one-shot. |
 | **src/nvim_launcher.rs** | Embeds and extracts the Lua runtime; builds the clean **nvim** command; **--debug-cinema** PTY recorder. |
-| **src/nvim_bridge.rs** | NDJSON JSON-RPC bridge: **UiActor**, tabs over **ReplCore**, slash commands, approvals, sessions, logs, casts, shells, legacy panels. |
-| **src/repl.rs** | Terminal REPL (see 4.6). |
+| **src/nvim_bridge.rs** | NDJSON JSON-RPC bridge module root: protocol constants, error codes, and **UiActor** wiring; declares the submodules in **nvim_bridge/** (see below). |
+| **src/repl.rs** | Terminal REPL module root (see 4.6); submodules in **repl/**. |
 | **src/session.rs** | **SessionSwitcher**, backend/model resolution, compaction, **run_oneshot**, **file_transfer** submodule. |
 | **src/diag.rs** | Process-wide **Diag** handle; **bridge-diag.jsonl** sink. |
 | **src/debug_cmd.rs** | **/debug** parsing and execution; console filtering. |
@@ -97,6 +98,35 @@ Key boundary facts:
 | **src/ansi_filter.rs** | Stateful allowlist sanitizer for terminal byte streams. |
 | **src/cast_player.rs** | asciicast v2 playback with vt100 keyframe seeking. |
 | **src/pty_relay.rs** | Unix PTY shell relay with optional recording (stub elsewhere). |
+| **src/admin_http.rs** | Typed HTTP/1.1 client for the Admin API; bearer tokens are redacted and zeroed on drop. |
+| **src/design.rs** | Path 2 executor of **workflow_core::DesignLoop**: panelists via **harness_agent::oneshot**; artifacts under **.mini_harness/designs/<id>/**. |
+| **src/escalation.rs** | Root decider for local sessions: subagent **ask** prompts and **scope_request**s shown as approvals. |
+| **src/main_client.rs** | Path 1 client: a view onto the server-hosted Main Agent over the fleet ctl channel (**main/** methods). |
+
+### nvim_bridge/ and repl/ submodules
+
+| Path | Responsibility |
+|---|---|
+| **nvim_bridge/actor.rs** | **UiActor** construction and actor loop. |
+| **nvim_bridge/state.rs** | **AppState** and **TabState** (core, lock, session, status, revision). |
+| **nvim_bridge/tab_session.rs** | Per-tab session connection and lifecycle. |
+| **nvim_bridge/tab_view.rs** | UI notifications, transcript ops, and **view/patch** emission. |
+| **nvim_bridge/tab_methods.rs** | Handlers for tab, REPL, approval, and picker methods. |
+| **nvim_bridge/slash.rs** | Slash commands carried out in the UI (see 4.3). |
+| **nvim_bridge/media.rs** | Cast playback and PTY shell methods. |
+| **nvim_bridge/admin.rs** | Admin HTTP RPCs, run off the actor. |
+| **nvim_bridge/orchestrator.rs** | Bridge side of the Path 1 **main** tab, the local design loop, and provisioning commands. |
+| **nvim_bridge/runtime.rs** | Stdin reader, writer task, **BridgeArgs**, **BridgeHandle**, and **start**. |
+| **nvim_bridge/helpers.rs** | Multi-tab protocol helpers, log waiting, and **build_diff**. |
+| **nvim_bridge/tests.rs** | Bridge unit tests (test-only module). |
+| **repl/args.rs** | Permission-choice and subagent argument parsing; admin client from env. |
+| **repl/line_editor.rs** | **LineEditor** and display-width helpers. |
+| **repl/suggestions.rs** | Completion suggestions for commands and submenus. |
+| **repl/commands.rs**, **local_cmds.rs**, **model_cmd.rs** | Slash-command handling, local **/ls**, **/read**, **/shell**, and model/backend switching. |
+| **repl/input.rs**, **display.rs**, **turn.rs** | Key input, rendering, and turn streaming. |
+| **repl/tests.rs** | REPL unit tests (test-only module). |
+
+### Embedded Lua modules
 
 ### Embedded Lua modules
 
@@ -214,7 +244,7 @@ a generation counter (to drop stale background results), and an optional
 recorder. **run_effects** executes core effects in order and batches transcript
 ops into **view/patch {tab, rev, ops}**. A tab connects lazily; a prompt sent
 before the session is ready is held. At most 16 tabs; fleet-worker
-tabs are refused.
+tabs are refused. The **main** tab (Path 1) is a view onto the server-hosted Main Agent through **main_client**; its bridge side is in **nvim_bridge/orchestrator.rs**.
 
 **Requests** (in addition to **ui/init**):
 
@@ -512,6 +542,7 @@ Client-side fleet presentation:
 - Approve-once never widens: it needs the backend's **allow_once** option.
   Approve-session prefers **allow_always**.
 - **--deny-auto-all** blocks switching to auto-all.
+- **escalation.rs** decides subagent **ask** prompts and **scope_request**s for local sessions. Each becomes a **PendingPermission** with only allow-once and deny, and its text carries the canonical path and a binding hash.
 
 ### Protocol and process isolation
 
@@ -547,16 +578,20 @@ Counts are from the source.
 
 | Rust module | Tests | Coverage |
 |---|---|---|
-| **nvim_bridge.rs** | 28 | protocol and legacy actions; tabs, core effects, pickers, approvals, slash commands, sessions, locks |
+| **nvim_bridge/tests.rs** | 33 | protocol and legacy actions; tabs, core effects, pickers, approvals, slash commands, sessions, locks |
 | **ansi_filter.rs** | 15 | allowlist and chunk-split sequences |
 | **cast_player.rs** | 15 | loading, playback, seeking, sanitization |
-| **session.rs** | 15 | compaction, transfers, output filters |
-| **repl.rs** | 11 | parsing, line editor, suggestions |
-| **nvim_launcher.rs** | 8 | extraction, permissions, arguments, debug cinema, optional headless load |
+| **session.rs** | 16 | compaction, transfers, output filters |
+| **repl/tests.rs** | 11 | parsing, line editor, suggestions |
+| **nvim_launcher.rs** | 11 | extraction, permissions, arguments, debug cinema, optional headless load |
 | **debug_cmd.rs** | 6 | **/debug** and console filtering |
 | **log_forwarder.rs** | 6 | batching, limits, snapshots, export |
 | **pty_relay.rs** | 6 | PTY behavior |
 | **diag.rs** | 4 | log path, rotation, symlink refusal, sink |
+| **admin_http.rs** | 3 | typed Admin API client |
+| **design.rs** | 4 | design loop executor |
+| **escalation.rs** | 2 | root decisions for local sessions |
+| **main_client.rs** | 2 | Path 1 client |
 
 **nvim/tests/run.lua** is a zero-plugin headless suite (62 test cases) covering
 chat, prompt, logger, pickers, debug, shell, cast, sidebar, diff, rpc, store, and

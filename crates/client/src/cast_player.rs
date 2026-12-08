@@ -153,7 +153,10 @@ impl CastPlayer {
             .context("invalid asciicast v2 recording")?;
         let header = reader.header().clone();
         if header.version != 2 {
-            bail!("unsupported asciicast version {} (expected 2)", header.version);
+            bail!(
+                "unsupported asciicast version {} (expected 2)",
+                header.version
+            );
         }
 
         let mut clipped = false;
@@ -199,8 +202,7 @@ impl CastPlayer {
                     }
                     if !output.is_empty() {
                         parser.process(&output);
-                        bytes_since_keyframe =
-                            bytes_since_keyframe.saturating_add(output.len());
+                        bytes_since_keyframe = bytes_since_keyframe.saturating_add(output.len());
                     }
                 }
                 CastEventKind::Resize => {
@@ -363,9 +365,7 @@ impl CastPlayer {
         }
 
         let mut index = self.next_event_index;
-        while index < self.events.len()
-            && self.events[index].time <= next + TIME_EPSILON
-        {
+        while index < self.events.len() && self.events[index].time <= next + TIME_EPSILON {
             data.extend_from_slice(&self.events[index].output);
             index += 1;
         }
@@ -536,9 +536,7 @@ impl CastPlayer {
         let mut time = self.elapsed;
         let mut index = self.next_event_index;
         while remaining > 0.0 && time < self.duration - TIME_EPSILON {
-            while index < self.events.len()
-                && self.events[index].time <= time + TIME_EPSILON
-            {
+            while index < self.events.len() && self.events[index].time <= time + TIME_EPSILON {
                 index += 1;
             }
             let next_time = if index < self.events.len() {
@@ -567,8 +565,7 @@ impl CastPlayer {
 
 /// Minimal independent standard padded base64 encoder.
 pub fn encode_base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let first = u32::from(chunk[0]);
@@ -601,9 +598,7 @@ mod tests {
             width, height
         );
         for (time, kind, data) in events {
-            text.push_str(
-                &serde_json::to_string(&(*time, *kind, *data)).expect("event json"),
-            );
+            text.push_str(&serde_json::to_string(&(*time, *kind, *data)).expect("event json"));
             text.push('\n');
         }
         text
@@ -614,19 +609,14 @@ mod tests {
         CastPlayer::from_bytes(text.as_bytes()).expect("valid cast")
     }
 
-    fn owned_cast_text(
-        events: &[(f64, String, String)],
-        width: u16,
-        height: u16,
-    ) -> String {
+    fn owned_cast_text(events: &[(f64, String, String)], width: u16, height: u16) -> String {
         let mut text = format!(
             "{{\"version\":2,\"width\":{},\"height\":{}}}\n",
             width, height
         );
         for (time, kind, data) in events {
             text.push_str(
-                &serde_json::to_string(&(*time, kind.as_str(), data.as_str()))
-                    .expect("event json"),
+                &serde_json::to_string(&(*time, kind.as_str(), data.as_str())).expect("event json"),
             );
             text.push('\n');
         }
@@ -684,10 +674,7 @@ mod tests {
 
     #[test]
     fn rejects_non_v2_and_clamps_oversized_headers() {
-        assert!(
-            CastPlayer::from_bytes(b"{\"version\":1,\"width\":80,\"height\":24}\n")
-                .is_err()
-        );
+        assert!(CastPlayer::from_bytes(b"{\"version\":1,\"width\":80,\"height\":24}\n").is_err());
         let player = player(&[(0.0, "o", "x")], 800, 300);
         let hud = player.hud_state();
         assert_eq!(hud.width, MAX_CAST_WIDTH);
@@ -697,11 +684,7 @@ mod tests {
 
     #[test]
     fn tick_advances_elapsed_and_emits_output() {
-        let mut player = player(
-            &[(0.0, "o", "A"), (1.0, "o", "B"), (2.0, "o", "C")],
-            80,
-            24,
-        );
+        let mut player = player(&[(0.0, "o", "A"), (1.0, "o", "B"), (2.0, "o", "C")], 80, 24);
         player.play();
 
         let first = player.tick(0.5).expect("first frame");
@@ -759,11 +742,7 @@ mod tests {
     fn seek_rebuilds_screen_from_nearest_keyframe() {
         let mut events: Vec<(f64, String, String)> = Vec::new();
         for second in 0..=20 {
-            events.push((
-                f64::from(second),
-                "o".to_string(),
-                format!("[{}]", second),
-            ));
+            events.push((f64::from(second), "o".to_string(), format!("[{}]", second)));
         }
         let text = owned_cast_text(&events, 80, 24);
         let mut player = CastPlayer::from_bytes(text.as_bytes()).expect("cast");
@@ -827,7 +806,8 @@ mod tests {
 
     #[test]
     fn hostile_cast_can_only_change_pixels() {
-        let hostile = "safe\x1b]52;c;ZXZpbA==\x07after\x1b[?1000h\x1b[?2004h\x1b[6n\x1bPdcs\x1b\\tail";
+        let hostile =
+            "safe\x1b]52;c;ZXZpbA==\x07after\x1b[?1000h\x1b[?2004h\x1b[6n\x1bPdcs\x1b\\tail";
         let mut player = player(&[(0.0, "o", hostile), (1.0, "o", "END")], 80, 24);
         player.play();
 
@@ -861,11 +841,7 @@ mod tests {
     #[test]
     fn resize_events_update_hud_size() {
         let mut player = player(
-            &[
-                (0.0, "o", "a"),
-                (1.0, "r", "100x40"),
-                (2.0, "o", "b"),
-            ],
+            &[(0.0, "o", "a"), (1.0, "r", "100x40"), (2.0, "o", "b")],
             80,
             24,
         );

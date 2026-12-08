@@ -1,5 +1,6 @@
 //! U5 `serve.toml`: a small TOML subset (flat keys or one `[server]` table; strings, integers,
-//! booleans and string arrays), parsed without extra dependencies.
+//! booleans and string arrays), parsed without extra dependencies. The operator-only design
+//! tables additionally take one-line inline tables (`budget`, `chair`) and decimal costs.
 
 use std::path::{Path, PathBuf};
 
@@ -7,7 +8,13 @@ use anyhow::{Context as _, anyhow, bail};
 
 use crate::admin::recording::ShellRecording;
 use crate::config::{BackendPreset, parse_backend_name};
+use crate::main_agent::workflow::{DesignConfig, PanelConfig, PanelistConfig};
 use crate::profile::SecurityProfile;
+use crate::telegram::config::{
+    ChatRole, TelegramChatRule, TelegramFileConfig, TelegramMode, TelegramRoute, TelegramUserRule,
+};
+use harness_agent::settings::{CustomBackendSpec, parse_target_spec};
+use workflow_core::design_loop::{ChairSpec, OnUnavailable, QuorumMode, RoundMode};
 
 pub const CONFIG_FILE_NAME: &str = "serve.toml";
 
@@ -16,11 +23,41 @@ enum TomlValue {
     Str(String),
     Int(i64),
     Bool(bool),
-    Array(Vec<String>),
+    StrArray(Vec<String>),
+    IntArray(Vec<i64>),
+    EmptyArray,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TableSection {
+    Panel(String),
+    Panelist(String),
+    CustomBackend(String),
+    MediaReader,
+    Server,
+    Telegram,
+    TelegramUser,
+    TelegramChat,
+}
+
+#[derive(Default)]
+struct PendingUser {
+    id: Option<i64>,
+    name: Option<String>,
+}
+
+#[derive(Default)]
+struct PendingChat {
+    id: Option<i64>,
+    thread_id: Option<i64>,
+    role: Option<ChatRole>,
+    users: Vec<i64>,
+    events: Vec<String>,
+    approvals: bool,
 }
 
 /// Contents of `serve.toml`. Relative paths are resolved against the file's directory.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ServeConfig {
     pub profile: Option<SecurityProfile>,
     pub listen: Option<String>,
@@ -48,6 +85,12 @@ pub struct ServeConfig {
     pub shell_record_input: Option<bool>,
     pub proxy_protocol_from: Vec<String>,
     pub guacd_addr: Option<String>,
+    pub telegram: TelegramFileConfig,
+    /// `[design.panels.*]` and `[custom_backends.*]`; operator configuration only.
+    pub design: DesignConfig,
+    /// `[media_reader] vision = "backend/model"`: reads media the Main Agent cannot.
+    pub media_vision: Option<String>,
+    pub media_audio: Option<String>,
 }
 
 impl ServeConfig {
@@ -66,6 +109,8 @@ impl ServeConfig {
             &mut cfg.tls_key,
             &mut cfg.token_store,
             &mut cfg.audit_log,
+            &mut cfg.telegram.bot_token_file,
+            &mut cfg.telegram.webhook_secret_file,
         ]
         .into_iter()
         .flatten()
@@ -79,7 +124,48 @@ impl ServeConfig {
 
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let mut cfg = Self::default();
-        let mut seen = std::collections::HashSet::new();
+        let mut section = TableSection::Server;
+        let mut seen_server = std::collections::HashSet::new();
+        let mut seen_telegram = std::collections::HashSet::new();
+        let mut seen_entry = std::collections::HashSet::new();
+        let mut pending_user: Option<PendingUser> = None;
+        let mut pending_chat: Option<PendingChat> = None;
+
+        let flush_pending = |cfg: &mut ServeConfig,
+                             pu: &mut Option<PendingUser>,
+                             pc: &mut Option<PendingChat>|
+         -> anyhow::Result<()> {
+            if let Some(u) = pu.take() {
+                let id =
+                    u.id.ok_or_else(|| anyhow!("[[telegram.users]] missing `id`"))?;
+                let name = u
+                    .name
+                    .ok_or_else(|| anyhow!("[[telegram.users]] missing `name`"))?;
+                cfg.telegram.users.push(TelegramUserRule { id, name });
+            }
+            if let Some(c) = pc.take() {
+                let id =
+                    c.id.ok_or_else(|| anyhow!("[[telegram.chats]] missing `id`"))?;
+                let role = c
+                    .role
+                    .ok_or_else(|| anyhow!("[[telegram.chats]] missing `role`"))?;
+                let approvals = if role == ChatRole::Notify {
+                    false
+                } else {
+                    c.approvals
+                };
+                cfg.telegram.chats.push(TelegramChatRule {
+                    id,
+                    thread_id: c.thread_id,
+                    role,
+                    users: c.users,
+                    events: c.events,
+                    approvals,
+                });
+            }
+            Ok(())
+        };
+
         let mut lines = raw.lines().enumerate();
         while let Some((index, line)) = lines.next() {
             let number = index + 1;
@@ -88,8 +174,30 @@ impl ServeConfig {
                 continue;
             }
             if text.starts_with('[') {
-                if text != "[server]" {
-                    bail!("line {number}: unknown table `{text}` (only [server] is supported)");
+                flush_pending(&mut cfg, &mut pending_user, &mut pending_chat)
+                    .with_context(|| format!("line {number}"))?;
+                seen_entry.clear();
+                if let Some(table) = cfg
+                    .open_design_table(&text)
+                    .with_context(|| format!("line {number}"))?
+                {
+                    section = table;
+                    continue;
+                }
+                match text.as_str() {
+                    "[server]" => section = TableSection::Server,
+                    "[telegram]" => section = TableSection::Telegram,
+                    "[[telegram.users]]" => {
+                        section = TableSection::TelegramUser;
+                        pending_user = Some(PendingUser::default());
+                    }
+                    "[[telegram.chats]]" => {
+                        section = TableSection::TelegramChat;
+                        pending_chat = Some(PendingChat::default());
+                    }
+                    _ => bail!(
+                        "line {number}: unknown table `{text}` (supported: [server], [telegram], [[telegram.users]], [[telegram.chats]])"
+                    ),
                 }
                 continue;
             }
@@ -108,14 +216,228 @@ impl ServeConfig {
                 .split_once('=')
                 .ok_or_else(|| anyhow!("line {number}: expected `key = value`"))?;
             let key = key.trim();
-            if !seen.insert(key.to_string()) {
-                bail!("line {number}: duplicate key `{key}`");
+            if let TableSection::Panel(name) = &section {
+                if !seen_entry.insert(key.to_string()) {
+                    bail!("line {number}: duplicate key `{key}`");
+                }
+                let panel = cfg.design.panels.get_mut(name).expect("panel opened");
+                set_panel(panel, key, value.trim())
+                    .with_context(|| format!("line {number}: panel key `{key}`"))?;
+                continue;
             }
             let value = parse_value(value.trim()).with_context(|| format!("line {number}"))?;
-            cfg.set(key, value)
-                .with_context(|| format!("line {number}: key `{key}`"))?;
+
+            match &section {
+                TableSection::Panel(_) => {}
+                TableSection::Panelist(name) => {
+                    if !seen_entry.insert(key.to_string()) {
+                        bail!("line {number}: duplicate key `{key}`");
+                    }
+                    let panelist = cfg
+                        .design
+                        .panels
+                        .get_mut(name)
+                        .and_then(|p| p.panelists.last_mut())
+                        .expect("panelist opened");
+                    match (key, value) {
+                        ("id", TomlValue::Str(s)) => panelist.id = s,
+                        ("target", TomlValue::Str(s)) => panelist.target = s,
+                        ("reasoning", TomlValue::Str(s)) => panelist.reasoning = Some(s),
+                        ("fallback", TomlValue::StrArray(v)) => panelist.fallback = v,
+                        ("fallback", TomlValue::EmptyArray) => panelist.fallback = Vec::new(),
+                        _ => bail!("line {number}: invalid panelist key `{key}`"),
+                    }
+                }
+                TableSection::CustomBackend(name) => {
+                    if !seen_entry.insert(key.to_string()) {
+                        bail!("line {number}: duplicate key `{key}`");
+                    }
+                    let backend = cfg
+                        .design
+                        .custom_backends
+                        .get_mut(name)
+                        .expect("backend opened");
+                    match (key, value) {
+                        ("cmd", TomlValue::Str(s)) => backend.cmd = s,
+                        ("args", TomlValue::StrArray(v)) => backend.args = v,
+                        ("args", TomlValue::EmptyArray) => backend.args = Vec::new(),
+                        _ => bail!("line {number}: invalid custom backend key `{key}`"),
+                    }
+                }
+                TableSection::MediaReader => {
+                    if !seen_entry.insert(key.to_string()) {
+                        bail!("line {number}: duplicate key `{key}`");
+                    }
+                    match (key, value) {
+                        ("vision", TomlValue::Str(s)) => cfg.media_vision = Some(s),
+                        ("audio", TomlValue::Str(s)) => cfg.media_audio = Some(s),
+                        _ => bail!("line {number}: invalid [media_reader] key `{key}`"),
+                    }
+                }
+                TableSection::Server => {
+                    if !seen_server.insert(key.to_string()) {
+                        bail!("line {number}: duplicate key `{key}`");
+                    }
+                    cfg.set(key, value)
+                        .with_context(|| format!("line {number}: key `{key}`"))?;
+                }
+                TableSection::Telegram => {
+                    if !seen_telegram.insert(key.to_string()) {
+                        bail!("line {number}: duplicate key `{key}` in [telegram]");
+                    }
+                    cfg.set_telegram(key, value)
+                        .with_context(|| format!("line {number}: [telegram] key `{key}`"))?;
+                }
+                TableSection::TelegramUser => {
+                    if !seen_entry.insert(key.to_string()) {
+                        bail!("line {number}: duplicate key `{key}` in [[telegram.users]]");
+                    }
+                    let u = pending_user.as_mut().expect("pending_user initialized");
+                    match (key, value) {
+                        ("id", TomlValue::Int(i)) => u.id = Some(i),
+                        ("id", _) => bail!("line {number}: `id` must be an integer"),
+                        ("name", TomlValue::Str(s)) => u.name = Some(s),
+                        ("name", _) => bail!("line {number}: `name` must be a string"),
+                        _ => bail!("line {number}: unknown key `{key}` in [[telegram.users]]"),
+                    }
+                }
+                TableSection::TelegramChat => {
+                    if !seen_entry.insert(key.to_string()) {
+                        bail!("line {number}: duplicate key `{key}` in [[telegram.chats]]");
+                    }
+                    let c = pending_chat.as_mut().expect("pending_chat initialized");
+                    match (key, value) {
+                        ("id", TomlValue::Int(i)) => c.id = Some(i),
+                        ("id", _) => bail!("line {number}: `id` must be an integer"),
+                        ("thread_id", TomlValue::Int(i)) => c.thread_id = Some(i),
+                        ("thread_id", _) => bail!("line {number}: `thread_id` must be an integer"),
+                        ("role", TomlValue::Str(s)) => {
+                            c.role = Some(match s.to_ascii_lowercase().as_str() {
+                                "admin" => ChatRole::Admin,
+                                "notify" => ChatRole::Notify,
+                                _ => bail!("line {number}: `role` must be `admin` or `notify`"),
+                            });
+                        }
+                        ("role", _) => bail!("line {number}: `role` must be a string"),
+                        ("users", TomlValue::IntArray(v)) => c.users = v,
+                        ("users", TomlValue::EmptyArray) => c.users = Vec::new(),
+                        ("users", _) => {
+                            bail!("line {number}: `users` must be an array of integers")
+                        }
+                        ("events", TomlValue::StrArray(v)) => c.events = v,
+                        ("events", TomlValue::EmptyArray) => c.events = Vec::new(),
+                        ("events", _) => {
+                            bail!("line {number}: `events` must be an array of strings")
+                        }
+                        ("approvals", TomlValue::Bool(b)) => c.approvals = b,
+                        ("approvals", _) => bail!("line {number}: `approvals` must be a boolean"),
+                        _ => bail!("line {number}: unknown key `{key}` in [[telegram.chats]]"),
+                    }
+                }
+            }
+        }
+        flush_pending(&mut cfg, &mut pending_user, &mut pending_chat)?;
+        if let Some((name, _)) = cfg
+            .design
+            .custom_backends
+            .iter()
+            .find(|(_, b)| b.cmd.trim().is_empty())
+        {
+            bail!("[custom_backends.{name}] is missing `cmd`");
+        }
+        cfg.design.validate()?;
+        for spec in [&cfg.media_vision, &cfg.media_audio].into_iter().flatten() {
+            parse_target_spec(spec, &cfg.design.custom_backends)
+                .with_context(|| format!("[media_reader] target `{spec}`"))?;
         }
         Ok(cfg)
+    }
+
+    /// Creates the entry behind a design/media table header; `None` for other tables.
+    fn open_design_table(&mut self, header: &str) -> anyhow::Result<Option<TableSection>> {
+        if header == "[media_reader]" {
+            return Ok(Some(TableSection::MediaReader));
+        }
+        let inner = |open: &str, close: &str| {
+            header
+                .strip_prefix(open)
+                .and_then(|rest| rest.strip_suffix(close))
+        };
+        if let Some(name) = inner("[[design.panels.", ".panelist]]") {
+            let panel = self
+                .design
+                .panels
+                .get_mut(name)
+                .ok_or_else(|| anyhow!("define [design.panels.{name}] first"))?;
+            panel.panelists.push(PanelistConfig::default());
+            return Ok(Some(TableSection::Panelist(name.to_string())));
+        }
+        if let Some(name) = inner("[design.panels.", "]") {
+            let panel = PanelConfig {
+                grounding_project: true,
+                ..PanelConfig::default()
+            };
+            if self.design.panels.insert(name.to_string(), panel).is_some() {
+                bail!("duplicate table {header}");
+            }
+            return Ok(Some(TableSection::Panel(name.to_string())));
+        }
+        if let Some(name) = inner("[custom_backends.", "]") {
+            let backend = CustomBackendSpec {
+                cmd: String::new(),
+                args: Vec::new(),
+            };
+            if self
+                .design
+                .custom_backends
+                .insert(name.to_string(), backend)
+                .is_some()
+            {
+                bail!("duplicate table {header}");
+            }
+            return Ok(Some(TableSection::CustomBackend(name.to_string())));
+        }
+        Ok(None)
+    }
+
+    fn set_telegram(&mut self, key: &str, value: TomlValue) -> anyhow::Result<()> {
+        let string = |v: TomlValue| match v {
+            TomlValue::Str(s) => Ok(s),
+            _ => Err(anyhow!("expected a string")),
+        };
+        let path = |v: TomlValue| string(v).map(PathBuf::from);
+        let boolean = |v: TomlValue| match v {
+            TomlValue::Bool(b) => Ok(b),
+            _ => Err(anyhow!("expected true or false")),
+        };
+        let uint = |v: TomlValue| match v {
+            TomlValue::Int(i) => u64::try_from(i).map_err(|_| anyhow!("must not be negative")),
+            _ => Err(anyhow!("expected an integer")),
+        };
+        match key {
+            "enabled" => self.telegram.enabled = Some(boolean(value)?),
+            "mode" => {
+                let s = string(value)?;
+                self.telegram.mode = Some(
+                    <TelegramMode as clap::ValueEnum>::from_str(&s, true)
+                        .map_err(|_| anyhow!("expected poll or webhook"))?,
+                );
+            }
+            "bot_token_file" => self.telegram.bot_token_file = Some(path(value)?),
+            "webhook_secret_file" => self.telegram.webhook_secret_file = Some(path(value)?),
+            "webhook_path_id" => self.telegram.webhook_path_id = Some(string(value)?),
+            "max_sessions" => self.telegram.max_sessions = Some(usize::try_from(uint(value)?)?),
+            "approval_ttl_secs" => self.telegram.approval_ttl_secs = Some(uint(value)?),
+            "route" => {
+                self.telegram.route = Some(match string(value)?.as_str() {
+                    "main" => TelegramRoute::Main,
+                    "admin" => TelegramRoute::Admin,
+                    _ => bail!("expected main or admin"),
+                });
+            }
+            _ => bail!("unknown key"),
+        }
+        Ok(())
     }
 
     fn set(&mut self, key: &str, value: TomlValue) -> anyhow::Result<()> {
@@ -133,7 +455,8 @@ impl ServeConfig {
             _ => Err(anyhow!("expected an integer")),
         };
         let list = |v: TomlValue| match v {
-            TomlValue::Array(a) => Ok(a),
+            TomlValue::StrArray(a) => Ok(a),
+            TomlValue::EmptyArray => Ok(Vec::new()),
             TomlValue::Str(s) => Ok(vec![s]),
             _ => Err(anyhow!("expected an array of strings")),
         };
@@ -186,6 +509,107 @@ impl ServeConfig {
         }
         Ok(())
     }
+}
+
+/// `{ a = 1, b = "x" }` into raw key/value pairs (no nesting, no commas inside strings).
+fn inline_table(raw: &str) -> anyhow::Result<Vec<(&str, &str)>> {
+    let inner = raw
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .ok_or_else(|| anyhow!("expected a one-line inline table"))?;
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            pair.split_once('=')
+                .map(|(k, v)| (k.trim(), v.trim()))
+                .ok_or_else(|| anyhow!("expected `key = value` in inline table"))
+        })
+        .collect()
+}
+
+fn set_panel(panel: &mut PanelConfig, key: &str, raw: &str) -> anyhow::Result<()> {
+    if key == "budget" {
+        for (k, v) in inline_table(raw)? {
+            let int = || {
+                v.parse::<u64>()
+                    .map_err(|_| anyhow!("`{k}` must be an integer"))
+            };
+            match k {
+                "per_call_timeout_secs" => panel.budget.per_call_timeout_secs = int()?,
+                "max_calls" => panel.budget.max_calls = u32::try_from(int()?)?,
+                "max_tokens" => panel.budget.max_tokens = Some(int()?),
+                "max_cost_usd" => {
+                    let cost: f64 = v.parse().map_err(|_| anyhow!("`{k}` must be a number"))?;
+                    if !cost.is_finite() || cost < 0.0 {
+                        bail!("`{k}` must be a non-negative number");
+                    }
+                    panel.budget.max_cost_usd = Some(cost);
+                }
+                _ => bail!("unknown budget key `{k}`"),
+            }
+        }
+        return Ok(());
+    }
+    if key == "chair" && raw.starts_with('{') {
+        let [("panelist", id)] = inline_table(raw)?[..] else {
+            bail!("expected {{ panelist = \"<id>\" }}");
+        };
+        let (id, _) = parse_string(id)?;
+        panel.cfg.chair = ChairSpec::Panelist(id);
+        return Ok(());
+    }
+    let value = parse_value(raw)?;
+    let text = || match &value {
+        TomlValue::Str(s) => Ok(s.as_str()),
+        _ => Err(anyhow!("expected a string")),
+    };
+    let count = || match value {
+        TomlValue::Int(i) => u32::try_from(i).map_err(|_| anyhow!("out of range")),
+        _ => Err(anyhow!("expected an integer")),
+    };
+    match key {
+        "chair" => {
+            panel.cfg.chair = match text()? {
+                "initiator" => ChairSpec::Initiator,
+                "main" => ChairSpec::Main,
+                _ => bail!("expected \"initiator\", \"main\" or {{ panelist = \"<id>\" }}"),
+            };
+        }
+        "mode" => {
+            panel.cfg.mode = match text()? {
+                "parallel" => RoundMode::Parallel,
+                "sequential" => RoundMode::Sequential,
+                _ => bail!("expected parallel or sequential"),
+            };
+        }
+        "quorum" => {
+            panel.cfg.quorum_mode = match text()? {
+                "2/3" => QuorumMode::TwoThirds,
+                "unanimous" => QuorumMode::Unanimous,
+                _ => bail!("expected 2/3 or unanimous"),
+            };
+        }
+        "on_unavailable" => {
+            panel.cfg.on_unavailable = match text()? {
+                "pause" => OnUnavailable::Pause,
+                "drop" => OnUnavailable::Drop,
+                _ => bail!("expected pause or drop"),
+            };
+        }
+        "grounding" => {
+            panel.grounding_project = match text()? {
+                "project" => true,
+                "none" => false,
+                _ => bail!("expected project or none"),
+            };
+        }
+        "max_rounds" => panel.cfg.max_rounds = count()?,
+        "min_voters" => panel.cfg.min_voters = count()?,
+        _ => bail!("unknown key"),
+    }
+    Ok(())
 }
 
 /// Removes a trailing `#` comment that is not inside a quoted string.
@@ -251,18 +675,41 @@ fn parse_value(s: &str) -> anyhow::Result<TomlValue> {
             .strip_suffix(']')
             .ok_or_else(|| anyhow!("unterminated array"))?
             .trim();
-        let mut items = Vec::new();
+        if rest.is_empty() {
+            return Ok(TomlValue::EmptyArray);
+        }
+        if rest.starts_with(['"', '\'']) {
+            let mut items = Vec::new();
+            while !rest.is_empty() {
+                let (item, after) = parse_string(rest)?;
+                items.push(item);
+                let after = after.trim_start();
+                rest = match after.strip_prefix(',') {
+                    Some(next) => next.trim_start(),
+                    None if after.is_empty() => after,
+                    None => bail!("expected `,` between array items"),
+                };
+            }
+            return Ok(TomlValue::StrArray(items));
+        }
+        let mut ints = Vec::new();
         while !rest.is_empty() {
-            let (item, after) = parse_string(rest)?;
-            items.push(item);
-            let after = after.trim_start();
+            let end = rest
+                .find(|c: char| c == ',' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let token = &rest[..end];
+            let n: i64 = token
+                .parse()
+                .map_err(|_| anyhow!("expected integer array item, got `{token}`"))?;
+            ints.push(n);
+            let after = rest[end..].trim_start();
             rest = match after.strip_prefix(',') {
                 Some(next) => next.trim_start(),
                 None if after.is_empty() => after,
                 None => bail!("expected `,` between array items"),
             };
         }
-        return Ok(TomlValue::Array(items));
+        return Ok(TomlValue::IntArray(ints));
     }
     match s {
         "true" => Ok(TomlValue::Bool(true)),
@@ -311,6 +758,38 @@ cmd = "echo \"hi\""
         assert_eq!(cfg.proxy_protocol_from.len(), 2);
         assert_eq!(cfg.shell_recording, Some(ShellRecording::Required));
         assert_eq!(cfg.cmd.as_deref(), Some("echo \"hi\""));
+    }
+
+    #[test]
+    fn design_panels_and_route() {
+        let cfg = ServeConfig::parse(
+            r#"
+[telegram]
+route = "admin"
+[custom_backends.astra]
+cmd = "/opt/astra/bin/astra-acp"
+args = ["--acp"]
+[design.panels.default]
+chair = { panelist = "opus" }
+quorum = "unanimous"
+budget = { max_calls = 7, max_cost_usd = 1.5 }
+[[design.panels.default.panelist]]
+id = "opus"
+target = "claude/opus"
+fallback = ["custom:astra/gpt"]
+[media_reader]
+vision = "claude/opus"
+"#,
+        )
+        .unwrap();
+        let panel = &cfg.design.panels["default"];
+        assert_eq!(panel.cfg.chair, ChairSpec::Panelist("opus".into()));
+        assert_eq!(panel.budget.max_calls, 7);
+        assert_eq!(panel.budget.max_cost_usd, Some(1.5));
+        assert_eq!(panel.panelists.len(), 1);
+        assert_eq!(cfg.telegram.route, Some(TelegramRoute::Admin));
+        assert!(ServeConfig::parse("[design.panels.x]").is_err());
+        assert!(ServeConfig::parse("[media_reader]\nvision = \"custom:missing/m\"").is_err());
     }
 
     #[test]

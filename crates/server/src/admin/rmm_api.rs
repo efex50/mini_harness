@@ -1,6 +1,6 @@
 //! HTTP handlers for the RMM routes (R7, R8, R10, R11, F20, F22) and the R10 scope gate.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use crate::fleet::proto::Selector;
 use crate::fleet::scheduler::DeploymentJob;
 use crate::fleet::store_util::now_unix;
 use crate::fleet::tokens::AdminLevel;
-use crate::fleet::usage::GroupBy;
+use crate::fleet::usage::{Counters, GroupBy};
 use crate::fleet::webhooks::WebhookInput;
 
 const OIDC_STATE_COOKIE: &str = "mh_oidc_state";
@@ -209,15 +209,42 @@ fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> Ht
         return HttpResponse::error_json(403, "per-token usage is not available to scoped roles");
     }
     let num = |k: &str| query_param(query, k).and_then(|v| v.parse::<u64>().ok());
-    let mut rows = app.core.fleet.rmm.usage.query(
-        group,
-        num("from").unwrap_or(0),
-        num("to").unwrap_or(u64::MAX),
-    );
+    let from = num("from").unwrap_or(0);
+    let to = num("to").unwrap_or(u64::MAX);
+    let mut rows = app.core.fleet.rmm.usage.query(group, from, to);
     if let Some(allowed) = allowed {
         rows.retain(|r| allowed.contains(&r.id));
     }
-    HttpResponse::json(200, &json!({ "usage": rows }))
+    let mut total = Counters::default();
+    let mut by_hour: BTreeMap<u64, Counters> = BTreeMap::new();
+    for row in &rows {
+        total.add(&row.total);
+        for &(hour, ref counters) in &row.buckets {
+            by_hour.entry(hour).or_default().add(counters);
+        }
+    }
+    let timeline: Vec<(u64, Counters)> = by_hour.into_iter().collect();
+    let group_by = match group {
+        GroupBy::Worker => "worker",
+        GroupBy::Token => "token",
+    };
+    let (rpm, burst) = app.rate_limiter.summary();
+    HttpResponse::json(
+        200,
+        &json!({
+            "usage": rows,
+            "total": total,
+            "timeline": timeline,
+            "group_by": group_by,
+            "from": from,
+            "to": to,
+            "row_count": rows.len(),
+            "rate_limit": {
+                "rpm": rpm,
+                "burst": burst,
+            },
+        }),
+    )
 }
 
 #[derive(Deserialize)]

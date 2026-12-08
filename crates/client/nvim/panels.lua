@@ -1,7 +1,20 @@
 -- Hidden panel buffers, patch application and terminal windows.
 local M = {}
 
-local NAMES = { chat = true, workers = true, approvals = true, settings = true, logs = true, term = true }
+local NAMES = {
+  chat = true,
+  workers = true,
+  servers = true,
+  approvals = true,
+  recordings = true,
+  debug = true,
+  settings = true,
+  tokens = true,
+  connections = true,
+  audit = true,
+  logs = true,
+  term = true,
+}
 
 local bufs, revs, namespaces = {}, {}, {}
 local create_hooks = {}

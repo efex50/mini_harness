@@ -9,6 +9,7 @@ members = [
     "crates/worker-lite",
     "crates/server",
     "crates/client",
+    "crates/workflow-core",
 ]
 resolver = "2"
 
@@ -35,6 +36,7 @@ repl-core = { path = "crates/repl-core" }
 worker = { path = "crates/worker", default-features = false }
 server = { path = "crates/server" }
 client = { path = "crates/client" }
+workflow-core = { path = "crates/workflow-core" }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = "0.3"
 rcgen = "0.13"
@@ -108,6 +110,14 @@ required-features = ["server", "worker", "client"]
 [[test]]
 name = "e2e_tunnels"
 required-features = ["server", "admin-web", "worker", "client"]
+
+[[test]]
+name = "e2e_provision"
+required-features = ["admin-web"]
+
+[[test]]
+name = "e2e_orchestrator"
+required-features = ["server", "worker", "client", "admin-web"]
 
 [profile.release-slim]
 inherits = "release"

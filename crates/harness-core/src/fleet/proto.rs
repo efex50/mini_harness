@@ -185,6 +185,9 @@ pub struct WorkerCaps {
     /// Worker supports process/log introspection (`worker/logs`, `worker/processes`, `worker/kill`).
     #[serde(default)]
     pub introspect: bool,
+    /// Worker accepts pushed skills via `RunTaskParams.skills`. Old workers omit it.
+    #[serde(default)]
+    pub skills: bool,
     /// Worker forwards permission requests of prompt tasks to the server (`fleet/permission_request`).
     #[serde(default)]
     pub remote_approval: bool,
@@ -203,7 +206,19 @@ pub struct WorkerCaps {
     /// Worker was started with `--managed` and accepts runtime `worker/configure` updates.
     #[serde(default)]
     pub configure: bool,
+    /// Worker honors `RunTaskParams.subdir`.
+    #[serde(default)]
+    pub subdir: bool,
+    /// Worker honors `RunTaskParams.scope_grants` and `scope/grant`.
+    #[serde(default)]
+    pub scope: bool,
+    /// Agent backend commands installed on the worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<String>,
 }
+
+/// Name used by the orchestrator plan for [`WorkerCaps`].
+pub type WorkerCapabilities = WorkerCaps;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerHello {
@@ -379,6 +394,41 @@ pub struct RunTaskParams {
     pub advisor: Option<AdvisorPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_session: Option<String>,
+    /// Project directory relative to the worker `--cwd`; requires `WorkerCaps.subdir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdir: Option<String>,
+    /// Initial scope grants for this task; requires `WorkerCaps.scope`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_grants: Vec<crate::tools::ScopeGrantSpec>,
+    /// Requested permission mode; the worker's local ceiling still applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<crate::permission::PermissionMode>,
+    /// Skills pushed by the server for this task; requires `WorkerCaps.skills`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<PushedSkill>,
+}
+
+/// A skill pushed from the server to a worker. Plain data only; no skill logic lives here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushedSkill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    pub sha256: String,
+    pub body: String,
+}
+
+/// Server -> worker `scope/grant`: add a grant to a running task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeGrantRpcParams {
+    pub task_id: String,
+    pub grant: crate::tools::ScopeGrantSpec,
 }
 
 /// Server -> worker `fleet/exec_stream` request: run `command` in the shell sandbox and stream

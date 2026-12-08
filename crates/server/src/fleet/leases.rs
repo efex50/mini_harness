@@ -117,6 +117,7 @@ impl AdminCore {
             issued_at,
             expires_at: issued_at + ttl,
             max_uses: request.max_uses,
+            scope: None,
             signature: String::new(),
         };
         lease.sign(&self.fleet.lease_key.pkcs8).map_err(internal)?;
@@ -134,6 +135,45 @@ impl AdminCore {
             "audit_head": reply.get("audit_head"),
             "lease_pubkey": self.fleet.lease_key.public_b64,
         }))
+    }
+
+    /// L3 scope escape: signs a path-scoped `MHLEASEv2` lease for one running task and hands it
+    /// to the worker, whose local policy remains the ceiling. Only called after a human approval.
+    pub(crate) async fn grant_scoped_lease(
+        &self,
+        worker_id: &str,
+        task_id: &str,
+        principal: String,
+        write: bool,
+        scope: &str,
+        ttl_secs: u64,
+    ) -> Result<String, ApiError> {
+        let internal = |err: anyhow::Error| (500, format!("{err:#}"));
+        let issued_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let capability = if write {
+            harness_core::policy::CAP_FILES_WRITE
+        } else {
+            harness_core::policy::CAP_FILES_READ
+        };
+        let mut lease = TaskLease {
+            lease_id: format!("ls_{}", random_hex_secure(16).map_err(internal)?),
+            task_id: task_id.to_string(),
+            principal,
+            worker_id: worker_id.to_string(),
+            capability: capability.to_string(),
+            issued_at,
+            expires_at: issued_at + ttl_secs.clamp(1, 3600),
+            max_uses: None,
+            scope: Some(scope.to_string()),
+            signature: String::new(),
+        };
+        lease.sign(&self.fleet.lease_key.pkcs8).map_err(internal)?;
+        let params = serde_json::to_value(&lease).map_err(|e| internal(e.into()))?;
+        self.lease_rpc(worker_id, "worker/lease_grant", params)
+            .await?;
+        Ok(lease.lease_id)
     }
 
     pub async fn revoke_lease(&self, worker_id: &str, lease_id: &str) -> Result<Value, ApiError> {

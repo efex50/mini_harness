@@ -4,13 +4,16 @@ pub mod auth;
 pub mod bulk;
 pub mod groups;
 pub mod http;
+mod main_api;
 pub mod oidc;
+pub mod ratelimit;
 pub mod rbac;
 pub mod rdp;
 pub mod recording;
 mod rmm_api;
 pub mod shell;
 pub mod tools;
+pub mod totp;
 pub mod vnc;
 pub mod workers;
 

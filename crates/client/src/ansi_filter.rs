@@ -342,7 +342,8 @@ mod tests {
 
     #[test]
     fn preserves_sgr_cursor_erase_and_scroll_sequences() {
-        let input = b"\x1b[1;31mred\x1b[0m\x1b[2J\x1b[H\x1b[5;10H\x1b[3K\x1b[1;24r\x1b[S\x1b[2L\x1b[3@";
+        let input =
+            b"\x1b[1;31mred\x1b[0m\x1b[2J\x1b[H\x1b[5;10H\x1b[3K\x1b[1;24r\x1b[S\x1b[2L\x1b[3@";
         assert_eq!(run_one(input), input);
     }
 
@@ -367,16 +368,13 @@ mod tests {
 
     #[test]
     fn drops_osc_including_osc52_split_across_chunks() {
-        let chunks: &[&[u8]] = &[
-            b"\x1b",
-            b"]52;c;",
-            b"ZXZpbA==",
-            b"\x07",
-            b"safe",
-        ];
+        let chunks: &[&[u8]] = &[b"\x1b", b"]52;c;", b"ZXZpbA==", b"\x07", b"safe"];
         assert_eq!(run(chunks), b"safe");
         assert_eq!(run_one(b"a\x1b]0;title\x1b\\b"), b"ab");
-        assert_eq!(run_one(b"a\x1b]8;;https://example\x1b\\link\x1b]8;;\x1b\\b"), b"alinkb");
+        assert_eq!(
+            run_one(b"a\x1b]8;;https://example\x1b\\link\x1b]8;;\x1b\\b"),
+            b"alinkb"
+        );
     }
 
     #[test]
@@ -407,7 +405,11 @@ mod tests {
         let text = "héllo🦀";
         let bytes = text.as_bytes();
         for split in 0..=bytes.len() {
-            assert_eq!(run(&[&bytes[..split], &bytes[split..]]), bytes, "split {split}");
+            assert_eq!(
+                run(&[&bytes[..split], &bytes[split..]]),
+                bytes,
+                "split {split}"
+            );
         }
         let chunks: Vec<&[u8]> = bytes.chunks(1).collect();
         assert_eq!(run(&chunks), bytes);

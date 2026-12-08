@@ -66,7 +66,19 @@ and the update/rollback state machine.
 | `src/platform/windows.rs` | `sc.exe` install/uninstall scripts (LocalService + restart actions + `icacls`), PowerShell argv / encoded command, Windows path normalization and component-wise workspace confinement (UNC, drive, `..`, ADS, reserved names, trailing dot/space). |
 | `src/fleet/mod.rs` | Re-exports `harness_core::fleet::*`; declares `pty` under `all(unix, feature = "shell-pty")` and `worker`. |
 | `src/fleet/pty.rs` | PTY process for remote interactive shells: `openpty`, non-blocking master, `setsid`+`TIOCSCTTY` in `pre_exec`, read/write/resize, session-wide SIGKILL sweep, drop cleanup. Uses `build_interactive_shell_command` so the shell inherits workspace/bwrap policy. |
-| `src/fleet/worker.rs` | The daemon: `WorkerConfig`, managed settings, worker log ring, running-task journal, `WorkerRuntime`, RPC dispatch, connection/auth loop, exec/files/sessions/process/control/self-update handlers, shell orchestration, drain/shutdown, all worker tests. |
+| `src/fleet/worker.rs` | Module root: `WorkerConfig`, `WorkerRuntime`, `wlog!` macro, `handle_request` JSON-RPC dispatch; declares the `fleet/worker/` submodules below and their re-exports. |
+| `src/fleet/worker/connection.rs` | `run_worker` loop (reconnect/backoff, managed reload), `run_worker_connection` (hello/auth/welcome), `WorkerCaps` advertisement, heartbeat watchdog. |
+| `src/fleet/worker/control.rs` | `worker/configure`, `worker/inventory_collect`, health snapshot, `worker/control` (drain/undrain/shutdown/restart), `worker/logs`, `worker/processes`, `worker/kill`, self-update and OS-update handlers. |
+| `src/fleet/worker/escalation.rs` | `acp` only. `FleetEscalator`: root decider for a fleet task; tool and scope escalations go to the server as `fleet/permission_request`, never above the local ceiling. |
+| `src/fleet/worker/exec.rs` | `harness/tool_call` (`handle_tool_call`), core tool execution, remote exec approval, `fleet/exec_stream` and `fleet/exec_cancel`. |
+| `src/fleet/worker/files.rs` | `files/list`, `files/stat`, `files/read`, `files/write` (chunked upload) and their blocking helpers, with `WorkspaceGuard` checks. |
+| `src/fleet/worker/fleet_task.rs` | `fleet/run_task` and `fleet/cancel` (`acp`): subdir resolution, resume compaction, pushed-skill index, `execute_fleet_task`, remote permission prompts. |
+| `src/fleet/worker/managed.rs` | `ManagedWorkerSettings`, clamping to permission ceilings, 0600 persistence, `advertised_tools`, installed backends. |
+| `src/fleet/worker/pty_shell.rs` | `shell/open`, `shell/attach`, `shell/close` handlers and PTY session I/O (`run_pty_shell`, credit window, replay ring). |
+| `src/fleet/worker/scope.rs` | Project scoping: `resolve_subdir`, per-task permission ceiling (`task_permission`), `--max-project-escape` ceiling, L2 scope grants (`scope/grant`), scope leases and scope audit. |
+| `src/fleet/worker/sessions.rs` | `sessions/list` and `sessions/history` (`acp`): worker-cwd confinement, redaction, size budgets. |
+| `src/fleet/worker/state.rs` | Worker log ring (`WorkerLog`), running-task journal (`RunningTaskStore`), state and default-path helpers. |
+| `src/fleet/worker/tests.rs` | Worker test suite (38 tests), driven through a `tokio::io::duplex` peer `RpcClient`. |
 | `src/fleet/worker/policy_gate.rs` | Local policy (G14) and lease (G15) enforcement: `PolicyHost`, protected files, audit chain, path/capability gates, named actions, signed policy updates, lease grant/revoke/expiry sweep and forced close of running work. |
 | `src/fleet/worker/tunnel.rs` | R1/F21 port forwarding and R4/R12 desktop host: allowlist check, consent gate, loopback-only connect, credit-based data flow, idle/lifetime limits, access-log records. |
 
@@ -108,7 +120,7 @@ into `install.rs` and are compiled/tested on every host.
 Capabilities advertised: tools (feature/allowlist filtered), prompt (`acp` + `allow_prompt`),
 max tasks/inflight, remote control, exec stream, shell PTY/reattach, introspection, remote
 approval (effective mode `ask`), sessions (acp + history), files, upload, Ed25519 auth,
-configure (managed).
+configure (managed). `subdir` is always advertised; `scope` and `skills` only with `acp`.
 
 ### Dispatch
 
@@ -123,6 +135,7 @@ then matches the JSON-RPC method:
 | `worker/policy_update` | signed policy swap | envelope signature, serial, worker id, key dir |
 | `worker/lease_grant` / `lease_revoke` / `task_ended` | lease lifecycle | policy required |
 | `worker/configure` | managed runtime settings | `--managed`, local ceiling, policy ceiling |
+| `scope/grant` | L2 project scope grant | `--max-project-escape` ceiling, scope audit chain |
 | `worker/inventory_collect` | inventory (hash short-circuit) | policy allowlist |
 | `worker/logs` / `processes` / `kill` | introspection | none beyond policy gate; shell kill needs remote shell |
 | `worker/self_update` | signed self-update | `allow_self_update` (not in the policy allowlist) |
@@ -131,7 +144,7 @@ then matches the JSON-RPC method:
 | `files/list`, `files/stat`, `files/read` | workspace file read | tool allowlist, workspace guard, policy |
 | `files/write` | chunked upload | `allow_remote_upload`, `edit` allowlist, not plan mode, policy |
 | `harness/tool_call` | harness tools | allowlist, permission mode, policy, ask approval for shell |
-| `fleet/run_task` | ACP agent task (acp) | `allow_prompt`, max tasks, leases, ticket |
+| `fleet/run_task` | ACP agent task (acp) | `allow_prompt`, max tasks, leases, ticket, `subdir` confinement, pushed skills |
 | `fleet/cancel`, `fleet/exec_cancel` | cancellation | none |
 | `fleet/exec_stream` | streamed shell | shell allowlist, `auto-all` or ask approval |
 | `tunnel/open` | port forward | `--allow-port-forward`, consent/KVKK (policy forbids tunnels) |
@@ -185,6 +198,9 @@ Notifications handled separately: `tunnel/data|credit|close` and, with shell-pty
   sequenced into `fleet/event`; remote permission prompts become
   `fleet/permission_request`; completion reports `fleet/task_done` with usage; the running-task
   journal survives crashes and is reported on the next connection.
+* **Resumed sessions** (`acp`): a resumed history above 40 entries or 48,000 chars is compacted
+  with `/compact` before the task prompt (Claude backends, 60 s timeout). Failures are logged and
+  the task continues; other backends keep the bounded replay.
 * **Tunnels**: server sends data/credit/close; worker connects only to `127.0.0.1:port`,
   enforces credit windows/limits, and writes access-log start/end/reject records.
 
@@ -213,11 +229,21 @@ policy is checked for executables, written atomically 0600, activated under the 
 all leases/running work are stopped. `worker policy-keygen` / `policy-sign` are the offline
 counterparts.
 
-Leases are `TaskLease` values verified with the policy's lease keys and `max_lease_ttl_secs`;
+Leases are `TaskLease` values verified with the policy's lease keys and `max_lease_ttl_secs`.
+Scoped (v2, `MHLEASEv2` signing domain) leases carry a path `scope` and always need a trusted signature;
 they are in-memory per connection and track capabilities/uses/deadlines. Grants are audited;
 expired leases are swept every second; revoke/task-ended/disconnect/policy-update close the
 corresponding shell, exec or task. Leased exec/shell/action timeouts are clamped to the lease
 deadline.
+
+### Project scope (subdir), scope grants and pushed skills
+`subdir` on `fleet/run_task` is resolved by `scope::resolve_subdir` through `WorkspaceGuard`: it must
+be relative, contain no `..`, stay inside the worker root and be a directory; otherwise the task
+fails with `invalid subdir`. Subdir tasks spawn subagents only with `--allow-task-subagents`, and
+get `auto-all` only with `--allow-project-auto-all`. `--max-project-escape` sets the local ceiling for
+L2 scope grants; admitted grants go to the scope audit chain and are revoked with their lease.
+Server-pushed skills are indexed in memory for that task only (at most 32 skills and 64 KiB,
+hash-verified). Nothing is written to disk and host `user:` skills are never loaded.
 
 ### Audit and KVKK access log
 When a policy is active, a hash-chained audit log (`worker-audit.jsonl` by default) records
@@ -268,9 +294,9 @@ errors without failing the RPC.
 
 ## 6. Testing
 
-The crate has **59** `#[test]` / `#[tokio::test]` functions:
+The crate has **68** `#[test]` / `#[tokio::test]` functions:
 
-* `fleet/worker.rs` (32): running-task journal, default paths, tunnel allowlist and desktop
+* `fleet/worker/tests.rs` (38) and `fleet/worker/scope.rs` (2): running-task journal, default paths, tunnel allowlist and desktop
   consent, exec stream/permissions/allowlist, control drain/undrain/exit codes, workspace
   traversal guard, injected cwd/allow-outside handling, unknown method, remote shell opt-in/
   limits/credit/detach, log ring, introspection (logs/processes/kill), remote permission
@@ -290,7 +316,7 @@ The crate has **59** `#[test]` / `#[tokio::test]` functions:
   confined PTY uses bwrap or fails closed.
 * `desktop_consent.rs` (3): deny/allow/timeout decisions, unattended opt-in, sanitization.
 * `inventory.rs` (2): parsers and hashed document.
-* `cli.rs` (1) and `platform/mod.rs` (1): UTC formatting, host detection/os info.
+* `cli.rs` (2) and `platform/mod.rs` (1): UTC formatting, host detection/os info.
 
 Feature-gated tests naturally drop out for `worker-lite`; workspace-level integration tests
 (`e2e_fleet`, `e2e_tunnels`, etc., gated on the root `worker`/`server`/`client` features)

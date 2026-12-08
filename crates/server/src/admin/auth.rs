@@ -7,7 +7,9 @@ use anyhow::bail;
 use ring::digest::{SHA256, digest};
 
 use crate::admin::http::HttpRequest;
+use crate::admin::totp::TotpStore;
 use crate::fleet::proto::{constant_time_eq, random_hex_secure};
+use crate::fleet::store_util::now_unix;
 use crate::fleet::tokens::{AdminLevel, Role, TokenStore};
 
 const SESSION_ABSOLUTE_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -29,8 +31,10 @@ struct AdminSession {
     principal: AdminPrincipal,
     created_at: Instant,
     last_seen: Instant,
-    /// Last time the admin token was presented for this session (login or step-up re-auth).
-    reauth_at: Instant,
+    /// Last time the admin credential (and TOTP, if enrolled) was verified for step-up.
+    /// `None` when a session was opened while TOTP was already enrolled and has not yet
+    /// completed TOTP step-up verification.
+    reauth_at: Option<Instant>,
     /// Step-up was granted for the whole session (U9).
     remember_step_up: bool,
     /// Identity-provider groups of an SSO session (R11); `None` for token logins.
@@ -90,6 +94,10 @@ pub enum ReauthError {
     RateLimited,
     /// Wrong token, or a valid token of a *different* principal than the session's.
     InvalidToken,
+    /// TOTP is enrolled for this subject and no TOTP or recovery code was supplied.
+    TotpRequired,
+    /// Supplied TOTP or recovery code was invalid or replayed.
+    InvalidTotp,
     /// Not a cookie session (bearer requests present the token on every call).
     NotASession,
     SessionGone,
@@ -99,9 +107,14 @@ pub struct AdminAuth {
     token_hash: String,
     /// Managed admin-panel tokens (`Role::Admin`); `None` = only `--admin-token`.
     tokens: Option<Arc<TokenStore>>,
+    /// Per-subject TOTP 2FA enrollments.
+    totp: Arc<TotpStore>,
     allowed_hosts: HashSet<String>,
     sessions: Mutex<HashMap<String, AdminSession>>,
     rate_limits: Mutex<HashMap<IpAddr, RateLimitEntry>>,
+    /// Dedicated per-IP failure counter for TOTP/recovery verification so a successful
+    /// token login (`POST /api/login`) cannot clear TOTP brute-force lockouts.
+    totp_rate_limits: Mutex<HashMap<IpAddr, RateLimitEntry>>,
     /// Per-`(IP, token hash)` failure counters for `Authorization: Bearer` attempts (G8),
     /// so brute-forcing a weak `--admin-token` via the API is bounded like login.
     bearer_rate_limits: Mutex<HashMap<(IpAddr, String), RateLimitEntry>>,
@@ -148,9 +161,11 @@ impl AdminAuth {
             Self {
                 token_hash: sha256_hex(raw_token.as_bytes()),
                 tokens: None,
+                totp: Arc::new(TotpStore::open(None).expect("in-memory totp store")),
                 allowed_hosts,
                 sessions: Mutex::new(HashMap::new()),
                 rate_limits: Mutex::new(HashMap::new()),
+                totp_rate_limits: Mutex::new(HashMap::new()),
                 bearer_rate_limits: Mutex::new(HashMap::new()),
                 bearer_ip_failures: Mutex::new(HashMap::new()),
                 step_up_window: RwLock::new(Some(STEP_UP_WINDOW)),
@@ -198,13 +213,14 @@ impl AdminAuth {
         self
     }
 
-    /// Keeps step-up valid for the rest of this cookie session; `false` if not allowed.
+    /// Keeps step-up valid for the rest of this cookie session; `false` if not allowed
+    /// or when TOTP 2FA is enrolled for this subject.
     /// Call only right after a successful [`Self::reauthenticate`].
     pub fn remember_step_up(&self, identity: &AdminIdentity) -> bool {
         let AuthKind::Cookie { sid, .. } = &identity.kind else {
             return false;
         };
-        if !self.remember_allowed {
+        if !self.remember_allowed || self.totp.is_enrolled(&identity.principal.token_id) {
             return false;
         }
         let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
@@ -214,10 +230,86 @@ impl AdminAuth {
             .is_some()
     }
 
+    /// Refreshes the cookie session's `reauth_at` timestamp (e.g. upon TOTP confirmation),
+    /// and clears session-long step-up grants (and other sessions' pre-TOTP step-up freshness)
+    /// across all sessions of this principal when TOTP is enrolled.
+    pub fn refresh_reauth(&self, identity: &AdminIdentity) {
+        let enrolled = self.totp.is_enrolled(&identity.principal.token_id);
+        let current_sid = match &identity.kind {
+            AuthKind::Cookie { sid, .. } => Some(sid.as_str()),
+            AuthKind::Bearer => None,
+        };
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        if enrolled {
+            for (sid, s) in sessions.iter_mut() {
+                if s.principal.token_id == identity.principal.token_id {
+                    s.remember_step_up = false;
+                    if current_sid != Some(sid.as_str()) {
+                        s.reauth_at = None;
+                    }
+                }
+            }
+        }
+        if let Some(sid) = current_sid
+            && let Some(session) = sessions.get_mut(sid)
+        {
+            session.reauth_at = Some(now);
+            if enrolled {
+                session.remember_step_up = false;
+            }
+        }
+    }
+
     /// Enables managed admin-panel tokens (role `admin`, any [`AdminLevel`]) from `tokens`.
     pub fn with_tokens(mut self, tokens: Arc<TokenStore>) -> Self {
         self.tokens = Some(tokens);
         self
+    }
+
+    /// Attaches a persistent [`TotpStore`] for step-up TOTP 2FA.
+    pub fn with_totp(mut self, totp: Arc<TotpStore>) -> Self {
+        self.totp = totp;
+        self
+    }
+
+    /// Accessor for the attached [`TotpStore`].
+    pub fn totp(&self) -> &Arc<TotpStore> {
+        &self.totp
+    }
+
+    /// Whether the IP is currently blocked by the dedicated per-IP TOTP failure rate limiter.
+    pub fn is_totp_rate_limited(&self, ip: IpAddr) -> bool {
+        self.is_totp_rate_limited_at(ip, Instant::now())
+    }
+
+    /// Records a failed TOTP/recovery attempt against the dedicated per-IP TOTP rate limiter.
+    pub fn note_totp_failure(&self, ip: IpAddr) {
+        self.note_totp_failure_at(ip, Instant::now());
+    }
+
+    /// Clears the dedicated per-IP TOTP failure counter after a valid TOTP/recovery verification.
+    /// Never called by [`Self::login`].
+    pub fn clear_totp_failures(&self, ip: IpAddr) {
+        self.totp_rate_limits
+            .lock()
+            .expect("rate limit lock poisoned")
+            .remove(&ip);
+    }
+
+    /// Returns `true` when `req` is backed by an active SSO cookie session (`sso_groups.is_some()`).
+    pub fn session_is_sso(&self, req: &HttpRequest) -> bool {
+        if extract_bearer_token(req).is_some() {
+            return false;
+        }
+        let Some(sid) = extract_session_cookie(req) else {
+            return false;
+        };
+        let now = Instant::now();
+        let sessions = self.sessions.lock().expect("sessions lock poisoned");
+        sessions
+            .get(sid)
+            .is_some_and(|s| !is_session_expired(s, now) && s.sso_groups.is_some())
     }
 
     /// Verifies a presented admin credential: the CLI `--admin-token` (always level admin)
@@ -330,6 +422,7 @@ impl AdminAuth {
             sessions.remove(&oldest_key);
         }
 
+        let reauth_at = (!self.totp.is_enrolled(&principal.token_id)).then_some(now);
         sessions.insert(
             sid.clone(),
             AdminSession {
@@ -337,7 +430,7 @@ impl AdminAuth {
                 principal: principal.clone(),
                 created_at: now,
                 last_seen: now,
-                reauth_at: now,
+                reauth_at,
                 remember_step_up: false,
                 sso_groups: None,
             },
@@ -363,6 +456,7 @@ impl AdminAuth {
         if sessions.len() >= MAX_ACTIVE_SESSIONS {
             bail!("too many active sessions");
         }
+        let reauth_at = (!self.totp.is_enrolled(&principal.token_id)).then_some(now);
         sessions.insert(
             sid.clone(),
             AdminSession {
@@ -370,7 +464,7 @@ impl AdminAuth {
                 principal,
                 created_at: now,
                 last_seen: now,
-                reauth_at: now,
+                reauth_at,
                 remember_step_up: false,
                 sso_groups: Some(groups),
             },
@@ -406,32 +500,89 @@ impl AdminAuth {
         out
     }
 
-    /// Step-up re-authentication (F5): the caller re-enters its admin token. It must verify
-    /// and resolve to the same token as the session's principal; failures count against the
-    /// same per-IP limiter as login. On success the session's `reauth_at` is refreshed.
-    ///
-    /// TODO(F5): optional TOTP second factor.
+    /// Step-up re-authentication (F5):
+    /// - Token cookie sessions (`sso_groups.is_none()`): verify `candidate_token` matches the
+    ///   session's principal; when TOTP is enrolled for this subject, also require a valid
+    ///   `totp_code` or single-use `recovery_code`.
+    /// - SSO cookie sessions (`sso_groups.is_some()`): when TOTP is enrolled, verify a valid
+    ///   `totp_code` or `recovery_code` without requiring a fleet token.
+    /// - Rate limiting wraps both token and TOTP/recovery failures.
+    /// - On success, refreshes `reauth_at` and clears `remember_step_up` if TOTP is enrolled.
     pub fn reauthenticate(
         &self,
         identity: &AdminIdentity,
         peer: SocketAddr,
         candidate_token: &str,
+        totp_code: Option<&str>,
+        recovery_code: Option<&str>,
     ) -> Result<(), ReauthError> {
         let AuthKind::Cookie { sid, .. } = &identity.kind else {
             return Err(ReauthError::NotASession);
         };
         let peer_ip = peer.ip();
         let now = Instant::now();
-        if self.is_rate_limited(peer_ip, now) {
-            return Err(ReauthError::RateLimited);
+
+        let is_sso = {
+            let sessions = self.sessions.lock().expect("sessions lock poisoned");
+            sessions
+                .get(sid.as_str())
+                .map(|s| s.sso_groups.is_some())
+                .unwrap_or_else(|| identity.principal.token_id.starts_with(SSO_TOKEN_ID_PREFIX))
+        };
+        let totp_enrolled = self.totp.is_enrolled(&identity.principal.token_id);
+        let totp_clean = totp_code.map(str::trim).filter(|s| !s.is_empty());
+        let recovery_clean = recovery_code.map(str::trim).filter(|s| !s.is_empty());
+
+        if is_sso {
+            if self.is_totp_rate_limited_at(peer_ip, now) || self.is_rate_limited(peer_ip, now) {
+                return Err(ReauthError::RateLimited);
+            }
+            if !totp_enrolled {
+                self.note_failure(peer_ip, now);
+                return Err(ReauthError::InvalidToken);
+            }
+            if totp_clean.is_none() && recovery_clean.is_none() {
+                return Err(ReauthError::TotpRequired);
+            }
+            if !self.totp.verify_code_or_recovery(
+                &identity.principal.token_id,
+                totp_clean,
+                recovery_clean,
+                now_unix(),
+            ) {
+                self.note_totp_failure_at(peer_ip, now);
+                return Err(ReauthError::InvalidTotp);
+            }
+        } else {
+            if self.is_rate_limited(peer_ip, now) {
+                return Err(ReauthError::RateLimited);
+            }
+            if totp_enrolled && self.is_totp_rate_limited_at(peer_ip, now) {
+                return Err(ReauthError::RateLimited);
+            }
+            let matches = self
+                .verify_credential(candidate_token, peer)
+                .is_some_and(|p| p.token_id == identity.principal.token_id);
+            if !matches {
+                self.note_failure(peer_ip, now);
+                return Err(ReauthError::InvalidToken);
+            }
+            if totp_enrolled {
+                if totp_clean.is_none() && recovery_clean.is_none() {
+                    return Err(ReauthError::TotpRequired);
+                }
+                if !self.totp.verify_code_or_recovery(
+                    &identity.principal.token_id,
+                    totp_clean,
+                    recovery_clean,
+                    now_unix(),
+                ) {
+                    self.note_totp_failure_at(peer_ip, now);
+                    return Err(ReauthError::InvalidTotp);
+                }
+            }
         }
-        let matches = self
-            .verify_credential(candidate_token, peer)
-            .is_some_and(|p| p.token_id == identity.principal.token_id);
-        if !matches {
-            self.note_failure(peer_ip, now);
-            return Err(ReauthError::InvalidToken);
-        }
+
         let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
         let Some(session) = sessions.get_mut(sid.as_str()) else {
             return Err(ReauthError::SessionGone);
@@ -439,13 +590,26 @@ impl AdminAuth {
         if session.principal.token_id != identity.principal.token_id {
             return Err(ReauthError::InvalidToken);
         }
-        session.reauth_at = now;
+        session.reauth_at = Some(now);
+        if totp_enrolled {
+            session.remember_step_up = false;
+        }
+        drop(sessions);
+        if !is_sso {
+            self.rate_limits
+                .lock()
+                .expect("rate limit lock poisoned")
+                .remove(&peer_ip);
+        }
+        if totp_enrolled {
+            self.clear_totp_failures(peer_ip);
+        }
         Ok(())
     }
 
     /// Seconds left in the step-up window: bearer callers are always fresh (they present the
     /// token with every request); cookie sessions are fresh for [`STEP_UP_WINDOW`] after login
-    /// or [`Self::reauthenticate`]. `0` = step-up required.
+    /// (unless TOTP is enrolled) or [`Self::reauthenticate`]. `0` = step-up required.
     pub fn step_up_remaining(&self, identity: &AdminIdentity) -> u64 {
         let window = *self
             .step_up_window
@@ -461,10 +625,15 @@ impl AdminAuth {
                 sessions
                     .get(sid.as_str())
                     .map(|s| {
-                        let left = if s.remember_step_up {
+                        let left = if s.remember_step_up
+                            && !self.totp.is_enrolled(&s.principal.token_id)
+                        {
                             SESSION_ABSOLUTE_TTL.saturating_sub(s.created_at.elapsed())
                         } else {
-                            window.saturating_sub(s.reauth_at.elapsed())
+                            match s.reauth_at {
+                                Some(reauth_at) => window.saturating_sub(reauth_at.elapsed()),
+                                None => Duration::ZERO,
+                            }
                         };
                         // Round up so a still-fresh session never reports 0 seconds left.
                         left.as_secs() + u64::from(left.subsec_nanos() > 0)
@@ -494,6 +663,45 @@ impl AdminAuth {
 
     fn note_failure(&self, ip: IpAddr, now: Instant) {
         let mut limits = self.rate_limits.lock().expect("rate limit lock poisoned");
+        let entry = limits.entry(ip).or_insert(RateLimitEntry {
+            window_start: now,
+            failures: 0,
+        });
+        if now.duration_since(entry.window_start) >= self.failure_window {
+            entry.window_start = now;
+            entry.failures = 1;
+        } else {
+            entry.failures = entry.failures.saturating_add(1);
+        }
+    }
+
+    fn is_totp_rate_limited_at(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut limits = self
+            .totp_rate_limits
+            .lock()
+            .expect("rate limit lock poisoned");
+        if limits.len() > 10_000 {
+            limits.retain(|_, e| now.duration_since(e.window_start) < self.failure_window);
+        }
+        match limits.get_mut(&ip) {
+            Some(entry) if now.duration_since(entry.window_start) >= self.failure_window => {
+                entry.window_start = now;
+                entry.failures = 0;
+                false
+            }
+            Some(entry) => entry.failures >= self.max_failures,
+            None => false,
+        }
+    }
+
+    fn note_totp_failure_at(&self, ip: IpAddr, now: Instant) {
+        let mut limits = self
+            .totp_rate_limits
+            .lock()
+            .expect("rate limit lock poisoned");
+        if limits.len() > 10_000 {
+            limits.retain(|_, e| now.duration_since(e.window_start) < self.failure_window);
+        }
         let entry = limits.entry(ip).or_insert(RateLimitEntry {
             window_start: now,
             failures: 0,
@@ -587,7 +795,9 @@ impl AdminAuth {
     fn backdate_reauth(&self, sid: &str, by: Duration) {
         let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
         if let Some(s) = sessions.get_mut(sid) {
-            s.reauth_at = Instant::now().checked_sub(by).unwrap_or(s.reauth_at);
+            s.reauth_at = s
+                .reauth_at
+                .map(|t| Instant::now().checked_sub(by).unwrap_or(t));
         }
     }
 
@@ -1234,12 +1444,13 @@ mod tests {
 
         // Wrong token fails and does not refresh.
         assert_eq!(
-            auth.reauthenticate(&ident, PEER, "wrong"),
+            auth.reauthenticate(&ident, PEER, "wrong", None, None),
             Err(ReauthError::InvalidToken)
         );
         assert!(!auth.is_step_up_fresh(&ident));
         // Correct token refreshes.
-        auth.reauthenticate(&ident, PEER, "cli-secret").unwrap();
+        auth.reauthenticate(&ident, PEER, "cli-secret", None, None)
+            .unwrap();
         assert!(auth.is_step_up_fresh(&ident));
 
         // Bearer is always fresh and cannot "reauth".
@@ -1249,7 +1460,7 @@ mod tests {
         };
         assert!(auth.is_step_up_fresh(&bearer));
         assert_eq!(
-            auth.reauthenticate(&bearer, PEER, "cli-secret"),
+            auth.reauthenticate(&bearer, PEER, "cli-secret", None, None),
             Err(ReauthError::NotASession)
         );
 
@@ -1257,22 +1468,199 @@ mod tests {
         auth.logout(&sid);
         assert!(!auth.is_step_up_fresh(&ident));
         assert_eq!(
-            auth.reauthenticate(&ident, PEER, "cli-secret"),
+            auth.reauthenticate(&ident, PEER, "cli-secret", None, None),
             Err(ReauthError::SessionGone)
         );
 
         // Failures are rate limited per IP (shared with login).
         let other: SocketAddr = "10.0.0.9:1".parse().unwrap();
         for _ in 0..RATE_LIMIT_MAX_ATTEMPTS {
-            let _ = auth.reauthenticate(&ident, other, "nope");
+            let _ = auth.reauthenticate(&ident, other, "nope", None, None);
         }
         assert_eq!(
-            auth.reauthenticate(&ident, other, "cli-secret"),
+            auth.reauthenticate(&ident, other, "cli-secret", None, None),
             Err(ReauthError::RateLimited)
         );
         assert_eq!(
             auth.login(other, "cli-secret"),
             Err(LoginError::RateLimited)
         );
+    }
+
+    #[test]
+    fn fresh_login_and_sso_login_require_totp_step_up_when_enrolled() {
+        use crate::admin::totp::{base32_decode, totp_at_step};
+
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let (auth, _) = AdminAuth::new(addr, "127.0.0.1:8080", Some("cli-secret"), &[]).unwrap();
+        let now = now_unix();
+
+        // Enroll TOTP for cli:admin and oidc:alice.
+        let cli_enroll = auth
+            .totp()
+            .start_enroll(CLI_ADMIN_TOKEN_ID, "cli", now)
+            .unwrap();
+        let cli_secret = base32_decode(&cli_enroll.secret_b32).unwrap();
+        let cli_confirm = totp_at_step(&cli_secret, (now / 30) - 1);
+        auth.totp()
+            .confirm_enroll(CLI_ADMIN_TOKEN_ID, &cli_confirm, now)
+            .unwrap();
+
+        let sso_sub = "oidc:alice";
+        let sso_enroll = auth.totp().start_enroll(sso_sub, "alice", now).unwrap();
+        let sso_secret = base32_decode(&sso_enroll.secret_b32).unwrap();
+        let sso_confirm = totp_at_step(&sso_secret, (now / 30) - 1);
+        auth.totp()
+            .confirm_enroll(sso_sub, &sso_confirm, now)
+            .unwrap();
+
+        // Fresh token login does NOT grant step-up freshness when TOTP is enrolled.
+        let (sid, csrf, principal) = auth.login(PEER, "cli-secret").unwrap();
+        let ident = AdminIdentity {
+            kind: AuthKind::Cookie {
+                sid,
+                csrf_token: csrf,
+            },
+            principal,
+        };
+        assert!(!auth.is_step_up_fresh(&ident));
+        assert_eq!(auth.step_up_remaining(&ident), 0);
+
+        // Step-up succeeds once TOTP is verified via reauthenticate.
+        let cli_code = totp_at_step(&cli_secret, now_unix() / 30);
+        auth.reauthenticate(&ident, PEER, "cli-secret", Some(&cli_code), None)
+            .unwrap();
+        assert!(auth.is_step_up_fresh(&ident));
+
+        // Fresh SSO login also does NOT grant step-up freshness when TOTP is enrolled.
+        let sso_principal = AdminPrincipal {
+            level: AdminLevel::Admin,
+            token_id: sso_sub.to_string(),
+            token_name: "alice@example.com".to_string(),
+        };
+        let sso_sid = auth
+            .sso_login(sso_principal.clone(), vec!["admins".to_string()])
+            .unwrap();
+        let sso_ident = AdminIdentity {
+            kind: AuthKind::Cookie {
+                sid: sso_sid,
+                csrf_token: String::new(),
+            },
+            principal: sso_principal,
+        };
+        assert!(!auth.is_step_up_fresh(&sso_ident));
+        assert_eq!(auth.step_up_remaining(&sso_ident), 0);
+
+        let sso_code = totp_at_step(&sso_secret, now_unix() / 30);
+        auth.reauthenticate(&sso_ident, PEER, "", Some(&sso_code), None)
+            .unwrap();
+        assert!(auth.is_step_up_fresh(&sso_ident));
+    }
+
+    #[test]
+    fn login_success_does_not_clear_totp_rate_limit() {
+        use crate::admin::totp::{base32_decode, totp_at_step};
+
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let (auth, _) = AdminAuth::new(addr, "127.0.0.1:8080", Some("cli-secret"), &[]).unwrap();
+        let now = now_unix();
+        let enroll = auth
+            .totp()
+            .start_enroll(CLI_ADMIN_TOKEN_ID, "cli", now)
+            .unwrap();
+        let secret = base32_decode(&enroll.secret_b32).unwrap();
+        let confirm = totp_at_step(&secret, (now / 30) - 1);
+        auth.totp()
+            .confirm_enroll(CLI_ADMIN_TOKEN_ID, &confirm, now)
+            .unwrap();
+
+        let attacker: SocketAddr = "198.51.100.7:44444".parse().unwrap();
+        let (sid, csrf, principal) = auth.login(attacker, "cli-secret").unwrap();
+        let ident = AdminIdentity {
+            kind: AuthKind::Cookie {
+                sid,
+                csrf_token: csrf,
+            },
+            principal,
+        };
+
+        let valid = totp_at_step(&secret, now_unix() / 30);
+        let wrong = if valid == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+        for _ in 0..RATE_LIMIT_MAX_ATTEMPTS {
+            assert_eq!(
+                auth.reauthenticate(&ident, attacker, "cli-secret", Some(wrong), None),
+                Err(ReauthError::InvalidTotp)
+            );
+        }
+        assert!(auth.is_totp_rate_limited(attacker.ip()));
+
+        // A valid token login from the same IP must NOT clear the TOTP rate limit.
+        assert!(auth.login(attacker, "cli-secret").is_ok());
+        assert!(auth.is_totp_rate_limited(attacker.ip()));
+        assert_eq!(
+            auth.reauthenticate(&ident, attacker, "cli-secret", Some(&valid), None),
+            Err(ReauthError::RateLimited)
+        );
+    }
+
+    #[test]
+    fn concurrent_session_loses_remember_step_up_when_totp_enrolled() {
+        use crate::admin::totp::{base32_decode, totp_at_step};
+
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let (auth, _) = AdminAuth::new(addr, "127.0.0.1:8080", Some("cli-secret"), &[]).unwrap();
+
+        let (sid1, csrf1, p1) = auth.login(PEER, "cli-secret").unwrap();
+        let ident1 = AdminIdentity {
+            kind: AuthKind::Cookie {
+                sid: sid1.clone(),
+                csrf_token: csrf1,
+            },
+            principal: p1,
+        };
+        let (sid2, csrf2, p2) = auth.login(PEER, "cli-secret").unwrap();
+        let ident2 = AdminIdentity {
+            kind: AuthKind::Cookie {
+                sid: sid2.clone(),
+                csrf_token: csrf2,
+            },
+            principal: p2,
+        };
+
+        // Session 1 enables remember_step_up and stays fresh even after reauth_at expires.
+        assert!(auth.remember_step_up(&ident1));
+        auth.backdate_reauth(&sid1, STEP_UP_WINDOW + Duration::from_secs(10));
+        assert!(auth.is_step_up_fresh(&ident1));
+
+        // Session 2 enrolls and confirms TOTP.
+        let now = now_unix();
+        let enroll = auth
+            .totp()
+            .start_enroll(CLI_ADMIN_TOKEN_ID, "cli", now)
+            .unwrap();
+        let secret = base32_decode(&enroll.secret_b32).unwrap();
+        let confirm = totp_at_step(&secret, now / 30);
+        auth.totp()
+            .confirm_enroll(CLI_ADMIN_TOKEN_ID, &confirm, now)
+            .unwrap();
+
+        // Even before refresh_reauth runs, step_up_remaining ignores remember_step_up when enrolled.
+        assert!(!auth.is_step_up_fresh(&ident1));
+        assert_eq!(auth.step_up_remaining(&ident1), 0);
+
+        // And refresh_reauth clears remember_step_up & reauth_at on concurrent sessions while
+        // keeping the confirming session fresh.
+        auth.refresh_reauth(&ident2);
+        assert!(auth.is_step_up_fresh(&ident2));
+        assert!(!auth.is_step_up_fresh(&ident1));
+        let sessions = auth.sessions.lock().unwrap();
+        assert!(!sessions.get(&sid1).unwrap().remember_step_up);
+        assert!(sessions.get(&sid1).unwrap().reauth_at.is_none());
+        assert!(!sessions.get(&sid2).unwrap().remember_step_up);
+        assert!(sessions.get(&sid2).unwrap().reauth_at.is_some());
     }
 }

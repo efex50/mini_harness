@@ -23,8 +23,13 @@ use crate::config::{BackendPreset, HarnessConfig, PermissionMode};
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::primer::Primer;
 use crate::rpc::RpcClient;
+use crate::skills::{SkillIndex, SkillTier};
+use crate::tools::subagent_broker;
 use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
-use crate::tools::{HARNESS_MCP_SERVER_NAME, RemoteSubagentTarget, WorkspaceGuard};
+use crate::tools::{
+    DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, HARNESS_MCP_SERVER_NAME, MCP_EXTRA_TOOLS_ENV,
+    RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, WorkspaceGuard, parse_extra_tools,
+};
 use crate::usage::{self, UsageKind};
 
 pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools.\n\n";
@@ -105,6 +110,7 @@ pub struct AcpSession {
     models: Arc<RwLock<SessionModels>>,
     allow_agent_tools: bool,
     allowed_tools: Option<Vec<String>>,
+    extra_tools: Vec<&'static str>,
     first_turn: AtomicBool,
     /// Local ACP process hosting this session (`None` for remote sessions).
     process: Option<Arc<AcpProcess>>,
@@ -113,6 +119,8 @@ pub struct AcpSession {
     tasks: Vec<JoinHandle<()>>,
     /// Primer to put in front of the first prompt (C15).
     primer: std::sync::Mutex<Option<String>>,
+    /// Skill index block to put after the primer.
+    skill_block: std::sync::Mutex<Option<String>>,
     forked: bool,
     in_flight: AtomicBool,
     subagent_usage: AtomicBool,
@@ -258,7 +266,12 @@ impl AcpSession {
             let process = Arc::clone(lease.proc());
             let base = match primer {
                 Some(p) if config.resume_session.is_none() && process.can_fork() => {
-                    Self::ensure_fork_base(&process, config, &guard, extra_env, p).await
+                    // The base is shared by forks of any role: it carries no skills.
+                    crate::skills::with_skill_index(
+                        None,
+                        Self::ensure_fork_base(&process, config, &guard, extra_env, p),
+                    )
+                    .await
                 }
                 _ => None,
             };
@@ -391,6 +404,13 @@ impl AcpSession {
             })
             .unwrap_or(0);
         let canonical_tools = effective_allowed_tools(config);
+        let context = subagent_broker::current_escalation_context();
+        let mut extra_tools = session_extra_tools(config, extra_env, context.is_some());
+        let skills = offer_skill_read(
+            config,
+            &mut extra_tools,
+            crate::skills::current_skill_index(),
+        );
         let handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
@@ -404,9 +424,14 @@ impl AcpSession {
                 subagent_depth,
             )
             .with_allowed_tools(canonical_tools.clone())
+            .with_extra_tools(&extra_tools)
+            .with_escalation_context(context)
             .with_advisor_policy(advisor)
             .with_usage_stats(Arc::clone(&usage)),
         );
+        if let Some(index) = skills {
+            handler.set_skill_index(index);
+        }
 
         let mut tasks = Vec::new();
         let mut mcp_servers = Vec::new();
@@ -428,10 +453,18 @@ impl AcpSession {
             }
             let mut mcp_server =
                 types::mcp_server_stdio(HARNESS_MCP_SERVER_NAME, &exe_str, mcp_args);
-            if !extra_env.is_empty()
+            let mut mcp_env: Vec<(String, String)> = extra_env
+                .iter()
+                .filter(|(k, _)| k != MCP_EXTRA_TOOLS_ENV)
+                .cloned()
+                .collect();
+            if !extra_tools.is_empty() {
+                mcp_env.push((MCP_EXTRA_TOOLS_ENV.to_string(), extra_tools.join(",")));
+            }
+            if !mcp_env.is_empty()
                 && let Some(obj) = mcp_server.as_object_mut()
             {
-                let env_arr: Vec<Value> = extra_env
+                let env_arr: Vec<Value> = mcp_env
                     .iter()
                     .map(|(k, v)| json!({ "name": k, "value": v }))
                     .collect();
@@ -574,6 +607,7 @@ impl AcpSession {
             models,
             allow_agent_tools: config.allow_agent_tools,
             allowed_tools: canonical_tools,
+            extra_tools,
             // A fork inherits the base conversation, including the directive and primer.
             first_turn: AtomicBool::new(!forked),
             process: Some(Arc::clone(process)),
@@ -581,6 +615,7 @@ impl AcpSession {
             handler: Arc::clone(&handler),
             tasks,
             primer: std::sync::Mutex::new(None),
+            skill_block: std::sync::Mutex::new(None),
             forked,
             in_flight: AtomicBool::new(false),
             subagent_usage: AtomicBool::new(false),
@@ -722,6 +757,14 @@ impl AcpSession {
         let (reader, mut writer) = tokio::io::split(transport);
 
         let canonical_tools = effective_allowed_tools(config);
+        let context = subagent_broker::current_escalation_context();
+        let mut extra_tools = session_extra_tools(config, &[], context.is_some());
+        if !config.disable_mcp
+            && crate::skills::current_skill_index().is_some_and(|idx| !idx.is_empty())
+            && !extra_tools.contains(&crate::tools::SKILL_READ_TOOL)
+        {
+            extra_tools.push(crate::tools::SKILL_READ_TOOL);
+        }
         let client_cwd = guard.root().to_string_lossy().into_owned();
         let mut hello = json!({
             "type": "hello",
@@ -732,6 +775,10 @@ impl AcpSession {
         if let Some(obj) = hello.as_object_mut() {
             if let Some(ref tools) = canonical_tools {
                 obj.insert("tools".to_string(), json!(tools));
+            }
+            // `tools` only accepts built-in names; opt-in tools travel separately.
+            if !extra_tools.is_empty() {
+                obj.insert("extra_tools".to_string(), json!(extra_tools));
             }
             if let Some(ref ft) = target.fleet {
                 obj.insert("fleet_task".to_string(), json!(ft.task_id));
@@ -786,6 +833,8 @@ impl AcpSession {
                 subagent_depth,
             )
             .with_allowed_tools(canonical_tools.clone())
+            .with_extra_tools(&extra_tools)
+            .with_escalation_context(context)
             .with_remote_target(Some(target.clone()))
             .with_advisor_policy(target.advisor.clone())
             .with_usage_stats(Arc::clone(&usage)),
@@ -846,12 +895,14 @@ impl AcpSession {
             models,
             allow_agent_tools: config.allow_agent_tools,
             allowed_tools: canonical_tools,
+            extra_tools,
             first_turn: AtomicBool::new(true),
             process: None,
             slot: Slot::Private,
             handler: Arc::clone(&handler),
             tasks,
             primer: std::sync::Mutex::new(None),
+            skill_block: std::sync::Mutex::new(None),
             forked: false,
             in_flight: AtomicBool::new(false),
             subagent_usage: AtomicBool::new(false),
@@ -962,6 +1013,39 @@ impl AcpSession {
         *self.primer.lock().unwrap_or_else(|e| e.into_inner()) = Some(block);
     }
 
+    /// Serves `index` through `skill_read` and puts `block` after the primer on the first turn
+    /// (pass an empty block when the prompt already carries it). Ignored unless the session was
+    /// opened inside [`crate::skills::with_skill_index`], which is what advertises the tool.
+    pub fn set_skill_index(&self, index: Arc<SkillIndex>, block: String) {
+        if !self.has_skill_read() {
+            return;
+        }
+        let (index, block) = if self.extra_tools.contains(&DESIGN_EDIT_TOOL) {
+            let filtered = Arc::new(index.without_tier(SkillTier::Repo));
+            let block = if block.is_empty() {
+                block
+            } else {
+                crate::skills::render_index(&filtered, "")
+            };
+            (filtered, block)
+        } else {
+            (index, block)
+        };
+        self.handler.set_skill_index(index);
+        *self.skill_block.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(block).filter(|b| !b.is_empty());
+    }
+
+    /// True when this session was offered `skill_read`.
+    pub fn has_skill_read(&self) -> bool {
+        self.extra_tools.contains(&SKILL_READ_TOOL)
+    }
+
+    /// Provenance: ids of the skills loaded by this session.
+    pub fn skills_read(&self) -> Vec<String> {
+        self.handler.skills_read()
+    }
+
     /// True when the session was created with `session/fork` from a primer-warmed base.
     pub fn forked(&self) -> bool {
         self.forked
@@ -970,6 +1054,21 @@ impl AcpSession {
     /// Attributes subagent calls made by this session to broker task `id` (C13).
     pub fn set_broker_task(&self, id: u64) {
         self.handler.set_broker_task(id);
+    }
+
+    /// Workspace guard this session's tools run under.
+    pub fn guard(&self) -> &WorkspaceGuard {
+        self.handler.guard()
+    }
+
+    /// Routes this session's escalations as a subagent task.
+    pub fn set_escalation(&self, binding: subagent_broker::EscalationBinding) {
+        self.handler.set_escalation(binding);
+    }
+
+    /// Slot receiving this session's `design_review` / `design_edit` call.
+    pub fn set_design_capture(&self, capture: Option<Arc<crate::tools::design::DesignCapture>>) {
+        self.handler.set_design_capture(capture);
     }
 
     /// Accounts this session's usage as subagent usage.
@@ -1184,6 +1283,11 @@ impl AcpSession {
     }
 
     pub async fn prompt(&self, text: &str) -> Result<String> {
+        self.prompt_with_blocks(text, Vec::new()).await
+    }
+
+    /// Like [`Self::prompt`] with extra ACP content blocks (images, audio, resources).
+    pub async fn prompt_with_blocks(&self, text: &str, blocks: Vec<Value>) -> Result<String> {
         *self.turn_assistant_buf.lock().await = String::new();
         let current_model = self.models.read().await.current_model.clone();
         if self.persist_history {
@@ -1200,10 +1304,23 @@ impl AcpSession {
         }
         if self.first_turn.swap(false, Ordering::SeqCst) {
             if !self.allow_agent_tools {
-                prompt_text.push_str(&strict_tools_directive(self.allowed_tools.as_deref()));
+                let enabled = self.allowed_tools.as_ref().map(|tools| {
+                    let mut all = tools.clone();
+                    all.extend(self.extra_tools.iter().map(ToString::to_string));
+                    all
+                });
+                prompt_text.push_str(&strict_tools_directive(enabled.as_deref()));
             }
             if let Some(primer) = self.primer.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 prompt_text.push_str(&primer);
+            }
+            if let Some(block) = self
+                .skill_block
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                prompt_text.push_str(&block);
             }
             if let Some(ref client_ws) = self.remote_workspace
                 && self.resumed_mode != Some("native session/load")
@@ -1220,7 +1337,7 @@ impl AcpSession {
             prompt_text.push_str(&replay);
         }
         prompt_text.push_str(text);
-        self.send_prompt(&prompt_text).await
+        self.send_prompt(&prompt_text, blocks).await
     }
 
     /// Sends an agent slash command (e.g. `/compact`) byte-for-byte: nothing may precede it.
@@ -1230,19 +1347,17 @@ impl AcpSession {
             anyhow::bail!("the agent holds no conversation for this session yet");
         }
         *self.turn_assistant_buf.lock().await = String::new();
-        self.send_prompt(command).await
+        self.send_prompt(command, Vec::new()).await
     }
 
     /// One `session/prompt` turn with history and usage accounting.
-    async fn send_prompt(&self, prompt_text: &str) -> Result<String> {
+    async fn send_prompt(&self, prompt_text: &str, blocks: Vec<Value>) -> Result<String> {
         self.in_flight.store(true, Ordering::SeqCst);
-        let rpc_res = self
-            .rpc
-            .request(
-                "session/prompt",
-                types::prompt_params(&self.session_id, prompt_text),
-            )
-            .await;
+        let mut params = types::prompt_params(&self.session_id, prompt_text);
+        if let Some(prompt) = params.get_mut("prompt").and_then(Value::as_array_mut) {
+            prompt.extend(blocks);
+        }
+        let rpc_res = self.rpc.request("session/prompt", params).await;
         self.in_flight.store(false, Ordering::SeqCst);
 
         let assistant_text = self.turn_assistant_buf.lock().await.clone();
@@ -1395,6 +1510,64 @@ fn effective_allowed_tools(config: &HarnessConfig) -> Option<Vec<String>> {
     } else {
         config.canonical_allowed_tools()
     }
+}
+
+/// Opt-in tools of a new session: those requested through [`MCP_EXTRA_TOOLS_ENV`] in
+/// `extra_env`, plus `scope_request` when a root decider exists. `scope_request` is withheld
+/// from plan-mode and read-only sessions, the design tools from non-design toolsets.
+fn session_extra_tools(
+    config: &HarnessConfig,
+    extra_env: &[(String, String)],
+    has_context: bool,
+) -> Vec<&'static str> {
+    if config.disable_mcp {
+        return Vec::new();
+    }
+    let mut tools = extra_env
+        .iter()
+        .find(|(k, _)| k == MCP_EXTRA_TOOLS_ENV)
+        .map(|(_, v)| parse_extra_tools(v))
+        .unwrap_or_default();
+    if has_context && !tools.contains(&SCOPE_REQUEST_TOOL) {
+        tools.insert(0, SCOPE_REQUEST_TOOL);
+    }
+    let can_act = config.canonical_allowed_tools().is_none_or(|list| {
+        list.iter()
+            .any(|t| matches!(t.as_str(), "edit" | "shell" | "subagent"))
+    });
+    let is_design = tools
+        .iter()
+        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
+    tools.retain(|t| {
+        *t != SCOPE_REQUEST_TOOL
+            || (can_act && !is_design && config.permission != PermissionMode::Plan)
+    });
+    tools
+}
+
+/// Adds `skill_read` when there is something to read, and returns what it may serve. The tool
+/// is withheld from design-review sessions, and design-edit sessions never see repo skills.
+/// Remote sessions are not offered it: the server's MCP proxy does not forward it.
+fn offer_skill_read(
+    config: &HarnessConfig,
+    tools: &mut Vec<&'static str>,
+    index: Option<Arc<SkillIndex>>,
+) -> Option<Arc<SkillIndex>> {
+    // Requesting the tool by name without an index must not enable it.
+    tools.retain(|t| *t != SKILL_READ_TOOL);
+    let no_mcp = matches!(effective_allowed_tools(config).as_deref(), Some([]));
+    if no_mcp || tools.contains(&DESIGN_REVIEW_TOOL) {
+        return None;
+    }
+    let mut index = index?;
+    if tools.contains(&DESIGN_EDIT_TOOL) {
+        index = Arc::new(index.without_tier(SkillTier::Repo));
+    }
+    if index.is_empty() {
+        return None;
+    }
+    tools.push(SKILL_READ_TOOL);
+    Some(index)
 }
 
 /// Everything fixed when an ACP process is spawned or that must not differ between its sessions.
@@ -1825,10 +1998,16 @@ mod plan_tests {
 
     #[test]
     fn strict_tools_directive_adapts_to_allowed_tools() {
-        assert_eq!(strict_tools_directive(None).as_ref(), STRICT_TOOLS_DIRECTIVE);
+        assert_eq!(
+            strict_tools_directive(None).as_ref(),
+            STRICT_TOOLS_DIRECTIVE
+        );
 
         let empty = strict_tools_directive(Some(&[]));
-        assert!(empty.contains("No `mini-harness` MCP tools are enabled"), "{empty}");
+        assert!(
+            empty.contains("No `mini-harness` MCP tools are enabled"),
+            "{empty}"
+        );
         assert!(
             empty.contains("Do not attempt any tool calls; answer directly from the provided prompt and context."),
             "{empty}"
@@ -1875,10 +2054,15 @@ mod plan_tests {
         assert_ne!(k_none, k_cli);
         assert_ne!(k_ro, k_cli);
 
-        let ro_unordered = base
-            .clone()
-            .with_allowed_tools(Some(vec!["search".into(), "read".into(), "ls".into()]));
-        assert_eq!(k_ro, pool_key_for(&ro_unordered, dir.path(), "agy", &[], &[]));
+        let ro_unordered = base.clone().with_allowed_tools(Some(vec![
+            "search".into(),
+            "read".into(),
+            "ls".into(),
+        ]));
+        assert_eq!(
+            k_ro,
+            pool_key_for(&ro_unordered, dir.path(), "agy", &[], &[])
+        );
     }
 }
 

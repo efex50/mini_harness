@@ -1,4 +1,4 @@
-use crate::config::BackendPreset;
+use crate::config::{BackendPreset, parse_backend_name};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
@@ -42,7 +42,7 @@ pub struct HarnessSettings {
     pub advisor_model: Option<String>,
     #[serde(default)]
     pub advisor_reasoning: Option<String>,
-    /// Default backend (`agy` | `claude`) for role-based subagents when none is given.
+    /// Default backend (`agy` | `claude` | `opencode`) for role-based subagents when none is given.
     #[serde(default)]
     pub subagent_default_backend: Option<String>,
     /// Role -> backend -> model/reasoning overrides (merged over built-in defaults).
@@ -96,6 +96,111 @@ pub struct HarnessSettings {
     /// Wrap simple shell commands with `rtk` to condense their output (default off).
     #[serde(default)]
     pub rtk_condense: bool,
+    /// Operator-defined ACP backends, addressed as `custom:<name>/<model>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_backends: BTreeMap<String, CustomBackendSpec>,
+    /// Whether `<cwd>/.mini_harness/skills/` is loaded.
+    #[serde(default)]
+    pub skills_repo: RepoSkillsMode,
+    /// Canonical cwd -> repo skill index digest the user approved (used by `skills_repo: ask`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_skill_dirs: BTreeMap<String, String>,
+}
+
+/// Trust gate of repo-supplied skills.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoSkillsMode {
+    /// Only when the current index digest is in `trusted_skill_dirs`.
+    #[default]
+    Ask,
+    On,
+    Off,
+}
+
+/// Launch command of one named custom backend. Operator configuration only: never build one
+/// from model output.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomBackendSpec {
+    pub cmd: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl CustomBackendSpec {
+    /// `cmd` and `args` quoted into the single command line `HarnessConfig::custom_cmd` takes.
+    pub fn command_line(&self) -> String {
+        std::iter::once(&self.cmd)
+            .chain(&self.args)
+            .map(|word| format!("'{}'", word.replace('\'', r"'\''")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// A parsed `<backend>[/<model>]` or `custom:<name>[/<model>]` target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSpec {
+    pub backend: BackendPreset,
+    pub model: Option<String>,
+    /// Name of the custom backend, when `backend` is `Custom`.
+    pub custom_name: Option<String>,
+    /// Command line of that backend.
+    pub custom_cmd: Option<String>,
+}
+
+impl TargetSpec {
+    pub fn label(&self) -> String {
+        let backend = match &self.custom_name {
+            Some(name) => format!("custom:{name}"),
+            None => self.backend.to_string(),
+        };
+        format!("{backend}/{}", self.model.as_deref().unwrap_or("default"))
+    }
+}
+
+/// Parses a target. The model is everything after the first `/`, so `opencode/openai/gpt-5`
+/// keeps `openai/gpt-5`.
+pub fn parse_target_spec(
+    spec: &str,
+    custom_backends: &BTreeMap<String, CustomBackendSpec>,
+) -> Result<TargetSpec> {
+    let spec = spec.trim();
+    let (head, model) = match spec.split_once('/') {
+        Some((head, model)) => {
+            let model = model.trim();
+            if model.is_empty() {
+                anyhow::bail!("invalid target `{spec}`: empty model");
+            }
+            (head.trim(), Some(model.to_string()))
+        }
+        None => (spec, None),
+    };
+    if let Some(name) = head.strip_prefix("custom:") {
+        let name = name.trim();
+        let Some(backend) = custom_backends.get(name) else {
+            anyhow::bail!("unknown custom backend `{name}`; define it under `custom_backends`");
+        };
+        if backend.cmd.trim().is_empty() {
+            anyhow::bail!("custom backend `{name}` has an empty `cmd`");
+        }
+        return Ok(TargetSpec {
+            backend: BackendPreset::Custom,
+            model,
+            custom_name: Some(name.to_string()),
+            custom_cmd: Some(backend.command_line()),
+        });
+    }
+    let backend = parse_backend_name(head)?;
+    if backend == BackendPreset::Custom {
+        anyhow::bail!("name the custom backend: `custom:<name>/<model>`");
+    }
+    Ok(TargetSpec {
+        backend,
+        model,
+        custom_name: None,
+        custom_cmd: None,
+    })
 }
 
 /// Model + reasoning level a role resolves to on one backend.
@@ -109,7 +214,7 @@ pub struct RoleModel {
 /// Subagent roles understood by the `subagent` tool.
 pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "custom"];
 /// Backends that role tables are keyed by.
-pub const ROLE_BACKENDS: &[&str] = &["agy", "claude"];
+pub const ROLE_BACKENDS: &[&str] = &["agy", "claude", "opencode"];
 pub const DEFAULT_SUBAGENT_SESSION_TTL_SECS: u64 = 300;
 pub const DEFAULT_SUBAGENT_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const DEFAULT_SUBAGENT_MAX_POOL_SIZE: usize = 8;
@@ -135,15 +240,18 @@ pub const DEFAULT_REPLAY_SUBAGENT_CHARS: usize = 12_000;
 /// Rough chars-per-token factor used when `replay_budget_tokens` is set (D2).
 pub const REPLAY_CHARS_PER_TOKEN: usize = 4;
 
-/// Built-in role defaults. `backend` must be `agy` or `claude`.
+/// Built-in role defaults. `backend` must be `agy`, `claude`, or `opencode`.
 pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
     let (model, reasoning) = match (role, backend) {
         ("coder", "agy") => ("gemini-4-hydrogen", "high"),
         ("coder", "claude") => ("sonnet", "high"),
+        ("coder", "opencode") => ("opencode/big-pickle", "high"),
         ("designer", "agy") => ("gemini-4-neon", "high"),
         ("designer", "claude") => ("opus", "high"),
-        ("fast", "agy") => ("gemini-3.8-flash", "medium"),
+        ("designer", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "high"),
+        ("fast", "agy") => ("gemini-4-hydrogen", "low"),
         ("fast", "claude") => ("haiku", "medium"),
+        ("fast", "opencode") => ("opencode/deepseek-v4.1-flash-free", "medium"),
         _ => return None,
     };
     Some(RoleModel {
@@ -153,7 +261,7 @@ pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
 }
 
 impl HarnessSettings {
-    /// Resolves `role` on `backend` (`agy`|`claude`): settings override, then built-in default.
+    /// Resolves `role` on `backend` (`agy`|`claude`|`opencode`): settings override, then built-in default.
     pub fn role_model(&self, role: &str, backend: &str) -> Option<RoleModel> {
         self.subagent_roles
             .get(role)
@@ -190,7 +298,7 @@ impl HarnessSettings {
             .get(key)
             .copied()
             .unwrap_or(match key {
-                "claude" | "opencode" => 4,
+                "claude" | "opencode" | "agy" => 5,
                 _ => 1,
             })
             .max(1)
@@ -277,7 +385,7 @@ fn parse_toggle(raw: &str) -> Result<bool> {
 /// Applies `/role <role> <backend> <model> [reasoning]` (also `reset`/`default` as model).
 pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<String> {
     const USAGE: &str =
-        "Usage: /role <coder|designer|fast> <agy|claude> <model|default> [reasoning]";
+        "Usage: /role <coder|designer|fast> <agy|claude|opencode> <model|default> [reasoning]";
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.len() < 3 || parts.len() > 4 {
         anyhow::bail!(USAGE);
@@ -289,7 +397,8 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
     let backend = match parts[1].to_ascii_lowercase().as_str() {
         "agy" | "gemini" | "gemini-acp" => "agy",
         "claude" | "claude-adapter" | "claude-agent-acp" => "claude",
-        other => anyhow::bail!("unknown backend `{other}` (expected agy|claude). {USAGE}"),
+        "opencode" | "opencode-acp" => "opencode",
+        other => anyhow::bail!("unknown backend `{other}` (expected agy|claude|opencode). {USAGE}"),
     };
     let model = parts[2];
     if matches!(
@@ -330,7 +439,7 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
 /// Applies `/settings subagent <key> <value>`; keys: default-backend, session-ttl,
 /// stagger, root-cwd, max-timeout.
 pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str = "Usage: subagent <default-backend agy|claude|default | session-ttl <secs> | idle-ttl <secs> | max-pool <n> | max-sessions <n> | cap-claude|cap-opencode|cap-agy|cap-custom <n> | primer on|off | stagger on|off | root-cwd on|off | max-timeout <ms>>";
+    const USAGE: &str = "Usage: subagent <default-backend agy|claude|opencode|default | session-ttl <secs> | idle-ttl <secs> | max-pool <n> | max-sessions <n> | cap-claude|cap-opencode|cap-agy|cap-custom <n> | primer on|off | stagger on|off | root-cwd on|off | max-timeout <ms>>";
     let mut it = args.split_whitespace();
     let (Some(key), Some(val)) = (it.next(), it.next()) else {
         anyhow::bail!(USAGE);
@@ -347,7 +456,10 @@ pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Res
                 let b = match val.to_ascii_lowercase().as_str() {
                     "agy" | "gemini" | "gemini-acp" => "agy",
                     "claude" | "claude-adapter" | "claude-agent-acp" => "claude",
-                    other => anyhow::bail!("unknown backend `{other}` (expected agy|claude)"),
+                    "opencode" | "opencode-acp" => "opencode",
+                    other => {
+                        anyhow::bail!("unknown backend `{other}` (expected agy|claude|opencode)")
+                    }
                 };
                 settings.subagent_default_backend = Some(b.to_string());
             }
@@ -1244,19 +1356,104 @@ mod tests {
         assert!(apply_role_command(&mut s, "wizard agy x").is_err());
         assert!(apply_role_command(&mut s, "coder vim x").is_err());
         let msg = apply_role_command(&mut s, "fast gemini gemini-x").unwrap();
-        assert_eq!(msg, "fast/agy = gemini-x reasoning=medium");
+        assert_eq!(msg, "fast/agy = gemini-x reasoning=low");
         let lines = format_roles_setting(&s);
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 9);
         assert!(
             lines
                 .iter()
-                .any(|l| l == "fast/agy = gemini-x reasoning=medium *")
+                .any(|l| l == "fast/agy = gemini-x reasoning=low *")
         );
         assert!(
             lines
                 .iter()
                 .any(|l| l == "coder/claude = sonnet reasoning=high")
         );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "coder/opencode = opencode/big-pickle reasoning=high")
+        );
+    }
+
+    #[test]
+    fn custom_backends_and_target_specs() {
+        let mut s = HarnessSettings::default();
+        assert!(
+            !serde_json::to_string(&s)
+                .unwrap()
+                .contains("custom_backends")
+        );
+        s = serde_json::from_str(
+            r#"{"custom_backends":{"astra":{"cmd":"/opt/a b/acp","args":["--acp","it's"]}}}"#,
+        )
+        .unwrap();
+        let t = parse_target_spec("custom:astra/gpt-astra", &s.custom_backends).unwrap();
+        assert_eq!(t.backend, BackendPreset::Custom);
+        assert_eq!(t.label(), "custom:astra/gpt-astra");
+        let (program, args) =
+            crate::config::split_command_line(t.custom_cmd.as_deref().unwrap()).unwrap();
+        assert_eq!(program, "/opt/a b/acp");
+        assert_eq!(args, ["--acp", "it's"]);
+
+        let t = parse_target_spec("opencode/openai/gpt-5", &s.custom_backends).unwrap();
+        assert_eq!(t.model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(
+            parse_target_spec("claude", &s.custom_backends)
+                .unwrap()
+                .model,
+            None
+        );
+        for bad in ["custom:nope/m", "custom/m", "claude/", "wat/m", ""] {
+            assert!(parse_target_spec(bad, &s.custom_backends).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn opencode_role_command_and_default_backend() {
+        let mut s = HarnessSettings::default();
+        // Override with explicit reasoning
+        let msg = apply_role_command(&mut s, "coder opencode opencode/custom-coder low").unwrap();
+        assert_eq!(msg, "coder/opencode = opencode/custom-coder reasoning=low");
+        assert_eq!(
+            s.role_model("coder", "opencode"),
+            Some(RoleModel {
+                model: "opencode/custom-coder".to_string(),
+                reasoning: Some("low".to_string()),
+            })
+        );
+        // Alias opencode-acp without explicit reasoning inherits default reasoning
+        let msg = apply_role_command(&mut s, "fast opencode-acp opencode/custom-fast").unwrap();
+        assert_eq!(msg, "fast/opencode = opencode/custom-fast reasoning=medium");
+        let lines = format_roles_setting(&s);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "coder/opencode = opencode/custom-coder reasoning=low *")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "fast/opencode = opencode/custom-fast reasoning=medium *")
+        );
+        // Reset back to built-in default
+        let msg = apply_role_command(&mut s, "coder opencode default").unwrap();
+        assert_eq!(msg, "coder/opencode reset to built-in default");
+        assert_eq!(
+            s.role_model("coder", "opencode"),
+            Some(RoleModel {
+                model: "opencode/big-pickle".to_string(),
+                reasoning: Some("high".to_string()),
+            })
+        );
+
+        // subagent default-backend opencode / opencode-acp
+        apply_subagent_setting(&mut s, "default-backend opencode").unwrap();
+        assert_eq!(s.subagent_default_backend.as_deref(), Some("opencode"));
+        apply_subagent_setting(&mut s, "default-backend opencode-acp").unwrap();
+        assert_eq!(s.subagent_default_backend.as_deref(), Some("opencode"));
+        apply_subagent_setting(&mut s, "default-backend default").unwrap();
+        assert_eq!(s.subagent_default_backend, None);
     }
 
     #[test]

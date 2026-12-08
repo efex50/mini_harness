@@ -5,6 +5,7 @@ const TOKEN_PREFIXES: &[&str] = &[
     "sk_live_",
     "mht_",
     "mhi_",
+    "mh_",
     "sk-",
     "ghp_",
     "gho_",
@@ -24,8 +25,8 @@ const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
     "private_key",
 ];
 
-/// Redacts common secret patterns (tokens, passwords, bearer headers, PEM private keys)
-/// from session previews and history text before returning them to callers.
+/// Redacts common secret patterns (tokens, passwords, bearer headers, PEM private keys,
+/// Telegram bot tokens) from session previews and history text before returning them to callers.
 pub fn redact_secrets(text: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -33,7 +34,41 @@ pub fn redact_secrets(text: &str) -> String {
     let step1 = redact_pem_private_keys(text);
     let step2 = redact_bearer_tokens(&step1);
     let step3 = redact_key_values(&step2);
-    redact_prefixed_tokens(&step3)
+    let step4 = redact_prefixed_tokens(&step3);
+    redact_telegram_tokens(&step4)
+}
+
+/// Scrubs any non-empty exact secret slices from `extra_secrets` (replacing them with
+/// `"[REDACTED]"`) and applies [`redact_secrets`].
+pub fn redact_secrets_with_extra(input: &str, extra_secrets: &[&str]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut secrets: Vec<&str> = extra_secrets
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if secrets.is_empty() {
+        return redact_secrets(input);
+    }
+    secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+    secrets.dedup();
+
+    let mut scrubbed = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        if let Some(matched) = secrets.iter().find(|s| rest.starts_with(**s)) {
+            scrubbed.push_str("[REDACTED]");
+            i += matched.len();
+            continue;
+        }
+        let ch = rest.chars().next().expect("valid utf8 boundary");
+        scrubbed.push(ch);
+        i += ch.len_utf8();
+    }
+    redact_secrets(&scrubbed)
 }
 
 fn redact_pem_private_keys(input: &str) -> String {
@@ -102,6 +137,11 @@ fn redact_bearer_tokens(input: &str) -> String {
                     out.push(bytes[ws_end] as char);
                     ws_end += 1;
                 }
+                if input[ws_end..].starts_with("[REDACTED]") {
+                    out.push_str("[REDACTED]");
+                    i = ws_end + "[REDACTED]".len();
+                    continue;
+                }
                 let val_end = scan_unquoted_value_end(input, ws_end);
                 if val_end > ws_end {
                     out.push_str("[REDACTED]");
@@ -143,6 +183,11 @@ fn redact_key_values(input: &str) -> String {
                     out.push(quote as char);
                 }
                 i = val_end;
+                continue;
+            }
+            if input[val_start..].starts_with("[REDACTED]") {
+                out.push_str("[REDACTED]");
+                i = val_start + "[REDACTED]".len();
                 continue;
             }
             let val_end = scan_unquoted_value_end(input, val_start);
@@ -320,6 +365,84 @@ fn scan_prefixed_word_end(input: &str, start: usize) -> usize {
     i
 }
 
+fn is_tg_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn match_tg_token(
+    bytes: &[u8],
+    start: usize,
+    min_digits: usize,
+    max_digits: usize,
+    min_secret: usize,
+    max_secret: usize,
+) -> Option<usize> {
+    let mut d_end = start;
+    while d_end < bytes.len() && bytes[d_end].is_ascii_digit() {
+        d_end += 1;
+    }
+    let d_len = d_end - start;
+    if !(min_digits..=max_digits).contains(&d_len) {
+        return None;
+    }
+    if d_end >= bytes.len() || bytes[d_end] != b':' {
+        return None;
+    }
+    let mut s_end = d_end + 1;
+    while s_end < bytes.len() && is_tg_token_char(bytes[s_end]) {
+        s_end += 1;
+    }
+    let s_len = s_end - (d_end + 1);
+    if !(min_secret..=max_secret).contains(&s_len) {
+        return None;
+    }
+    Some(s_end)
+}
+
+fn redact_telegram_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Case 1: `/bot<digits>:<token>` (Telegram Bot API URL path).
+        if input[i..].starts_with("/bot")
+            && let Some(tok_end) = match_tg_token(bytes, i + 4, 5, 15, 10, 64)
+        {
+            out.push_str("/bot[REDACTED]");
+            i = tok_end;
+            continue;
+        }
+
+        // Case 2: Word-boundary `bot<8..11 digits>:<30..45 [A-Za-z0-9_-]>`.
+        let boundary = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+        if boundary
+            && input[i..].starts_with("bot")
+            && let Some(tok_end) = match_tg_token(bytes, i + 3, 8, 11, 30, 45)
+        {
+            out.push_str("bot[REDACTED]");
+            i = tok_end;
+            continue;
+        }
+
+        // Case 3: Standalone `<8..11 digits>:<30..45 [A-Za-z0-9_-]>`.
+        if boundary
+            && bytes[i].is_ascii_digit()
+            && let Some(tok_end) = match_tg_token(bytes, i, 8, 11, 30, 45)
+        {
+            out.push_str("[REDACTED]");
+            i = tok_end;
+            continue;
+        }
+
+        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +452,7 @@ mod tests {
         let cases = [
             "token mht_0123456789abcdef done",
             "use \"mhi_0123456789abcdef\" now",
+            "admin mh_0123456789abcdef ok",
             "key='sk-0123456789abcdef'",
             "live sk_live_0123456789abcdef",
             "gh ghp_0123456789abcdef",
@@ -356,11 +480,63 @@ mod tests {
         // Shorter than 16 chars stays unchanged.
         assert_eq!(redact_secrets("sk-short123"), "sk-short123");
         assert_eq!(redact_secrets("mht_short"), "mht_short");
+        assert_eq!(redact_secrets("mh_short"), "mh_short");
         // Not at word boundary stays unchanged.
         assert_eq!(
             redact_secrets("prefix-sk-0123456789abcdef"),
             "prefix-sk-0123456789abcdef"
         );
+        assert_eq!(
+            redact_secrets("prefix-mh_0123456789abcdef"),
+            "prefix-mh_0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn redacts_telegram_bot_tokens() {
+        let bare = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
+        assert_eq!(redact_secrets(bare), "[REDACTED]");
+        assert_eq!(
+            redact_secrets(&format!("send failed for {bare} at step 2")),
+            "send failed for [REDACTED] at step 2"
+        );
+        assert_eq!(
+            redact_secrets(&format!(
+                "https://api.telegram.org/bot{bare}/getUpdates?timeout=30"
+            )),
+            "https://api.telegram.org/bot[REDACTED]/getUpdates?timeout=30"
+        );
+        assert_eq!(
+            redact_secrets(&format!("path /bot123456:SECRET_TOKEN_XYZ/getMe")),
+            "path /bot[REDACTED]/getMe"
+        );
+        // 8 digits + 30 chars (lower bound) and 11 digits + 45 chars (upper bound).
+        let low = "12345678:abcdefghijklmnopqrstuvwxyz0123";
+        let high = "12345678901:abcdefghijklmnopqrstuvwxyz0123456789_-ABCDEFG";
+        assert_eq!(redact_secrets(low), "[REDACTED]");
+        assert_eq!(redact_secrets(high), "[REDACTED]");
+
+        // Out-of-range standalone values remain unchanged.
+        let too_few_digits = "1234567:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
+        let too_short_secret = "123456789:short_secret";
+        let too_many_digits = "123456789012:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
+        assert_eq!(redact_secrets(too_few_digits), too_few_digits);
+        assert_eq!(redact_secrets(too_short_secret), too_short_secret);
+        assert_eq!(redact_secrets(too_many_digits), too_many_digits);
+    }
+
+    #[test]
+    fn redact_secrets_with_extra_scrubs_exact_and_pattern_secrets() {
+        let input = "err: custom_tok_xyz and custom_tok_xyz_longer plus mh_0123456789abcdef and password=custom_tok_xyz";
+        let out = redact_secrets_with_extra(input, &["", "custom_tok_xyz", "custom_tok_xyz_longer"]);
+        assert_eq!(
+            out,
+            "err: [REDACTED] and [REDACTED] plus [REDACTED] and password=[REDACTED]"
+        );
+        assert_eq!(redact_secrets_with_extra("", &["secret"]), "");
+        assert_eq!(redact_secrets_with_extra("plain text", &["", "nope"]), "plain text");
+        // Idempotent when called repeatedly.
+        assert_eq!(redact_secrets(&out), out);
     }
 
     #[test]

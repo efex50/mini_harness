@@ -35,14 +35,24 @@ const entries = computed<Entry[]>(() => {
     ['Dashboard', '/'],
     ['Connections', '/connections'],
     ['Workers', '/workers'],
+    ['Inventory', '/inventory'],
+    ['Usage', '/usage'],
     ['Tasks', '/tasks'],
     ['Bulk exec', '/bulk'],
     ['Runbooks', '/runbooks'],
     ['Tokens', '/tokens'],
     ['Audit', '/audit'],
+    ['Security (2FA)', '/security'],
     ['Server agent', '/agent'],
   ];
-  if (session.isAdmin) pages.push(['Recordings', '/recordings']);
+  if (session.canOperate) {
+    pages.push(['Main Agent', '/main']);
+    pages.push(['Projects', '/projects']);
+  }
+  if (session.isAdmin) {
+    pages.push(['Recordings', '/recordings']);
+    pages.push(['Telegram', '/telegram']);
+  }
   const out: Entry[] = pages.map(([name, path]) => ({
     kind: 'action',
     label: `Go to ${name}`,

@@ -1,0 +1,671 @@
+use super::*;
+
+impl FleetState {
+    /// Handles a worker `fleet/permission_request` RPC, queuing a pending approval and awaiting
+    /// an operator/controller decision or timeout.
+    pub async fn handle_permission_request(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        params: Value,
+    ) -> Value {
+        let scope_params = (params.get("kind").and_then(Value::as_str) == Some("scope"))
+            .then(|| serde_json::from_value::<ScopeParams>(params.clone()).ok());
+        let Ok(req) = serde_json::from_value::<PermissionRequestParams>(params) else {
+            return json!({
+                "decision": "deny",
+                "approval_id": Value::Null,
+                "reason": "invalid params",
+            });
+        };
+        let title = truncate_chars_plain(&req.title, APPROVAL_TITLE_MAX_CHARS);
+        let summary = truncate_chars_plain(&req.summary, APPROVAL_SUMMARY_MAX_CHARS);
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(APPROVAL_DEFAULT_TIMEOUT_SECS)
+            .clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
+        let worker_actor = AuditActor::new("worker")
+            .token(worker.token_id.clone(), worker.token_name.clone())
+            .peer_str(worker.info.peer.clone());
+
+        // Prompt tasks look up their existing TaskEntry; exec approvals use the task id
+        // "exec:<exec_id>" and resolve against the live exec registry. Exec approvals have no
+        // task event stream, so they are surfaced only through GET /api/approvals.
+        let (owner, event_stream) = {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            match tasks.get(&req.task_id) {
+                Some(entry) => {
+                    if entry.worker_id != worker.info.id || entry.worker_conn_id != worker.conn_id {
+                        return json!({
+                            "decision": "deny",
+                            "approval_id": Value::Null,
+                            "reason": "unknown task",
+                        });
+                    }
+                    (
+                        entry.owner,
+                        Some((entry.events.clone(), Arc::clone(&entry.dropped))),
+                    )
+                }
+                None => {
+                    drop(tasks);
+                    let Some(exec_id) = req.task_id.strip_prefix("exec:").filter(|s| !s.is_empty())
+                    else {
+                        return json!({
+                            "decision": "deny",
+                            "approval_id": Value::Null,
+                            "reason": "unknown task",
+                        });
+                    };
+                    let execs = self.execs.lock().expect("execs lock poisoned");
+                    if let Some(exec) = execs.get(exec_id)
+                        && (exec.worker_id != worker.info.id
+                            || exec.worker_conn_id != worker.conn_id)
+                    {
+                        return json!({
+                            "decision": "deny",
+                            "approval_id": Value::Null,
+                            "reason": "unknown exec",
+                        });
+                    }
+                    // Streamed execs are registered in execs; controller exec fan-out uses
+                    // harness/tool_call and has no entry. In both cases the worker's
+                    // authenticated connection is the only authority needed to queue it.
+                    (TaskOwner::Admin(0), None)
+                }
+            }
+        };
+
+        let (title, summary, card) = match scope_params {
+            None => (title, summary, None),
+            Some(None) => {
+                return json!({
+                    "decision": "deny",
+                    "approval_id": Value::Null,
+                    "reason": "invalid scope request",
+                });
+            }
+            Some(Some(params)) => match self.triage_scope(worker, &req.task_id, params).await {
+                Err(reply) => return reply,
+                Ok(card) => {
+                    let access = if card.access == ScopeAccess::Write {
+                        "write"
+                    } else {
+                        "read"
+                    };
+                    (
+                        truncate_chars_plain(
+                            &format!("Scope {} {access}: {}", card.level, card.path_canon),
+                            APPROVAL_TITLE_MAX_CHARS,
+                        ),
+                        truncate_chars_plain(
+                            &format!(
+                                "path: {}\nlevel: {} access: {access} ttl: {}s\nuntrusted reason: {:?}\nbinding: {}",
+                                card.path_canon,
+                                card.level,
+                                card.ttl_secs,
+                                card.reason,
+                                card.binding_hash
+                            ),
+                            APPROVAL_SUMMARY_MAX_CHARS,
+                        ),
+                        Some(card),
+                    )
+                }
+            },
+        };
+
+        let (approval_id, created_ms, expires_ms, rx) = {
+            let mut approvals = self.approvals.lock().expect("approvals lock poisoned");
+            let per_task = approvals
+                .values()
+                .filter(|a| a.task_id == req.task_id)
+                .count();
+            if approvals.len() >= APPROVAL_MAX_PENDING || per_task >= APPROVAL_MAX_PENDING_PER_TASK
+            {
+                drop(approvals);
+                self.audit.denied(
+                    "fleet.approval.request",
+                    worker_actor,
+                    Some(worker.info.id.clone()),
+                    json!({
+                        "task_id": req.task_id,
+                        "title": title,
+                        "kind": req.kind,
+                        "timeout_secs": timeout_secs,
+                    }),
+                    "approval queue full",
+                );
+                return json!({
+                    "decision": "deny",
+                    "approval_id": Value::Null,
+                    "reason": "approval queue full",
+                });
+            }
+
+            let approval_id = format!("ap-{}", random_hex(16));
+            let created_ms = now_ms();
+            let expires_ms = created_ms.saturating_add(timeout_secs.saturating_mul(1000));
+            let (tx, rx) = oneshot::channel();
+            approvals.insert(
+                approval_id.clone(),
+                ApprovalEntry {
+                    approval_id: approval_id.clone(),
+                    task_id: req.task_id.clone(),
+                    worker_id: worker.info.id.clone(),
+                    worker_conn_id: worker.conn_id,
+                    owner,
+                    title: title.clone(),
+                    kind: req.kind.clone(),
+                    summary: summary.clone(),
+                    created_ms,
+                    expires_ms,
+                    reply: tx,
+                    scope: card.clone(),
+                    recommendation: None,
+                },
+            );
+            (approval_id, created_ms, expires_ms, rx)
+        };
+
+        let owner_label = match owner {
+            TaskOwner::Admin(_) => "admin".to_string(),
+            TaskOwner::Ctl(_) => "ctl".to_string(),
+        };
+        self.emit_fleet_event(FleetEvent::WorkerApprovalRequested {
+            approval_id: approval_id.clone(),
+            worker_id: worker.info.id.clone(),
+            task_id: (!req.task_id.is_empty()).then(|| req.task_id.clone()),
+            owner: owner_label,
+            title: title.clone(),
+            created_ms,
+        });
+
+        let event = json!({
+            "type": "permission_request",
+            "approval_id": approval_id,
+            "title": title,
+            // Not `kind`: the admin hub renames the event `type` to `kind`.
+            "tool_kind": req.kind,
+            "summary": summary,
+            "timeout_secs": timeout_secs,
+            "expires_ms": expires_ms,
+        });
+        if let Some((events_tx, dropped)) = event_stream
+            && events_tx.try_send(event).is_err()
+        {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.audit.ok(
+            "fleet.approval.request",
+            worker_actor,
+            Some(worker.info.id.clone()),
+            json!({
+                "approval_id": approval_id,
+                "task_id": req.task_id,
+                "title": title,
+                "kind": req.kind,
+                "timeout_secs": timeout_secs,
+            }),
+        );
+
+        let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await;
+        if let Some(card) = &card {
+            if matches!(outcome, Ok(Ok(true))) {
+                return match self
+                    .apply_scope(worker, &req.task_id, card, GrantOrigin::Human)
+                    .await
+                {
+                    Ok(()) => json!({ "decision": "allow", "approval_id": approval_id }),
+                    Err(reason) => json!({
+                        "decision": "deny",
+                        "approval_id": approval_id,
+                        "reason": reason,
+                    }),
+                };
+            }
+            let timed_out = outcome.is_err();
+            self.deny_scope(
+                worker,
+                &req.task_id,
+                &card.path_canon,
+                if timed_out {
+                    "scope_expired"
+                } else {
+                    "scope_denied"
+                },
+                if timed_out {
+                    "timeout"
+                } else {
+                    "denied by operator"
+                },
+            );
+        }
+        match outcome {
+            Ok(Ok(true)) => json!({
+                "decision": "allow",
+                "approval_id": approval_id,
+                "reason": Value::Null,
+            }),
+            Ok(Ok(false)) => json!({
+                "decision": "deny",
+                "approval_id": approval_id,
+                "reason": "denied",
+            }),
+            Ok(Err(_)) => json!({
+                "decision": "deny",
+                "approval_id": approval_id,
+                "reason": "task finished",
+            }),
+            Err(_) => {
+                let removed = self
+                    .approvals
+                    .lock()
+                    .expect("approvals lock poisoned")
+                    .remove(&approval_id);
+                if removed.is_some() {
+                    self.audit.ok(
+                        "fleet.approval.timeout",
+                        AuditActor::system(),
+                        Some(worker.info.id.clone()),
+                        json!({
+                            "approval_id": approval_id,
+                            "task_id": req.task_id,
+                            "decision": "deny",
+                        }),
+                    );
+                    self.emit_task_event(
+                        &req.task_id,
+                        json!({
+                            "type": "permission_resolved",
+                            "approval_id": approval_id,
+                            "decision": "deny",
+                            "by": Value::Null,
+                            "reason": "timeout",
+                        }),
+                    );
+                    self.emit_fleet_event(FleetEvent::WorkerApprovalResolved {
+                        approval_id: approval_id.clone(),
+                        worker_id: worker.info.id.clone(),
+                        allowed: false,
+                        by: "timeout".to_string(),
+                        source: "timeout".to_string(),
+                    });
+                }
+                json!({
+                    "decision": "deny",
+                    "approval_id": approval_id,
+                    "reason": "timeout",
+                })
+            }
+        }
+    }
+
+    /// Resolves a pending remote approval request.
+    ///
+    /// Returns `Ok(false)` when `approval_id` is unknown/already resolved or the target worker
+    /// connection is gone. Returns `Err((ERR_DENIED, ...))` on authority mismatch without removing
+    /// the pending entry.
+    pub fn resolve_approval(
+        &self,
+        approval_id: &str,
+        allow: bool,
+        authority: ApprovalAuthority,
+        actor: AuditActor,
+    ) -> std::result::Result<bool, (i64, String)> {
+        let entry = {
+            let mut approvals = self.approvals.lock().expect("approvals lock poisoned");
+            let Some(existing) = approvals.get(approval_id) else {
+                return Ok(false);
+            };
+            let denied_reason = match (authority, existing.owner) {
+                (ApprovalAuthority::AdminFull, _) => None,
+                _ if existing.scope.is_some() => {
+                    Some("scope escalations require an admin".to_string())
+                }
+                (ApprovalAuthority::Ctl(c), TaskOwner::Ctl(o)) if c == o => None,
+                (ApprovalAuthority::Ctl(_), TaskOwner::Ctl(_)) => {
+                    Some("approval belongs to another fleet controller".to_string())
+                }
+                (ApprovalAuthority::Ctl(_), TaskOwner::Admin(_)) => Some(format!(
+                    "task `{}` was started from the admin panel",
+                    existing.task_id
+                )),
+                (ApprovalAuthority::AdminOperator, TaskOwner::Admin(_)) => None,
+                (ApprovalAuthority::AdminOperator, TaskOwner::Ctl(_)) => Some(format!(
+                    "task `{}` belongs to a fleet controller (requires admin)",
+                    existing.task_id
+                )),
+            };
+            if let Some(reason) = denied_reason {
+                let detail = json!({
+                    "approval_id": existing.approval_id,
+                    "task_id": existing.task_id,
+                    "decision": if allow { "allow" } else { "deny" },
+                    "title": existing.title,
+                    "owner": existing.owner,
+                });
+                let target = Some(existing.worker_id.clone());
+                drop(approvals);
+                self.audit.denied(
+                    "fleet.approval.resolve",
+                    actor,
+                    target,
+                    detail,
+                    reason.clone(),
+                );
+                return Err((ERR_DENIED, reason));
+            }
+            approvals
+                .remove(approval_id)
+                .expect("checked present under lock")
+        };
+
+        let still_connected = self
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(&entry.worker_id)
+            .is_some_and(|w| w.conn_id == entry.worker_conn_id);
+        if !still_connected {
+            return Ok(false);
+        }
+
+        let _ = entry.reply.send(allow);
+        let decision_str = if allow { "allow" } else { "deny" };
+        let by = actor.token_name.clone().or_else(|| actor.role.clone());
+        let source = match actor.role.as_deref() {
+            Some("telegram") => "telegram",
+            Some("admin_web") => "web",
+            Some("ctl") => "ctl",
+            Some(other) => other,
+            None => "system",
+        };
+        self.emit_fleet_event(FleetEvent::WorkerApprovalResolved {
+            approval_id: entry.approval_id.clone(),
+            worker_id: entry.worker_id.clone(),
+            allowed: allow,
+            by: by.clone().unwrap_or_else(|| "admin".to_string()),
+            source: source.to_string(),
+        });
+        self.emit_task_event(
+            &entry.task_id,
+            json!({
+                "type": "permission_resolved",
+                "approval_id": entry.approval_id,
+                "decision": decision_str,
+                "by": by,
+                "reason": Value::Null,
+            }),
+        );
+        self.audit.ok(
+            "fleet.approval.resolve",
+            actor,
+            Some(entry.worker_id),
+            json!({
+                "approval_id": entry.approval_id,
+                "task_id": entry.task_id,
+                "decision": decision_str,
+                "title": entry.title,
+                "owner": entry.owner,
+            }),
+        );
+        Ok(true)
+    }
+
+    /// Lists all pending remote approvals, sorted by `created_ms`.
+    pub fn list_approvals(&self) -> Vec<ApprovalView> {
+        let mut views: Vec<ApprovalView> = self
+            .approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .values()
+            .map(|a| ApprovalView {
+                approval_id: a.approval_id.clone(),
+                task_id: a.task_id.clone(),
+                worker_id: a.worker_id.clone(),
+                owner: a.owner,
+                title: a.title.clone(),
+                kind: a.kind.clone(),
+                summary: a.summary.clone(),
+                created_ms: a.created_ms,
+                expires_ms: a.expires_ms,
+                scope: a.scope.clone(),
+                recommendation: a.recommendation.clone(),
+            })
+            .collect();
+        views.sort_by(|a, b| {
+            a.created_ms
+                .cmp(&b.created_ms)
+                .then_with(|| a.approval_id.cmp(&b.approval_id))
+        });
+        views
+    }
+
+    /// Attaches an advisory note to a pending approval. Never resolves it.
+    pub fn annotate_approval(&self, approval_id: &str, note: &str) -> bool {
+        let note = truncate_chars_plain(
+            &harness_core::fleet::redact::redact_secrets(note),
+            MAX_SCOPE_REASON_CHARS,
+        );
+        self.approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .get_mut(approval_id)
+            .map(|a| a.recommendation = Some(note))
+            .is_some()
+    }
+
+    /// The scope card of a pending approval, if it is a scope escalation.
+    pub fn approval_scope(&self, approval_id: &str) -> Option<ScopeApproval> {
+        self.approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .get(approval_id)
+            .and_then(|a| a.scope.clone())
+    }
+
+    /// Applies the project's escape policy. `Err` is the final reply to the worker; `Ok` is
+    /// the card to put in front of a human.
+    pub(super) async fn triage_scope(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        task_id: &str,
+        params: ScopeParams,
+    ) -> std::result::Result<ScopeApproval, Value> {
+        let deny = |reason: &str| {
+            self.deny_scope(worker, task_id, &params.path_canon, "scope_denied", reason);
+            json!({ "decision": "deny", "approval_id": Value::Null, "reason": reason })
+        };
+        let project_id = {
+            let tasks = self.tasks.lock().expect("tasks lock poisoned");
+            match tasks.get(task_id) {
+                Some(entry) => entry.project_id.clone(),
+                None => return Err(deny("scope requests need a running task")),
+            }
+        };
+        let root = PathBuf::from(&worker.info.cwd);
+        let path = PathBuf::from(&params.path_canon);
+        if let Err(reason) = check_scope_path(&root, &path) {
+            return Err(deny(reason));
+        }
+        let project = project_id.as_deref().and_then(|id| self.projects.get(id));
+        if project
+            .as_ref()
+            .is_some_and(|p| path.starts_with(root.join(&p.subdir)))
+        {
+            return Err(deny("path is already inside the project"));
+        }
+        let inside_root = path.starts_with(&root);
+        let ttl_secs = params.ttl_secs.unwrap_or(600).clamp(1, 3600);
+        let binding = json!([task_id, "scope", params.path_canon, params.access, ttl_secs]);
+        let key = format!("{}:{:?}", params.path_canon, params.access);
+        let over_budget = {
+            let mut ledger = self
+                .scope_ledger
+                .lock()
+                .expect("scope ledger lock poisoned");
+            let entry = ledger.entry(task_id.to_string()).or_default();
+            if entry.denied.contains(&key) || entry.denied.contains(&params.path_canon) {
+                Some("already denied for this task")
+            } else if entry.total >= MAX_SCOPE_REQUESTS_PER_TASK {
+                Some("scope request limit reached for this task")
+            } else {
+                entry.total += 1;
+                None
+            }
+        };
+        if let Some(reason) = over_budget {
+            return Err(deny(reason));
+        }
+        let mut card = ScopeApproval {
+            path_canon: params.path_canon.clone(),
+            access: params.access,
+            level: if inside_root { "L2" } else { "L3" },
+            ttl_secs,
+            reason: truncate_chars_plain(
+                &harness_core::fleet::redact::redact_secrets(&params.reason),
+                MAX_SCOPE_REASON_CHARS,
+            ),
+            binding_hash: workflow_core::sha256_hex(binding.to_string().as_bytes()),
+            project_id,
+        };
+        if let Some(project) = &project {
+            if project.escape.mode == EscapeMode::Deny {
+                return Err(deny("the project's escape policy denies this"));
+            }
+            // L3 is never pre-granted by the registry.
+            if inside_root
+                && let Some(grant) = project.escape.preapproved(&root, &path, params.access)
+            {
+                card.ttl_secs = card.ttl_secs.min(grant.ttl_secs);
+                return Err(
+                    match self
+                        .apply_scope(worker, task_id, &card, GrantOrigin::Project)
+                        .await
+                    {
+                        Ok(()) => json!({ "decision": "allow", "approval_id": Value::Null }),
+                        Err(reason) => json!({
+                            "decision": "deny",
+                            "approval_id": Value::Null,
+                            "reason": reason,
+                        }),
+                    },
+                );
+            }
+        }
+        Ok(card)
+    }
+
+    /// Delivers an authorized grant: `scope/grant` for L2, a signed v2 lease for L3.
+    pub(super) async fn apply_scope(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        task_id: &str,
+        card: &ScopeApproval,
+        origin: GrantOrigin,
+    ) -> std::result::Result<(), String> {
+        let result = if card.level == "L2" {
+            let params = ScopeGrantRpcParams {
+                task_id: task_id.to_string(),
+                grant: ScopeGrantSpec {
+                    grant_id: format!("sg_{}", random_hex(12)),
+                    path: card.path_canon.clone(),
+                    access: card.access,
+                    origin,
+                    task_id: task_id.to_string(),
+                    ttl_secs: card.ttl_secs,
+                    max_uses: None,
+                },
+            };
+            match serde_json::to_value(params) {
+                Err(err) => Err(err.to_string()),
+                Ok(params) => match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    worker.rpc.request("scope/grant", params),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(err)) => Err(format!("worker refused the grant: {err}")),
+                    Err(_) => Err("worker did not answer in time".to_string()),
+                },
+            }
+        } else {
+            self.admin_core()
+                .grant_scoped_lease(
+                    &worker.info.id,
+                    task_id,
+                    "server".to_string(),
+                    card.access == ScopeAccess::Write,
+                    &card.path_canon,
+                    card.ttl_secs,
+                )
+                .await
+                .map(drop)
+                .map_err(|(_, msg)| msg)
+        };
+        let detail = json!({
+            "task_id": task_id,
+            "path": card.path_canon,
+            "access": card.access,
+            "level": card.level,
+            "origin": origin,
+            "ttl_secs": card.ttl_secs,
+        });
+        match &result {
+            Ok(()) => self.audit.ok(
+                "scope_granted",
+                AuditActor::system(),
+                Some(worker.info.id.clone()),
+                detail,
+            ),
+            Err(reason) => self.audit.denied(
+                "scope_denied",
+                AuditActor::system(),
+                Some(worker.info.id.clone()),
+                detail,
+                reason.clone(),
+            ),
+        }
+        result
+    }
+
+    pub(super) fn deny_scope(
+        &self,
+        worker: &Arc<WorkerHandle>,
+        task_id: &str,
+        path: &str,
+        action: &str,
+        reason: &str,
+    ) {
+        if let Some(entry) = self
+            .scope_ledger
+            .lock()
+            .expect("scope ledger lock poisoned")
+            .get_mut(task_id)
+        {
+            entry.denied.insert(path.to_string());
+        }
+        self.audit.denied(
+            action,
+            AuditActor::system(),
+            Some(worker.info.id.clone()),
+            json!({ "task_id": task_id, "path": path }),
+            reason.to_string(),
+        );
+    }
+
+    /// Returns the `worker_id` associated with a pending approval, if any.
+    pub fn approval_worker(&self, approval_id: &str) -> Option<String> {
+        self.approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .get(approval_id)
+            .map(|a| a.worker_id.clone())
+    }
+}
+
+pub(super) fn truncate_chars_plain(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}

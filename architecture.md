@@ -1,6 +1,6 @@
 # mini_harness Workspace Architecture
 
-> Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the eight crate documents under
+> Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the nine crate documents under
 > `crates/*/architecture.md`. This describes the workspace as implemented.
 >
 > Related: [docs/architecture_design.md](docs/architecture_design.md) (design summary and
@@ -9,9 +9,9 @@
 
 ## 1. Workspace Overview & Dependency Graph
 
-`mini_harness` is a Cargo workspace (resolver 2) with nine packages: the root facade/binary
-plus eight crates. Dependency edges are acyclic and point toward `harness-core`, which has no
-workspace-crate dependencies.
+`mini_harness` is a Cargo workspace (resolver 2) with ten packages: the root facade/binary
+plus nine crates. Dependency edges are acyclic and point toward the leaf crates `harness-core` and
+`workflow-core`, which have no workspace-crate dependencies.
 
 ```mermaid
 flowchart TD
@@ -21,6 +21,7 @@ flowchart TD
     worker["worker"]
     agent["harness-agent"]
     core["harness-core<br/>tracing facade only"]
+    wf["workflow-core<br/>sans-IO state machines"]
 
     subgraph lite["worker-lite isolation: no harness-agent, harness-diag, repl-core, tracing-subscriber"]
         wl["worker-lite (bin)"]
@@ -40,6 +41,9 @@ flowchart TD
 
     server --> core
     server --> agent
+    server --> wf
+    client --> wf
+    agent --> wf
     client --> core
     client --> agent
     client --> diag
@@ -59,9 +63,10 @@ flowchart TD
 | `harness-core` | none | Uses the `tracing` facade only; installs no subscriber. |
 | `harness-diag` | `harness-core` | The only crate with a normal `tracing-subscriber` dependency (`client` uses it as a dev-dependency). |
 | `repl-core` | `harness-core` | `ReplCore` is Sans-IO; the crate has no `crossterm`, `tokio`, or `harness-agent`. |
-| `harness-agent` | `harness-core` | ACP runtime built on core RPC/TLS/tools. |
-| `server` | `harness-core`, `harness-agent` | Never depends on `worker`, `worker-lite`, or `client`; they connect over the wire. |
-| `client` | `harness-core`, `harness-agent`, `harness-diag`, `repl-core` | No dependency on `server` or `worker`. |
+| `workflow-core` | none | Sans-IO `direct` / `design_loop` workflow state machines; external deps only (`ring`, `serde`, `serde_json`). |
+| `harness-agent` | `harness-core`, `workflow-core` | ACP runtime built on core RPC/TLS/tools. |
+| `server` | `harness-core`, `harness-agent`, `workflow-core` | Never depends on `worker`, `worker-lite`, or `client`; they connect over the wire. |
+| `client` | `harness-core`, `harness-agent`, `harness-diag`, `repl-core`, `workflow-core` | No dependency on `server` or `worker`. |
 | `worker` | `harness-core`; optional `harness-agent` | `acp` feature enables `harness-agent`; defaults are `["acp", "shell-pty"]`. |
 | `worker-lite` | `worker` with `default-features = false`, `harness-core` | Reuses the worker daemon; excludes ACP and PTY. |
 
@@ -135,22 +140,23 @@ Global client flags cover backend selection (`--backend agy|gemini|claude|claude
 
 | Crate / type | Architecture doc | Role | Key responsibility |
 |---|---|---|---|
-| `harness-core` — lib | [crates/harness-core/architecture.md](crates/harness-core/architecture.md) | Shared foundation | Fleet wire types, NDJSON JSON-RPC, rustls TLS, Ed25519 identity, policy/leases/audit, KVKK, signed updates, PROXY protocol, workspace tools and `WorkspaceGuard`, asciicast v2 (`.cast`) format; `tracing` facade only. |
+| `harness-core` — lib | [crates/harness-core/architecture.md](crates/harness-core/architecture.md) | Shared foundation | Fleet wire types, NDJSON JSON-RPC, rustls TLS, `httpc`, `ScopeSet` scope grants, `ToolGroup` toolsets (opt-in `Telegram`), Ed25519 identity, policy/leases/audit, KVKK, signed updates, PROXY protocol, workspace tools and `WorkspaceGuard`, asciicast v2 (`.cast`) format; `tracing` facade only. |
 | `harness-diag` — lib | [crates/harness-diag/architecture.md](crates/harness-diag/architecture.md) | Diagnostics | `tracing-subscriber` stack, redacting `LogLayer`, bounded `LogStore` (ring + broadcast), capture filter, panic hook, Unix `stdio_guard`. |
 | `repl-core` — lib | [crates/repl-core/architecture.md](crates/repl-core/architecture.md) | Frontend-independent REPL logic | Sans-IO `ReplCore`, `TranscriptReducer`, `SlashSpec` registry/completion, hash-bound `ApprovalQueue`; separate I/O helpers `SessionLock`, `PathConfiner`, `EventRecorder`. |
-| `harness-agent` — lib | [crates/harness-agent/architecture.md](crates/harness-agent/architecture.md) | Agent runtime | ACP v1 client, `agy`/`gemini`, `claude`, `opencode` and custom backend presets/catalogs, `AcpSession` and process/session pools, MCP server/proxy/bridge, subagent pool, broker and roles, settings/history, project primer, usage, fleet controller client and profiles. |
-| `worker` — lib + bin `worker` (bin requires `acp`) | [crates/worker/architecture.md](crates/worker/architecture.md) | Full fleet daemon | Outbound connect/authenticate, exec/files/health/inventory/introspection, optional ACP prompt tasks and PTY shells, local policy/lease/audit/KVKK, desktop consent, tunnels, signed self-update. |
-| `worker-lite` — bin only | [crates/worker-lite/architecture.md](crates/worker-lite/architecture.md) | Minimal fleet daemon | Reuses `worker` with ACP and PTY compiled out: exec, files, health, inventory, introspection, policy and updates for restricted machines. |
-| `server` — lib + bin `server` | [crates/server/architecture.md](crates/server/architecture.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, OIDC/RBAC; admin HTTP/SSE/WebSocket and embedded web UI. |
+| `workflow-core` — lib | [crates/workflow-core/architecture.md](crates/workflow-core/architecture.md) | Workflow state machines | Sans-IO `Workflow` trait, `direct` and `design_loop` machines, registry; executors live in `server`, `client` and `harness-agent`. |
+| `harness-agent` — lib | [crates/harness-agent/architecture.md](crates/harness-agent/architecture.md) | Agent runtime | ACP v1 client, `agy`/`gemini`, `claude`, `opencode` and custom backend presets/catalogs, `AcpSession` and process/session pools, MCP server/proxy/bridge, subagent pool, broker and roles, settings/history, project primer, usage, `skills/`, escalation and scope requests, fleet controller client and profiles. |
+| `worker` — lib + bin `worker` (bin requires `acp`) | [crates/worker/architecture.md](crates/worker/architecture.md) | Full fleet daemon | Outbound connect/authenticate, exec/files/health/inventory/introspection, optional ACP prompt tasks and PTY shells, local policy/lease/audit/KVKK, desktop consent, tunnels, signed self-update. `fleet/worker/` is split into 14 submodules (connection, control, escalation, exec, files, fleet_task, managed, policy_gate, pty_shell, scope, sessions, state, tunnel, tests); `subdir` confinement, `ScopeSet`/`TaskLease` v2, pushed skills, auto-compact on resume. |
+| `worker-lite` — bin only | [crates/worker-lite/architecture.md](crates/worker-lite/architecture.md) | Minimal fleet daemon | Reuses `worker` with ACP and PTY compiled out: exec, files, health, inventory, introspection, policy and updates for restricted machines; advertises `skills = false`, `scope = false`. |
+| `server` — lib + bin `server` | [crates/server/architecture.md](crates/server/architecture.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, OIDC/RBAC; admin HTTP/SSE/WebSocket and embedded web UI. `fleet/server/` (admin, admin_remote, approvals, connection, ctl, ctl_ops, exec, shell, tasks, transport) and `admin/api/` (audit, handlers, helpers, `routes_*`, shell_ws, sse, tunnel_ws) are split into submodules; also `main_agent/` (workflow, schedule, tools, skills; `MainApprovalMode`), `projects.rs`, `provision.rs`, and `telegram/` (`/mode`, `media_reader`, commands). |
 | `client` — lib + bin `client` | [crates/client/architecture.md](crates/client/architecture.md) | Operator frontend | Standalone terminal REPL and one-shot prompt, Neovim Native Buffer UI v2 with multi-tab `nvim-bridge`, session switching/compaction, approvals, client-side file transfer, fleet presentation. |
 
 The root package itself is a facade and unified CLI; its modules are described in section 2.
 
 ### Client frontends
 
-- **Terminal REPL** (`crates/client/src/repl.rs`) remains standalone, with its own command
+- **Terminal REPL** (`crates/client/src/repl.rs` plus `repl/{args,commands,display,input,line_editor,local_cmds,model_cmd,suggestions,turn,tests}.rs`) remains standalone, with its own command
   handling. It does **not** use `repl-core` yet.
-- **`nvim-bridge`** (`crates/client/src/nvim_bridge.rs`) drives `repl-core`, one `ReplCore` per
+- **`nvim-bridge`** (`crates/client/src/nvim_bridge.rs` plus `nvim_bridge/{actor,admin,helpers,media,orchestrator,runtime,slash,state,tab_methods,tab_session,tab_view,tests}.rs`) drives `repl-core`, one `ReplCore` per
   tab (at most 16). A legacy single-session `ui/action` protocol also remains in the bridge.
 - **Neovim UI** embeds 35 Lua files with `include_str!`, including the vendored `nvzone/volt`
   runtime. It has a Mini-Elm chrome store (`store.lua`), a grouped model/reasoning picker, a
@@ -159,6 +165,8 @@ The root package itself is a facade and unified CLI; its modules are described i
 - **Diagnostics:** `ui --debug-cinema` records the UI as a `.cast` (it includes keystrokes and is
   not redacted). Structured JSONL logs are `nvim-ui.jsonl` (Lua) and `bridge-diag.jsonl`
   (redacted `WARN`/`ERROR`).
+
+The client also contains `admin_http.rs`, `main_client.rs`, `design.rs` and `escalation.rs`.
 
 Known gaps are listed in [crates/client/architecture.md](crates/client/architecture.md) and
 [TODO.md](TODO.md).
@@ -267,6 +275,7 @@ cargo test -p harness-core
 cargo test -p harness-diag
 cargo test -p repl-core
 cargo test -p harness-agent
+cargo test -p workflow-core
 cargo test -p worker
 cargo test -p server
 cargo test -p client

@@ -5,7 +5,17 @@
 --   < 100          : 80% floating overlay
 local M = {}
 
-local PANELS = { 'workers', 'servers', 'approvals', 'recordings', 'debug', 'settings' }
+local PANELS = {
+  'workers',
+  'servers',
+  'approvals',
+  'recordings',
+  'debug',
+  'settings',
+  'tokens',
+  'connections',
+  'audit',
+}
 local LABELS = {
   workers = 'Workers',
   servers = 'Servers',
@@ -13,11 +23,14 @@ local LABELS = {
   recordings = 'Recordings',
   debug = 'Debug',
   settings = 'Settings',
+  tokens = 'Tokens',
+  connections = 'Connections',
+  audit = 'Audit',
 }
 local WIDE_WIDTH = 42
 local NARROW_WIDTH = 32
--- 29 display columns: fits the 32-column narrow sidebar without clipping.
-local TABS = { '[1]W', '[2]S', '[3]A', '[4]R', '[5]L', '[6]⚙' }
+-- 26 display columns: fits the 32-column narrow sidebar without clipping.
+local TABS = { '1W', '2S', '3A', '4R', '5L', '6⚙', '7K', '8C', '9!' }
 
 local states = {}
 local panel_hooks = {}
@@ -106,6 +119,9 @@ function M.get(name, tab)
   end
   buf = scratch(name, tab)
   st.bufs[name] = buf
+  if hook and hook.on_create then
+    pcall(hook.on_create, buf, tab)
+  end
   return buf
 end
 

@@ -919,7 +919,17 @@ mod tests {
     #[test]
     fn pool_key_separates_toolsets_and_canonicalizes_order() {
         let cwd = std::path::Path::new("/w");
-        let k_none = pool_key("claude", None, None, cwd, "auto-read", false, None, "", "s1");
+        let k_none = pool_key(
+            "claude",
+            None,
+            None,
+            cwd,
+            "auto-read",
+            false,
+            None,
+            "",
+            "s1",
+        );
         let k_empty = pool_key(
             "claude",
             None,

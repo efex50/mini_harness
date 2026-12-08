@@ -126,8 +126,8 @@ pub(crate) fn append_jsonl_record_with_cap(
     {
         ensure_private_dir(parent)?;
     }
-    let mut line = serde_json::to_vec(record)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut line =
+        serde_json::to_vec(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     line.push(b'\n');
 
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -210,11 +210,15 @@ mod tests {
         );
         assert_eq!(
             diag_log_path_from(Some(OsStr::new("relative")), Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.mini_harness/logs/bridge-diag.jsonl"))
+            Some(PathBuf::from(
+                "/home/u/.mini_harness/logs/bridge-diag.jsonl"
+            ))
         );
         assert_eq!(
             diag_log_path_from(None, Some(OsStr::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.mini_harness/logs/bridge-diag.jsonl"))
+            Some(PathBuf::from(
+                "/home/u/.mini_harness/logs/bridge-diag.jsonl"
+            ))
         );
         assert_eq!(diag_log_path_from(None, None), None);
     }
@@ -237,8 +241,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::symlink_metadata(&log_dir).unwrap().permissions().mode() & 0o777, 0o700);
-            assert_eq!(fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::symlink_metadata(&log_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
 
         let content = fs::read_to_string(&path).unwrap();

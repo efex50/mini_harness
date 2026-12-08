@@ -8,7 +8,9 @@ use harness_core::kvkk::{ACCESS_LOG_FILE_NAME, LocalAccessLog};
 
 use crate::fleet::identity::default_worker_identity_path;
 use crate::fleet::proto::{PortAllowlist, b64_decode};
-use crate::fleet::worker::{WorkerConfig, default_access_log_path, default_worker_id};
+use crate::fleet::worker::{
+    MaxProjectEscape, WorkerConfig, default_access_log_path, default_worker_id,
+};
 use crate::permission::PermissionMode;
 use crate::tls::TlsClientOptions;
 
@@ -183,6 +185,18 @@ pub struct WorkerArgs {
 
     #[arg(long, default_value_t = false)]
     pub allow_outside_workspace: bool,
+
+    /// How far a project task may be granted access to other paths inside --cwd
+    #[arg(long = "max-project-escape", value_enum, default_value_t = MaxProjectEscape::None)]
+    pub max_project_escape: MaxProjectEscape,
+
+    /// Let project (subdir) tasks spawn subagents
+    #[arg(long = "allow-task-subagents", default_value_t = false)]
+    pub allow_task_subagents: bool,
+
+    /// Let the server run a project (subdir) task in auto-all, above --permission
+    #[arg(long = "allow-project-auto-all", default_value_t = false)]
+    pub allow_project_auto_all: bool,
 
     /// Comma-separated tool names, group names (e.g. `workspace-read`, `workspace`, `exec`),
     /// or toolset names (e.g. `worker`, `read-only`).
@@ -545,6 +559,9 @@ impl WorkerArgs {
             running_tasks_file: self.running_tasks_file,
             update_pubkeys,
             allow_self_update: !self.no_self_update,
+            max_project_escape: self.max_project_escape,
+            allow_task_subagents: self.allow_task_subagents,
+            allow_project_auto_all: self.allow_project_auto_all,
         })
     }
 }
@@ -585,8 +602,8 @@ mod tests {
             ])
         );
 
-        let ro = TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "read-only"])
-            .unwrap();
+        let ro =
+            TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "read-only"]).unwrap();
         let ro_cfg = ro.args.into_config().unwrap();
         assert_eq!(
             ro_cfg.allow_tools,
@@ -597,13 +614,13 @@ mod tests {
             ])
         );
 
-        let empty = TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "   "])
-            .unwrap();
+        let empty =
+            TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "   "]).unwrap();
         let empty_cfg = empty.args.into_config().unwrap();
         assert_eq!(empty_cfg.allow_tools, Some(Vec::new()));
 
-        let bad = TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "bogus"])
-            .unwrap();
+        let bad =
+            TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "bogus"]).unwrap();
         assert!(bad.args.into_config().is_err());
     }
 }

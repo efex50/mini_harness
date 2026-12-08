@@ -8,8 +8,11 @@ use std::process::Command;
 
 use anyhow::{Context, bail};
 
+use crate::admin_http::{ADMIN_AUTH_FILE_ENV, ADMIN_TOKEN_ENV};
 use crate::fleet::proto::random_hex_secure;
+use crate::main_client::{MAIN_AUTH_FILE_ENV, MAIN_TOKEN_ENV, main_token_from_env};
 use crate::nvim_bridge::BridgeArgs;
+use crate::nvim_bridge::SCREEN_RECORDED_ENV;
 
 pub const APPNAME: &str = "mini-harness";
 
@@ -39,21 +42,42 @@ const RUNTIME_FILES: [(&str, &str); 35] = [
     ("shell.lua", include_str!("../nvim/shell.lua")),
     ("health.lua", include_str!("../nvim/health.lua")),
     ("logger.lua", include_str!("../nvim/logger.lua")),
-    ("volt_dashboard.lua", include_str!("../nvim/volt_dashboard.lua")),
+    (
+        "volt_dashboard.lua",
+        include_str!("../nvim/volt_dashboard.lua"),
+    ),
     (
         "lua/mini_harness/health.lua",
         include_str!("../nvim/lua/mini_harness/health.lua"),
     ),
-    ("lua/volt/color.lua", include_str!("../nvim/lua/volt/color.lua")),
-    ("lua/volt/draw.lua", include_str!("../nvim/lua/volt/draw.lua")),
-    ("lua/volt/events.lua", include_str!("../nvim/lua/volt/events.lua")),
+    (
+        "lua/volt/color.lua",
+        include_str!("../nvim/lua/volt/color.lua"),
+    ),
+    (
+        "lua/volt/draw.lua",
+        include_str!("../nvim/lua/volt/draw.lua"),
+    ),
+    (
+        "lua/volt/events.lua",
+        include_str!("../nvim/lua/volt/events.lua"),
+    ),
     (
         "lua/volt/highlights.lua",
         include_str!("../nvim/lua/volt/highlights.lua"),
     ),
-    ("lua/volt/init.lua", include_str!("../nvim/lua/volt/init.lua")),
-    ("lua/volt/state.lua", include_str!("../nvim/lua/volt/state.lua")),
-    ("lua/volt/utils.lua", include_str!("../nvim/lua/volt/utils.lua")),
+    (
+        "lua/volt/init.lua",
+        include_str!("../nvim/lua/volt/init.lua"),
+    ),
+    (
+        "lua/volt/state.lua",
+        include_str!("../nvim/lua/volt/state.lua"),
+    ),
+    (
+        "lua/volt/utils.lua",
+        include_str!("../nvim/lua/volt/utils.lua"),
+    ),
     (
         "lua/volt/ui/components.lua",
         include_str!("../nvim/lua/volt/ui/components.lua"),
@@ -221,7 +245,55 @@ fn escape_set_value(path: &str) -> String {
     out
 }
 
+/// Ephemeral `0o600` file holding an admin Bearer token for `nvim-bridge`.
+/// Deleted on drop in case the child exits before consuming it.
+pub struct TempAuthFile {
+    path: PathBuf,
+}
+
+impl TempAuthFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempAuthFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Writes `token` into an exclusive (`O_EXCL`), `0o600` file inside `dir` (which is forced
+/// `0o700`) named `admin_tok_<pid>_<rand>`.
+pub fn write_ephemeral_admin_token(dir: &Path, token: &str) -> anyhow::Result<TempAuthFile> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        bail!("admin token is empty");
+    }
+    private_dir(dir)?;
+    let name = format!("admin_tok_{}_{}", std::process::id(), random_hex_secure(8)?);
+    let path = dir.join(name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts
+        .open(&path)
+        .with_context(|| format!("failed to create admin auth file {}", path.display()))?;
+    let res = (|| -> std::io::Result<()> {
+        file.write_all(trimmed.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_file(&path);
+        return Err(err)
+            .with_context(|| format!("failed to write admin auth file {}", path.display()));
+    }
+    Ok(TempAuthFile { path })
+}
+
 /// Builds the `nvim` invocation. `--clean` keeps user config and plugins out.
+/// Always strips `MINI_HARNESS_ADMIN_TOKEN` from `nvim`'s environment so Lua never sees it.
 pub fn nvim_command(
     runtime: &Path,
     harness_bin: &Path,
@@ -244,7 +316,10 @@ pub fn nvim_command(
         .env(
             "MINI_HARNESS_BRIDGE_ARGS",
             serde_json::to_string(bridge_args)?,
-        );
+        )
+        .env_remove(ADMIN_TOKEN_ENV)
+        .env_remove(MAIN_TOKEN_ENV)
+        .env_remove(SCREEN_RECORDED_ENV);
     Ok(cmd)
 }
 
@@ -348,9 +423,8 @@ fn resolve_cinema_path(target: &DebugCinemaTarget) -> anyhow::Result<PathBuf> {
                     private_dir(parent)?;
                 } else {
                     if let Some(xdg_base) = parent.parent() {
-                        fs::create_dir_all(xdg_base).with_context(|| {
-                            format!("cannot create {}", xdg_base.display())
-                        })?;
+                        fs::create_dir_all(xdg_base)
+                            .with_context(|| format!("cannot create {}", xdg_base.display()))?;
                     }
                     private_dir(parent)?;
                 }
@@ -431,9 +505,8 @@ mod cinema {
         let mut written = 0;
         while written < data.len() {
             // SAFETY: data slice is valid and fd is open.
-            let n = unsafe {
-                libc::write(fd, data[written..].as_ptr().cast(), data.len() - written)
-            };
+            let n =
+                unsafe { libc::write(fd, data[written..].as_ptr().cast(), data.len() - written) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -614,9 +687,8 @@ mod cinema {
         let file = opts.open(cast_path).with_context(|| {
             format!("failed to create debug cinema file {}", cast_path.display())
         })?;
-        fs::set_permissions(cast_path, fs::Permissions::from_mode(0o600)).with_context(|| {
-            format!("failed to set permissions on {}", cast_path.display())
-        })?;
+        fs::set_permissions(cast_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set permissions on {}", cast_path.display()))?;
 
         let mut header = CastHeader::new(initial_ws.ws_col.max(1), initial_ws.ws_row.max(1));
         header.timestamp = Some(super::unix_secs_now());
@@ -625,9 +697,8 @@ mod cinema {
         {
             header.env = Some(BTreeMap::from([("TERM".into(), term)]));
         }
-        let mut writer =
-            CastWriter::new(BufWriter::new(file), &header, DEFAULT_MAX_CAST_BYTES)
-                .context("failed to write asciicast header")?;
+        let mut writer = CastWriter::new(BufWriter::new(file), &header, DEFAULT_MAX_CAST_BYTES)
+            .context("failed to write asciicast header")?;
 
         let slave_in = slave
             .try_clone()
@@ -716,9 +787,9 @@ mod cinema {
             {
                 let mut drain = [0u8; 64];
                 // SAFETY: drain buffer is valid and winch pipe fd is open and non-blocking.
-                while unsafe { libc::read(fds[idx].fd, drain.as_mut_ptr().cast(), drain.len()) }
-                    > 0
-                {}
+                while unsafe { libc::read(fds[idx].fd, drain.as_mut_ptr().cast(), drain.len()) } > 0
+                {
+                }
                 let ws = query_terminal_size();
                 #[allow(clippy::useless_conversion)]
                 // SAFETY: master is an open PTY master fd and ws is a valid winsize.
@@ -772,9 +843,8 @@ mod cinema {
             let master_revents = fds[master_idx].revents;
             if master_revents & libc::POLLIN != 0 {
                 // SAFETY: buf is valid and master is an open PTY descriptor.
-                let n = unsafe {
-                    libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-                };
+                let n =
+                    unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
                     let chunk = &buf[..n as usize];
                     let _ = stdout_sink.write_all(chunk);
@@ -833,20 +903,75 @@ mod cinema {
     }
 }
 
+const UI_USAGE: &str = "\
+Usage: mini_harness ui [BRIDGE_OPTIONS] [--debug-cinema[=PATH]] [-- NVIM_ARGS...]
+
+Launch the Neovim UI backed by the harness bridge.
+
+Options:
+  --main <PATH>          Main workspace/project to open
+  --connect <HOST[:PORT]>  Connect to a running server
+  --admin-url <URL>      Admin HTTP API base URL
+  --tls-ca <PATH>        CA certificate for TLS connections
+  --debug-cinema[=PATH]  Record a terminal cast (default path under XDG state/logs)
+  -h, --help             Print this help and exit
+
+Arguments after `--` are passed through to Neovim.
+";
+
+/// `true` when `-h` / `--help` appears before the `--` separator.
+fn ui_help_requested(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "-h" || a == "--help")
+}
+
 /// Entry point of the `ui` subcommand: `ui [bridge options] [-- nvim args]`.
 pub fn run_ui(args: &[String]) -> anyhow::Result<()> {
     let args = restore_separator(args, std::env::args_os());
+    if ui_help_requested(&args) {
+        print!("{UI_USAGE}");
+        return Ok(());
+    }
     let parsed_ui = parse_ui_args(&args)?;
     // Report bad options here rather than inside the editor.
     let parsed = BridgeArgs::parse_args(&parsed_ui.bridge_args).unwrap_or_else(|e| e.exit());
     if parsed.shell.is_some() {
         bail!("--shell belongs to `nvim-bridge`, not `ui`");
     }
-    parsed.into_config()?;
+    parsed.validate_for_launch()?;
 
-    let runtime = extract_runtime(&default_cache_base()?)?;
+    let cache_base = default_cache_base()?;
+    let runtime = extract_runtime(&cache_base)?;
     let exe = std::env::current_exe().context("failed to resolve current executable")?;
     let mut cmd = nvim_command(&runtime, &exe, &parsed_ui.bridge_args, &parsed_ui.nvim_args)?;
+
+    // Hand the admin Bearer token to `nvim-bridge` via a 0600 ephemeral file rather than
+    // argv or `MINI_HARNESS_ADMIN_TOKEN` (which `nvim_command` strips from nvim's env).
+    let _admin_auth_file = match std::env::var(ADMIN_TOKEN_ENV) {
+        Ok(tok) if !tok.trim().is_empty() => {
+            let auth_dir = cache_base.join(APPNAME);
+            let file = write_ephemeral_admin_token(&auth_dir, &tok)?;
+            cmd.env(ADMIN_AUTH_FILE_ENV, file.path());
+            Some(file)
+        }
+        _ => None,
+    };
+
+    // The same handoff for the `main` token used by `--main`.
+    let _main_auth_file = match parsed.main {
+        Some(_) => {
+            let token = main_token_from_env()
+                .with_context(|| format!("--main needs a `main` token in {MAIN_TOKEN_ENV}"))?;
+            let file = write_ephemeral_admin_token(&cache_base.join(APPNAME), &token)?;
+            cmd.env(MAIN_AUTH_FILE_ENV, file.path());
+            Some(file)
+        }
+        None => None,
+    };
+    if parsed_ui.debug_cinema.is_some() {
+        cmd.env(SCREEN_RECORDED_ENV, "1");
+    }
 
     let status = match parsed_ui.debug_cinema {
         None => cmd
@@ -865,7 +990,10 @@ pub fn run_ui(args: &[String]) -> anyhow::Result<()> {
                     .context(
                         "failed to start `nvim` with --debug-cinema; install Neovim 0.11+ and make sure it is on PATH",
                     )?;
-                eprintln!("mini_harness: debug cinema saved to {}", cast_path.display());
+                eprintln!(
+                    "mini_harness: debug cinema saved to {}",
+                    cast_path.display()
+                );
                 status
             }
         }
@@ -1028,10 +1156,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(bare.debug_cinema, Some(DebugCinemaTarget::Default));
-        assert_eq!(
-            bare.bridge_args,
-            ["--backend", "codex", "--model", "gpt-5"]
-        );
+        assert_eq!(bare.bridge_args, ["--backend", "codex", "--model", "gpt-5"]);
         assert_eq!(bare.nvim_args, ["--headless", "-c", "qa!"]);
 
         let explicit = parse_ui_args(&[
@@ -1082,8 +1207,7 @@ mod tests {
             PathBuf::from("/tmp/xdg-state/mini_harness/debug-cinema-1700000000.cast")
         );
         assert_eq!(
-            default_cinema_path_from(None, Some(OsStr::new("/home/user")), 1_700_000_000)
-                .unwrap(),
+            default_cinema_path_from(None, Some(OsStr::new("/home/user")), 1_700_000_000).unwrap(),
             PathBuf::from("/home/user/.mini_harness/logs/debug-cinema-1700000000.cast")
         );
         assert_eq!(
@@ -1100,8 +1224,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pty_recorder_writes_valid_v2_cast_with_0600_perms() {
-        use std::os::unix::fs::PermissionsExt;
         use harness_core::cast::{CastEventKind, CastLimits, CastReader};
+        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let cast_path = dir.path().join("debug.cast");
@@ -1174,5 +1298,121 @@ mod tests {
                 "search".into(),
             ])
         );
+    }
+
+    #[test]
+    fn admin_token_hygiene_and_flags() {
+        // BridgeArgs must NEVER accept --admin-token on argv.
+        assert!(
+            BridgeArgs::parse_args(&[
+                "--admin-url".into(),
+                "http://127.0.0.1:8080".into(),
+                "--admin-token".into(),
+                "secret".into(),
+            ])
+            .is_err()
+        );
+
+        let parsed_ui = parse_ui_args(&[
+            "--admin-url".into(),
+            "https://127.0.0.1:8443".into(),
+            "--tls-ca".into(),
+            "/tmp/ca.pem".into(),
+            "--tls-server-name".into(),
+            "admin.local".into(),
+            "--admin-insecure".into(),
+            "--no-connect".into(),
+        ])
+        .unwrap();
+        let bridge = BridgeArgs::parse_args(&parsed_ui.bridge_args).unwrap();
+        bridge.validate_for_launch().unwrap();
+        assert_eq!(bridge.admin_url.as_deref(), Some("https://127.0.0.1:8443"));
+        assert_eq!(bridge.tls_ca, Some(PathBuf::from("/tmp/ca.pem")));
+        assert_eq!(bridge.tls_server_name.as_deref(), Some("admin.local"));
+        assert!(bridge.admin_insecure);
+
+        // Ephemeral auth file has 0o600 permissions inside a 0o700 dir and is removed on Drop.
+        let dir = tempfile::tempdir().unwrap();
+        let auth_dir = dir.path().join("priv");
+        let auth_path = {
+            let tmp = write_ephemeral_admin_token(&auth_dir, "mh_adm_TOP_SECRET").unwrap();
+            let path = tmp.path().to_path_buf();
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("admin_tok_")
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "mh_adm_TOP_SECRET");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&auth_dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            path
+        };
+        assert!(!auth_path.exists(), "TempAuthFile must unlink on Drop");
+
+        // nvim_command strips MINI_HARNESS_ADMIN_TOKEN and keeps bridge_args free of tokens.
+        let rt = extract_runtime(dir.path()).unwrap();
+        let cmd = nvim_command(
+            &rt,
+            Path::new("/bin/mini_harness"),
+            &parsed_ui.bridge_args,
+            &[],
+        )
+        .unwrap();
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new(ADMIN_TOKEN_ENV)),
+            Some(&None),
+            "nvim_command must explicitly remove MINI_HARNESS_ADMIN_TOKEN"
+        );
+        let bridge_args_env = envs
+            .get(OsStr::new("MINI_HARNESS_BRIDGE_ARGS"))
+            .and_then(|v| *v)
+            .unwrap()
+            .to_string_lossy();
+        assert!(!bridge_args_env.contains("TOP_SECRET"));
+        for name in [MAIN_TOKEN_ENV, SCREEN_RECORDED_ENV] {
+            assert_eq!(envs.get(OsStr::new(name)), Some(&None), "{name}");
+        }
+    }
+
+    #[test]
+    fn remote_and_main_flags() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            BridgeArgs::parse_args(&args)
+        };
+        let remote = parse(&["--connect", "host", "--tls", "--tls-insecure"]).unwrap();
+        assert_eq!(remote.connect.as_deref(), Some("host"));
+        assert!(remote.tls && remote.tls_insecure);
+        assert!(parse(&["--connect", "a", "--server", "b"]).is_err());
+        assert!(parse(&["--connect", "a", "--no-connect"]).is_err());
+        // A CA for the remote connection must not break a plain-HTTP admin URL.
+        parse(&[
+            "--connect",
+            "host",
+            "--tls-ca",
+            "/tmp/ca.pem",
+            "--admin-url",
+            "http://127.0.0.1:8080",
+        ])
+        .unwrap()
+        .validate_for_launch()
+        .unwrap();
+        assert_eq!(
+            parse(&["--main", "host"]).unwrap().main.as_deref(),
+            Some("host")
+        );
+        assert!(parse(&["--main", "host", "--main-token", "x"]).is_err());
     }
 }

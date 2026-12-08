@@ -374,6 +374,10 @@ fn canonical_harness_tool(name: &str) -> Option<&'static str> {
         "shell" => Some("shell"),
         "subagent" => Some("subagent"),
         "fleet" => Some("fleet"),
+        crate::tools::SCOPE_REQUEST_TOOL => Some(crate::tools::SCOPE_REQUEST_TOOL),
+        crate::tools::DESIGN_REVIEW_TOOL => Some(crate::tools::DESIGN_REVIEW_TOOL),
+        crate::tools::DESIGN_EDIT_TOOL => Some(crate::tools::DESIGN_EDIT_TOOL),
+        crate::tools::SKILL_READ_TOOL => Some(crate::tools::SKILL_READ_TOOL),
         _ => None,
     }
 }
@@ -1322,11 +1326,19 @@ mod tests {
             Some("ls")
         );
         assert_eq!(
-            is_harness_mcp_tool("Run mcp_mini-harness_shell", &json!({ "command": "pwd" }), &null),
+            is_harness_mcp_tool(
+                "Run mcp_mini-harness_shell",
+                &json!({ "command": "pwd" }),
+                &null
+            ),
             Some("shell")
         );
         assert_eq!(
-            is_harness_mcp_tool("Run mcp_mini-harness_fleet", &json!({ "action": "list" }), &null),
+            is_harness_mcp_tool(
+                "Run mcp_mini-harness_fleet",
+                &json!({ "action": "list" }),
+                &null
+            ),
             Some("fleet")
         );
         assert_eq!(

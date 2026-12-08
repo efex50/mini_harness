@@ -1,0 +1,708 @@
+use super::*;
+
+impl WorkerRuntime {
+    #[cfg(feature = "acp")]
+    pub(super) async fn handle_run_task(self: &Arc<Self>, req: IncomingRequest) {
+        if self.draining.load(Ordering::SeqCst) || !self.cfg.allow_prompt {
+            let _ = req
+                .responder
+                .err(
+                    ERR_DENIED,
+                    "prompt execution is disabled or worker is draining",
+                )
+                .await;
+            return;
+        }
+
+        let params: RunTaskParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if params.task_id.trim().is_empty() || params.ticket.trim().is_empty() {
+            let _ = req
+                .responder
+                .err(ERR_INVALID_PARAMS, "task_id and ticket must be non-empty")
+                .await;
+            return;
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let task_summary = truncate_chars(&params.prompt, PROCESS_SUMMARY_MAX_CHARS);
+        let task_backend = params
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agy")
+            .to_string();
+        let task_model = params.model.clone();
+        let active_session_id = Arc::new(std::sync::Mutex::new(None));
+        {
+            let mut tasks = self.active_tasks.lock().await;
+            if tasks.len() >= self.settings_snapshot().max_tasks {
+                let _ = req
+                    .responder
+                    .err(ERR_WORKER_BUSY, "worker max_tasks capacity reached")
+                    .await;
+                return;
+            }
+            if tasks.contains_key(&params.task_id) {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("duplicate task_id `{}`", params.task_id),
+                    )
+                    .await;
+                return;
+            }
+            tasks.insert(
+                params.task_id.clone(),
+                ActiveTaskEntry {
+                    cancel_tx,
+                    started_ms: now_ms(),
+                    summary: task_summary,
+                    backend: task_backend,
+                    model: task_model,
+                    session_id: Arc::clone(&active_session_id),
+                    scope: ScopeSet::new(),
+                },
+            );
+        }
+
+        let started_at = now_ms() / 1000;
+        if let Err(err) = self.running_tasks.add(RunningTaskRecord {
+            id: params.task_id.clone(),
+            cmd: truncate_chars(&params.prompt, PROCESS_SUMMARY_MAX_CHARS),
+            pid: None,
+            started_at,
+            tail: String::new(),
+        }) {
+            wlog!(self, warn: "failed to persist running task {}: {err:#}", params.task_id);
+        }
+
+        if req.responder.ok(json!({ "accepted": true })).await.is_err() {
+            self.active_tasks.lock().await.remove(&params.task_id);
+            let _ = self.running_tasks.remove(&params.task_id);
+            self.tasks_finished.notify_waiters();
+            return;
+        }
+        wlog!(self, "task start id={}", params.task_id);
+
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            run_fleet_task(rt, params, cancel_rx, active_session_id).await;
+        });
+    }
+
+    pub(super) async fn handle_cancel_task(&self, req: IncomingRequest) {
+        let params: CancelTaskParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if let Some(entry) = self.active_tasks.lock().await.get(&params.task_id).cloned() {
+            let _ = entry.cancel_tx.send(true);
+            scope::revoke_all_grants(&entry.scope);
+            wlog!(self, "task cancel id={}", params.task_id);
+        }
+        self.end_task_leases(&params.task_id).await;
+        let _ = req.responder.ok(json!({})).await;
+    }
+}
+
+#[cfg(feature = "acp")]
+pub(super) async fn run_fleet_task(
+    rt: Arc<WorkerRuntime>,
+    params: RunTaskParams,
+    cancel_rx: watch::Receiver<bool>,
+    active_session_id: Arc<std::sync::Mutex<Option<String>>>,
+) {
+    let started = Instant::now();
+    let task_id = params.task_id.clone();
+    let mut usage = None;
+    let (stop_reason, error) =
+        execute_fleet_task(&rt, params, cancel_rx, active_session_id, &mut usage).await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if let Some(ref err) = error {
+        wlog!(
+            rt,
+            warn: "task end id={} stop_reason={} error={} duration_ms={}",
+            task_id,
+            stop_reason.as_deref().unwrap_or("-"),
+            err,
+            duration_ms
+        );
+    } else {
+        wlog!(
+            rt,
+            "task end id={} stop_reason={} duration_ms={}",
+            task_id,
+            stop_reason.as_deref().unwrap_or("-"),
+            duration_ms
+        );
+    }
+
+    let _ = rt
+        .rpc
+        .notify(
+            "fleet/task_done",
+            json!({
+                "task_id": task_id,
+                "stop_reason": stop_reason,
+                "error": error,
+                "duration_ms": duration_ms,
+                "usage": usage,
+            }),
+        )
+        .await;
+
+    if let Some(entry) = rt.active_tasks.lock().await.remove(&task_id) {
+        entry.scope.end_task(&task_id);
+        scope::revoke_all_grants(&entry.scope);
+    }
+    if let Err(err) = rt.running_tasks.remove(&task_id) {
+        wlog!(rt, warn: "failed to clear running task {task_id}: {err:#}");
+    }
+    rt.end_task_leases(&task_id).await;
+    rt.tasks_finished.notify_waiters();
+}
+
+/// Limits on server-pushed skills per fleet task. They live in memory for that task only.
+#[cfg(feature = "acp")]
+pub(super) const PUSHED_SKILLS_MAX_COUNT: usize = 32;
+#[cfg(feature = "acp")]
+pub(super) const PUSHED_SKILLS_MAX_BYTES: usize = 64 * 1024;
+/// A resumed session above either threshold is compacted before the task prompt runs.
+#[cfg(feature = "acp")]
+pub(super) const RESUME_COMPACT_MAX_ENTRIES: usize = 40;
+#[cfg(feature = "acp")]
+pub(super) const RESUME_COMPACT_MAX_CHARS: usize = 48_000;
+#[cfg(feature = "acp")]
+pub(super) const RESUME_COMPACT_TIMEOUT_SECS: u64 = 60;
+#[cfg(feature = "acp")]
+pub(super) const RESUME_COMPACT_COMMAND: &str =
+    "/compact Preserve project architecture decisions, current handoff state, and file paths.";
+
+/// Builds the task-scoped, in-memory index of server-pushed skills. Any invalid skill (bad name,
+/// SHA-256 mismatch, unparsable SKILL.md) fails the whole task rather than being skipped.
+/// Nothing is written to disk, and host `user:` skills are never loaded here.
+#[cfg(feature = "acp")]
+pub(super) fn build_pushed_skill_index(
+    pushed: &[crate::fleet::proto::PushedSkill],
+) -> anyhow::Result<Option<Arc<harness_agent::skills::SkillIndex>>> {
+    if pushed.is_empty() {
+        return Ok(None);
+    }
+    if pushed.len() > PUSHED_SKILLS_MAX_COUNT {
+        anyhow::bail!(
+            "too many pushed skills: {} (max {PUSHED_SKILLS_MAX_COUNT})",
+            pushed.len()
+        );
+    }
+    let total_bytes: usize = pushed.iter().map(|s| s.body.len()).sum();
+    if total_bytes > PUSHED_SKILLS_MAX_BYTES {
+        anyhow::bail!("pushed skills total {total_bytes} bytes (max {PUSHED_SKILLS_MAX_BYTES})");
+    }
+    let skills: Vec<harness_agent::skills::PushedSkill> = pushed
+        .iter()
+        .map(|s| harness_agent::skills::PushedSkill {
+            name: s.name.clone(),
+            content: s.body.clone(),
+            sha256: s.sha256.clone(),
+        })
+        .collect();
+    let mut index = harness_agent::skills::SkillIndex::default();
+    index
+        .add_pushed(&skills)
+        .context("pushed skills rejected")?;
+    Ok(Some(Arc::new(index)))
+}
+
+#[cfg(feature = "acp")]
+pub(super) fn history_text_chars(entries: &[HistoryEntry]) -> usize {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            HistoryEntry::Turn { text, .. } => text.chars().count(),
+            HistoryEntry::Tool { summary, .. } => summary.chars().count(),
+            HistoryEntry::Subagent { task_summary, .. } => task_summary.chars().count(),
+            HistoryEntry::Meta { .. } => 0,
+        })
+        .sum()
+}
+
+/// Compacts an oversized resumed conversation before the task prompt. Claude backends get
+/// `/compact`; other backends keep the bounded replay that `format_replay_context` applies.
+/// A failed or slow compact is logged and the task proceeds.
+#[cfg(feature = "acp")]
+pub(super) async fn compact_oversized_resume(
+    rt: &Arc<WorkerRuntime>,
+    session: &AcpSession,
+    backend: BackendPreset,
+    sid: &str,
+) {
+    let sid_owned = sid.to_string();
+    let loaded =
+        tokio::task::spawn_blocking(move || HistoryStore::default_store().load_entries(&sid_owned))
+            .await;
+    let entries = match loaded {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(err)) => {
+            wlog!(rt, warn: "resume size check skipped for `{sid}`: {err:#}");
+            return;
+        }
+        Err(err) => {
+            wlog!(rt, warn: "resume size check skipped for `{sid}`: {err}");
+            return;
+        }
+    };
+    if entries.len() <= RESUME_COMPACT_MAX_ENTRIES
+        && history_text_chars(&entries) <= RESUME_COMPACT_MAX_CHARS
+    {
+        return;
+    }
+    match backend {
+        BackendPreset::Claude | BackendPreset::ClaudeAdapter => {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(RESUME_COMPACT_TIMEOUT_SECS),
+                session.run_agent_command(RESUME_COMPACT_COMMAND),
+            )
+            .await;
+            match outcome {
+                Ok(Ok(_)) => wlog!(
+                    rt,
+                    info: "compacted resumed session `{sid}` ({} history entries)",
+                    entries.len()
+                ),
+                Ok(Err(err)) => {
+                    wlog!(rt, warn: "compact of resumed session `{sid}` failed; continuing: {err:#}")
+                }
+                Err(_) => wlog!(
+                    rt,
+                    warn: "compact of resumed session `{sid}` timed out after {RESUME_COMPACT_TIMEOUT_SECS}s; continuing"
+                ),
+            }
+        }
+        _ => wlog!(
+            rt,
+            info: "resumed session `{sid}` has {} history entries; replay stays bounded by the history format cap",
+            entries.len()
+        ),
+    }
+}
+
+#[cfg(feature = "acp")]
+pub(super) async fn execute_fleet_task(
+    rt: &Arc<WorkerRuntime>,
+    params: RunTaskParams,
+    mut cancel_rx: watch::Receiver<bool>,
+    active_session_id: Arc<std::sync::Mutex<Option<String>>>,
+    usage_out: &mut Option<Value>,
+) -> (Option<String>, Option<String>) {
+    if *cancel_rx.borrow() {
+        return (
+            Some("cancelled".to_string()),
+            Some("task cancelled".to_string()),
+        );
+    }
+
+    let task_scope = rt
+        .active_tasks
+        .lock()
+        .await
+        .get(&params.task_id)
+        .map(|e| e.scope.clone())
+        .unwrap_or_default();
+    // A project task is confined to its directory whatever the worker-level flag says.
+    let (cwd, allow_outside) = match params.subdir.as_deref() {
+        Some(rel) => match scope::resolve_subdir(&rt.guard, rel) {
+            Ok(dir) => (dir, false),
+            Err(err) => return (None, Some(format!("invalid subdir: {err:#}"))),
+        },
+        None => (
+            rt.guard.root().to_path_buf(),
+            rt.cfg.allow_outside_workspace,
+        ),
+    };
+    let task_guard =
+        match WorkspaceGuard::with_scope(cwd.clone(), allow_outside, task_scope.clone()) {
+            Ok(guard) => guard,
+            Err(err) => return (None, Some(format!("{err:#}"))),
+        };
+
+    let resume_session = if let Some(ref sid) = params.resume_session {
+        if let Err(err) = validate_session_id(sid) {
+            return (None, Some(format!("invalid resume_session id: {err}")));
+        }
+        if !rt.cfg.persist_history {
+            return (
+                None,
+                Some(
+                    "session resume requires --history (persist_history) on the worker".to_string(),
+                ),
+            );
+        }
+        let session_cwd = cwd.clone();
+        let sid_owned = sid.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            let store = HistoryStore::default_store();
+            session_in_worker_cwd(&store, &session_cwd, &sid_owned)
+        })
+        .await;
+        match check {
+            Ok(Ok(true)) => Some(sid.clone()),
+            Ok(Ok(false)) => {
+                return (
+                    None,
+                    Some(format!(
+                        "session `{sid}` not found in this worker's workspace"
+                    )),
+                );
+            }
+            Ok(Err(err)) => {
+                return (
+                    None,
+                    Some(format!("failed to check session history: {err:#}")),
+                );
+            }
+            Err(err) => return (None, Some(format!("session check task failed: {err}"))),
+        }
+    } else {
+        None
+    };
+
+    let backend = match params
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => match parse_backend_name(name) {
+            Ok(b) => b,
+            Err(err) => return (None, Some(format!("{err:#}"))),
+        },
+        None => BackendPreset::Agy,
+    };
+
+    for grant in &params.scope_grants {
+        if let Err(err) = rt.admit_l2_grant(&params.task_id, grant, &task_scope) {
+            return (None, Some(format!("scope grant refused: {err}")));
+        }
+    }
+
+    let permission = scope::task_permission(
+        params.permission,
+        rt.permission_mode().await,
+        rt.cfg.allow_project_auto_all,
+        params.subdir.is_some(),
+    );
+    // Unattended `auto-all` on a project is only as safe as its sandbox. `task_guard` is
+    // confined here, so this is `None` exactly when bwrap is unavailable.
+    if params.subdir.is_some()
+        && permission == PermissionMode::AutoAll
+        && build_interactive_shell_command(&task_guard).await.is_none()
+    {
+        return (
+            None,
+            Some(
+                "unattended project auto-all requires bubblewrap (bwrap), which is not available on this worker"
+                    .to_string(),
+            ),
+        );
+    }
+    let mut tools = advertised_tools(&rt.cfg);
+    let subagents = params.subdir.is_none() || rt.cfg.allow_task_subagents;
+    if !subagents {
+        tools.retain(|t| t != "subagent");
+    }
+    let hcfg = HarnessConfig {
+        backend,
+        custom_cmd: None,
+        cwd,
+        permission,
+        allow_agent_tools: false,
+        allowed_tools: Some(tools),
+        allow_outside_workspace: allow_outside,
+        show_thoughts: params.show_thoughts,
+        disable_mcp: false,
+        model: params.model.clone(),
+        reasoning: params.reasoning.clone(),
+        resume_session,
+        persist_history: rt.cfg.persist_history,
+    };
+
+    // Server-pushed skills: in memory, task-scoped, hash-verified. Host `user:` skills never load.
+    let task_skills = match build_pushed_skill_index(&params.skills) {
+        Ok(index) => index,
+        Err(err) => return (None, Some(format!("{err:#}"))),
+    };
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let pump_rpc = rt.rpc.clone();
+    let pump_task_id = params.task_id.clone();
+    let pump_log = rt.log.clone();
+    let approval_timeout_secs = rt
+        .cfg
+        .approval_timeout_secs
+        .clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
+    let show_thoughts = params.show_thoughts;
+    let interactive = permission == PermissionMode::Ask;
+    let pump_task = tokio::spawn(async move {
+        let mut seq: u64 = 0;
+        while let Some(ev) = ev_rx.recv().await {
+            if matches!(ev, HarnessEvent::ThoughtChunk(_)) && !show_thoughts {
+                continue;
+            }
+            match ev {
+                // The escalation binding makes every session prompt; only `ask` forwards.
+                HarnessEvent::PermissionPrompt(pending) if !interactive => {
+                    let _ = pending.reply.send(PermissionDecision::Reject);
+                }
+                HarnessEvent::PermissionPrompt(pending) => {
+                    let rpc = pump_rpc.clone();
+                    let task_id = pump_task_id.clone();
+                    let log = pump_log.clone();
+                    tokio::spawn(async move {
+                        handle_remote_permission_prompt(
+                            rpc,
+                            log,
+                            task_id,
+                            pending,
+                            approval_timeout_secs,
+                        )
+                        .await;
+                    });
+                }
+                other => {
+                    if let Some(ev_json) = crate::acp::callbacks::event_to_json(&other) {
+                        seq += 1;
+                        let _ = pump_rpc
+                            .notify(
+                                "fleet/event",
+                                json!({
+                                    "task_id": pump_task_id,
+                                    "seq": seq,
+                                    "event": ev_json,
+                                }),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    });
+
+    // The advisor is reached through `subagent`.
+    let advisor = params.advisor.clone().filter(|a| a.enabled && subagents);
+    let target = RemoteSubagentTarget {
+        server_addr: rt.cfg.server.clone(),
+        token: None,
+        fleet: Some(FleetTicket {
+            task_id: params.task_id.clone(),
+            ticket: params.ticket.clone(),
+        }),
+        tls: rt.cfg.tls.clone(),
+        advisor: advisor.clone(),
+    };
+
+    let escalation = EscalationContext::new(
+        Arc::new(escalation::FleetEscalator {
+            rt: Arc::clone(rt),
+            task_id: params.task_id.clone(),
+            permission,
+            scope: task_scope,
+        }),
+        Some(rt.guard.root().to_path_buf()),
+    );
+    // Always scoped, so a session never inherits an outer skill index (None = no skill_read).
+    let connect_fut = with_escalation_context(
+        Some(escalation.clone()),
+        harness_agent::skills::with_skill_index(
+            task_skills.clone(),
+            AcpSession::connect_remote_target(
+                &target,
+                Some(backend),
+                &hcfg,
+                task_guard.clone(),
+                ev_tx,
+                interactive,
+                0,
+            ),
+        ),
+    );
+    tokio::pin!(connect_fut);
+    let mut session = tokio::select! {
+        res = &mut connect_fut => match res {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = tokio::time::timeout(Duration::from_millis(200), pump_task).await;
+                return (None, Some(format!("{err:#}")));
+            }
+        },
+        _ = wait_cancelled(&mut cancel_rx) => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), pump_task).await;
+            return (Some("cancelled".to_string()), Some("task cancelled".to_string()));
+        }
+    };
+    if let Ok(mut guard) = active_session_id.lock() {
+        *guard = Some(session.session_id().to_string());
+    }
+
+    session.set_escalation(EscalationBinding::top_level(
+        task_guard,
+        Some(escalation.clone()),
+    ));
+
+    if let Some(index) = task_skills {
+        let block = harness_agent::skills::render_index(&index, &params.prompt);
+        session.set_skill_index(index, block);
+    }
+
+    if let Some(sid) = params.resume_session.as_deref() {
+        compact_oversized_resume(rt, &session, backend, sid).await;
+    }
+
+    let effective_prompt = if let Some(ref pol) = advisor {
+        format!(
+            "[Advisor enabled] You may consult a senior advisor model (up to {} calls, read-only) via `subagent(action=\"advise\", prompt=\"...\")` ONLY when genuinely stuck on a hard decision or blocker. Otherwise solve directly.\n\n{}",
+            pol.effective_max_calls(),
+            params.prompt
+        )
+    } else {
+        params.prompt.clone()
+    };
+
+    let timeout_secs = params
+        .timeout_secs
+        .unwrap_or(rt.cfg.max_task_secs)
+        .min(rt.cfg.max_task_secs);
+    let timeout_dur = Duration::from_secs(timeout_secs);
+    let result = {
+        let prompt_fut =
+            with_escalation_context(Some(escalation), session.prompt(&effective_prompt));
+        tokio::pin!(prompt_fut);
+        let sleep_fut = tokio::time::sleep(timeout_dur);
+        tokio::pin!(sleep_fut);
+
+        tokio::select! {
+            res = &mut prompt_fut => match res {
+                Ok(sr) => (Some(sr), None),
+                Err(err) => (None, Some(format!("{err:#}"))),
+            },
+            _ = &mut sleep_fut => {
+                let _ = session.cancel().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut prompt_fut).await;
+                (
+                    Some("timeout".to_string()),
+                    Some(format!("task timed out after {timeout_secs}s")),
+                )
+            }
+            _ = wait_cancelled(&mut cancel_rx) => {
+                let _ = session.cancel().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut prompt_fut).await;
+                (Some("cancelled".to_string()), Some("task cancelled".to_string()))
+            }
+        }
+    };
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let total = session.usage_stats().total;
+    *usage_out = Some(json!({
+        "input": total.input,
+        "output": total.output,
+        "cache_read": total.cached_read,
+    }));
+    session.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), pump_task).await;
+    result
+}
+
+/// Maps a server `allow`/`deny` decision to a worker-local `PermissionDecision`.
+///
+/// Always selects from the worker's own `options` (never trusting server-supplied option IDs)
+/// and never produces `AllowAlways` for remote approvals.
+#[cfg(feature = "acp")]
+pub(super) fn select_remote_permission_decision(
+    allow: bool,
+    options: &[PermissionOption],
+) -> PermissionDecision {
+    if !allow {
+        return PermissionDecision::Reject;
+    }
+    if let Some(opt) = options.iter().find(|o| o.kind == "allow_once").or_else(|| {
+        options
+            .iter()
+            .find(|o| o.kind.starts_with("allow") && o.kind != "allow_always")
+    }) {
+        PermissionDecision::SelectOption(opt.option_id.clone())
+    } else {
+        PermissionDecision::Reject
+    }
+}
+
+/// One `fleet/permission_request` round trip; `None` on timeout or transport failure.
+#[cfg(feature = "acp")]
+pub(super) async fn request_remote_permission(
+    rpc: &RpcClient,
+    payload: Value,
+    timeout_secs: u64,
+) -> Option<Value> {
+    let rpc_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
+    tokio::time::timeout(
+        rpc_timeout,
+        rpc.request("fleet/permission_request", payload),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+#[cfg(feature = "acp")]
+pub(super) async fn handle_remote_permission_prompt(
+    rpc: RpcClient,
+    log: WorkerLog,
+    task_id: String,
+    pending: PendingPermission,
+    timeout_secs: u64,
+) {
+    let title = truncate_chars(&pending.title, APPROVAL_TITLE_MAX_CHARS);
+    let summary = truncate_chars(&pending.summary, APPROVAL_SUMMARY_MAX_CHARS);
+    let req_params = PermissionRequestParams {
+        task_id: task_id.clone(),
+        title: title.clone(),
+        kind: pending.kind.clone(),
+        summary,
+        timeout_secs: Some(timeout_secs),
+    };
+    let allow = match serde_json::to_value(&req_params) {
+        Ok(payload) => request_remote_permission(&rpc, payload, timeout_secs)
+            .await
+            .is_some_and(|v| v.get("decision").and_then(Value::as_str) == Some("allow")),
+        Err(_) => false,
+    };
+    let decision = select_remote_permission_decision(allow, &pending.options);
+    let decision_label = match &decision {
+        PermissionDecision::SelectOption(_) => "allow",
+        PermissionDecision::AllowAlways(_) | PermissionDecision::Reject => "deny",
+    };
+    wlog!(
+        log,
+        "permission_request task={} title={} decision={}",
+        task_id,
+        title,
+        decision_label
+    );
+    let _ = pending.reply.send(decision);
+}

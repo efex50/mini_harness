@@ -10,9 +10,11 @@ pub use toolset::*;
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
 
 pub const HARNESS_MCP_SERVER_NAME: &str = "mini-harness";
 pub const HARNESS_TOOL_NAMES: &[&str] =
@@ -68,20 +70,420 @@ pub fn set_tool_output_limits(limits: ToolOutputLimits) {
 /// Alias kept for API clarity: result of executing a harness tool.
 pub type ToolOutput = ToolResult;
 
+/// Upper bound on the lifetime of a grant built from a wire [`ScopeGrantSpec`].
+pub const SCOPE_GRANT_MAX_TTL_SECS: u64 = 3600;
+/// Upper bound on the grants held by one [`ScopeSet`].
+pub const SCOPE_MAX_GRANTS: usize = 64;
+
+/// Credential directories (relative to `$HOME`) that no grant may touch or contain.
+const CREDENTIAL_DIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".config/mini_harness",
+    ".config/gcloud",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeAccess {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantOrigin {
+    Parent,
+    Project,
+    Human,
+    Lease,
+}
+
+/// Wire form of a [`ScopeGrant`]. `path` must be absolute and canonical on the receiving host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeGrantSpec {
+    pub grant_id: String,
+    pub path: String,
+    pub access: ScopeAccess,
+    pub origin: GrantOrigin,
+    pub task_id: String,
+    pub ttl_secs: u64,
+    pub max_uses: Option<u32>,
+}
+
+impl ScopeGrantSpec {
+    /// Starts the grant's monotonic deadline at `now`; the TTL is capped at
+    /// [`SCOPE_GRANT_MAX_TTL_SECS`]. Path validation happens in [`ScopeSet::insert`].
+    pub fn to_grant(&self, now: Instant) -> anyhow::Result<ScopeGrant> {
+        if self.ttl_secs == 0 {
+            bail!("scope grant ttl_secs must be positive");
+        }
+        let ttl = Duration::from_secs(self.ttl_secs.min(SCOPE_GRANT_MAX_TTL_SECS));
+        Ok(ScopeGrant {
+            grant_id: self.grant_id.clone(),
+            path: PathBuf::from(&self.path),
+            access: self.access,
+            origin: self.origin,
+            task_id: self.task_id.clone(),
+            expires_at: now + ttl,
+            max_uses: self.max_uses,
+            uses: 0,
+        })
+    }
+}
+
+/// One time-boxed permission to reach a path outside the workspace root.
+#[derive(Debug, Clone)]
+pub struct ScopeGrant {
+    pub grant_id: String,
+    pub path: PathBuf,
+    pub access: ScopeAccess,
+    pub origin: GrantOrigin,
+    pub task_id: String,
+    pub expires_at: Instant,
+    pub max_uses: Option<u32>,
+    pub uses: u32,
+}
+
+impl ScopeGrant {
+    fn is_active(&self, now: Instant) -> bool {
+        self.expires_at > now && self.max_uses.is_none_or(|max| self.uses < max)
+    }
+
+    fn covers(&self, path: &Path, access: ScopeAccess) -> bool {
+        (self.access == ScopeAccess::Write || access == ScopeAccess::Read)
+            && path.starts_with(&self.path)
+    }
+}
+
+/// Shared set of [`ScopeGrant`]s. Clones share state; [`ScopeSet::attenuate`] builds a child.
+#[derive(Debug, Clone, Default)]
+pub struct ScopeSet {
+    grants: Arc<RwLock<Vec<ScopeGrant>>>,
+    /// Roots of the guards using this set; no grant may be an ancestor of (or equal to) one.
+    roots: Arc<RwLock<Vec<PathBuf>>>,
+    /// Parent set and the child root used to filter what is inherited from it.
+    parent: Option<(Arc<ScopeSet>, PathBuf)>,
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|p| p.into_inner())
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|p| p.into_inner())
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// True for `.git/hooks`, `.git/config` and anything below them.
+fn is_protected_git_path(path: &Path) -> bool {
+    let mut after_git = false;
+    for comp in path.components() {
+        let name = comp.as_os_str();
+        if after_git && (name == "hooks" || name == "config") {
+            return true;
+        }
+        after_git = name == ".git";
+    }
+    false
+}
+
+/// True for `.mini_harness/skills`, `.mini_harness/manager/skills` and anything below them.
+/// Agents must not write these: repo-local skills would otherwise poison future sessions.
+fn is_protected_skill_path(path: &Path) -> bool {
+    let names: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
+    names.windows(2).any(|w| w[0] == ".mini_harness" && w[1] == "skills")
+        || names
+            .windows(3)
+            .any(|w| w[0] == ".mini_harness" && w[1] == "manager" && w[2] == "skills")
+}
+
+fn credential_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = home_dir() {
+        out.extend(CREDENTIAL_DIRS.iter().map(|rel| home.join(rel)));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(xdg).join("mini_harness"));
+    }
+    // A credential directory may itself be a symlink: deny its target too.
+    let targets: Vec<PathBuf> = out
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    out.extend(targets);
+    out
+}
+
+/// True when `path` still names a canonical, existing, non-symlink file or directory.
+fn is_canonical_target(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() || m.is_dir())
+        && std::fs::canonicalize(path).is_ok_and(|c| c.as_os_str() == path.as_os_str())
+}
+
+fn validate_grant_path(path: &Path) -> anyhow::Result<()> {
+    let shown = path.display();
+    if !path.is_absolute() || !is_canonical_target(path) {
+        bail!(
+            "scope grant path must be a canonical, existing, non-symlink file or directory: {shown}"
+        );
+    }
+    if path.parent().is_none() {
+        bail!("scope grant cannot cover the filesystem root");
+    }
+    if let Some(home) = home_dir() {
+        let home = std::fs::canonicalize(&home).unwrap_or(home);
+        if home.starts_with(path) {
+            bail!("scope grant cannot cover $HOME or an ancestor of it: {shown}");
+        }
+    }
+    if is_protected_git_path(path) {
+        bail!("scope grant cannot target .git/hooks or .git/config: {shown}");
+    }
+    if credential_paths()
+        .iter()
+        .any(|deny| path.starts_with(deny) || deny.starts_with(path))
+    {
+        bail!("scope grant overlaps a credential directory: {shown}");
+    }
+    Ok(())
+}
+
+impl ScopeSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validates and stores a grant.
+    pub fn insert(&self, grant: ScopeGrant) -> anyhow::Result<()> {
+        if grant.grant_id.is_empty() || grant.task_id.is_empty() {
+            bail!("scope grant needs a grant_id and a task_id");
+        }
+        if grant.max_uses == Some(0) {
+            bail!("scope grant max_uses must be positive");
+        }
+        validate_grant_path(&grant.path)?;
+        // Held across the push so a concurrent `register_root` cannot slip in between.
+        // L1 (`GrantOrigin::Parent`) grants may widen a subagent rooted at `projA/sub` up to
+        // its parent's scope (e.g. `projA`), while non-Parent grants (L2/L3) may never cover
+        // this guard's own workspace root. Parent-origin grants still cannot cover the parent's
+        // ancestor roots or `$HOME`/`/`.
+        let roots = read_lock(&self.roots);
+        if grant.origin != GrantOrigin::Parent {
+            if let Some(root) = roots.iter().find(|r| r.starts_with(&grant.path)) {
+                bail!(
+                    "scope grant {} covers the workspace root {}",
+                    grant.path.display(),
+                    root.display()
+                );
+            }
+        } else if let Some((parent, _)) = &self.parent {
+            let parent_roots = read_lock(&parent.roots);
+            if let Some(root) = parent_roots
+                .iter()
+                .find(|r| r.starts_with(&grant.path) && r.as_path() != grant.path.as_path())
+            {
+                bail!(
+                    "parent scope grant {} covers an ancestor of parent root {}",
+                    grant.path.display(),
+                    root.display()
+                );
+            }
+        }
+        let mut grants = write_lock(&self.grants);
+        if grants.iter().any(|g| g.grant_id == grant.grant_id) {
+            bail!("scope grant id `{}` is already in use", grant.grant_id);
+        }
+        if grants.len() >= SCOPE_MAX_GRANTS {
+            bail!("too many scope grants");
+        }
+        grants.push(grant);
+        Ok(())
+    }
+
+    fn register_root(&self, root: &Path) -> anyhow::Result<()> {
+        let mut roots = write_lock(&self.roots);
+        if let Some(grant) = read_lock(&self.grants)
+            .iter()
+            .find(|g| g.origin != GrantOrigin::Parent && root.starts_with(&g.path))
+        {
+            bail!(
+                "scope grant {} covers the workspace root {}",
+                grant.path.display(),
+                root.display()
+            );
+        }
+        if !roots.iter().any(|r| r == root) {
+            roots.push(root.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// Drops expired grants from this set (a parent sweeps its own).
+    pub fn sweep_expired(&self) {
+        let now = Instant::now();
+        write_lock(&self.grants).retain(|g| g.expires_at > now);
+    }
+
+    /// Revokes every grant of `task_id` held by this set; children lose inherited ones too.
+    pub fn end_task(&self, task_id: &str) {
+        write_lock(&self.grants).retain(|g| g.task_id != task_id);
+    }
+
+    /// Unexpired, unexhausted grants, including those inherited from a parent.
+    pub fn active_grants(&self) -> Vec<ScopeGrant> {
+        let now = Instant::now();
+        let mut out: Vec<ScopeGrant> = read_lock(&self.grants)
+            .iter()
+            .filter(|g| g.is_active(now))
+            .cloned()
+            .collect();
+        if let Some((parent, sub_root)) = &self.parent {
+            out.extend(
+                parent
+                    .active_grants()
+                    .into_iter()
+                    .filter(|g| !sub_root.starts_with(&g.path)),
+            );
+        }
+        out
+    }
+
+    /// Finds an active grant covering `path`, preferring one without a use limit.
+    fn find(&self, path: &Path, access: ScopeAccess, consume: bool, below: &[&Path]) -> bool {
+        let now = Instant::now();
+        {
+            let mut grants = write_lock(&self.grants);
+            let usable = |g: &ScopeGrant| {
+                g.is_active(now)
+                    && g.covers(path, access)
+                    && !below.iter().any(|root| root.starts_with(&g.path))
+            };
+            let found = grants
+                .iter()
+                .position(|g| g.max_uses.is_none() && usable(g))
+                .or_else(|| grants.iter().position(usable));
+            if let Some(index) = found {
+                if consume {
+                    grants[index].uses = grants[index].uses.saturating_add(1);
+                }
+                return true;
+            }
+        }
+        let Some((parent, sub_root)) = &self.parent else {
+            return false;
+        };
+        let mut below = below.to_vec();
+        below.push(sub_root);
+        parent.find(path, access, consume, &below)
+    }
+
+    fn check(&self, path: &Path, access: ScopeAccess, consume: bool) -> bool {
+        if access == ScopeAccess::Write
+            && (is_protected_git_path(path) || is_protected_skill_path(path))
+        {
+            return false;
+        }
+        self.find(path, access, consume, &[])
+    }
+
+    /// Whether a grant covers `canonical_path`; a match consumes one use.
+    pub fn allows(&self, canonical_path: &Path, access: ScopeAccess) -> bool {
+        self.check(canonical_path, access, true)
+    }
+
+    /// Like [`ScopeSet::allows`] without consuming a use (attenuation check). `path` must be
+    /// canonical.
+    pub fn is_subset(&self, path: &Path, access: ScopeAccess) -> bool {
+        self.check(path, access, false)
+    }
+
+    /// Child set for an agent rooted at `sub_root`. It sees this set's live grants (sharing their
+    /// expiry, revocation and use budget) except those covering `sub_root` itself; grants
+    /// inserted into the child never reach the parent.
+    pub fn attenuate(&self, sub_root: &Path) -> ScopeSet {
+        let sub_root = std::fs::canonicalize(sub_root).unwrap_or_else(|_| sub_root.to_path_buf());
+        ScopeSet {
+            grants: Arc::default(),
+            roots: Arc::new(RwLock::new(vec![sub_root.clone()])),
+            parent: Some((Arc::new(self.clone()), sub_root)),
+        }
+    }
+
+    /// Grants to bind into a shell sandbox rooted at `root`, consuming one use of each.
+    /// Paths that are no longer canonical non-symlinks are left out. Sorted parents first.
+    pub(crate) fn take_shell_binds(&self, root: &Path) -> Vec<(PathBuf, ScopeAccess)> {
+        let mut active = self.active_grants();
+        // Parents before children; Write before Read on the same path.
+        active.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then((a.access == ScopeAccess::Read).cmp(&(b.access == ScopeAccess::Read)))
+        });
+        let mut binds: Vec<(PathBuf, ScopeAccess)> = Vec::new();
+        for grant in active {
+            // Inside the root is already bound; a narrower grant must not downgrade a wider one.
+            let redundant = grant.path.starts_with(root)
+                || binds.iter().any(|(path, access)| {
+                    grant.path.starts_with(path)
+                        && (*access == ScopeAccess::Write || grant.access == ScopeAccess::Read)
+                });
+            if redundant || !is_canonical_target(&grant.path) {
+                continue;
+            }
+            if self.find(&grant.path, grant.access, true, &[]) {
+                binds.push((grant.path, grant.access));
+            }
+        }
+        binds
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceGuard {
     root: PathBuf,
     allow_outside: bool,
+    scope: ScopeSet,
 }
 
 impl WorkspaceGuard {
     pub fn new(root: PathBuf, allow_outside: bool) -> anyhow::Result<Self> {
+        Self::with_scope(root, allow_outside, ScopeSet::new())
+    }
+
+    /// Guard whose reach is `root` plus the grants in `scope`. Fails if a grant covers `root`.
+    /// For a child agent pass `parent.scope().attenuate(&root)` rather than a clone.
+    pub fn with_scope(root: PathBuf, allow_outside: bool, scope: ScopeSet) -> anyhow::Result<Self> {
         let canonical = std::fs::canonicalize(&root)
             .with_context(|| format!("failed to canonicalize workspace root {}", root.display()))?;
+        scope.register_root(&canonical)?;
         Ok(Self {
             root: canonical,
             allow_outside,
+            scope,
         })
+    }
+
+    pub fn scope(&self) -> &ScopeSet {
+        &self.scope
+    }
+
+    pub fn has_active_grants(&self) -> bool {
+        !self.scope.active_grants().is_empty()
+    }
+
+    /// Whether this guard could delegate `canonical_path` to a child (consumes no use).
+    pub fn can_delegate(&self, canonical_path: &Path, access: ScopeAccess) -> bool {
+        canonical_path.starts_with(&self.root) || self.scope.is_subset(canonical_path, access)
     }
 
     pub fn root(&self) -> &Path {
@@ -93,12 +495,24 @@ impl WorkspaceGuard {
     }
 
     pub fn resolve_existing(&self, raw: &str) -> anyhow::Result<PathBuf> {
+        self.resolve_existing_with(raw, true)
+    }
+
+    /// `consume = false` checks grants without spending a use.
+    pub(crate) fn resolve_existing_with(
+        &self,
+        raw: &str,
+        consume: bool,
+    ) -> anyhow::Result<PathBuf> {
         if raw.trim().is_empty() {
             bail!("path cannot be empty");
         }
         let candidate = self.join_raw(raw);
         let normalized = lexical_normalize(&candidate);
-        if !self.allow_outside && !normalized.starts_with(&self.root) {
+        if !self.allow_outside
+            && !normalized.starts_with(&self.root)
+            && !self.scope.is_subset(&normalized, ScopeAccess::Read)
+        {
             bail!("path escapes workspace root: {raw}");
         }
         let canonical = match std::fs::canonicalize(&candidate) {
@@ -110,7 +524,7 @@ impl WorkspaceGuard {
                 return Err(err).with_context(|| format!("failed to resolve path: {raw}"));
             }
         };
-        self.ensure_within_root(&canonical, raw)?;
+        self.check_scope(&canonical, ScopeAccess::Read, raw, consume)?;
         Ok(canonical)
     }
 
@@ -125,7 +539,7 @@ impl WorkspaceGuard {
                 if candidate.exists() {
                     let canonical = std::fs::canonicalize(&candidate)
                         .with_context(|| format!("failed to resolve path: {raw}"))?;
-                    self.ensure_within_root(&canonical, raw)?;
+                    self.check_scope(&canonical, ScopeAccess::Write, raw, true)?;
                     return Ok(canonical);
                 }
                 bail!("refusing to write through dangling symlink: {raw}");
@@ -158,8 +572,6 @@ impl WorkspaceGuard {
 
         let canon_ancestor = std::fs::canonicalize(cur)
             .with_context(|| format!("failed to canonicalize ancestor for path: {raw}"))?;
-        self.ensure_within_root(&canon_ancestor, raw)?;
-
         let mut resolved = canon_ancestor;
         for part in tail.into_iter().rev() {
             if part == ".." {
@@ -167,6 +579,8 @@ impl WorkspaceGuard {
             }
             resolved.push(part);
         }
+        // Checked on the full path so a new `.git/hooks/...` tail cannot slip through a grant.
+        self.check_scope(&resolved, ScopeAccess::Write, raw, true)?;
         Ok(resolved)
     }
 
@@ -187,14 +601,42 @@ impl WorkspaceGuard {
         }
     }
 
-    fn ensure_within_root(&self, canonical: &Path, raw: &str) -> anyhow::Result<()> {
-        if !self.allow_outside && !canonical.starts_with(&self.root) {
-            bail!(
-                "path escapes workspace root ({}): {raw}",
-                self.root.display()
-            );
+    /// Read-access form of [`WorkspaceGuard::ensure_within_scope`].
+    pub fn ensure_within_root(&self, path: &Path) -> anyhow::Result<()> {
+        self.ensure_within_scope(path, ScopeAccess::Read)
+    }
+
+    /// Checks an already canonical path against the root and the grants (consumes a use when a
+    /// grant is what allows it).
+    pub fn ensure_within_scope(&self, path: &Path, access: ScopeAccess) -> anyhow::Result<()> {
+        if !self.allow_outside
+            && (!path.is_absolute() || path.components().any(|c| c == Component::ParentDir))
+        {
+            bail!("scope check needs a canonical path: {}", path.display());
         }
-        Ok(())
+        self.check_scope(path, access, &path.display().to_string(), true)
+    }
+
+    fn check_scope(
+        &self,
+        canonical: &Path,
+        access: ScopeAccess,
+        raw: &str,
+        consume: bool,
+    ) -> anyhow::Result<()> {
+        if access == ScopeAccess::Write && is_protected_skill_path(canonical) {
+            bail!("refusing write to protected harness skill path: {raw}");
+        }
+        if self.allow_outside
+            || canonical.starts_with(&self.root)
+            || self.scope.check(canonical, access, consume)
+        {
+            return Ok(());
+        }
+        bail!(
+            "path escapes workspace root ({}): {raw}",
+            self.root.display()
+        );
     }
 }
 
@@ -632,6 +1074,57 @@ mod tests {
         assert!(guard.resolve_for_write("../outside/new_ext.txt").is_ok());
     }
 
+    #[tokio::test]
+    async fn scope_grant_smoke() {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let (ws, other) = (base.join("ws"), base.join("other"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(other.join(".git/hooks")).unwrap();
+        std::fs::write(other.join("a.txt"), "one").unwrap();
+        let guard = WorkspaceGuard::new(ws, false).unwrap();
+        let spec = |id: &str, path: &Path, max_uses| ScopeGrantSpec {
+            grant_id: id.into(),
+            path: path.display().to_string(),
+            access: ScopeAccess::Write,
+            origin: GrantOrigin::Human,
+            task_id: "t1".into(),
+            ttl_secs: 60,
+            max_uses,
+        };
+        let insert = |s: ScopeGrantSpec| guard.scope().insert(s.to_grant(Instant::now()).unwrap());
+        assert!(insert(spec("root", &base, None)).is_err());
+        assert!(insert(spec("hooks", &other.join(".git/hooks"), None)).is_err());
+        insert(spec("once", &other, Some(1))).unwrap();
+
+        // One edit call spends exactly one use.
+        let target = other.join("a.txt").display().to_string();
+        let args = serde_json::json!({"path": target, "old_text": "one", "new_text": "two"});
+        let first = execute_core_tool(&guard, "edit", args).await;
+        assert!(!first.is_error, "{}", first.output);
+        assert!(guard.resolve_existing(&target).is_err());
+
+        insert(spec("many", &other, None)).unwrap();
+        assert!(guard.resolve_for_write(&target).is_ok());
+        let hook = other.join(".git/hooks/pre-commit").display().to_string();
+        assert!(guard.resolve_for_write(&hook).is_err());
+        let child = guard.scope().attenuate(guard.root());
+        assert!(child.is_subset(&other, ScopeAccess::Write));
+
+        let shell = shell::ShellArgs {
+            command: format!("cat {target}"),
+            ..Default::default()
+        };
+        match shell::run_shell(&guard, shell).await {
+            Ok(out) => assert!(out.contains("two") && out.contains("bwrap"), "{out}"),
+            Err(err) => assert!(format!("{err:#}").contains("bwrap"), "{err:#}"),
+        }
+
+        guard.scope().end_task("t1");
+        assert!(!guard.has_active_grants() && child.active_grants().is_empty());
+        assert!(guard.resolve_existing(&target).is_err());
+    }
+
     #[test]
     fn core_tool_schemas_cover_core_tools() {
         let schemas = core_tool_schemas();
@@ -651,5 +1144,478 @@ mod tests {
         h.update(b"hel");
         h.update(b"lo\n");
         assert_eq!(h.finish(), content_hash(b"hello\n"));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // ScopeSet security coverage
+    // -----------------------------------------------------------------------------------------
+
+    use GrantOrigin::{Human, Lease, Parent, Project};
+    use ScopeAccess::{Read, Write};
+
+    struct Fx {
+        _tmp: tempfile::TempDir,
+        base: PathBuf,
+        ws: PathBuf,
+        other: PathBuf,
+    }
+
+    fn fixture() -> Fx {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = base.join("ws");
+        let other = base.join("other");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(other.join(".git/hooks")).unwrap();
+        std::fs::write(other.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(other.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        std::fs::write(other.join("a.txt"), "a").unwrap();
+        Fx {
+            _tmp: tmp,
+            base,
+            ws,
+            other,
+        }
+    }
+
+    fn grant(
+        id: &str,
+        path: &Path,
+        access: ScopeAccess,
+        origin: GrantOrigin,
+        task: &str,
+        max_uses: Option<u32>,
+    ) -> ScopeGrant {
+        ScopeGrant {
+            grant_id: id.into(),
+            path: path.to_path_buf(),
+            access,
+            origin,
+            task_id: task.into(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+            max_uses,
+            uses: 0,
+        }
+    }
+
+    fn s(p: &Path) -> String {
+        p.display().to_string()
+    }
+
+    #[test]
+    fn scope_rejects_dangerous_paths_for_every_origin() {
+        let fx = fixture();
+        let guard = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
+        let mut bad: Vec<(PathBuf, &str)> = vec![
+            (PathBuf::from("/"), "filesystem root"),
+            (PathBuf::from("other"), "relative path"),
+            (fx.ws.join("..").join("other"), "`..` component"),
+            (fx.base.join("missing"), "non-existent"),
+            (fx.other.join(".git/hooks"), ".git/hooks"),
+            (fx.other.join(".git/hooks/pre-commit"), "file below .git/hooks"),
+            (fx.other.join(".git/config"), ".git/config"),
+        ];
+        #[cfg(unix)]
+        {
+            let dir_link = fx.base.join("dir_link");
+            let file_link = fx.base.join("file_link");
+            std::os::unix::fs::symlink(&fx.other, &dir_link).unwrap();
+            std::os::unix::fs::symlink(fx.other.join("a.txt"), &file_link).unwrap();
+            bad.push((dir_link, "symlinked dir"));
+            bad.push((file_link, "symlinked file"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let home = PathBuf::from(home);
+            if let Ok(canon) = std::fs::canonicalize(&home) {
+                if let Some(parent) = canon.parent() {
+                    bad.push((parent.to_path_buf(), "ancestor of $HOME"));
+                }
+                bad.push((canon, "$HOME"));
+            }
+            bad.push((home.join(".ssh"), "~/.ssh"));
+            bad.push((home.join(".ssh/id_ed25519"), "~/.ssh key"));
+            bad.push((home.join(".aws"), "~/.aws"));
+        }
+        let mut n = 0;
+        for origin in [Parent, Project, Human, Lease] {
+            for access in [Read, Write] {
+                for (path, why) in &bad {
+                    n += 1;
+                    let got =
+                        guard
+                            .scope()
+                            .insert(grant(&format!("g{n}"), path, access, origin, "t1", None));
+                    assert!(got.is_err(), "{why} ({origin:?}/{access:?}) must be rejected");
+                }
+            }
+        }
+        assert!(!guard.has_active_grants());
+
+        // `$HOME` gets a dedicated, explicit error.
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+            && let Ok(canon) = std::fs::canonicalize(home)
+        {
+            let err = guard
+                .scope()
+                .insert(grant("home", &canon, Read, Human, "t1", None))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("$HOME"), "{err}");
+        }
+        let err = guard
+            .scope()
+            .insert(grant("slash", Path::new("/"), Read, Human, "t1", None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("filesystem root"), "{err}");
+    }
+
+    #[test]
+    fn scope_insert_rejects_malformed_grants() {
+        let fx = fixture();
+        let guard = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
+        let scope = guard.scope();
+        assert!(scope.insert(grant("", &fx.other, Read, Human, "t1", None)).is_err());
+        assert!(scope.insert(grant("g", &fx.other, Read, Human, "", None)).is_err());
+        assert!(scope.insert(grant("g", &fx.other, Read, Human, "t1", Some(0))).is_err());
+        scope.insert(grant("g", &fx.other, Read, Human, "t1", None)).unwrap();
+        assert!(
+            scope.insert(grant("g", &fx.other, Write, Human, "t1", None)).is_err(),
+            "duplicate grant id"
+        );
+        for i in 1..SCOPE_MAX_GRANTS {
+            scope
+                .insert(grant(&format!("cap{i}"), &fx.other, Read, Human, "t1", None))
+                .unwrap();
+        }
+        assert!(
+            scope
+                .insert(grant("overflow", &fx.other, Read, Human, "t1", None))
+                .is_err(),
+            "grant count is capped"
+        );
+    }
+
+    #[test]
+    fn scope_l2_l3_cannot_cover_guard_root_but_l1_parent_can_widen() {
+        let fx = fixture();
+        let proj = fx.base.join("projA");
+        let sub = proj.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(proj.join("shared.txt"), "s").unwrap();
+        let shared = s(&proj.join("shared.txt"));
+
+        let parent = WorkspaceGuard::new(proj.clone(), false).unwrap();
+        for (i, origin) in [Project, Human, Lease].into_iter().enumerate() {
+            for (j, path) in [&proj, &fx.base].into_iter().enumerate() {
+                let got = parent
+                    .scope()
+                    .insert(grant(&format!("p{i}{j}"), path, Read, origin, "t", None));
+                assert!(got.is_err(), "{origin:?} grant on {path:?} covers the root");
+            }
+        }
+
+        let child = WorkspaceGuard::with_scope(
+            sub.clone(),
+            false,
+            parent.scope().attenuate(&sub),
+        )
+        .unwrap();
+        assert!(child.resolve_existing(&shared).is_err(), "child starts confined");
+
+        // L2/L3 grants may not cover the child's own root.
+        for (i, origin) in [Project, Human, Lease].into_iter().enumerate() {
+            let got = child
+                .scope()
+                .insert(grant(&format!("c{i}"), &proj, Read, origin, "t", None));
+            assert!(got.is_err(), "{origin:?}");
+        }
+        // L1 can never reach above the parent's root.
+        let err = child
+            .scope()
+            .insert(grant("up", &fx.base, Read, Parent, "t", None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ancestor of parent root"), "{err}");
+
+        // L1 widening up to the parent's own root is allowed.
+        child
+            .scope()
+            .insert(grant("l1", &proj, Read, Parent, "t", None))
+            .unwrap();
+        assert!(child.resolve_existing(&shared).is_ok());
+        assert!(child.resolve_for_write(&shared).is_err(), "read grant only");
+        // It never leaks back into the parent's set.
+        assert!(!parent.has_active_grants());
+        assert!(child.has_active_grants());
+
+        // A grant registered before the root is refused when a guard tries to adopt it.
+        let pre = ScopeSet::new();
+        pre.insert(grant("pre", &proj, Read, Human, "t", None)).unwrap();
+        assert!(WorkspaceGuard::with_scope(sub.clone(), false, pre).is_err());
+    }
+
+    #[test]
+    fn attenuated_child_never_inherits_grants_covering_its_root() {
+        let fx = fixture();
+        let parent = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
+        parent
+            .scope()
+            .insert(grant("other", &fx.other, Write, Human, "t1", None))
+            .unwrap();
+        let sub = fx.ws.join("sub");
+        let child = parent.scope().attenuate(&sub);
+        assert!(child.is_subset(&fx.other.join("a.txt"), Write));
+        // A child-local grant is invisible to the parent.
+        let third = fx.base.join("third");
+        std::fs::create_dir_all(&third).unwrap();
+        child
+            .insert(grant("c-only", &third, Read, Human, "t1", None))
+            .unwrap();
+        assert!(child.is_subset(&third, Read));
+        assert!(!parent.scope().is_subset(&third, Read));
+        assert_eq!(child.active_grants().len(), 2);
+        assert_eq!(parent.scope().active_grants().len(), 1);
+
+        // A child rooted at (or below) a granted path does not inherit that grant.
+        let at_grant = parent.scope().attenuate(&fx.other);
+        assert!(at_grant.active_grants().is_empty());
+        assert!(!at_grant.is_subset(&fx.other.join("a.txt"), Write));
+        assert!(!at_grant.is_subset(&fx.other.join("a.txt"), Read));
+    }
+
+    #[test]
+    fn scope_expiry_max_uses_and_end_task() {
+        let fx = fixture();
+        let guard = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
+        let scope = guard.scope();
+        let a = fx.other.join("a.txt");
+
+        // Expired grants are inert and swept.
+        let mut expired = grant("old", &fx.other, Read, Human, "t1", None);
+        expired.expires_at = Instant::now();
+        scope.insert(expired).unwrap();
+        assert!(!guard.has_active_grants());
+        assert!(!scope.allows(&a, Read));
+        assert!(guard.resolve_existing(&s(&a)).is_err());
+        scope.sweep_expired();
+        // Swept, so the id is free again.
+        scope
+            .insert(grant("old", &fx.other, Read, Human, "t1", Some(2)))
+            .unwrap();
+
+        // Probing (is_subset) never spends a use; allows() does.
+        for _ in 0..5 {
+            assert!(scope.is_subset(&a, Read));
+        }
+        assert!(!scope.is_subset(&a, Write), "read grant never allows write");
+        assert!(scope.allows(&a, Read));
+        assert!(scope.allows(&a, Read));
+        assert!(!scope.allows(&a, Read), "max_uses exhausted");
+        assert!(!guard.has_active_grants());
+        assert!(guard.resolve_existing(&s(&a)).is_err());
+
+        // Wire TTLs are capped at SCOPE_GRANT_MAX_TTL_SECS; zero is invalid.
+        let now = Instant::now();
+        let mut spec = ScopeGrantSpec {
+            grant_id: "wire".into(),
+            path: s(&fx.other),
+            access: Read,
+            origin: Lease,
+            task_id: "t2".into(),
+            ttl_secs: 30 * 86_400,
+            max_uses: None,
+        };
+        let g = spec.to_grant(now).unwrap();
+        assert_eq!(
+            g.expires_at,
+            now + Duration::from_secs(SCOPE_GRANT_MAX_TTL_SECS)
+        );
+        assert_eq!(g.uses, 0);
+        spec.ttl_secs = 0;
+        assert!(spec.to_grant(now).is_err());
+
+        // Unlimited grants are preferred so use-limited ones are not burnt needlessly.
+        scope
+            .insert(grant("limited", &fx.other, Read, Human, "t2", Some(1)))
+            .unwrap();
+        scope.insert(g).unwrap();
+        for _ in 0..3 {
+            assert!(scope.allows(&a, Read));
+        }
+        let limited = scope
+            .active_grants()
+            .into_iter()
+            .find(|g| g.grant_id == "limited")
+            .expect("limited grant still active");
+        assert_eq!(limited.uses, 0);
+
+        // end_task revokes exactly that task's grants, for children too.
+        let third = fx.base.join("third");
+        std::fs::create_dir_all(&third).unwrap();
+        scope
+            .insert(grant("t3", &third, Write, Project, "t3", None))
+            .unwrap();
+        let child = scope.attenuate(&fx.ws.join("sub"));
+        assert_eq!(child.active_grants().len(), 3);
+        scope.end_task("t2");
+        assert!(!scope.allows(&a, Read));
+        let left: Vec<String> = child.active_grants().into_iter().map(|g| g.grant_id).collect();
+        assert_eq!(left, vec!["t3".to_string()]);
+        scope.end_task("t3");
+        assert!(!guard.has_active_grants());
+        assert!(child.active_grants().is_empty());
+        assert!(!child.is_subset(&third, Read));
+    }
+
+    #[test]
+    fn write_grant_still_protects_git_hooks_and_config() {
+        let fx = fixture();
+        let guard = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
+        guard
+            .scope()
+            .insert(grant("w", &fx.other, Write, Human, "t1", None))
+            .unwrap();
+        assert!(guard.resolve_for_write(&s(&fx.other.join("a.txt"))).is_ok());
+        assert!(guard.resolve_for_write(&s(&fx.other.join("new.txt"))).is_ok());
+        for target in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".git/hooks/post-checkout",
+            ".git/hooks/nested/x",
+        ] {
+            let raw = s(&fx.other.join(target));
+            assert!(guard.resolve_for_write(&raw).is_err(), "write to {target}");
+        }
+        // Reading them is fine.
+        assert!(guard.resolve_existing(&s(&fx.other.join(".git/config"))).is_ok());
+    }
+
+    #[test]
+    fn shell_bind_list_is_sorted_deduped_and_consumes_uses() {
+        let fx = fixture();
+        let guard = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
+        let third = fx.base.join("third");
+        let fourth = fx.base.join("fourth");
+        let inner = fx.other.join("inner");
+        let swap = fx.base.join("swap");
+        for d in [&third, &fourth, &inner, &swap] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let scope = guard.scope();
+        scope.insert(grant("w-other", &fx.other, Write, Human, "t", None)).unwrap();
+        scope.insert(grant("r-inner", &inner, Read, Human, "t", None)).unwrap();
+        scope.insert(grant("r-third", &third, Read, Project, "t", None)).unwrap();
+        scope.insert(grant("in-root", &fx.ws.join("sub"), Read, Human, "t", None)).unwrap();
+        scope.insert(grant("once", &fourth, Read, Lease, "t", Some(1))).unwrap();
+        scope.insert(grant("swap", &swap, Write, Human, "t", None)).unwrap();
+        #[cfg(unix)]
+        {
+            // Swapped for a symlink after the grant: must not be bound.
+            std::fs::remove_dir(&swap).unwrap();
+            std::os::unix::fs::symlink(&fx.other, &swap).unwrap();
+        }
+
+        let binds = scope.take_shell_binds(guard.root());
+        let mut expected = vec![
+            (fourth.clone(), Read),
+            (fx.other.clone(), Write),
+            (third.clone(), Read),
+        ];
+        if !cfg!(unix) {
+            expected.insert(2, (swap.clone(), Write));
+        }
+        assert_eq!(binds, expected);
+        // The use-limited grant was spent by the first sandbox.
+        let binds = scope.take_shell_binds(guard.root());
+        assert!(!binds.iter().any(|(p, _)| *p == fourth));
+        assert!(binds.contains(&(fx.other.clone(), Write)));
+
+        scope.end_task("t");
+        assert!(scope.take_shell_binds(guard.root()).is_empty());
+        assert!(!guard.has_active_grants());
+    }
+
+    const SKILL_TARGETS: &[&str] = &[
+        ".mini_harness/skills/x/SKILL.md",
+        ".mini_harness/manager/skills/x/SKILL.md",
+    ];
+
+    #[test]
+    fn write_grant_never_covers_skill_directories() {
+        let fx = fixture();
+        let guard = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
+        guard
+            .scope()
+            .insert(grant("w", &fx.other, Write, Human, "t1", None))
+            .unwrap();
+        for target in SKILL_TARGETS {
+            let raw = s(&fx.other.join(target));
+            assert!(guard.resolve_for_write(&raw).is_err(), "new {target}");
+        }
+        // Same for files that already exist; reading them stays allowed.
+        for target in SKILL_TARGETS {
+            let path = fx.other.join(target);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+            assert!(guard.resolve_for_write(&s(&path)).is_err(), "{target}");
+            assert!(guard.resolve_existing(&s(&path)).is_ok(), "{target}");
+        }
+    }
+
+    /// The agent's own workspace is where repo skills live, so the refusal must hold there too,
+    /// not only for paths reached through a scope grant.
+    #[test]
+    fn workspace_root_writes_into_skill_directories_are_refused() {
+        let fx = fixture();
+        let guard = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
+        for target in SKILL_TARGETS {
+            assert!(
+                guard.resolve_for_write(target).is_err(),
+                "new file accepted: {target}"
+            );
+            let path = fx.ws.join(target);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+            assert!(
+                guard.resolve_for_write(target).is_err(),
+                "overwrite accepted: {target}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            // An innocently named alias must not get around the check.
+            std::os::unix::fs::symlink(fx.ws.join(".mini_harness/skills"), fx.ws.join("notes"))
+                .unwrap();
+            assert!(guard.resolve_for_write("notes/y/SKILL.md").is_err());
+        }
+        // Neighbouring paths stay writable.
+        assert!(guard.resolve_for_write(".mini_harness/designs/d.md").is_ok());
+        assert!(guard.resolve_for_write("skills/x/SKILL.md").is_ok());
+    }
+
+    #[test]
+    fn telegram_group_is_opt_in_only() {
+        assert_eq!(ToolGroup::Telegram.tools(), &["telegram"]);
+        for toolset in [
+            Toolset::Worker,
+            Toolset::ReadOnly,
+            Toolset::DesignReview,
+            Toolset::DesignEdit,
+            Toolset::Admin,
+            Toolset::Cli,
+            Toolset::Interactive,
+            Toolset::All,
+        ] {
+            assert!(!toolset.groups().contains(&ToolGroup::Telegram), "{toolset}");
+            assert!(!toolset.tool_names().contains(&"telegram"), "{toolset}");
+            assert!(
+                !toolset.harness_tools().iter().any(|t| t == "telegram"),
+                "{toolset}"
+            );
+        }
+        assert!(!HARNESS_TOOL_NAMES.contains(&"telegram"));
+        assert_eq!(parse_tool_spec("@telegram").unwrap(), vec!["telegram"]);
+        assert!(parse_harness_tool_spec("@telegram").is_err());
     }
 }

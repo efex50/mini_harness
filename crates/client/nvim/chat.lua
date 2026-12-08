@@ -100,7 +100,16 @@ local function get_state(tab, create)
   -- regex syntax: `--clean` has no treesitter parsers for most fenced
   -- languages, and vim.treesitter.start() would switch the regex engine off.
   vim.bo[buf].filetype = 'mh_chat'
-  vim.bo[buf].syntax = 'markdown'
+  -- Neovim's bundled syntax/sh.vim runs `sil! delc ShFoldIfDoFor` before defining it,
+  -- leaving a benign E184 in v:errmsg (localized under non-English locales). Preserve
+  -- the prior v:errmsg when setting syntax succeeds.
+  local prev_errmsg = vim.v.errmsg
+  local ok_syn = pcall(function()
+    vim.bo[buf].syntax = 'markdown'
+  end)
+  if ok_syn and vim.v.errmsg ~= prev_errmsg and vim.v.errmsg:find('ShFoldIfDoFor', 1, true) then
+    vim.v.errmsg = prev_errmsg
+  end
   -- markdownError paints every snake_case word in prose as an error.
   pcall(vim.api.nvim_buf_call, buf, function()
     vim.cmd('silent! syntax clear markdownError')

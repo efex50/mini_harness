@@ -17,12 +17,16 @@ use crate::config::PermissionMode;
 use crate::fleet::proto::AdvisorPolicy;
 use crate::history::HistoryStore;
 use crate::rpc::{IncomingNotification, IncomingRequest};
+use crate::skills::{SkillIndex, SkillSession};
+use crate::tools::design::DesignCapture;
 use crate::tools::edit::write_atomic;
 use crate::tools::read::read_raw_slice;
+use crate::tools::scope::{ScopeRequestArgs, run_scope_request};
 use crate::tools::shell::TerminalManager;
+use crate::tools::subagent_broker::{self, EscalationBinding, EscalationContext};
 use crate::tools::{
-    AdvisorRuntime, HARNESS_TOOL_NAMES, RemoteSubagentTarget, WorkspaceGuard,
-    execute_tool_with_allowed,
+    AdvisorRuntime, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, RemoteSubagentTarget, SCOPE_REQUEST_TOOL,
+    SKILL_READ_TOOL, ToolResult, WorkspaceGuard, execute_tool_with_allowed,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +105,14 @@ pub struct CallbackHandler {
     /// `authorize_local_action` so an approved harness MCP call is not prompted twice.
     preapproved: StdMutex<HashMap<(String, String), Instant>>,
     events: mpsc::UnboundedSender<HarnessEvent>,
-    interactive: bool,
+    interactive: AtomicBool,
+    /// Opt-in tools served to this session (`scope_request`, design tools, `skill_read`).
+    extra_tools: HashSet<&'static str>,
+    skills: StdMutex<SkillSession>,
+    context: Option<EscalationContext>,
+    /// Escalation route of the running subagent task; `None` for top-level sessions.
+    escalation: StdMutex<Option<EscalationBinding>>,
+    design: StdMutex<Option<Arc<DesignCapture>>>,
     turn_assistant_buf: Arc<Mutex<String>>,
     history_recorder: Option<(HistoryStore, Arc<RwLock<String>>)>,
     subagent_depth: usize,
@@ -137,7 +148,12 @@ impl CallbackHandler {
             always_allowed: Arc::new(Mutex::new(HashSet::new())),
             preapproved: StdMutex::new(HashMap::new()),
             events,
-            interactive,
+            interactive: AtomicBool::new(interactive),
+            extra_tools: HashSet::new(),
+            skills: StdMutex::new(SkillSession::default()),
+            context: None,
+            escalation: StdMutex::new(None),
+            design: StdMutex::new(None),
             turn_assistant_buf,
             history_recorder,
             subagent_depth,
@@ -176,7 +192,83 @@ impl CallbackHandler {
         self
     }
 
+    pub fn with_extra_tools(mut self, tools: &[&'static str]) -> Self {
+        self.extra_tools = tools.iter().copied().collect();
+        self
+    }
+
+    /// Skills `skill_read` serves; only reachable when the tool is among the extra tools.
+    pub fn set_skill_index(&self, index: Arc<SkillIndex>) {
+        self.skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_index(index);
+    }
+
+    /// Provenance: ids of the skills this session has loaded.
+    pub fn skills_read(&self) -> Vec<String> {
+        self.skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .skills_read()
+            .to_vec()
+    }
+
+    pub fn with_escalation_context(mut self, context: Option<EscalationContext>) -> Self {
+        self.context = context;
+        self
+    }
+
+    pub fn guard(&self) -> &WorkspaceGuard {
+        &self.guard
+    }
+
+    /// Routes this session's escalations as a subagent task. Permission prompts are emitted
+    /// only if a root decider can answer them.
+    pub fn set_escalation(&self, binding: EscalationBinding) {
+        self.interactive
+            .store(binding.context.is_some(), Ordering::SeqCst);
+        *self.escalation.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+    }
+
+    pub fn set_design_capture(&self, capture: Option<Arc<DesignCapture>>) {
+        *self.design.lock().unwrap_or_else(|e| e.into_inner()) = capture;
+    }
+
+    fn escalation_binding(&self) -> EscalationBinding {
+        self.escalation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                EscalationBinding::top_level(self.guard.clone(), self.context.clone())
+            })
+    }
+
+    /// Decider inherited by the subagents this session starts.
+    fn child_context(&self) -> Option<EscalationContext> {
+        match &*self.escalation.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(binding) => binding.context.clone(),
+            None => self.context.clone(),
+        }
+    }
+
+    /// Subagent sessions treat an ACP approval as covering the matching local call in
+    /// `auto-read` too, so one action is not escalated twice.
+    fn preapproval_applies(&self, mode: PermissionMode) -> bool {
+        mode == PermissionMode::Ask
+            || (mode == PermissionMode::AutoRead
+                && self
+                    .escalation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some())
+    }
+
     fn is_tool_allowed(&self, name: &str) -> bool {
+        if EXTRA_TOOL_NAMES.contains(&name) {
+            return self.extra_tools.contains(name);
+        }
         match &self.allowed_tools {
             None => true,
             Some(set) => set.contains(name),
@@ -426,6 +518,18 @@ impl CallbackHandler {
         }
 
         let mode = *self.permission_mode.read().await;
+        // Opt-in tools carry their own approval (`scope_request`) or have no side effect.
+        if let Some(name) = matched_harness
+            && EXTRA_TOOL_NAMES.contains(&name)
+        {
+            return Ok(
+                if mode == PermissionMode::Plan && name == SCOPE_REQUEST_TOOL {
+                    reject_permission_response(&options)
+                } else {
+                    allow_permission_response(&options)
+                },
+            );
+        }
         if mode == PermissionMode::Plan {
             // Plan mode never prompts and ignores "allow always" grants from other modes.
             let allowed = match matched_harness {
@@ -467,7 +571,7 @@ impl CallbackHandler {
             return Ok(allow_permission_response(&options));
         }
 
-        if !self.interactive {
+        if !self.interactive.load(Ordering::SeqCst) {
             return Ok(reject_permission_response(&options));
         }
 
@@ -492,7 +596,7 @@ impl CallbackHandler {
         match rx.await {
             Ok(PermissionDecision::AllowAlways(opt_id)) => {
                 self.always_allowed.lock().await.insert(tool_key);
-                if mode == PermissionMode::Ask
+                if self.preapproval_applies(mode)
                     && let Some(name) = matched_harness
                 {
                     self.remember_preapproval(name, raw_input);
@@ -500,7 +604,7 @@ impl CallbackHandler {
                 Ok(selected_response(&opt_id))
             }
             Ok(PermissionDecision::SelectOption(opt_id)) => {
-                if mode == PermissionMode::Ask
+                if self.preapproval_applies(mode)
                     && !opt_id.starts_with("reject")
                     && let Some(name) = matched_harness
                 {
@@ -544,11 +648,11 @@ impl CallbackHandler {
 
         // D7: an ACP `session/request_permission` approval for the same harness tool and
         // arguments is a one-shot pre-approval; consume it instead of prompting again.
-        if mode == PermissionMode::Ask && self.consume_preapproval(tool_key, input) {
+        if self.preapproval_applies(mode) && self.consume_preapproval(tool_key, input) {
             return Ok(());
         }
 
-        if !self.interactive {
+        if !self.interactive.load(Ordering::SeqCst) {
             return Err((
                 -32000,
                 format!("permission denied for {tool_key} in non-interactive mode"),
@@ -755,7 +859,8 @@ impl CallbackHandler {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'name' parameter".to_string()))?
             .to_string();
-        if !HARNESS_TOOL_NAMES.contains(&name.as_str()) {
+        if !HARNESS_TOOL_NAMES.contains(&name.as_str()) && !self.extra_tools.contains(name.as_str())
+        {
             return Err((-32602, format!("unknown harness tool: {name}")));
         }
         if !self.is_tool_allowed(&name) {
@@ -770,6 +875,9 @@ impl CallbackHandler {
             .unwrap_or_else(|| json!({}));
 
         let plan_mode = *self.permission_mode.read().await == PermissionMode::Plan;
+        if EXTRA_TOOL_NAMES.contains(&name.as_str()) {
+            return Ok(self.handle_extra_tool(name, arguments, plan_mode).await);
+        }
         if plan_mode
             && name == "subagent"
             && !is_subagent_advise_call(&arguments)
@@ -821,8 +929,9 @@ impl CallbackHandler {
 
         let task = Some(self.broker_task.load(Ordering::SeqCst)).filter(|t| *t != 0);
         let parent_allowed_tools = self.allowed_tools_vec();
-        let res = crate::tools::subagent_broker::CURRENT_TASK
-            .scope(
+        let res = subagent_broker::with_escalation_context(
+            self.child_context(),
+            subagent_broker::CURRENT_TASK.scope(
                 task,
                 Box::pin(execute_tool_with_allowed(
                     &self.guard,
@@ -833,8 +942,9 @@ impl CallbackHandler {
                     self.advisor_runtime.clone(),
                     parent_allowed_tools,
                 )),
-            )
-            .await;
+            ),
+        )
+        .await;
         let exec_summary = if summary.is_empty() {
             truncate_chars(&res.output, 120)
         } else {
@@ -870,6 +980,73 @@ impl CallbackHandler {
             obj.insert("exitCode".to_string(), json!(code));
         }
         Ok(payload)
+    }
+}
+
+impl CallbackHandler {
+    /// `skill_read`. The emitted summary carries only the id, so skill text never reaches
+    /// progress streams or event logs.
+    fn handle_skill_read(&self, name: String, arguments: &Value) -> Value {
+        let result = self
+            .skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .call(arguments);
+        let (output, summary, is_error) = match result {
+            Ok(read) => match serde_json::to_string(&read) {
+                Ok(out) => (out, read.id, false),
+                Err(e) => (e.to_string(), read.id, true),
+            },
+            Err(err) => (err, "skill_read failed".to_string(), true),
+        };
+        self.emit(HarnessEvent::HarnessToolExecuted {
+            name,
+            summary,
+            is_error,
+        });
+        json!({ "output": output, "isError": is_error })
+    }
+
+    /// `scope_request`, `design_review`, `design_edit` and `skill_read`.
+    async fn handle_extra_tool(&self, name: String, arguments: Value, plan_mode: bool) -> Value {
+        if name == SKILL_READ_TOOL {
+            return self.handle_skill_read(name, &arguments);
+        }
+        let res = if name == SCOPE_REQUEST_TOOL {
+            if plan_mode {
+                ToolResult::err(PLAN_MODE_DENIAL)
+            } else {
+                match serde_json::from_value::<ScopeRequestArgs>(arguments) {
+                    Ok(args) => {
+                        let broker = subagent_broker::broker();
+                        match run_scope_request(&broker, &self.escalation_binding(), args).await {
+                            Ok(out) => ToolResult::ok(out),
+                            Err(err) => ToolResult::err(format!("{err:#}")),
+                        }
+                    }
+                    Err(e) => ToolResult::err(format!("invalid arguments for {name}: {e}")),
+                }
+            }
+        } else {
+            let capture = self
+                .design
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match capture {
+                Some(capture) => match capture.submit(&name, &arguments) {
+                    Ok(out) => ToolResult::ok(out),
+                    Err(err) => ToolResult::err(err),
+                },
+                None => ToolResult::err(format!("no design call is waiting for {name}")),
+            }
+        };
+        self.emit(HarnessEvent::HarnessToolExecuted {
+            name,
+            summary: truncate_chars(&res.output, 120),
+            is_error: res.is_error,
+        });
+        json!({ "output": res.output, "isError": res.is_error })
     }
 }
 
@@ -2072,7 +2249,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.0, -32602);
-        assert!(err.1.contains("not enabled in the active toolset"), "{}", err.1);
+        assert!(
+            err.1.contains("not enabled in the active toolset"),
+            "{}",
+            err.1
+        );
         assert!(!dir.path().join("b.txt").exists());
     }
 }
