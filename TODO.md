@@ -1,11 +1,23 @@
 # TODO
 
-> Son güncelleme: 2026-12-09 (`main`). Tüm 6 ana takip maddesi tamamlandı, doğrulandı ve `efeserver` üzerinde canlıya alındı.
+> Son güncelleme: 2026-12-09 (`main`). Tüm sıradaki işler tamamlandı ve doğrulandı (`cargo fmt/check`, birim/entegrasyon testleri, `bun run build`, Neovim headless Lua testleri ve Opus güvenlik denetimi).
 > **Tamamlanan ana fazlar (arşivden düşüldü):** Orchestrator Faz 1–7 (ScopeSet, Subagent Escalation, Worker→Server→Human Escalation, MainAgent, ProvisionBroker, Projects/Middle Manager, İzole Skill Sistemi Faz 5b, Workflow Core + Design Loop Faz 6/6b), Telegram Bot API Faz 1–7 (`ToolGroup::Telegram`, medya deposu, `agy` izole geçici dizin ses transkripti, `/mode` + `MainApprovalMode`, event-driven handoff completion trigger, `schedule`), Neovim Admin TUI, Web Envanter/Usage/TOTP 2FA, 1. Dalga Godfile bölmesi (`server.rs`, `nvim_bridge.rs`, `worker.rs`, `api.rs`, `repl.rs`), `architecture.md` güncellemesi ve `mini_harness -h agent`.
 
 ---
 
 ## Sıradaki İşler
+
+- [x] **Hesap Önceliği (`priority`) ve Canlı Kota Bazlı Seçim (`highest_quota`):**
+  - **Bağlam:** Şu an `AccountStrategy::Failover` ([crates/harness-agent/src/accounts/router.rs](crates/harness-agent/src/accounts/router.rs)) hesapları `registry.json` (`BTreeMap`) alfabetik sırasına göre seçiyor; `least_loaded` ve `round_robin` ise canlı kota yüzdesine değil yerel yüke bakıyor.
+  - **Yapılacak:**
+    1. `Account` içine `#[serde(default = "default_priority")] pub priority: i32` (küçük sayı = yüksek öncelik, varsayılan `100`) + CLI `mini_harness account priority <name> <n>` + Telegram `/accounts priority <name> <n>` ekleyerek `failover` sırasını isimden bağımsız kontrol etmek (ör. A kotası bitmeden B'ye geçilmemesi).
+    2. `AccountStrategy::HighestQuota` stratejisi: `QuotaBucket` verisini (Claude OAuth 5h/7d + AGY `agy usage` 5h/7d, kısa TTL önbellekli) okuyarak yeni oturumlar için kalan kotası en yüksek sağlıklı hesabı seçmek (sticky session korunarak).
+
+- [x] **UI Güncellemesi (Web & Neovim) — Kota Göstergeleri, Yeni Özellikler & Menü Ağacı:**
+  - **Bağlam:** Son eklenen özellikler (Çoklu Hesap Profilleri, canlı Claude/AGY/DeepSeek kota göstergeleri, `worker --pair` bekleyen eşleştirme onayları, `MainApprovalMode`, `schedule` zamanlayıcıları, `compact_stale_ttl_secs`, `default-backend auto`) şu an CLI/Telegram/HTTP API'de var ama Web UI (`web/src/`) ve Neovim UI (`crates/client/nvim/`) ekranlarına henüz yansıtılmadı.
+  - **Yapılacak:**
+    1. **Canlı Kota Göstergeleri:** Web UI ve Neovim status/dashboard ekranlarına hesap bazlı kalan 5h/7d kota barları + reset süresi + DeepSeek bakiyesi (`/api/usage` içindeki `accounts` verisiyle).
+    2. **Menü Ağacı (Navigation / Config Tree):** Web Admin sidebar + Neovim Volt Dashboard için hiyerarşik menü ağacı (Fleet & Pairing, Main Agent & Schedules, Projects & Modes, Accounts & Quotas, Security & Skills, Settings) — tüm yapılandırma ve özelliklere tek yerden kolay erişim.
 
 - [x] **Auto-Compact İyileştirmesi (Stale / İnaktiflik TTL + Backend-Bağımsız Compact):**
   - **Bağlam:** Şu an Middle Manager (`crates/worker/src/fleet/worker/fleet_task.rs`, `compact_oversized_resume`: `>40` kayıt / `>48K` karakter) yalnızca `claude`/`claude-adapter` için `/compact` gönderiyor; `MainAgentHub` (`crates/server/src/main_agent/mod.rs`, `maybe_compact`: `>30` turn / `>40K` karakter) ise sadece uzunluğa bakıyor. İkisinde de zaman/inaktiflik kontrolü yok.

@@ -18,6 +18,7 @@ pub mod state;
 #[cfg(test)]
 mod tests;
 pub mod types;
+mod update_cmd;
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

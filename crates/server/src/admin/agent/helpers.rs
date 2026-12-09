@@ -129,9 +129,12 @@ pub(super) fn allow_permission_response(options: &[PermissionOption]) -> Value {
 pub(super) fn reject_permission_response(options: &[PermissionOption]) -> Value {
     if let Some(opt) = options
         .iter()
-        .find(|o| o.kind == "reject_always")
-        .or_else(|| options.iter().find(|o| o.kind == "reject_once"))
-        .or_else(|| options.iter().find(|o| o.kind.starts_with("reject")))
+        .find(|o| o.kind == "reject_once")
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| o.kind.starts_with("reject") && !o.kind.contains("always"))
+        })
     {
         selected_response(&opt.option_id)
     } else {

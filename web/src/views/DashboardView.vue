@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onBeforeUnmount, onMounted } from 'vue';
 import { RouterLink } from 'vue-router';
 import StatusPill from '@/components/StatusPill.vue';
+import { useAccountsStore } from '@/stores/accounts';
 import { formatDuration, formatRelativeTime } from '@/lib/format';
 import { evaluateWorkerHealth } from '@/lib/workerHealth';
 import { useAgentStore } from '@/stores/agent';
@@ -9,6 +10,12 @@ import { useFleetStore } from '@/stores/fleet';
 
 const fleet = useFleetStore();
 const agent = useAgentStore();
+const accounts = useAccountsStore();
+
+onMounted(() => accounts.startPolling());
+onBeforeUnmount(() => accounts.stopPolling());
+
+const enabledAccountCount = computed(() => accounts.accounts.filter((a) => a.enabled).length);
 
 const acpPercent = computed(() => {
   const max = fleet.overview.acp.max;
@@ -138,6 +145,26 @@ const healthSummary = computed(() => {
       <RouterLink to="/agent" class="btn btn-primary">
         {{ agent.busy || agent.pendingApprovals.length > 0 ? 'Inspect Agent Turn' : 'Chat with Agent' }}
       </RouterLink>
+    </section>
+
+    <section class="card" data-testid="accounts-summary">
+      <div class="card-head">
+        <h2 class="card-title">Accounts &amp; Quotas</h2>
+        <RouterLink to="/accounts" class="text-link text-sm">
+          View all ({{ accounts.accounts.length }})
+        </RouterLink>
+      </div>
+      <div v-if="accounts.error" class="text-sm text-rose">{{ accounts.error }}</div>
+      <div v-else-if="accounts.accounts.length === 0" class="empty-state-sm">
+        No accounts configured.
+      </div>
+      <p v-else class="text-sm">
+        <span class="text-muted">{{ enabledAccountCount }} of {{ accounts.accounts.length }} enabled</span>
+        <template v-if="accounts.compactSummary">
+          · <strong class="mono" :class="accounts.quotaWarn ? 'text-amber' : ''">{{ accounts.compactSummary }}</strong>
+        </template>
+        <span v-if="accounts.quotaWarn" class="badge-amber"> low quota</span>
+      </p>
     </section>
 
     <div class="dashboard-split">

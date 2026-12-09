@@ -121,7 +121,14 @@ pub fn save_managed_settings(path: &Path, settings: &ManagedWorkerSettings) -> a
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            if let Err(err) =
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            {
+                eprintln!(
+                    "[worker] failed to set permissions on {}: {err}",
+                    parent.display()
+                );
+            }
         }
     }
     let json = serde_json::to_vec_pretty(settings)?;

@@ -1,0 +1,143 @@
+# AGENTS.md — `mini_harness` Proje Yönetimi & Mühendislik Rehberi
+
+Bu dosya, `mini_harness` deposunda çalışan tüm AI ajanları (Lead Orchestrator, Middle Manager, Coder, Reviewer) için tek doğruluk kaynağıdır. Kod tabanında değişiklik yapmadan önce bu kuralları ve değişmezleri izle.
+
+---
+
+## 1. Proje Haritası & Dokümantasyon Giriş Noktaları
+
+Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
+- **Kök Mimari:** `architecture.md`
+- **Crate Mimarileri:** `crates/<crate>/architecture.md` (`harness-core`, `harness-agent`, `workflow-core`, `repl-core`, `harness-diag`, `worker`, `worker-lite`, `server`, `client`)
+- **Açık İşler & Fikirler:** `TODO.md`
+- **Bilinen Hatalar:** `bug.md`
+- **Detaylı Tasarım Planları:** `docs/orchestrator_architecture_plan.md`, `docs/design_loop_plan.md`, `docs/telegram_api_plan.md`
+- **Ajan CLI Rehberi:** `mini_harness -h agent` (`src/agent_help.rs`)
+
+### Workspace Yapısı (10 Rust crate + Vue 3 Web UI)
+| Crate / Dizin | Sorumluluk | Kritik Sınır |
+|---|---|---|
+| `crates/harness-core` | Çekirdek araçlar (`ls`, `read`, `edit`, `search`, `shell`/`bwrap`), `WorkspaceGuard`, `ScopeSet`, `TaskLease` v2, `httpc`, `redact`, `fleet/proto`, `fleet/identity`, `paths` | Ağır ACP/UI bağımlılığı yok |
+| `crates/workflow-core` | Saf Sans-IO durum makineleri (`Workflow` trait, `direct`, `design_loop/*`) | Sıfır I/O, sıfır iç crate bağımlılığı |
+| `crates/harness-agent` | ACP istemci & süreç havuzu (`acp/`), `accounts/` (izole hesaplar + usage + router), `skills/`, `oneshot`, `tools/{subagent,subagent_broker,roles,role_catalog,scope,design}`, `fleet/ctl/*` | `worker-lite` buraya **asla** bağlanmaz |
+| `crates/worker` | Fleet worker düğümü (`fleet/worker/*`), PTY shell, `subdir` kısıtı, `worker --pair` | `default-features = false` (`acp` olmadan) derlenmeli |
+| `crates/worker-lite` | ACP'siz hafif/izole worker ikilisi | `skills=false`, `scope=false`, `harness-agent` yok |
+| `crates/server` | Fleet sunucusu (`fleet/server/*`, `fleet/tokens/*`, `fleet/pairing`), Admin HTTP/WS/SSE (`admin/api/*`, `admin/agent/*`, `rbac`, `totp`, `oidc`), `main_agent/*`, `telegram/*`, `projects`, `provision` | `MainAgentHub` asla `admin_events_tx`'e abone olmaz |
+| `crates/client` | REPL (`repl/*`), Neovim stdio bridge (`nvim_bridge/*`), `nvim/*.lua`, `admin_http`, `main_client`, `design` | Token'lar asla Lua'ya veya `argv`'ye geçmez |
+| `crates/repl-core`, `crates/harness-diag` | Ortak REPL/onay kuyruğu ve tanılama | Hafif yardımcı crate'ler |
+| `src/` | Birleşik `mini_harness` CLI (`main.rs`, `account_cli.rs`, `agent_help.rs`) | |
+| `web/` | Vue 3 Admin Web UI (`web/dist/index.html` sunucuya gömülü) | `bun run build` ile derlenir |
+
+---
+
+## 2. Proje Yönetimi & Model Delegasyon Stratejisi
+
+### Rol Dağılımı
+1. **Opus (`claude -p --model opus --permission-mode plan --allowedTools "Read,Glob,Grep"`):**
+   - **Yalnızca** mimari tasarım, güvenlik sınırları, risk/tehdit analizi ve son güvenlik denetimi için kullanılır.
+   - **Asla** kodlama veya test yazımı için kullanılmaz.
+2. **Sonnet (`claude -p --model sonnet`):**
+   - API / veri tipi / trait / RPC sözleşmelerinin kesinleştirilmesi.
+   - Crate bazlı Middle Manager rolü (planlama, kod inceleme, orta/büyük kodlama, tüm birim/entegrasyon testleri).
+3. **Haiku (`claude -p --model haiku`):**
+   - Küçük/mekanik kodlama görevleri, visibility (`pub(super)`) geçişleri, log/dosya tarama, doküman güncelleme.
+
+### `mini_harness` ile Crate Middle Manager & Subagent Orkestrasyonu
+Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middle Manager ve subagent çalıştırılabilir (hızlı referans: `mini_harness -h agent`):
+
+- **Crate Bazlı Kalıcı Sonnet Middle Manager:** Her crate (`harness-core`, `harness-agent`, `worker`, `server`, `client`, `workflow-core`) için ayrı bir kalıcı oturum başlatıp sonraki görevlerde `-r <session_id>` ile **aynı sohbet bağlamından** devam et:
+  ```bash
+  # İlk görev (oturum ID'sini `mini_harness history` ile al ve sakla)
+  CLAUDE_ACP_CMD=/path/to/claude-agent-acp \
+  mini_harness --backend claude --model sonnet --cwd /home/efe/projeler/mini_harness \
+    --permission auto-all --output-filter clean -p "<crate-scoped prompt>"
+
+  # Aynı crate Middle Manager'ına devam
+  CLAUDE_ACP_CMD=/path/to/claude-agent-acp \
+  mini_harness --backend claude --model sonnet --cwd /home/efe/projeler/mini_harness \
+    --permission auto-all --output-filter clean -r <session_id> -p "<yeni görev>"
+  ```
+- **İç Subagent Çağrıları (`subagent` MCP aracı):**
+  - Middle Manager kendi oturumu içinden `subagent(action="spawn", backend="claude"|"agy"|"opencode", role="fast"|"coder"|"designer", prompt="...")` ile paralel işçi başlatıp `wait` / `status` / `message` / `cancel` ile yönetebilir; salt-okunur danışmanlık için `action="advise"` kullanılır.
+  - Paralel subagent'lara **her zaman ayrık dosya kümeleri** ver (aynı dosyada edit çakışmasını önle).
+  - Aynı backend'deki paralel subagent'lar havuzdaki ACP sürecini `session_cap` (`5`) sınırına kadar paylaşır.
+- **Öğrenilen Sınırlama (Önemli):** `mini_harness` içinden açılan `subagent` varsayılan `auto-read` modundaysa dosya yazma/düzenleme çağrıları reddedilebilir veya onay bekleyip takılabilir; ayrıca `bwrap` sandbox `$HOME`'u gizlediği için içeriden `cargo` çalıştırma. Yazma yapan mekanik Haiku görevleri takılırsa dışarıdan paralel `claude -p --model haiku --allowedTools "Read,Edit,Write,Glob,Grep" -- '<prompt>'` ile devam et ve `cargo`'yu her zaman host shell'den çalıştır.
+
+### Kota & Paralellik Disiplini
+- **Claude içinde `Bash` açma:** `claude -p` çağrılarında yalnızca `--allowedTools "Read,Edit,Write,Glob,Grep" -- '<prompt>'` ver; `cargo`, `bun`, `git` ve test komutlarını her zaman dışarıdan kendin çalıştır. (Not: `--` ayırıcısı zorunludur, aksi halde prompt `--allowedTools` argümanı sanılır.)
+- **Ayrık crate'lerde paralel, aynı crate'te seri çalış:** Farklı crate'lerde sıfır dosya çakışmasıyla paralel ajan çalıştırılabilir; aynı crate içindeki bir dosyayı aynı anda iki ajana verme.
+- **Godfile bölme kuralı:** Büyük dosyaları Rust 2018 sibling modül yapısıyla (`foo.rs` + `foo/<submod>.rs`) böl. Önce scratch dizinine snapshot al, kesin satır aralıklarını Python scriptiyle birebir kes (asla binlerce satırı elle yeniden yazma), `pub use` re-export'larla dış yolları koru, private yardımcıları en fazla `pub(super)` yap ve `cargo fmt` çalıştır.
+- **Asla yıkıcı git komutu çalıştırma:** `git checkout`, `git restore`, `git stash`, `git reset --hard` kullanma; çalışma ağacında başka paralel değişiklikler olabilir.
+
+---
+
+## 3. Güvenlik Değişmezleri (Asla Kırılmayacaklar)
+
+1. **Sır Hijyeni:**
+   - `mht_*` token'ları, `TG_BOT_TOKEN`, `admin.token`, `ctl.token`, OAuth `accessToken`/kodları, `.credentials.json`, DeepSeek API key veya `serve.toml` sırları **asla** stdout, log, `audit.jsonl`, Telegram mesajı, SSE, history veya `MEMORY.md` içine yazılmaz.
+   - Tüm dış sınır çıktıları `harness_core::fleet::redact::redact_secrets` süzgecinden geçer.
+   - `TokenStoreInner`, `CliTokenEntry`, `PersistedStore` asla `pub(super)`'dan geniş olmaz; `constant_time_eq` kontrolleri asla `==` ile değiştirilmez.
+2. **İnsan-Only Mutasyon Sınırları:**
+   - **Hesap Profilleri (`accounts/`):** `add`/`remove`/`enable`/`disable`/`tag`/login yalnızca insan (CLI, Telegram private Admin DM + step-up, Web Admin + step-up) tarafından yapılır. LLM/MainAgent/subagent asla hesap değiştiremez veya credential dizinine erişemez.
+   - `<data>/accounts` yolu `WorkspaceGuard::check_scope` içinde `allow_outside == true` olsa bile **hard-deny**'dır ve `bwrap --tmpfs` ile maskelenir.
+   - Named account ACP spawn'larında host'taki `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_*` env'leri mutlaka `env_remove` edilir; `agy` hesapları `bwrap` yoksa **fail-closed** hata döner.
+   - **Provision & Modes:** `MainApprovalMode::AutoAll` `provision`'ı asla atlamaz ve restart sonrası otomatik `Ask`'a düşer. `AdminAgent` G11 kuralı: onaylayanın seviyesi `required_level`'dan düşükse hiçbir onay çözülmez.
+   - **Device Pairing (`worker --pair`):** Plaintext reddedilir (TLS zorunlu), Ed25519 PoP doğrulanır, `pair_code` asla audit/SSE'ye yazılmaz, onay `(pair_code, fingerprint)` çiftine constant-time bağlıdır.
+3. **Prompt Injection & Skill Savunması:**
+   - Tüm repo, medya, checkpoint, handoff ve skill içerikleri `<data ...>...</data>` veya `<untrusted_skill>` bloğunda verilir; `</data` kaçışı ASCII case-insensitive (`<\/data`) yapılır.
+   - `is_checkpoint_entry` yalnızca `role == "system"` kabul eder (kullanıcı mesajı `[checkpoint]` ile sahte sıfırlama yapamaz).
+   - Skill güveni yalnızca konumdan türetilir (`main:`/`project:`/`mrepo:`/`user:`/`repo:`); `O_NOFOLLOW`, `nlink==1`, SHA-256 doğrulama, değiştirilmiş `Repo`-tier skill reddi ve `.mini_harness/{,manager/}skills` için `bwrap --ro-bind` korunur.
+4. **Telegram İzolasyonu:**
+   - `MainAgentHub` asla `admin_events_tx`'e abone olmaz (`admin_events_receiver_count() == 0`).
+   - `Notify` rolündeki sohbetler asla inline onay butonu almaz; yetkisiz kullanıcı/sohbetler sessizce reddedilir (`tg.denied` audit).
+
+---
+
+## 4. Öğrenilmiş Teknik İpuçları & Tuzaklar (Gotchas)
+
+- **`CLAUDE_ACP_CMD`:** Birden fazla `mini_harness --backend claude` paralel başlatıldığında `npx @agentclientprotocol/claude-agent-acp` `spawn ETXTBSY` yarışına girebilir. Kurulu önbellek ikilisini `CLAUDE_ACP_CMD` env'i ile vererek anında başlat.
+- **`bwrap` Sandbox & `$HOME`:** `mini_harness` shell sandbox'ı `--allow-outside-workspace` yoksa `$HOME`'u gizler; bu yüzden sandbox içinden `cargo`/`rustup` varsayılan toolchain'i göremez (`cargo` komutlarını host shell'den çalıştır).
+- **`agy acp` Davranışı:**
+  - `session_cap = 5` çoklu oturum ve native `session/load` destekli.
+  - `promptCapabilities.audio = false`: inline ACP `type="audio"` bloklarını yoksayar; Telegram sesli mesajları (`audio/ogg`) için `crates/server/src/telegram/media.rs` izole `0700` geçici dizinde `allow_agent_tools = true` + `plan_mode = true` ile `agy`'nin yerel `read_file` aracını kullanır.
+  - Argümansız `agy` login sonrası etkileşimli REPL'e düşer (`src/account_cli.rs` `check()` yoklayarak giriş tamamlandığı an REPL'i kapatır).
+- **`claude` & `opencode` Usage:**
+  - `claude auth status` ~62 ms sürer, sıfır LLM token tüketir; 401/403 durumunda token tazelemek ve 4 saatlik arka plan idle refresh için kullanılır.
+  - Claude canlı kota: `<account_home>/.credentials.json` (`claudeAiOauth.accessToken`) → `GET https://api.anthropic.com/api/oauth/usage` (`anthropic-beta: oauth-2025-04-20`).
+  - OpenCode DeepSeek bakiye: `~/.local/share/opencode/auth.json` (`deepseek.key`) → `GET https://api.deepseek.com/user/balance`.
+  - Host dosya/ağ okuyan yardımcılar (örn. `fetch_opencode_deepseek_usage`) `if cfg!(test) { return None; }` ile birim testlerden izole edilmelidir.
+- **Deadlock & Derleme Tuzakları:**
+  - `MainAgentHub::turn` (`tokio::Mutex`) non-reentrant'tır (`prompt_internal -> prompt -> start_turn`); pre-turn kontrolleri yalnızca `start_turn` içinde yapılmalıdır.
+  - `crates/worker/src/fleet/worker.rs` içinde yeni `mod` bildirimleri `macro_rules! wlog` tanımından **sonra** gelmelidir.
+  - `crates/harness-agent` içinde `tokio` `fs` feature kapalıdır; async dosya okuma için `tokio::task::spawn_blocking` kullan.
+  - `crates/harness-agent/src/tools/subagent_broker.rs` içindeki `token_matches` XOR fold'u ve 4 `is_loopback` kontrolü ile `cfg(unix)`/`cfg(not(unix))` dalları korunmalıdır.
+
+---
+
+## 5. Zorunlu Doğrulama Kapıları & Canlı Kurulum
+
+Her değişiklikten sonra aşağıdaki kapıları sırayla doğrula:
+```bash
+cargo fmt --check
+cargo check --workspace --all-targets
+cargo check -p worker --no-default-features
+cargo check -p worker-lite
+cargo test -p <etkilenen-crate> --quiet   # büyük değişikliklerde: cargo test --workspace
+```
+- **Web UI değişikliği varsa:** `cd web && bun run build` (`web/dist/index.html` güncellenir).
+- **Neovim UI değişikliği varsa:** Headless Lua testleri (`crates/client/nvim/tests/run.lua`) ve gerekirse PTY + `mini_harness ui --debug-cinema=<path> -- -S <driver.lua>` etkileşimli smoke testi.
+- **Canlı `efeserver` kurulumu (atomik binary değişimi):**
+  ```bash
+  cargo build --release -p mini_harness -p worker-lite
+  cp target/release/mini_harness ~/.local/bin/mini_harness.new && mv ~/.local/bin/mini_harness.new ~/.local/bin/mini_harness
+  cp target/release/worker-lite ~/.local/bin/worker-lite.new && mv ~/.local/bin/worker-lite.new ~/.local/bin/worker-lite
+  systemctl --user restart mini-harness-serve.service mini-harness-worker.service
+  systemctl --user is-active mini-harness-serve.service mini-harness-worker.service
+  ```
+- **Operasyonel Not:** `kpss-ilan-bot.service` Telegram `409 Conflict` olmaması için kapalı tutulur.
+
+---
+
+## 6. Onay Kısıtları (`TODO.md`)
+
+`TODO.md` içindeki **"Gelecek Fikirler (Kullanıcı Onayı Olmadan Başlanmayacak)"** bölümündeki hiçbir maddeye (örn. **Büke + `efevm` Dinamik Mod Sistemi**, **MainAgent Bilgi Bankası / Wiki**, **Telegram Direkt Middle Manager Kanalı**) kullanıcı açıkça onay vermeden tasarım, kodlama veya bağımlılık ekleme işlemine **asla başlama**.

@@ -1,6 +1,8 @@
 #[cfg(any(feature = "client", feature = "server"))]
 mod account_cli;
 mod agent_help;
+#[cfg(feature = "server")]
+mod update_cli;
 
 #[cfg(not(any(feature = "worker", feature = "client", feature = "server")))]
 compile_error!("enable at least one of: worker, client, server");
@@ -580,6 +582,17 @@ enum Commands {
         action: account_cli::AccountCommand,
     },
 
+    /// Self-update the installed binaries (human-only; refused inside subagents)
+    #[cfg(feature = "server")]
+    Update(update_cli::UpdateArgs),
+
+    /// Print the build version (`--json` for machine-readable output)
+    #[cfg(feature = "server")]
+    Version {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
     /// Direct local tool execution for testing
     Tool(ToolCli),
 }
@@ -904,6 +917,11 @@ enum ToolSubcommand {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "server")]
+    server::update::set_build_identity(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("MINI_HARNESS_GIT_SHA").unwrap_or("unknown"),
+    );
     let result = real_main().await;
     // Subagent ACP processes parked in the idle pool must not outlive the harness.
     mini_harness::tools::subagent_pool::shutdown_session_pool().await;
@@ -1130,6 +1148,10 @@ async fn real_main() -> anyhow::Result<()> {
         Some(Commands::Settings { action }) => run_settings_command(action),
         #[cfg(any(feature = "client", feature = "server"))]
         Some(Commands::Account { action }) => account_cli::run(action).await,
+        #[cfg(feature = "server")]
+        Some(Commands::Update(args)) => update_cli::run(args).await,
+        #[cfg(feature = "server")]
+        Some(Commands::Version { json }) => update_cli::print_version(json),
         Some(Commands::Tool(tool_cli)) => run_local_tool(tool_cli).await,
         None => {
             #[cfg(feature = "client")]
@@ -2374,19 +2396,29 @@ async fn run_advise_attempt(
                 None => std::future::pending::<()>().await,
             }
         } => {
-            let _ = session.cancel().await;
+            if let Err(err) = session.cancel().await {
+                eprintln!("[warn] failed to cancel timed-out advise session: {err:#}");
+            }
             PromptOutcome::TimedOut
         }
         _ = tokio::signal::ctrl_c() => {
             eprintln!("\n[cancelling...]");
-            let _ = session.cancel().await;
+            if let Err(err) = session.cancel().await {
+                eprintln!("[warn] failed to cancel interrupted advise session: {err:#}");
+            }
             PromptOutcome::Interrupted
         }
     };
 
     session.shutdown().await;
     drop(session);
-    let final_text = event_task.await.unwrap_or_default();
+    let final_text = match event_task.await {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("[warn] advise event task failed: {err}");
+            String::new()
+        }
+    };
 
     match outcome {
         PromptOutcome::Interrupted => return AdviseAttempt::Interrupted,

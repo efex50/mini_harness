@@ -163,11 +163,38 @@ impl SessionLock {
                 return Err(io_err(error));
             }
             let mut text = String::new();
-            let holder = (&mut file)
-                .take(4096)
-                .read_to_string(&mut text)
-                .ok()
-                .and_then(|_| serde_json::from_str(&text).ok());
+            let holder = match (&mut file).take(4096).read_to_string(&mut text) {
+                Ok(_) => match serde_json::from_str(&text) {
+                    Ok(holder) => Some(holder),
+                    Err(err) => {
+                        if text.trim().is_empty() {
+                            tracing::debug!(
+                                target: "mh::lock",
+                                path = %path.display(),
+                                error = %err,
+                                "session lock holder metadata is empty or incomplete"
+                            );
+                        } else {
+                            tracing::warn!(
+                                target: "mh::lock",
+                                path = %path.display(),
+                                error = %err,
+                                "failed to parse session lock holder metadata"
+                            );
+                        }
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mh::lock",
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read session lock holder metadata"
+                    );
+                    None
+                }
+            };
             return Err(LockError::AlreadyLocked { path, holder });
         }
 
@@ -253,5 +280,35 @@ mod tests {
             Err(LockError::Io { .. })
         ));
         assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn corrupt_holder_metadata_yields_none_holder() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join(lock_file_name("tcp://host:1", "s-corrupt"));
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        // SAFETY: `held` is an open file descriptor owned by this test.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        std::io::Write::write_all(&mut &held, b"{not json").unwrap();
+
+        match acquire(&dir, "s-corrupt", "terminal") {
+            Err(LockError::AlreadyLocked { path, holder }) => {
+                assert_eq!(path, lock_path);
+                assert_eq!(holder, None);
+            }
+            other => panic!("expected AlreadyLocked, got {other:?}"),
+        }
     }
 }

@@ -27,7 +27,29 @@ const REGISTRY_VERSION: u32 = 1;
 const REGISTRY_FILE: &str = "registry.json";
 const STATE_FILE: &str = "state.json";
 const USAGE_FILE: &str = "usage.json";
+/// Cached provider quota snapshots (percentages, reset times and labels only; no secrets).
+pub(super) const QUOTA_FILE: &str = "quota.json";
 const LOCK_FILE: &str = ".lock";
+/// Priority given to new accounts; lower runs first.
+pub const DEFAULT_PRIORITY: i32 = 100;
+/// Accepted priority values.
+pub const PRIORITY_RANGE: std::ops::RangeInclusive<i32> = 0..=9999;
+
+pub(super) fn default_priority() -> i32 {
+    DEFAULT_PRIORITY
+}
+
+/// Fails unless `priority` lies within [`PRIORITY_RANGE`].
+pub fn validate_priority(priority: i32) -> anyhow::Result<()> {
+    if !PRIORITY_RANGE.contains(&priority) {
+        bail!(
+            "priority {priority} is out of range ({}..={})",
+            PRIORITY_RANGE.start(),
+            PRIORITY_RANGE.end()
+        );
+    }
+    Ok(())
+}
 const RESERVED_NAMES: [&str; 3] = ["default", "tag", "all"];
 const MAX_NAME_LEN: usize = 32;
 const MAX_TAGS: usize = 16;
@@ -67,6 +89,9 @@ pub struct Account {
     pub tags: BTreeSet<String>,
     pub enabled: bool,
     pub created_at: u64,
+    /// Selection order; lower is preferred. Old registries without the field load as 100.
+    #[serde(default = "default_priority")]
+    pub priority: i32,
 }
 
 /// Account as shown to users, with its cooldown if one is active.
@@ -77,6 +102,7 @@ pub struct AccountSummary {
     pub tags: BTreeSet<String>,
     pub enabled: bool,
     pub cooldown_until: Option<u64>,
+    pub priority: i32,
 }
 
 /// Mutable runtime state kept in `state.json`.
@@ -167,6 +193,7 @@ impl AccountStore {
             tags,
             enabled: false,
             created_at: now_secs(),
+            priority: DEFAULT_PRIORITY,
         };
         registry.accounts.push(account.clone());
         self.save(REGISTRY_FILE, &registry)?;
@@ -195,6 +222,20 @@ impl AccountStore {
             .find(|a| a.name == name)
             .with_context(|| format!("unknown account `{name}`"))?;
         account.tags = tags;
+        self.save(REGISTRY_FILE, &registry)
+    }
+
+    /// Sets the selection priority of an account (lower is preferred).
+    pub fn set_priority(&self, name: &str, priority: i32) -> anyhow::Result<()> {
+        validate_priority(priority)?;
+        let _guard = self.lock()?;
+        let mut registry = self.registry()?;
+        let account = registry
+            .accounts
+            .iter_mut()
+            .find(|a| a.name == name)
+            .with_context(|| format!("unknown account `{name}`"))?;
+        account.priority = priority;
         self.save(REGISTRY_FILE, &registry)
     }
 
@@ -236,6 +277,7 @@ impl AccountStore {
                     tags: account.tags,
                     enabled: account.enabled,
                     cooldown_until,
+                    priority: account.priority,
                 }
             })
             .collect())
@@ -298,6 +340,7 @@ impl AccountStore {
         for account in &registry.accounts {
             validate_name(&account.name)?;
             validate_tags(&account.tags)?;
+            validate_priority(account.priority)?;
             if !seen.insert(account.name.as_str()) {
                 bail!("account registry lists `{}` twice", account.name);
             }

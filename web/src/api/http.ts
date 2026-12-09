@@ -72,6 +72,19 @@ import type {
   WorkerShellTicketRequest,
   WorkerShellTicketResponse,
   WorkerUnfreezeResponse,
+  AccountsResponse,
+  MainConfig,
+  MainConfigPatch,
+  MainModeRequest,
+  MainSchedulesResponse,
+  PairingApproveRequest,
+  PairingsResponse,
+  ServerSettingsPatch,
+  ServerSettingsView,
+  SkillDeleteResponse,
+  SkillEntry,
+  SkillPutRequest,
+  SkillsResponse,
 } from '@/types/api';
 
 export class ApiError extends Error {
@@ -790,4 +803,109 @@ export function apiDenyProvision(id: string, paramsHash: string): Promise<Provis
 /** The install command exists only in this HTTP response body. */
 export function apiClaimProvision(id: string): Promise<ClaimedProvision> {
   return apiPost<ClaimedProvision>(`/api/provision/${encodeURIComponent(id)}/claim`, {});
+}
+
+// ---------------------------------------------------------------- Accounts & Quotas
+
+/** `refresh=true` asks the server to bypass its 60 s cache (server allows ~15 s between refreshes). */
+export function fetchAccounts(refresh = false): Promise<AccountsResponse> {
+  return apiGet<AccountsResponse>(refresh ? '/api/accounts?refresh=1' : '/api/accounts');
+}
+
+// ---------------------------------------------------------------- Pairing
+
+export function fetchPairings(): Promise<PairingsResponse> {
+  return apiGet<PairingsResponse>('/api/pairings');
+}
+
+/**
+ * Approves a pending pairing by id. `pair_code` is required: the human types it from the
+ * worker's screen. The response shape is not part of the published contract, so callers
+ * should refetch `fetchPairings()` instead of reading the result.
+ */
+export function approvePairing(id: string, payload: PairingApproveRequest): Promise<unknown> {
+  return apiPost<unknown>(`/api/pairings/${encodeURIComponent(id)}/approve`, payload);
+}
+
+export function denyPairing(id: string): Promise<unknown> {
+  return apiPost<unknown>(`/api/pairings/${encodeURIComponent(id)}/deny`, {});
+}
+
+// ---------------------------------------------------------------- Main Agent Config & Schedules
+
+export function fetchMainConfig(): Promise<MainConfig> {
+  return apiGet<MainConfig>('/api/main/config');
+}
+
+/**
+ * `confirm` must be `"auto-all"` when `mode` is `auto-all`; it is omitted otherwise.
+ * Return type is assumed to be the updated `MainConfig`; verify against the server response.
+ */
+export function setMainMode(mode: string, confirm?: string): Promise<MainConfig> {
+  const payload: MainModeRequest = confirm === undefined ? { mode } : { mode, confirm };
+  return apiPut<MainConfig>('/api/main/mode', payload);
+}
+
+/** Return type is assumed to be the updated `MainConfig`; verify against the server response. */
+export function patchMainConfig(patch: MainConfigPatch): Promise<MainConfig> {
+  return apiPatch<MainConfig>('/api/main/config', patch);
+}
+
+export function fetchMainSchedules(): Promise<MainSchedulesResponse> {
+  return apiGet<MainSchedulesResponse>('/api/main/schedules');
+}
+
+export async function cancelMainSchedule(id: string): Promise<void> {
+  await apiDelete<unknown>(`/api/main/schedules/${encodeURIComponent(id)}`);
+}
+
+// ---------------------------------------------------------------- Server Settings
+
+export function fetchServerSettings(): Promise<ServerSettingsView> {
+  return apiGet<ServerSettingsView>('/api/settings');
+}
+
+/**
+ * Partial update. Lowering security needs step-up (handled by the step-up handler).
+ * Return type is assumed to match the GET view; verify against the server response.
+ */
+export function patchServerSettings(patch: ServerSettingsPatch): Promise<ServerSettingsView> {
+  return apiPatch<ServerSettingsView>('/api/settings', patch);
+}
+
+// ---------------------------------------------------------------- Skills
+
+export function fetchMainSkills(): Promise<SkillsResponse> {
+  return apiGet<SkillsResponse>('/api/main/skills');
+}
+
+export function putMainSkill(name: string, content: string): Promise<SkillEntry> {
+  const payload: SkillPutRequest = { content };
+  return apiPut<SkillEntry>(`/api/main/skills/${encodeURIComponent(name)}`, payload);
+}
+
+export function deleteMainSkill(name: string): Promise<SkillDeleteResponse> {
+  return apiDelete<SkillDeleteResponse>(`/api/main/skills/${encodeURIComponent(name)}`);
+}
+
+export function fetchProjectSkills(projectId: string): Promise<SkillsResponse> {
+  return apiGet<SkillsResponse>(`/api/projects/${encodeURIComponent(projectId)}/skills`);
+}
+
+export function putProjectSkill(
+  projectId: string,
+  name: string,
+  content: string
+): Promise<SkillEntry> {
+  const payload: SkillPutRequest = { content };
+  return apiPut<SkillEntry>(
+    `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(name)}`,
+    payload
+  );
+}
+
+export function deleteProjectSkill(projectId: string, name: string): Promise<SkillDeleteResponse> {
+  return apiDelete<SkillDeleteResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(name)}`
+  );
 }

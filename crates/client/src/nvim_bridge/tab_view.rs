@@ -40,7 +40,11 @@ impl UiActor {
 
     pub(super) fn emit_tab_status(&mut self, id: &str) {
         if let Some(tab) = self.state.tabs.get(id) {
-            let status = tab.status_json_with_settings(&self.state.settings_data);
+            let status = with_quota(
+                tab.status_json_with_settings(&self.state.settings_data),
+                &self.state.quota_summary,
+                self.state.quota_level,
+            );
             let params = json!({"tab": id, "status": status});
             self.notify_ui("status/update", params);
         }
@@ -51,8 +55,11 @@ impl UiActor {
         let Some(tab) = self.state.tabs.get(id) else {
             return;
         };
-        let status =
-            json!({"tab": id, "status": tab.status_json_with_settings(&self.state.settings_data)});
+        let status = json!({"tab": id, "status": with_quota(
+            tab.status_json_with_settings(&self.state.settings_data),
+            &self.state.quota_summary,
+            self.state.quota_level,
+        )});
         let catalog = catalog_json(id, tab.core.catalog());
         let approvals: Vec<Value> = tab
             .approvals

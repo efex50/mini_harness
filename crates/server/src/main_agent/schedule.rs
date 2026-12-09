@@ -186,7 +186,9 @@ impl MainAgentHub {
             return;
         };
         if self.core.tokens.is_token_revoked(&schedule.created_by) {
-            let _ = self.schedules.cancel(&schedule.id);
+            if let Err(err) = self.schedules.cancel(&schedule.id) {
+                eprintln!("[main] failed to cancel schedule {}: {err:#}", schedule.id);
+            }
             eprintln!(
                 "[main] cancelled schedule {} because creator token `{}` is revoked",
                 schedule.id, schedule.created_by

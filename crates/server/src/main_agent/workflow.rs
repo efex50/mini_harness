@@ -187,8 +187,18 @@ pub(super) fn load_all(store: &MainAgentStore) -> BTreeMap<String, Handoff> {
         .list("handoffs")
         .iter()
         .filter(|name| name.ends_with(".json"))
-        .filter_map(|name| store.read(&format!("handoffs/{name}")).ok().flatten())
-        .filter_map(|bytes| serde_json::from_slice::<Handoff>(&bytes).ok())
+        .filter_map(|name| {
+            let loaded = store
+                .read(&format!("handoffs/{name}"))
+                .and_then(|bytes| match bytes {
+                    Some(bytes) => Ok(Some(serde_json::from_slice::<Handoff>(&bytes)?)),
+                    None => Ok(None),
+                });
+            loaded.unwrap_or_else(|err| {
+                eprintln!("[main] skipping unreadable handoff {name}: {err:#}");
+                None
+            })
+        })
         .map(|h| (h.id.clone(), h))
         .collect()
 }

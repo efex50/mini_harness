@@ -278,7 +278,9 @@ impl WorkerRuntime {
         let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
-                let msg = format!("connect to {target} failed: {err}");
+                let msg = harness_core::fleet::redact::redact_secrets(&format!(
+                    "connect to {target} failed: {err}"
+                ));
                 let _ = self.record_access("rejected", &info, consent, None, &msg);
                 return Err((-32000, msg));
             }
@@ -292,7 +294,9 @@ impl WorkerRuntime {
             .map_err(|err| {
                 (
                     ERR_DENIED,
-                    format!("the local access log cannot be written: {err}"),
+                    harness_core::fleet::redact::redact_secrets(&format!(
+                        "the local access log cannot be written: {err}"
+                    )),
                 )
             })?;
         if self.host.is_some() {
@@ -373,7 +377,11 @@ impl WorkerRuntime {
                 let n = match tcp_read.read(&mut buf[..room]).await {
                     Ok(0) => return "local service closed the connection".to_string(),
                     Ok(n) => n,
-                    Err(err) => return format!("local read failed: {err}"),
+                    Err(err) => {
+                        return harness_core::fleet::redact::redact_secrets(&format!(
+                            "local read failed: {err}"
+                        ));
+                    }
                 };
                 touch();
                 if let Some(entry) = self.tunnels.lock().get(&info.tunnel_id) {
@@ -388,7 +396,9 @@ impl WorkerRuntime {
         let downstream = async {
             while let Some(data) = data_rx.recv().await {
                 if let Err(err) = tcp_write.write_all(&data).await {
-                    return format!("local write failed: {err}");
+                    return harness_core::fleet::redact::redact_secrets(&format!(
+                        "local write failed: {err}"
+                    ));
                 }
                 touch();
                 let n = data.len() as u64;

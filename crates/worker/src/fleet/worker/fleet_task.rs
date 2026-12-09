@@ -89,7 +89,9 @@ impl WorkerRuntime {
 
         if req.responder.ok(json!({ "accepted": true })).await.is_err() {
             self.active_tasks.lock().await.remove(&params.task_id);
-            let _ = self.running_tasks.remove(&params.task_id);
+            if let Err(err) = self.running_tasks.remove(&params.task_id) {
+                wlog!(self, warn: "failed to clear running task {}: {err:#}", params.task_id);
+            }
             self.tasks_finished.notify_waiters();
             return;
         }
@@ -171,7 +173,9 @@ pub(super) async fn run_fleet_task(
     if let Some(sid) = session_id {
         payload["session_id"] = json!(sid);
     }
-    let _ = rt.rpc.notify("fleet/task_done", payload).await;
+    if let Err(err) = rt.rpc.notify("fleet/task_done", payload).await {
+        wlog!(rt, warn: "failed to notify fleet/task_done for {task_id}: {err:#}");
+    }
 
     if let Some(entry) = rt.active_tasks.lock().await.remove(&task_id) {
         entry.scope.end_task(&task_id);

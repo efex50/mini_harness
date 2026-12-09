@@ -58,6 +58,87 @@ local function split_lines(text)
   return lines
 end
 
+-- Secrets must never be rendered, even when the bridge forwards them verbatim.
+-- Matching is case-insensitive, so camelCase (`accessToken`, `pairCode`) is covered.
+local SECRET_KEYS = { pair_code = true }
+local SECRET_KEY_PARTS = { 'token', 'secret', 'password', 'authorization', 'cookie', 'paircode' }
+
+local function is_secret_key(key)
+  if type(key) ~= 'string' then
+    return false
+  end
+  local k = key:lower()
+  if SECRET_KEYS[k] then
+    return true
+  end
+  for _, part in ipairs(SECRET_KEY_PARTS) do
+    if k:find(part, 1, true) then
+      return true
+    end
+  end
+  -- Covers api_key / apikey and other *key names.
+  return k:match('key$') ~= nil
+end
+
+-- Deep copy with secret-bearing keys masked; the source record is left intact.
+-- Tables nested deeper than 16 levels are withheld entirely.
+local function redact(value, depth)
+  depth = depth or 0
+  if type(value) ~= 'table' then
+    return value
+  end
+  if depth > 16 then
+    return '[REDACTED]'
+  end
+  if next(value) == nil then
+    return value
+  end
+  local out = {}
+  for k, v in pairs(value) do
+    if is_secret_key(k) then
+      out[k] = '[REDACTED]'
+    else
+      out[k] = redact(v, depth + 1)
+    end
+  end
+  return out
+end
+
+-- Case-insensitive `word` as a Lua pattern, e.g. "pair_code" -> "[Pp][Aa]...".
+local function ci(word)
+  return (word:gsub('%a', function(c)
+    return '[' .. c:lower() .. c:upper() .. ']'
+  end))
+end
+
+local SECRET_TEXT = {
+  ci('pair_code'),
+  ci('paircode'),
+  ci('token'),
+  ci('secret'),
+  ci('password'),
+  ci('authorization'),
+  ci('cookie'),
+  ci('api_key'),
+  ci('apikey'),
+}
+
+-- Masks secret-looking `key=VALUE`, `key: VALUE`, quoted JSON `"key":"VALUE"`,
+-- `mht_*` tokens and `Bearer <credential>` inside free text.
+local function scrub_text(text)
+  -- Bare values stop at quotes, separators and closing brackets, so a value
+  -- already masked in JSON form is not re-matched.
+  text = text:gsub('[Bb]earer%s+[^%s",;}%]]+', 'Bearer [REDACTED]')
+  text = text:gsub('mht_[%w_%-]+', 'mht_[REDACTED]')
+  for _, pat in ipairs(SECRET_TEXT) do
+    -- Quoted JSON value: "key":"VALUE" -> "key":"[REDACTED]"
+    text = text:gsub('(' .. pat .. '"?%s*[=:]%s*)"[^"]*"', '%1"[REDACTED]"')
+    -- Bare value: key=VALUE / key: VALUE / "key":VALUE
+    text = text:gsub('(' .. pat .. '"?%s*[=:]%s*)[^%s",;}%]]+', '%1[REDACTED]')
+  end
+  return text
+end
+
 local function fmt_time(ms)
   if type(ms) ~= 'number' then
     return os.date('%H:%M:%S') .. '.000'
@@ -153,16 +234,16 @@ end
 local function format_record(rec)
   local level = tostring(rec.level or 'info'):lower()
   local target = tostring(rec.target or '')
-  local msg = tostring(rec.message or rec.msg or '')
+  local msg = scrub_text(tostring(rec.message or rec.msg or ''))
   msg = msg:gsub('[\r\n]', '⏎')
   local line = ('%s %-5s %s: %s'):format(fmt_time(rec.ts_ms), level:upper(), target, msg)
   if rec.file_line then
-    line = line .. ' (' .. tostring(rec.file_line) .. ')'
+    line = line .. ' (' .. scrub_text(tostring(rec.file_line)) .. ')'
   end
   if type(rec.fields) == 'table' then
     local parts = {}
-    for key, value in pairs(rec.fields) do
-      parts[#parts + 1] = tostring(key) .. '=' .. tostring(value)
+    for key, value in pairs(redact(rec.fields)) do
+      parts[#parts + 1] = tostring(key) .. '=' .. scrub_text(tostring(value))
     end
     if #parts > 0 then
       table.sort(parts)
@@ -468,10 +549,12 @@ function M.detail(st)
     notify('no log record on this line', vim.log.levels.INFO)
     return
   end
-  local ok, text = pcall(vim.json.encode, rec)
+  local safe = redact(rec)
+  local ok, text = pcall(vim.json.encode, safe)
   if not ok then
-    text = vim.inspect(rec)
+    text = vim.inspect(safe)
   end
+  text = scrub_text(text)
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = 'nofile'
   vim.bo[buf].bufhidden = 'wipe'

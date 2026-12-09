@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import {
+  fetchPairings,
   apiDelete,
   apiGet,
   apiPatch,
@@ -21,6 +22,7 @@ import type {
   EnrollWorkerResponse,
   FleetAlertEvent,
   Overview,
+  PairingPublicView,
   TokenActionResponse,
   TokenRole,
   TokenView,
@@ -47,6 +49,8 @@ export const useFleetStore = defineStore('fleet', () => {
   const connections = ref<ConnView[]>([]);
   const tokens = ref<TokenView[]>([]);
   const workers = ref<WorkerInventoryView[]>([]);
+  const pairings = ref<PairingPublicView[]>([]);
+  const pendingPairingsCount = computed(() => pairings.value.length);
   const serverVersion = ref('');
   const inventoryPersistent = ref(true);
   const loading = ref(false);
@@ -76,6 +80,11 @@ export const useFleetStore = defineStore('fleet', () => {
     workers.value = res.workers ?? [];
     serverVersion.value = res.server_version ?? '';
     inventoryPersistent.value = res.persistent ?? true;
+  }
+
+  async function refreshPairings(): Promise<void> {
+    const res = await fetchPairings();
+    pairings.value = res.pairings ?? [];
   }
 
   async function refreshAll(): Promise<void> {
@@ -128,6 +137,14 @@ export const useFleetStore = defineStore('fleet', () => {
     es.addEventListener('token', () => {
       scheduleRefresh();
     });
+
+    for (const name of ['pairing.pending', 'pairing.approved', 'pairing.denied', 'pairing.expired']) {
+      es.addEventListener(name, () => {
+        void refreshPairings().catch(() => {
+          // Pairing list may be unavailable for non-admin roles.
+        });
+      });
+    }
 
     es.addEventListener('alert', (ev) => {
       try {
@@ -372,6 +389,7 @@ export const useFleetStore = defineStore('fleet', () => {
     connections.value = [];
     tokens.value = [];
     workers.value = [];
+    pairings.value = [];
     error.value = '';
     lastUpdatedAt.value = null;
     overview.value = {
@@ -390,6 +408,9 @@ export const useFleetStore = defineStore('fleet', () => {
     connections,
     tokens,
     workers,
+    pairings,
+    pendingPairingsCount,
+    refreshPairings,
     serverVersion,
     inventoryPersistent,
     loading,

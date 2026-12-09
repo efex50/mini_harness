@@ -145,6 +145,53 @@ pub struct Message {
     pub document: Option<Document>,
     #[serde(default)]
     pub video_note: Option<VideoNote>,
+    /// GIF / silent H.264 MPEG-4 animation (Telegram sends GIFs as `.mp4`).
+    #[serde(default)]
+    pub animation: Option<Animation>,
+    #[serde(default)]
+    pub video: Option<Video>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Animation {
+    pub file_id: String,
+    #[serde(default)]
+    pub file_unique_id: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub duration: u32,
+    #[serde(default)]
+    pub thumbnail: Option<PhotoSize>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Video {
+    pub file_id: String,
+    #[serde(default)]
+    pub file_unique_id: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub duration: u32,
+    #[serde(default)]
+    pub thumbnail: Option<PhotoSize>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

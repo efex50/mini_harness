@@ -1,5 +1,6 @@
 //! Account selection: pinned accounts, sticky session bindings and rotation strategies.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -7,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use super::usage::windows_at;
+use super::usage::{fresh_quota_scores, windows_at};
 use super::{Account, AccountBackend, AccountStore, STATE_FILE, State, now_secs};
 use crate::config::BackendPreset;
 
@@ -37,7 +38,15 @@ pub enum AccountStrategy {
     LeastLoaded,
     /// Rotates through eligible accounts.
     RoundRobin,
+    /// Most remaining provider quota first (cached snapshot; 5-point buckets), then fewest
+    /// in-flight launches, then priority.
+    HighestQuota,
 }
+
+/// Quota share below which an account is only used when nothing better is known.
+const LOW_WATERMARK: f64 = 10.0;
+/// Width of one quota bucket in percentage points; avoids flapping between close accounts.
+const QUOTA_QUANTUM: f64 = 5.0;
 
 /// Counts one in-flight launch of an account until dropped.
 #[derive(Debug)]
@@ -65,7 +74,12 @@ pub enum FamilyHealth {
     Disabled,
 }
 
-fn is_account_usable(account: &Account, state: &State, now: u64, exclude: &[String]) -> bool {
+pub(super) fn is_account_usable(
+    account: &Account,
+    state: &State,
+    now: u64,
+    exclude: &[String],
+) -> bool {
     account.enabled
         && !exclude.contains(&account.name)
         && state.cooldowns.get(&account.name).is_none_or(|&t| t <= now)
@@ -188,11 +202,13 @@ pub fn select(
     }
 
     let now = now_secs();
-    let candidates: Vec<&Account> = family_accounts
+    let mut candidates: Vec<&Account> = family_accounts
         .iter()
         .copied()
         .filter(|a| is_account_usable(a, &state, now, exclude))
         .collect();
+    // Every strategy follows the human-set order: priority first, then name.
+    candidates.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
     if candidates.is_empty() {
         let earliest = family_accounts
             .iter()
@@ -210,9 +226,33 @@ pub fn select(
         bail!("no enabled {} account is available", family.label());
     }
 
+    // Read before taking the in-flight lock so the two locks are never nested.
+    let quota_scores = if strategy == AccountStrategy::HighestQuota {
+        fresh_quota_scores(store, now)
+    } else {
+        BTreeMap::new()
+    };
     let mut map = in_flight();
     let chosen = match strategy {
         AccountStrategy::Failover => candidates[0],
+        AccountStrategy::HighestQuota => {
+            let key = |a: &Account| {
+                let score = quota_scores.get(&a.name).copied();
+                let tier = match score {
+                    Some(s) if s >= LOW_WATERMARK => 0u8,
+                    None => 1,
+                    Some(_) => 2,
+                };
+                let bucket = score.map_or(0, |s| (s / QUOTA_QUANTUM).floor() as i64);
+                let load = map.get(&flight_key(store, &a.name)).copied().unwrap_or(0);
+                (tier, Reverse(bucket), load, a.priority, a.name.clone())
+            };
+            candidates
+                .iter()
+                .copied()
+                .min_by_key(|a| key(a))
+                .unwrap_or(candidates[0])
+        }
         AccountStrategy::LeastLoaded => {
             let mut best: Option<((usize, u64), &Account)> = None;
             for &account in &candidates {
@@ -252,6 +292,16 @@ fn take_lease(map: &mut InFlight, store: &AccountStore, account: Account) -> Sel
         account: Some(account),
         lease: Some(AccountLease { key }),
     }
+}
+
+/// Whether `session_id` is bound to an account (a resume then keeps that account).
+pub fn session_is_bound(store: &AccountStore, session_id: &str) -> bool {
+    store.load::<State>(STATE_FILE).is_ok_and(|state| {
+        state
+            .sessions
+            .iter()
+            .any(|(id, _)| id.as_str() == session_id)
+    })
 }
 
 /// Binds a session to an account so that resuming it uses the same account.

@@ -349,18 +349,18 @@ impl ShellCredit {
     }
 
     fn has_credit(&self) -> bool {
-        let st = self.state.lock().expect("credit lock poisoned");
+        let st = harness_core::sync::lock_or_recover(&self.state, "shell credit");
         st.sent.saturating_sub(st.acked) < SHELL_CREDIT_WINDOW
     }
 
     fn add_sent(&self, bytes: u64) {
-        let mut st = self.state.lock().expect("credit lock poisoned");
+        let mut st = harness_core::sync::lock_or_recover(&self.state, "shell credit");
         st.sent = st.sent.saturating_add(bytes);
     }
 
     fn add_ack(&self, bytes: u64) {
         let new_acked = {
-            let mut st = self.state.lock().expect("credit lock poisoned");
+            let mut st = harness_core::sync::lock_or_recover(&self.state, "shell credit");
             st.acked = st.acked.saturating_add(bytes).min(st.sent);
             st.acked
         };
@@ -369,7 +369,7 @@ impl ShellCredit {
 
     fn reset(&self) {
         {
-            let mut st = self.state.lock().expect("credit lock poisoned");
+            let mut st = harness_core::sync::lock_or_recover(&self.state, "shell credit");
             st.sent = 0;
             st.acked = 0;
         }

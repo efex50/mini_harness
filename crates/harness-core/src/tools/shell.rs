@@ -12,6 +12,8 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
 use super::{ScopeAccess, WorkspaceGuard};
+use crate::fleet::redact::redact_secrets;
+use crate::sync::lock_or_recover;
 
 const MIN_SHELL_OUTPUT_CAP: usize = 1_024;
 const MAX_SHELL_OUTPUT_CAP: usize = 131_072;
@@ -184,7 +186,7 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("failed to spawn shell command in {}", cwd.display()))?;
+        .map_err(|err| shell_spawn_error(&cwd, &err))?;
 
     let stdout = child.stdout.take().context("missing piped stdout")?;
     let stderr = child.stderr.take().context("missing piped stderr")?;
@@ -204,9 +206,9 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
             let elapsed_ms = started.elapsed().as_millis();
 
             let (stdout_str, stdout_truncated) =
-                stdout_buf.lock().expect("stdout mutex poisoned").render();
+                lock_or_recover(&stdout_buf, "shell.stdout").render();
             let (stderr_str, stderr_truncated) =
-                stderr_buf.lock().expect("stderr mutex poisoned").render();
+                lock_or_recover(&stderr_buf, "shell.stderr").render();
 
             let exit_desc = exit_status_summary(&status);
             let mut out =
@@ -230,18 +232,25 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
 
             let elapsed_ms = started.elapsed().as_millis();
             let (stdout_str, stdout_truncated) =
-                stdout_buf.lock().expect("stdout mutex poisoned").render();
+                lock_or_recover(&stdout_buf, "shell.stdout").render();
             let (stderr_str, stderr_truncated) =
-                stderr_buf.lock().expect("stderr mutex poisoned").render();
+                lock_or_recover(&stderr_buf, "shell.stderr").render();
 
             let mut msg = format!(
                 "command timed out after {timeout_ms} ms ({elapsed_ms} ms) | sandbox={sandbox_desc}"
             );
             let truncated_cap = (stdout_truncated || stderr_truncated).then_some(max_output);
             append_stream_sections(&mut msg, &stdout_str, &stderr_str, truncated_cap);
-            bail!("{msg}");
+            bail!("{}", redact_secrets(&msg));
         }
     }
+}
+
+fn shell_spawn_error(cwd: &Path, err: &std::io::Error) -> anyhow::Error {
+    anyhow::anyhow!(redact_secrets(&format!(
+        "failed to spawn shell command in {}: {err}",
+        cwd.display()
+    )))
 }
 
 /// Which pipe a streamed shell chunk came from.
@@ -322,7 +331,7 @@ pub async fn run_shell_streaming(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("failed to spawn shell command in {}", cwd.display()))?;
+        .map_err(|err| shell_spawn_error(&cwd, &err))?;
     let stdout = child.stdout.take().context("missing piped stdout")?;
     let stderr = child.stderr.take().context("missing piped stderr")?;
 
@@ -1127,10 +1136,7 @@ async fn drain_head_tail_stream<R: AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                buffer
-                    .lock()
-                    .expect("head-tail buffer mutex poisoned")
-                    .push(&buf[..n]);
+                lock_or_recover(&buffer, "shell.head_tail").push(&buf[..n]);
             }
         }
     }
@@ -1292,9 +1298,11 @@ impl TerminalManager {
             cmd.env(k, v);
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn command '{command}'"))?;
+        let mut child = cmd.spawn().map_err(|err| {
+            anyhow::anyhow!(redact_secrets(&format!(
+                "failed to spawn command '{command}': {err}"
+            )))
+        })?;
 
         let stdout = child.stdout.take().context("missing piped stdout")?;
         let stderr = child.stderr.take().context("missing piped stderr")?;
@@ -1352,11 +1360,7 @@ impl TerminalManager {
 
     pub async fn output(&self, terminal_id: &str) -> anyhow::Result<TerminalOutputData> {
         let entry = self.get_entry(terminal_id).await?;
-        let (output, truncated) = entry
-            .buffer
-            .lock()
-            .expect("terminal buffer mutex poisoned")
-            .snapshot();
+        let (output, truncated) = lock_or_recover(&entry.buffer, "shell.terminal").snapshot();
         let exit_status = entry.exit_rx.borrow().clone();
         Ok(TerminalOutputData {
             output,
@@ -1432,10 +1436,7 @@ async fn stream_into_buffer<R: AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                buffer
-                    .lock()
-                    .expect("terminal buffer mutex poisoned")
-                    .push(&buf[..n]);
+                lock_or_recover(&buffer, "shell.terminal").push(&buf[..n]);
             }
         }
     }

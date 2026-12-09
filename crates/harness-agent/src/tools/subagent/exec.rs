@@ -463,8 +463,10 @@ pub(super) async fn execute_admitted(
         .unwrap_or_else(|| "default".to_string());
 
     if let Some(job) = &bg_job {
-        *job.model.lock().unwrap() = active_model.clone();
-        *job.session_id.lock().unwrap() = Some(session_id.clone());
+        *harness_core::sync::lock_or_recover(&job.model, "subagent-job-model") =
+            active_model.clone();
+        *harness_core::sync::lock_or_recover(&job.session_id, "subagent-job-session") =
+            Some(session_id.clone());
     }
 
     // The index goes after the primer and role directive, never into the shared primer. Pooled

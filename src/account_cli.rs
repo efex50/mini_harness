@@ -49,6 +49,12 @@ pub enum AccountCommand {
         name: String,
         tags: Vec<String>,
     },
+    /// Set failover priority (lower runs first; default 100)
+    Priority {
+        name: String,
+        #[arg(allow_negative_numbers = false)]
+        priority: i32,
+    },
     Remove {
         name: String,
         #[arg(long, default_value_t = false)]
@@ -87,6 +93,12 @@ pub async fn run(cmd: AccountCommand) -> Result<()> {
             let set: BTreeSet<String> = tags.iter().cloned().collect();
             open_store()?.set_tags(&name, set)?;
             println!("tags for '{name}' set to: {}", tags.join(", "));
+            Ok(())
+        }
+        AccountCommand::Priority { name, priority } => {
+            refuse_if_subagent()?;
+            open_store()?.set_priority(&name, priority)?;
+            println!("priority of '{name}' set to {priority}");
             Ok(())
         }
         AccountCommand::Remove { name, yes } => {
@@ -224,7 +236,9 @@ fn stop_child(child: &mut Child) {
 
 fn list(json_out: bool) -> Result<()> {
     let store = open_store()?;
-    let summaries = store.summaries()?;
+    let mut summaries = store.summaries()?;
+    // Same order as Failover selection: priority ASC, then name.
+    summaries.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
     if json_out {
         println!("{}", serde_json::to_string_pretty(&summaries)?);
         return Ok(());
@@ -240,8 +254,9 @@ fn list(json_out: bool) -> Result<()> {
             .map(|ts| format!(" cooldown_until={ts}"))
             .unwrap_or_default();
         println!(
-            "{}\t{}\t{}\t[{}]{}",
+            "{}\tpriority={}\t{}\t{}\t[{}]{}",
             r.name,
+            r.priority,
             if r.enabled { "enabled" } else { "disabled" },
             r.backend.label(),
             tags.join(","),

@@ -46,8 +46,16 @@ pub fn redirect_stderr_to_logger(crash_log: Option<PathBuf>) -> io::Result<()> {
             && written < MAX_CRASH_LOG_BYTES
         {
             let entry = format!("{}\n", redact_secrets(line));
-            if file.write_all(entry.as_bytes()).is_ok() {
-                written += entry.len() as u64;
+            match file.write_all(entry.as_bytes()) {
+                Ok(()) => written += entry.len() as u64,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mh::stdio_guard",
+                        error = %err,
+                        "failed to write crash log; disabling further writes"
+                    );
+                    crash = None;
+                }
             }
         }
         tracing::warn!(target: "mh::stderr", "{line}");
@@ -117,7 +125,14 @@ fn forward_lines(mut reader: PipeReader, mut sink: impl FnMut(&str)) {
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(err) => {
+                tracing::warn!(
+                    target: "mh::stdio_guard",
+                    error = %err,
+                    "stdio guard pipe read failed"
+                );
+                break;
+            }
         };
         for &byte in &chunk[..read] {
             if byte == b'\n' {

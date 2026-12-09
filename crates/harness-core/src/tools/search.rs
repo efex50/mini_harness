@@ -777,10 +777,9 @@ impl<'a> RegexCompiler<'a> {
             } else {
                 false
             };
-            if matches!(self.peek(), Some('*' | '+' | '?')) {
+            if let Some(extra @ ('*' | '+' | '?')) = self.peek() {
                 bail!(
-                    "unexpected quantifier '{}' in regex at position {}",
-                    self.peek().unwrap(),
+                    "unexpected quantifier '{extra}' in regex at position {}",
                     self.pos
                 );
             }

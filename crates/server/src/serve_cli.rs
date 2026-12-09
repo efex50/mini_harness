@@ -311,6 +311,7 @@ pub struct ServePlan {
     pub telegram: TelegramConfig,
     pub telegram_reset_webhook: bool,
     pub design: DesignConfig,
+    pub update: crate::update::UpdateConfig,
 }
 
 fn read_token_file(path: &Path) -> anyhow::Result<String> {
@@ -690,6 +691,7 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
         telegram,
         telegram_reset_webhook: args.telegram_reset_webhook,
         design: file.design,
+        update: file.update,
     })
 }
 
@@ -787,6 +789,7 @@ pub async fn run(
         telegram,
         telegram_reset_webhook,
         design,
+        update,
     } = plan;
     if telegram_reset_webhook {
         let Some(ref raw_token) = telegram.bot_token else {
@@ -828,19 +831,29 @@ pub async fn run(
                 autoapprove: false,
                 ..AdminAgentConfig::default()
             });
+        let main_root =
+            crate::fleet::store_util::sibling(state.cfg.token_store_path.as_deref(), "main_agent");
         let options = MainAgentOptions {
-            root: crate::fleet::store_util::sibling(
-                state.cfg.token_store_path.as_deref(),
-                "main_agent",
-            ),
+            root: main_root.clone(),
             design,
             compact_stale_ttl_secs: None,
         };
         let main = MainAgentHub::new(state.admin_core(), agent_cfg.clone(), options)?;
-        state.set_main_hub(main);
+        state.set_main_hub(Arc::clone(&main));
+        let mut tg_hub = None;
         if telegram.enabled || telegram.bot_token.is_some() {
             let hub = TelegramHub::spawn(telegram, state.admin_core(), agent_cfg, None)?;
-            state.set_telegram_hub(Some(hub));
+            state.set_telegram_hub(Some(Arc::clone(&hub)));
+            tg_hub = Some(hub);
+        }
+        // Self-update needs a persistent `<data>` directory; a memory-only server has none.
+        if let Some(data_dir) = main_root.as_deref().and_then(Path::parent) {
+            let data_dir = data_dir.to_path_buf();
+            main.configure_update(update, data_dir.clone());
+            // Reports the result of an update that restarted this server (consumed once).
+            tokio::spawn(crate::update::pending::notify_after_restart(
+                data_dir, main, tg_hub,
+            ));
         }
     }
 

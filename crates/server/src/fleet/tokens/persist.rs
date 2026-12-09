@@ -11,8 +11,10 @@ impl TokenStoreInner {
         let should_flush = self
             .last_flush
             .is_none_or(|t| t.elapsed() >= LAST_USED_FLUSH_INTERVAL);
-        if should_flush {
-            let _ = self.save_to_disk();
+        if should_flush && let Err(err) = self.save_to_disk() {
+            eprintln!("[tokens] failed to persist last-used times: {err:#}");
+            // Throttle the retry (and this warning) like a successful flush.
+            self.last_flush = Some(Instant::now());
         }
     }
 

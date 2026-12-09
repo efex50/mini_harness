@@ -8,6 +8,9 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::fleet::redact::redact_secrets;
+use crate::sync::lock_or_recover;
+
 /// JSON-RPC 2.0 request/response identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -108,13 +111,14 @@ pub struct RpcClient {
 
 /// Formats a JSON-RPC error without duplicating an `RPC error -NNNNN:` prefix that is
 /// already present in the peer's message (workers can forward errors verbatim).
+/// Secrets in the peer's message are redacted.
 pub fn format_rpc_error(code: i64, message: &str) -> String {
     let prefix = format!("RPC error {code}: ");
     let mut rest = message.trim_start();
     while let Some(stripped) = rest.strip_prefix(&prefix) {
         rest = stripped;
     }
-    format!("{prefix}{rest}")
+    redact_secrets(&format!("{prefix}{rest}"))
 }
 
 impl RpcClient {
@@ -210,7 +214,7 @@ impl RpcClient {
                 }
             }
 
-            let mut guard = pending_reader.lock().expect("pending lock poisoned");
+            let mut guard = lock_or_recover(&pending_reader, "rpc.pending");
             closed_reader.store(true, Ordering::SeqCst);
             for (_, tx) in guard.drain() {
                 let _ = tx.send(Err(RpcError {
@@ -235,7 +239,7 @@ impl RpcClient {
         let id = RpcId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.pending.lock().expect("pending lock poisoned");
+            let mut guard = lock_or_recover(&self.pending, "rpc.pending");
             if self.closed.load(Ordering::SeqCst) {
                 anyhow::bail!("RPC connection closed (EOF)");
             }
@@ -250,7 +254,7 @@ impl RpcClient {
         });
 
         if let Err(err) = self.send_raw(payload).await {
-            let mut guard = self.pending.lock().expect("pending lock poisoned");
+            let mut guard = lock_or_recover(&self.pending, "rpc.pending");
             guard.remove(&id);
             return Err(err);
         }
@@ -352,7 +356,7 @@ fn dispatch_incoming_value(
             return;
         };
         let tx = {
-            let mut guard = pending.lock().expect("pending lock poisoned");
+            let mut guard = lock_or_recover(pending, "rpc.pending");
             guard.remove(&id)
         };
         if let Some(tx) = tx {
@@ -522,6 +526,14 @@ mod tests {
 
         assert!(notif_a.recv().await.is_none());
         assert!(client_a.request("after_limit", Value::Null).await.is_err());
+    }
+
+    #[test]
+    fn rpc_error_message_is_redacted() {
+        assert_eq!(
+            format_rpc_error(-32000, "bad token mht_0123456789abcdef"),
+            "RPC error -32000: bad token [REDACTED]"
+        );
     }
 
     #[test]

@@ -64,7 +64,7 @@ impl<T: Closeable + Send + 'static> Pool<T> {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.entries.lock().unwrap().len()
+        harness_core::sync::lock_or_recover(&self.inner.entries, "subagent-pool").len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -81,7 +81,8 @@ impl<T: Closeable + Send + 'static> Pool<T> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let mut evicted: Vec<T> = Vec::new();
         {
-            let mut entries = self.inner.entries.lock().unwrap();
+            let mut entries =
+                harness_core::sync::lock_or_recover(&self.inner.entries, "subagent-pool");
             let mut i = 0;
             while i < entries.len() {
                 if entries[i].key == key {
@@ -113,7 +114,8 @@ impl<T: Closeable + Send + 'static> Pool<T> {
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
             let expired = {
-                let mut entries = inner.entries.lock().unwrap();
+                let mut entries =
+                    harness_core::sync::lock_or_recover(&inner.entries, "subagent-pool");
                 entries
                     .iter()
                     .position(|e| e.id == id)
@@ -127,7 +129,7 @@ impl<T: Closeable + Send + 'static> Pool<T> {
 
     /// Removes and returns the idle value stored under `key`.
     pub fn take(&self, key: &str) -> Option<T> {
-        let mut entries = self.inner.entries.lock().unwrap();
+        let mut entries = harness_core::sync::lock_or_recover(&self.inner.entries, "subagent-pool");
         let pos = entries.iter().position(|e| e.key == key)?;
         Some(entries.remove(pos).value)
     }
@@ -135,7 +137,8 @@ impl<T: Closeable + Send + 'static> Pool<T> {
     /// Closes every idle value (harness shutdown).
     pub async fn shutdown_all(&self) {
         let all: Vec<T> = {
-            let mut entries = self.inner.entries.lock().unwrap();
+            let mut entries =
+                harness_core::sync::lock_or_recover(&self.inner.entries, "subagent-pool");
             entries.drain(..).map(|e| e.value).collect()
         };
         for v in all {
@@ -661,7 +664,7 @@ pub struct StaggerRegistry {
 
 impl StaggerRegistry {
     pub fn register(&self, key: &str) -> StaggerRole {
-        let mut gates = self.gates.lock().unwrap();
+        let mut gates = harness_core::sync::lock_or_recover(&self.gates, "subagent-stagger");
         if let Some(g) = gates.get(key)
             && g.created.elapsed() < STAGGER_GATE_FRESH
         {

@@ -46,7 +46,7 @@ fn main_permission(
             let event = TabEvent::Output {
                 label: "main/approve".into(),
                 lang: "",
-                result: Err(format!("{err:#}")),
+                result: Err(redact_secrets(&format!("{err:#}"))),
             };
             let _ = inbound
                 .send(Inbound::event(Event::Tab { tab, event }))
@@ -104,13 +104,25 @@ impl UiActor {
             let (client, mut events, attach) = match MainClient::connect(&target).await {
                 Ok(connected) => connected,
                 Err(err) => {
-                    send(TabEvent::Failed(format!("{err:#}"))).await;
+                    send(TabEvent::Failed(redact_secrets(&format!("{err:#}")))).await;
                     return;
                 }
             };
             let mut history = history_events(&attach);
+            let mut history_err = None;
             if history.is_empty() {
-                history = client.history(MAIN_HISTORY_LIMIT).await.unwrap_or_default();
+                match client.history(MAIN_HISTORY_LIMIT).await {
+                    Ok(events) => history = events,
+                    Err(err) => {
+                        let msg = redact_secrets(&format!("{err:#}"));
+                        tracing::warn!(
+                            target: "mh::bridge",
+                            tab = %tab_id,
+                            "failed to load main history: {msg}"
+                        );
+                        history_err = Some(msg);
+                    }
+                }
             }
             let ready = TabEvent::MainReady {
                 client,
@@ -118,6 +130,16 @@ impl UiActor {
                 approvals: pending_approvals(&attach),
             };
             if !send(ready).await {
+                return;
+            }
+            if let Some(msg) = history_err
+                && !send(TabEvent::Output {
+                    label: "main/history".into(),
+                    lang: "",
+                    result: Err(msg),
+                })
+                .await
+            {
                 return;
             }
             while let Some(event) = events.recv().await {
@@ -296,7 +318,7 @@ impl UiActor {
                 } else {
                     SessionEvent::Error {
                         turn,
-                        message: error.unwrap_or(stop_reason),
+                        message: redact_secrets(&error.unwrap_or(stop_reason)),
                     }
                 };
                 ops = reducer.apply(&end);
@@ -322,7 +344,7 @@ impl UiActor {
                 ops = reducer.push_complete(BlockKind::System, None, &text);
             }
             MainEvent::Error(text) => {
-                ops = reducer.push_complete(BlockKind::Error, None, &text);
+                ops = reducer.push_complete(BlockKind::Error, None, &redact_secrets(&text));
             }
             MainEvent::Reset => {
                 main.turn_open = false;
@@ -410,7 +432,7 @@ impl UiActor {
                         let event = TabEvent::Output {
                             label: "main/prompt".into(),
                             lang: "",
-                            result: Err(format!("{err:#}")),
+                            result: Err(redact_secrets(&format!("{err:#}"))),
                         };
                         let _ = inbound
                             .send(Inbound::event(Event::Tab { tab: tab_id, event }))
@@ -517,7 +539,7 @@ impl UiActor {
         let method = method.to_string();
         self.tasks.retain(|t| !t.is_finished());
         self.tasks.push(tokio::spawn(async move {
-            let fail = |e: anyhow::Error| format!("{e:#}");
+            let fail = |e: anyhow::Error| redact_secrets(&format!("{e:#}"));
             let done = |label: String, result: Result<String, String>| Event::AdminActionDone {
                 tab: tab.clone(),
                 label,
@@ -578,9 +600,8 @@ impl UiActor {
     /// `design/start {tab, line}` or `{tab, brief}`.
     pub(super) fn design_start(&mut self, id: &str, params: &Value) -> Result<Value, RpcError> {
         let args = match opt_str(params, "line")? {
-            Some(line) => {
-                DesignArgs::parse_line(line).map_err(|e| invalid_params(format!("{e:#}")))?
-            }
+            Some(line) => DesignArgs::parse_line(line)
+                .map_err(|e| invalid_params(redact_secrets(&format!("{e:#}"))))?,
             None => DesignArgs {
                 brief: vec![req_str(params, "brief")?.to_string()],
                 ..DesignArgs::default()
@@ -600,8 +621,9 @@ impl UiActor {
                 )
             })?;
         let plan = DesignPlan::load(&args, &cwd, Some(&self.settings_path()))
-            .map_err(|e| invalid_params(format!("{e:#}")))?;
-        let mut handle = start_design(plan).map_err(|e| (ERR_DENIED, format!("{e:#}")))?;
+            .map_err(|e| invalid_params(redact_secrets(&format!("{e:#}"))))?;
+        let mut handle =
+            start_design(plan).map_err(|e| (ERR_DENIED, redact_secrets(&format!("{e:#}"))))?;
         let design = handle.id.clone();
         self.state.designs.insert(
             design.clone(),

@@ -13,6 +13,7 @@ pub mod serve_config;
 pub mod server_settings;
 pub mod telegram;
 pub mod tls;
+pub mod update;
 
 pub use harness_agent::{acp, backends, config, history, mcp, settings, tools};
 pub use harness_core::{permission, rpc};

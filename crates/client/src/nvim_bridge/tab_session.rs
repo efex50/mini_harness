@@ -58,7 +58,7 @@ impl UiActor {
                     let info = session_info(&session).await;
                     TabEvent::Ready(Arc::new(session), info)
                 }
-                Err(err) => TabEvent::Failed(format!("{err:#}")),
+                Err(err) => TabEvent::Failed(redact_secrets(&format!("{err:#}"))),
             };
             let event = Event::Tab { tab: tab_id, event };
             let _ = inbound.send(Inbound::event(event)).await;
@@ -95,7 +95,10 @@ impl UiActor {
                 turn,
                 "sending session prompt"
             );
-            let result = session.prompt(&text).await.map_err(|e| format!("{e:#}"));
+            let result = session
+                .prompt(&text)
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = done.send((turn, result));
         }));
     }
@@ -241,7 +244,9 @@ impl UiActor {
                     error = %err,
                     "agent connection failed"
                 );
-                let message = format!("agent connection failed: {err} (send a prompt to retry)");
+                let message = redact_secrets(&format!(
+                    "agent connection failed: {err} (send a prompt to retry)"
+                ));
                 self.tab_notice(id, NoticeLevel::Error, message.clone());
                 self.feed(
                     id,
@@ -295,7 +300,10 @@ impl UiActor {
                             error = %message,
                             "turn failed"
                         );
-                        SessionEvent::Error { turn, message }
+                        SessionEvent::Error {
+                            turn,
+                            message: redact_secrets(&message),
+                        }
                     }
                 };
                 if let Some(session) = &tab.session {
@@ -307,7 +315,9 @@ impl UiActor {
                 tab.info = info;
                 self.sync_tab(id);
             }
-            TabEvent::Info(Err(err)) => self.tab_notice(id, NoticeLevel::Error, err),
+            TabEvent::Info(Err(err)) => {
+                self.tab_notice(id, NoticeLevel::Error, redact_secrets(&err))
+            }
             TabEvent::Timer(token) => self.feed(id, CoreInput::Timer(token)),
             TabEvent::Output {
                 label,
@@ -320,7 +330,7 @@ impl UiActor {
                     self.tab_notice(id, NoticeLevel::Info, format!("{label} finished"));
                 }
                 Err(err) => {
-                    let message = format!("{label} failed: {err}");
+                    let message = redact_secrets(&format!("{label} failed: {err}"));
                     self.push_block(id, BlockKind::Error, &message);
                     self.tab_notice(id, NoticeLevel::Error, message);
                 }
@@ -403,7 +413,7 @@ impl UiActor {
             }
             // Not fatal for the turn, so it must not become `SessionEvent::Error`.
             HarnessEvent::Error(err) => {
-                self.tab_notice(id, NoticeLevel::Error, err);
+                self.tab_notice(id, NoticeLevel::Error, redact_secrets(&err));
                 Vec::new()
             }
             // The event pump turns these into `TabEvent::Permission`.

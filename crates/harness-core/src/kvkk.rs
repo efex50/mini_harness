@@ -159,7 +159,19 @@ impl LocalAccessLog {
         Ok(self
             .read_raw()?
             .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
+            .enumerate()
+            .filter_map(|(idx, line)| match serde_json::from_str(line) {
+                Ok(entry) => Some(entry),
+                Err(err) => {
+                    // Position only: the line and the serde message can hold personal data.
+                    let (line_no, column) = (idx + 1, err.column());
+                    tracing::warn!(target: "mh::kvkk", "skipping corrupt access log line {line_no} (column {column})");
+                    if !crate::console::owned() {
+                        eprintln!("[warn] skipping corrupt access log line {line_no} (column {column})");
+                    }
+                    None
+                }
+            })
             .collect())
     }
 

@@ -94,17 +94,38 @@ impl AdminCore {
         out
     }
 
-    /// Spawns the periodic expiry sweep (runs until the returned handle is aborted).
+    /// Spawns the periodic expiry sweep (runs until the returned handle is aborted). The same
+    /// task also refreshes idle provider accounts every 30 minutes, starting 30 minutes after boot.
     pub fn spawn_expiry_sweep(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        const ACCOUNT_REFRESH_PERIOD: Duration = Duration::from_secs(30 * 60);
         let core = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut account_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + ACCOUNT_REFRESH_PERIOD,
+                ACCOUNT_REFRESH_PERIOD,
+            );
+            account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
-                core.sweep_expired_tokens(now_unix_secs());
-                core.sweep_expired_pairings();
-                core.enforce_audit_retention();
+                tokio::select! {
+                    _ = tick.tick() => {
+                        core.sweep_expired_tokens(now_unix_secs());
+                        core.sweep_expired_pairings();
+                        core.enforce_audit_retention();
+                    }
+                    _ = account_tick.tick() => {
+                        // Zero LLM tokens: only `claude auth status` / `agy usage` run. A store
+                        // that cannot be opened (no accounts) is silently skipped.
+                        if let Ok(store) = harness_agent::accounts::AccountStore::open_default() {
+                            harness_agent::accounts::refresh_idle_accounts(
+                                &store,
+                                harness_agent::accounts::DEFAULT_ACCOUNT_REFRESH_IDLE_SECS,
+                            )
+                            .await;
+                        }
+                    }
+                }
             }
         })
     }
@@ -426,6 +447,17 @@ impl AdminCore {
     /// Lists all active pending device-pairing requests (`worker --pair`).
     pub fn list_pairings(&self) -> Vec<PairingView> {
         self.fleet.pairings.list()
+    }
+
+    /// Pending pairings for HTTP/Web responses: `pair_code` is replaced by `pair_code_hint`.
+    /// Telegram keeps using [`Self::list_pairings`] (it relays the code to the human).
+    pub fn list_pairings_public(&self) -> Vec<crate::fleet::pairing::PairingPublicView> {
+        self.fleet
+            .pairings
+            .list()
+            .iter()
+            .map(PairingView::public)
+            .collect()
     }
 
     /// Approves a pending device-pairing request by `id` or `code`, registers the worker in

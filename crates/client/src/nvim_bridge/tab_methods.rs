@@ -163,7 +163,11 @@ impl UiActor {
             "blocks": blocks,
             "history": tab.history,
             "catalog": catalog_json(id, &snapshot.catalog),
-            "status": tab.status_json_with_settings(&self.state.settings_data),
+            "status": with_quota(
+                tab.status_json_with_settings(&self.state.settings_data),
+                &self.state.quota_summary,
+                self.state.quota_level,
+            ),
         });
         self.notify_ui("view/snapshot", params);
         self.announce_tab(id);
@@ -634,6 +638,121 @@ impl UiActor {
                 }
                 lines
             }
+            "accounts" => {
+                let mut lines = vec!["# accounts (read-only) — r refresh".to_string()];
+                if self.cfg.admin.is_none() {
+                    lines.push("# admin disabled; start with --admin-url".into());
+                } else {
+                    if let Some(err) = &self.state.admin_accounts_error {
+                        lines.push(format!("# {err}"));
+                    }
+                    if !self.state.quota_summary.is_empty() {
+                        lines.push(format!("quota: {}", self.state.quota_summary));
+                    }
+                    if self.state.admin_accounts.is_empty() {
+                        lines.push("# no accounts (press r to refresh)".into());
+                    }
+                    for a in &self.state.admin_accounts {
+                        let on = if a.enabled { "enabled" } else { "disabled" };
+                        lines.push(format!(
+                            "{}  {}  {on}  prio={}",
+                            a.name, a.backend, a.priority
+                        ));
+                        for q in &a.quotas {
+                            match (q.remaining_pct, q.detail.as_deref()) {
+                                (Some(p), _) => lines.push(format!(
+                                    "  {} {} {p:.0}%",
+                                    q.label,
+                                    harness_agent::accounts::format_quota_bar(p)
+                                )),
+                                (None, Some(d)) => lines.push(format!("  {} {d}", q.label)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    lines.push(
+                        "# manage accounts with `mini_harness account …` (human only)".into(),
+                    );
+                }
+                lines
+            }
+            "pairings" => {
+                let mut lines = vec!["# pairings — a approve · d deny · r refresh".to_string()];
+                if self.cfg.admin.is_none() {
+                    lines.push("# admin disabled; start with --admin-url".into());
+                } else {
+                    if let Some(err) = &self.state.admin_pairings_error {
+                        lines.push(format!("# {err}"));
+                    }
+                    if self.state.admin_pairings.is_empty() {
+                        lines.push("# no pending pairings (press r to refresh)".into());
+                    }
+                    for p in &self.state.admin_pairings {
+                        lines.push(format!(
+                            "{}  {}  {}/{}  peer={}  code={}  fp={}",
+                            p.id, p.hostname, p.os, p.arch, p.peer, p.pair_code_hint, p.fingerprint
+                        ));
+                    }
+                }
+                lines
+            }
+            "schedules" => {
+                let mut lines = vec!["# schedules — x cancel · r refresh".to_string()];
+                if self.cfg.admin.is_none() {
+                    lines.push("# admin disabled; start with --admin-url".into());
+                } else {
+                    if let Some(err) = &self.state.admin_schedules_error {
+                        lines.push(format!("# {err}"));
+                    }
+                    if self.state.admin_schedules.is_empty() {
+                        lines.push("# no schedules (press r to refresh)".into());
+                    }
+                    for s in &self.state.admin_schedules {
+                        let every = s
+                            .interval_secs
+                            .map_or_else(|| "once".to_string(), |i| format!("every {i}s"));
+                        lines.push(format!(
+                            "{}  {}  next={}  {every}  by={}  {}",
+                            s.id,
+                            s.label,
+                            utc_time(s.next_fire_unix),
+                            s.created_by,
+                            s.prompt
+                        ));
+                    }
+                }
+                lines
+            }
+            "main_config" => {
+                let mut lines = vec!["# main agent config — m mode · r refresh".to_string()];
+                if self.cfg.admin.is_none() {
+                    lines.push("# admin disabled; start with --admin-url".into());
+                } else {
+                    if let Some(err) = &self.state.admin_main_config_error {
+                        lines.push(format!("# {err}"));
+                    }
+                    match &self.state.admin_main_config {
+                        Some(c) => {
+                            lines.push(format!("approval_mode:            {}", c.approval_mode));
+                            lines.push(format!("backend:                  {}", c.backend));
+                            lines.push(format!(
+                                "model:                    {}",
+                                c.model.as_deref().unwrap_or("default")
+                            ));
+                            lines.push(format!(
+                                "compact_stale_ttl_secs:   stored={} effective={}",
+                                c.compact_stale_ttl_secs.stored, c.compact_stale_ttl_secs.effective
+                            ));
+                            lines.push(format!(
+                                "subagent_default_backend: {}",
+                                c.subagent_default_backend
+                            ));
+                        }
+                        None => lines.push("# not loaded (press r to refresh)".into()),
+                    }
+                }
+                lines
+            }
             "debug" => match &self.logs {
                 Some(logs) => {
                     let stats = logs.stats();
@@ -648,13 +767,42 @@ impl UiActor {
         })
     }
 
+    /// Structured, display-only payload for the Volt dashboard. Built exclusively from the
+    /// safe admin DTOs: no token, no `pair_code` (only its hint), no `native`.
+    pub(super) fn panel_data(&self, panel: &str) -> Option<Value> {
+        let s = &self.state;
+        match panel {
+            "accounts" => {
+                let mut data = accounts_data(&s.admin_accounts);
+                data["quota_summary"] = json!(s.quota_summary);
+                data["quota_level"] = json!(s.quota_level);
+                data["error"] = json!(s.admin_accounts_error);
+                Some(data)
+            }
+            "pairings" => Some(json!({
+                "pairings": s.admin_pairings,
+                "error": s.admin_pairings_error,
+            })),
+            "schedules" => Some(json!({
+                "schedules": s.admin_schedules,
+                "error": s.admin_schedules_error,
+            })),
+            "main_config" => Some(json!({
+                "config": s.admin_main_config,
+                "error": s.admin_main_config_error,
+            })),
+            _ => None,
+        }
+    }
+
     pub(super) fn push_panel(&mut self, panel: &str) {
         if let Some(lines) = self.panel_lines(panel) {
             let tab = self.state.active_tab.clone();
-            self.notify_ui(
-                "panel/update",
-                json!({"tab": tab, "panel": panel, "lines": lines}),
-            );
+            let mut params = json!({"tab": tab, "panel": panel, "lines": lines});
+            if let Some(data) = self.panel_data(panel) {
+                params["data"] = data;
+            }
+            self.notify_ui("panel/update", params);
         }
     }
 
@@ -673,19 +821,24 @@ impl UiActor {
             "tokens" if self.cfg.admin.is_some() => self.refresh_admin_tokens(),
             "connections" if self.cfg.admin.is_some() => self.refresh_admin_connections(),
             "audit" if self.cfg.admin.is_some() => self.refresh_admin_audit(100, None, None),
+            "accounts" if self.cfg.admin.is_some() => self.refresh_admin_accounts(false),
+            "pairings" if self.cfg.admin.is_some() => self.refresh_admin_pairings(),
+            "schedules" if self.cfg.admin.is_some() => self.refresh_admin_schedules(),
+            "main_config" if self.cfg.admin.is_some() => self.refresh_admin_main_config(),
             "settings" => self.refresh_settings(),
             _ => {}
         }
         let lines = self.panel_lines(panel).ok_or_else(|| {
             invalid_params(format!(
-                "unknown panel `{panel}`; use workers, servers, approvals, recordings, debug, settings, tokens, connections or audit"
+                "unknown panel `{panel}`; use workers, servers, approvals, recordings, debug, settings, tokens, connections, audit, accounts, pairings, schedules or main_config"
             ))
         })?;
         let tab = opt_str(params, "tab")?.map_or_else(|| self.state.active_tab.clone(), Into::into);
-        self.notify_ui(
-            "panel/update",
-            json!({"tab": tab, "panel": panel, "lines": lines}),
-        );
+        let mut update = json!({"tab": tab, "panel": panel, "lines": lines});
+        if let Some(data) = self.panel_data(panel) {
+            update["data"] = data;
+        }
+        self.notify_ui("panel/update", update);
         Ok(json!({"panel": panel, "lines": lines}))
     }
 }

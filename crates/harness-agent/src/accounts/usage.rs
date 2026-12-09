@@ -1,12 +1,21 @@
 //! Quota-error detection, cooldowns and per-account token and cost windows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::Context;
+use harness_core::error::{FetchFailure, FetchOutcome, SkipReason};
+use harness_core::sync::lock_or_recover;
 use serde::{Deserialize, Serialize};
 
 use super::isolation::{launch_plan, run_isolated};
-use super::{Account, AccountBackend, AccountStore, STATE_FILE, State, USAGE_FILE, now_secs};
+use super::router::is_account_usable;
+use super::{
+    Account, AccountBackend, AccountStore, DEFAULT_PRIORITY, QUOTA_FILE, STATE_FILE, State,
+    USAGE_FILE, default_priority, now_secs,
+};
 use crate::acp::TokenUsage;
 
 const DEFAULT_COOLDOWN_SECS: u64 = 15 * 60;
@@ -28,6 +37,18 @@ const QUOTA_MARKERS: &[&str] = &[
     "resource_exhausted",
     "resource exhausted",
     "credit balance is too low",
+    "429 too many",
+];
+
+/// Words after which a standalone 429 is an HTTP status, not a line or file number.
+const STATUS_429_PREFIXES: &[&str] = &[
+    "status",
+    "status code",
+    "http",
+    "http/1.1",
+    "http/2",
+    "error",
+    "code",
 ];
 
 /// Token and cost totals for one time window.
@@ -55,6 +76,9 @@ pub struct QuotaBucket {
     pub remaining_pct: Option<f64>,
     pub resets_at: Option<String>,
     pub disabled: bool,
+    /// Free-form text for buckets without a percentage, such as a currency balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Usage of one account over the 5 hour, 24 hour and 7 day windows.
@@ -73,7 +97,32 @@ pub struct AccountUsage {
     /// Structured provider quota buckets; empty when unavailable.
     #[serde(default)]
     pub quotas: Vec<QuotaBucket>,
+    /// Display name of the provider when it differs from the account family, e.g. `opencode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    /// Selection priority of the account (lower is preferred).
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    /// Why the quota buckets are missing or out of date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_note: Option<String>,
 }
+
+/// Quota buckets of one account as last fetched, kept in `quota.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct QuotaSnapshot {
+    /// Unix seconds at which the buckets were fetched.
+    pub fetched_at: u64,
+    pub buckets: Vec<QuotaBucket>,
+}
+
+/// Account name to its last quota snapshot.
+type QuotaMap = BTreeMap<String, QuotaSnapshot>;
+
+/// Snapshots older than this count as unknown when choosing an account.
+pub(super) const QUOTA_MAX_AGE_SECS: u64 = 30 * 60;
+/// Upper bound for one whole quota refresh round.
+const QUOTA_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Account name to unix hour to totals.
 type UsageMap = BTreeMap<String, BTreeMap<u64, UsageWindow>>;
@@ -83,15 +132,21 @@ pub fn is_quota_error(detail: &str) -> bool {
     let text = detail.to_ascii_lowercase();
     QUOTA_MARKERS.iter().any(|marker| text.contains(*marker))
         || text.replace("disk quota", "").contains("quota")
-        || has_standalone_429(&text)
+        || has_status_429(&text)
 }
 
-fn has_standalone_429(text: &str) -> bool {
+fn has_status_429(text: &str) -> bool {
     text.match_indices("429").any(|(i, _)| {
-        let before = text[..i].chars().next_back();
         let after = text[i + 3..].chars().next();
-        !before.is_some_and(|c| c.is_ascii_alphanumeric())
-            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+        if after.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+        // Skip separators, so `status=429` and `"code": 429` count too.
+        let head = text[..i].trim_end_matches([' ', ':', '=', '"']);
+        STATUS_429_PREFIXES.iter().any(|prefix| {
+            head.strip_suffix(prefix)
+                .is_some_and(|rest| !rest.ends_with(|c: char| c.is_ascii_alphanumeric()))
+        })
     })
 }
 
@@ -327,7 +382,226 @@ pub(super) fn windows_at(
 pub(super) fn forget_usage(store: &AccountStore, account: &str) -> anyhow::Result<()> {
     let mut map: UsageMap = store.load(USAGE_FILE)?;
     map.remove(account);
-    store.save(USAGE_FILE, &map)
+    store.save(USAGE_FILE, &map)?;
+    let mut quotas: QuotaMap = store.load(QUOTA_FILE)?;
+    if quotas.remove(account).is_some() {
+        store.save(QUOTA_FILE, &quotas)?;
+    }
+    Ok(())
+}
+
+/// Remaining quota share (0..=100) implied by `buckets`, or `None` without usable percentages.
+///
+/// Claude: the minimum of `5h` and `7d`, plus `Opus 7d` / `Sonnet 7d` when `model_hint` names the
+/// model. AGY: the `Gemini` group when the hint mentions gemini, else the `Claude/GPT` group
+/// (all groups when that group is missing). A disabled bucket counts as 0; buckets with free-form
+/// `detail` (balances) and without a percentage are ignored.
+pub fn quota_score(buckets: &[QuotaBucket], model_hint: Option<&str>) -> Option<f64> {
+    let hint = model_hint.unwrap_or("").to_ascii_lowercase();
+    let value = |b: &QuotaBucket| -> Option<f64> {
+        if b.disabled {
+            return Some(0.0);
+        }
+        b.remaining_pct
+            .filter(|p| p.is_finite())
+            .map(|p| p.clamp(0.0, 100.0))
+    };
+    // (prefix, bucket) of every 5h / 7d bucket; the prefix is empty for plain Claude buckets.
+    let windows: Vec<(String, &QuotaBucket)> = buckets
+        .iter()
+        .filter(|b| b.detail.is_none())
+        .filter_map(|b| {
+            let label = b.label.as_str();
+            let prefix = if label == "5h" || label == "7d" {
+                ""
+            } else {
+                label
+                    .strip_suffix(" 5h")
+                    .or_else(|| label.strip_suffix(" 7d"))?
+            };
+            Some((prefix.to_ascii_lowercase(), b))
+        })
+        .collect();
+    let is_model = |p: &str| p == "opus" || p == "sonnet";
+    let (grouped, plain): (Vec<_>, Vec<_>) = windows
+        .into_iter()
+        .partition(|(p, _)| !p.is_empty() && !is_model(p));
+    let chosen: Vec<&QuotaBucket> = if grouped.is_empty() {
+        plain
+            .into_iter()
+            .filter(|(p, _)| p.is_empty() || hint.contains(p.as_str()))
+            .map(|(_, b)| b)
+            .collect()
+    } else {
+        let wanted = if hint.contains("gemini") {
+            "gemini"
+        } else {
+            "claude/gpt"
+        };
+        let in_group: Vec<&QuotaBucket> = grouped
+            .iter()
+            .filter(|(p, _)| p.starts_with(wanted))
+            .map(|(_, b)| *b)
+            .collect();
+        if in_group.is_empty() {
+            grouped.iter().map(|(_, b)| *b).collect()
+        } else {
+            in_group
+        }
+    };
+    chosen.into_iter().filter_map(value).reduce(f64::min)
+}
+
+/// Snapshots from `quota.json` with percentages re-clamped; unreadable data yields none.
+pub(super) fn load_quota_snapshots(store: &AccountStore) -> QuotaMap {
+    let mut map: QuotaMap = store.load(QUOTA_FILE).unwrap_or_default();
+    for snap in map.values_mut() {
+        for bucket in &mut snap.buckets {
+            bucket.remaining_pct = bucket
+                .remaining_pct
+                .filter(|p| p.is_finite())
+                .map(|p| p.clamp(0.0, 100.0));
+        }
+    }
+    map
+}
+
+/// Quota score per account name from snapshots no older than [`QUOTA_MAX_AGE_SECS`].
+pub(super) fn fresh_quota_scores(store: &AccountStore, now: u64) -> BTreeMap<String, f64> {
+    load_quota_snapshots(store)
+        .into_iter()
+        .filter(|(_, snap)| now.saturating_sub(snap.fetched_at) <= QUOTA_MAX_AGE_SECS)
+        .filter_map(|(name, snap)| Some((name, quota_score(&snap.buckets, None)?)))
+        .collect()
+}
+
+/// Stores freshly fetched buckets. Accounts whose fetch came back empty keep their previous
+/// snapshot. The store lock is taken only for the write.
+pub(super) fn store_quota_snapshot(
+    store: &AccountStore,
+    results: &[(String, Vec<QuotaBucket>)],
+    now: u64,
+) -> anyhow::Result<()> {
+    if results.iter().all(|(_, buckets)| buckets.is_empty()) {
+        return Ok(());
+    }
+    let _guard = store.lock()?;
+    let mut map: QuotaMap = store.load(QUOTA_FILE)?;
+    for (name, buckets) in results.iter().filter(|(_, b)| !b.is_empty()) {
+        map.insert(
+            name.clone(),
+            QuotaSnapshot {
+                fetched_at: now,
+                buckets: buckets.clone(),
+            },
+        );
+    }
+    store.save(QUOTA_FILE, &map)
+}
+
+/// Test hook: writes a snapshot as if it had been fetched at `fetched_at`.
+#[cfg(test)]
+pub(super) fn seed_quota(
+    store: &AccountStore,
+    name: &str,
+    fetched_at: u64,
+    buckets: Vec<QuotaBucket>,
+) {
+    let _guard = store.lock().expect("lock");
+    let mut map: QuotaMap = store.load(QUOTA_FILE).expect("load quota");
+    map.insert(
+        name.to_string(),
+        QuotaSnapshot {
+            fetched_at,
+            buckets,
+        },
+    );
+    store.save(QUOTA_FILE, &map).expect("save quota");
+}
+
+fn refreshing() -> &'static Mutex<HashSet<(PathBuf, String)>> {
+    static REFRESHING: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+    REFRESHING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Marks one account as being refreshed until dropped.
+struct RefreshClaim(Option<(PathBuf, String)>);
+
+impl RefreshClaim {
+    /// `None` when another task already refreshes this account.
+    fn try_take(store: &AccountStore, name: &str) -> Option<Self> {
+        let key = (store.root().to_path_buf(), name.to_string());
+        let mut set = lock_or_recover(refreshing(), "quota-refreshing");
+        set.insert(key.clone()).then(|| Self(Some(key)))
+    }
+}
+
+impl Drop for RefreshClaim {
+    fn drop(&mut self) {
+        if let Some(key) = self.0.take() {
+            lock_or_recover(refreshing(), "quota-refreshing").remove(&key);
+        }
+    }
+}
+
+/// Refreshes the quota snapshots of usable accounts of `family` older than `max_age`.
+///
+/// Single-flight per account, bounded to 3 seconds, accounts fetched in parallel. Failures leave
+/// existing snapshots untouched and log only the account name. A no-op under `cfg!(test)`.
+pub async fn refresh_quota_cache(store: &AccountStore, family: AccountBackend, max_age: Duration) {
+    if cfg!(test) {
+        return;
+    }
+    let (Ok(accounts), Ok(state)) = (store.list(), store.load::<State>(STATE_FILE)) else {
+        return;
+    };
+    let snapshots = load_quota_snapshots(store);
+    let now = now_secs();
+    let mut set = tokio::task::JoinSet::new();
+    for account in accounts
+        .into_iter()
+        .filter(|a| a.backend == family && is_account_usable(a, &state, now, &[]))
+        .filter(|a| {
+            snapshots
+                .get(&a.name)
+                .is_none_or(|s| now.saturating_sub(s.fetched_at) >= max_age.as_secs())
+        })
+    {
+        let Some(claim) = RefreshClaim::try_take(store, &account.name) else {
+            continue;
+        };
+        let store = store.clone();
+        set.spawn(async move {
+            let _claim = claim;
+            let buckets = match account.backend {
+                AccountBackend::Claude => fetch_claude_oauth_usage(&store, &account).await,
+                AccountBackend::Agy => agy_usage(&store, &account)
+                    .await
+                    .map(|out| parse_agy_usage_tsv(&out))
+                    .unwrap_or_default(),
+            };
+            (account.name, buckets)
+        });
+    }
+    let mut results = Vec::new();
+    // Dropping the set on timeout aborts the stragglers and releases their claims.
+    let _ = tokio::time::timeout(QUOTA_REFRESH_TIMEOUT, async {
+        while let Some(done) = set.join_next().await {
+            if let Ok(item) = done {
+                results.push(item);
+            }
+        }
+    })
+    .await;
+    drop(set);
+    for (name, buckets) in &results {
+        if buckets.is_empty() {
+            tracing::warn!(account = %name, "quota refresh failed");
+        }
+    }
+    if store_quota_snapshot(store, &results, now_secs()).is_err() {
+        tracing::warn!("quota cache write failed");
+    }
 }
 
 /// Usage of every account, or of one named account.
@@ -335,6 +609,15 @@ pub async fn usage_report(
     store: &AccountStore,
     name: Option<&str>,
 ) -> anyhow::Result<Vec<AccountUsage>> {
+    // The OpenCode DeepSeek aliases never error: an unconfigured key yields an empty report.
+    // A registered account with the same name still wins.
+    if let Some(alias) =
+        name.filter(|n| matches!(*n, "opencode" | "deepseek" | "opencode/deepseek"))
+    {
+        if store.get(alias)?.is_none() {
+            return Ok(fetch_opencode_deepseek_usage().await.into_iter().collect());
+        }
+    }
     let accounts = match name {
         Some(name) => vec![
             store
@@ -345,17 +628,34 @@ pub async fn usage_report(
     };
     let now = now_secs();
     let state: State = store.load(STATE_FILE)?;
+    let snapshots = load_quota_snapshots(store);
     let mut report = Vec::with_capacity(accounts.len());
+    let mut fetched: Vec<(String, Vec<QuotaBucket>)> = Vec::new();
     for account in accounts {
         let [last_5h, day, week] = windows_at(store, &account.name, now)?;
-        let (native, quotas) = match account.backend {
-            AccountBackend::Claude => (None, fetch_claude_oauth_usage(store, &account).await),
+        // `live` holds only freshly fetched buckets: cached ones must not be re-stamped.
+        let (native, quotas, quota_note, live) = match account.backend {
+            AccountBackend::Claude => {
+                let outcome = fetch_claude_oauth_usage_outcome(store, &account).await;
+                let live = match &outcome {
+                    FetchOutcome::Fresh(buckets) => buckets.clone(),
+                    _ => Vec::new(),
+                };
+                let outcome = with_cached_fallback(outcome, snapshots.get(&account.name), now);
+                let (quotas, note) = quota_view(outcome);
+                (None, quotas, note, live)
+            }
             AccountBackend::Agy => match agy_usage(store, &account).await {
                 Ok(output) => {
                     let quotas = parse_agy_usage_tsv(&output);
-                    (Some(output), quotas)
+                    (Some(output), quotas.clone(), None, quotas)
                 }
-                Err(err) => (Some(format!("unavailable: {err:#}")), Vec::new()),
+                Err(err) => (
+                    Some(format!("unavailable: {err:#}")),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                ),
             },
         };
         let cooldown_until = state
@@ -363,7 +663,9 @@ pub async fn usage_report(
             .get(&account.name)
             .copied()
             .filter(|&until| until > now);
+        fetched.push((account.name.clone(), live));
         report.push(AccountUsage {
+            priority: account.priority,
             name: account.name,
             backend: account.backend,
             enabled: account.enabled,
@@ -374,9 +676,152 @@ pub async fn usage_report(
             cooldown_until,
             native,
             quotas,
+            provider_label: None,
+            quota_note,
         });
     }
+    if store_quota_snapshot(store, &fetched, now_secs()).is_err() {
+        tracing::warn!("quota cache write failed");
+    }
+    if name.is_none() {
+        report.extend(fetch_opencode_deepseek_usage().await);
+    }
     Ok(report)
+}
+
+const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
+const DEEPSEEK_TIMEOUT: Duration = Duration::from_secs(8);
+const DEEPSEEK_MAX_BYTES: usize = 64 * 1024;
+
+/// DeepSeek balance for the key OpenCode stores (or `DEEPSEEK_API_KEY`). Any failure yields
+/// `None`; the key is never logged or returned.
+async fn fetch_opencode_deepseek_usage() -> Option<AccountUsage> {
+    if cfg!(test) {
+        return None;
+    }
+    let key = read_opencode_deepseek_key().await?;
+    let url = harness_core::httpc::Url::parse(DEEPSEEK_BALANCE_URL).ok()?;
+    let addrs = url.resolve_with_timeout(DEEPSEEK_TIMEOUT).await.ok()?;
+    let headers = [
+        ("Authorization".to_string(), format!("Bearer {key}")),
+        ("Accept".to_string(), "application/json".to_string()),
+    ];
+    let resp = harness_core::httpc::request_with_timeout(
+        &url,
+        &addrs,
+        "GET",
+        &headers,
+        &[],
+        DEEPSEEK_TIMEOUT,
+        DEEPSEEK_MAX_BYTES,
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let val = serde_json::from_slice::<serde_json::Value>(&resp.body).ok()?;
+    let quotas = parse_deepseek_balance_json(&val);
+    (!quotas.is_empty()).then(|| AccountUsage {
+        name: "opencode/deepseek".to_string(),
+        backend: AccountBackend::Agy,
+        provider_label: Some("opencode".to_string()),
+        enabled: true,
+        tags: BTreeSet::new(),
+        last_5h: UsageWindow::default(),
+        day: UsageWindow::default(),
+        week: UsageWindow::default(),
+        cooldown_until: None,
+        native: None,
+        quotas,
+        priority: DEFAULT_PRIORITY,
+        quota_note: None,
+    })
+}
+
+/// `$XDG_DATA_HOME/opencode/auth.json`, falling back to `$HOME/.local/share/opencode/auth.json`.
+fn opencode_auth_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join("opencode/auth.json"));
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(".local/share/opencode/auth.json"))
+}
+
+/// The DeepSeek key from OpenCode's auth file, else from `DEEPSEEK_API_KEY`.
+async fn read_opencode_deepseek_key() -> Option<String> {
+    let path = opencode_auth_path()?;
+    let from_file = tokio::task::spawn_blocking(move || std::fs::read(&path))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|val| {
+            val.pointer("/deepseek/key")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|key| !key.is_empty());
+    from_file.or_else(|| {
+        std::env::var("DEEPSEEK_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+    })
+}
+
+/// Balance rows from a DeepSeek `GET /user/balance` response, one per currency. Amounts arrive
+/// as strings; numbers are accepted too.
+pub fn parse_deepseek_balance_json(val: &serde_json::Value) -> Vec<QuotaBucket> {
+    let disabled = !val
+        .get("is_available")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let Some(infos) = val
+        .get("balance_infos")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let multi = infos.len() > 1;
+    infos
+        .iter()
+        .filter_map(|info| {
+            let currency = info.get("currency").and_then(serde_json::Value::as_str)?;
+            let symbol = match currency {
+                "USD" => "$",
+                "CNY" => "¥",
+                _ => "",
+            };
+            let amount = |key: &str| json_amount(info.get(key));
+            let (total, granted, topped) = (
+                amount("total_balance"),
+                amount("granted_balance"),
+                amount("topped_up_balance"),
+            );
+            Some(QuotaBucket {
+                label: if multi {
+                    format!("DeepSeek ({currency})")
+                } else {
+                    "DeepSeek Balance".to_string()
+                },
+                remaining_pct: None,
+                resets_at: None,
+                disabled,
+                detail: Some(format!(
+                    "{symbol}{total} {currency} (topped up: {symbol}{topped}, granted: {symbol}{granted})"
+                )),
+            })
+        })
+        .collect()
+}
+
+/// A JSON amount as text: strings verbatim, numbers as written, anything else `?`.
+fn json_amount(val: Option<&serde_json::Value>) -> String {
+    match val {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => "?".to_string(),
+    }
 }
 
 async fn agy_usage(store: &AccountStore, account: &Account) -> anyhow::Result<String> {
@@ -395,39 +840,143 @@ const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_USAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const CLAUDE_USAGE_MAX_BYTES: usize = 256 * 1024;
 
-/// Claude subscription quota buckets from the OAuth usage endpoint. Any failure (missing
-/// credentials, network, bad payload) yields no buckets; the token is never logged or returned.
+/// Claude subscription quota buckets from the OAuth usage endpoint; empty on any failure. See
+/// [`fetch_claude_oauth_usage_outcome`] for the reason.
 pub async fn fetch_claude_oauth_usage(store: &AccountStore, account: &Account) -> Vec<QuotaBucket> {
+    match fetch_claude_oauth_usage_outcome(store, account).await {
+        FetchOutcome::Fresh(buckets) | FetchOutcome::Stale { value: buckets, .. } => buckets,
+        FetchOutcome::Unavailable(_) | FetchOutcome::Skipped(_) => Vec::new(),
+    }
+}
+
+/// Like [`fetch_claude_oauth_usage`], but keeps why nothing was fetched. The token is never
+/// logged or returned. A rejected token (401/403) makes the Claude CLI refresh its credentials
+/// (`claude auth status`, zero LLM tokens), then the request is retried once with whatever token
+/// is on disk afterwards. No request is sent under `cfg!(test)`.
+pub async fn fetch_claude_oauth_usage_outcome(
+    store: &AccountStore,
+    account: &Account,
+) -> FetchOutcome<Vec<QuotaBucket>> {
+    let Some(token) = read_claude_access_token(store, account).await else {
+        return FetchOutcome::Skipped(SkipReason::NoCredentials);
+    };
+    if cfg!(test) {
+        return FetchOutcome::Skipped(SkipReason::Test);
+    }
+    let mut response = request_claude_oauth_usage(&token).await;
+    if matches!(response, Ok((401 | 403, _))) {
+        let _ = super::isolation::check(store, account).await;
+        if let Some(fresh) = read_claude_access_token(store, account).await {
+            response = request_claude_oauth_usage(&fresh).await;
+        }
+    }
+    claude_usage_outcome(response)
+}
+
+/// Classifies the final response of the usage endpoint.
+pub(super) fn claude_usage_outcome(
+    response: Result<(u16, Vec<u8>), FetchFailure>,
+) -> FetchOutcome<Vec<QuotaBucket>> {
+    let failure = match response {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(val) => return FetchOutcome::Fresh(parse_claude_oauth_usage_json(&val)),
+                Err(_) => FetchFailure::Parse,
+            }
+        }
+        Ok((401 | 403, _)) => FetchFailure::Unauthorized,
+        // `httpc` does not expose response headers, so there is no `Retry-After` to read.
+        Ok((429, _)) => FetchFailure::RateLimited {
+            retry_after_secs: None,
+        },
+        Ok((status, _)) => FetchFailure::Http(status),
+        Err(failure) => failure,
+    };
+    FetchOutcome::Unavailable(failure)
+}
+
+/// Replaces a failed fetch with the buckets of the account's last snapshot, when it has any.
+pub(super) fn with_cached_fallback(
+    outcome: FetchOutcome<Vec<QuotaBucket>>,
+    snapshot: Option<&QuotaSnapshot>,
+    now: u64,
+) -> FetchOutcome<Vec<QuotaBucket>> {
+    match (outcome, snapshot) {
+        (FetchOutcome::Unavailable(why), Some(snap)) if !snap.buckets.is_empty() => {
+            FetchOutcome::Stale {
+                value: snap.buckets.clone(),
+                age_secs: now.saturating_sub(snap.fetched_at),
+                why,
+            }
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+/// The buckets to show for an outcome and the note explaining them, if one is needed.
+pub(super) fn quota_view(
+    outcome: FetchOutcome<Vec<QuotaBucket>>,
+) -> (Vec<QuotaBucket>, Option<String>) {
+    match outcome {
+        FetchOutcome::Fresh(buckets) => (buckets, None),
+        FetchOutcome::Stale {
+            value,
+            age_secs,
+            why,
+        } => (
+            value,
+            Some(format!("stale ({}m · {})", age_secs / 60, why.code())),
+        ),
+        FetchOutcome::Unavailable(why) => {
+            (Vec::new(), Some(format!("unavailable ({})", why.code())))
+        }
+        FetchOutcome::Skipped(SkipReason::NoCredentials) => (
+            Vec::new(),
+            Some("quota unavailable: no_credentials".to_string()),
+        ),
+        FetchOutcome::Skipped(SkipReason::Test | SkipReason::Disabled) => (Vec::new(), None),
+    }
+}
+
+/// The OAuth access token in an account's `.credentials.json`, if present.
+async fn read_claude_access_token(store: &AccountStore, account: &Account) -> Option<String> {
     let path = store.home(&account.name).join(".credentials.json");
-    let Some(raw) = tokio::task::spawn_blocking(move || std::fs::read(&path))
+    let raw = tokio::task::spawn_blocking(move || std::fs::read(&path))
         .await
         .ok()
-        .and_then(Result::ok)
-    else {
-        return Vec::new();
-    };
-    let Ok(creds) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(token) = creds
+        .and_then(Result::ok)?;
+    let creds = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+    creds
         .pointer("/claudeAiOauth/accessToken")
         .and_then(serde_json::Value::as_str)
         .filter(|t| !t.is_empty())
-    else {
-        return Vec::new();
-    };
+        .map(str::to_string)
+}
+
+/// `httpc` errors are untyped; only their text tells a timeout from other network failures.
+fn transport_failure(err: &anyhow::Error) -> FetchFailure {
+    if format!("{err:#}").contains("timed out") {
+        FetchFailure::Timeout
+    } else {
+        FetchFailure::Network
+    }
+}
+
+/// Raw status and body of one GET to the Claude OAuth usage endpoint; `Err` when the request
+/// never completed. The token is sent as a header and never logged or returned.
+async fn request_claude_oauth_usage(token: &str) -> Result<(u16, Vec<u8>), FetchFailure> {
     let headers = [
         ("Authorization".to_string(), format!("Bearer {token}")),
         ("anthropic-beta".to_string(), "oauth-2025-04-20".to_string()),
-        ("User-Agent".to_string(), "mini_harness".to_string()),
+        ("User-Agent".to_string(), "claude-code/2.1.0".to_string()),
     ];
-    let Ok(url) = harness_core::httpc::Url::parse(CLAUDE_USAGE_URL) else {
-        return Vec::new();
-    };
-    let Ok(addrs) = url.resolve_with_timeout(CLAUDE_USAGE_TIMEOUT).await else {
-        return Vec::new();
-    };
-    let Ok(resp) = harness_core::httpc::request_with_timeout(
+    let url =
+        harness_core::httpc::Url::parse(CLAUDE_USAGE_URL).map_err(|_| FetchFailure::Network)?;
+    let addrs = url
+        .resolve_with_timeout(CLAUDE_USAGE_TIMEOUT)
+        .await
+        .map_err(|err| transport_failure(&err))?;
+    let resp = harness_core::httpc::request_with_timeout(
         &url,
         &addrs,
         "GET",
@@ -437,15 +986,65 @@ pub async fn fetch_claude_oauth_usage(store: &AccountStore, account: &Account) -
         CLAUDE_USAGE_MAX_BYTES,
     )
     .await
-    else {
-        return Vec::new();
+    .map_err(|err| transport_failure(&err))?;
+    Ok((resp.status, resp.body))
+}
+
+/// Default idle time before an enabled account is refreshed: 4 hours.
+pub const DEFAULT_ACCOUNT_REFRESH_IDLE_SECS: u64 = 4 * 3600;
+
+/// Last `isolation::check` per account name in this process, as unix seconds.
+fn refresh_log() -> &'static Mutex<HashMap<String, u64>> {
+    static LOG: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    LOG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Refreshes the credentials of enabled accounts that have been idle for `idle_secs`, using the
+/// zero-token `isolation::check` (`claude auth status` / `agy usage`). An account counts as active
+/// when it has a usage bucket or a refresh more recent than the window. Returns how many checks
+/// completed successfully. Never sends a prompt, and an unreadable store yields zero.
+pub async fn refresh_idle_accounts(store: &AccountStore, idle_secs: u64) -> usize {
+    let Ok(accounts) = store.list() else {
+        return 0;
     };
-    if !(200..300).contains(&resp.status) {
-        return Vec::new();
+    let Ok(usage) = store.load::<UsageMap>(USAGE_FILE) else {
+        return 0;
+    };
+    let mut refreshed = 0;
+    for account in accounts.iter().filter(|a| a.enabled) {
+        let now = now_secs();
+        let last_activity = usage
+            .get(&account.name)
+            .and_then(|hours| hours.keys().next_back())
+            .map(|hour| hour * HOUR_SECS);
+        let last_refresh = lock_or_recover(refresh_log(), "account-refresh-log")
+            .get(&account.name)
+            .copied();
+        if !account_needs_refresh(last_activity, last_refresh, now, idle_secs) {
+            continue;
+        }
+        let ok = super::isolation::check(store, account).await.is_ok();
+        lock_or_recover(refresh_log(), "account-refresh-log")
+            .insert(account.name.clone(), now_secs());
+        if ok {
+            refreshed += 1;
+        }
     }
-    serde_json::from_slice::<serde_json::Value>(&resp.body)
-        .map(|v| parse_claude_oauth_usage_json(&v))
-        .unwrap_or_default()
+    refreshed
+}
+
+/// Whether an account is idle: its last activity or refresh, whichever is later, is more than
+/// `idle_secs` ago. An account with neither on record is idle. Future timestamps count as fresh.
+pub(super) fn account_needs_refresh(
+    last_activity: Option<u64>,
+    last_refresh: Option<u64>,
+    now: u64,
+    idle_secs: u64,
+) -> bool {
+    match last_activity.into_iter().chain(last_refresh).max() {
+        None => true,
+        Some(last) => now.saturating_sub(last) > idle_secs,
+    }
 }
 
 /// Buckets from the OAuth usage JSON: `five_hour`, `seven_day` and, when non-null, the
@@ -469,6 +1068,7 @@ pub fn parse_claude_oauth_usage_json(val: &serde_json::Value) -> Vec<QuotaBucket
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string),
                 disabled: false,
+                detail: None,
             })
         })
         .collect()
@@ -512,6 +1112,7 @@ pub fn parse_agy_usage_tsv(raw: &str) -> Vec<QuotaBucket> {
                 remaining_pct,
                 resets_at,
                 disabled,
+                detail: None,
             },
         ));
     }
@@ -582,11 +1183,11 @@ pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64) -> String
     let mut out = String::new();
     for row in rows {
         let state = if row.enabled { "enabled" } else { "disabled" };
-        out.push_str(&format!(
-            "{} ({}) [{state}]\n",
-            row.name,
-            row.backend.label()
-        ));
+        let provider = row
+            .provider_label
+            .as_deref()
+            .unwrap_or_else(|| row.backend.label());
+        out.push_str(&format!("{} ({provider}) [{state}]\n", row.name));
         let display = |b: &QuotaBucket| match b.label.as_str() {
             l @ ("5h" | "7d") => format!("{l} Limit"),
             l => l.to_string(),
@@ -601,6 +1202,15 @@ pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64) -> String
             + 2;
         for bucket in &row.quotas {
             let label = display(bucket);
+            if let Some(detail) = bucket.detail.as_deref() {
+                let unavailable = if bucket.disabled {
+                    " (unavailable)"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("  {label:<18}{detail}{unavailable}\n"));
+                continue;
+            }
             let pad = " ".repeat(width.saturating_sub(label.chars().count()));
             if bucket.disabled {
                 out.push_str(&format!("  {label}{pad}disabled\n"));
@@ -624,14 +1234,23 @@ pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64) -> String
             }
             out.push('\n');
         }
-        let w = |name: &str, u: &UsageWindow| format!("{name}: {}t/${:.2}", u.turns, u.cost_usd);
-        let pad = " ".repeat(width.saturating_sub("Local".len()));
-        out.push_str(&format!(
-            "  Local{pad}{} · {} · {}\n",
-            w("5h", &row.last_5h),
-            w("24h", &row.day),
-            w("7d", &row.week)
-        ));
+        if let Some(note) = row.quota_note.as_deref() {
+            out.push_str(&format!("  quota: {note}\n"));
+        }
+        // Provider-backed rows with no local turns have nothing to say about local usage. The 7 day
+        // window contains the other two, so zero turns there means zero everywhere.
+        let hide_local = row.provider_label.is_some() && row.week.turns == 0;
+        if !hide_local {
+            let w =
+                |name: &str, u: &UsageWindow| format!("{name}: {}t/${:.2}", u.turns, u.cost_usd);
+            let pad = " ".repeat(width.saturating_sub("Local".len()));
+            out.push_str(&format!(
+                "  Local{pad}{} · {} · {}\n",
+                w("5h", &row.last_5h),
+                w("24h", &row.day),
+                w("7d", &row.week)
+            ));
+        }
         if let Some(until) = row.cooldown_until.filter(|&u| u > now_unix) {
             let pad = " ".repeat(width.saturating_sub("Cooldown".len()));
             out.push_str(&format!(

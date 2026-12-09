@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { RouterLink, useRoute } from 'vue-router';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import CommandPalette from '@/components/CommandPalette.vue';
 import { formatRelativeTime, formatTimestamp } from '@/lib/format';
+import { groupIdForRoute, visibleNavTree, type NavBadge, type NavGroup } from '@/lib/navTree';
+import { useAccountsStore } from '@/stores/accounts';
 import { useAgentStore } from '@/stores/agent';
 import { useBulkExecStore } from '@/stores/bulkExec';
 import { useFleetStore } from '@/stores/fleet';
@@ -10,10 +12,16 @@ import { ALERT_EVENT_KINDS, useNotificationsStore } from '@/stores/notifications
 import { useSessionStore } from '@/stores/session';
 import { useToastsStore } from '@/stores/toasts';
 
+const NAV_GROUPS_KEY = 'mh.navGroups';
+/** Remaining-quota percentage below which the quotaWarn badge lights up. */
+const QUOTA_WARN_PCT = 20;
+
 const route = useRoute();
+const router = useRouter();
 const session = useSessionStore();
 const fleet = useFleetStore();
 const agent = useAgentStore();
+const accounts = useAccountsStore();
 const bulkExec = useBulkExecStore();
 const notifications = useNotificationsStore();
 const toasts = useToastsStore();
@@ -23,6 +31,127 @@ const alertsTrayOpen = ref(false);
 const alertsTrayRef = ref<HTMLElement | null>(null);
 const nowMs = ref(Date.now());
 let verifiedTimer: number | null = null;
+let pollingActive = false;
+
+// ---- Collapsible nav tree -------------------------------------------------
+
+function loadGroupState(): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(NAV_GROUPS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const out: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'boolean') out[k] = v;
+      }
+      return out;
+    }
+  } catch {
+    // Corrupt or unavailable storage: fall back to defaults.
+  }
+  return {};
+}
+
+function saveGroupState(): void {
+  try {
+    window.localStorage.setItem(NAV_GROUPS_KEY, JSON.stringify(groupState.value));
+  } catch {
+    // Storage may be unavailable (private mode); state stays in memory.
+  }
+}
+
+/** Missing key means "open" (default). */
+const groupState = ref<Record<string, boolean>>(loadGroupState());
+
+const groups = computed<NavGroup[]>(() => visibleNavTree((min) => session.atLeast(min)));
+
+function isGroupOpen(id: string): boolean {
+  return groupState.value[id] !== false;
+}
+
+function toggleGroup(id: string): void {
+  groupState.value = { ...groupState.value, [id]: !isGroupOpen(id) };
+  saveGroupState();
+}
+
+function openActiveGroup(): void {
+  const id =
+    (typeof route.meta.group === 'string' ? route.meta.group : undefined) ?? groupIdForRoute(route.path);
+  if (id && !isGroupOpen(id)) {
+    groupState.value = { ...groupState.value, [id]: true };
+    saveGroupState();
+  }
+}
+
+watch(() => route.fullPath, openActiveGroup, { immediate: true });
+
+// ---- Badges ---------------------------------------------------------------
+
+const totalTokens = computed(
+  () => fleet.overview.tokens_active + fleet.overview.tokens_frozen
+);
+
+const pendingApprovalCount = computed(() => agent.pendingApprovals.length);
+
+// `pendingPairingsCount` is provided by the fleet store (Wave B4).
+const pendingPairingsCount = computed(
+  () => (fleet as unknown as { pendingPairingsCount?: number }).pendingPairingsCount ?? 0
+);
+
+const quotaWarn = computed(() => {
+  if (!session.isAdmin) return false;
+  const worst = accounts.worstRemaining as number | null | undefined;
+  return typeof worst === 'number' && worst < QUOTA_WARN_PCT;
+});
+
+function badgeCount(kind: NavBadge): number {
+  switch (kind) {
+    case 'pairings':
+      return pendingPairingsCount.value;
+    case 'approvals':
+      return pendingApprovalCount.value;
+    case 'quotaWarn':
+      return quotaWarn.value ? 1 : 0;
+  }
+}
+
+function badgeTitle(kind: NavBadge): string {
+  switch (kind) {
+    case 'pairings':
+      return 'Pending pairing requests';
+    case 'approvals':
+      return 'Pending approvals';
+    case 'quotaWarn':
+      return `An account is below ${QUOTA_WARN_PCT}% remaining quota`;
+  }
+}
+
+function groupBadgeTotal(group: NavGroup): number {
+  return group.items.reduce((sum, i) => sum + (i.badge ? badgeCount(i.badge) : 0), 0);
+}
+
+// ---- Quota polling --------------------------------------------------------
+
+function syncQuotaPolling(): void {
+  const want = session.isAdmin;
+  if (want && !pollingActive) {
+    pollingActive = true;
+    accounts.startPolling();
+  } else if (!want && pollingActive) {
+    pollingActive = false;
+    accounts.stopPolling();
+  }
+}
+
+watch(() => session.isAdmin, syncQuotaPolling);
+
+function openAccounts(): void {
+  closeMobileMenu();
+  void router.push('/accounts');
+}
+
+// ---- Alerts tray & misc ---------------------------------------------------
 
 function handleDocumentClick(event: MouseEvent): void {
   if (!alertsTrayOpen.value) return;
@@ -44,12 +173,17 @@ onMounted(() => {
   }, 15_000);
   window.addEventListener('click', handleDocumentClick);
   window.addEventListener('keydown', handleDocumentKeydown);
+  syncQuotaPolling();
 });
 
 onBeforeUnmount(() => {
   if (verifiedTimer !== null) window.clearInterval(verifiedTimer);
   window.removeEventListener('click', handleDocumentClick);
   window.removeEventListener('keydown', handleDocumentKeydown);
+  if (pollingActive) {
+    pollingActive = false;
+    accounts.stopPolling();
+  }
 });
 
 const verifiedLabel = computed(() => {
@@ -57,12 +191,6 @@ const verifiedLabel = computed(() => {
   if (secs <= 0) return '';
   return `${Math.max(1, Math.ceil(secs / 60))}m`;
 });
-
-const totalTokens = computed(
-  () => fleet.overview.tokens_active + fleet.overview.tokens_frozen
-);
-
-const pendingApprovalCount = computed(() => agent.pendingApprovals.length);
 
 const notifButtonLabel = computed(() => {
   if (!notifications.isSupported) return 'Alerts unavailable';
@@ -108,6 +236,10 @@ async function handleLogout(): Promise<void> {
   fleet.reset();
   agent.clearLocal();
   bulkExec.reset();
+  if (pollingActive) {
+    pollingActive = false;
+    accounts.stopPolling();
+  }
   await session.logout();
 }
 </script>
@@ -147,247 +279,73 @@ async function handleLogout(): Promise<void> {
       </div>
 
       <nav class="sidebar-nav" aria-label="Primary navigation">
-        <RouterLink to="/" class="nav-item" active-class="nav-item-active" @click="closeMobileMenu">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="3" width="7" height="7" rx="1" />
-            <rect x="14" y="3" width="7" height="7" rx="1" />
-            <rect x="3" y="14" width="7" height="7" rx="1" />
-            <rect x="14" y="14" width="7" height="7" rx="1" />
-          </svg>
-          <span class="nav-label">Dashboard</span>
-        </RouterLink>
-
-        <RouterLink
-          to="/connections"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="6" cy="6" r="3" />
-            <circle cx="18" cy="6" r="3" />
-            <circle cx="12" cy="18" r="3" />
-            <path d="M8.5 7.5 11 15.5M15.5 7.5 13 15.5" />
-          </svg>
-          <span class="nav-label">Connections</span>
-          <span class="nav-badges">
-            <span class="nav-badge badge-emerald" title="Workers">{{ fleet.overview.workers }}W</span>
-            <span class="nav-badge badge-indigo" title="Clients">{{ fleet.overview.clients }}C</span>
-          </span>
-        </RouterLink>
-
-        <RouterLink
-          to="/workers"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="4" width="18" height="6" rx="1" />
-            <rect x="3" y="14" width="18" height="6" rx="1" />
-            <path d="M7 7h.01M7 17h.01" />
-          </svg>
-          <span class="nav-label">Workers</span>
-          <span class="nav-badges">
+        <div v-for="group in groups" :key="group.id" class="nav-group" :data-group="group.id">
+          <button
+            type="button"
+            class="nav-item nav-group-head"
+            :aria-expanded="isGroupOpen(group.id)"
+            @click="toggleGroup(group.id)"
+          >
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" v-html="group.icon"></svg>
+            <span class="nav-label">{{ group.label }}</span>
             <span
-              v-if="(fleet.overview.workers_version_mismatch ?? 0) > 0"
+              v-if="!isGroupOpen(group.id) && groupBadgeTotal(group) > 0"
               class="nav-badge badge-amber"
-              title="Workers with a version mismatch"
+            >{{ groupBadgeTotal(group) }}</span>
+            <svg
+              class="nav-chevron"
+              :class="{ 'nav-chevron-open': isGroupOpen(group.id) }"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
             >
-              {{ fleet.overview.workers_version_mismatch }}
-            </span>
-            <span class="nav-badge" title="Known workers">{{ fleet.overview.workers_known ?? 0 }}</span>
-          </span>
-        </RouterLink>
+              <path d="m9 6 6 6-6 6" />
+            </svg>
+          </button>
 
-        <RouterLink
-          to="/inventory"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
-            <path d="m3.3 7 8.7 5 8.7-5M12 22V12" />
-          </svg>
-          <span class="nav-label">Inventory</span>
-        </RouterLink>
-
-        <RouterLink
-          to="/usage"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M3 3v18h18" />
-            <rect x="7" y="12" width="3" height="6" rx="0.5" />
-            <rect x="12" y="8" width="3" height="10" rx="0.5" />
-            <rect x="17" y="5" width="3" height="13" rx="0.5" />
-          </svg>
-          <span class="nav-label">Usage</span>
-        </RouterLink>
-
-        <RouterLink
-          to="/tasks"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M9 6h11M9 12h11M9 18h11" />
-            <path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2" />
-          </svg>
-          <span class="nav-label">Tasks</span>
-        </RouterLink>
-
-        <RouterLink
-          v-if="session.canOperate"
-          to="/bulk"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="4 17 10 11 4 5" />
-            <line x1="12" y1="19" x2="20" y2="19" />
-          </svg>
-          <span class="nav-label">Bulk exec</span>
-        </RouterLink>
-
-        <RouterLink
-          to="/runbooks"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-            <path d="M9 7h7M9 11h5" />
-          </svg>
-          <span class="nav-label">Runbooks</span>
-        </RouterLink>
-
-        <RouterLink
-          to="/tokens"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
-          </svg>
-          <span class="nav-label">Tokens</span>
-          <span class="nav-badge">{{ totalTokens }}</span>
-        </RouterLink>
-
-        <RouterLink
-          to="/audit"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
-            <path d="M14 3v6h6M8 13h8M8 17h8" />
-          </svg>
-          <span class="nav-label">Audit</span>
-        </RouterLink>
-
-        <RouterLink
-          v-if="session.isAdmin"
-          to="/recordings"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="9" />
-            <polygon points="10 8 16 12 10 16 10 8" />
-          </svg>
-          <span class="nav-label">Recordings</span>
-        </RouterLink>
-
-        <RouterLink
-          v-if="session.isAdmin"
-          to="/telegram"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M22 2 11 13" />
-            <path d="m22 2-7 20-4-9-9-4 20-7z" />
-          </svg>
-          <span class="nav-label">Telegram</span>
-        </RouterLink>
-
-        <RouterLink
-          to="/security"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-            <path d="m9 12 2 2 4-4" />
-          </svg>
-          <span class="nav-label">Security (2FA)</span>
-          <span v-if="session.totpEnrolled" class="nav-badge badge-emerald" title="2FA enabled">ON</span>
-        </RouterLink>
-
-        <RouterLink
-          v-if="session.canOperate"
-          to="/main"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="9" />
-            <circle cx="12" cy="12" r="3" />
-            <path d="M12 3v6M12 15v6M3 12h6M15 12h6" />
-          </svg>
-          <span class="nav-label">Main Agent</span>
-        </RouterLink>
-
-        <RouterLink
-          v-if="session.canOperate"
-          to="/projects"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-          </svg>
-          <span class="nav-label">Projects</span>
-        </RouterLink>
-
-        <RouterLink
-          to="/agent"
-          class="nav-item"
-          active-class="nav-item-active"
-          @click="closeMobileMenu"
-        >
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 3a7 7 0 0 0-7 7v4l-2 3h18l-2-3v-4a7 7 0 0 0-7-7z" />
-            <circle cx="9.5" cy="10.5" r="1" />
-            <circle cx="14.5" cy="10.5" r="1" />
-          </svg>
-          <span class="nav-label">Server Agent</span>
-          <span class="nav-badges">
-            <span
-              v-if="pendingApprovalCount > 0"
-              class="nav-badge badge-amber"
-              title="Pending approvals"
+          <div v-show="isGroupOpen(group.id)" class="nav-group-items">
+            <RouterLink
+              v-for="item in group.items"
+              :key="item.route"
+              :to="item.route"
+              class="nav-item nav-item-nested"
+              active-class=""
+              exact-active-class="nav-item-active"
+              @click="closeMobileMenu"
             >
-              {{ pendingApprovalCount }}
-            </span>
-            <span v-if="agent.busy" class="pulse-dot" title="Agent is busy"></span>
-          </span>
-        </RouterLink>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" v-html="item.icon"></svg>
+              <span class="nav-label">{{ item.label }}</span>
+              <span class="nav-badges">
+                <template v-if="item.route === '/connections'">
+                  <span class="nav-badge badge-emerald" title="Workers">{{ fleet.overview.workers }}W</span>
+                  <span class="nav-badge badge-indigo" title="Clients">{{ fleet.overview.clients }}C</span>
+                </template>
+                <template v-else-if="item.route === '/workers'">
+                  <span
+                    v-if="(fleet.overview.workers_version_mismatch ?? 0) > 0"
+                    class="nav-badge badge-amber"
+                    title="Workers with a version mismatch"
+                  >{{ fleet.overview.workers_version_mismatch }}</span>
+                  <span class="nav-badge" title="Known workers">{{ fleet.overview.workers_known ?? 0 }}</span>
+                </template>
+                <span v-else-if="item.route === '/tokens'" class="nav-badge">{{ totalTokens }}</span>
+                <span
+                  v-else-if="item.route === '/security' && session.totpEnrolled"
+                  class="nav-badge badge-emerald"
+                  title="2FA enabled"
+                >ON</span>
+                <span v-if="item.route === '/agent' && agent.busy" class="pulse-dot" title="Agent is busy"></span>
+                <span
+                  v-if="item.badge && badgeCount(item.badge) > 0"
+                  class="nav-badge badge-amber"
+                  :title="badgeTitle(item.badge)"
+                >{{ badgeCount(item.badge) }}</span>
+              </span>
+            </RouterLink>
+          </div>
+        </div>
       </nav>
 
       <div class="sidebar-footer">
@@ -425,6 +383,19 @@ async function handleLogout(): Promise<void> {
         <span v-if="agent.busy" class="pulse-dot mobile-only-badge" title="Agent running"></span>
 
         <div ref="alertsTrayRef" class="topbar-actions">
+          <button
+            v-if="session.isAdmin && accounts.compactSummary"
+            type="button"
+            class="btn btn-ghost btn-xs quota-chip"
+            :class="{ 'quota-chip-warn': quotaWarn }"
+            :title="quotaWarn ? `An account is below ${QUOTA_WARN_PCT}% remaining quota` : 'Live account quotas — open Accounts & Quotas'"
+            data-testid="quota-chip"
+            @click="openAccounts"
+          >
+            <span class="mono">{{ accounts.compactSummary }}</span>
+            <span v-if="quotaWarn" class="nav-badge badge-amber">!</span>
+          </button>
+
           <button
             type="button"
             class="btn btn-xs"
@@ -568,3 +539,54 @@ async function handleLogout(): Promise<void> {
     </div>
   </div>
 </template>
+
+<style scoped>
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 4px;
+}
+
+.nav-group-head {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.nav-chevron {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.nav-chevron-open {
+  transform: rotate(90deg);
+}
+
+.nav-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-item-nested {
+  padding-left: 22px;
+}
+
+.quota-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quota-chip-warn {
+  border-color: var(--amber, #f59e0b);
+}
+</style>

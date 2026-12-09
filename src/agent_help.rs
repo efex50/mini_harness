@@ -102,6 +102,11 @@ Direct deterministic tool execution (no LLM turn):
   settings View or configure defaults (roles, compact-model, advisor, session caps):
            mini_harness settings
 
+  update   Self-update is HUMAN-ONLY: `update source|binary|rollback` refuse inside subagents
+           and agents must not run them. `mini_harness update status` and `mini_harness version
+           [--json]` are read-only. An agent that needs a new build must request it through the
+           MainAgent `update_request` tool, which still requires human approval.
+
 5. ENVIRONMENT & PERFORMANCE TIPS
 ---------------------------------
   CLAUDE_ACP_CMD               Path to pre-installed `claude-agent-acp` binary for instant
@@ -112,6 +117,8 @@ Direct deterministic tool execution (no LLM turn):
   MINI_HARNESS_MAIN_TOKEN      Main Agent token (for `main` / `ui --main`)
   MINI_HARNESS_ADMIN_TOKEN     Admin HTTP token (for `ui --admin-url`)
   Account management (`mini_harness account ...` / Telegram `/accounts`) is human-only; agents must not run it.
+                               Human-only commands include: `mini_harness account add|enable|disable|tag|priority <name> <n>|remove`.
+                               `account priority <name> <n>` sets failover order (lower runs first; default 100).
 
 Run `mini_harness --help` for full CLI flags or `mini_harness <subcommand> --help` for details.
 "#;

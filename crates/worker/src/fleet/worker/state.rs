@@ -78,7 +78,7 @@ impl WorkerLog {
         if entry_bytes > self.max_bytes {
             return;
         }
-        let mut guard = self.inner.lock().expect("worker log lock poisoned");
+        let mut guard = harness_core::sync::lock_or_recover(&self.inner, "worker log");
         while !guard.lines.is_empty()
             && (guard.lines.len() >= self.max_lines
                 || guard.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
@@ -98,7 +98,7 @@ impl WorkerLog {
         if limit == 0 {
             return Vec::new();
         }
-        let guard = self.inner.lock().expect("worker log lock poisoned");
+        let guard = harness_core::sync::lock_or_recover(&self.inner, "worker log");
         let mut matched: Vec<LogLine> = guard
             .lines
             .iter()
@@ -169,23 +169,35 @@ impl RunningTaskStore {
 
     pub(super) fn reload(&self) {
         let Some(path) = self.path() else { return };
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                eprintln!(
+                    "[worker] failed to read running tasks {}: {err}",
+                    path.display()
+                );
+                return;
+            }
         };
         let parsed: Vec<RunningTaskRecord> = match serde_json::from_str(&raw) {
             Ok(v) => v,
-            Err(_) => match serde_json::from_str::<serde_json::Value>(&raw)
+            Err(err) => match serde_json::from_str::<serde_json::Value>(&raw)
                 .ok()
                 .and_then(|v| v.get("tasks").cloned())
                 .and_then(|v| serde_json::from_value(v).ok())
             {
                 Some(v) => v,
-                None => return,
+                None => {
+                    eprintln!(
+                        "[worker] failed to parse running tasks {}: {err}",
+                        path.display()
+                    );
+                    return;
+                }
             },
         };
-        if let Ok(mut guard) = self.entries.lock() {
-            *guard = parsed;
-        }
+        *harness_core::sync::lock_or_recover(&self.entries, "running tasks") = parsed;
     }
 
     /// Snapshot of current entries.
@@ -196,7 +208,7 @@ impl RunningTaskStore {
     /// Inserts or replaces one entry and persists the journal (0600, atomic rename).
     pub fn add(&self, record: RunningTaskRecord) -> anyhow::Result<()> {
         let snapshot = {
-            let mut guard = self.entries.lock().expect("running tasks lock poisoned");
+            let mut guard = harness_core::sync::lock_or_recover(&self.entries, "running tasks");
             guard.retain(|r| r.id != record.id);
             guard.push(record);
             guard.clone()
@@ -207,7 +219,7 @@ impl RunningTaskStore {
     /// Removes an entry after normal completion.
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
         let snapshot = {
-            let mut guard = self.entries.lock().expect("running tasks lock poisoned");
+            let mut guard = harness_core::sync::lock_or_recover(&self.entries, "running tasks");
             guard.retain(|r| r.id != id);
             guard.clone()
         };
@@ -216,10 +228,7 @@ impl RunningTaskStore {
 
     /// Clears the journal after the server accepted the interrupted-task report.
     pub fn clear(&self) -> anyhow::Result<()> {
-        self.entries
-            .lock()
-            .expect("running tasks lock poisoned")
-            .clear();
+        harness_core::sync::lock_or_recover(&self.entries, "running tasks").clear();
         self.persist(&[])
     }
 

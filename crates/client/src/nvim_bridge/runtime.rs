@@ -74,7 +74,13 @@ where
     let reader_task = tokio::spawn(async move {
         let mut reader = BufReader::new(reader);
         loop {
-            let msg = read_line(&mut reader).await.unwrap_or(Inbound::Eof);
+            let msg = match read_line(&mut reader).await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    tracing::warn!(target: "mh::bridge::io", "cannot read from the UI: {err}");
+                    Inbound::Eof
+                }
+            };
             let eof = matches!(msg, Inbound::Eof);
             if reader_tx.send(msg).await.is_err() || eof {
                 break;

@@ -13,6 +13,7 @@ use crate::profile::SecurityProfile;
 use crate::telegram::config::{
     ChatRole, TelegramChatRule, TelegramFileConfig, TelegramMode, TelegramRoute, TelegramUserRule,
 };
+use crate::update::UpdateConfig;
 use harness_agent::settings::{CustomBackendSpec, parse_target_spec};
 use workflow_core::design_loop::{ChairSpec, OnUnavailable, QuorumMode, RoundMode};
 
@@ -34,6 +35,7 @@ enum TableSection {
     Panelist(String),
     CustomBackend(String),
     MediaReader,
+    Update,
     Server,
     Telegram,
     TelegramUser,
@@ -91,6 +93,8 @@ pub struct ServeConfig {
     /// `[media_reader] vision = "backend/model"`: reads media the Main Agent cannot.
     pub media_vision: Option<String>,
     pub media_audio: Option<String>,
+    /// `[update]`: operator settings for the self-update feature.
+    pub update: UpdateConfig,
 }
 
 impl ServeConfig {
@@ -187,6 +191,7 @@ impl ServeConfig {
                 match text.as_str() {
                     "[server]" => section = TableSection::Server,
                     "[telegram]" => section = TableSection::Telegram,
+                    "[update]" => section = TableSection::Update,
                     "[[telegram.users]]" => {
                         section = TableSection::TelegramUser;
                         pending_user = Some(PendingUser::default());
@@ -196,7 +201,7 @@ impl ServeConfig {
                         pending_chat = Some(PendingChat::default());
                     }
                     _ => bail!(
-                        "line {number}: unknown table `{text}` (supported: [server], [telegram], [[telegram.users]], [[telegram.chats]])"
+                        "line {number}: unknown table `{text}` (supported: [server], [telegram], [update], [[telegram.users]], [[telegram.chats]])"
                     ),
                 }
                 continue;
@@ -273,6 +278,13 @@ impl ServeConfig {
                         ("audio", TomlValue::Str(s)) => cfg.media_audio = Some(s),
                         _ => bail!("line {number}: invalid [media_reader] key `{key}`"),
                     }
+                }
+                TableSection::Update => {
+                    if !seen_entry.insert(key.to_string()) {
+                        bail!("line {number}: duplicate key `{key}` in [update]");
+                    }
+                    cfg.set_update(key, value)
+                        .with_context(|| format!("line {number}: [update] key `{key}`"))?;
                 }
                 TableSection::Server => {
                     if !seen_server.insert(key.to_string()) {
@@ -398,6 +410,47 @@ impl ServeConfig {
             return Ok(Some(TableSection::CustomBackend(name.to_string())));
         }
         Ok(None)
+    }
+
+    fn set_update(&mut self, key: &str, value: TomlValue) -> anyhow::Result<()> {
+        let string = |v: TomlValue| match v {
+            TomlValue::Str(s) => Ok(s),
+            _ => Err(anyhow!("expected a string")),
+        };
+        let boolean = |v: TomlValue| match v {
+            TomlValue::Bool(b) => Ok(b),
+            _ => Err(anyhow!("expected true or false")),
+        };
+        let uint = |v: TomlValue| match v {
+            TomlValue::Int(i) => u64::try_from(i).map_err(|_| anyhow!("must not be negative")),
+            _ => Err(anyhow!("expected an integer")),
+        };
+        let list = |v: TomlValue| match v {
+            TomlValue::StrArray(a) => Ok(a),
+            TomlValue::EmptyArray => Ok(Vec::new()),
+            TomlValue::Str(s) => Ok(vec![s]),
+            _ => Err(anyhow!("expected an array of strings")),
+        };
+        let u = &mut self.update;
+        match key {
+            "source_repo" => u.source_repo = string(value)?,
+            "git_remote" => u.git_remote = string(value)?,
+            "git_branch" => u.git_branch = string(value)?,
+            "allow_pull" => u.allow_pull = boolean(value)?,
+            "require_clean_tree_for_pull" => u.require_clean_tree_for_pull = boolean(value)?,
+            "cargo_bin" => u.cargo_bin = Some(string(value)?),
+            "bun_bin" => u.bun_bin = Some(string(value)?),
+            "install_dir" => u.install_dir = Some(PathBuf::from(string(value)?)),
+            "services" => u.services = list(value)?,
+            "allowed_url_prefixes" => u.allowed_url_prefixes = list(value)?,
+            "allowed_local_dirs" => {
+                u.allowed_local_dirs = list(value)?.into_iter().map(PathBuf::from).collect();
+            }
+            "build_timeout_secs" => u.build_timeout_secs = uint(value)?,
+            "max_download_bytes" => u.max_download_bytes = uint(value)?,
+            _ => bail!("unknown key"),
+        }
+        Ok(())
     }
 
     fn set_telegram(&mut self, key: &str, value: TomlValue) -> anyhow::Result<()> {
@@ -758,6 +811,37 @@ cmd = "echo \"hi\""
         assert_eq!(cfg.proxy_protocol_from.len(), 2);
         assert_eq!(cfg.shell_recording, Some(ShellRecording::Required));
         assert_eq!(cfg.cmd.as_deref(), Some("echo \"hi\""));
+    }
+
+    #[test]
+    fn update_table_overrides_defaults_and_is_optional() {
+        let none = ServeConfig::parse("listen = \"127.0.0.1:1\"\n").unwrap();
+        assert_eq!(none.update, UpdateConfig::default());
+
+        let cfg = ServeConfig::parse(
+            r#"
+[update]
+source_repo = "/srv/mh"
+git_branch = "release"
+allow_pull = false
+install_dir = "/opt/bin"
+services = ["a.service"]
+allowed_url_prefixes = ["https://dl.example.com/"]
+allowed_local_dirs = ["/srv/drop"]
+build_timeout_secs = 60
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.update.source_repo, "/srv/mh");
+        assert_eq!(cfg.update.git_branch, "release");
+        assert_eq!(cfg.update.git_remote, "origin");
+        assert!(!cfg.update.allow_pull && cfg.update.require_clean_tree_for_pull);
+        assert_eq!(cfg.update.install_dir, Some(PathBuf::from("/opt/bin")));
+        assert_eq!(cfg.update.services, ["a.service"]);
+        assert_eq!(cfg.update.allowed_local_dirs, [PathBuf::from("/srv/drop")]);
+        assert_eq!(cfg.update.build_timeout_secs, 60);
+        assert!(ServeConfig::parse("[update]\nsource_rep = \"x\"\n").is_err());
+        assert!(ServeConfig::parse("[update]\nallow_pull = \"yes\"\n").is_err());
     }
 
     #[test]

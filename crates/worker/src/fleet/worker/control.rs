@@ -2,10 +2,7 @@ use super::*;
 
 impl WorkerRuntime {
     pub(super) fn settings_snapshot(&self) -> ManagedWorkerSettings {
-        self.managed
-            .read()
-            .expect("managed settings lock poisoned")
-            .clone()
+        harness_core::sync::read_or_recover(&self.managed, "managed settings").clone()
     }
 
     pub(super) async fn permission_mode(&self) -> PermissionMode {
@@ -103,16 +100,15 @@ impl WorkerRuntime {
                 .responder
                 .err(
                     -32000,
-                    format!("failed to persist managed settings: {err:#}"),
+                    harness_core::fleet::redact::redact_secrets(&format!(
+                        "failed to persist managed settings: {err:#}"
+                    )),
                 )
                 .await;
             return;
         }
         *self.permission.write().await = next.permission;
-        *self
-            .managed
-            .write()
-            .expect("managed settings lock poisoned") = next.clone();
+        *harness_core::sync::write_or_recover(&self.managed, "managed settings") = next.clone();
         wlog!(
             self,
             "configure permission={} shell={} upload={} control={} max_tasks={} tags={:?}",

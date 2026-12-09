@@ -24,9 +24,10 @@ use crate::telegram::interact::{
 };
 use crate::telegram::media;
 use crate::telegram::render::{
-    RenderedOutput, escape_html, render_progress_html, render_text, safe_html,
+    RenderedOutput, escape_html, redact_for_telegram, render_progress_html, render_text, safe_html,
 };
 use crate::telegram::types::{CallbackQuery, InlineKeyboardMarkup, Message, Update};
+use crate::telegram::update_cmd;
 
 const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
@@ -50,6 +51,7 @@ pub enum ParsedCommand {
     Cancel,
     Mode { args: String },
     Accounts { args: String },
+    Update { args: String },
     Run { worker_id: String, task: String },
     Exec { worker_id: String, command: String },
     Ask { prompt: String },
@@ -134,6 +136,9 @@ pub fn parse_message_command(
                 args: rest.trim().to_string(),
             },
             "accounts" => ParsedCommand::Accounts {
+                args: rest.trim().to_string(),
+            },
+            "update" => ParsedCommand::Update {
                 args: rest.trim().to_string(),
             },
             "run" => {
@@ -229,6 +234,9 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
         ParsedCommand::Ignore => {}
         ParsedCommand::Accounts { args } => {
             accounts::handle_accounts(hub, &principal, msg.message_id, &args).await;
+        }
+        ParsedCommand::Update { args } => {
+            update_cmd::handle_update(hub, &principal, msg.message_id, &args).await;
         }
         ParsedCommand::Status => {
             let overview = hub.core.overview();
@@ -509,7 +517,7 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                     Some(main) => run_main_prompt(&hub_clone, main, principal, msg, prompt).await,
                     None => {
                         let Some(input) =
-                            collect_media(&hub_clone, &principal, &msg, &Value::Null).await
+                            collect_media(&hub_clone, &principal, &msg, &Value::Null, None).await
                         else {
                             return;
                         };
@@ -977,8 +985,14 @@ async fn collect_media(
     principal: &TgPrincipal,
     msg: &Message,
     capabilities: &Value,
+    agent: Option<(&str, Option<&str>)>,
 ) -> Option<media::MediaInput> {
-    match media::collect(hub, msg, capabilities).await {
+    let agent = agent.and_then(|(backend, model)| {
+        crate::config::parse_backend_name(backend)
+            .ok()
+            .map(|preset| (preset, model))
+    });
+    match media::collect(hub, msg, capabilities, agent).await {
         Ok(input) => Some(input),
         Err(err) => {
             let _ = hub
@@ -1013,7 +1027,16 @@ async fn run_main_prompt(
     } else {
         Value::Null
     };
-    let Some(input) = collect_media(hub, &principal, &msg, &capabilities).await else {
+    let status = main.status();
+    let Some(input) = collect_media(
+        hub,
+        &principal,
+        &msg,
+        &capabilities,
+        Some((status.backend.as_str(), status.model.as_deref())),
+    )
+    .await
+    else {
         return;
     };
     let text = format!("{prompt}{}", input.text);
@@ -1142,6 +1165,7 @@ async fn stream_turn<E: TurnEvent>(
     let mut typing_tick = tokio::time::interval(TYPING_INTERVAL);
     let mut edit_tick = tokio::time::interval(STREAM_EDIT_INTERVAL);
     let mut turn_error: Option<String> = None;
+    let mut blocked_tools: Vec<String> = Vec::new();
 
     let allowed_users = hub.allowed_users_for_chat(principal.chat_id, principal.thread_id);
     let ttl = Duration::from_secs(hub.approval_ttl_secs());
@@ -1247,6 +1271,14 @@ async fn stream_turn<E: TurnEvent>(
                                     accumulated.push_str(txt);
                                 }
                             }
+                            "blocked" => {
+                                if let Some(title) = payload.get("title").and_then(|v| v.as_str())
+                                    && blocked_tools.len() < 8
+                                    && !blocked_tools.iter().any(|t| t == title)
+                                {
+                                    blocked_tools.push(title.chars().take(120).collect());
+                                }
+                            }
                             "turn_done" => {
                                 let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
                                 if !ok {
@@ -1270,6 +1302,8 @@ async fn stream_turn<E: TurnEvent>(
         accumulated
     } else if let Some(err) = turn_error {
         format!("Agent turn failed: {err}")
+    } else if !blocked_tools.is_empty() {
+        format_blocked_tools_notice(&blocked_tools)
     } else {
         "(empty response)".to_string()
     };
@@ -1278,7 +1312,7 @@ async fn stream_turn<E: TurnEvent>(
         RenderedOutput::Chunks(chunks) => {
             let mut iter = chunks.into_iter();
             if let Some(first) = iter.next() {
-                let _ = hub
+                let sent = hub
                     .edit_html(
                         principal.chat_id,
                         placeholder_msg_id,
@@ -1286,9 +1320,10 @@ async fn stream_turn<E: TurnEvent>(
                         Some(InlineKeyboardMarkup::empty()),
                     )
                     .await;
+                log_reply_failure(hub, sent);
             }
             for chunk in iter {
-                let _ = hub
+                let sent = hub
                     .send_html(
                         principal.chat_id,
                         principal.thread_id,
@@ -1297,6 +1332,7 @@ async fn stream_turn<E: TurnEvent>(
                         None,
                     )
                     .await;
+                log_reply_failure(hub, sent);
             }
         }
         RenderedOutput::Document {
@@ -1304,7 +1340,7 @@ async fn stream_turn<E: TurnEvent>(
             filename,
             bytes,
         } => {
-            let _ = hub
+            let edited = hub
                 .edit_html(
                     principal.chat_id,
                     placeholder_msg_id,
@@ -1312,7 +1348,8 @@ async fn stream_turn<E: TurnEvent>(
                     Some(InlineKeyboardMarkup::empty()),
                 )
                 .await;
-            let _ = hub
+            log_reply_failure(hub, edited);
+            let sent = hub
                 .send_document(
                     principal.chat_id,
                     principal.thread_id,
@@ -1322,7 +1359,27 @@ async fn stream_turn<E: TurnEvent>(
                     &bytes,
                 )
                 .await;
+            log_reply_failure(hub, sent);
         }
+    }
+}
+
+/// Message shown instead of `(empty response)` when every tool call of a turn was
+/// rejected by the permission layer and the agent produced no text.
+fn format_blocked_tools_notice(blocked: &[String]) -> String {
+    format!("⚠️ Araç izin katmanında engellendi: {}", blocked.join(", "))
+}
+
+/// Callback toast for a failed action, with secrets removed.
+fn callback_error(hub: &TelegramHub, msg: &str) -> String {
+    format!("Error: {}", redact_for_telegram(msg, hub.token_str()))
+}
+
+/// Logs a final reply Telegram did not accept; the turn is over, so nothing retries it.
+fn log_reply_failure<T, E: std::fmt::Display>(hub: &TelegramHub, result: Result<T, E>) {
+    if let Err(err) = result {
+        let err = redact_for_telegram(&err.to_string(), hub.token_str());
+        eprintln!("[telegram] failed to deliver the final reply: {err}");
     }
 }
 
@@ -1447,7 +1504,7 @@ async fn resolve_taken_interaction(
                 }
                 Err((_, msg)) => {
                     let _ = hub
-                        .answer_callback(callback_id, Some(format!("Error: {msg}")), true)
+                        .answer_callback(callback_id, Some(callback_error(hub, &msg)), true)
                         .await;
                 }
             }
@@ -1488,7 +1545,7 @@ async fn resolve_taken_interaction(
                         let cb_text = if status == 404 || status == 410 {
                             "Resolved elsewhere".to_string()
                         } else {
-                            format!("Error: {msg}")
+                            callback_error(hub, &msg)
                         };
                         let _ = hub
                             .answer_callback(
@@ -1593,7 +1650,7 @@ async fn resolve_taken_interaction(
                     }
                     Err((_, msg)) => {
                         let _ = hub
-                            .answer_callback(callback_id, Some(format!("Error: {msg}")), true)
+                            .answer_callback(callback_id, Some(callback_error(hub, &msg)), true)
                             .await;
                         let _ = hub
                             .edit_html(
@@ -1786,7 +1843,7 @@ async fn resolve_taken_interaction(
                 }
                 Err((_, msg)) => {
                     let _ = hub
-                        .answer_callback(callback_id, Some(format!("Error: {msg}")), true)
+                        .answer_callback(callback_id, Some(callback_error(hub, &msg)), true)
                         .await;
                     let _ = hub
                         .edit_html(
@@ -1877,6 +1934,18 @@ async fn execute_confirmed_action(
     match action {
         PendingAction::Account(account_action) => {
             let text = accounts::execute_account_action(hub, &principal, account_action).await;
+            let _ = hub
+                .send_html(
+                    chat_id,
+                    principal.thread_id,
+                    Some(reply_to_msg_id),
+                    hub.safe_html(&text),
+                    None,
+                )
+                .await;
+        }
+        PendingAction::Update(mode) => {
+            let text = update_cmd::execute_update(hub, &principal, mode).await;
             let _ = hub
                 .send_html(
                     chat_id,
@@ -2032,6 +2101,13 @@ async fn execute_confirmed_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_tools_notice_replaces_empty_response() {
+        let msg = format_blocked_tools_notice(&["Bash".to_string(), "Read".to_string()]);
+        assert_eq!(msg, "⚠️ Araç izin katmanında engellendi: Bash, Read");
+        assert!(!msg.contains("(empty response)"));
+    }
 
     #[test]
     fn parse_mode_command_variants() {

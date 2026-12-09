@@ -139,6 +139,8 @@ pub(super) struct ActiveAdminSession {
     pub(super) _conn_guard: ConnGuard,
     /// `agentCapabilities.promptCapabilities` from `initialize`.
     pub(super) prompt_capabilities: Value,
+    /// Last lines the agent process wrote to stderr (untrusted, unredacted).
+    pub(super) stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl ActiveAdminSession {
@@ -177,4 +179,9 @@ pub struct AdminAgent {
     pub(super) main_hub: OnceLock<Weak<MainAgentHub>>,
     /// Extra ACP content blocks for the next turn.
     pub(super) attachments: Mutex<Vec<Value>>,
+    pub(super) recovery: Mutex<RecoveryBreaker>,
+    /// Bumped whenever the ACP session is dropped; approvals never cross it.
+    pub(super) session_epoch: AtomicU64,
+    /// Set by `cancel`, cleared when a turn is admitted.
+    pub(super) cancel_requested: AtomicBool,
 }

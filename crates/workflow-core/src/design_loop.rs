@@ -62,7 +62,10 @@ impl Workflow for DesignLoop {
             state.brief.clone().into_bytes(),
         );
         state.call_chair(&mut steps, Resume::Draft);
-        (serde_json::to_value(state).unwrap_or(Value::Null), steps)
+        match crate::serialize_state(self.name(), &state) {
+            Ok(value) => (value, steps),
+            Err((err_state, fail_step)) => (err_state, vec![fail_step]),
+        }
     }
 
     fn on_event(&self, state: &mut Value, ev: WorkflowEvent) -> Vec<WorkflowStep> {
@@ -74,8 +77,16 @@ impl Workflow for DesignLoop {
             }
         };
         let steps = typed.handle(ev);
-        *state = serde_json::to_value(typed).unwrap_or(Value::Null);
-        steps
+        match crate::serialize_state(self.name(), &typed) {
+            Ok(value) => {
+                *state = value;
+                steps
+            }
+            Err((err_state, fail_step)) => {
+                *state = err_state;
+                vec![fail_step]
+            }
+        }
     }
 }
 

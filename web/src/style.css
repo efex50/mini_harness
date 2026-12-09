@@ -287,6 +287,95 @@ pre,
   flex: 1;
 }
 
+/* Hierarchical nav tree: collapsible group headers with nested items */
+.nav-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-group-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.nav-group-head:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.nav-group-head:focus-visible {
+  outline: 2px solid var(--indigo-400);
+  outline-offset: -2px;
+}
+
+.nav-group-head[aria-expanded='true'] {
+  color: var(--text-secondary);
+}
+
+.nav-group-head.nav-group-has-active {
+  color: #c7d2fe;
+}
+
+.nav-group-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-group-chevron {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.nav-group-head[aria-expanded='true'] .nav-group-chevron {
+  transform: rotate(90deg);
+}
+
+.nav-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 6px 17px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.nav-group-items[hidden] {
+  display: none;
+}
+
+.nav-item-nested {
+  padding: 7px 10px;
+  font-size: 0.86rem;
+}
+
 .nav-badges {
   display: inline-flex;
   align-items: center;
@@ -4245,6 +4334,460 @@ pre,
   }
 
   .grant-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Topbar quota chip. Tone classes (quota-ok | quota-warn | quota-crit | quota-unknown)
+   set --quota-tone* custom properties that the chip, bars and fills inherit. */
+.quota-ok {
+  --quota-tone: var(--emerald-400);
+  --quota-tone-soft: var(--emerald-soft);
+  --quota-tone-border: rgba(16, 185, 129, 0.35);
+}
+
+.quota-warn {
+  --quota-tone: var(--amber-400);
+  --quota-tone-soft: var(--amber-soft);
+  --quota-tone-border: rgba(245, 158, 11, 0.35);
+}
+
+.quota-crit {
+  --quota-tone: var(--rose-400);
+  --quota-tone-soft: var(--rose-soft);
+  --quota-tone-border: rgba(244, 63, 94, 0.4);
+}
+
+.quota-unknown {
+  --quota-tone: var(--text-muted);
+  --quota-tone-soft: var(--bg-elevated);
+  --quota-tone-border: var(--border-strong);
+}
+
+.quota-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--quota-tone-border, var(--border-subtle));
+  background: var(--quota-tone-soft, var(--bg-elevated));
+  color: var(--quota-tone, var(--text-secondary));
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: none;
+  transition: filter 0.15s ease;
+}
+
+.quota-chip:hover {
+  filter: brightness(1.15);
+  text-decoration: none;
+}
+
+.quota-chip:focus-visible {
+  outline: 2px solid var(--indigo-400);
+  outline-offset: 2px;
+}
+
+.quota-chip-seg {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.quota-chip-seg-label {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.quota-chip-sep {
+  color: var(--border-strong);
+}
+
+/* QuotaBar: label, percentage, reset countdown, then a track with a tone-colored fill */
+.quota-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.quota-bar-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.quota-bar-label {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quota-bar-meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.quota-bar-value {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--quota-tone, var(--text-secondary));
+}
+
+.quota-bar-reset {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.quota-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--quota-tone, var(--text-muted));
+  transition: width 0.25s ease;
+}
+
+/* Disabled accounts keep their remaining value but show a hatched, grey bar */
+.quota-bar.is-disabled .quota-fill {
+  background: repeating-linear-gradient(45deg, #475569 0 6px, #334155 6px 12px);
+}
+
+.quota-bar.is-disabled .quota-bar-value {
+  color: var(--text-muted);
+}
+
+.quota-bar-detail {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Account quota card grid */
+.quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.quota-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.quota-card.is-disabled {
+  opacity: 0.7;
+}
+
+.quota-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quota-card-title {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.quota-card-sub {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.quota-card-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.quota-window-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.quota-window {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+}
+
+.quota-window-label {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.quota-window-value {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--text-primary);
+}
+
+.quota-window-sub {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.quota-cooldown {
+  font-size: 0.78rem;
+  color: var(--amber-400);
+}
+
+/* Skills view */
+.skill-scope-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.skill-project-field {
+  min-width: 240px;
+  max-width: 420px;
+  flex: 1;
+}
+
+.skill-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.skill-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.skill-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.skill-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.skill-title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.96rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.skill-sha {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.skill-description {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.skill-details > summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.skill-details > summary:hover {
+  color: var(--text-primary);
+}
+
+.skill-content-pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 420px;
+  overflow: auto;
+}
+
+.skill-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.skill-textarea {
+  width: 100%;
+  min-height: 320px;
+  resize: vertical;
+  line-height: 1.5;
+  font-size: 0.84rem;
+}
+
+/* Server settings view */
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 0;
+  transition: padding-left 0.15s ease, box-shadow 0.15s ease;
+}
+
+.settings-field-changed {
+  padding-left: 9px;
+  box-shadow: inset 3px 0 0 var(--indigo-400);
+}
+
+.settings-field-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.settings-restart-badge {
+  font-size: 0.64rem;
+  padding: 1px 6px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.settings-check {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.86rem;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.settings-check input[type='checkbox'] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.settings-hint {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.settings-pending {
+  font-size: 0.74rem;
+  color: var(--amber-400);
+  overflow-wrap: anywhere;
+}
+
+.settings-restart-alert {
+  padding: 10px 13px;
+  border-radius: 8px;
+  background: var(--amber-soft);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: var(--amber-400);
+  font-size: 0.85rem;
+}
+
+.settings-restart-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.settings-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-dirty {
+  margin-right: auto;
+  font-size: 0.8rem;
+  color: var(--amber-400);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .quota-window-grid {
+    grid-template-columns: 1fr;
+  }
+  .quota-grid {
+    grid-template-columns: 1fr;
+  }
+  .settings-grid {
     grid-template-columns: 1fr;
   }
 }

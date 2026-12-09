@@ -18,7 +18,7 @@ impl UiActor {
     }
 
     pub(super) fn toast(&mut self, level: &str, msg: impl Into<String>) {
-        let msg = msg.into();
+        let msg = redact_secrets(&msg.into());
         self.state.log(format!("[{level}] {msg}"));
         if self.state.initialized && self.outbox.len() < OUTBOX_TOAST_LIMIT {
             self.outbox.push_back(notification(
@@ -165,6 +165,7 @@ impl UiActor {
                 self.refresh_admin_workers();
                 self.refresh_admin_approvals();
                 self.refresh_admin_recordings();
+                self.refresh_admin_accounts(false);
             }
             let active = self.state.active_tab.clone();
             self.connect_tab(&active);
@@ -321,7 +322,7 @@ impl UiActor {
             let connect = switcher.connect_initial(&spec.guard);
             let event = match with_escalation_context(Some(escalation), connect).await {
                 Ok(session) => Event::SessionReady(Arc::new(session)),
-                Err(err) => Event::SessionFailed(format!("{err:#}")),
+                Err(err) => Event::SessionFailed(redact_secrets(&format!("{err:#}"))),
             };
             let _ = inbound.send(Inbound::event(event)).await;
         }));
@@ -374,7 +375,10 @@ impl UiActor {
         let inbound = self.inbound.clone();
         self.tasks.retain(|t| !t.is_finished());
         self.tasks.push(tokio::spawn(async move {
-            let res = session.prompt(&text).await.map_err(|e| format!("{e:#}"));
+            let res = session
+                .prompt(&text)
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = inbound.send(Inbound::event(Event::PromptDone(res))).await;
         }));
     }
@@ -421,7 +425,7 @@ impl UiActor {
             let res = session
                 .set_model(&model)
                 .await
-                .map_err(|e| format!("{e:#}"));
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = inbound
                 .send(Inbound::event(Event::ModelSwitched(res)))
                 .await;
@@ -456,7 +460,10 @@ impl UiActor {
             Ok(hex) => format!("ap_{hex}"),
             Err(err) => {
                 let _ = pending.reply.send(PermissionDecision::Reject);
-                self.toast("error", format!("cannot create approval id: {err}"));
+                self.toast(
+                    "error",
+                    redact_secrets(&format!("cannot create approval id: {err}")),
+                );
                 return;
             }
         };
@@ -553,7 +560,7 @@ impl UiActor {
             let res =
                 match tokio::time::timeout(FLEET_TIMEOUT, fetch_fleet_list(&target, None)).await {
                     Ok(Ok(snap)) => Ok(snap),
-                    Ok(Err(err)) => Err(format!("{err:#}")),
+                    Ok(Err(err)) => Err(redact_secrets(&format!("{err:#}"))),
                     Err(_) => Err("timed out".to_string()),
                 };
             let _ = inbound.send(Inbound::event(Event::Workers(res))).await;
@@ -635,7 +642,9 @@ impl UiActor {
             Event::SessionFailed(err) => {
                 self.state.connecting = false;
                 self.state.queued_prompt = None;
-                let msg = format!("agent connection failed: {err} (send a prompt to retry)");
+                let msg = redact_secrets(&format!(
+                    "agent connection failed: {err} (send a prompt to retry)"
+                ));
                 self.state.push_chat(ChatKind::Error, "", &msg, "");
                 self.toast("error", msg);
             }
@@ -662,7 +671,10 @@ impl UiActor {
             }
             Event::ModelSwitched(Ok(model)) => self.toast("info", format!("model: {model}")),
             Event::ModelSwitched(Err(err)) => {
-                self.toast("error", format!("model switch failed: {err}"));
+                self.toast(
+                    "error",
+                    redact_secrets(&format!("model switch failed: {err}")),
+                );
             }
             Event::Workers(res) => {
                 self.state.workers_loading = false;
@@ -673,9 +685,9 @@ impl UiActor {
                         self.state.workers_error = None;
                     }
                     Err(err) => {
-                        let msg = format!(
+                        let msg = redact_secrets(&format!(
                             "fleet unavailable: {err} (check --fleet-server and MINI_HARNESS_CTL_TOKEN)"
-                        );
+                        ));
                         self.state.log(&msg);
                         self.state.workers = None;
                         self.state.workers_error = Some(msg.replace('\n', " "));
@@ -813,6 +825,69 @@ impl UiActor {
                     self.push_panel("audit");
                 }
             }
+            Event::AdminAccounts(res) => {
+                self.state.admin_accounts_loading = false;
+                match res {
+                    Ok(rows) => {
+                        let (summary, level) = compute_quota_summary(&rows);
+                        self.state.admin_accounts = rows;
+                        self.state.admin_accounts_error = None;
+                        self.state.quota_summary = summary;
+                        self.state.quota_level = level;
+                    }
+                    Err(err) => {
+                        // Keep the last good digest; only the panel shows the error.
+                        self.state.admin_accounts_error = Some(err.replace('\n', " "));
+                    }
+                }
+                if self.state.native {
+                    self.push_panel("accounts");
+                    let active = self.state.active_tab.clone();
+                    self.emit_tab_status(&active);
+                }
+            }
+            Event::AdminPairings(res) => {
+                match res {
+                    Ok(rows) => {
+                        self.state.admin_pairings = rows;
+                        self.state.admin_pairings_error = None;
+                    }
+                    Err(err) => {
+                        self.state.admin_pairings_error = Some(err.replace('\n', " "));
+                    }
+                }
+                if self.state.native {
+                    self.push_panel("pairings");
+                }
+            }
+            Event::AdminMainConfig(res) => {
+                match res {
+                    Ok(cfg) => {
+                        self.state.admin_main_config = Some(cfg);
+                        self.state.admin_main_config_error = None;
+                    }
+                    Err(err) => {
+                        self.state.admin_main_config_error = Some(err.replace('\n', " "));
+                    }
+                }
+                if self.state.native {
+                    self.push_panel("main_config");
+                }
+            }
+            Event::AdminSchedules(res) => {
+                match res {
+                    Ok(rows) => {
+                        self.state.admin_schedules = rows;
+                        self.state.admin_schedules_error = None;
+                    }
+                    Err(err) => {
+                        self.state.admin_schedules_error = Some(err.replace('\n', " "));
+                    }
+                }
+                if self.state.native {
+                    self.push_panel("schedules");
+                }
+            }
             Event::AdminActionDone {
                 tab,
                 label,
@@ -841,7 +916,11 @@ impl UiActor {
                         }
                     }
                     Err(err) => {
-                        self.tab_notice(&tab, NoticeLevel::Error, format!("{label} failed: {err}"));
+                        self.tab_notice(
+                            &tab,
+                            NoticeLevel::Error,
+                            redact_secrets(&format!("{label} failed: {err}")),
+                        );
                     }
                 }
             }
@@ -858,7 +937,7 @@ impl UiActor {
                 Err(err) => self.tab_notice(
                     &tab,
                     NoticeLevel::Error,
-                    format!("provision {id} claim failed: {err}"),
+                    redact_secrets(&format!("provision {id} claim failed: {err}")),
                 ),
             },
             Event::AdminRecordingFetched { tab, id, result } => match result {
@@ -875,7 +954,7 @@ impl UiActor {
                         self.tab_notice(
                             &tab,
                             NoticeLevel::Error,
-                            format!("failed to cache recording `{id}`: {err:#}"),
+                            redact_secrets(&format!("failed to cache recording `{id}`: {err:#}")),
                         );
                     }
                 },
@@ -883,7 +962,7 @@ impl UiActor {
                     self.tab_notice(
                         &tab,
                         NoticeLevel::Error,
-                        format!("failed to fetch recording `{id}`: {err}"),
+                        redact_secrets(&format!("failed to fetch recording `{id}`: {err}")),
                     );
                 }
             },
@@ -979,6 +1058,12 @@ impl UiActor {
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut fleet_tick = tokio::time::interval(FLEET_REFRESH_INTERVAL);
         fleet_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // First quota poll happens at init; afterwards every 120 s, admin connected only.
+        let mut quota_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + QUOTA_POLL_INTERVAL,
+            QUOTA_POLL_INTERVAL,
+        );
+        quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut cast_tick = tokio::time::interval(CAST_TICK_INTERVAL);
         cast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1024,6 +1109,9 @@ impl UiActor {
                     && self.state.casts.values().any(|c| c.player.is_playing()) =>
                 {
                     self.tick_casts(Instant::now());
+                }
+                _ = quota_tick.tick(), if self.cfg.admin.is_some() && self.state.initialized => {
+                    self.refresh_admin_accounts(false);
                 }
                 _ = fleet_tick.tick() => {
                     // Only poll a fleet server that has answered before.

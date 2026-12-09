@@ -21,8 +21,115 @@ impl UiActor {
             "tokens" => self.refresh_admin_tokens(),
             "connections" => self.refresh_admin_connections(),
             "audit" => self.refresh_admin_audit(100, None, None),
+            "accounts" => self.refresh_admin_accounts(false),
+            "pairings" => self.refresh_admin_pairings(),
+            "schedules" => self.refresh_admin_schedules(),
+            "main_config" => self.refresh_admin_main_config(),
             _ => {}
         }
+    }
+
+    pub(super) fn refresh_admin_accounts(&mut self, refresh: bool) {
+        let Some(admin) = self.cfg.admin.clone() else {
+            return;
+        };
+        if self.state.admin_accounts_loading {
+            return;
+        }
+        self.state.admin_accounts_loading = true;
+        let inbound = self.inbound.clone();
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(async move {
+            let res = admin
+                .accounts_usage(refresh)
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
+            let _ = inbound
+                .send(Inbound::event(Event::AdminAccounts(res)))
+                .await;
+        }));
+    }
+
+    pub(super) fn refresh_admin_pairings(&mut self) {
+        let Some(admin) = self.cfg.admin.clone() else {
+            return;
+        };
+        let inbound = self.inbound.clone();
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(async move {
+            let res = admin
+                .list_pairings()
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
+            let _ = inbound
+                .send(Inbound::event(Event::AdminPairings(res)))
+                .await;
+        }));
+    }
+
+    pub(super) fn refresh_admin_main_config(&mut self) {
+        let Some(admin) = self.cfg.admin.clone() else {
+            return;
+        };
+        let inbound = self.inbound.clone();
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(async move {
+            let res = admin
+                .main_config()
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
+            let _ = inbound
+                .send(Inbound::event(Event::AdminMainConfig(res)))
+                .await;
+        }));
+    }
+
+    pub(super) fn refresh_admin_schedules(&mut self) {
+        let Some(admin) = self.cfg.admin.clone() else {
+            return;
+        };
+        let inbound = self.inbound.clone();
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(async move {
+            let res = admin
+                .list_schedules()
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
+            let _ = inbound
+                .send(Inbound::event(Event::AdminSchedules(res)))
+                .await;
+        }));
+    }
+
+    /// Spawns a mutation and reports it through `AdminActionDone` (which then refreshes
+    /// `refresh_panel`). The closure's output never carries secrets.
+    fn spawn_admin_action<F>(
+        &mut self,
+        tab: String,
+        label: String,
+        ok_msg: &'static str,
+        refresh_panel: &'static str,
+        fut: F,
+    ) where
+        F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let inbound = self.inbound.clone();
+        self.tasks.retain(|t| !t.is_finished());
+        self.tasks.push(tokio::spawn(async move {
+            let result = fut
+                .await
+                .map(|()| ok_msg.to_string())
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
+            let _ = inbound
+                .send(Inbound::event(Event::AdminActionDone {
+                    tab,
+                    label,
+                    refresh_panel: Some(refresh_panel),
+                    result,
+                    token_created: None,
+                }))
+                .await;
+        }));
     }
 
     pub(super) fn refresh_admin_workers(&mut self) {
@@ -36,7 +143,10 @@ impl UiActor {
         let inbound = self.inbound.clone();
         self.tasks.retain(|t| !t.is_finished());
         self.tasks.push(tokio::spawn(async move {
-            let res = admin.list_workers().await.map_err(|e| format!("{e:#}"));
+            let res = admin
+                .list_workers()
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = inbound.send(Inbound::event(Event::AdminWorkers(res))).await;
         }));
     }
@@ -48,7 +158,10 @@ impl UiActor {
         let inbound = self.inbound.clone();
         self.tasks.retain(|t| !t.is_finished());
         self.tasks.push(tokio::spawn(async move {
-            let res = admin.list_approvals().await.map_err(|e| format!("{e:#}"));
+            let res = admin
+                .list_approvals()
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = inbound
                 .send(Inbound::event(Event::AdminApprovals(res)))
                 .await;
@@ -62,7 +175,10 @@ impl UiActor {
         let inbound = self.inbound.clone();
         self.tasks.retain(|t| !t.is_finished());
         self.tasks.push(tokio::spawn(async move {
-            let res = admin.list_recordings().await.map_err(|e| format!("{e:#}"));
+            let res = admin
+                .list_recordings()
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = inbound
                 .send(Inbound::event(Event::AdminRecordings(res)))
                 .await;
@@ -76,7 +192,10 @@ impl UiActor {
         let inbound = self.inbound.clone();
         self.tasks.retain(|t| !t.is_finished());
         self.tasks.push(tokio::spawn(async move {
-            let res = admin.list_tokens().await.map_err(|e| format!("{e:#}"));
+            let res = admin
+                .list_tokens()
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = inbound.send(Inbound::event(Event::AdminTokens(res))).await;
         }));
     }
@@ -88,7 +207,10 @@ impl UiActor {
         let inbound = self.inbound.clone();
         self.tasks.retain(|t| !t.is_finished());
         self.tasks.push(tokio::spawn(async move {
-            let res = admin.list_connections().await.map_err(|e| format!("{e:#}"));
+            let res = admin
+                .list_connections()
+                .await
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = inbound
                 .send(Inbound::event(Event::AdminConnections(res)))
                 .await;
@@ -110,7 +232,7 @@ impl UiActor {
             let res = admin
                 .query_audit(limit, action_prefix.as_deref(), outcome.as_deref())
                 .await
-                .map_err(|e| format!("{e:#}"));
+                .map_err(|e| redact_secrets(&format!("{e:#}")));
             let _ = inbound.send(Inbound::event(Event::AdminAudit(res))).await;
         }));
     }
@@ -186,7 +308,7 @@ impl UiActor {
                         .worker_control(&worker_id, &action)
                         .await
                         .map(|_| "ok".to_string())
-                        .map_err(|e| format!("{e:#}"));
+                        .map_err(|e| redact_secrets(&format!("{e:#}")));
                     let _ = inbound
                         .send(Inbound::event(Event::AdminActionDone {
                             tab,
@@ -218,7 +340,7 @@ impl UiActor {
                         .decide_approval(&approval_id, allow)
                         .await
                         .map(|_| verb.to_string())
-                        .map_err(|e| format!("{e:#}"));
+                        .map_err(|e| redact_secrets(&format!("{e:#}")));
                     let _ = inbound
                         .send(Inbound::event(Event::AdminActionDone {
                             tab,
@@ -239,7 +361,7 @@ impl UiActor {
                     let result = admin
                         .fetch_recording(&id)
                         .await
-                        .map_err(|e| format!("{e:#}"));
+                        .map_err(|e| redact_secrets(&format!("{e:#}")));
                     let _ = inbound
                         .send(Inbound::event(Event::AdminRecordingFetched {
                             tab,
@@ -292,7 +414,7 @@ impl UiActor {
                                 .map(|s| (id.clone(), tname, trole, s.as_str().to_string()));
                             (Ok(format!("created {id}")), secret_tuple)
                         }
-                        Err(e) => (Err(format!("{e:#}")), None),
+                        Err(e) => (Err(redact_secrets(&format!("{e:#}"))), None),
                     };
                     let _ = inbound
                         .send(Inbound::event(Event::AdminActionDone {
@@ -341,7 +463,7 @@ impl UiActor {
                             };
                             (Ok("ok".to_string()), renewed_secret)
                         }
-                        Err(e) => (Err(format!("{e:#}")), None),
+                        Err(e) => (Err(redact_secrets(&format!("{e:#}"))), None),
                     };
                     let _ = inbound
                         .send(Inbound::event(Event::AdminActionDone {
@@ -369,7 +491,7 @@ impl UiActor {
                         .disconnect_connection(conn_id)
                         .await
                         .map(|_| "disconnected".to_string())
-                        .map_err(|e| format!("{e:#}"));
+                        .map_err(|e| redact_secrets(&format!("{e:#}")));
                     let _ = inbound
                         .send(Inbound::event(Event::AdminActionDone {
                             tab,
@@ -399,7 +521,232 @@ impl UiActor {
                 self.refresh_admin_audit(limit, action_prefix, outcome);
                 Ok(json!({"accepted": true}))
             }
+            "admin/accounts_usage" => {
+                let refresh = params.get("refresh").and_then(Value::as_bool) == Some(true);
+                self.refresh_admin_accounts(refresh);
+                Ok(json!({"accepted": true}))
+            }
+            "admin/pairings_list" => {
+                self.refresh_admin_pairings();
+                Ok(json!({"accepted": true}))
+            }
+            "admin/pairing_approve" => {
+                let id = req_str(params, "id")?.to_string();
+                validate_safe_id(&id, "pairing id").map_err(|e| invalid_params(e.to_string()))?;
+                // Typed by the human (`inputsecret`); sent once, never kept in bridge state.
+                let pair_code = req_str(params, "pair_code")?.trim().to_string();
+                if pair_code.is_empty()
+                    || pair_code.len() > 64
+                    || pair_code.chars().any(char::is_control)
+                {
+                    return Err(invalid_params("invalid `pair_code`"));
+                }
+                let fingerprint = opt_str(params, "expected_fingerprint")?.map(str::to_string);
+                let tags: Vec<String> = match params.get("approved_tags") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| invalid_params("`approved_tags` must be strings"))?,
+                    Some(_) => return Err(invalid_params("`approved_tags` must be an array")),
+                };
+                let label = format!("pairing {id} approve");
+                self.spawn_admin_action(tab, label, "approved", "pairings", async move {
+                    admin
+                        .approve_pairing(
+                            &id,
+                            &pair_code,
+                            fingerprint.as_deref(),
+                            Some(tags.as_slice()),
+                        )
+                        .await
+                });
+                Ok(json!({"accepted": true}))
+            }
+            "admin/pairing_deny" => {
+                let id = req_str(params, "id")?.to_string();
+                validate_safe_id(&id, "pairing id").map_err(|e| invalid_params(e.to_string()))?;
+                let label = format!("pairing {id} deny");
+                self.spawn_admin_action(tab, label, "denied", "pairings", async move {
+                    admin.deny_pairing(&id).await
+                });
+                Ok(json!({"accepted": true}))
+            }
+            "admin/main_config" => {
+                self.refresh_admin_main_config();
+                Ok(json!({"accepted": true}))
+            }
+            "admin/main_mode_set" => {
+                let mode = req_str(params, "mode")?.to_string();
+                if !matches!(mode.as_str(), "ask" | "auto-safe" | "auto-all") {
+                    return Err(invalid_params(format!(
+                        "unknown approval mode `{mode}`; use ask, auto-safe or auto-all"
+                    )));
+                }
+                let confirm = opt_str(params, "confirm")?.map(str::to_string);
+                if mode == "auto-all" && confirm.as_deref() != Some("auto-all") {
+                    return Err(invalid_params("auto-all requires `confirm` = \"auto-all\""));
+                }
+                let label = format!("main mode {mode}");
+                self.spawn_admin_action(tab, label, "ok", "main_config", async move {
+                    admin.set_main_mode(&mode, confirm.as_deref()).await
+                });
+                Ok(json!({"accepted": true}))
+            }
+            "admin/schedules_list" => {
+                self.refresh_admin_schedules();
+                Ok(json!({"accepted": true}))
+            }
+            "admin/schedule_cancel" => {
+                let id = req_str(params, "id")?.to_string();
+                validate_safe_id(&id, "schedule id").map_err(|e| invalid_params(e.to_string()))?;
+                let label = format!("schedule {id} cancel");
+                self.spawn_admin_action(tab, label, "cancelled", "schedules", async move {
+                    admin.cancel_schedule(&id).await
+                });
+                Ok(json!({"accepted": true}))
+            }
             other => Err((ERR_METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
     }
+}
+
+// ----- Quota digest ---------------------------------------------------------
+
+/// Thresholds mirror the Web UI bars: `< 20` crit, `< 50` warn.
+const QUOTA_CRIT_BELOW: f64 = 20.0;
+const QUOTA_WARN_BELOW: f64 = 50.0;
+
+fn quota_short_label(label: &str) -> Option<&'static str> {
+    let l = label.to_ascii_lowercase();
+    if l.contains("5h") {
+        Some("5h")
+    } else if l.contains("7d") || l.contains("week") {
+        Some("7d")
+    } else if l.contains("24h") || l.contains("day") {
+        Some("24h")
+    } else {
+        None
+    }
+}
+
+fn quota_family(acc: &AdminAccountUsage) -> Option<&'static str> {
+    let name = acc.name.to_ascii_lowercase();
+    let provider = acc
+        .provider_label
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.contains("deepseek") || provider == "opencode" || acc.backend == "opencode" {
+        return Some("DS");
+    }
+    match acc.backend.to_ascii_lowercase().as_str() {
+        "claude" => Some("C"),
+        "agy" => Some("A"),
+        _ => None,
+    }
+}
+
+/// Builds the plain-text digest (e.g. `C72%·5h A40% DS¥12`) and its level from the worst
+/// remaining share. Lua prints it as-is; it never parses it.
+pub(super) fn compute_quota_summary(rows: &[AdminAccountUsage]) -> (String, &'static str) {
+    // (family, lowest pct with its window label, balance text)
+    let mut fams: Vec<(
+        &'static str,
+        Option<(f64, Option<&'static str>)>,
+        Option<String>,
+    )> = ["C", "A", "DS"].iter().map(|f| (*f, None, None)).collect();
+    let mut worst: Option<f64> = None;
+    for acc in rows.iter().filter(|a| a.enabled) {
+        let Some(fam) = quota_family(acc) else {
+            continue;
+        };
+        let Some(slot) = fams.iter_mut().find(|f| f.0 == fam) else {
+            continue;
+        };
+        for b in acc.quotas.iter().filter(|b| !b.disabled) {
+            if let Some(p) = b.remaining_pct.filter(|p| p.is_finite()) {
+                let p = p.clamp(0.0, 100.0);
+                worst = Some(worst.map_or(p, |w| w.min(p)));
+                if slot.1.is_none_or(|(cur, _)| p < cur) {
+                    slot.1 = Some((p, quota_short_label(&b.label)));
+                }
+            } else if fam == "DS"
+                && slot.2.is_none()
+                && let Some(tok) = b.detail.as_deref().and_then(|d| {
+                    d.split_whitespace()
+                        .find(|t| t.chars().any(|c| c.is_ascii_digit()))
+                })
+            {
+                slot.2 = Some(tok.chars().take(10).collect());
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    for (fam, pct, balance) in &fams {
+        if *fam == "DS"
+            && let Some(b) = balance
+        {
+            parts.push(format!("DS{b}"));
+            continue;
+        }
+        if let Some((p, label)) = pct {
+            let mut s = format!("{fam}{:.0}%", p);
+            if let Some(l) = label {
+                s.push('·');
+                s.push_str(l);
+            }
+            parts.push(s);
+        }
+    }
+    let level = match worst {
+        Some(w) if w < QUOTA_CRIT_BELOW => "crit",
+        Some(w) if w < QUOTA_WARN_BELOW => "warn",
+        _ => "ok",
+    };
+    (parts.join(" "), level)
+}
+
+/// Structured, display-only account rows for Lua (no `native`, no secrets).
+pub(super) fn accounts_data(rows: &[AdminAccountUsage]) -> Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|a| {
+            let quotas: Vec<Value> = a
+                .quotas
+                .iter()
+                .map(|q| {
+                    json!({
+                        "label": q.label,
+                        "remaining_pct": q.remaining_pct,
+                        "resets_at": q.resets_at,
+                        "resets_in": q.resets_at.as_deref().and_then(|r| {
+                            harness_agent::accounts::format_reset_in(r, now)
+                        }),
+                        "bar": q.remaining_pct.map(harness_agent::accounts::format_quota_bar),
+                        "disabled": q.disabled,
+                        "detail": q.detail,
+                    })
+                })
+                .collect();
+            json!({
+                "name": a.name,
+                "backend": a.backend,
+                "provider_label": a.provider_label,
+                "enabled": a.enabled,
+                "tags": a.tags,
+                "priority": a.priority,
+                "cooldown_until": a.cooldown_until,
+                "last_5h": a.last_5h,
+                "day": a.day,
+                "week": a.week,
+                "quotas": quotas,
+            })
+        })
+        .collect();
+    json!({ "accounts": items })
 }

@@ -1712,6 +1712,19 @@ async fn account_launch(
             .resolve_session_id(id)
             .unwrap_or_else(|_| id.to_string())
     });
+    if strategy == accounts::AccountStrategy::HighestQuota
+        && config.account.is_none()
+        && !resume
+            .as_deref()
+            .is_some_and(|id| accounts::session_is_bound(&store, id))
+        && let Some(family) = accounts::AccountBackend::from_preset(config.backend)
+    {
+        let max_age = match family {
+            accounts::AccountBackend::Claude => std::time::Duration::from_secs(120),
+            accounts::AccountBackend::Agy => std::time::Duration::from_secs(300),
+        };
+        accounts::refresh_quota_cache(&store, family, max_age).await;
+    }
     let selection = accounts::select(
         &store,
         config.backend,

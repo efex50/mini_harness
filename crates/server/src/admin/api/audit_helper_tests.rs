@@ -750,3 +750,164 @@ fn pairing_audit_actions_never_log_pair_code_and_step_up_is_required_for_approve
     assert!(step_up_reason(&app, &mk_req("POST", "/api/pairings/pr_deadbeef/deny")).is_none());
     assert!(step_up_reason(&app, &mk_req("GET", "/api/pairings")).is_none());
 }
+
+fn test_app() -> Arc<AdminAppState> {
+    let state = Arc::new(crate::fleet::server::FleetState::new(
+        crate::fleet::proto::FleetServerConfig::default(),
+        None,
+    ));
+    let core = state.admin_core();
+    let (auth, _) = AdminAuth::new(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0",
+        Some("test-admin-token-0123456789abcdef"),
+        &[],
+    )
+    .unwrap();
+    let agent = AdminAgent::new(core.clone(), AdminAgentConfig::default());
+    Arc::new(AdminAppState {
+        core: core.clone(),
+        agent,
+        workers: AdminWorkerHub::new(core.clone()),
+        bulk: BulkExecManager::new(core),
+        auth,
+        rate_limiter: TokenRateLimiter::from_rpm(Some(0)),
+        shell_tickets: ShellTicketStore::new(),
+        shell_limit: Arc::new(Semaphore::new(1)),
+        tunnel_tickets: TunnelTicketStore::new(),
+        tunnel_limit: Arc::new(Semaphore::new(1)),
+        guacd_addr: None,
+        recordings: RecordingStore::open(None, false),
+        tls_enabled: false,
+        scheme: "http",
+        fleet_addr: "127.0.0.1:7878".to_string(),
+        fleet_tls: false,
+    })
+}
+
+fn test_req(method: &str, path: &str, body: Value) -> HttpRequest {
+    HttpRequest {
+        method: method.to_string(),
+        raw_target: path.to_string(),
+        path: path.to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).unwrap()
+        },
+    }
+}
+
+#[tokio::test]
+async fn pairing_http_list_masks_pair_code_and_by_id_approve_requires_code() {
+    use crate::admin::auth::{AdminIdentity, AdminPrincipal, AuthKind};
+    use crate::fleet::pairing::CreatePairingParams;
+
+    let app = test_app();
+    let created = app
+        .core
+        .fleet
+        .pairings
+        .create(
+            CreatePairingParams {
+                pubkey_b64: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into(),
+                fingerprint: "sha256:feedface".into(),
+                worker_name: Some("box".into()),
+                hostname: "host-1".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                version: "0.1.0".into(),
+                peer: "10.1.2.3:40000".parse().unwrap(),
+                tags: vec!["gpu".into()],
+            },
+            600,
+        )
+        .unwrap();
+    let id = created.view.id.clone();
+    let code = created.view.pair_code.clone();
+    let identity = AdminIdentity {
+        kind: AuthKind::Bearer,
+        principal: AdminPrincipal {
+            level: AdminLevel::Admin,
+            token_id: "tk_test".into(),
+            token_name: "test".into(),
+        },
+    };
+    let actor = AuditActor::new("admin_web");
+    let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let call = |method: &str, path: String, body: Value| {
+        let req = test_req(method, &path, body);
+        let (app, identity, actor) = (app.clone(), identity.clone(), actor.clone());
+        async move {
+            routes_admin::dispatch(&app, &req, peer, &identity, &actor)
+                .await
+                .expect("route handled")
+        }
+    };
+
+    // GET /api/pairings and GET /api/enroll: hint only, never the plaintext code.
+    for path in ["/api/pairings", "/api/enroll"] {
+        let resp = call("GET", path.to_string(), Value::Null).await;
+        assert_eq!(resp.status, 200, "{path}");
+        let text = String::from_utf8(resp.body).unwrap();
+        assert!(!text.contains(&code), "{path} leaked pair_code: {text}");
+        assert!(!text.contains("\"pair_code\""), "{path}: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let hint = v["pairings"][0]["pair_code_hint"].as_str().unwrap();
+        assert_eq!(hint, format!("****{}", &code[code.len() - 2..]));
+        assert_eq!(v["pairings"][0]["id"], id.as_str());
+        assert_eq!(v["pairings"][0]["fingerprint"], "sha256:feedface");
+    }
+    // The internal (Telegram) view still carries the full code.
+    assert_eq!(app.core.list_pairings()[0].pair_code, code);
+
+    // By-id approval without a code is rejected and does not consume the entry.
+    let by_id = format!("/api/pairings/{id}/approve");
+    for body in [Value::Null, json!({}), json!({ "pair_code": "  " })] {
+        let resp = call("POST", by_id.clone(), body).await;
+        assert_eq!(resp.status, 400);
+    }
+    assert_eq!(app.core.list_pairings().len(), 1);
+    // A wrong code goes through the constant-time check and does not burn the entry.
+    let resp = call("POST", by_id.clone(), json!({ "pair_code": "0000-0000" })).await;
+    assert_eq!(resp.status, 409);
+    assert_eq!(app.core.list_pairings().len(), 1);
+    // The right code approves.
+    let resp = call("POST", by_id, json!({ "pair_code": code })).await;
+    assert_eq!(resp.status, 200);
+    assert!(app.core.list_pairings().is_empty());
+}
+
+#[test]
+fn main_mode_config_and_schedule_routes_need_step_up_and_audit_names() {
+    let app = test_app();
+    let mk = |m: &str, p: &str| test_req(m, p, Value::Null);
+    assert!(step_up_reason(&app, &mk("PUT", "/api/main/mode")).is_some());
+    assert!(step_up_reason(&app, &mk("PATCH", "/api/main/config")).is_some());
+    assert!(step_up_reason(&app, &mk("DELETE", "/api/main/schedules/sch-1")).is_some());
+    assert!(step_up_reason(&app, &mk("GET", "/api/main/config")).is_none());
+    assert!(step_up_reason(&app, &mk("GET", "/api/main/schedules")).is_none());
+    assert!(step_up_reason(&app, &mk("GET", "/api/accounts")).is_none());
+    // Existing rules are unchanged.
+    assert!(step_up_reason(&app, &mk("PATCH", "/api/workers/w1/config")).is_some());
+    assert!(step_up_reason(&app, &mk("PATCH", "/api/settings")).is_none());
+
+    assert_eq!(
+        admin_audit_action("PUT", "/api/main/mode"),
+        ("main.mode".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("PATCH", "/api/main/config"),
+        ("main.config".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("DELETE", "/api/main/schedules/sch-1"),
+        (
+            "main.schedule.cancel".to_string(),
+            Some("sch-1".to_string())
+        )
+    );
+}

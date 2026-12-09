@@ -435,10 +435,15 @@ pub async fn run_main_repl(
     let mut mid_line = false;
     let mut replay = history_events(&attach);
     if replay.is_empty() {
-        replay = client
-            .history(DEFAULT_HISTORY_LIMIT)
-            .await
-            .unwrap_or_default();
+        replay = match client.history(DEFAULT_HISTORY_LIMIT).await {
+            Ok(events) => events,
+            Err(err) => {
+                let msg = harness_core::fleet::redact::redact_secrets(&format!("{err:#}"));
+                tracing::warn!(target: "mh::main", "failed to load main history: {msg}");
+                eprintln!("⚠ failed to load history: {msg}");
+                Vec::new()
+            }
+        };
     }
     for event in replay
         .iter()

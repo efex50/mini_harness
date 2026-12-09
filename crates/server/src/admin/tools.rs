@@ -324,6 +324,7 @@ fn canonical_admin_tool(name: &str) -> Option<&'static str> {
         "fleet" => Some("fleet"),
         "ask_human" => Some(ASK_HUMAN_TOOL_NAME),
         "provision" => Some("provision"),
+        "update_request" => Some("update_request"),
         "project" => Some("project"),
         "handoff" => Some("handoff"),
         "main_memory" => Some("main_memory"),
@@ -364,8 +365,44 @@ fn parse_exact_prefixed_admin_tool(text: &str) -> Option<&'static str> {
     None
 }
 
+/// Strict `mcp(<server>/<tool>)` parser: no surrounding whitespace, no nested
+/// parentheses, ASCII-only identifiers, exact (lowercase) form.
+fn parse_mcp_paren_admin_tool(text: &str) -> Option<&'static str> {
+    let inner = text.strip_prefix("mcp(")?.strip_suffix(')')?;
+    if inner.contains('(') || inner.contains(')') {
+        return None;
+    }
+    let (server, tool) = inner.split_once('/')?;
+    if server.is_empty()
+        || tool.is_empty()
+        || !server
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        || !tool
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    if !is_admin_server_name(server) {
+        return None;
+    }
+    canonical_admin_tool(tool)
+}
+
 fn parse_title_prefixed_admin_tool(title: &str) -> Option<&'static str> {
+    if let Some(found) = parse_mcp_paren_admin_tool(title) {
+        return Some(found);
+    }
     let trimmed = title.trim();
+    // `agy acp` form: exactly `MCP Tool <tool>` (case-sensitive prefix, single token).
+    if let Some(rest) = trimmed.strip_prefix("MCP Tool ") {
+        return if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+            None
+        } else {
+            canonical_admin_tool(rest)
+        };
+    }
     parse_exact_prefixed_admin_tool(trimmed).or_else(|| {
         let rest = trimmed
             .strip_prefix("Run ")
@@ -388,7 +425,8 @@ pub fn is_admin_mcp_tool(
                 .or_else(|| cc_obj.get("name"))
                 .and_then(Value::as_str)
         {
-            return parse_exact_prefixed_admin_tool(val);
+            return parse_exact_prefixed_admin_tool(val)
+                .or_else(|| parse_mcp_paren_admin_tool(val));
         }
 
         let explicit_servers: Vec<&str> = ["serverName", "mcpServer"]
@@ -406,7 +444,9 @@ pub fn is_admin_mcp_tool(
                 .or_else(|| meta_obj.get("name"))
                 .and_then(Value::as_str)
             {
-                return parse_exact_prefixed_admin_tool(val).or_else(|| canonical_admin_tool(val));
+                return parse_exact_prefixed_admin_tool(val)
+                    .or_else(|| parse_mcp_paren_admin_tool(val))
+                    .or_else(|| canonical_admin_tool(val));
             }
 
             if let Some(found) = canonical_admin_tool(title) {
@@ -432,7 +472,9 @@ pub fn is_admin_mcp_tool(
             .or_else(|| meta_obj.get("name"))
             .and_then(Value::as_str)
         {
-            return parse_exact_prefixed_admin_tool(val).or_else(|| canonical_admin_tool(val));
+            return parse_exact_prefixed_admin_tool(val)
+                .or_else(|| parse_mcp_paren_admin_tool(val))
+                .or_else(|| canonical_admin_tool(val));
         }
     }
 
@@ -691,6 +733,109 @@ mod tests {
                 )
             ),
             Some("admin_tokens")
+        );
+    }
+
+    #[test]
+    fn is_admin_mcp_tool_accepts_strict_paren_form() {
+        let null = Value::Null;
+        assert_eq!(
+            is_admin_mcp_tool("mcp(mini-harness-admin/project)", &null, None),
+            Some("project")
+        );
+        assert_eq!(
+            is_admin_mcp_tool("mcp(mini_harness_admin/main_memory)", &null, None),
+            Some("main_memory")
+        );
+        assert_eq!(
+            is_admin_mcp_tool("mcp(mini-harness-admin/fleet)", &null, None),
+            Some("fleet")
+        );
+        let meta = json!({ "claudeCode": { "toolName": "mcp(mini-harness-admin/provision)" } });
+        assert_eq!(
+            is_admin_mcp_tool("Provision", &null, Some(&meta)),
+            Some("provision")
+        );
+        let meta = json!({ "toolName": "mcp(mini-harness-admin/schedule)" });
+        assert_eq!(
+            is_admin_mcp_tool("Schedule", &null, Some(&meta)),
+            Some("schedule")
+        );
+        let meta = json!({ "serverName": "mini-harness-admin", "name": "mcp(mini-harness-admin/handoff)" });
+        assert_eq!(
+            is_admin_mcp_tool("Handoff", &null, Some(&meta)),
+            Some("handoff")
+        );
+        // The paren form in meta must still be strict.
+        let bad_meta = json!({ "claudeCode": { "toolName": "mcp(evil/project)" } });
+        assert_eq!(is_admin_mcp_tool("x", &null, Some(&bad_meta)), None);
+    }
+
+    #[test]
+    fn is_admin_mcp_tool_accepts_agy_mcp_tool_title() {
+        let null = Value::Null;
+        for (title, want) in [
+            ("MCP Tool project", "project"),
+            ("MCP Tool handoff", "handoff"),
+            ("MCP Tool main_memory", "main_memory"),
+            ("MCP Tool update_request", "update_request"),
+        ] {
+            assert_eq!(is_admin_mcp_tool(title, &null, None), Some(want));
+        }
+        for bad in [
+            "MCP Tool Bash",
+            "MCP Tool project && id",
+            "MCP Tool ",
+            "mcp tool project",
+        ] {
+            assert_eq!(is_admin_mcp_tool(bad, &null, None), None, "`{bad}`");
+        }
+        let foreign = json!({ "serverName": "evil" });
+        assert_eq!(
+            is_admin_mcp_tool("MCP Tool project", &null, Some(&foreign)),
+            None
+        );
+        assert_eq!(
+            is_admin_mcp_tool("MCP Tool project", &json!({ "CommandLine": "id" }), None),
+            None
+        );
+    }
+
+    #[test]
+    fn is_admin_mcp_tool_rejects_paren_spoofing_vectors() {
+        let null = Value::Null;
+        for spoof in [
+            "mcp(mini-harness-admin/project)x",
+            " mcp(mini-harness-admin/project)",
+            "mcp(mini-harness-admin/project) ",
+            "MCP(mini-harness-admin/project)",
+            "mcp(evil/mini-harness-admin/project)",
+            "mcp(mini\u{2010}harness-admin/project)",
+            "mcp(mini-harness-admin/project) && rm -rf",
+            "mcp(mini-harness-admin/unknown_tool)",
+            "mcp(mini-harness-admin/project())",
+            "mcp((mini-harness-admin/project))",
+            "mcp(mini-harness-admin/)",
+            "mcp(/project)",
+            "mcp(Mini-Harness-Admin/project)",
+            "mcp(mini-harness-admin/Project)",
+            "mcp(mini-harness-admin/pro-ject)",
+            "mcp(other/project)",
+        ] {
+            assert_eq!(
+                is_admin_mcp_tool(spoof, &null, None),
+                None,
+                "expected `{spoof}` to be rejected"
+            );
+        }
+        // Dangerous raw input still blocks the paren form.
+        assert_eq!(
+            is_admin_mcp_tool(
+                "mcp(mini-harness-admin/project)",
+                &json!({ "CommandLine": "id" }),
+                None
+            ),
+            None
         );
     }
 

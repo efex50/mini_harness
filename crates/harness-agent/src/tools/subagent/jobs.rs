@@ -1,4 +1,5 @@
 use super::*;
+use harness_core::sync::lock_or_recover;
 
 pub(super) type SessionTurns = Vec<(String, String)>;
 
@@ -58,7 +59,7 @@ pub(super) struct BackgroundSubagentJob {
 impl BackgroundSubagentJob {
     /// e.g. `coder/claude:sonnet-high`.
     pub(super) fn label(&self) -> String {
-        let model = self.model.lock().unwrap().clone();
+        let model = lock_or_recover(&self.model, "subagent-job-model").clone();
         roles::role_label(
             &self.role,
             &self.backend,
@@ -68,7 +69,8 @@ impl BackgroundSubagentJob {
     }
 
     pub(super) fn elapsed_ms(&self) -> u128 {
-        let end = self.finished.lock().unwrap().unwrap_or_else(Instant::now);
+        let end =
+            lock_or_recover(&self.finished, "subagent-job-finished").unwrap_or_else(Instant::now);
         end.saturating_duration_since(self.started).as_millis()
     }
 }
@@ -140,17 +142,18 @@ pub(super) async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::R
                     Ok(output) => JobStatus::Completed(output),
                     Err(err) => JobStatus::Failed(format!("{err:#}")),
                 };
-                *job_for_task.finished.lock().unwrap() = Some(Instant::now());
+                *lock_or_recover(&job_for_task.finished, "subagent-job-finished") =
+                    Some(Instant::now());
             }
         }
         job_for_task.notify.notify_waiters();
     });
 
-    *job.abort_handle.lock().unwrap() = Some(handle.abort_handle());
+    *lock_or_recover(&job.abort_handle, "subagent-job-abort") = Some(handle.abort_handle());
 
     let note_line = note.map(|n| format!("\nnote: {n}")).unwrap_or_default();
     let reasoning = job.reasoning.as_deref().unwrap_or("default");
-    let model = job.model.lock().unwrap().clone();
+    let model = lock_or_recover(&job.model, "subagent-job-model").clone();
     Ok(format!(
         "[subagent background job_id={job_id} backend={backend_label} role={} model={model} reasoning={reasoning} label={label} status=running]{note_line}\nUse subagent with action=\"status\" or action=\"wait\" and job_id=\"{job_id}\".",
         job.role
@@ -184,7 +187,7 @@ pub(super) async fn handle_background_list_jobs() -> anyhow::Result<String> {
 
     let mut lines = vec!["[subagent jobs]".to_string()];
     for job in jobs {
-        let model = job.model.lock().unwrap().clone();
+        let model = lock_or_recover(&job.model, "subagent-job-model").clone();
         let label = job.label();
         let status_label = job.status.read().await.label();
         let tools_count = job.live_tools.lock().await.len();
@@ -259,7 +262,7 @@ pub(super) async fn subagent_cancel(job_id: Option<&str>) -> anyhow::Result<Stri
         let mut status = job.status.write().await;
         if matches!(*status, JobStatus::Running) {
             *status = JobStatus::Cancelled;
-            *job.finished.lock().unwrap() = Some(Instant::now());
+            *lock_or_recover(&job.finished, "subagent-job-finished") = Some(Instant::now());
             true
         } else {
             false
@@ -267,7 +270,7 @@ pub(super) async fn subagent_cancel(job_id: Option<&str>) -> anyhow::Result<Stri
     };
 
     if was_running {
-        if let Some(handle) = job.abort_handle.lock().unwrap().take() {
+        if let Some(handle) = lock_or_recover(&job.abort_handle, "subagent-job-abort").take() {
             handle.abort();
         }
         job.notify.notify_waiters();
@@ -286,8 +289,8 @@ pub(super) async fn get_background_job(id: &str) -> anyhow::Result<Arc<Backgroun
 }
 
 pub(super) async fn format_single_job_status(job: &BackgroundSubagentJob) -> String {
-    let model = job.model.lock().unwrap().clone();
-    let session_id = job.session_id.lock().unwrap().clone();
+    let model = lock_or_recover(&job.model, "subagent-job-model").clone();
+    let session_id = lock_or_recover(&job.session_id, "subagent-job-session").clone();
     let status = job.status.read().await.clone();
     let tools = job.live_tools.lock().await.clone();
     let live_out = job.live_output.lock().await.clone();
@@ -386,7 +389,7 @@ pub(super) fn lookup_subagent_session(id_or_prefix: &str) -> (String, Option<Ses
         return (String::new(), None);
     }
     {
-        let sessions = subagent_sessions().lock().unwrap();
+        let sessions = lock_or_recover(subagent_sessions(), "subagent-sessions");
         if let Some(exact) = sessions.get(needle) {
             return (needle.to_string(), Some(exact.clone()));
         }
@@ -400,9 +403,7 @@ pub(super) fn lookup_subagent_session(id_or_prefix: &str) -> (String, Option<Ses
     if let Some((resolved, turns)) =
         crate::history::HistoryStore::default_store().load_subagent_turns(needle)
     {
-        subagent_sessions()
-            .lock()
-            .unwrap()
+        lock_or_recover(subagent_sessions(), "subagent-sessions")
             .insert(resolved.clone(), turns.clone());
         return (resolved, Some(turns));
     }
@@ -420,7 +421,7 @@ pub(super) fn record_subagent_turn(
         return;
     }
     {
-        let mut sessions = subagent_sessions().lock().unwrap();
+        let mut sessions = lock_or_recover(subagent_sessions(), "subagent-sessions");
         match prior_turns {
             Some(mut turns) => {
                 turns.push((prompt.to_string(), reply.to_string()));

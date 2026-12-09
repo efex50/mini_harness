@@ -239,7 +239,15 @@ impl AcpProcess {
         let prog_tag = program.clone();
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            loop {
+                let line = match lines.next_line().await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!(program = %prog_tag, "agent stderr read failed: {err}");
+                        break;
+                    }
+                };
                 if starting_up_clone.load(Ordering::Relaxed)
                     && !line.trim().is_empty()
                     && let Some(tx) = startup_events.upgrade()

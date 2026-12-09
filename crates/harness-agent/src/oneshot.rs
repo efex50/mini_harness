@@ -142,6 +142,9 @@ pub async fn run_with_events(
         // A pinned account is used as is; otherwise accounts rotate on quota errors.
         let rotating = target.account.is_none();
         let mut excluded: Vec<String> = Vec::new();
+        if rotating {
+            refresh_quota_once(target.backend).await;
+        }
         loop {
             let account = match &target.account {
                 Some(pinned) => Some(pinned.clone()),
@@ -205,6 +208,25 @@ fn labeled(target: &TargetSpec, account: Option<&str>) -> String {
     let mut target = target.clone();
     target.account = account.map(str::to_string);
     target.label()
+}
+
+/// Refreshes stale quota snapshots once before account selection when `HighestQuota` is active.
+async fn refresh_quota_once(backend: BackendPreset) {
+    let Some(family) = accounts::AccountBackend::from_preset(backend) else {
+        return;
+    };
+    if crate::settings::load_settings().account_strategy != accounts::AccountStrategy::HighestQuota
+    {
+        return;
+    }
+    let Ok(store) = AccountStore::open_default() else {
+        return;
+    };
+    let max_age = match family {
+        accounts::AccountBackend::Claude => std::time::Duration::from_secs(120),
+        accounts::AccountBackend::Agy => std::time::Duration::from_secs(300),
+    };
+    accounts::refresh_quota_cache(&store, family, max_age).await;
 }
 
 /// Next account for `backend` outside `excluded`; `None` when accounts do not apply.

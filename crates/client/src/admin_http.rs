@@ -383,6 +383,202 @@ impl Drop for ProvisionClaimResult {
     }
 }
 
+// ----- Display-only DTOs (accounts / pairings / main config / schedules) -----
+//
+// These deliberately deserialize only fields that are safe to hand to Lua. Serde ignores
+// unknown fields, so a server that still sent `native` (raw `agy usage` output) or a full
+// `pair_code` could never leak it through here. Every string is passed through
+// `redact_secrets` and stripped of control characters by `sanitize()` in the client methods.
+
+/// Redacts secrets, strips control characters and bounds the length of a server string.
+fn clean(raw: &str) -> String {
+    printable_line(&harness_core::fleet::redact::redact_secrets(raw))
+}
+
+fn clean_opt(raw: &mut Option<String>) {
+    if let Some(s) = raw.as_mut() {
+        *s = clean(s);
+    }
+}
+
+fn clean_value(v: &Value) -> Value {
+    match v {
+        Value::Number(_) | Value::Bool(_) => v.clone(),
+        Value::String(s) => Value::String(clean(s)),
+        _ => Value::Null,
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminUsageWindow {
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminQuotaBucket {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub remaining_pct: Option<f64>,
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// One account's usage. There is no `native` field by design.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminAccountUsage {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub last_5h: AdminUsageWindow,
+    #[serde(default, alias = "last_day")]
+    pub day: AdminUsageWindow,
+    #[serde(default, alias = "last_week")]
+    pub week: AdminUsageWindow,
+    #[serde(default)]
+    pub cooldown_until: Option<u64>,
+    #[serde(default)]
+    pub quotas: Vec<AdminQuotaBucket>,
+    #[serde(default)]
+    pub provider_label: Option<String>,
+}
+
+impl AdminAccountUsage {
+    fn sanitize(&mut self) {
+        self.name = clean(&self.name);
+        self.backend = clean(&self.backend);
+        self.tags = self.tags.iter().map(|t| clean(t)).collect();
+        clean_opt(&mut self.provider_label);
+        for q in &mut self.quotas {
+            q.label = clean(&q.label);
+            clean_opt(&mut q.resets_at);
+            clean_opt(&mut q.detail);
+            if q.remaining_pct.is_some_and(|p| !p.is_finite()) {
+                q.remaining_pct = None;
+            }
+        }
+    }
+}
+
+/// A pending worker pairing. Holds only [`pair_code_hint`](Self::pair_code_hint): the full
+/// code is read off the worker's screen and typed by the human.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminPairing {
+    pub id: String,
+    #[serde(default)]
+    pub pair_code_hint: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub worker_name: Option<String>,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub peer: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+impl AdminPairing {
+    fn sanitize(&mut self) {
+        self.id = clean(&self.id);
+        self.pair_code_hint = clean(&self.pair_code_hint);
+        self.fingerprint = clean(&self.fingerprint);
+        clean_opt(&mut self.worker_name);
+        self.hostname = clean(&self.hostname);
+        self.os = clean(&self.os);
+        self.arch = clean(&self.arch);
+        self.peer = clean(&self.peer);
+        self.tags = self.tags.iter().map(|t| clean(t)).collect();
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminCompactTtl {
+    #[serde(default)]
+    pub stored: Value,
+    #[serde(default)]
+    pub effective: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminMainConfig {
+    #[serde(default)]
+    pub approval_mode: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub compact_stale_ttl_secs: AdminCompactTtl,
+    #[serde(default)]
+    pub subagent_default_backend: String,
+}
+
+impl AdminMainConfig {
+    fn sanitize(&mut self) {
+        self.approval_mode = clean(&self.approval_mode);
+        self.backend = clean(&self.backend);
+        clean_opt(&mut self.model);
+        self.subagent_default_backend = clean(&self.subagent_default_backend);
+        self.compact_stale_ttl_secs.stored = clean_value(&self.compact_stale_ttl_secs.stored);
+        self.compact_stale_ttl_secs.effective = clean_value(&self.compact_stale_ttl_secs.effective);
+    }
+}
+
+/// A Main Agent schedule. The prompt is shown as bounded plain text only; the reply chat id
+/// is not deserialized.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminSchedule {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub next_fire_unix: u64,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    #[serde(default)]
+    pub created_by: String,
+}
+
+impl AdminSchedule {
+    fn sanitize(&mut self) {
+        self.id = clean(&self.id);
+        self.label = clean(&self.label);
+        self.prompt = clean(&self.prompt).chars().take(160).collect();
+        self.created_by = clean(&self.created_by);
+    }
+}
+
 fn zero_string(s: &mut String) {
     // SAFETY: zeroing the owned UTF-8 buffer with NUL bytes preserves valid UTF-8.
     let bytes = unsafe { s.as_mut_vec() };
@@ -737,6 +933,124 @@ impl AdminHttpClient {
         validate_safe_id(id, "provision id")?;
         self.send_json("POST", &format!("/api/provision/{id}/{action}"), None)
             .await
+    }
+
+    // ----- Accounts / quotas ------------------------------------------------
+
+    /// `GET /api/accounts[?refresh=1]`. Read-only; account mutations are human-only.
+    pub async fn accounts_usage(&self, refresh: bool) -> anyhow::Result<Vec<AdminAccountUsage>> {
+        let path = if refresh {
+            "/api/accounts?refresh=1"
+        } else {
+            "/api/accounts"
+        };
+        let val = self.send_json("GET", path, None).await?;
+        let list = val.get("accounts").cloned().unwrap_or_else(|| json!([]));
+        let mut rows: Vec<AdminAccountUsage> =
+            serde_json::from_value(list).context("invalid accounts payload")?;
+        rows.iter_mut().for_each(AdminAccountUsage::sanitize);
+        Ok(rows)
+    }
+
+    // ----- Pairings ---------------------------------------------------------
+
+    pub async fn list_pairings(&self) -> anyhow::Result<Vec<AdminPairing>> {
+        let val = self.send_json("GET", "/api/pairings", None).await?;
+        let list = val.get("pairings").cloned().unwrap_or_else(|| json!([]));
+        let mut rows: Vec<AdminPairing> =
+            serde_json::from_value(list).context("invalid pairings payload")?;
+        rows.iter_mut().for_each(AdminPairing::sanitize);
+        Ok(rows)
+    }
+
+    /// Approves a pairing with the code the human read off the worker's screen. The code is
+    /// sent once and never stored, echoed or logged (it is scrubbed from error text too).
+    pub async fn approve_pairing(
+        &self,
+        id: &str,
+        pair_code: &str,
+        expected_fingerprint: Option<&str>,
+        approved_tags: Option<&[String]>,
+    ) -> anyhow::Result<()> {
+        validate_safe_id(id, "pairing id")?;
+        let code = pair_code.trim();
+        if code.is_empty() || code.len() > 64 || code.chars().any(|c| c.is_control()) {
+            bail!("invalid pair code");
+        }
+        let mut body = json!({ "pair_code": code });
+        if let Some(fp) = expected_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body["expected_fingerprint"] = json!(fp);
+        }
+        if let Some(tags) = approved_tags.filter(|t| !t.is_empty()) {
+            body["approved_tags"] = json!(tags);
+        }
+        let res = self
+            .send_json("POST", &format!("/api/pairings/{id}/approve"), Some(&body))
+            .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = format!("{e:#}").replace(code, "[REDACTED]");
+                Err(anyhow::anyhow!("{msg}"))
+            }
+        }
+    }
+
+    pub async fn deny_pairing(&self, id: &str) -> anyhow::Result<()> {
+        validate_safe_id(id, "pairing id")?;
+        self.send_json(
+            "POST",
+            &format!("/api/pairings/{id}/deny"),
+            Some(&json!({})),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    // ----- Main agent config / schedules -----------------------------------
+
+    pub async fn main_config(&self) -> anyhow::Result<AdminMainConfig> {
+        let val = self.send_json("GET", "/api/main/config", None).await?;
+        let mut cfg: AdminMainConfig =
+            serde_json::from_value(val).context("invalid main config payload")?;
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
+    /// `PUT /api/main/mode`. `auto-all` additionally requires `confirm == "auto-all"`.
+    pub async fn set_main_mode(&self, mode: &str, confirm: Option<&str>) -> anyhow::Result<()> {
+        if !matches!(mode, "ask" | "auto-safe" | "auto-all") {
+            bail!("invalid approval mode `{mode}`; expected ask, auto-safe or auto-all");
+        }
+        if mode == "auto-all" && confirm != Some("auto-all") {
+            bail!("auto-all requires typing `auto-all` to confirm");
+        }
+        let mut body = json!({ "mode": mode });
+        if let Some(c) = confirm.filter(|c| !c.is_empty()) {
+            body["confirm"] = json!(c);
+        }
+        self.send_json("PUT", "/api/main/mode", Some(&body))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn list_schedules(&self) -> anyhow::Result<Vec<AdminSchedule>> {
+        let val = self.send_json("GET", "/api/main/schedules", None).await?;
+        let list = val.get("schedules").cloned().unwrap_or_else(|| json!([]));
+        let mut rows: Vec<AdminSchedule> =
+            serde_json::from_value(list).context("invalid schedules payload")?;
+        rows.iter_mut().for_each(AdminSchedule::sanitize);
+        Ok(rows)
+    }
+
+    pub async fn cancel_schedule(&self, id: &str) -> anyhow::Result<()> {
+        validate_safe_id(id, "schedule id")?;
+        self.send_json("DELETE", &format!("/api/main/schedules/{id}"), None)
+            .await
+            .map(|_| ())
     }
 
     // ----- Audit ------------------------------------------------------------

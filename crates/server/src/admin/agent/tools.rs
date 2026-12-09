@@ -1,3 +1,5 @@
+use harness_core::fleet::redact::redact_secrets;
+
 use super::*;
 
 impl AdminAgent {
@@ -9,6 +11,7 @@ impl AdminAgent {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'name' parameter".to_string()))?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
         let main = self.cfg.policy.main_tools;
         let is_ask_human = name == ASK_HUMAN_TOOL_NAME && self.cfg.policy.enable_ask_human;
         let known = if main {
@@ -19,7 +22,14 @@ impl AdminAgent {
                 || (name == TELEGRAM_TOOL_NAME && self.admin.telegram_hub().is_some())
         };
         if !known {
-            return Err((-32602, format!("unknown admin tool: {name}")));
+            let msg = format!("unknown admin tool: {name}");
+            self.emit(json!({
+                "kind": "tool",
+                "name": name,
+                "summary": msg,
+                "is_error": true,
+            }));
+            return Ok(json!({ "output": msg, "isError": true }));
         }
         let args = params
             .get("arguments")
@@ -44,7 +54,7 @@ impl AdminAgent {
         let summary = summarize_admin_call(name, &args);
         let token_mutation = is_token_mutation(name, &args);
         if token_mutation && let Err(err) = self.guard_token_mutation(&args) {
-            let msg = format!("{err:#}");
+            let msg = redact_secrets(&format!("{err:#}"));
             self.audit_agent_refusal(name, &summary, &msg);
             self.emit(json!({
                 "kind": "tool",
@@ -58,7 +68,7 @@ impl AdminAgent {
             && let Some(hub) = self.admin.fleet.main_hub()
             && let Err(err) = hub.prevalidate_tool_call(name, &args)
         {
-            let msg = format!("{err:#}");
+            let msg = redact_secrets(&format!("{err:#}"));
             self.emit(json!({
                 "kind": "tool",
                 "name": name,
@@ -203,6 +213,13 @@ impl AdminAgent {
             }
         }
 
+        // An approval granted to a session that has since been dropped authorizes nothing.
+        if self.session_epoch.load(Ordering::SeqCst) != epoch {
+            let msg = "The agent session was restarted; the action was not executed.";
+            self.audit_agent_refusal(name, &summary, msg);
+            return Ok(json!({ "output": msg, "isError": true }));
+        }
+
         let exec_res = match name {
             _ if orchestration => match self.main_hub() {
                 Some(hub) => {
@@ -232,8 +249,9 @@ impl AdminAgent {
         };
 
         let (output, is_error) = match exec_res {
+            Ok(out) if name == "fleet" => (redact_secrets(&out), false),
             Ok(out) => (out, false),
-            Err(err) => (format!("{err:#}"), true),
+            Err(err) => (redact_secrets(&format!("{err:#}")), true),
         };
 
         self.emit(json!({

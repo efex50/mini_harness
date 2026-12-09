@@ -45,7 +45,8 @@ const USAGE_TEXT: &str = "Usage: <code>/accounts [list]</code>\n\
     <code>/accounts usage [name]</code>\n\
     <code>/accounts add &lt;name&gt; &lt;claude|agy&gt; [tags...]</code> (private chat only)\n\
     <code>/accounts enable|disable|remove &lt;name&gt;</code>\n\
-    <code>/accounts tag &lt;name&gt; &lt;tags...&gt;</code>";
+    <code>/accounts tag &lt;name&gt; &lt;tags...&gt;</code>\n\
+    <code>/accounts priority &lt;name&gt; &lt;0-9999&gt;</code> (lower runs first)";
 
 /// A mutation of the account store. Held behind a step-up confirmation as
 /// `PendingAction::Account`.
@@ -68,6 +69,10 @@ pub enum AccountAction {
     },
     Remove {
         name: String,
+    },
+    Priority {
+        name: String,
+        priority: i32,
     },
 }
 
@@ -209,6 +214,17 @@ pub(crate) fn parse_accounts_args(args: &str, is_private: bool) -> Result<Accoun
                 tags: valid_tags(tags)?,
             }))
         }
+        ("priority", [name, n]) => {
+            let name = name_of(name)?;
+            let priority = n
+                .parse::<i32>()
+                .map_err(|_| "priority must be an integer".to_string())?;
+            harness_agent::accounts::validate_priority(priority).map_err(|e| scrub_err(&e))?;
+            Ok(AccountsCommand::Mutate(AccountAction::Priority {
+                name,
+                priority,
+            }))
+        }
         _ => Err("unrecognised /accounts command".to_string()),
     }
 }
@@ -263,8 +279,14 @@ fn describe_action(action: &AccountAction) -> String {
             format!("Set tags of `{name}` to: {}.", tags_label(tags))
         }
         AccountAction::Remove { name } => format!("Remove account `{name}`."),
+        AccountAction::Priority { name, priority } => {
+            format!("Set priority of `{name}` to {priority} (lower runs first).")
+        }
     }
 }
+
+/// Audit event name for a priority change.
+const PRIORITY_AUDIT_EVENT: &str = "tg.account.priority";
 
 // ---------------------------------------------------------------- login links (pure)
 
@@ -378,6 +400,7 @@ pub(crate) struct AccountRow {
     pub(crate) enabled: bool,
     pub(crate) tags: Vec<String>,
     pub(crate) cooldown_until: Option<u64>,
+    pub(crate) priority: i32,
 }
 
 /// One account's result from `/accounts check`.
@@ -393,16 +416,19 @@ pub(crate) fn format_account_list(rows: &[AccountRow], now: u64) -> String {
         return "No accounts configured.".to_string();
     }
     let mut out = format!("Accounts ({}):\n", rows.len());
-    for row in rows {
+    let mut sorted: Vec<&AccountRow> = rows.iter().collect();
+    sorted.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
+    for row in sorted {
         let state = if row.enabled { "enabled" } else { "disabled" };
         let cooldown = match row.cooldown_until {
             Some(until) if until > now => format!("cooldown {}s", until - now),
             _ => "ready".to_string(),
         };
         out.push_str(&format!(
-            "- {} [{}] {state}, tags: {}, {cooldown}\n",
+            "- {} [{}] priority {}, {state}, tags: {}, {cooldown}\n",
             row.name,
             row.backend,
+            row.priority,
             tags_label(&row.tags)
         ));
     }
@@ -605,6 +631,32 @@ pub(crate) async fn execute_account_action(
                         "tag update failed",
                     );
                     format!("Could not tag `{name}`: {err}")
+                }
+            }
+        }
+        AccountAction::Priority { name, priority } => {
+            let result = open_store().and_then(|store| {
+                store_set_priority(&store, &name, priority).map_err(|e| scrub_err(&e))
+            });
+            match result {
+                Ok(()) => {
+                    hub.core.audit.ok(
+                        PRIORITY_AUDIT_EVENT,
+                        principal.audit_actor(),
+                        Some(name.clone()),
+                        json!({ "priority": priority }),
+                    );
+                    format!("Priority of `{name}` set to {priority}.")
+                }
+                Err(err) => {
+                    hub.core.audit.denied(
+                        PRIORITY_AUDIT_EVENT,
+                        principal.audit_actor(),
+                        Some(name.clone()),
+                        json!({ "priority": priority }),
+                        "priority update failed",
+                    );
+                    format!("Could not set priority of `{name}`: {err}")
                 }
             }
         }
@@ -1035,6 +1087,10 @@ fn store_set_tags(store: &AccountStore, name: &str, tags: &[String]) -> anyhow::
     store.set_tags(name, tag_set)
 }
 
+fn store_set_priority(store: &AccountStore, name: &str, priority: i32) -> anyhow::Result<()> {
+    store.set_priority(name, priority)
+}
+
 fn store_remove(store: &AccountStore, name: &str) -> anyhow::Result<()> {
     store.remove(name)
 }
@@ -1049,6 +1105,7 @@ fn store_list(store: &AccountStore) -> anyhow::Result<Vec<AccountRow>> {
             enabled: a.enabled,
             tags: a.tags.into_iter().collect(),
             cooldown_until: a.cooldown_until,
+            priority: a.priority,
         })
         .collect())
 }
@@ -1218,11 +1275,63 @@ mod tests {
             enabled: false,
             tags: vec![],
             cooldown_until: Some(1_100),
+            priority: 100,
         }];
         let text = format_account_list(&rows, 1_000);
         assert!(
-            text.contains("work [claude] disabled, tags: none, cooldown 100s"),
+            text.contains("work [claude] priority 100, disabled, tags: none, cooldown 100s"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn account_list_is_sorted_by_priority_then_name() {
+        let row = |name: &str, priority: i32| AccountRow {
+            name: name.to_string(),
+            backend: "claude".to_string(),
+            enabled: true,
+            tags: vec![],
+            cooldown_until: None,
+            priority,
+        };
+        let text = format_account_list(&[row("b", 5), row("z", 1), row("a", 5)], 0);
+        let pos = |n: &str| text.find(&format!("- {n} ")).expect(n);
+        assert!(pos("z") < pos("a") && pos("a") < pos("b"), "{text}");
+    }
+
+    #[test]
+    fn parses_priority_and_rejects_bad_values() {
+        assert_eq!(
+            cmd("priority a 5"),
+            Ok(AccountsCommand::Mutate(AccountAction::Priority {
+                name: "a".to_string(),
+                priority: 5,
+            }))
+        );
+        assert!(cmd("priority a 0").is_ok());
+        assert!(cmd("priority a 9999").is_ok());
+        for bad in [
+            "priority a -1",
+            "priority a 10000",
+            "priority a x",
+            "priority a 1.5",
+            "priority a",
+            "priority a 1 2",
+            "priority ../x 1",
+        ] {
+            assert!(cmd(bad).is_err(), "{bad}");
+        }
+        // Allowed in groups too (only `add` needs a private chat).
+        assert!(parse_accounts_args("priority a 5", false).is_ok());
+    }
+
+    #[test]
+    fn priority_audit_event_name_is_stable() {
+        assert_eq!(PRIORITY_AUDIT_EVENT, "tg.account.priority");
+        let text = describe_action(&AccountAction::Priority {
+            name: "a".to_string(),
+            priority: 7,
+        });
+        assert!(text.contains("`a`") && text.contains('7'), "{text}");
     }
 }

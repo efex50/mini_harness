@@ -52,6 +52,49 @@ pub struct PairingView {
     pub expires_at: u64,
 }
 
+/// Masks a pair code for HTTP listings: `****` plus its last two characters. The full code is
+/// read from the worker's own screen and typed by the approving human.
+pub fn pair_code_hint(code: &str) -> String {
+    let tail: Vec<char> = code.chars().rev().take(2).collect();
+    format!("****{}", tail.into_iter().rev().collect::<String>())
+}
+
+/// HTTP/Web view of a pending pairing: like [`PairingView`] but without the plaintext
+/// `pair_code` (only [`pair_code_hint`]). Never add the full code here.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PairingPublicView {
+    pub id: String,
+    pub pair_code_hint: String,
+    pub fingerprint: String,
+    pub worker_name: Option<String>,
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub peer: String,
+    pub tags: Vec<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+impl PairingView {
+    /// The masked view for HTTP list responses (Telegram keeps using the full view).
+    pub fn public(&self) -> PairingPublicView {
+        PairingPublicView {
+            id: self.id.clone(),
+            pair_code_hint: pair_code_hint(&self.pair_code),
+            fingerprint: self.fingerprint.clone(),
+            worker_name: self.worker_name.clone(),
+            hostname: self.hostname.clone(),
+            os: self.os.clone(),
+            arch: self.arch.clone(),
+            peer: self.peer.clone(),
+            tags: self.tags.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+        }
+    }
+}
+
 /// Parameters required to create a pending pairing entry.
 #[derive(Debug, Clone)]
 pub struct CreatePairingParams {
@@ -592,6 +635,31 @@ mod tests {
             Some(PairResolveError::NotFound)
         );
         drop(created.decision_rx);
+    }
+
+    #[test]
+    fn public_view_masks_pair_code_to_last_two_chars() {
+        assert_eq!(pair_code_hint("ABCD-EFGH"), "****GH");
+        assert_eq!(pair_code_hint("A"), "****A");
+        assert_eq!(pair_code_hint(""), "****");
+
+        let store = PairingStore::new();
+        let created = store
+            .create_at(params("10.0.0.1", "pk-1", "fp-1"), 600, 1_000)
+            .unwrap();
+        let full = created.view.pair_code.clone();
+        let public = created.view.public();
+        assert!(public.pair_code_hint.starts_with("****"));
+        assert!(full.ends_with(&public.pair_code_hint[4..]));
+        let json = serde_json::to_string(&public).unwrap();
+        assert!(
+            !json.contains(&full),
+            "public view leaked pair_code: {json}"
+        );
+        assert!(!json.contains("\"pair_code\""), "{json}");
+        assert!(json.contains("\"pair_code_hint\""), "{json}");
+        // The internal/Telegram view still carries the full code.
+        assert_eq!(store.list_at(1_000)[0].pair_code, full);
     }
 
     #[test]

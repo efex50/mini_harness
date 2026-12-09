@@ -1097,22 +1097,39 @@ pub fn spawn_local_mcp_bridge(handler: Arc<CallbackHandler>) -> LocalBridgeFutur
                             if !line.ends_with('\n') {
                                 line.push('\n');
                             }
-                            if writer.write_all(line.as_bytes()).await.is_err() {
+                            if let Err(err) = writer.write_all(line.as_bytes()).await {
+                                tracing::warn!("local MCP bridge write failed: {err}");
                                 break;
                             }
-                            if writer.flush().await.is_err() {
+                            if let Err(err) = writer.flush().await {
+                                tracing::warn!("local MCP bridge flush failed: {err}");
                                 break;
                             }
                         }
                     });
 
                     let mut lines = BufReader::new(reader).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
+                    loop {
+                        let line = match lines.next_line().await {
+                            Ok(Some(line)) => line,
+                            Ok(None) => break,
+                            Err(err) => {
+                                tracing::warn!("local MCP bridge read failed: {err}");
+                                break;
+                            }
+                        };
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
                         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                            // The id is unknowable here, so JSON-RPC answers with a null one.
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": { "code": -32700, "message": "parse error" },
+                            });
+                            let _ = out_tx.send(resp.to_string());
                             continue;
                         };
                         let Some(id) = val.get("id").cloned() else {
@@ -1207,8 +1224,9 @@ fn allow_permission_response(options: &[PermissionOption]) -> Value {
 fn reject_permission_response(options: &[PermissionOption]) -> Value {
     if let Some(opt) = options
         .iter()
-        .find(|o| o.kind == "reject_always")
-        .or_else(|| options.iter().find(|o| o.kind == "reject_once"))
+        .find(|o| o.kind == "reject_once")
+        // Never prefer `reject_always`: an automatic deny must not persist.
+        .or_else(|| options.iter().find(|o| o.kind == "reject_always"))
         .or_else(|| options.iter().find(|o| o.kind.starts_with("reject")))
     {
         selected_response(&opt.option_id)

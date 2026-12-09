@@ -207,6 +207,17 @@ impl AppState {
             admin_connections_error: None,
             admin_audit: Vec::new(),
             admin_audit_error: None,
+            admin_accounts: Vec::new(),
+            admin_accounts_error: None,
+            admin_accounts_loading: false,
+            admin_pairings: Vec::new(),
+            admin_pairings_error: None,
+            admin_main_config: None,
+            admin_main_config_error: None,
+            admin_schedules: Vec::new(),
+            admin_schedules_error: None,
+            quota_summary: String::new(),
+            quota_level: "ok",
             approvals: Vec::new(),
             settings: settings_lines,
             settings_data,
@@ -455,6 +466,16 @@ impl AppState {
         state.sent = lines;
         Some(notification("view/patch", params))
     }
+}
+
+/// Adds the bridge-computed quota digest to a status object. Lua prints `quota_summary`
+/// verbatim; it neither parses nor fetches anything.
+pub(super) fn with_quota(mut status: Value, summary: &str, level: &str) -> Value {
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("quota_summary".into(), json!(summary));
+        obj.insert("quota_level".into(), json!(level));
+    }
+    status
 }
 
 pub(super) fn notification(method: &str, params: Value) -> Value {

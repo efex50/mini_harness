@@ -43,6 +43,65 @@ fn agent(autoapprove: bool) -> (Arc<FleetState>, Arc<AdminAgent>) {
     (state, agent)
 }
 
+fn opt(id: &str, kind: &str) -> PermissionOption {
+    PermissionOption {
+        option_id: id.to_string(),
+        name: id.to_string(),
+        kind: kind.to_string(),
+    }
+}
+
+#[test]
+fn reject_permission_response_never_picks_always_or_allow() {
+    // reject_once wins even when reject_always is listed first.
+    let r = reject_permission_response(&[
+        opt("a", "reject_always"),
+        opt("b", "allow_once"),
+        opt("c", "reject_once"),
+    ]);
+    assert_eq!(r["outcome"]["outcome"], "selected");
+    assert_eq!(r["outcome"]["optionId"], "c");
+
+    // Other non-"always" reject kinds are the fallback.
+    let r = reject_permission_response(&[opt("a", "reject_always"), opt("d", "reject_temp")]);
+    assert_eq!(r["outcome"]["optionId"], "d");
+
+    // Only reject_always available -> cancelled (never persist a deny).
+    let r = reject_permission_response(&[opt("a", "reject_always")]);
+    assert_eq!(r["outcome"]["outcome"], "cancelled");
+
+    // Only allow options -> cancelled, never allow.
+    let r = reject_permission_response(&[opt("a", "allow_once"), opt("b", "allow_always")]);
+    assert_eq!(r["outcome"]["outcome"], "cancelled");
+
+    // No options -> cancelled.
+    let r = reject_permission_response(&[]);
+    assert_eq!(r["outcome"]["outcome"], "cancelled");
+}
+
+#[tokio::test]
+async fn unknown_admin_tool_returns_tool_error_not_rpc_error() {
+    let (_state, agent) = agent(false);
+    let res = agent
+        .handle_admin_tool_call(&json!({ "name": "no_such_tool", "arguments": {} }))
+        .await
+        .expect("unknown tool must be a normal tool result");
+    assert_eq!(res["isError"], true);
+    assert!(
+        res["output"]
+            .as_str()
+            .unwrap()
+            .contains("unknown admin tool: no_such_tool")
+    );
+
+    // Missing `name` stays a protocol error.
+    let err = agent
+        .handle_admin_tool_call(&json!({ "arguments": {} }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, -32602);
+}
+
 fn principal(level: AdminLevel) -> AdminPrincipal {
     AdminPrincipal {
         level,

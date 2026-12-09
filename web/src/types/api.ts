@@ -1541,3 +1541,161 @@ export interface ClaimedProvision {
   expires_at: number | null;
   max_uses: number | null;
 }
+
+// ---------------------------------------------------------------- Accounts & Quotas
+
+export interface UsageWindow {
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+}
+
+export interface QuotaBucket {
+  label: string;
+  remaining_pct?: number | null;
+  resets_at?: string | null;
+  disabled?: boolean;
+  /** Free text (e.g. DeepSeek balance line). Render as plain text. */
+  detail?: string | null;
+}
+
+export interface AccountUsage {
+  name: string;
+  backend: string;
+  enabled: boolean;
+  priority?: number;
+  tags: string[];
+  last_5h?: UsageWindow;
+  last_day?: UsageWindow;
+  last_week?: UsageWindow;
+  /** Unix seconds; `null`/absent when the account is not cooling down. */
+  cooldown_until?: number | null;
+  quotas?: QuotaBucket[];
+  provider_label?: string | null;
+}
+
+export interface AccountsResponse {
+  accounts: AccountUsage[];
+}
+
+// ---------------------------------------------------------------- Pairing
+
+/** HTTP view of a pending worker pairing. Only the masked `pair_code_hint` is exposed. */
+export interface PairingPublicView {
+  id: string;
+  pair_code_hint: string;
+  fingerprint: string;
+  worker_name: string | null;
+  hostname: string;
+  os: string;
+  arch: string;
+  peer: string;
+  tags: string[];
+  created_at: number;
+  expires_at: number;
+}
+
+export interface PairingsResponse {
+  pairings: PairingPublicView[];
+}
+
+export interface PairingApproveRequest {
+  /** The full code is read from the worker's screen and typed by the approving human. */
+  pair_code: string;
+  expected_fingerprint?: string;
+  approved_tags?: string[];
+}
+
+// ---------------------------------------------------------------- Main Agent Config & Schedules
+
+export interface MainConfig {
+  approval_mode: string;
+  backend: string;
+  model: string;
+  compact_stale_ttl_secs: {
+    stored: number | null;
+    effective: number;
+  };
+  subagent_default_backend: string | null;
+}
+
+export interface MainModeRequest {
+  mode: string;
+  /** Required (`"auto-all"`) when `mode` is `auto-all`. */
+  confirm?: string;
+}
+
+export interface MainConfigPatch {
+  /** `"default"` resets to the built-in value; `null` clears the stored override. */
+  compact_stale_ttl_secs?: number | 'default' | null;
+  subagent_default_backend?: string | null;
+}
+
+export interface MainSchedule {
+  id: string;
+  label: string;
+  /** Untrusted free text; render as plain text, never as markdown. */
+  prompt: string;
+  next_fire_unix: number;
+  interval_secs: number | null;
+  reply_chat_id: number | null;
+  created_by: string;
+  level: AdminLevel;
+  created_at: number;
+}
+
+export interface MainSchedulesResponse {
+  schedules: MainSchedule[];
+}
+
+// ---------------------------------------------------------------- Server Settings
+
+export type ServerSettingsValue = string | number | boolean | null | Record<string, unknown>;
+
+export interface ServerSettings {
+  profile: string | null;
+  require_worker_approval: boolean;
+  disable_legacy_worker_token: boolean;
+  admin_agent_autoapprove: boolean;
+  max_acp: number;
+  /** `0` disables step-up re-authentication. */
+  step_up_ttl_secs: number;
+  shell_recording: ShellRecordingPolicy;
+  audit_retention_days: number;
+  default_token_ttl_secs: number;
+  telegram?: Record<string, unknown>;
+}
+
+export interface ServerSettingsView {
+  settings: ServerSettings;
+  restart_required: string[];
+  pending: Record<string, ServerSettingsValue>;
+  fields: Record<string, { restart_required: boolean }>;
+  persisted: boolean;
+}
+
+/** Partial update for `PATCH /api/settings`. Lowering security needs step-up. */
+export type ServerSettingsPatch = Partial<Omit<ServerSettings, 'telegram'>>;
+
+// ---------------------------------------------------------------- Skills
+
+export interface SkillEntry {
+  name: string;
+  description: string;
+  sha256: string;
+  /** Complete `SKILL.md` text. Render as plain text (`<pre>`). */
+  content: string;
+}
+
+export interface SkillsResponse {
+  skills: SkillEntry[];
+}
+
+export interface SkillPutRequest {
+  content: string;
+}
+
+export interface SkillDeleteResponse {
+  deleted: boolean;
+}

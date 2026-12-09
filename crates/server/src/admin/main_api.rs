@@ -3,6 +3,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use harness_agent::settings::{
+    HarnessSettings, apply_compact_setting, apply_subagent_setting, load_settings, save_settings,
+};
+use harness_core::fleet::redact::redact_secrets;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -15,7 +19,7 @@ use crate::admin::auth::{AdminIdentity, AuthKind};
 use crate::admin::http::{HttpRequest, HttpResponse, write_sse_headers};
 use crate::fleet::audit::AuditActor;
 use crate::main_agent::skills::SkillDir;
-use crate::main_agent::{MainAgentHub, MainEvent, PromptError};
+use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent, PromptError};
 use crate::projects::ProjectSpec;
 use crate::provision::ClaimChannel;
 
@@ -278,7 +282,9 @@ async fn main(
             {
                 Ok(()) => HttpResponse::json(202, &json!({ "accepted": true })),
                 Err(e @ PromptError::Busy) => HttpResponse::error_json(409, &e.to_string()),
-                Err(PromptError::Invalid(msg)) => HttpResponse::error_json(400, &msg),
+                Err(PromptError::Invalid(msg)) => {
+                    HttpResponse::error_json(400, &redact_secrets(&msg))
+                }
             }
         }
         ("POST", ["cancel"]) => {
@@ -297,6 +303,17 @@ async fn main(
                 }
             }
         }
+        ("GET", ["config"]) => HttpResponse::json(200, &config_view(&hub, &load_settings())),
+        ("PUT", ["mode"]) => put_mode(&hub, req),
+        ("PATCH", ["config"]) => patch_config(&hub, req),
+        ("GET", ["schedules"]) => {
+            HttpResponse::json(200, &json!({ "schedules": hub.schedules.list() }))
+        }
+        ("DELETE", ["schedules", id]) => match hub.schedules.cancel(id) {
+            Ok(true) => HttpResponse::json(200, &json!({ "cancelled": true, "id": id })),
+            Ok(false) => not_found(),
+            Err(_) => HttpResponse::error_json(500, "failed to persist the schedule change"),
+        },
         ("GET", ["history"]) => {
             HttpResponse::json(200, &json!({ "entries": hub.history(HISTORY_LIMIT) }))
         }
@@ -339,12 +356,336 @@ async fn main(
     }
 }
 
+/// Allowed `subagent_default_backend` values (`default` clears the stored override).
+const SUBAGENT_BACKENDS: [&str; 5] = ["auto", "claude", "agy", "opencode", "default"];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeBody {
+    mode: String,
+    #[serde(default)]
+    confirm: Option<String>,
+}
+
+/// Validates and applies an approval-mode change. `auto-all` needs `confirm == "auto-all"`.
+/// Reaches here only after the Admin level and step-up gates.
+fn apply_mode(
+    hub: &MainAgentHub,
+    mode: &str,
+    confirm: Option<&str>,
+) -> Result<MainApprovalMode, (u16, String)> {
+    let Some(mode) = MainApprovalMode::parse(mode.trim()) else {
+        return Err((400, "mode must be ask, auto-safe or auto-all".to_string()));
+    };
+    if mode == MainApprovalMode::AutoAll && confirm != Some("auto-all") {
+        return Err((
+            400,
+            "auto-all requires confirm=\"auto-all\" in the request body".to_string(),
+        ));
+    }
+    hub.set_approval_mode(mode)
+        .map_err(|_| (500, "failed to persist the approval mode".to_string()))?;
+    Ok(mode)
+}
+
+/// `PUT /api/main/mode` (audited as `main.mode` by the central admin audit).
+fn put_mode(hub: &MainAgentHub, req: &HttpRequest) -> HttpResponse {
+    let body: ModeBody = match parse(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match apply_mode(hub, &body.mode, body.confirm.as_deref()) {
+        Ok(mode) => HttpResponse::json(200, &json!({ "approval_mode": mode })),
+        Err((code, msg)) => HttpResponse::error_json(code, &msg),
+    }
+}
+
+fn config_view(hub: &MainAgentHub, settings: &HarnessSettings) -> Value {
+    let status = hub.status();
+    json!({
+        "approval_mode": hub.approval_mode(),
+        "backend": status.backend,
+        "model": status.model,
+        "compact_stale_ttl_secs": {
+            "stored": settings.compact_stale_ttl_secs,
+            "effective": hub
+                .compact_stale_ttl_override()
+                .unwrap_or_else(|| settings.compact_stale_ttl_secs()),
+        },
+        "subagent_default_backend": settings.subagent_default_backend,
+    })
+}
+
+/// Applies a `PATCH /api/main/config` body to `settings` through the shared settings parsers.
+/// `compact_stale_ttl_secs`: `null`/`"default"` clears, `0` disables, a positive integer sets.
+/// `subagent_default_backend`: one of [`SUBAGENT_BACKENDS`] (`default` clears).
+fn apply_config_patch(settings: &mut HarnessSettings, body: &Value) -> Result<(), String> {
+    let Some(map) = body.as_object() else {
+        return Err("body must be a JSON object".to_string());
+    };
+    if map.is_empty() {
+        return Err(
+            "nothing to change (expected compact_stale_ttl_secs or subagent_default_backend)"
+                .to_string(),
+        );
+    }
+    if let Some(key) = map.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "compact_stale_ttl_secs" | "subagent_default_backend"
+        )
+    }) {
+        return Err(format!("unknown field `{key}`"));
+    }
+    if let Some(v) = map.get("compact_stale_ttl_secs") {
+        let arg = match v {
+            Value::Null => "stale-ttl default".to_string(),
+            Value::String(s) if s.trim().eq_ignore_ascii_case("default") => {
+                "stale-ttl default".to_string()
+            }
+            Value::Number(n) => match n.as_u64() {
+                Some(secs) => format!("stale-ttl {secs}"),
+                None => {
+                    return Err("compact_stale_ttl_secs must be a non-negative integer".to_string());
+                }
+            },
+            _ => {
+                return Err(
+                    "compact_stale_ttl_secs must be null, \"default\" or a non-negative integer"
+                        .to_string(),
+                );
+            }
+        };
+        apply_compact_setting(settings, &arg).map_err(|e| format!("{e:#}"))?;
+    }
+    if let Some(v) = map.get("subagent_default_backend") {
+        let backend = match v {
+            Value::Null => "default".to_string(),
+            Value::String(s) => s.trim().to_ascii_lowercase(),
+            _ => return Err("subagent_default_backend must be a string".to_string()),
+        };
+        if !SUBAGENT_BACKENDS.contains(&backend.as_str()) {
+            return Err(format!(
+                "subagent_default_backend must be one of {}",
+                SUBAGENT_BACKENDS.join(" | ")
+            ));
+        }
+        apply_subagent_setting(settings, &format!("default-backend {backend}"))
+            .map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(())
+}
+
+/// `PATCH /api/main/config` (audited as `main.config` by the central admin audit).
+fn patch_config(hub: &MainAgentHub, req: &HttpRequest) -> HttpResponse {
+    let body: Value = match parse(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let mut settings = load_settings();
+    if let Err(msg) = apply_config_patch(&mut settings, &body) {
+        return HttpResponse::error_json(400, &redact_secrets(&msg));
+    }
+    if save_settings(&settings).is_err() {
+        return HttpResponse::error_json(500, "failed to save settings");
+    }
+    HttpResponse::json(200, &config_view(hub, &settings))
+}
+
 async fn write_event<W: AsyncWrite + Unpin>(writer: &mut W, ev: &MainEvent) -> std::io::Result<()> {
     let data = serde_json::to_string(ev).unwrap_or_default();
     writer
         .write_all(format!("id: {}\ndata: {data}\n\n", ev.id).as_bytes())
         .await?;
     writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::agent::AdminAgentConfig;
+    use crate::config::BackendPreset;
+    use crate::fleet::proto::FleetServerConfig;
+    use crate::fleet::server::FleetState;
+    use crate::main_agent::MainAgentOptions;
+
+    fn hub(root: &std::path::Path, ttl: Option<u64>) -> (Arc<FleetState>, Arc<MainAgentHub>) {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let cfg = AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..AdminAgentConfig::default()
+        };
+        let options = MainAgentOptions {
+            root: Some(root.to_path_buf()),
+            compact_stale_ttl_secs: ttl,
+            ..Default::default()
+        };
+        let hub = MainAgentHub::new(state.admin_core(), cfg, options).expect("hub");
+        (state, hub)
+    }
+
+    fn req(method: &str, path: &str, body: Value) -> HttpRequest {
+        HttpRequest {
+            method: method.to_string(),
+            raw_target: path.to_string(),
+            path: path.to_string(),
+            query: None,
+            version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+        }
+    }
+
+    fn body_json(resp: &HttpResponse) -> Value {
+        serde_json::from_slice(&resp.body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn put_mode_requires_confirm_for_auto_all_and_reports_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, hub) = hub(dir.path(), Some(0));
+        assert_eq!(hub.status().approval_mode, MainApprovalMode::Ask);
+        let put = |body: Value| put_mode(&hub, &req("PUT", "/api/main/mode", body));
+
+        // auto-all without (or with a wrong) confirm is a 400 and changes nothing.
+        for body in [
+            json!({ "mode": "auto-all" }),
+            json!({ "mode": "auto-all", "confirm": "yes" }),
+            json!({ "mode": "auto-all", "confirm": "AUTO-ALL" }),
+        ] {
+            assert_eq!(put(body).status, 400);
+            assert_eq!(hub.approval_mode(), MainApprovalMode::Ask);
+        }
+        // Unknown modes and unknown fields are rejected.
+        assert_eq!(put(json!({ "mode": "yolo" })).status, 400);
+        assert_eq!(put(json!({ "mode": "ask", "extra": 1 })).status, 400);
+        assert_eq!(put(json!({})).status, 400);
+
+        // Other modes need no confirmation.
+        let resp = put(json!({ "mode": "auto-safe" }));
+        assert_eq!(resp.status, 200);
+        assert_eq!(body_json(&resp)["approval_mode"], "auto-safe");
+        assert_eq!(hub.approval_mode(), MainApprovalMode::AutoSafe);
+        assert_eq!(
+            serde_json::to_value(hub.status()).unwrap()["approval_mode"],
+            "auto-safe"
+        );
+
+        let resp = put(json!({ "mode": "auto-all", "confirm": "auto-all" }));
+        assert_eq!(resp.status, 200);
+        assert_eq!(hub.approval_mode(), MainApprovalMode::AutoAll);
+        assert_eq!(put(json!({ "mode": "ask" })).status, 200);
+        assert_eq!(hub.approval_mode(), MainApprovalMode::Ask);
+    }
+
+    #[test]
+    fn config_patch_validates_and_maps_values() {
+        let mut s = HarnessSettings::default();
+        let patch = |s: &mut HarnessSettings, body: Value| apply_config_patch(s, &body);
+
+        patch(&mut s, json!({ "compact_stale_ttl_secs": 3600 })).unwrap();
+        assert_eq!(s.compact_stale_ttl_secs, Some(3600));
+        patch(&mut s, json!({ "compact_stale_ttl_secs": 0 })).unwrap();
+        assert_eq!(s.compact_stale_ttl_secs, Some(0));
+        patch(&mut s, json!({ "compact_stale_ttl_secs": null })).unwrap();
+        assert_eq!(s.compact_stale_ttl_secs, None);
+        patch(&mut s, json!({ "compact_stale_ttl_secs": 5 })).unwrap();
+        patch(&mut s, json!({ "compact_stale_ttl_secs": "default" })).unwrap();
+        assert_eq!(s.compact_stale_ttl_secs, None);
+        for bad in [
+            json!(-1),
+            json!(1.5),
+            json!("soon"),
+            json!(true),
+            json!([1]),
+        ] {
+            assert!(
+                patch(&mut s, json!({ "compact_stale_ttl_secs": bad })).is_err(),
+                "{bad}"
+            );
+        }
+
+        for backend in ["auto", "claude", "agy", "opencode", "CLAUDE"] {
+            patch(&mut s, json!({ "subagent_default_backend": backend })).unwrap();
+            assert_eq!(
+                s.subagent_default_backend.as_deref(),
+                Some(backend.to_ascii_lowercase().as_str())
+            );
+        }
+        patch(&mut s, json!({ "subagent_default_backend": "default" })).unwrap();
+        assert_eq!(s.subagent_default_backend, None);
+        patch(&mut s, json!({ "subagent_default_backend": "agy" })).unwrap();
+        patch(&mut s, json!({ "subagent_default_backend": null })).unwrap();
+        assert_eq!(s.subagent_default_backend, None);
+        // Aliases accepted by the CLI parser are not part of the HTTP allowlist.
+        for bad in [json!("gemini"), json!("nope"), json!(""), json!(7)] {
+            assert!(
+                patch(&mut s, json!({ "subagent_default_backend": bad })).is_err(),
+                "{bad}"
+            );
+        }
+
+        // Empty bodies, unknown fields and non-objects are rejected.
+        assert!(patch(&mut s, json!({})).is_err());
+        assert!(patch(&mut s, json!({ "compact_model": "haiku" })).is_err());
+        assert!(patch(&mut s, json!([1])).is_err());
+        assert_eq!(s.compact_model, None);
+    }
+
+    #[tokio::test]
+    async fn config_view_reports_stored_and_effective_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, hub) = hub(dir.path(), None);
+        let mut settings = HarnessSettings::default();
+        let v = config_view(&hub, &settings);
+        assert_eq!(v["approval_mode"], "ask");
+        assert!(v["backend"].is_string());
+        assert!(v["compact_stale_ttl_secs"]["stored"].is_null());
+        assert_eq!(v["compact_stale_ttl_secs"]["effective"], 172_800);
+        assert!(v["subagent_default_backend"].is_null());
+
+        settings.compact_stale_ttl_secs = Some(0);
+        settings.subagent_default_backend = Some("auto".into());
+        let v = config_view(&hub, &settings);
+        assert_eq!(v["compact_stale_ttl_secs"]["stored"], 0);
+        assert_eq!(v["compact_stale_ttl_secs"]["effective"], 0);
+        assert_eq!(v["subagent_default_backend"], "auto");
+        // The text of the view never includes anything but these fields.
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 5, "{keys:?}");
+    }
+
+    #[tokio::test]
+    async fn schedule_store_list_and_cancel_back_the_endpoints() {
+        use crate::fleet::tokens::AdminLevel;
+        use crate::main_agent::schedule::NewSchedule;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, hub) = hub(dir.path(), Some(0));
+        let made = hub
+            .schedules
+            .create(
+                NewSchedule {
+                    label: "nightly".into(),
+                    prompt: "check the fleet".into(),
+                    delay_secs: 3600,
+                    interval_secs: None,
+                    reply_chat_id: None,
+                    created_by: "test".into(),
+                    level: AdminLevel::Operator,
+                },
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(hub.schedules.list().len(), 1);
+        assert_eq!(hub.schedules.list()[0].id, made.id);
+        assert!(hub.schedules.cancel(&made.id).unwrap());
+        assert!(!hub.schedules.cancel(&made.id).unwrap());
+        assert!(hub.schedules.list().is_empty());
+    }
 }
 
 /// `GET /api/main/stream`: the redacted Main Agent events (operator and up).

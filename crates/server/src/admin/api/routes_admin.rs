@@ -1,3 +1,5 @@
+use harness_core::fleet::redact::redact_secrets;
+
 use super::*;
 
 pub(super) async fn dispatch(
@@ -33,7 +35,7 @@ pub(super) async fn dispatch(
             HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))
         }
         ("GET", "/api/pairings") => {
-            HttpResponse::json(200, &json!({ "pairings": app.core.list_pairings() }))
+            HttpResponse::json(200, &json!({ "pairings": app.core.list_pairings_public() }))
         }
         ("POST", "/api/pairings/approve") => {
             let body: PairApproveBody = match serde_json::from_slice(&req.body) {
@@ -85,14 +87,19 @@ pub(super) async fn dispatch(
             {
                 return Some(HttpResponse::error_json(400, &msg));
             }
-            let code = body
+            // The code is read off the worker's own screen: a by-id approval without it would
+            // turn that out-of-band check into a single click.
+            let Some(code) = body
                 .pair_code
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(HttpResponse::error_json(400, "pair_code is required"));
+            };
             match app.core.approve_pairing(
                 Some(id),
-                code,
+                Some(code),
                 body.fingerprint.as_deref(),
                 body.approved_tags,
                 &identity.principal.token_name,
@@ -118,7 +125,7 @@ pub(super) async fn dispatch(
             }
         }
         ("GET", "/api/enroll") => {
-            let pairings = app.core.list_pairings();
+            let pairings = app.core.list_pairings_public();
             let pending_workers: Vec<_> = app
                 .core
                 .list_workers()
@@ -189,7 +196,7 @@ pub(super) async fn dispatch(
                         }),
                     )
                 }
-                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+                Err(err) => HttpResponse::error_json(400, &redact_secrets(&format!("{err:#}"))),
             }
         }
         ("POST", "/api/tokens") => {
@@ -278,7 +285,7 @@ pub(super) async fn dispatch(
                         "secret": created.secret,
                     }),
                 ),
-                Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
+                Err(err) => HttpResponse::error_json(400, &redact_secrets(&format!("{err:#}"))),
             }
         }
         ("POST", p) if p.starts_with("/api/tokens/") && p.ends_with("/freeze") => {
@@ -356,7 +363,7 @@ pub(super) async fn dispatch(
             {
                 Ok(()) => HttpResponse::json(202, &json!({ "accepted": true })),
                 Err(err) => {
-                    let msg = format!("{err:#}");
+                    let msg = redact_secrets(&format!("{err:#}"));
                     let status = if msg.to_ascii_lowercase().contains("busy")
                         || msg.to_ascii_lowercase().contains("already running")
                     {
@@ -364,17 +371,17 @@ pub(super) async fn dispatch(
                     } else {
                         500
                     };
-                    HttpResponse::error_json(status, &msg)
+                    HttpResponse::error_json(status, &redact_secrets(&msg))
                 }
             }
         }
         ("POST", "/api/agent/cancel") => match app.agent.cancel().await {
             Ok(cancelled) => HttpResponse::json(200, &json!({ "cancelled": cancelled })),
-            Err(err) => HttpResponse::error_json(500, &format!("{err:#}")),
+            Err(err) => HttpResponse::error_json(500, &redact_secrets(&format!("{err:#}"))),
         },
         ("POST", "/api/agent/reset") => match app.agent.reset().await {
             Ok(()) => HttpResponse::json(200, &json!({ "ok": true })),
-            Err(err) => HttpResponse::error_json(500, &format!("{err:#}")),
+            Err(err) => HttpResponse::error_json(500, &redact_secrets(&format!("{err:#}"))),
         },
         ("POST", "/api/agent/approve") => {
             let body: ApproveBody = match serde_json::from_slice(&req.body) {

@@ -448,16 +448,16 @@ pub async fn compact_active_session(
         .await
         .context("failed to open fresh session after compaction")?;
 
-    let _ = new_session
+    new_session
         .set_pending_replay_context(format_compacted_replay_context(&summary))
         .await;
-    let _ = new_session
+    new_session
         .record_system_note(&format!(
             "[Compacted Summary via {summarizer_label}]\n{summary}"
         ))
         .await;
     for sub in &subagents {
-        let _ = new_session.history_store().append_subagent_with_role(
+        if let Err(err) = new_session.history_store().append_subagent_with_role(
             new_session.session_id(),
             &sub.session_id,
             &sub.backend,
@@ -466,7 +466,13 @@ pub async fn compact_active_session(
             &sub.task_summary,
             &sub.status,
             sub.role.as_deref(),
-        );
+        ) {
+            tracing::warn!(
+                target: "mh::session",
+                session_id = %sub.session_id,
+                "failed to record subagent in compacted history: {err:#}"
+            );
+        }
     }
 
     Ok(CompactResult {

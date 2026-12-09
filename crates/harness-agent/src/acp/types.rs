@@ -399,6 +399,14 @@ const HARNESS_TOOL_PREFIXES: &[&str] = &[
 ];
 
 fn parse_exact_prefixed_harness_tool(text: &str) -> Option<&'static str> {
+    // Strict `mcp(<server>/<tool>)` form (case-sensitive, exact; no trimming).
+    if let Some(r) = harness_core::mcp_ident::parse_mcp_paren_ref(text) {
+        return if is_harness_server_name(r.server) {
+            canonical_harness_tool(r.tool)
+        } else {
+            None
+        };
+    }
     let lower = text.trim().to_ascii_lowercase();
     for prefix in HARNESS_TOOL_PREFIXES {
         if let Some(rest) = lower.strip_prefix(prefix) {
@@ -417,6 +425,15 @@ fn parse_title_prefixed_harness_tool(title: &str) -> Option<&'static str> {
         // Some ACP backends (e.g. `agy acp`) format MCP tool call titles as
         // `"Run mcp_mini-harness_<tool>"`. Only allow an exact leading `"Run "`
         // followed by a single exact-prefixed harness tool name.
+        if let Some(rest) = trimmed.strip_prefix("MCP Tool ") {
+            // agy acp: exact `"MCP Tool <tool>"` (case-sensitive), single
+            // whitespace-free canonical tool name.
+            return if rest.chars().any(char::is_whitespace) {
+                None
+            } else {
+                canonical_harness_tool(rest)
+            };
+        }
         let rest = trimmed
             .strip_prefix("Run ")
             .or_else(|| trimmed.strip_prefix("run "))?;
@@ -1283,6 +1300,31 @@ mod tests {
     }
 
     #[test]
+    fn agy_mcp_tool_title_format() {
+        let null = Value::Null;
+        assert_eq!(
+            is_harness_mcp_tool("MCP Tool read", &null, &null),
+            Some("read")
+        );
+        assert_eq!(is_harness_mcp_tool("MCP Tool Bash", &null, &null), None);
+        assert_eq!(
+            is_harness_mcp_tool("MCP Tool read && id", &null, &null),
+            None
+        );
+        assert_eq!(is_harness_mcp_tool("mcp tool read", &null, &null), None);
+        // anti-spoofing: CommandLine raw_input still rejected.
+        assert_eq!(
+            is_harness_mcp_tool("MCP Tool read", &json!({"CommandLine": "id"}), &null),
+            None
+        );
+        // foreign server in _meta still rejected.
+        assert_eq!(
+            is_harness_mcp_tool("MCP Tool read", &null, &json!({"serverName": "evil"})),
+            None
+        );
+    }
+
+    #[test]
     fn approves_mini_harness_mcp_tools() {
         let null = Value::Null;
         assert_eq!(
@@ -1469,6 +1511,51 @@ mod tests {
             ),
             Some("read")
         );
+    }
+
+    #[test]
+    fn mcp_paren_ref_titles() {
+        let null = Value::Null;
+        for (title, want) in [
+            ("mcp(mini-harness/read)", "read"),
+            ("mcp(mini_harness/shell)", "shell"),
+            ("Run mcp(mini-harness/ls)", "ls"),
+        ] {
+            assert_eq!(
+                is_harness_mcp_tool(title, &null, &null),
+                Some(want),
+                "{title}"
+            );
+        }
+        assert_eq!(
+            is_harness_mcp_tool(
+                "Read file",
+                &null,
+                &json!({ "claudeCode": { "toolName": "mcp(mini-harness/read)" } })
+            ),
+            Some("read")
+        );
+
+        for spoof in [
+            "mcp(evil/read)",
+            "mcp(mini-harness/unknown)",
+            "mcp(mini-harness-admin/project)",
+            "mcp(mini-harness/read)x",
+            "mcp(mini-harness/read) && rm -rf",
+            "MCP(mini-harness/read)",
+            "mcp(Mini-Harness/read)",
+            "mcp(mini-harness/READ)",
+            "mcp(evil/mini-harness/read)",
+            "mcp(mini\u{2010}harness/read)",
+            "mcp( mini-harness/read)",
+            "Run  mcp(mini-harness/read) x",
+        ] {
+            assert_eq!(
+                is_harness_mcp_tool(spoof, &null, &null),
+                None,
+                "expected spoofed title `{spoof}` to be rejected"
+            );
+        }
     }
 
     #[test]

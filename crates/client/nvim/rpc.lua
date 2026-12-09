@@ -23,6 +23,54 @@ local function notify_error(msg)
   vim.notify('mini-harness: ' .. tostring(msg), vim.log.levels.ERROR)
 end
 
+-- Keys whose values must never reach a log line, notification or diagnostic dump.
+-- Matching is case-insensitive, so camelCase (`accessToken`, `pairCode`) is covered.
+local SECRET_KEYS = { pair_code = true }
+local SECRET_KEY_PARTS = { 'token', 'secret', 'password', 'authorization', 'cookie', 'paircode' }
+
+local function is_secret_key(key)
+  if type(key) ~= 'string' then
+    return false
+  end
+  local k = key:lower()
+  if SECRET_KEYS[k] then
+    return true
+  end
+  for _, part in ipairs(SECRET_KEY_PARTS) do
+    if k:find(part, 1, true) then
+      return true
+    end
+  end
+  -- Covers api_key / apikey and other *key names.
+  return k:match('key$') ~= nil
+end
+
+--- Deep copy of `value` with every secret-bearing key replaced by "[REDACTED]".
+--- Use this before any RPC params are logged, notified or dumped; the input is
+--- never mutated and the bytes sent to the bridge are unaffected. Tables nested
+--- deeper than 16 levels are withheld entirely.
+function M.redact(value, depth)
+  depth = depth or 0
+  if type(value) ~= 'table' then
+    return value
+  end
+  if depth > 16 then
+    return '[REDACTED]'
+  end
+  if next(value) == nil then
+    return value
+  end
+  local out = {}
+  for k, v in pairs(value) do
+    if is_secret_key(k) then
+      out[k] = '[REDACTED]'
+    else
+      out[k] = M.redact(v, depth + 1)
+    end
+  end
+  return out
+end
+
 local function finish(id, err, result)
   local entry = pending[id]
   if not entry then

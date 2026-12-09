@@ -90,9 +90,7 @@ mod platform {
         if data.is_empty() {
             return;
         }
-        let Ok(mut guard) = recorder.lock() else {
-            return;
-        };
+        let mut guard = harness_core::sync::lock_or_recover(recorder, "pty_relay.recorder");
         let Some(writer) = guard.as_mut() else {
             return;
         };
@@ -411,9 +409,8 @@ mod platform {
     impl Drop for PtyRelay {
         fn drop(&mut self) {
             self.terminate();
-            let Ok(mut guard) = self.recorder.lock() else {
-                return;
-            };
+            let mut guard =
+                harness_core::sync::lock_or_recover(&self.recorder, "pty_relay.recorder");
             if let Some(writer) = guard.as_mut() {
                 writer.flush();
             }

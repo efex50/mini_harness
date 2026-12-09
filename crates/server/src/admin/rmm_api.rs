@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
+use harness_core::fleet::redact::redact_secrets;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -197,19 +200,120 @@ fn selector_matches(selector: &Selector, id: &str, tags: &[String]) -> bool {
     }
 }
 
-/// Account quota/usage for the `/api/usage` view. Never fails: an unavailable store, a failed
-/// report or a non-serializable result all degrade to `null`. The report type is not assumed:
-/// it is converted with `serde_json::to_value`.
-async fn accounts_usage() -> Value {
-    match harness_agent::accounts::AccountStore::open_default() {
-        Ok(store) => {
-            let report = harness_agent::accounts::usage_report(&store, None)
-                .await
-                .unwrap_or_default();
-            serde_json::to_value(report).unwrap_or_default()
-        }
-        Err(_) => Value::Null,
+/// How long a fetched account report is served from memory.
+const ACCOUNTS_TTL: Duration = Duration::from_secs(60);
+/// Minimum spacing between forced (`?refresh=1`) refetches.
+const ACCOUNTS_MIN_REFRESH: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct AccountsSlot {
+    data: Option<(Instant, Value)>,
+    last_forced: Option<Instant>,
+}
+
+/// Single-flight TTL cache: every fetch (Claude OAuth, `agy usage`, DeepSeek) happens while the
+/// lock is held, so concurrent callers wait for one fetch instead of each starting their own.
+#[derive(Default)]
+struct AccountsCache {
+    slot: tokio::sync::Mutex<AccountsSlot>,
+}
+
+impl AccountsCache {
+    async fn get<F, Fut>(&self, refresh: bool, fetch: F) -> Value
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Value>,
+    {
+        self.get_at(Instant::now(), refresh, fetch).await
     }
+
+    async fn get_at<F, Fut>(&self, now: Instant, refresh: bool, fetch: F) -> Value
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Value>,
+    {
+        let mut slot = self.slot.lock().await;
+        let force = refresh
+            && slot
+                .last_forced
+                .is_none_or(|t| now.saturating_duration_since(t) >= ACCOUNTS_MIN_REFRESH);
+        if !force
+            && let Some((at, value)) = &slot.data
+            && now.saturating_duration_since(*at) < ACCOUNTS_TTL
+        {
+            return value.clone();
+        }
+        let value = fetch().await;
+        if force {
+            slot.last_forced = Some(now);
+        }
+        // A failed fetch (`null`) is not cached so the next call can recover.
+        if !value.is_null() {
+            slot.data = Some((now, value.clone()));
+        }
+        value
+    }
+}
+
+static ACCOUNTS_CACHE: LazyLock<AccountsCache> = LazyLock::new(AccountsCache::default);
+
+/// Drops every `native` key (raw `agy usage` output may carry the account e-mail) and runs all
+/// remaining strings through `redact_secrets`.
+fn sanitize_accounts(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            let clean = redact_secrets(s);
+            if clean != *s {
+                *s = clean;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(sanitize_accounts),
+        Value::Object(map) => {
+            map.remove("native");
+            map.values_mut().for_each(sanitize_accounts);
+        }
+        _ => {}
+    }
+}
+
+/// Account quota/usage, sanitized, via the shared cache. Never fails: an unavailable store, a
+/// failed report or a non-serializable result all degrade to `null`. The report type is not
+/// assumed: it is converted with `serde_json::to_value`.
+async fn accounts_usage(refresh: bool) -> Value {
+    ACCOUNTS_CACHE
+        .get(refresh, || async {
+            let mut value = match harness_agent::accounts::AccountStore::open_default() {
+                Ok(store) => {
+                    let report = harness_agent::accounts::usage_report(&store, None)
+                        .await
+                        .unwrap_or_default();
+                    serde_json::to_value(report).unwrap_or_default()
+                }
+                Err(_) => Value::Null,
+            };
+            sanitize_accounts(&mut value);
+            value
+        })
+        .await
+}
+
+/// `GET /api/accounts[?refresh=1]`: read-only, unscoped Admin only (defence in depth on top of
+/// the RBAC table and [`ScopeRule::Deny`]).
+async fn accounts(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+) -> HttpResponse {
+    if identity.principal.level != AdminLevel::Admin
+        || allowed_workers(app, identity, AdminLevel::Viewer).is_some()
+    {
+        return HttpResponse::error_json(403, "account usage is available to unscoped admins only");
+    }
+    let refresh = matches!(
+        query_param(req.query.as_deref(), "refresh").as_deref(),
+        Some("1" | "true")
+    );
+    HttpResponse::json(200, &json!({ "accounts": accounts_usage(refresh).await }))
 }
 
 async fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> HttpResponse {
@@ -260,7 +364,7 @@ async fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity)
         },
     });
     if unscoped_admin {
-        body["accounts"] = accounts_usage().await;
+        body["accounts"] = accounts_usage(false).await;
     }
     HttpResponse::json(200, &body)
 }
@@ -299,6 +403,7 @@ pub(super) async fn dispatch(
             Err((status, msg)) => HttpResponse::error_json(status, &msg),
         },
         ("GET", ["usage"]) => usage(app, req, identity).await,
+        ("GET", ["accounts"]) => accounts(app, req, identity).await,
         ("GET", ["jobs"]) => HttpResponse::json(200, &json!({ "jobs": rmm.jobs.list() })),
         ("POST", ["jobs"]) => match parse::<DeploymentJob>(req) {
             Ok(job) => {
@@ -499,4 +604,97 @@ pub(super) async fn oidc_callback(
 
 pub(super) fn has_sso(app: &AdminAppState) -> bool {
     app.core.fleet.rmm.oidc.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn sanitize_accounts_drops_native_and_redacts_strings() {
+        let mut v = json!([{
+            "name": "work",
+            "native": { "raw": "me@example.com 40% left" },
+            "provider_label": "token mht_0123456789abcdef done",
+            "quotas": [{ "label": "5h", "detail": "gh ghp_0123456789abcdef", "native": "x" }],
+        }]);
+        sanitize_accounts(&mut v);
+        let text = v.to_string();
+        assert!(!text.contains("native"), "{text}");
+        assert!(!text.contains("me@example.com"), "{text}");
+        assert!(!text.contains("mht_0123456789abcdef"), "{text}");
+        assert!(!text.contains("ghp_0123456789abcdef"), "{text}");
+        assert_eq!(v[0]["name"], "work");
+        assert_eq!(v[0]["quotas"][0]["label"], "5h");
+    }
+
+    #[tokio::test]
+    async fn accounts_cache_serves_ttl_and_throttles_refresh() {
+        let cache = AccountsCache::default();
+        let calls = AtomicUsize::new(0);
+        let fetch = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move { json!({ "n": n }) }
+        };
+        let t0 = Instant::now();
+
+        assert_eq!(cache.get_at(t0, false, fetch).await["n"], 1);
+        // Within the TTL: served from the cache.
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(cache.get_at(t1, false, fetch).await["n"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The first forced refresh refetches...
+        assert_eq!(cache.get_at(t1, true, fetch).await["n"], 2);
+        // ...but another one within 15 s is answered from the cache.
+        let t2 = t1 + Duration::from_secs(10);
+        assert_eq!(cache.get_at(t2, true, fetch).await["n"], 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // After 15 s a forced refresh is allowed again.
+        let t3 = t1 + Duration::from_secs(16);
+        assert_eq!(cache.get_at(t3, true, fetch).await["n"], 3);
+
+        // TTL expiry refetches without `refresh`.
+        let t4 = t3 + ACCOUNTS_TTL + Duration::from_secs(1);
+        assert_eq!(cache.get_at(t4, false, fetch).await["n"], 4);
+    }
+
+    #[tokio::test]
+    async fn accounts_cache_is_single_flight_and_skips_null() {
+        let cache = Arc::new(AccountsCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (cache, calls) = (cache.clone(), calls.clone());
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .get(false, || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            json!([])
+                        }
+                    })
+                    .await
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), json!([]));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A failed fetch is not cached.
+        let failing = AccountsCache::default();
+        assert_eq!(
+            failing.get(false, || async { Value::Null }).await,
+            Value::Null
+        );
+        assert_eq!(
+            failing.get(false, || async { json!([1]) }).await,
+            json!([1])
+        );
+    }
 }

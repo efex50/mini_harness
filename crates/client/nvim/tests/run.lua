@@ -1210,13 +1210,13 @@ test('init: MhDashboard / <Space>d open the dashboard, switch tabs and close cle
     eq(dashboard.active_tab(), 1)
 
     press('2')
-    eq(dashboard.active_tab(), 2, 'key 2 did not switch to Settings')
+    eq(dashboard.active_tab(), 2, 'key 2 did not switch to Fleet & Pairing')
     press('3')
-    eq(dashboard.active_tab(), 3, 'key 3 did not switch to Workers')
+    eq(dashboard.active_tab(), 3, 'key 3 did not switch to Main & Schedules')
     dashboard.switch_tab('settings')
-    eq(dashboard.active_tab(), 2, 'switch_tab("settings") failed')
+    eq(dashboard.active_tab(), 7, 'switch_tab("settings") failed')
     dashboard.switch_tab('workers')
-    eq(dashboard.active_tab(), 3, 'switch_tab("workers") failed')
+    eq(dashboard.active_tab(), 2, 'switch_tab("workers") failed')
 
     press('q')
     ok(not dashboard.is_open(), 'q did not close the dashboard')
@@ -2277,9 +2277,10 @@ test('init: Volt Dashboard settings checkboxes persist via /settings and reflect
         compact_native = false,
       },
     })
-    mh.open_dashboard(2)
+    mh.open_dashboard(7)
     ok(mh.dashboard.is_open(), 'dashboard did not open on Settings tab')
-    -- Tab 2 clickables start at the 3 checkboxes: Show Thoughts, RTK, Native Compact.
+    eq(mh.dashboard.active_tab(), 7, 'dashboard did not open on Settings tab (7)')
+    -- Tab 7 clickables start at the 3 checkboxes: Show Thoughts, RTK, Native Compact.
     press('<CR>')
     press('j')
     press('<CR>')
@@ -2418,6 +2419,233 @@ test('init: Admin panels, worker controls with confirmation, and ephemeral token
   mh.confirm = old_confirm
   mh.sidebar.close(tab)
   ok(ok_test, err)
+end)
+
+test('dashboard: all 7 tabs switch and render without errors', function()
+  local mh = _G.mini_harness
+  local dashboard = mh.dashboard
+  if dashboard.is_open() then
+    dashboard.close()
+  end
+  -- Tabs 2-6 request admin data on entry; keep those RPCs off the real bridge.
+  local old_request = mh.rpc.request
+  local old_notify = vim.notify
+  local notices = {}
+  mh.rpc.request = function() end
+  vim.notify = function(msg, level)
+    if level == vim.log.levels.WARN or level == vim.log.levels.ERROR then
+      notices[#notices + 1] = tostring(msg)
+    end
+  end
+
+  local ok_test, err = pcall(function()
+    mh.open_dashboard(1)
+    ok(dashboard.is_open(), 'dashboard did not open on Overview')
+    for i = 1, 7 do
+      dashboard.switch_tab(i)
+      eq(dashboard.active_tab(), i, ('tab %d did not become active'):format(i))
+      local text = buffer_text(vim.api.nvim_get_current_buf())
+      ok(#text > 0, ('tab %d rendered an empty buffer'):format(i))
+    end
+    eq(notices, {}, 'dashboard reported errors while rendering tabs')
+  end)
+
+  vim.notify = old_notify
+  mh.rpc.request = old_request
+  if dashboard.is_open() then
+    dashboard.close()
+  end
+  ok(ok_test, err)
+end)
+
+test('dashboard: Accounts tab shows 5h/7d quota bars, DeepSeek detail and #priority', function()
+  local mh = _G.mini_harness
+  local dashboard = mh.dashboard
+  if dashboard.is_open() then
+    dashboard.close()
+  end
+  local old_request = mh.rpc.request
+  local calls = {}
+  mh.rpc.request = function(method, params)
+    calls[#calls + 1] = { method = method, params = params }
+  end
+
+  local ok_test, err = pcall(function()
+    mh.open_dashboard(5)
+    ok(dashboard.is_open(), 'dashboard did not open on Accounts & Quotas')
+    eq(dashboard.active_tab(), 5)
+    -- Entering the tab must route the admin RPC through on_admin -> rpc.request.
+    local requested = false
+    for _, c in ipairs(calls) do
+      if c.method == 'admin/accounts_usage' then
+        requested = true
+      end
+    end
+    ok(requested, 'Accounts tab did not request admin/accounts_usage')
+
+    dashboard.set_panel('accounts', {
+      accounts = {
+        {
+          name = 'claude-main',
+          backend = 'claude',
+          priority = 1,
+          enabled = true,
+          quotas = {
+            { label = '5h', remaining_pct = 42, resets_in = '2h' },
+            { label = '7d', remaining_pct = 12, resets_in = '3d' },
+          },
+        },
+        {
+          name = 'deepseek-1',
+          backend = 'opencode',
+          priority = 2,
+          enabled = true,
+          quotas = {
+            { label = 'bal', remaining_pct = 80, detail = 'DeepSeek balance 12.30 CNY' },
+          },
+        },
+      },
+      quota_summary = 'five-hour 42% · seven-day 12%',
+      quota_level = 'crit',
+    })
+
+    local buf = vim.api.nvim_get_current_buf()
+    local parts = { buffer_text(buf) }
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+      local d = mark[4]
+      if d and type(d.virt_text) == 'table' then
+        for _, chunk in ipairs(d.virt_text) do
+          if type(chunk[1]) == 'string' then
+            parts[#parts + 1] = chunk[1]
+          end
+        end
+      end
+    end
+    local text = table.concat(parts, '\n')
+    ok(find(text, 'Accounts & Quotas (2)'), 'accounts header with count is missing')
+    ok(find(text, '5h'), '5h quota label is missing')
+    ok(find(text, '7d'), '7d quota label is missing')
+    ok(find(text, ' 42%'), '5h remaining percentage is missing')
+    ok(find(text, ' 12%'), '7d remaining percentage is missing')
+    ok(find(text, '━'), 'quota progress bar fill is missing')
+    ok(find(text, 'DeepSeek balance 12.30 CNY'), 'DeepSeek detail line is missing')
+    ok(find(text, '#1'), 'priority #1 is missing')
+    ok(find(text, '#2'), 'priority #2 is missing')
+    ok(find(text, 'five-hour 42%'), 'quota summary line is missing')
+  end)
+
+  mh.rpc.request = old_request
+  if dashboard.is_open() then
+    dashboard.close()
+  end
+  ok(ok_test, err)
+end)
+
+test('statusline: quota_summary and quota_level pick the matching MhQuota highlight', function()
+  local mh, tab = layout()
+  local tid = mh.tab_id(tab)
+  local cases = {
+    { level = 'ok', group = 'MhQuotaOk' },
+    { level = 'warn', group = 'MhQuotaWarn' },
+    { level = 'crit', group = 'MhQuotaCrit' },
+  }
+
+  local ok_test, err = pcall(function()
+    for _, case in ipairs(cases) do
+      mh.handlers['view/snapshot']({
+        tab = tid,
+        quota_summary = 'q 5h:42 7d:12',
+        quota_level = case.level,
+      })
+      local line = _G.MhStatusline()
+      ok(find(line, '%#' .. case.group .. '#q 5h:42 7d:12%*'),
+        case.level .. ' quota segment is missing from the statusline: ' .. line)
+      for _, other in ipairs(cases) do
+        if other.group ~= case.group then
+          ok(not find(line, '%#' .. other.group .. '#'),
+            case.level .. ' statusline must not use ' .. other.group)
+        end
+      end
+    end
+  end)
+
+  -- Clear the quota segment so later statusline assertions are unaffected.
+  mh.handlers['view/snapshot']({ tab = tid, quota_summary = '' })
+  ok(ok_test, err)
+end)
+
+test('redaction: rpc.redact and debug log mask pair_code and secret values', function()
+  local params = {
+    pair_code = 'PAIR-ABC-123',
+    worker = 'w-1',
+    nested = { api_key = 'sk-live-SECRET', token = 'tok_SECRET', name = 'keep-me' },
+  }
+  local masked = rpc.redact(params)
+  eq(masked.pair_code, '[REDACTED]', 'rpc.redact did not mask pair_code')
+  eq(masked.worker, 'w-1')
+  eq(masked.nested.api_key, '[REDACTED]', 'rpc.redact did not mask api_key')
+  eq(masked.nested.token, '[REDACTED]', 'rpc.redact did not mask token')
+  eq(masked.nested.name, 'keep-me')
+  eq(params.pair_code, 'PAIR-ABC-123', 'rpc.redact must not mutate its input')
+
+  -- camelCase keys are matched case-insensitively.
+  local camel = rpc.redact({ accessToken = 'CAMEL-TOK-1', pairCode = 'CAMEL-PAIR-2', authorization = 'Bearer x', sessionCookie = 'c', apiKey = 'k', label = 'keep' })
+  eq(camel.accessToken, '[REDACTED]', 'rpc.redact did not mask accessToken')
+  eq(camel.pairCode, '[REDACTED]', 'rpc.redact did not mask pairCode')
+  eq(camel.authorization, '[REDACTED]', 'rpc.redact did not mask authorization')
+  eq(camel.sessionCookie, '[REDACTED]', 'rpc.redact did not mask cookie')
+  eq(camel.apiKey, '[REDACTED]', 'rpc.redact did not mask apiKey')
+  eq(camel.label, 'keep', 'rpc.redact masked a non-secret key')
+
+  -- Past depth 16 the subtree is withheld instead of copied through.
+  local deep = { leaf = 'DEEP-LEAF-VALUE' }
+  for _ = 1, 20 do
+    deep = { child = deep }
+  end
+  local deep_json = vim.json.encode(rpc.redact(deep))
+  ok(find(deep_json, '[REDACTED]'), 'deep table was not withheld: ' .. deep_json)
+  ok(not find(deep_json, 'DEEP-LEAF-VALUE'), 'deep table leaked past depth 16')
+
+  local tab = vim.api.nvim_get_current_tabpage()
+  local st = debug_log.state(tab)
+  debug_log.clear(st)
+  debug_log.on_snapshot({
+    seq = 1,
+    records = {
+      {
+        seq = 1,
+        level = 'info',
+        target = 'mh::pair',
+        ts_ms = 0,
+        message = 'pairing pair_code=PAIR-ABC-123',
+        fields = { pair_code = 'PAIR-ABC-123', worker = 'w-1' },
+      },
+      {
+        seq = 2,
+        level = 'info',
+        target = 'mh::auth',
+        ts_ms = 0,
+        message = 'camel pairCode=CAMEL-PAIR-9 {"accessToken":"JSONSECRET9"} mht_secret123 Bearer xyz',
+        fields = { accessToken = 'FIELDSECRET7', worker = 'w-2' },
+      },
+    },
+  }, tab)
+  local text = buffer_text(st.buf)
+  ok(find(text, '[REDACTED]'), 'debug log did not mask pair_code')
+  ok(not find(text, 'PAIR-ABC-123'), 'pair_code leaked into the debug log')
+  ok(find(text, 'worker=w-1'), 'non-secret field was dropped from the debug log')
+
+  -- camelCase, JSON, mht_ and Bearer forms in free text and fields.
+  ok(not find(text, 'CAMEL-PAIR-9'), 'camelCase pairCode leaked into the debug log')
+  ok(find(text, 'pairCode=[REDACTED]'), 'pairCode= was not masked: ' .. text)
+  ok(not find(text, 'JSONSECRET9'), 'JSON accessToken leaked into the debug log')
+  ok(find(text, '"accessToken":"[REDACTED]"'), 'JSON accessToken was not masked: ' .. text)
+  ok(not find(text, 'mht_secret123'), 'mht_ token leaked into the debug log')
+  ok(find(text, 'mht_[REDACTED]'), 'mht_ token was not masked: ' .. text)
+  ok(not find(text, 'Bearer xyz'), 'Bearer credential leaked into the debug log')
+  ok(find(text, 'Bearer [REDACTED]'), 'Bearer credential was not masked: ' .. text)
+  ok(not find(text, 'FIELDSECRET7'), 'camelCase field value leaked into the debug log')
+  ok(find(text, 'worker=w-2'), 'non-secret field was dropped from the second record')
 end)
 
 print(('\n%d tests, %d failed'):format(total, failed))

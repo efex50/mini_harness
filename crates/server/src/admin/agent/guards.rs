@@ -1,3 +1,5 @@
+use harness_core::fleet::redact::redact_secrets;
+
 use super::*;
 
 impl AdminAgent {
@@ -281,13 +283,24 @@ impl AdminAgent {
             }),
         );
         if !delivered {
-            let _ = self.admin.revoke_token(&id);
-            let err = anyhow!(
-                "No operator web UI is currently connected to receive the one-time token secret; the token was automatically revoked for safety."
-            );
+            let revoked = self.admin.revoke_token(&id);
+            let err = match &revoked {
+                Ok(_) => anyhow!(
+                    "No operator web UI is currently connected to receive the one-time token secret; the token was automatically revoked for safety."
+                ),
+                Err(e) => {
+                    let reason = redact_secrets(&format!("{e:#}"));
+                    eprintln!(
+                        "[admin-agent] failed to auto-revoke undelivered token {id}: {reason}"
+                    );
+                    anyhow!(
+                        "The one-time token secret could not be delivered and revoking token {id} FAILED; an admin must revoke it in the Tokens view."
+                    )
+                }
+            };
             let mut detail = base;
             detail["delivered"] = json!(false);
-            detail["auto_revoked"] = json!(true);
+            detail["auto_revoked"] = json!(revoked.is_ok());
             self.audit_mutation::<()>("token.create", Some(id), detail, &Err(anyhow!("{err}")));
             return Err(err);
         }

@@ -89,7 +89,7 @@ pub fn scope_rule<'a>(method: &str, path: &'a str) -> ScopeRule<'a> {
         ("GET", ["exec", id] | ["exec", id, "stream"]) | ("POST", ["exec", id, "cancel"]) => {
             ScopeRule::Bulk(id)
         }
-        (_, ["pairings", ..]) | ("GET" | "POST", ["enroll"]) => ScopeRule::Deny,
+        (_, ["pairings", ..] | ["accounts", ..]) | ("GET" | "POST", ["enroll"]) => ScopeRule::Deny,
         _ => ScopeRule::Deny,
     }
 }
@@ -217,6 +217,11 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         // Provision decisions/claims and project mutations are admin.
         ("POST", ["provision", _, "approve" | "deny" | "claim"]) => AdminLevel::Admin,
         ("POST", ["projects"]) | ("PUT" | "DELETE", ["projects", _]) => AdminLevel::Admin,
+        // Account quotas, Main Agent mode/config and schedules are fleet-wide: admin only.
+        ("GET", ["accounts"] | ["main", "config" | "schedules"])
+        | ("PUT", ["main", "mode"])
+        | ("PATCH", ["main", "config"])
+        | ("DELETE", ["main", "schedules", _]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
     }
 }
@@ -455,6 +460,16 @@ mod tests {
             ("POST", "/api/pairings/approve", Admin),
             ("POST", "/api/pairings/pr_deadbeef/approve", Admin),
             ("POST", "/api/pairings/pr_deadbeef/deny", Admin),
+            // Account quotas, Main Agent mode/config and schedules are Admin-only.
+            ("GET", "/api/accounts", Admin),
+            ("POST", "/api/accounts", Admin),
+            ("GET", "/api/main/config", Admin),
+            ("PATCH", "/api/main/config", Admin),
+            ("PUT", "/api/main/mode", Admin),
+            ("GET", "/api/main/schedules", Admin),
+            ("DELETE", "/api/main/schedules/sch-1", Admin),
+            ("POST", "/api/main/schedules", Admin),
+            ("GET", "/api/main/prompt", Operator),
             // Unknown mutating routes fail closed to admin.
             ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),
@@ -464,6 +479,20 @@ mod tests {
             assert_eq!(required_level(m, p), want, "{m} {p}");
         }
         assert!(Viewer < Operator && Operator < Admin);
+    }
+
+    #[test]
+    fn accounts_and_main_config_routes_are_admin_and_deny_scoped_sessions() {
+        for (m, p) in [
+            ("GET", "/api/accounts"),
+            ("GET", "/api/main/config"),
+            ("PATCH", "/api/main/config"),
+            ("PUT", "/api/main/mode"),
+            ("GET", "/api/main/schedules"),
+            ("DELETE", "/api/main/schedules/sch-1"),
+        ] {
+            assert_eq!(scope_rule(m, p), ScopeRule::Deny, "{m} {p}");
+        }
     }
 
     #[test]

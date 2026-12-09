@@ -117,6 +117,8 @@ fn make_message(chat_id: i64, chat_kind: &str, from: Option<User>, text: &str) -
         audio: None,
         document: None,
         video_note: None,
+        animation: None,
+        video: None,
     }
 }
 

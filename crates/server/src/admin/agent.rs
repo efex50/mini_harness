@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fleet::audit::{AuditActor, AuditOutcome, truncate_detail};
 use anyhow::{Context, Result, anyhow, bail};
+use harness_core::sync::lock_or_recover;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -43,6 +44,7 @@ mod bridge;
 mod guards;
 mod helpers;
 mod models;
+mod recovery;
 mod session;
 mod tools;
 mod types;
@@ -60,6 +62,7 @@ use helpers::{
     startup_timeout, summarize_admin_call, truncate_utf8_bytes,
 };
 use models::merge_available_for_backend;
+use recovery::{RecoveryBreaker, TurnInput};
 use types::{ActiveAdminSession, ApprovalDecision, PendingApprovalEntry, StatusState};
 
 const EVENT_RING_CAPACITY: usize = 1000;

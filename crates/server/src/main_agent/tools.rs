@@ -27,6 +27,7 @@ pub const MAIN_TOOL_NAMES: &[&str] = &[
     "fleet",
     "ask_human",
     "provision",
+    "update_request",
     "project",
     "handoff",
     "main_memory",
@@ -96,6 +97,24 @@ pub fn main_tool_schemas() -> Vec<Value> {
             "worker_id": string,
             "ttl_secs": integer,
             "note": string
+        }),
+    ));
+    out.push(schema(
+        "update_request",
+        "Ask for a mini_harness self-update. `mode=source` rebuilds the operator-configured source \
+         checkout (optionally after a fast-forward `pull`); `mode=binary` installs a prebuilt binary \
+         from an operator-allowlisted https URL or local directory, verified by `sha256`. A human \
+         Admin must approve every request; the server then restarts and you receive an \
+         `update_completed` data block. You cannot choose the repository path.",
+        &["request"],
+        json!({
+            "mode": { "type": "string", "enum": ["source", "binary"] },
+            "pull": { "type": "boolean" },
+            "build_web": { "type": "boolean" },
+            "source": string,
+            "sha256": string,
+            "worker_lite_source": string,
+            "worker_lite_sha256": string
         }),
     ));
     out.push(schema(
@@ -176,6 +195,8 @@ fn action(args: &Value) -> &str {
 /// Level a human needs to approve this call, or `None` when no approval is required.
 pub fn required_approval(name: &str, args: &Value) -> Option<AdminLevel> {
     match (name, action(args)) {
+        // Replacing the running binary is always an Admin decision, whatever the arguments.
+        ("update_request", _) => Some(AdminLevel::Admin),
         ("project", "create" | "archive") => Some(AdminLevel::Admin),
         ("project", "pause") | ("handoff", "start" | "reply") => Some(AdminLevel::Operator),
         // Fails closed: anything that is not a known read needs an admin.
@@ -200,6 +221,44 @@ struct ProvisionArgs {
     ttl_secs: Option<u64>,
     #[serde(default)]
     note: String,
+}
+
+/// Arguments of `update_request`. There is deliberately no repository path: that comes from the
+/// operator's `[update]` config, and `deny_unknown_fields` rejects any attempt to pass one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateArgs {
+    action: String,
+    mode: Option<String>,
+    #[serde(default)]
+    pull: bool,
+    build_web: Option<bool>,
+    source: Option<String>,
+    sha256: Option<String>,
+    worker_lite_source: Option<String>,
+    worker_lite_sha256: Option<String>,
+}
+
+impl UpdateArgs {
+    fn into_mode(self) -> anyhow::Result<crate::update::UpdateMode> {
+        use crate::update::UpdateMode;
+        if self.action != "request" {
+            bail!("unknown update_request action `{}`", self.action);
+        }
+        match self.mode.as_deref() {
+            Some("source") => Ok(UpdateMode::Source {
+                pull: self.pull,
+                build_web: self.build_web.unwrap_or(true),
+            }),
+            Some("binary") => Ok(UpdateMode::Binary {
+                source: need(&self.source, "source")?.to_string(),
+                sha256: need(&self.sha256, "sha256")?.to_string(),
+                worker_lite_source: self.worker_lite_source.filter(|s| !s.is_empty()),
+                worker_lite_sha256: self.worker_lite_sha256.filter(|s| !s.is_empty()),
+            }),
+            _ => bail!("`mode` must be `source` or `binary`"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -239,6 +298,7 @@ impl MainAgentHub {
         );
         match name {
             "provision" => self.provision_tool(args, principal, actor),
+            "update_request" => self.update_request_tool(args, principal, actor),
             "project" => self.project_tool(args, principal, actor),
             "handoff" => self.handoff_tool(args, principal, actor),
             "main_memory" => self.memory_tool(args),
@@ -347,10 +407,62 @@ impl MainAgentHub {
         .to_string())
     }
 
+    /// Runs only after a human approved the call (`required_approval` is always `Admin` and
+    /// `MainApprovalMode` never skips it). The source repository comes from `UpdateConfig`.
+    fn update_request_tool(
+        &self,
+        args: &Value,
+        principal: Option<AdminPrincipal>,
+        actor: AuditActor,
+    ) -> anyhow::Result<String> {
+        let mode = serde_json::from_value::<UpdateArgs>(args.clone())?.into_mode()?;
+        let (cfg, data_dir) = self
+            .update_settings()
+            .ok_or_else(|| anyhow!("self-update is not enabled on this server"))?;
+        let initiator = crate::update::UpdateInitiator::MainAgent {
+            reply_chat_id: self.telegram_reply_chat(),
+        };
+        let prompted_by = principal
+            .as_ref()
+            .map(|p| p.token_id.as_str())
+            .unwrap_or("unknown");
+        let approved_by = format!("human approval (prompted by {prompted_by})");
+        let mut summary = mode.summary();
+        // `submit_update` pins and re-reads HEAD itself; this is only for the audit trail.
+        let head = matches!(mode, crate::update::UpdateMode::Source { .. })
+            .then(|| crate::update::source_head_state(&cfg).ok())
+            .flatten()
+            .map(|(h, _)| crate::update::short_sha(&h).to_string());
+        if let Some(h) = &head {
+            summary.push_str(&format!(", head={h}"));
+        }
+        let id = crate::update::submit_update(&cfg, &data_dir, mode, initiator, &approved_by)?;
+        self.core.audit.ok(
+            "update.request",
+            actor,
+            Some(id.clone()),
+            json!({ "source": "main_agent", "mode": summary }),
+        );
+        Ok(json!({
+            "id": id,
+            "status": "started",
+            "expected_head": head,
+            "note": "The update runs detached and restarts the server; you will receive an `update_completed` data block afterwards.",
+        })
+        .to_string())
+    }
+
     /// Validates tool arguments *before* opening a human approval prompt so malformed calls
     /// (missing fields, invalid project IDs, or absolute `subdir` paths) fail fast without
     /// spamming approval buttons.
     pub(crate) fn prevalidate_tool_call(&self, name: &str, args: &Value) -> anyhow::Result<()> {
+        if name == "update_request" {
+            let mode = serde_json::from_value::<UpdateArgs>(args.clone())?.into_mode()?;
+            let (cfg, _) = self
+                .update_settings()
+                .ok_or_else(|| anyhow!("self-update is not enabled on this server"))?;
+            return crate::update::apply::validate_mode(&mode, &cfg);
+        }
         if name != "project" {
             return Ok(());
         }
@@ -757,6 +869,82 @@ mod tests {
             tokens["inputSchema"]["properties"]["action"]["enum"],
             json!(["list"])
         );
+    }
+
+    #[tokio::test]
+    async fn update_request_never_takes_a_repo_path_and_needs_configuration() {
+        use crate::admin::agent::AdminAgentConfig;
+        use crate::config::BackendPreset;
+        use crate::fleet::proto::FleetServerConfig;
+        use crate::fleet::server::FleetState;
+        use crate::main_agent::MainAgentOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let cfg = AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        };
+        let options = MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        };
+        let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+        let ok_args = json!({ "action": "request", "mode": "source", "pull": true });
+
+        // Not configured (memory-only server): refused before and after approval.
+        assert!(
+            hub.prevalidate_tool_call("update_request", &ok_args)
+                .is_err()
+        );
+        assert!(
+            hub.call_tool("update_request", &ok_args, None)
+                .await
+                .is_err()
+        );
+
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]").unwrap();
+        hub.configure_update(
+            crate::update::UpdateConfig {
+                source_repo: repo.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+        );
+        hub.prevalidate_tool_call("update_request", &ok_args)
+            .unwrap();
+
+        // The model cannot smuggle in a repository path or any other field.
+        for extra in ["source_repo", "repo", "cwd", "install_dir", "services"] {
+            let mut args = ok_args.clone();
+            args[extra] = json!("/tmp/evil");
+            assert!(
+                hub.prevalidate_tool_call("update_request", &args).is_err(),
+                "{extra}"
+            );
+            assert!(hub.call_tool("update_request", &args, None).await.is_err());
+        }
+        // Unknown modes, plain HTTP and unlisted binary sources never reach approval.
+        for args in [
+            json!({ "action": "request", "mode": "shell" }),
+            json!({ "action": "request" }),
+            json!({ "action": "status", "mode": "source" }),
+            json!({ "action": "request", "mode": "binary", "source": "http://h/x", "sha256": "a".repeat(64) }),
+            json!({ "action": "request", "mode": "binary", "source": "https://h/x", "sha256": "a".repeat(64) }),
+            json!({ "action": "request", "mode": "binary", "source": "https://h/x", "sha256": "zz" }),
+        ] {
+            assert!(
+                hub.prevalidate_tool_call("update_request", &args).is_err(),
+                "{args}"
+            );
+        }
+        // Nothing was queued by any refused call.
+        assert!(!dir.path().join("update").join("jobs").exists());
     }
 
     #[tokio::test]

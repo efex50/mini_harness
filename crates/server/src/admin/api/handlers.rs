@@ -434,12 +434,14 @@ pub(super) fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&
             ["totp", _] => Some("TOTP admin reset"),
             ["projects", _] => Some("project change"),
             ["main", "skills", _] | ["projects", _, "skills", _] => Some("skill change"),
+            ["main", "schedules", _] => Some("main schedule cancel"),
             _ => None,
         };
     }
 
     if req.method == "PUT" {
         return match segs.as_slice() {
+            ["main", "mode"] => Some("main approval mode change"),
             ["telegram"] => Some("telegram configuration change"),
             ["telegram", "commands"] => Some("telegram command menu change"),
             ["projects", _] => Some("project change"),
@@ -449,8 +451,11 @@ pub(super) fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&
     }
 
     if req.method == "PATCH" {
-        return matches!(segs.as_slice(), ["workers", _, "config"])
-            .then_some("worker configuration");
+        return match segs.as_slice() {
+            ["workers", _, "config"] => Some("worker configuration"),
+            ["main", "config"] => Some("main agent configuration change"),
+            _ => None,
+        };
     }
 
     if req.method != "POST" {

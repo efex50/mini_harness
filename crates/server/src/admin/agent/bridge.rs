@@ -119,6 +119,14 @@ impl AdminAgent {
                 let resp = if is_admin_mcp_tool(title, raw_input, meta).is_some() {
                     allow_permission_response(&options)
                 } else {
+                    let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("-");
+                    let meta_keys: Vec<&str> = meta
+                        .and_then(Value::as_object)
+                        .map(|o| o.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    eprintln!(
+                        "[admin-agent] blocked non-admin tool: title={title} kind={kind} meta_keys={meta_keys:?}"
+                    );
                     self.emit(json!({
                         "kind": "blocked",
                         "title": title,

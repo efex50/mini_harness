@@ -23,6 +23,24 @@ pub trait Workflow: Send + Sync {
     fn on_event(&self, state: &mut Value, ev: WorkflowEvent) -> Vec<WorkflowStep>;
 }
 
+/// Serializes a workflow's typed state, returning a structured error state and `Outcome::Failed`
+/// step if serialization fails instead of silently falling back to `Value::Null`.
+pub(crate) fn serialize_state<T: Serialize>(
+    workflow_name: &str,
+    state: &T,
+) -> Result<Value, (Value, WorkflowStep)> {
+    serde_json::to_value(state).map_err(|err| {
+        let value = serde_json::json!({
+            "error": "serialization_failed",
+            "detail": err.to_string(),
+        });
+        let step = WorkflowStep::Done(Outcome::Failed {
+            reason: format!("failed to serialize {workflow_name} state: {err}"),
+        });
+        (value, step)
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowCtx {
     pub id: String,
@@ -248,5 +266,30 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("boom"))
+        }
+    }
+
+    #[test]
+    fn serialize_state_failure_returns_structured_error() {
+        let err = serialize_state("direct", &FailingSerialize).unwrap_err();
+        assert_eq!(
+            err.0,
+            serde_json::json!({
+                "error": "serialization_failed",
+                "detail": "boom",
+            })
+        );
+        assert!(matches!(
+            err.1,
+            WorkflowStep::Done(Outcome::Failed { ref reason })
+                if reason.contains("failed to serialize direct state: boom")
+        ));
     }
 }

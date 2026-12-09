@@ -205,9 +205,7 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
 #[allow(clippy::too_many_arguments)]
 /// Number of completed turns of a worker session (C14).
 pub(super) fn worker_turns(session_id: &str) -> usize {
-    subagent_sessions()
-        .lock()
-        .unwrap()
+    harness_core::sync::lock_or_recover(subagent_sessions(), "subagent-sessions")
         .get(session_id.trim())
         .map_or(0, Vec::len)
 }

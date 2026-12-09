@@ -97,7 +97,13 @@ impl WorkerRuntime {
                     self.active_shells.lock().await.remove(&params.shell_id);
                     self.shells_finished.notify_waiters();
                     wlog!(self, error: "shell open failed id={}: {err:#}", params.shell_id);
-                    let _ = req.responder.err(-32000, format!("{err:#}")).await;
+                    let _ = req
+                        .responder
+                        .err(
+                            -32000,
+                            harness_core::fleet::redact::redact_secrets(&format!("{err:#}")),
+                        )
+                        .await;
                     return;
                 }
             };
@@ -376,7 +382,9 @@ pub(super) async fn run_pty_shell(
                         }
                         Some(ShellAttachCmd::Attach { cols, rows, reply }) => {
                             credit.reset();
-                            let _ = pty.resize(cols, rows);
+                            if let Err(err) = pty.resize(cols, rows) {
+                                wlog!(rt, warn: "pty resize failed id={shell_id}: {err:#}");
+                            }
                             attached = true;
                             let replay: Vec<u8> = ring.iter().copied().collect();
                             let len = replay.len();
@@ -424,7 +432,9 @@ pub(super) async fn run_pty_shell(
                 res = resize_rx.changed() => {
                     if res.is_ok() {
                         let (cols, rows) = *resize_rx.borrow_and_update();
-                        let _ = pty.resize(cols, rows);
+                        if let Err(err) = pty.resize(cols, rows) {
+                            wlog!(rt, warn: "pty resize failed id={shell_id}: {err:#}");
+                        }
                     }
                 }
                 res = close_rx.changed() => {
@@ -460,16 +470,19 @@ pub(super) async fn run_pty_shell(
         reason,
         started.elapsed().as_millis()
     );
-    let _ = rt
+    if let Err(err) = rt
         .rpc
         .notify(
             "shell/exit",
             json!({
                 "shell_id": shell_id,
                 "code": code,
-                "reason": reason,
+                "reason": harness_core::fleet::redact::redact_secrets(&reason),
             }),
         )
-        .await;
+        .await
+    {
+        wlog!(rt, warn: "failed to notify shell/exit for {shell_id}: {err:#}");
+    }
     let _ = done_tx.send(true);
 }

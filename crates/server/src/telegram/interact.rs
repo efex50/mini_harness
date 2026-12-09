@@ -30,6 +30,8 @@ pub enum PendingAction {
     },
     /// `/accounts` mutation (add/enable/disable/tag/remove), run by `accounts::execute_account_action`.
     Account(super::accounts::AccountAction),
+    /// `/update`: replace the running binaries (Admin + private chat; re-checked on confirm).
+    Update(crate::update::UpdateMode),
 }
 
 /// Result returned by [`crate::telegram::TelegramHub::ask`].

@@ -1,4 +1,10 @@
+use harness_core::error::sanitize_for_boundary;
+
 use super::*;
+
+const MAX_ERROR_BYTES: usize = 1024;
+const STDERR_TAIL_LINES: usize = 20;
+const STDERR_LINE_MAX_BYTES: usize = 512;
 
 impl AdminAgent {
     /// Creates a new `AdminAgent` backed by `admin` and `cfg`.
@@ -35,6 +41,9 @@ impl AdminAgent {
             turn_started_at_ms: AtomicU64::new(0),
             main_hub: OnceLock::new(),
             attachments: Mutex::new(Vec::new()),
+            recovery: Mutex::new(RecoveryBreaker::default()),
+            session_epoch: AtomicU64::new(0),
+            cancel_requested: AtomicBool::new(false),
         })
     }
 
@@ -47,16 +56,12 @@ impl AdminAgent {
     }
 
     pub(crate) fn set_attachments(&self, blocks: Vec<Value>) {
-        *self.attachments.lock().expect("attachments lock poisoned") = blocks;
+        *lock_or_recover(&self.attachments, "attachments") = blocks;
     }
 
     /// Prompt capabilities of the live session, starting one if needed.
     pub(crate) async fn prompt_capabilities(self: &Arc<Self>) -> Result<Value> {
-        let backend = self
-            .status_state
-            .lock()
-            .expect("status_state lock poisoned")
-            .backend;
+        let backend = lock_or_recover(&self.status_state, "status_state").backend;
         let mut guard = self.session.lock().await;
         if guard.is_none() {
             *guard = Some(self.spawn_session(backend).await?);
@@ -81,7 +86,7 @@ impl AdminAgent {
     }
 
     pub(super) fn emit(&self, payload: Value) {
-        let mut buf = self.events_buf.lock().expect("events_buf lock poisoned");
+        let mut buf = lock_or_recover(&self.events_buf, "events_buf");
         let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
         let ev = AdminAgentEvent {
             id,
@@ -98,7 +103,7 @@ impl AdminAgent {
         if !self.cfg.policy.allow_token_create {
             return false;
         }
-        let mut buf = self.events_buf.lock().expect("events_buf lock poisoned");
+        let mut buf = lock_or_recover(&self.events_buf, "events_buf");
         let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
         let ts_ms = now_ms();
         let turn = self.current_turn.load(Ordering::SeqCst);
@@ -128,7 +133,7 @@ impl AdminAgent {
         level: AdminLevel,
         last_event_id: Option<u64>,
     ) -> (Vec<AdminAgentEvent>, broadcast::Receiver<AdminAgentEvent>) {
-        let buf = self.events_buf.lock().expect("events_buf lock poisoned");
+        let buf = lock_or_recover(&self.events_buf, "events_buf");
         let rx = if level == AdminLevel::Admin {
             self.admin_events_tx.subscribe()
         } else {
@@ -153,10 +158,7 @@ impl AdminAgent {
     /// Returns a point-in-time status snapshot for the admin UI.
     pub fn status(&self) -> AdminAgentStatus {
         let busy = self.busy.load(Ordering::SeqCst);
-        let snap = self
-            .status_state
-            .lock()
-            .expect("status_state lock poisoned");
+        let snap = lock_or_recover(&self.status_state, "status_state");
         let pending = self
             .pending_approvals
             .lock()
@@ -208,13 +210,10 @@ impl AdminAgent {
             .active_principal
             .lock()
             .expect("active_principal lock poisoned") = Some(principal);
+        self.cancel_requested.store(false, Ordering::SeqCst);
 
-        let requested_backend = backend.unwrap_or_else(|| {
-            self.status_state
-                .lock()
-                .expect("status_state lock poisoned")
-                .backend
-        });
+        let requested_backend =
+            backend.unwrap_or_else(|| lock_or_recover(&self.status_state, "status_state").backend);
 
         let active_backend = {
             let guard = self.session.lock().await;
@@ -239,16 +238,15 @@ impl AdminAgent {
                 .run_turn(turn_gen, text, requested_backend, model, reasoning)
                 .await;
         });
-        *self
-            .active_turn_abort
-            .lock()
-            .expect("active_turn_abort lock poisoned") = Some(handle.abort_handle());
+        *lock_or_recover(&self.active_turn_abort, "active_turn_abort") =
+            Some(handle.abort_handle());
 
         Ok(())
     }
 
     /// Requests cancellation of the currently active ACP turn and rejects pending approvals.
     pub async fn cancel(&self) -> Result<bool> {
+        self.cancel_requested.store(true, Ordering::SeqCst);
         self.reject_all_pending_approvals(true);
 
         let target = {
@@ -258,7 +256,8 @@ impl AdminAgent {
                 .map(|s| (s.rpc.clone(), s.session_id.clone()))
         };
         let Some((rpc, session_id)) = target else {
-            return Ok(false);
+            // A turn between two recovery attempts has no session but is still cancelled.
+            return Ok(self.busy.load(Ordering::SeqCst));
         };
 
         let _ = rpc
@@ -294,16 +293,15 @@ impl AdminAgent {
     pub(super) async fn reset_inner(&self, clear_busy: bool) -> Result<()> {
         self.turn_generation.fetch_add(1, Ordering::SeqCst);
 
-        if let Some(abort_handle) = self
-            .active_turn_abort
-            .lock()
-            .expect("active_turn_abort lock poisoned")
-            .take()
+        if let Some(abort_handle) =
+            lock_or_recover(&self.active_turn_abort, "active_turn_abort").take()
         {
             abort_handle.abort();
         }
 
+        self.session_epoch.fetch_add(1, Ordering::SeqCst);
         self.reject_all_pending_approvals(false);
+        lock_or_recover(&self.attachments, "attachments").clear();
 
         let old_session = {
             let mut guard = self.session.lock().await;
@@ -314,16 +312,13 @@ impl AdminAgent {
         }
 
         {
-            let mut st = self
-                .status_state
-                .lock()
-                .expect("status_state lock poisoned");
+            let mut st = lock_or_recover(&self.status_state, "status_state");
             st.backend = self.cfg.default_backend;
             st.models = SessionModels::default();
         }
 
         {
-            let mut buf = self.events_buf.lock().expect("events_buf lock poisoned");
+            let mut buf = lock_or_recover(&self.events_buf, "events_buf");
             buf.clear();
         }
 
@@ -344,18 +339,22 @@ impl AdminAgent {
         model: Option<String>,
         reasoning: Option<String>,
     ) {
-        let result = self
-            .run_turn_inner(backend, &text, model.as_deref(), reasoning.as_deref())
-            .await;
+        // Taken up front: every attempt replays them and none can leak into a later turn.
+        let attachments = std::mem::take(&mut *lock_or_recover(&self.attachments, "attachments"));
+        let input = TurnInput {
+            backend,
+            text: &text,
+            model: model.as_deref(),
+            reasoning: reasoning.as_deref(),
+            attachments: &attachments,
+        };
+        let result = self.run_with_recovery(turn_gen, input).await;
 
         if self.turn_generation.load(Ordering::SeqCst) != turn_gen {
             return;
         }
 
-        *self
-            .active_turn_abort
-            .lock()
-            .expect("active_turn_abort lock poisoned") = None;
+        *lock_or_recover(&self.active_turn_abort, "active_turn_abort") = None;
         self.turn_started_at_ms.store(0, Ordering::SeqCst);
         self.busy.store(false, Ordering::SeqCst);
 
@@ -371,27 +370,38 @@ impl AdminAgent {
                 self.emit(json!({
                     "kind": "turn_done",
                     "ok": false,
-                    "error": format!("{err:#}"),
+                    "error": sanitize_for_boundary(&format!("{err:#}"), MAX_ERROR_BYTES),
                 }));
             }
         }
     }
 
-    async fn run_turn_inner(
+    /// One attempt. `note` precedes the request when it is replayed on a new session.
+    pub(super) async fn run_turn_inner(
         self: &Arc<Self>,
-        backend: BackendPreset,
-        text: &str,
-        requested_model: Option<&str>,
-        requested_reasoning: Option<&str>,
+        input: &TurnInput<'_>,
+        note: Option<&str>,
+        was_first: &mut bool,
     ) -> Result<String> {
+        let TurnInput {
+            backend,
+            text,
+            model: requested_model,
+            reasoning: requested_reasoning,
+            attachments,
+        } = *input;
         let (rpc, session_id, is_first_turn) = self.ensure_session(backend).await?;
+        *was_first = is_first_turn;
 
         if let Some(model) = requested_model.map(str::trim).filter(|s| !s.is_empty())
             && let Err(err) = self.apply_model(&rpc, &session_id, backend, model).await
         {
             self.emit(json!({
                 "kind": "error",
-                "text": format!("Could not select model `{model}`: {err:#}"),
+                "text": sanitize_for_boundary(
+                    &format!("Could not select model `{model}`: {err:#}"),
+                    MAX_ERROR_BYTES,
+                ),
             }));
         }
 
@@ -400,24 +410,33 @@ impl AdminAgent {
         {
             self.emit(json!({
                 "kind": "error",
-                "text": format!("Could not select reasoning `{level}`: {err:#}"),
+                "text": sanitize_for_boundary(
+                    &format!("Could not select reasoning `{level}`: {err:#}"),
+                    MAX_ERROR_BYTES,
+                ),
             }));
         }
 
+        let note = note.unwrap_or_default();
         let prompt_text = if is_first_turn {
             match self.main_hub() {
-                Some(hub) => format!("{}{text}", hub.preamble()),
-                None => format!("{ADMIN_SYSTEM_DIRECTIVE}{text}"),
+                Some(hub) => format!("{}{note}{text}", hub.preamble()),
+                None => format!("{ADMIN_SYSTEM_DIRECTIVE}{note}{text}"),
             }
         } else {
-            text.to_string()
+            format!("{note}{text}")
         };
 
         let mut params = crate::acp::types::prompt_params(&session_id, &prompt_text);
-        let attachments =
-            std::mem::take(&mut *self.attachments.lock().expect("attachments lock poisoned"));
         if let Some(blocks) = params.get_mut("prompt").and_then(Value::as_array_mut) {
-            blocks.extend(attachments);
+            blocks.extend(attachments.iter().cloned());
+        }
+        // A cancel that arrived while the session was starting had nothing to notify.
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            if is_first_turn {
+                self.restore_first_turn().await;
+            }
+            return Ok("cancelled".to_string());
         }
         let res = rpc.request("session/prompt", params).await?;
 
@@ -500,15 +519,16 @@ impl AdminAgent {
             .take()
             .ok_or_else(|| anyhow!("failed to open admin ACP child stderr"))?;
 
-        let stderr_tail = Arc::new(tokio::sync::Mutex::new(VecDeque::<String>::with_capacity(
-            32,
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(
+            STDERR_TAIL_LINES,
         )));
         let stderr_tail_clone = Arc::clone(&stderr_tail);
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let mut tail = stderr_tail_clone.lock().await;
-                if tail.len() >= 32 {
+                let line = truncate_utf8_bytes(&line, STDERR_LINE_MAX_BYTES).to_string();
+                let mut tail = lock_or_recover(&stderr_tail_clone, "admin ACP stderr");
+                if tail.len() >= STDERR_TAIL_LINES {
                     tail.pop_front();
                 }
                 tail.push_back(line);
@@ -619,10 +639,7 @@ impl AdminAgent {
                 crate::backends::merge_models(parsed_models.available, backend);
         }
         {
-            let mut st = self
-                .status_state
-                .lock()
-                .expect("status_state lock poisoned");
+            let mut st = lock_or_recover(&self.status_state, "status_state");
             st.backend = backend;
             st.models = parsed_models;
         }
@@ -663,6 +680,7 @@ impl AdminAgent {
             tasks,
             _conn_guard: conn_guard,
             prompt_capabilities,
+            stderr_tail,
         })
     }
 }

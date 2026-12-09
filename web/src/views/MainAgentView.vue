@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
+  fetchMainConfig,
   apiListProvisions,
   apiMainAnswerAsk,
   apiMainApprove,
@@ -15,6 +16,7 @@ import {
 import ApprovalCard from '@/components/chat/ApprovalCard.vue';
 import ChatMessage from '@/components/chat/ChatMessage.vue';
 import ProvisionCard from '@/components/ProvisionCard.vue';
+import StatusPill from '@/components/StatusPill.vue';
 import { applyMessagePartEvent } from '@/lib/messageParts';
 import { useSessionStore } from '@/stores/session';
 import { useToastsStore } from '@/stores/toasts';
@@ -142,8 +144,15 @@ function coalesced(load: () => Promise<void>): () => Promise<void> {
   };
 }
 
+const approvalMode = ref('');
+
 const loadStatus = coalesced(async () => {
   status.value = await apiMainStatus();
+  try {
+    approvalMode.value = (await fetchMainConfig()).approval_mode;
+  } catch {
+    // Mode badge is optional; keep the last known value.
+  }
 });
 const loadHistory = coalesced(async () => {
   history.value = (await apiMainHistory()).entries;
@@ -376,6 +385,13 @@ onBeforeUnmount(() => {
         <span v-if="status" class="badge-subtle mono">
           {{ status.backend }}{{ status.model ? ` · ${status.model}` : '' }}
         </span>
+        <RouterLink v-if="approvalMode" to="/main/config" title="Modes &amp; Config">
+          <StatusPill
+            :status="approvalMode === 'auto-all' ? 'error' : 'ok'"
+            :label="`mode: ${approvalMode}`"
+          />
+        </RouterLink>
+        <RouterLink v-else to="/main/config" class="badge-subtle">Modes &amp; Config</RouterLink>
         <span v-if="busy" class="pulse-dot" title="Main Agent is busy"></span>
       </div>
       <div class="agent-controls">

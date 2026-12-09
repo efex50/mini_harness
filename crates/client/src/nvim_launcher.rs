@@ -17,7 +17,8 @@ use crate::nvim_bridge::SCREEN_RECORDED_ENV;
 pub const APPNAME: &str = "mini-harness";
 
 /// Subdirectories of the runtime, parents first.
-const RUNTIME_DIRS: [&str; 5] = [
+const RUNTIME_DIRS: [&str; 6] = [
+    "dashboard",
     "lua",
     "lua/mini_harness",
     "lua/volt",
@@ -25,7 +26,7 @@ const RUNTIME_DIRS: [&str; 5] = [
     "lua/volt/ui/graphs",
 ];
 
-const RUNTIME_FILES: [(&str, &str); 35] = [
+const RUNTIME_FILES: [(&str, &str); 41] = [
     ("init.lua", include_str!("../nvim/init.lua")),
     ("rpc.lua", include_str!("../nvim/rpc.lua")),
     ("store.lua", include_str!("../nvim/store.lua")),
@@ -45,6 +46,30 @@ const RUNTIME_FILES: [(&str, &str); 35] = [
     (
         "volt_dashboard.lua",
         include_str!("../nvim/volt_dashboard.lua"),
+    ),
+    (
+        "dashboard/util.lua",
+        include_str!("../nvim/dashboard/util.lua"),
+    ),
+    (
+        "dashboard/fleet.lua",
+        include_str!("../nvim/dashboard/fleet.lua"),
+    ),
+    (
+        "dashboard/main.lua",
+        include_str!("../nvim/dashboard/main.lua"),
+    ),
+    (
+        "dashboard/accounts.lua",
+        include_str!("../nvim/dashboard/accounts.lua"),
+    ),
+    (
+        "dashboard/security.lua",
+        include_str!("../nvim/dashboard/security.lua"),
+    ),
+    (
+        "dashboard/settings.lua",
+        include_str!("../nvim/dashboard/settings.lua"),
     ),
     (
         "lua/mini_harness/health.lua",
@@ -1054,7 +1079,7 @@ mod tests {
                 .map(|p| if p.is_dir() { count_files(&p) } else { 1 })
                 .sum()
         }
-        assert_eq!(RUNTIME_FILES.len(), 35);
+        assert_eq!(RUNTIME_FILES.len(), 41);
         assert_eq!(count_files(&dir), RUNTIME_FILES.len());
         #[cfg(unix)]
         {

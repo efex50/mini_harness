@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod acp;
 pub mod backends;
+pub mod capabilities;
 pub mod config;
 pub mod fleet;
 pub mod history;

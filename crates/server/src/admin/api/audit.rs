@@ -146,6 +146,9 @@ pub(super) fn admin_audit_action(method: &str, path: &str) -> (String, Option<St
             Some((*id).to_string()),
         ),
         ["agent", op] => (format!("admin_agent.{op}"), None),
+        ["main", "schedules", id] if method == "DELETE" => {
+            ("main.schedule.cancel".to_string(), Some((*id).to_string()))
+        }
         ["main", op] => (format!("main.{op}"), None),
         ["main", "ask", id] => ("main.ask".to_string(), Some((*id).to_string())),
         ["provision", id, op] => (format!("provision.{op}"), Some((*id).to_string())),

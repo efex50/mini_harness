@@ -65,6 +65,26 @@ export function formatExpiry(epochSecs: number | null | undefined): string {
   return diff > 0 ? `in ${span}` : `expired ${span} ago`;
 }
 
+/**
+ * Time remaining until an ISO-8601 timestamp, e.g. "2d 3h", "2h 15m", "45m", "<1m".
+ * Returns "" when the value is missing, unparseable, or not in the future.
+ * Mirrors the Rust `format_reset_in` layout, except sub-minute remainders show "<1m".
+ */
+export function formatResetIn(isoOrNull?: string | null): string {
+  if (!isoOrNull) return '';
+  const resetMs = Date.parse(isoOrNull.trim());
+  if (Number.isNaN(resetMs)) return '';
+  const remainingSecs = Math.floor((resetMs - Date.now()) / 1000);
+  if (remainingSecs <= 0) return '';
+  if (remainingSecs < 60) return '<1m';
+  const days = Math.floor(remainingSecs / 86_400);
+  const hours = Math.floor((remainingSecs % 86_400) / 3600);
+  const mins = Math.floor((remainingSecs % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
+}
+
 export function formatJson(value: unknown): string {
   if (typeof value === 'string') return value;
   try {

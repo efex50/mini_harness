@@ -44,11 +44,22 @@ pub(super) fn artifact(steps: &mut Vec<WorkflowStep>, key: ArtifactKey, bytes: V
 }
 
 fn json_artifact<T: Serialize>(steps: &mut Vec<WorkflowStep>, key: ArtifactKey, value: &T) {
-    artifact(
-        steps,
-        key,
-        serde_json::to_vec_pretty(value).unwrap_or_default(),
-    );
+    let bytes = match serde_json::to_vec_pretty(value) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            note(
+                steps,
+                "artifact",
+                format!("failed to serialize {key:?} artifact: {err}"),
+            );
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "error": "serialization_failed",
+                "detail": err.to_string(),
+            }))
+            .unwrap_or_else(|_| br#"{"error":"serialization_failed"}"#.to_vec())
+        }
+    };
+    artifact(steps, key, bytes);
 }
 
 impl DesignLoopState {
@@ -1398,5 +1409,45 @@ impl DesignLoopState {
             asks: 0,
             final_sha: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("boom"))
+        }
+    }
+
+    #[test]
+    fn json_artifact_failure_emits_note_and_structured_error_json() {
+        let mut steps = Vec::new();
+        json_artifact(&mut steps, ArtifactKey::Ledger, &FailingSerialize);
+        assert_eq!(steps.len(), 2);
+        assert!(matches!(
+            &steps[0],
+            WorkflowStep::Emit(note)
+                if note.phase == "artifact" && note.summary.contains("boom")
+        ));
+        match &steps[1] {
+            WorkflowStep::WriteArtifact { key, bytes, sha256 } => {
+                assert_eq!(*key, ArtifactKey::Ledger);
+                assert_eq!(*sha256, sha256_bytes(bytes));
+                let parsed: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(
+                    parsed,
+                    serde_json::json!({
+                        "error": "serialization_failed",
+                        "detail": "boom",
+                    })
+                );
+            }
+            other => panic!("expected WriteArtifact, got {other:?}"),
+        }
     }
 }

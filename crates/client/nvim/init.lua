@@ -69,6 +69,9 @@ for group, link in pairs({
   MhDim = 'Comment',
   MhCodeBlock = 'CursorLine',
   MhCodeLang = 'Pmenu',
+  MhQuotaOk = 'DiagnosticOk',
+  MhQuotaWarn = 'DiagnosticWarn',
+  MhQuotaCrit = 'DiagnosticError',
 }) do
   vim.api.nvim_set_hl(0, group, { link = link, default = true })
 end
@@ -176,6 +179,10 @@ local function apply_workspace_root(root)
   shell.setup({ workspace_root = root })
 end
 
+-- Bridge-reported admin connection state (`ui/init` result `admin_enabled`).
+-- nil until the bridge answers; the dashboard treats nil as enabled.
+local bridge_admin_enabled = nil
+
 -- Dashboard snapshot: per-tab status plus global log/worker stats.
 local function dashboard_snapshot(tab)
   local info = store.tab(tab or current_tab())
@@ -185,6 +192,11 @@ local function dashboard_snapshot(tab)
   snap.log_errors = st.log_stats.error
   snap.log_warnings = st.log_stats.warn
   snap.workers_count = st.workers_count
+  snap.admin_enabled = bridge_admin_enabled ~= false
+  -- Admin panel payloads (`panel/update` data) are read by volt_dashboard via `snapshot.panels`.
+  if type(info) == 'table' and type(info.panel_data) == 'table' then
+    snap.panels = vim.deepcopy(info.panel_data)
+  end
   if type(info) == 'table' and type(info.workers) == 'table' then
     snap.workers_list = vim.deepcopy(info.workers)
   elseif type(last_workers) == 'table' then
@@ -276,6 +288,22 @@ function _G.MhWinbar()
   return ' ' .. table.concat(pieces, ' │ ') .. ' %='
 end
 
+-- Quota text and level arrive pre-rendered from the bridge; Lua only shows them.
+local QUOTA_HL = {
+  ok = 'MhQuotaOk',
+  warn = 'MhQuotaWarn',
+  crit = 'MhQuotaCrit',
+}
+
+local function quota_segment(info)
+  local summary = info.quota_summary
+  if type(summary) ~= 'string' or summary == '' then
+    return ''
+  end
+  local group = QUOTA_HL[info.quota_level] or QUOTA_HL.ok
+  return ('%%#%s#%s%%* │ '):format(group, (esc(summary)))
+end
+
 function _G.MhStatusline()
   local st = store.get()
   local info = info_for(current_tab())
@@ -285,12 +313,12 @@ function _G.MhStatusline()
   elseif type(info.workers) == 'table' then
     workers = #info.workers
   end
-  return (' %s │ W:%d │ E:%d W:%d │ <Space>? help · /exit '):format(
+  return (' %s │ W:%d │ E:%d W:%d │ '):format(
     mode_name(),
     tonumber(workers) or 0,
     tonumber(st.log_stats.error) or 0,
     tonumber(st.log_stats.warn) or 0
-  ) .. '%='
+  ) .. quota_segment(info) .. '<Space>? help · /exit ' .. '%='
 end
 
 vim.o.tabline = '%!v:lua.MhTabline()'
@@ -566,6 +594,18 @@ function on_view_patch(params)
   end
 end
 
+-- Quota fields sent at the top level of a snapshot (outside `status`).
+local function top_level_quota(params)
+  local out = {}
+  if params.quota_summary ~= nil then
+    out.quota_summary = params.quota_summary
+  end
+  if params.quota_level ~= nil then
+    out.quota_level = params.quota_level
+  end
+  return next(out) and out or nil
+end
+
 local function on_view_snapshot(params)
   local tab = resolve_tab(params.tab)
   if type(params.blocks) == 'table' then
@@ -583,8 +623,10 @@ local function on_view_snapshot(params)
   end
   if params.status ~= nil then
     on_status_update(params)
-  else
-    store.dispatch({ type = 'tab_status', tab = tab, status = {} })
+  end
+  local quota = top_level_quota(params)
+  if quota ~= nil or params.status == nil then
+    store.dispatch({ type = 'tab_status', tab = tab, status = quota or {} })
   end
 end
 
@@ -741,6 +783,15 @@ local function on_approval_resolved(params)
   end
 end
 
+-- Structured panel payloads live in the tab's store entry as `panel_data[name]`,
+-- so `dashboard_snapshot` (and volt_dashboard) can read them without a new reducer.
+local function store_panel_data(tab, name, data)
+  local info = store.tab(tab) or {}
+  local panels = vim.deepcopy(type(info.panel_data) == 'table' and info.panel_data or {})
+  panels[name] = data
+  store.dispatch({ type = 'tab_status', tab = tab, status = { panel_data = panels } })
+end
+
 function on_panel_update(params)
   params = params or {}
   local name = params.panel or params.name
@@ -748,10 +799,17 @@ function on_panel_update(params)
     on_view_patch(params)
     return
   end
+  local tab = resolve_tab(params.tab)
+  if name and params.data ~= nil then
+    store_panel_data(tab, name, params.data)
+    -- The dashboard shows the current tab only; other tabs keep their data in the store.
+    if type(params.data) == 'table' and tab == current_tab() and volt_dashboard and volt_dashboard.set_panel then
+      volt_dashboard.set_panel(name, params.data)
+    end
+  end
   if not name or not vim.tbl_contains(sidebar.PANELS, name) then
     return
   end
-  local tab = resolve_tab(params.tab)
   local lines = params.lines or params.text
   if type(lines) == 'string' then
     lines = vim.split(lines, '\n', { plain = true })
@@ -1581,6 +1639,10 @@ local function open_dashboard(initial_tab)
   volt_dashboard.open({
     tab = initial_tab,
     snapshot = dashboard_snapshot(current_tab()),
+    -- Admin RPCs (`admin/*`) go to the bridge as-is; params may carry secrets and are never logged here.
+    on_admin = function(method, params)
+      rpc.request(method, params)
+    end,
     on_model = function()
       close_then(open_model_picker)
     end,
@@ -2081,6 +2143,12 @@ local function start_bridge()
       ensure_log_subscribed(current_tab())
       if result.harness_bin then
         _G.mini_harness.harness_bin = result.harness_bin
+      end
+      if type(result.admin_enabled) == 'boolean' then
+        bridge_admin_enabled = result.admin_enabled
+        if volt_dashboard.is_open() then
+          volt_dashboard.update(dashboard_snapshot(current_tab()))
+        end
       end
     end,
   })

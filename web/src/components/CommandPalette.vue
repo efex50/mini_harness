@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router';
 import { fetchTasks } from '@/api/http';
 import { fuzzyScore } from '@/lib/fuzzy';
+import { visibleNavTree } from '@/lib/navTree';
 import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
 import type { TaskRecord } from '@/types/api';
@@ -31,34 +32,14 @@ function go(path: string, q?: string): void {
 }
 
 const entries = computed<Entry[]>(() => {
-  const pages: Array<[string, string]> = [
-    ['Dashboard', '/'],
-    ['Connections', '/connections'],
-    ['Workers', '/workers'],
-    ['Inventory', '/inventory'],
-    ['Usage', '/usage'],
-    ['Tasks', '/tasks'],
-    ['Bulk exec', '/bulk'],
-    ['Runbooks', '/runbooks'],
-    ['Tokens', '/tokens'],
-    ['Audit', '/audit'],
-    ['Security (2FA)', '/security'],
-    ['Server agent', '/agent'],
-  ];
-  if (session.canOperate) {
-    pages.push(['Main Agent', '/main']);
-    pages.push(['Projects', '/projects']);
-  }
-  if (session.isAdmin) {
-    pages.push(['Recordings', '/recordings']);
-    pages.push(['Telegram', '/telegram']);
-  }
-  const out: Entry[] = pages.map(([name, path]) => ({
-    kind: 'action',
-    label: `Go to ${name}`,
-    hint: 'page',
-    run: () => go(path),
-  }));
+  const out: Entry[] = visibleNavTree((min) => session.atLeast(min)).flatMap((group) =>
+    group.items.map((item): Entry => ({
+      kind: 'action',
+      label: `Go to ${item.label}`,
+      hint: `page · ${group.label}`,
+      run: () => go(item.route),
+    }))
+  );
   out.push({
     kind: 'action',
     label: 'Refresh fleet data',

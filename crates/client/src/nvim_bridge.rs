@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::Parser;
+use harness_core::fleet::redact::redact_secrets;
 use harness_diag::{CaptureHandle, Diag, LogStore};
 use repl_core::{
     ApprovalDecision, ApprovalView, BlockId, BlockKind, Catalog, CatalogItem, ConfinedPath,
@@ -32,8 +33,9 @@ use tokio::task::JoinHandle;
 use crate::acp::AcpSession;
 use crate::acp::callbacks::{HarnessEvent, PendingPermission, PermissionDecision};
 use crate::admin_http::{
-    AdminApproval, AdminAuditRecord, AdminConnection, AdminHttpClient, AdminRecording, AdminToken,
-    AdminWorker, CreateTokenRequest, validate_safe_id,
+    AdminAccountUsage, AdminApproval, AdminAuditRecord, AdminConnection, AdminHttpClient,
+    AdminMainConfig, AdminPairing, AdminRecording, AdminSchedule, AdminToken, AdminWorker,
+    CreateTokenRequest, validate_safe_id,
 };
 use crate::cast_player::{CastFrame, CastPlayer, encode_base64};
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
@@ -95,7 +97,9 @@ const MAX_REPLAY_TURNS: usize = 200;
 const MAX_OUTPUT_BYTES: usize = 128 * 1024;
 const DEFAULT_SESSION_LIMIT: usize = 50;
 const MAX_SESSION_LIMIT: usize = 200;
-const TAB_METHODS: [&str; 43] = [
+/// Background quota polling cadence (admin connected only). The server caches for 60 s too.
+const QUOTA_POLL_INTERVAL: Duration = Duration::from_secs(120);
+const TAB_METHODS: [&str; 51] = [
     "sessions/list",
     "sessions/preview",
     "sessions/resume",
@@ -139,6 +143,14 @@ const TAB_METHODS: [&str; 43] = [
     "admin/connections_list",
     "admin/connection_disconnect",
     "admin/audit_query",
+    "admin/accounts_usage",
+    "admin/pairings_list",
+    "admin/pairing_approve",
+    "admin/pairing_deny",
+    "admin/main_config",
+    "admin/main_mode_set",
+    "admin/schedules_list",
+    "admin/schedule_cancel",
 ];
 
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -306,6 +318,10 @@ pub enum Event {
     AdminTokens(Result<Vec<AdminToken>, String>),
     AdminConnections(Result<Vec<AdminConnection>, String>),
     AdminAudit(Result<Vec<AdminAuditRecord>, String>),
+    AdminAccounts(Result<Vec<AdminAccountUsage>, String>),
+    AdminPairings(Result<Vec<AdminPairing>, String>),
+    AdminMainConfig(Result<AdminMainConfig, String>),
+    AdminSchedules(Result<Vec<AdminSchedule>, String>),
     AdminActionDone {
         tab: String,
         label: String,
@@ -639,6 +655,19 @@ struct AppState {
     admin_connections_error: Option<String>,
     admin_audit: Vec<AdminAuditRecord>,
     admin_audit_error: Option<String>,
+    admin_accounts: Vec<AdminAccountUsage>,
+    admin_accounts_error: Option<String>,
+    admin_accounts_loading: bool,
+    admin_pairings: Vec<AdminPairing>,
+    admin_pairings_error: Option<String>,
+    admin_main_config: Option<AdminMainConfig>,
+    admin_main_config_error: Option<String>,
+    admin_schedules: Vec<AdminSchedule>,
+    admin_schedules_error: Option<String>,
+    /// Plain-text quota digest computed by the bridge (e.g. `C72%·5h A40% DS¥12`).
+    quota_summary: String,
+    /// `ok` | `warn` | `crit`.
+    quota_level: &'static str,
     approvals: Vec<Approval>,
     settings: Vec<String>,
     settings_data: HarnessSettings,
@@ -692,6 +721,7 @@ mod tab_view;
 mod tests;
 
 use actor::*;
+use admin::{accounts_data, compute_quota_summary};
 use helpers::*;
 use state::*;
 

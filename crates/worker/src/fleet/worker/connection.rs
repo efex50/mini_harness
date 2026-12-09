@@ -822,7 +822,9 @@ pub(super) async fn run_worker_connection(
             .await
         {
             Ok(()) => {
-                let _ = running_tasks.clear();
+                if let Err(err) = running_tasks.clear() {
+                    wlog!(log, warn: "failed to clear running tasks journal: {err:#}");
+                }
                 wlog!(log, warn: "reported {count} interrupted task(s) after restart");
             }
             Err(err) => {
@@ -864,9 +866,12 @@ pub(super) async fn run_worker_connection(
             res = exit_rx.changed() => {
                 if res.is_ok() && let Some(code) = *exit_rx.borrow() {
                     runtime.cancel_all_and_drain(Duration::from_secs(5)).await;
-                    let _ = rpc
+                    if let Err(err) = rpc
                         .notify("worker/goodbye", json!({ "reason": "remote_control" }))
-                        .await;
+                        .await
+                    {
+                        wlog!(log, warn: "failed to send worker/goodbye: {err:#}");
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     return Ok(if code == 0 {
                         ConnectionExit::Shutdown
@@ -877,9 +882,12 @@ pub(super) async fn run_worker_connection(
             }
             _ = wait_shutdown_flag(shutdown_rx) => {
                 runtime.cancel_all_and_drain(Duration::from_secs(5)).await;
-                let _ = rpc
+                if let Err(err) = rpc
                     .notify("worker/goodbye", json!({ "reason": "signal" }))
-                    .await;
+                    .await
+                {
+                    wlog!(log, warn: "failed to send worker/goodbye: {err:#}");
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 return Ok(ConnectionExit::Shutdown);
             }

@@ -470,8 +470,8 @@ pub(super) async fn switch_repl_backend(
             old.shutdown().await;
             *backend_label = new_label;
             if let Some(ctx) = replay_context {
-                let _ = session.set_pending_replay_context(ctx).await;
-                let _ = session.record_system_note(REPLAYED_AFTER_SWITCH_NOTE).await;
+                session.set_pending_replay_context(ctx).await;
+                session.record_system_note(REPLAYED_AFTER_SWITCH_NOTE).await;
                 println!(
                     "{}{}{}{}",
                     out_pal.dim(),

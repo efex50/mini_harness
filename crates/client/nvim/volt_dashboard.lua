@@ -9,8 +9,55 @@ local ok_volt_state, volt_state = pcall(require, 'volt.state')
 local ok_volt_events, volt_events = pcall(require, 'volt.events')
 local ok_volt_utils, volt_utils = pcall(require, 'volt.utils')
 
-local TAB_NAMES = { '1 Overview', '2 Settings', '3 Workers' }
-local PERMISSION_MODES = { 'auto-read', 'plan', 'ask', 'auto-all' }
+local TAB_NAMES = {
+  '1 Overview',
+  '2 Fleet & Pairing',
+  '3 Main & Schedules',
+  '4 Projects & Modes',
+  '5 Accounts & Quotas',
+  '6 Security & Skills',
+  '7 Settings',
+}
+-- Short labels used for inactive tabs when the full bar does not fit.
+local TAB_SHORT = { '1', '2 Fleet', '3 Main', '4 Proj', '5 Acct', '6 Sec', '7 Set' }
+local TAB_ALIASES = {
+  overview = 1,
+  fleet = 2,
+  workers = 2,
+  pairing = 2,
+  pairings = 2,
+  main = 3,
+  schedules = 3,
+  projects = 4,
+  modes = 4,
+  accounts = 5,
+  quotas = 5,
+  security = 6,
+  skills = 6,
+  settings = 7,
+}
+
+local function load_module(name)
+  local src = debug.getinfo(1, 'S').source:sub(2)
+  local dir = src:gsub('[^/]+$', '')
+  local ok, mod = pcall(dofile, dir .. 'dashboard/' .. name .. '.lua')
+  if ok then
+    return mod
+  end
+  local ok_req, req = pcall(require, 'dashboard.' .. name)
+  if ok_req then
+    return req
+  end
+  vim.notify('volt_dashboard: cannot load dashboard/' .. name .. ': ' .. tostring(mod), vim.log.levels.ERROR)
+  return {}
+end
+
+local util = load_module('util')
+local fleet = load_module('fleet')
+local main_tab = load_module('main')
+local accounts_tab = load_module('accounts')
+local security_tab = load_module('security')
+local settings_tab = load_module('settings')
 
 local FALLBACK_HLS = {
   ExDarkBg = 'NormalFloat',
@@ -73,7 +120,7 @@ local function merge_snapshot(base, patch)
     return out
   end
   for k, v in pairs(patch) do
-    if (k == 'settings' or k == 'log' or k == 'log_stats') and type(v) == 'table' and type(out[k]) == 'table' then
+    if (k == 'settings' or k == 'log' or k == 'log_stats' or k == 'panels') and type(v) == 'table' and type(out[k]) == 'table' then
       for sub_k, sub_v in pairs(v) do
         out[k][sub_k] = vim.deepcopy(sub_v)
       end
@@ -125,16 +172,7 @@ local function to_percent(val)
 end
 
 local function get_setting(key)
-  local snap = state.snapshot
-  local settings = type(snap.settings) == 'table' and snap.settings or {}
-  if key == 'thoughts' then
-    return (first_defined(snap.thoughts, snap.show_thoughts, settings.thoughts, settings.show_thoughts) == true)
-  elseif key == 'rtk' then
-    return (first_defined(snap.rtk, snap.rtk_condensing, settings.rtk, settings.rtk_condensing) == true)
-  elseif key == 'compact_native' then
-    return (first_defined(snap.compact_native, snap.native_compact, settings.compact_native, settings.native_compact) == true)
-  end
-  return false
+  return settings_tab.get_setting(state.snapshot, key)
 end
 
 local function set_setting_local(key, val)
@@ -152,61 +190,6 @@ end
 local function set_mode_local(mode)
   state.snapshot.mode = mode
   state.snapshot.permission_mode = mode
-end
-
-local function get_workers()
-  local snap = state.snapshot
-  local raw = first_defined(snap.workers_list, snap.fleet_workers, snap.workers)
-  if type(raw) ~= 'table' then
-    return {}
-  end
-  local out = {}
-  for i, item in ipairs(raw) do
-    if type(item) == 'table' then
-      local tags = item.tags
-      if type(tags) == 'table' then
-        tags = #tags > 0 and table.concat(tags, ', ') or '—'
-      elseif tags == nil or tags == '' then
-        tags = '—'
-      else
-        tags = tostring(tags)
-      end
-      local load = item.load
-      if type(load) == 'number' then
-        load = string.format('%.2f', load)
-      elseif load == nil or load == '' then
-        load = '—'
-      else
-        load = tostring(load)
-      end
-      out[#out + 1] = {
-        id = tostring(first_defined(item.id, item.name, 'worker-' .. i)),
-        status = tostring(first_defined(item.status, item.state, 'unknown')),
-        tags = tags,
-        load = load,
-      }
-    else
-      out[#out + 1] = {
-        id = tostring(item),
-        status = 'unknown',
-        tags = '—',
-        load = '—',
-      }
-    end
-  end
-  return out
-end
-
-local function worker_status_hl(status)
-  local s = tostring(status or ''):lower()
-  if s == 'ready' or s == 'idle' or s == 'online' or s == 'connected' or s == 'ok' then
-    return 'ExGreen'
-  elseif s == 'busy' or s == 'running' or s == 'working' or s == 'warming' or s == 'pending' or s == 'draining' then
-    return 'ExYellow'
-  elseif s == 'error' or s == 'failed' or s == 'offline' or s == 'dead' or s == 'disconnected' then
-    return 'ExRed'
-  end
-  return 'CommentFg'
 end
 
 local function truncate(text, max_w)
@@ -237,7 +220,7 @@ local function focus_first_clickable()
   if not v or type(v.clickables) ~= 'table' then
     return
   end
-  -- Prefer first clickable below the 3-row tab header when present.
+  -- Prefer first clickable below the 2-row tab header when present.
   local best_row, best_col
   local fallback_row, fallback_col
   local rows = {}
@@ -252,7 +235,7 @@ local function focus_first_clickable()
     if not fallback_row then
       fallback_row, fallback_col = r, first.col_start
     end
-    if r > 3 then
+    if r > 2 then
       best_row, best_col = r, first.col_start
       break
     end
@@ -276,6 +259,46 @@ local function preserve_or_fix_cursor()
   pcall(api.nvim_win_set_cursor, state.win, { row, col })
 end
 
+-- Shared context handed to the dashboard/*.lua section builders and key handlers.
+-- `admin(method, params)` forwards to `opts.on_admin`, which owns the actual RPC
+-- (secrets such as pair codes travel only in `params` and must be masked by the logger).
+local ctx = { state = state, ui = volt_ui, util = util }
+
+function ctx.admin(method, params)
+  if type(state.opts.on_admin) ~= 'function' then
+    vim.notify('mini-harness: admin RPC unavailable (' .. tostring(method) .. ')', vim.log.levels.WARN)
+    return
+  end
+  invoke_cb(state.opts.on_admin, method, params or {})
+end
+
+-- Per-tab data loaders, run when a tab becomes active.
+local function on_enter_tab(idx)
+  if idx == 2 then
+    fleet.on_enter(ctx)
+  elseif idx == 3 then
+    main_tab.on_enter_main(ctx)
+  elseif idx == 4 then
+    main_tab.on_enter_projects(ctx)
+  elseif idx == 5 then
+    accounts_tab.on_enter(ctx)
+  end
+end
+
+-- Key handlers for the active tab: lhs -> fn(ctx, clickable_actions).
+local function tab_keys(idx)
+  if idx == 2 then
+    return fleet.keys
+  elseif idx == 3 then
+    return main_tab.keys
+  elseif idx == 4 then
+    return main_tab.projects_keys
+  elseif idx == 5 then
+    return accounts_tab.keys
+  end
+  return {}
+end
+
 local function switch_tab(idx)
   if type(idx) ~= 'number' then
     return
@@ -287,6 +310,7 @@ local function switch_tab(idx)
   state.active_tab = idx
   render()
   focus_first_clickable()
+  on_enter_tab(idx)
 end
 
 local function make_button(label, hl, on_click)
@@ -304,27 +328,39 @@ local function build_tabs_section()
     name = 'tabs',
     lines = function()
       local inner_w = math.max(20, state.width - (state.xpad * 2))
-      local active_label = TAB_NAMES[state.active_tab] or TAB_NAMES[1]
-      local lines = volt_ui.tabs(TAB_NAMES, inner_w, {
-        active = active_label,
-        hlon = 'ExBlue',
-        hloff = 'CommentFg',
-      })
-      for row_i = 1, 3 do
-        local tab_idx = 0
-        for _, cell in ipairs(lines[row_i] or {}) do
-          if cell[2] ~= nil then
-            tab_idx = tab_idx + 1
-            local idx = tab_idx
-            cell[3] = {
-              click = function()
-                switch_tab(idx)
-              end,
-            }
-          end
+      -- Seven boxed tabs never fit; use a one-row bar. When the full labels exceed the
+      -- width, inactive tabs collapse to short labels (active tab keeps its full name).
+      local function total_width(labels)
+        local w = 0
+        for _, l in ipairs(labels) do
+          w = w + api.nvim_strwidth(l) + 2
+        end
+        return w + (#labels - 1)
+      end
+      local labels = TAB_NAMES
+      if total_width(labels) > inner_w then
+        labels = {}
+        for i, name in ipairs(TAB_NAMES) do
+          labels[i] = (i == state.active_tab) and name or TAB_SHORT[i]
         end
       end
-      return lines
+      local row = {}
+      for i, label in ipairs(labels) do
+        local idx = i
+        row[#row + 1] = {
+          ' ' .. label .. ' ',
+          (i == state.active_tab) and 'MhDashButtonActive' or 'CommentFg',
+          {
+            click = function()
+              switch_tab(idx)
+            end,
+          },
+        }
+        if i < #labels then
+          row[#row + 1] = { ' ' }
+        end
+      end
+      return { row, volt_ui.separator('─', inner_w, 'CommentFg') }
     end,
   }
 end
@@ -415,6 +451,22 @@ local function build_overview_sections(inner_w)
     }
   end
 
+  if util.admin_enabled(snap) then
+    sections[#sections + 1] = {
+      name = 'overview_quota',
+      lines = function()
+        local summary, level = accounts_tab.summary_line(state.snapshot)
+        local row = { { 'Accounts & Quotas  ', 'MhDashTitle' } }
+        if summary and summary ~= '' then
+          row[#row + 1] = { tostring(summary), util.quota_level_hl(level) }
+        else
+          row[#row + 1] = { '(no quota data — open tab 5)', 'CommentFg' }
+        end
+        return { { { '' } }, row }
+      end,
+    }
+  end
+
   sections[#sections + 1] = {
     name = 'overview_actions',
     lines = function()
@@ -458,173 +510,28 @@ local function select_mode(mode)
   invoke_cb(state.opts.on_mode_set, mode)
 end
 
-local function build_settings_sections(inner_w)
-  return {
-    {
-      name = 'settings_header',
-      lines = function()
-        return {
-          { { 'Runtime Toggles', 'MhDashTitle' } },
-          volt_ui.separator('─', inner_w, 'CommentFg'),
-        }
-      end,
-    },
-    {
-      name = 'settings_toggles',
-      lines = function()
-        local items = {
-          { key = 'thoughts', label = 'Show Thoughts' },
-          { key = 'rtk', label = 'RTK Output Condensing' },
-          { key = 'compact_native', label = 'Native Compact' },
-        }
-        local lines = {}
-        for _, item in ipairs(items) do
-          local active = get_setting(item.key)
-          local key = item.key
-          lines[#lines + 1] = {
-            volt_ui.checkbox({
-              active = active,
-              txt = item.label,
-              check = '☑',
-              uncheck = '☐',
-              hlon = 'ExGreen',
-              hloff = 'ExInactive',
-              actions = {
-                click = function()
-                  toggle_setting(key)
-                end,
-              },
-            }),
-          }
-        end
-        return lines
-      end,
-    },
-    {
-      name = 'settings_mode',
-      lines = function()
-        local current_mode = get_mode()
-        local row = {
-          { 'Permission Mode: ', 'MhDashTitle' },
-        }
-        for i, mode in ipairs(PERMISSION_MODES) do
-          local active = (mode == current_mode)
-          local m = mode
-          if i > 1 then
-            row[#row + 1] = { '  ' }
-          end
-          row[#row + 1] = {
-            (active and '[● ' or '[○ ') .. m .. ']',
-            active and 'MhDashButtonActive' or 'CommentFg',
-            {
-              click = function()
-                select_mode(m)
-              end,
-            },
-          }
-        end
-        return {
-          { { '' } },
-          volt_ui.separator('─', inner_w, 'CommentFg'),
-          row,
-          { { '' } },
-          { { 'Tip: <CR>/<Space>/Click to toggle · h/l to select mode · <Tab>/1/2/3 switch tabs · q close', 'CommentFg' } },
-        }
-      end,
-    },
-  }
-end
-
-local function build_workers_sections(inner_w)
-  return {
-    {
-      name = 'workers_toolbar',
-      lines = function()
-        local workers = get_workers()
-        return {
-          {
-            { string.format('Connected Fleet Workers (%d)  ', #workers), 'MhDashTitle' },
-            make_button('Refresh', 'ExBlue', function()
-              invoke_cb(state.opts.on_refresh_workers)
-            end),
-          },
-        }
-      end,
-    },
-    {
-      name = 'workers_table',
-      lines = function()
-        local workers = get_workers()
-        local tbl = {
-          { 'ID', 'Status', 'Tags', 'Load' },
-        }
-        if #workers == 0 then
-          tbl[#tbl + 1] = { '(none)', '—', '—', '—' }
-        else
-          for _, w in ipairs(workers) do
-            local wid = w.id
-            local function open_shell()
-              invoke_cb(state.opts.on_worker_shell, wid)
-            end
-            local click_spec = { click = open_shell, worker_id = wid }
-            tbl[#tbl + 1] = {
-              { { truncate(wid, math.max(10, math.floor(inner_w * 0.25))), 'ExBlue', click_spec } },
-              { { w.status, worker_status_hl(w.status), click_spec } },
-              { { truncate(w.tags, math.max(10, math.floor(inner_w * 0.30))), 'Normal', click_spec } },
-              { { w.load, 'CommentFg', click_spec } },
-            }
-          end
-        end
-
-        local lines = volt_ui.table(tbl, inner_w, 'ExBlue')
-
-        -- Make the whole row (including padding) clickable for real worker entries.
-        if #workers > 0 then
-          for wi, w in ipairs(workers) do
-            local line_idx = 2 + (wi * 2)
-            local row_marks = lines[line_idx]
-            if row_marks then
-              local wid = w.id
-              local click_spec = {
-                worker_id = wid,
-                click = function()
-                  invoke_cb(state.opts.on_worker_shell, wid)
-                end,
-              }
-              for _, mark in ipairs(row_marks) do
-                if mark[1] ~= '│ ' and mark[1] ~= '│' and mark[1] ~= '' then
-                  mark[2] = mark[2] or 'Normal'
-                  mark[3] = click_spec
-                end
-              end
-            end
-          end
-        end
-
-        return lines
-      end,
-    },
-    {
-      name = 'workers_hint',
-      lines = function()
-        return {
-          { { '<CR> shell · a approve · x reject · R restart · S shutdown · U update · r refresh', 'CommentFg' } },
-        }
-      end,
-    },
-  }
-end
+ctx.toggle_setting = toggle_setting
+ctx.select_mode = select_mode
 
 local function build_layout()
   local inner_w = math.max(20, state.width - (state.xpad * 2))
   local layout = { build_tabs_section() }
   local body
-  if state.active_tab == 1 then
+  local tab = state.active_tab
+  if tab == 1 then
     body = build_overview_sections(inner_w)
-  elseif state.active_tab == 2 then
-    body = build_settings_sections(inner_w)
+  elseif tab == 2 then
+    body = fleet.build_fleet_sections(inner_w, state, ctx)
+  elseif tab == 3 then
+    body = main_tab.build_main_sections(inner_w, state, ctx)
+  elseif tab == 4 then
+    body = main_tab.build_projects_sections(inner_w, state, ctx)
+  elseif tab == 5 then
+    body = accounts_tab.build_accounts_sections(inner_w, state, ctx)
+  elseif tab == 6 then
+    body = security_tab.build_security_sections(inner_w, state, ctx)
   else
-    body = build_workers_sections(inner_w)
+    body = settings_tab.build_settings_sections(inner_w, state, ctx)
   end
   for _, sec in ipairs(body) do
     layout[#layout + 1] = sec
@@ -834,7 +741,7 @@ local function setup_keymaps_and_autocmds(buf)
 
   local map_opts = { buffer = buf, silent = true, nowait = true }
 
-  -- Tab switching: 1, 2, 3, <Tab>, <S-Tab>.
+  -- Tab switching: 1-7, <Tab>, <S-Tab>.
   for i = 1, #TAB_NAMES do
     vim.keymap.set('n', tostring(i), function()
       switch_tab(i)
@@ -878,39 +785,30 @@ local function setup_keymaps_and_autocmds(buf)
   vim.keymap.set('n', '<Left>', function()
     move_col_clickable(buf, -1)
   end, map_opts)
-  vim.keymap.set('n', 'r', function()
-    if state.active_tab == 3 then
-      invoke_cb(state.opts.on_refresh_workers)
-    end
-  end, map_opts)
-
-  local function worker_at_cursor()
+  -- Row-scoped action table (worker_id / pairing_id / schedule_id) under the cursor.
+  local function actions_at_cursor()
     if not is_valid_win(state.win) then
       return nil
     end
     local row = api.nvim_win_get_cursor(state.win)[1]
     for _, item in ipairs(row_clickables(buf, row)) do
-      if type(item.actions) == 'table' and item.actions.worker_id then
-        return item.actions.worker_id
+      if type(item.actions) == 'table' and (item.actions.worker_id or item.actions.pairing_id or item.actions.schedule_id) then
+        return item.actions
       end
     end
     return nil
   end
 
-  for lhs, action in pairs({
-    a = 'approve',
-    x = 'reject',
-    R = 'restart',
-    S = 'shutdown',
-    U = 'update',
-  }) do
+  -- Tab-scoped keys (a/d/x/R/S/U/m/r). Mutating handlers always ask for confirmation
+  -- themselves and are reachable only from these dashboard keymaps.
+  for _, lhs in ipairs({ 'a', 'd', 'x', 'R', 'S', 'U', 'm', 'r' }) do
     vim.keymap.set('n', lhs, function()
-      if state.active_tab ~= 3 then
-        return
-      end
-      local wid = worker_at_cursor()
-      if wid then
-        invoke_cb(state.opts.on_worker_control, wid, action)
+      local handler = tab_keys(state.active_tab)[lhs]
+      if type(handler) == 'function' then
+        local ok, err = pcall(handler, ctx, actions_at_cursor())
+        if not ok then
+          vim.notify('volt_dashboard: ' .. tostring(err), vim.log.levels.WARN)
+        end
       end
     end, map_opts)
   end
@@ -935,16 +833,7 @@ end
 
 function M.switch_tab(tab)
   if type(tab) == 'string' then
-    local lower = tab:lower()
-    if lower == 'overview' then
-      tab = 1
-    elseif lower == 'settings' then
-      tab = 2
-    elseif lower == 'workers' then
-      tab = 3
-    else
-      tab = tonumber(tab)
-    end
+    tab = TAB_ALIASES[tab:lower()] or tonumber(tab)
   end
   if type(tab) == 'number' and M.is_open() then
     switch_tab(tab)
@@ -961,6 +850,23 @@ function M.update(snapshot)
   end
   render()
   preserve_or_fix_cursor()
+  return true
+end
+
+--- Stores an admin panel payload (`panel/update` data: accounts, pairings, main_config,
+--- schedules, projects, tokens, audit, skills) and re-renders when open.
+function M.set_panel(panel, data)
+  if type(panel) ~= 'string' or type(data) ~= 'table' then
+    return false
+  end
+  if type(state.snapshot.panels) ~= 'table' then
+    state.snapshot.panels = {}
+  end
+  state.snapshot.panels[panel] = vim.deepcopy(data)
+  if M.is_open() then
+    render()
+    preserve_or_fix_cursor()
+  end
   return true
 end
 
@@ -1002,6 +908,7 @@ function M.open(opts)
       close = M.close,
       update = M.update,
       switch_tab = M.switch_tab,
+      set_panel = M.set_panel,
     }
   end
 
@@ -1013,7 +920,7 @@ function M.open(opts)
 
   local cols = vim.o.columns
   local lines = vim.o.lines
-  state.width = math.max(20, math.min(82, cols - 6))
+  state.width = math.max(20, math.min(96, cols - 6))
   state.height = math.max(10, math.min(24, lines - 6))
   local row = math.max(0, math.floor((lines - state.height) / 2))
   local col = math.max(0, math.floor((cols - state.width) / 2))
@@ -1059,6 +966,7 @@ function M.open(opts)
 
   setup_keymaps_and_autocmds(buf)
   focus_first_clickable()
+  on_enter_tab(state.active_tab)
 
   return {
     buf = buf,
@@ -1066,6 +974,7 @@ function M.open(opts)
     close = M.close,
     update = M.update,
     switch_tab = M.switch_tab,
+    set_panel = M.set_panel,
   }
 end
 

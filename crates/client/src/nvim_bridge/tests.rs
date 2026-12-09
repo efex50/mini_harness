@@ -1979,3 +1979,377 @@ async fn admin_http_rpc_methods_and_panels_roundtrip() {
         .await;
     assert!(audit_panel["params"]["lines"].to_string().contains("#12"));
 }
+
+// ---------------------------------------------------------------------------
+// Accounts / pairings / main config / schedules (Wave C1)
+// ---------------------------------------------------------------------------
+
+fn quota_account(
+    name: &str,
+    backend: &str,
+    quotas: Vec<crate::admin_http::AdminQuotaBucket>,
+) -> crate::admin_http::AdminAccountUsage {
+    crate::admin_http::AdminAccountUsage {
+        name: name.into(),
+        backend: backend.into(),
+        enabled: true,
+        quotas,
+        ..Default::default()
+    }
+}
+
+fn bucket(
+    label: &str,
+    pct: Option<f64>,
+    detail: Option<&str>,
+) -> crate::admin_http::AdminQuotaBucket {
+    crate::admin_http::AdminQuotaBucket {
+        label: label.into(),
+        remaining_pct: pct,
+        detail: detail.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn quota_summary_and_level_are_computed_in_the_bridge() {
+    let rows = vec![
+        quota_account(
+            "work",
+            "claude",
+            vec![
+                bucket("Claude 5h", Some(72.0), None),
+                bucket("Claude 7d", Some(90.0), None),
+            ],
+        ),
+        quota_account("gem", "agy", vec![bucket("Gemini 7d", Some(40.0), None)]),
+        quota_account(
+            "opencode/deepseek",
+            "opencode",
+            vec![bucket("Balance", None, Some("¥12.30 CNY"))],
+        ),
+    ];
+    let (summary, level) = admin::compute_quota_summary(&rows);
+    assert_eq!(summary, "C72%·5h A40%·7d DS¥12.30");
+    assert_eq!(level, "warn");
+
+    let mut crit = rows.clone();
+    crit[1].quotas[0].remaining_pct = Some(7.0);
+    assert_eq!(admin::compute_quota_summary(&crit).1, "crit");
+
+    // Disabled accounts do not count; no data means "ok" and an empty digest.
+    let mut off = rows.clone();
+    off.iter_mut().for_each(|a| a.enabled = false);
+    assert_eq!(admin::compute_quota_summary(&off), (String::new(), "ok"));
+    assert_eq!(admin::compute_quota_summary(&[]), (String::new(), "ok"));
+
+    let mut healthy = rows;
+    healthy[1].quotas[0].remaining_pct = Some(95.0);
+    healthy[0]
+        .quotas
+        .iter_mut()
+        .for_each(|q| q.remaining_pct = Some(80.0));
+    assert_eq!(admin::compute_quota_summary(&healthy).1, "ok");
+}
+
+#[test]
+fn account_display_types_drop_native_and_pair_code() {
+    let accounts: Vec<crate::admin_http::AdminAccountUsage> = serde_json::from_value(json!([{
+        "name": "work", "backend": "claude", "enabled": true, "priority": 3,
+        "native": "owner@example.com 42%",
+        "quotas": [{"label": "5h", "remaining_pct": 50.0}],
+    }]))
+    .unwrap();
+    let dumped = serde_json::to_string(&accounts).unwrap();
+    assert!(
+        !dumped.contains("owner@example.com") && !dumped.contains("native"),
+        "{dumped}"
+    );
+    let pairings: Vec<crate::admin_http::AdminPairing> = serde_json::from_value(json!([{
+        "id": "pr_1", "pair_code": "PLAINCODE9", "pair_code_hint": "****E9",
+    }]))
+    .unwrap();
+    let dumped = serde_json::to_string(&pairings).unwrap();
+    assert!(
+        !dumped.contains("PLAINCODE9") && dumped.contains("****E9"),
+        "{dumped}"
+    );
+}
+
+#[tokio::test]
+async fn new_admin_rpcs_roundtrip_without_leaking_secrets() {
+    use crate::admin_http::{AdminHttpClient, AdminSecret};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let token = "mh_adm_C1_BRIDGE_SECRET";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_srv);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let mut lines = head.lines();
+                let mut parts = lines.next().unwrap_or_default().split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let target = parts.next().unwrap_or_default().to_string();
+                let content_len = lines
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = raw[header_end + 4..].to_vec();
+                while body.len() < content_len {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buf[..n]);
+                }
+                seen.lock().unwrap().push((
+                    method.clone(),
+                    target.clone(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
+                let (status, resp): (u16, &str) = match (method.as_str(), target.as_str()) {
+                    ("GET", t) if t.starts_with("/api/accounts") => (
+                        200,
+                        r#"{"accounts":[
+                          {"name":"work","backend":"claude","enabled":true,"priority":1,
+                           "native":"owner@example.com secret-native-dump",
+                           "quotas":[{"label":"Claude 5h","remaining_pct":72.0,"disabled":false},
+                                     {"label":"Claude 7d","remaining_pct":90.0,"disabled":false}]},
+                          {"name":"gem","backend":"agy","enabled":true,"priority":2,
+                           "quotas":[{"label":"Gemini 7d","remaining_pct":40.0,"disabled":false}]},
+                          {"name":"opencode/deepseek","backend":"opencode","provider_label":"opencode",
+                           "enabled":true,"priority":3,
+                           "quotas":[{"label":"Balance","remaining_pct":null,"disabled":false,"detail":"¥12.30 CNY"}]}
+                        ]}"#,
+                    ),
+                    ("GET", "/api/pairings") => (
+                        200,
+                        r#"{"pairings":[{"id":"pr_1","pair_code":"LEAKEDCODE77","pair_code_hint":"****77",
+                            "fingerprint":"SHA256:abc","hostname":"box","os":"linux","arch":"x86_64",
+                            "peer":"10.0.0.2:9","tags":["lab"],"created_at":1,"expires_at":2}]}"#,
+                    ),
+                    ("POST", "/api/pairings/pr_1/approve") => (200, r#"{"ok":true}"#),
+                    ("POST", "/api/pairings/pr_1/deny") => (200, "{}"),
+                    ("GET", "/api/main/config") => (
+                        200,
+                        r#"{"approval_mode":"ask","backend":"claude","model":"sonnet",
+                            "compact_stale_ttl_secs":{"stored":null,"effective":3600},
+                            "subagent_default_backend":"auto"}"#,
+                    ),
+                    ("PUT", "/api/main/mode") => (200, r#"{"mode":"auto-all"}"#),
+                    ("GET", "/api/main/schedules") => (
+                        200,
+                        r#"{"schedules":[{"id":"sch_1","label":"daily","prompt":"summarize\nthe day",
+                            "next_fire_unix":1700000000,"interval_secs":86400,"created_by":"admin",
+                            "reply_chat_id":987654321}]}"#,
+                    ),
+                    ("DELETE", "/api/main/schedules/sch_1") => (200, r#"{"cancelled":true}"#),
+                    _ => (404, r#"{"error":"not found"}"#),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin = Arc::new(
+        AdminHttpClient::new(
+            &format!("http://127.0.0.1:{}", addr.port()),
+            AdminSecret::new(token).unwrap(),
+            TlsClientOptions::default(),
+        )
+        .unwrap(),
+    );
+    let mut ui = Ui::new(BridgeConfig {
+        admin: Some(admin),
+        data_dir: Some(dir.path().to_path_buf()),
+        ..BridgeConfig::default()
+    });
+    let mut seen_msgs: Vec<Value> = Vec::new();
+    ui.init_native().await;
+
+    // The first poll (at init) reaches the status as a plain-text digest plus a level.
+    let status = ui
+        .notification(|m| {
+            m["method"] == "status/update"
+                && m["params"]["status"]["quota_summary"] == "C72%·5h A40%·7d DS¥12.30"
+        })
+        .await;
+    assert_eq!(status["params"]["status"]["quota_level"], "warn");
+    seen_msgs.push(status);
+    let accounts = ui
+        .notification(|m| m["method"] == "panel/update" && m["params"]["panel"] == "accounts")
+        .await;
+    assert_eq!(accounts["params"]["data"]["accounts"][0]["name"], "work");
+    assert_eq!(accounts["params"]["data"]["quota_level"], "warn");
+    seen_msgs.push(accounts);
+
+    // `refresh: true` is forwarded as `?refresh=1`.
+    let res = ui
+        .request("admin/accounts_usage", json!({"refresh": true}))
+        .await;
+    assert_eq!(res["result"]["accepted"], true);
+    seen_msgs.push(
+        ui.notification(|m| m["method"] == "panel/update" && m["params"]["panel"] == "accounts")
+            .await,
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.1 == "/api/accounts?refresh=1")
+    );
+
+    // Pairings: only the hint reaches Lua.
+    ui.request("admin/pairings_list", json!({})).await;
+    let pairings = ui
+        .notification(|m| m["method"] == "panel/update" && m["params"]["panel"] == "pairings")
+        .await;
+    assert_eq!(
+        pairings["params"]["data"]["pairings"][0]["pair_code_hint"],
+        "****77"
+    );
+    seen_msgs.push(pairings);
+
+    // Approve: the human-typed code is sent once to the server and kept nowhere.
+    let typed = "XK-4821-TYPED";
+    ui.request(
+        "admin/pairing_approve",
+        json!({"id": "pr_1", "pair_code": typed, "expected_fingerprint": "SHA256:abc", "approved_tags": ["prod"]}),
+    )
+    .await;
+    ui.expect_text("pairing pr_1 approve: approved").await;
+    {
+        let reqs = seen.lock().unwrap();
+        let approve = reqs
+            .iter()
+            .find(|r| r.1 == "/api/pairings/pr_1/approve")
+            .expect("approve request");
+        assert_eq!(approve.0, "POST");
+        let body: Value = serde_json::from_str(&approve.2).unwrap();
+        assert_eq!(body["pair_code"], typed);
+        assert_eq!(body["expected_fingerprint"], "SHA256:abc");
+        assert_eq!(body["approved_tags"], json!(["prod"]));
+    }
+    for bad in [
+        json!({"id": "../x", "pair_code": "A1"}),
+        json!({"id": "pr_1", "pair_code": ""}),
+    ] {
+        assert!(
+            ui.request("admin/pairing_approve", bad)
+                .await
+                .get("error")
+                .is_some()
+        );
+    }
+    ui.request("admin/pairing_deny", json!({"id": "pr_1"}))
+        .await;
+    ui.expect_text("pairing pr_1 deny: denied").await;
+
+    // Main config and mode (auto-all needs an explicit confirmation).
+    ui.request("admin/main_config", json!({})).await;
+    let cfg = ui
+        .notification(|m| m["method"] == "panel/update" && m["params"]["panel"] == "main_config")
+        .await;
+    assert_eq!(cfg["params"]["data"]["config"]["approval_mode"], "ask");
+    assert_eq!(
+        cfg["params"]["data"]["config"]["compact_stale_ttl_secs"]["effective"],
+        3600
+    );
+    seen_msgs.push(cfg);
+    for bad in [json!({"mode": "auto-all"}), json!({"mode": "yolo"})] {
+        assert!(
+            ui.request("admin/main_mode_set", bad)
+                .await
+                .get("error")
+                .is_some()
+        );
+    }
+    ui.request(
+        "admin/main_mode_set",
+        json!({"mode": "auto-all", "confirm": "auto-all"}),
+    )
+    .await;
+    ui.expect_text("main mode auto-all: ok").await;
+    {
+        let reqs = seen.lock().unwrap();
+        let put = reqs
+            .iter()
+            .find(|r| r.0 == "PUT")
+            .expect("PUT /api/main/mode");
+        assert_eq!(put.1, "/api/main/mode");
+        let body: Value = serde_json::from_str(&put.2).unwrap();
+        assert_eq!(body, json!({"mode": "auto-all", "confirm": "auto-all"}));
+    }
+
+    // Schedules.
+    ui.request("admin/schedules_list", json!({})).await;
+    let schedules = ui
+        .notification(|m| m["method"] == "panel/update" && m["params"]["panel"] == "schedules")
+        .await;
+    assert_eq!(schedules["params"]["data"]["schedules"][0]["id"], "sch_1");
+    seen_msgs.push(schedules);
+    ui.request("admin/schedule_cancel", json!({"id": "sch_1"}))
+        .await;
+    ui.expect_text("schedule sch_1 cancel: cancelled").await;
+    assert!(
+        ui.request("admin/schedule_cancel", json!({"id": "../etc"}))
+            .await
+            .get("error")
+            .is_some()
+    );
+
+    // Nothing the UI received carries the token, a full pair code, `native` or the chat id.
+    seen_msgs.extend(ui.notifications.iter().cloned());
+    for msg in &seen_msgs {
+        let text = msg.to_string();
+        for secret in [
+            token,
+            "LEAKEDCODE77",
+            typed,
+            "owner@example.com",
+            "secret-native-dump",
+            "987654321",
+        ] {
+            assert!(!text.contains(secret), "leaked `{secret}` in {text}");
+        }
+        assert!(
+            !text.contains("\"native\"") && !text.contains("\"pair_code\""),
+            "{text}"
+        );
+    }
+}
