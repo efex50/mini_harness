@@ -5,6 +5,7 @@ pub mod events;
 pub mod httpc;
 pub mod inventory;
 mod leases;
+pub mod pairing;
 pub use events::FleetEvent;
 pub use leases::LeaseGrantRequest;
 pub mod registry;

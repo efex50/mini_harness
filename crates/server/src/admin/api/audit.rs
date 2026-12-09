@@ -40,6 +40,13 @@ pub(super) fn admin_audit_action(method: &str, path: &str) -> (String, Option<St
         ["telegram"] if method == "PUT" => ("telegram.update".to_string(), None),
         ["telegram", "test"] if method == "POST" => ("telegram.test".to_string(), None),
         ["enroll"] if method == "POST" => ("token.enroll".to_string(), None),
+        ["pairings", "approve"] if method == "POST" => ("worker.pair.approve".to_string(), None),
+        ["pairings", id, "approve"] if method == "POST" => {
+            ("worker.pair.approve".to_string(), Some((*id).to_string()))
+        }
+        ["pairings", id, "deny"] if method == "POST" => {
+            ("worker.pair.deny".to_string(), Some((*id).to_string()))
+        }
         ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
         ["workers", id, "shell", "ticket"] if method == "POST" => {
@@ -362,6 +369,7 @@ pub(super) fn record_admin_audit(
             "revoked",
             "audit_head",
             "created",
+            "pair_id",
         ] {
             if let Some(v) = resp_body.get(key) {
                 detail.insert(key.to_string(), v.clone());

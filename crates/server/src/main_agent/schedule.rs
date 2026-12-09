@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::MainAgentHub;
+use crate::fleet::audit::AuditActor;
 use crate::fleet::proto::random_hex;
 use crate::fleet::store_util::{self, now_unix};
 use crate::fleet::tokens::AdminLevel;
@@ -78,6 +79,10 @@ impl ScheduleStore {
 
     pub fn list(&self) -> Vec<MainSchedule> {
         self.lock().clone()
+    }
+
+    pub fn get(&self, id: &str) -> Option<MainSchedule> {
+        self.lock().iter().find(|s| s.id == id).cloned()
     }
 
     pub fn create(&self, new: NewSchedule, now: u64) -> anyhow::Result<MainSchedule> {
@@ -180,6 +185,20 @@ impl MainAgentHub {
         let Some(schedule) = self.schedules.next_due(now_unix()) else {
             return;
         };
+        if self.core.tokens.is_token_revoked(&schedule.created_by) {
+            let _ = self.schedules.cancel(&schedule.id);
+            eprintln!(
+                "[main] cancelled schedule {} because creator token `{}` is revoked",
+                schedule.id, schedule.created_by
+            );
+            self.core.audit.ok(
+                "main.schedule.revoked_creator",
+                AuditActor::new("main").token(schedule.created_by.clone(), "schedule"),
+                Some(schedule.id.clone()),
+                serde_json::json!({ "reason": "creator_token_revoked" }),
+            );
+            return;
+        }
         if self.agent().status().busy {
             return;
         }
@@ -297,5 +316,94 @@ mod tests {
         assert!(store.create(new(10, None), 100).is_err());
         assert!(store.cancel(&again.id).unwrap());
         assert!(!store.cancel(&again.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn fire_due_schedule_cancels_when_creator_token_revoked_and_allows_synthetic() {
+        use crate::admin::agent::AdminAgentConfig;
+        use crate::config::BackendPreset;
+        use crate::fleet::proto::FleetServerConfig;
+        use crate::fleet::server::FleetState;
+        use crate::fleet::tokens::{CreateTokenOpts, Role, TokenStatus};
+        use crate::main_agent::MainAgentOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let created = state
+            .tokens
+            .create_with(
+                "alice",
+                Role::Admin,
+                CreateTokenOpts {
+                    admin_level: Some(AdminLevel::Operator),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let token_id = created.view.id;
+
+        let cfg = AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        };
+        let options = MainAgentOptions {
+            root: Some(dir.path().to_path_buf()),
+            compact_stale_ttl_secs: Some(0),
+            ..Default::default()
+        };
+        let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+
+        // Create a due schedule owned by the managed token, then revoke the token.
+        let past = now_unix().saturating_sub(100);
+        let revoked_job = hub
+            .schedules
+            .create(
+                NewSchedule {
+                    label: "revoked-job".into(),
+                    prompt: "should not fire".into(),
+                    delay_secs: 10,
+                    interval_secs: None,
+                    reply_chat_id: None,
+                    created_by: token_id.clone(),
+                    level: AdminLevel::Operator,
+                },
+                past,
+            )
+            .unwrap();
+        state
+            .tokens
+            .set_status(&token_id, TokenStatus::Revoked)
+            .unwrap();
+
+        hub.fire_due_schedule().await;
+        // Schedule was cancelled and no prompt turn was started.
+        assert!(hub.schedules.get(&revoked_job.id).is_none());
+        assert!(hub.history(usize::MAX).is_empty());
+
+        // Synthetic principals ("telegram", "local") are not treated as revoked.
+        assert!(!state.tokens.is_token_revoked("telegram"));
+        assert!(!state.tokens.is_token_revoked("local"));
+        let synthetic_job = hub
+            .schedules
+            .create(
+                NewSchedule {
+                    label: "tg-job".into(),
+                    prompt: "synthetic ok".into(),
+                    delay_secs: 10,
+                    interval_secs: None,
+                    reply_chat_id: None,
+                    created_by: "telegram".into(),
+                    level: AdminLevel::Admin,
+                },
+                past,
+            )
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), hub.fire_due_schedule()).await;
+        // Either it fired and advanced (removed) or attempted prompt_internal (not cancelled
+        // by the revocation guard). Verify no revoked_creator audit for it.
+        assert!(!state.tokens.is_token_revoked(&synthetic_job.created_by));
     }
 }

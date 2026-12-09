@@ -14,6 +14,15 @@ pub const FLEET_PROTO_VERSION: u32 = 1;
 pub const WORKER_AUTH_ACTIVATE: &str = "activate";
 pub const WORKER_AUTH_ED25519: &str = "ed25519";
 pub const WORKER_AUTH_ROTATE: &str = "rotate";
+pub const WORKER_AUTH_PAIR: &str = "pair";
+
+pub const PAIR_AUTH_TRANSCRIPT_ID: &str = "__pair__";
+pub const PAIR_CODE_TTL_SECS: u64 = 600;
+pub const PAIR_MAX_PENDING: usize = 5;
+pub const PAIR_MAX_PENDING_PER_IP: usize = 2;
+pub const PAIR_MAX_ATTEMPTS_PER_MIN: u32 = 5;
+pub const PAIR_KEEPALIVE_SECS: u64 = 30;
+pub const PAIR_READ_TIMEOUT_SECS: u64 = 90;
 
 /// Authentication mode advertised by a worker in `WorkerHello`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +31,7 @@ pub enum WorkerAuthMode {
     Activate,
     Ed25519,
     Rotate,
+    Pair,
 }
 
 impl WorkerAuthMode {
@@ -30,6 +40,7 @@ impl WorkerAuthMode {
             Self::Activate => WORKER_AUTH_ACTIVATE,
             Self::Ed25519 => WORKER_AUTH_ED25519,
             Self::Rotate => WORKER_AUTH_ROTATE,
+            Self::Pair => WORKER_AUTH_PAIR,
         }
     }
 }
@@ -48,6 +59,7 @@ impl std::str::FromStr for WorkerAuthMode {
             WORKER_AUTH_ACTIVATE => Ok(Self::Activate),
             WORKER_AUTH_ED25519 => Ok(Self::Ed25519),
             WORKER_AUTH_ROTATE => Ok(Self::Rotate),
+            WORKER_AUTH_PAIR => Ok(Self::Pair),
             other => bail!("unknown worker auth mode `{other}`"),
         }
     }
@@ -67,6 +79,87 @@ pub struct AuthResponse {
     #[serde(rename = "type")]
     pub msg_type: String,
     pub signature: String,
+}
+
+/// Server -> worker line indicating the worker is pending pairing approval.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairPending {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub pair_code: String,
+    pub fingerprint: String,
+    pub expires_in_secs: u64,
+}
+
+/// Server -> worker keepalive line sent while waiting for pairing approval.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairWait {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+}
+
+const PAIR_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Generates a random 8-character Crockford base32 pairing code formatted as `XXXX-XXXX`.
+pub fn generate_pair_code() -> anyhow::Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; 5];
+    rng.fill(&mut buf)
+        .map_err(|_| anyhow::anyhow!("CSPRNG random fill failed"))?;
+    let val = ((buf[0] as u64) << 32)
+        | ((buf[1] as u64) << 24)
+        | ((buf[2] as u64) << 16)
+        | ((buf[3] as u64) << 8)
+        | (buf[4] as u64);
+    let mut canonical = String::with_capacity(8);
+    for i in 0..8 {
+        let idx = ((val >> (35 - i * 5)) & 0x1f) as usize;
+        canonical.push(PAIR_CODE_ALPHABET[idx] as char);
+    }
+    Ok(format_pair_code(&canonical))
+}
+
+/// Normalizes a user-entered pairing code to its 8-character canonical Crockford base32 form.
+pub fn normalize_pair_code(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(8);
+    for ch in raw.trim().chars() {
+        if ch == '-' || ch.is_ascii_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii() {
+            return None;
+        }
+        let mapped = match ch.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        };
+        if !PAIR_CODE_ALPHABET.contains(&(mapped as u8)) {
+            return None;
+        }
+        if out.len() >= 8 {
+            return None;
+        }
+        out.push(mapped);
+    }
+    if out.len() == 8 { Some(out) } else { None }
+}
+
+/// Formats an 8-character canonical pairing code as `XXXX-XXXX`.
+pub fn format_pair_code(canonical: &str) -> String {
+    if canonical.len() == 8 && canonical.is_ascii() {
+        format!("{}-{}", &canonical[..4], &canonical[4..])
+    } else {
+        let mut chars = canonical.chars();
+        let head: String = chars.by_ref().take(4).collect();
+        let tail: String = chars.collect();
+        if tail.is_empty() {
+            head
+        } else {
+            format!("{head}-{tail}")
+        }
+    }
 }
 
 /// Builds the domain-separated transcript bytes signed during Ed25519 worker authentication.
@@ -1436,11 +1529,33 @@ mod tests {
         assert_eq!(WorkerAuthMode::Activate.as_str(), WORKER_AUTH_ACTIVATE);
         assert_eq!(WorkerAuthMode::Ed25519.as_str(), WORKER_AUTH_ED25519);
         assert_eq!(WorkerAuthMode::Rotate.as_str(), WORKER_AUTH_ROTATE);
+        assert_eq!(WorkerAuthMode::Pair.as_str(), WORKER_AUTH_PAIR);
         assert_eq!(
             "ed25519".parse::<WorkerAuthMode>().unwrap(),
             WorkerAuthMode::Ed25519
         );
+        assert_eq!(
+            "pair".parse::<WorkerAuthMode>().unwrap(),
+            WorkerAuthMode::Pair
+        );
         assert!("bad".parse::<WorkerAuthMode>().is_err());
+
+        let pending = PairPending {
+            msg_type: "pair_pending".to_string(),
+            pair_code: "ABCD-EFGH".to_string(),
+            fingerprint: "1234-5678-9ABC-DEF0".to_string(),
+            expires_in_secs: PAIR_CODE_TTL_SECS,
+        };
+        let pending_roundtrip: PairPending =
+            serde_json::from_str(&serde_json::to_string(&pending).unwrap()).unwrap();
+        assert_eq!(pending_roundtrip, pending);
+
+        let wait = PairWait {
+            msg_type: "pair_wait".to_string(),
+        };
+        let wait_roundtrip: PairWait =
+            serde_json::from_str(&serde_json::to_string(&wait).unwrap()).unwrap();
+        assert_eq!(wait_roundtrip, wait);
 
         let chal = AuthChallenge {
             msg_type: "auth_challenge".to_string(),
@@ -1476,7 +1591,16 @@ mod tests {
         }
         assert!(PortAllowlist::parse("").unwrap().is_empty());
         assert!(!PortAllowlist::default().contains(80));
-        for bad in ["0", "70000", "a", "90-80", "1-", "-5", "80;81", "10.0.0.1:80"] {
+        for bad in [
+            "0",
+            "70000",
+            "a",
+            "90-80",
+            "1-",
+            "-5",
+            "80;81",
+            "10.0.0.1:80",
+        ] {
             assert!(PortAllowlist::parse(bad).is_err(), "{bad}");
         }
     }
@@ -1488,5 +1612,52 @@ mod tests {
         assert_eq!(decode_tunnel_chunk(&b64_encode(b"hi")).unwrap(), b"hi");
         assert!(decode_tunnel_chunk(&b64_encode(&vec![1; TUNNEL_CHUNK_BYTES])).is_some());
         assert!(decode_tunnel_chunk(&b64_encode(&vec![1; TUNNEL_CHUNK_BYTES + 1])).is_none());
+    }
+
+    #[test]
+    fn pair_code_generate_format_and_alphabet() {
+        for _ in 0..64 {
+            let code = generate_pair_code().unwrap();
+            assert_eq!(code.len(), 9);
+            assert_eq!(&code[4..5], "-");
+            for (i, b) in code.bytes().enumerate() {
+                if i == 4 {
+                    continue;
+                }
+                assert!(
+                    PAIR_CODE_ALPHABET.contains(&b),
+                    "unexpected byte {b:?} in pair code `{code}`"
+                );
+                assert!(!matches!(b, b'I' | b'L' | b'O' | b'U'));
+            }
+            let norm = normalize_pair_code(&code).unwrap();
+            assert_eq!(norm.len(), 8);
+            assert_eq!(format_pair_code(&norm), code);
+        }
+    }
+
+    #[test]
+    fn pair_code_normalize_aliases_and_validation() {
+        assert_eq!(
+            normalize_pair_code("abcd-efgh").as_deref(),
+            Some("ABCDEFGH")
+        );
+        assert_eq!(
+            normalize_pair_code("  ab cd - ef gh  ").as_deref(),
+            Some("ABCDEFGH")
+        );
+        assert_eq!(
+            normalize_pair_code("oOiIlL-01").as_deref(),
+            Some("00111101")
+        );
+        assert_eq!(format_pair_code("00111101"), "0011-1101");
+
+        assert!(normalize_pair_code("").is_none());
+        assert!(normalize_pair_code("ABCD-EFG").is_none());
+        assert!(normalize_pair_code("ABCD-EFGHJ").is_none());
+        assert!(normalize_pair_code("ABCD-EFGU").is_none());
+        assert!(normalize_pair_code("abcd-efgu").is_none());
+        assert!(normalize_pair_code("ABCD-EFG!").is_none());
+        assert!(normalize_pair_code("ABCD-EFGÜ").is_none());
     }
 }

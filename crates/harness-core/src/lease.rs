@@ -168,7 +168,10 @@ impl LeaseStore {
                 lease.capability.as_str(),
                 CAP_FILES_READ | CAP_FILES_WRITE | CAP_SHELL
             ) {
-                bail!("capability `{}` cannot carry a path scope", lease.capability);
+                bail!(
+                    "capability `{}` cannot carry a path scope",
+                    lease.capability
+                );
             }
         }
         if lease.worker_id != worker_id {
@@ -607,7 +610,10 @@ mod tests {
         let mut as_v1 = v2.clone();
         as_v1.scope = None;
         assert_ne!(as_v1.signed_bytes(), v2.signed_bytes());
-        assert!(!as_v1.verify(&key), "stripping the scope breaks the signature");
+        assert!(
+            !as_v1.verify(&key),
+            "stripping the scope breaks the signature"
+        );
 
         // A v1 signature cannot be upgraded into a scoped lease.
         let mut upgraded = v1.clone();
@@ -667,10 +673,7 @@ mod tests {
             s.grant(t, "w1", 900, &[key.clone()], 1000, Instant::now())
                 .is_err()
         );
-        assert!(
-            s.grant(l, "w1", 900, &[key], 1000, Instant::now())
-                .is_ok()
-        );
+        assert!(s.grant(l, "w1", 900, &[key], 1000, Instant::now()).is_ok());
     }
 
     #[test]
@@ -695,8 +698,7 @@ mod tests {
 
         let mut v2 = scoped("l2", "files.read", "/srv/x");
         v2.sign(&pkcs8).unwrap();
-        let back: TaskLease =
-            serde_json::from_str(&serde_json::to_string(&v2).unwrap()).unwrap();
+        let back: TaskLease = serde_json::from_str(&serde_json::to_string(&v2).unwrap()).unwrap();
         assert_eq!(back, v2);
         assert!(back.verify(&key));
 
@@ -715,10 +717,18 @@ mod tests {
             (scoped("b", "files.write", "/srv/x"), true, "write scope"),
             (scoped("c", "shell", "/srv/x"), true, "shell scope"),
             (scoped("d", "files.read", "srv/x"), false, "relative"),
-            (scoped("e", "files.read", "/srv/../etc"), false, "parent dir"),
+            (
+                scoped("e", "files.read", "/srv/../etc"),
+                false,
+                "parent dir",
+            ),
             (scoped("f", "files.read", "/srv/x\n"), false, "control char"),
             (scoped("g", "files.read", &long), false, "too long"),
-            (scoped("h", "action:deploy", "/srv/x"), false, "action cannot be scoped"),
+            (
+                scoped("h", "action:deploy", "/srv/x"),
+                false,
+                "action cannot be scoped",
+            ),
         ];
         let mut s = LeaseStore::new();
         for (mut l, ok, why) in cases {

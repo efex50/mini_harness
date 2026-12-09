@@ -89,6 +89,7 @@ pub fn scope_rule<'a>(method: &str, path: &'a str) -> ScopeRule<'a> {
         ("GET", ["exec", id] | ["exec", id, "stream"]) | ("POST", ["exec", id, "cancel"]) => {
             ScopeRule::Bulk(id)
         }
+        (_, ["pairings", ..]) | ("GET" | "POST", ["enroll"]) => ScopeRule::Deny,
         _ => ScopeRule::Deny,
     }
 }
@@ -173,7 +174,8 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("POST", ["workers", _, "leases"]) | ("DELETE", ["workers", _, "leases", _]) => {
             AdminLevel::Admin
         }
-        ("POST", ["enroll"]) => AdminLevel::Admin,
+        ("GET" | "POST", ["enroll"]) => AdminLevel::Admin,
+        (_, ["pairings", ..]) => AdminLevel::Admin,
         ("POST", ["workers", _, "approve" | "reject"]) => AdminLevel::Admin,
         (
             "POST",
@@ -446,6 +448,13 @@ mod tests {
             ("GET", "/api/projects/p/skills", Admin),
             ("PUT", "/api/projects/p/skills/a", Admin),
             ("DELETE", "/api/projects/p/skills/a", Admin),
+            // Device pairing & enroll listing are strictly Admin-only.
+            ("GET", "/api/enroll", Admin),
+            ("POST", "/api/enroll", Admin),
+            ("GET", "/api/pairings", Admin),
+            ("POST", "/api/pairings/approve", Admin),
+            ("POST", "/api/pairings/pr_deadbeef/approve", Admin),
+            ("POST", "/api/pairings/pr_deadbeef/deny", Admin),
             // Unknown mutating routes fail closed to admin.
             ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),
@@ -455,5 +464,20 @@ mod tests {
             assert_eq!(required_level(m, p), want, "{m} {p}");
         }
         assert!(Viewer < Operator && Operator < Admin);
+    }
+
+    #[test]
+    fn pairing_and_enroll_routes_deny_scoped_sessions() {
+        for (m, p) in [
+            ("GET", "/api/enroll"),
+            ("POST", "/api/enroll"),
+            ("GET", "/api/pairings"),
+            ("POST", "/api/pairings/approve"),
+            ("POST", "/api/pairings/pr_12345678/approve"),
+            ("POST", "/api/pairings/pr_12345678/deny"),
+        ] {
+            assert_eq!(scope_rule(m, p), ScopeRule::Deny, "{m} {p}");
+            assert_eq!(required_level(m, p), Admin, "{m} {p}");
+        }
     }
 }

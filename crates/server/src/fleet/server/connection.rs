@@ -1,12 +1,29 @@
 use super::*;
+use tokio::io::AsyncBufReadExt;
 
 /// Handles a fleet worker connection after its `worker_hello` handshake line has been parsed.
 pub async fn handle_worker<R, W>(
+    reader: R,
+    writer: W,
+    peer: SocketAddr,
+    state: Arc<FleetState>,
+    hello: WorkerHello,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    handle_worker_with_tls(reader, writer, peer, state, hello, false).await
+}
+
+/// Handles a fleet worker connection with explicit knowledge of whether TLS is active on the transport.
+pub async fn handle_worker_with_tls<R, W>(
     reader: R,
     mut writer: W,
     peer: SocketAddr,
     state: Arc<FleetState>,
     mut hello: WorkerHello,
+    tls_active: bool,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -676,6 +693,404 @@ where
             }
 
             (principal_id, principal_name)
+        }
+        Some(WORKER_AUTH_PAIR) => {
+            if !tls_active {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "pair" }),
+                    "tls_required",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "tls_required",
+                    "worker pairing requires a TLS-encrypted connection",
+                )
+                .await;
+                return Ok(());
+            }
+            if !state.check_pair_rate(peer.ip()) {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "pair" }),
+                    "pair_rate_limited",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "rate_limited",
+                    "too many pairing attempts from this address; retry later",
+                )
+                .await;
+                return Ok(());
+            }
+            let Some(pubkey) = hello
+                .pubkey
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "pair" }),
+                    "missing_pubkey",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "worker Ed25519 public key is required",
+                )
+                .await;
+                return Ok(());
+            };
+            let raw_pubkey = match identity::validate_pubkey_b64(pubkey) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker").peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": "pair" }),
+                        "invalid_pubkey",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
+                        "unauthorized",
+                        "invalid worker Ed25519 public key",
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+            let normalized_tags = match normalize_tags(&hello.tags) {
+                Ok(tags) => tags,
+                Err(err) => {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker").peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": "pair", "error": format!("{err:#}") }),
+                        "invalid_tags",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
+                        "invalid_tags",
+                        &format!("invalid worker tags: {err:#}"),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+            if let Err(err) = state.inventory.ensure_activation_capacity(false) {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "pair", "error": format!("{err:#}") }),
+                    "inventory_full",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "capacity",
+                    &format!("worker registration refused: {err:#}"),
+                )
+                .await;
+                return Ok(());
+            }
+            if let Err(err) = state.pairings.has_capacity_for_ip(peer.ip(), pubkey) {
+                let reason = match err {
+                    PairCreateError::CapacityFull => "pair_capacity_full",
+                    PairCreateError::PerIpCapacityFull => "pair_ip_capacity_full",
+                    PairCreateError::AlreadyPending => "pair_already_pending",
+                    PairCreateError::RngFailed(_) => "pair_rng_failed",
+                };
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "pair" }),
+                    reason,
+                );
+                write_welcome_err(&mut writer, None, "capacity", &err.to_string()).await;
+                return Ok(());
+            }
+
+            let fingerprint = identity::pubkey_fingerprint(&raw_pubkey);
+            let challenge = random_hex_secure(32)?;
+            write_json_line(
+                &mut writer,
+                &AuthChallenge {
+                    msg_type: "auth_challenge".to_string(),
+                    challenge: challenge.clone(),
+                },
+            )
+            .await?;
+
+            let resp_line = match tokio::time::timeout(
+                Duration::from_secs(10),
+                read_line_capped(&mut buf_reader, 16 * 1024),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => line,
+                _ => {
+                    state.audit.denied_coalesced(
+                        "auth.worker",
+                        AuditActor::new("worker").peer(peer),
+                        peer.ip(),
+                        json!({ "auth_mode": "pair" }),
+                        "invalid_signature",
+                    );
+                    write_welcome_err(
+                        &mut writer,
+                        None,
+                        "unauthorized",
+                        "worker authentication challenge failed",
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+
+            let sig_ok = serde_json::from_str::<AuthResponse>(resp_line.trim())
+                .ok()
+                .filter(|r| r.msg_type == "auth_response")
+                .is_some_and(|r| {
+                    identity::verify_auth_signature(
+                        pubkey,
+                        PAIR_AUTH_TRANSCRIPT_ID,
+                        &challenge,
+                        &hello.nonce,
+                        None,
+                        &r.signature,
+                    )
+                    .is_ok()
+                });
+            if !sig_ok {
+                state.audit.denied_coalesced(
+                    "auth.worker",
+                    AuditActor::new("worker").peer(peer),
+                    peer.ip(),
+                    json!({ "auth_mode": "pair" }),
+                    "invalid_signature",
+                );
+                write_welcome_err(
+                    &mut writer,
+                    None,
+                    "unauthorized",
+                    "worker authentication failed",
+                )
+                .await;
+                return Ok(());
+            }
+
+            let worker_name = hello
+                .worker_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let created = match state.pairings.create(
+                CreatePairingParams {
+                    pubkey_b64: pubkey.to_string(),
+                    fingerprint: fingerprint.clone(),
+                    worker_name: worker_name.clone(),
+                    hostname: hello.hostname.clone(),
+                    os: hello.os.clone(),
+                    arch: hello.arch.clone(),
+                    version: hello.version.clone(),
+                    peer,
+                    tags: normalized_tags.clone(),
+                },
+                PAIR_CODE_TTL_SECS,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    write_welcome_err(&mut writer, None, "capacity", &err.to_string()).await;
+                    return Ok(());
+                }
+            };
+
+            let pair_id = created.view.id.clone();
+            let mut decision_rx = created.decision_rx;
+
+            if write_json_line(
+                &mut writer,
+                &PairPending {
+                    msg_type: "pair_pending".to_string(),
+                    pair_code: created.view.pair_code.clone(),
+                    fingerprint: created.view.fingerprint.clone(),
+                    expires_in_secs: PAIR_CODE_TTL_SECS,
+                },
+            )
+            .await
+            .is_err()
+            {
+                state.pairings.cancel_if_present(&pair_id);
+                return Ok(());
+            }
+
+            // NEVER log `pair_code` in audit records.
+            state.audit.ok(
+                "worker.pair_requested",
+                AuditActor::new("worker").peer(peer),
+                Some(pair_id.clone()),
+                json!({
+                    "pair_id": pair_id,
+                    "fingerprint": created.view.fingerprint,
+                    "worker_name": created.view.worker_name,
+                    "hostname": created.view.hostname,
+                    "os": created.view.os,
+                    "arch": created.view.arch,
+                    "tags": created.view.tags,
+                    "expires_at": created.view.expires_at,
+                }),
+            );
+
+            state.emit_fleet_event(FleetEvent::PairingPending {
+                pair_id: created.view.id.clone(),
+                pair_code: created.view.pair_code.clone(),
+                fingerprint: created.view.fingerprint.clone(),
+                worker_name: created.view.worker_name.clone(),
+                hostname: created.view.hostname.clone(),
+                os: created.view.os.clone(),
+                arch: created.view.arch.clone(),
+                peer: created.view.peer.clone(),
+                tags: created.view.tags.clone(),
+                expires_at: created.view.expires_at,
+                ts_ms: now_ms(),
+            });
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(PAIR_CODE_TTL_SECS);
+            let mut keepalive = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(PAIR_KEEPALIVE_SECS),
+                Duration::from_secs(PAIR_KEEPALIVE_SECS),
+            );
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            let (approved_id, approved_principal_id, approved_principal_name) = loop {
+                tokio::select! {
+                    decision = &mut decision_rx => {
+                        match decision {
+                            Ok(PairDecision::Approved { worker_id, .. }) => {
+                                let pid = format!("wid:{worker_id}");
+                                let pname = format!("Ed25519 ({worker_id})");
+                                break (worker_id, pid, pname);
+                            }
+                            Ok(PairDecision::Denied { .. }) => {
+                                write_welcome_err(
+                                    &mut writer,
+                                    None,
+                                    "pair_denied",
+                                    "pairing request was denied by an administrator",
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                write_welcome_err(
+                                    &mut writer,
+                                    None,
+                                    "pair_expired",
+                                    "pairing request closed",
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    read_res = buf_reader.fill_buf() => {
+                        match read_res {
+                            Ok(buf) if !buf.is_empty() => {
+                                let n = buf.len();
+                                buf_reader.consume(n);
+                            }
+                            _ => {
+                                if state.pairings.cancel_if_present(&pair_id).is_some() {
+                                    state.audit.ok(
+                                        "worker.pair_cancelled",
+                                        AuditActor::new("worker").peer(peer),
+                                        Some(pair_id.clone()),
+                                        json!({
+                                            "pair_id": pair_id,
+                                            "reason": "disconnect",
+                                        }),
+                                    );
+                                    state.emit_fleet_event(FleetEvent::PairingResolved {
+                                        pair_id: pair_id.clone(),
+                                        worker_id: None,
+                                        approved: false,
+                                        by: "worker".to_string(),
+                                        source: "disconnect".to_string(),
+                                    });
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        if state.pairings.expire_if_present(&pair_id).is_some() {
+                            state.audit.ok(
+                                "worker.pair_expired",
+                                AuditActor::system(),
+                                Some(pair_id.clone()),
+                                json!({ "pair_id": pair_id }),
+                            );
+                            state.emit_fleet_event(FleetEvent::PairingResolved {
+                                pair_id: pair_id.clone(),
+                                worker_id: None,
+                                approved: false,
+                                by: "system".to_string(),
+                                source: "expired".to_string(),
+                            });
+                        }
+                        write_welcome_err(
+                            &mut writer,
+                            None,
+                            "pair_expired",
+                            "pairing request expired",
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    _ = keepalive.tick() => {
+                        if write_json_line(
+                            &mut writer,
+                            &PairWait {
+                                msg_type: "pair_wait".to_string(),
+                            },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            if state.pairings.cancel_if_present(&pair_id).is_some() {
+                                state.emit_fleet_event(FleetEvent::PairingResolved {
+                                    pair_id: pair_id.clone(),
+                                    worker_id: None,
+                                    approved: false,
+                                    by: "worker".to_string(),
+                                    source: "disconnect".to_string(),
+                                });
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+
+            hello.id = approved_id;
+            (approved_principal_id, approved_principal_name)
         }
         None => {
             // G10: per-IP rate limit on legacy/enrollment attempts. Already-approved

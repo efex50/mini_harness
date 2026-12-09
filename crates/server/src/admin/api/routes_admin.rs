@@ -32,6 +32,107 @@ pub(super) async fn dispatch(
         ("GET", "/api/tokens") => {
             HttpResponse::json(200, &json!({ "tokens": app.core.list_tokens() }))
         }
+        ("GET", "/api/pairings") => {
+            HttpResponse::json(200, &json!({ "pairings": app.core.list_pairings() }))
+        }
+        ("POST", "/api/pairings/approve") => {
+            let body: PairApproveBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(_) => return Some(HttpResponse::error_json(400, "invalid JSON body")),
+            };
+            let Some(code) = body
+                .pair_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(HttpResponse::error_json(400, "pair_code is required"));
+            };
+            if let Some(ref tags) = body.approved_tags
+                && let Err(msg) = validate_tag_list("approved_tags", tags)
+            {
+                return Some(HttpResponse::error_json(400, &msg));
+            }
+            match app.core.approve_pairing(
+                None,
+                Some(code),
+                body.fingerprint.as_deref(),
+                body.approved_tags,
+                &identity.principal.token_name,
+                "web",
+            ) {
+                Ok((worker, pair_id)) => HttpResponse::json(
+                    200,
+                    &json!({ "ok": true, "pair_id": pair_id, "worker": worker }),
+                ),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/pairings/") && p.ends_with("/approve") => {
+            let Some(id) = strip_segment(p, "/api/pairings/", "/approve") else {
+                return Some(HttpResponse::error_json(404, "not found"));
+            };
+            let body: PairApproveBody = if req.body.iter().all(u8::is_ascii_whitespace) {
+                PairApproveBody::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(b) => b,
+                    Err(_) => return Some(HttpResponse::error_json(400, "invalid JSON body")),
+                }
+            };
+            if let Some(ref tags) = body.approved_tags
+                && let Err(msg) = validate_tag_list("approved_tags", tags)
+            {
+                return Some(HttpResponse::error_json(400, &msg));
+            }
+            let code = body
+                .pair_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match app.core.approve_pairing(
+                Some(id),
+                code,
+                body.fingerprint.as_deref(),
+                body.approved_tags,
+                &identity.principal.token_name,
+                "web",
+            ) {
+                Ok((worker, pair_id)) => HttpResponse::json(
+                    200,
+                    &json!({ "ok": true, "pair_id": pair_id, "worker": worker }),
+                ),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/pairings/") && p.ends_with("/deny") => {
+            let Some(id) = strip_segment(p, "/api/pairings/", "/deny") else {
+                return Some(HttpResponse::error_json(404, "not found"));
+            };
+            match app
+                .core
+                .deny_pairing(id, &identity.principal.token_name, "web")
+            {
+                Ok(view) => HttpResponse::json(200, &json!({ "ok": true, "pair_id": view.id })),
+                Err((status, msg)) => HttpResponse::error_json(status, &msg),
+            }
+        }
+        ("GET", "/api/enroll") => {
+            let pairings = app.core.list_pairings();
+            let pending_workers: Vec<_> = app
+                .core
+                .list_workers()
+                .into_iter()
+                .filter(|w| !w.approved)
+                .collect();
+            HttpResponse::json(
+                200,
+                &json!({
+                    "pairings": pairings,
+                    "pending_workers": pending_workers,
+                }),
+            )
+        }
         ("POST", "/api/enroll") => {
             let body: EnrollBody = if req.body.iter().all(u8::is_ascii_whitespace) {
                 EnrollBody::default()

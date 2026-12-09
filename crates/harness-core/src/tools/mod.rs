@@ -201,7 +201,9 @@ fn is_protected_git_path(path: &Path) -> bool {
 /// Agents must not write these: repo-local skills would otherwise poison future sessions.
 fn is_protected_skill_path(path: &Path) -> bool {
     let names: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
-    names.windows(2).any(|w| w[0] == ".mini_harness" && w[1] == "skills")
+    names
+        .windows(2)
+        .any(|w| w[0] == ".mini_harness" && w[1] == "skills")
         || names
             .windows(3)
             .any(|w| w[0] == ".mini_harness" && w[1] == "manager" && w[2] == "skills")
@@ -214,6 +216,9 @@ fn credential_paths() -> Vec<PathBuf> {
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         out.push(PathBuf::from(xdg).join("mini_harness"));
+    }
+    if let Some(accounts) = crate::paths::accounts_dir() {
+        out.push(accounts);
     }
     // A credential directory may itself be a symlink: deny its target too.
     let targets: Vec<PathBuf> = out
@@ -465,6 +470,12 @@ impl WorkspaceGuard {
     pub fn with_scope(root: PathBuf, allow_outside: bool, scope: ScopeSet) -> anyhow::Result<Self> {
         let canonical = std::fs::canonicalize(&root)
             .with_context(|| format!("failed to canonicalize workspace root {}", root.display()))?;
+        if crate::paths::is_account_path(&canonical) {
+            bail!(
+                "access to accounts directory is forbidden: {}",
+                canonical.display()
+            );
+        }
         scope.register_root(&canonical)?;
         Ok(Self {
             root: canonical,
@@ -624,6 +635,9 @@ impl WorkspaceGuard {
         raw: &str,
         consume: bool,
     ) -> anyhow::Result<()> {
+        if crate::paths::is_account_path(canonical) {
+            bail!("access to accounts directory is forbidden: {raw}");
+        }
         if access == ScopeAccess::Write && is_protected_skill_path(canonical) {
             bail!("refusing write to protected harness skill path: {raw}");
         }
@@ -993,6 +1007,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accounts_dir_is_denied_to_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let accounts = base.join("accounts");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(accounts.join("alice")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(accounts.join("alice").join("token.json"), "{}").unwrap();
+
+        // One test owns this variable, so nothing else in the crate races on it. Restored below.
+        let previous = std::env::var_os(crate::paths::ACCOUNTS_DIR_ENV);
+        // SAFETY: only this test mutates the environment; the value is restored before returning.
+        unsafe { std::env::set_var(crate::paths::ACCOUNTS_DIR_ENV, &accounts) };
+
+        let forbidden = |err: anyhow::Error| {
+            let msg = err.to_string();
+            assert!(msg.contains("forbidden"), "unexpected error: {msg}");
+        };
+        let guard = WorkspaceGuard::new(ws.clone(), true).unwrap();
+        let token = accounts.join("alice").join("token.json");
+        forbidden(guard.resolve_existing(token.to_str().unwrap()).unwrap_err());
+        forbidden(
+            guard
+                .resolve_for_write(token.to_str().unwrap())
+                .unwrap_err(),
+        );
+        forbidden(
+            guard
+                .resolve_for_write(accounts.join("new.json").to_str().unwrap())
+                .unwrap_err(),
+        );
+        std::fs::write(ws.join("notes.txt"), "ok").unwrap();
+        assert!(guard.resolve_existing("notes.txt").is_ok());
+
+        forbidden(WorkspaceGuard::new(accounts.clone(), false).err().unwrap());
+        forbidden(
+            WorkspaceGuard::new(accounts.join("alice"), false)
+                .err()
+                .unwrap(),
+        );
+
+        match previous {
+            // SAFETY: restores the value saved above, under the same single-owner assumption.
+            Some(v) => unsafe { std::env::set_var(crate::paths::ACCOUNTS_DIR_ENV, v) },
+            None => unsafe { std::env::remove_var(crate::paths::ACCOUNTS_DIR_ENV) },
+        }
+    }
+
+    #[test]
     fn guard_blocks_traversal_and_symlinks() {
         let base = tempfile::tempdir().unwrap();
         let ws = base.path().join("ws");
@@ -1212,7 +1275,10 @@ mod tests {
             (fx.ws.join("..").join("other"), "`..` component"),
             (fx.base.join("missing"), "non-existent"),
             (fx.other.join(".git/hooks"), ".git/hooks"),
-            (fx.other.join(".git/hooks/pre-commit"), "file below .git/hooks"),
+            (
+                fx.other.join(".git/hooks/pre-commit"),
+                "file below .git/hooks",
+            ),
             (fx.other.join(".git/config"), ".git/config"),
         ];
         #[cfg(unix)]
@@ -1241,11 +1307,18 @@ mod tests {
             for access in [Read, Write] {
                 for (path, why) in &bad {
                     n += 1;
-                    let got =
-                        guard
-                            .scope()
-                            .insert(grant(&format!("g{n}"), path, access, origin, "t1", None));
-                    assert!(got.is_err(), "{why} ({origin:?}/{access:?}) must be rejected");
+                    let got = guard.scope().insert(grant(
+                        &format!("g{n}"),
+                        path,
+                        access,
+                        origin,
+                        "t1",
+                        None,
+                    ));
+                    assert!(
+                        got.is_err(),
+                        "{why} ({origin:?}/{access:?}) must be rejected"
+                    );
                 }
             }
         }
@@ -1275,17 +1348,40 @@ mod tests {
         let fx = fixture();
         let guard = WorkspaceGuard::new(fx.ws.clone(), false).unwrap();
         let scope = guard.scope();
-        assert!(scope.insert(grant("", &fx.other, Read, Human, "t1", None)).is_err());
-        assert!(scope.insert(grant("g", &fx.other, Read, Human, "", None)).is_err());
-        assert!(scope.insert(grant("g", &fx.other, Read, Human, "t1", Some(0))).is_err());
-        scope.insert(grant("g", &fx.other, Read, Human, "t1", None)).unwrap();
         assert!(
-            scope.insert(grant("g", &fx.other, Write, Human, "t1", None)).is_err(),
+            scope
+                .insert(grant("", &fx.other, Read, Human, "t1", None))
+                .is_err()
+        );
+        assert!(
+            scope
+                .insert(grant("g", &fx.other, Read, Human, "", None))
+                .is_err()
+        );
+        assert!(
+            scope
+                .insert(grant("g", &fx.other, Read, Human, "t1", Some(0)))
+                .is_err()
+        );
+        scope
+            .insert(grant("g", &fx.other, Read, Human, "t1", None))
+            .unwrap();
+        assert!(
+            scope
+                .insert(grant("g", &fx.other, Write, Human, "t1", None))
+                .is_err(),
             "duplicate grant id"
         );
         for i in 1..SCOPE_MAX_GRANTS {
             scope
-                .insert(grant(&format!("cap{i}"), &fx.other, Read, Human, "t1", None))
+                .insert(grant(
+                    &format!("cap{i}"),
+                    &fx.other,
+                    Read,
+                    Human,
+                    "t1",
+                    None,
+                ))
                 .unwrap();
         }
         assert!(
@@ -1308,20 +1404,24 @@ mod tests {
         let parent = WorkspaceGuard::new(proj.clone(), false).unwrap();
         for (i, origin) in [Project, Human, Lease].into_iter().enumerate() {
             for (j, path) in [&proj, &fx.base].into_iter().enumerate() {
-                let got = parent
-                    .scope()
-                    .insert(grant(&format!("p{i}{j}"), path, Read, origin, "t", None));
+                let got = parent.scope().insert(grant(
+                    &format!("p{i}{j}"),
+                    path,
+                    Read,
+                    origin,
+                    "t",
+                    None,
+                ));
                 assert!(got.is_err(), "{origin:?} grant on {path:?} covers the root");
             }
         }
 
-        let child = WorkspaceGuard::with_scope(
-            sub.clone(),
-            false,
-            parent.scope().attenuate(&sub),
-        )
-        .unwrap();
-        assert!(child.resolve_existing(&shared).is_err(), "child starts confined");
+        let child =
+            WorkspaceGuard::with_scope(sub.clone(), false, parent.scope().attenuate(&sub)).unwrap();
+        assert!(
+            child.resolve_existing(&shared).is_err(),
+            "child starts confined"
+        );
 
         // L2/L3 grants may not cover the child's own root.
         for (i, origin) in [Project, Human, Lease].into_iter().enumerate() {
@@ -1351,7 +1451,8 @@ mod tests {
 
         // A grant registered before the root is refused when a guard tries to adopt it.
         let pre = ScopeSet::new();
-        pre.insert(grant("pre", &proj, Read, Human, "t", None)).unwrap();
+        pre.insert(grant("pre", &proj, Read, Human, "t", None))
+            .unwrap();
         assert!(WorkspaceGuard::with_scope(sub.clone(), false, pre).is_err());
     }
 
@@ -1460,7 +1561,11 @@ mod tests {
         assert_eq!(child.active_grants().len(), 3);
         scope.end_task("t2");
         assert!(!scope.allows(&a, Read));
-        let left: Vec<String> = child.active_grants().into_iter().map(|g| g.grant_id).collect();
+        let left: Vec<String> = child
+            .active_grants()
+            .into_iter()
+            .map(|g| g.grant_id)
+            .collect();
         assert_eq!(left, vec!["t3".to_string()]);
         scope.end_task("t3");
         assert!(!guard.has_active_grants());
@@ -1477,7 +1582,11 @@ mod tests {
             .insert(grant("w", &fx.other, Write, Human, "t1", None))
             .unwrap();
         assert!(guard.resolve_for_write(&s(&fx.other.join("a.txt"))).is_ok());
-        assert!(guard.resolve_for_write(&s(&fx.other.join("new.txt"))).is_ok());
+        assert!(
+            guard
+                .resolve_for_write(&s(&fx.other.join("new.txt")))
+                .is_ok()
+        );
         for target in [
             ".git/config",
             ".git/hooks/pre-commit",
@@ -1488,7 +1597,11 @@ mod tests {
             assert!(guard.resolve_for_write(&raw).is_err(), "write to {target}");
         }
         // Reading them is fine.
-        assert!(guard.resolve_existing(&s(&fx.other.join(".git/config"))).is_ok());
+        assert!(
+            guard
+                .resolve_existing(&s(&fx.other.join(".git/config")))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1503,12 +1616,24 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let scope = guard.scope();
-        scope.insert(grant("w-other", &fx.other, Write, Human, "t", None)).unwrap();
-        scope.insert(grant("r-inner", &inner, Read, Human, "t", None)).unwrap();
-        scope.insert(grant("r-third", &third, Read, Project, "t", None)).unwrap();
-        scope.insert(grant("in-root", &fx.ws.join("sub"), Read, Human, "t", None)).unwrap();
-        scope.insert(grant("once", &fourth, Read, Lease, "t", Some(1))).unwrap();
-        scope.insert(grant("swap", &swap, Write, Human, "t", None)).unwrap();
+        scope
+            .insert(grant("w-other", &fx.other, Write, Human, "t", None))
+            .unwrap();
+        scope
+            .insert(grant("r-inner", &inner, Read, Human, "t", None))
+            .unwrap();
+        scope
+            .insert(grant("r-third", &third, Read, Project, "t", None))
+            .unwrap();
+        scope
+            .insert(grant("in-root", &fx.ws.join("sub"), Read, Human, "t", None))
+            .unwrap();
+        scope
+            .insert(grant("once", &fourth, Read, Lease, "t", Some(1)))
+            .unwrap();
+        scope
+            .insert(grant("swap", &swap, Write, Human, "t", None))
+            .unwrap();
         #[cfg(unix)]
         {
             // Swapped for a symlink after the grant: must not be bound.
@@ -1590,7 +1715,11 @@ mod tests {
             assert!(guard.resolve_for_write("notes/y/SKILL.md").is_err());
         }
         // Neighbouring paths stay writable.
-        assert!(guard.resolve_for_write(".mini_harness/designs/d.md").is_ok());
+        assert!(
+            guard
+                .resolve_for_write(".mini_harness/designs/d.md")
+                .is_ok()
+        );
         assert!(guard.resolve_for_write("skills/x/SKILL.md").is_ok());
     }
 
@@ -1607,7 +1736,10 @@ mod tests {
             Toolset::Interactive,
             Toolset::All,
         ] {
-            assert!(!toolset.groups().contains(&ToolGroup::Telegram), "{toolset}");
+            assert!(
+                !toolset.groups().contains(&ToolGroup::Telegram),
+                "{toolset}"
+            );
             assert!(!toolset.tool_names().contains(&"telegram"), "{toolset}");
             assert!(
                 !toolset.harness_tools().iter().any(|t| t == "telegram"),

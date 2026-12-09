@@ -52,7 +52,7 @@ impl TlsClientOptions {
 /// Unified transport stream covering plain TCP as well as server and client TLS.
 pub enum TransportStream {
     Plain(TcpStream),
-        ServerTls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    ServerTls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
     ClientTls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
@@ -64,7 +64,7 @@ impl AsyncRead for TransportStream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-                        Self::ServerTls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            Self::ServerTls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             Self::ClientTls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
@@ -78,7 +78,7 @@ impl AsyncWrite for TransportStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-                        Self::ServerTls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            Self::ServerTls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
             Self::ClientTls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
@@ -86,7 +86,7 @@ impl AsyncWrite for TransportStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
-                        Self::ServerTls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            Self::ServerTls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             Self::ClientTls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
@@ -94,7 +94,7 @@ impl AsyncWrite for TransportStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-                        Self::ServerTls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            Self::ServerTls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
             Self::ClientTls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }

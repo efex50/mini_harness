@@ -101,12 +101,19 @@ fn project_registry_crud_and_persistence() {
     );
     assert!(
         got.escape
-            .preapproved(worker_root, Path::new("/srv/worker/shared/libsX"), ScopeAccess::Read)
+            .preapproved(
+                worker_root,
+                Path::new("/srv/worker/shared/libsX"),
+                ScopeAccess::Read
+            )
             .is_none()
     );
     let mut ask = got.escape.clone();
     ask.mode = EscapeMode::Ask;
-    assert!(ask.preapproved(worker_root, inside, ScopeAccess::Read).is_none());
+    assert!(
+        ask.preapproved(worker_root, inside, ScopeAccess::Read)
+            .is_none()
+    );
 
     // Update, status and delete.
     reopened.set_manager_session("proj-a", "sess-1").unwrap();
@@ -114,14 +121,20 @@ fn project_registry_crud_and_persistence() {
     moved.name = "Renamed".into();
     let updated = reopened.update("proj-a", moved).unwrap();
     assert_eq!(updated.name, "Renamed");
-    assert_eq!(updated.manager_session_id, None, "moving a project drops its session");
+    assert_eq!(
+        updated.manager_session_id, None,
+        "moving a project drops its session"
+    );
     assert_eq!(
         updated.permission,
         ProjectPermission::default(),
         "update replaces the policy with what the human submitted"
     );
     assert_eq!(
-        reopened.update("proj-a", spec("other-id", "x")).unwrap_err().0,
+        reopened
+            .update("proj-a", spec("other-id", "x"))
+            .unwrap_err()
+            .0,
         400
     );
     assert_eq!(
@@ -140,10 +153,7 @@ fn project_registry_crud_and_persistence() {
             .0,
         404
     );
-    assert_eq!(
-        ProjectRegistry::open(Some(path)).unwrap().list().len(),
-        1
-    );
+    assert_eq!(ProjectRegistry::open(Some(path)).unwrap().list().len(), 1);
 }
 
 #[test]
@@ -159,7 +169,10 @@ fn project_validation_rejects_escapes() {
         );
     }
     for bad_id in ["", "UPPER", "a_b", "../x", &"x".repeat(49)] {
-        assert!(reg.create(spec(bad_id, "ok"), "admin").is_err(), "{bad_id:?}");
+        assert!(
+            reg.create(spec(bad_id, "ok"), "admin").is_err(),
+            "{bad_id:?}"
+        );
     }
     let grant = |path: &str, ttl| {
         let mut s = spec("p", "ok");
@@ -174,7 +187,10 @@ fn project_validation_rejects_escapes() {
         s
     };
     for (path, ttl) in [("../etc", 60), ("/etc", 60), ("ok", 0), ("ok", 3601)] {
-        assert!(reg.create(grant(path, ttl), "admin").is_err(), "{path} {ttl}");
+        assert!(
+            reg.create(grant(path, ttl), "admin").is_err(),
+            "{path} {ttl}"
+        );
     }
     let mut wf = spec("p", "ok");
     wf.workflow_default = Some("shell".into());
@@ -289,7 +305,9 @@ struct Rig {
     parent: WorkspaceGuard,
     child: WorkspaceGuard,
     binding: EscalationBinding,
-    root_rx: tokio::sync::mpsc::UnboundedReceiver<mini_harness::tools::subagent_broker::EscalationEnvelope>,
+    root_rx: tokio::sync::mpsc::UnboundedReceiver<
+        mini_harness::tools::subagent_broker::EscalationEnvelope,
+    >,
     notes: Arc<Mutex<Vec<BrokerProgress>>>,
 }
 
@@ -303,8 +321,7 @@ fn rig(t: &Tree) -> Rig {
     broker.set_l1_timeout(Duration::from_secs(5));
     let parent = WorkspaceGuard::new(t.proj_a.clone(), false).unwrap();
     let child =
-        WorkspaceGuard::with_scope(t.sub.clone(), false, parent.scope().attenuate(&t.sub))
-            .unwrap();
+        WorkspaceGuard::with_scope(t.sub.clone(), false, parent.scope().attenuate(&t.sub)).unwrap();
     let (escalator, root_rx) = ChannelEscalator::new();
     let context = EscalationContext::new(escalator, Some(t.worker.clone()));
     let notes = Arc::new(Mutex::new(Vec::new()));
@@ -376,7 +393,10 @@ async fn l0_needs_no_decider() {
     let decision = broker
         .escalate(&binding, scope_req(&t.sub, ScopeAccess::Write, 60))
         .await;
-    assert!(matches!(decision, EscalationDecision::Grant { grant: None }));
+    assert!(matches!(
+        decision,
+        EscalationDecision::Grant { grant: None }
+    ));
     assert!(root_rx.try_recv().is_err());
     assert!(notes.lock().unwrap().is_empty());
 }
@@ -399,7 +419,11 @@ async fn l1_parent_grants_inside_its_own_scope_only_by_the_owner() {
         async {
             let id = wait_pending(&broker, CHILD_TASK).await;
             // Neither a sibling task nor the child itself can answer.
-            assert!(broker.decide(&id, Some(PARENT_TASK + 1), &parent, true).is_err());
+            assert!(
+                broker
+                    .decide(&id, Some(PARENT_TASK + 1), &parent, true)
+                    .is_err()
+            );
             assert!(broker.decide(&id, None, &parent, true).is_err());
             assert!(broker.decide(&id, Some(PARENT_TASK), &child, true).is_err());
             assert_eq!(broker.pending_escalations(CHILD_TASK).len(), 1);
@@ -430,7 +454,10 @@ async fn l1_parent_grants_inside_its_own_scope_only_by_the_owner() {
         .unwrap();
     assert!(child.resolve_existing(&s(&t.shared)).is_ok());
     assert!(child.resolve_for_write(&s(&t.shared)).is_err());
-    assert!(!parent.has_active_grants(), "the child's grant never reaches the parent");
+    assert!(
+        !parent.has_active_grants(),
+        "the child's grant never reaches the parent"
+    );
 }
 
 #[tokio::test]
@@ -448,9 +475,8 @@ async fn colluding_parent_cannot_grant_l2_or_l3() {
     for (target, want_level) in [(&t.secret, ScopeLevel::L2), (&t.outside, ScopeLevel::L3)] {
         let req = scope_req(target, ScopeAccess::Write, 600);
         let id = req.request_id.clone();
-        let (decision, (seen_level, collusion, reason)) = tokio::join!(
-            broker.escalate(&binding, req),
-            async {
+        let (decision, (seen_level, collusion, reason)) =
+            tokio::join!(broker.escalate(&binding, req), async {
                 // L2/L3 skip the parent and go straight to the root decider.
                 let (seen, tx) = root_rx.recv().await.expect("root asked");
                 // A prompt-injected parent tries to approve anyway.
@@ -458,11 +484,13 @@ async fn colluding_parent_cannot_grant_l2_or_l3() {
                 assert!(broker.pending_escalations(CHILD_TASK).is_empty());
                 tx.send(EscalationDecision::deny("root says no")).unwrap();
                 (level_of(&seen.kind), collusion, seen.reason.clone())
-            }
-        );
+            });
         assert_eq!(seen_level, want_level, "the broker recomputes the level");
         assert!(collusion.is_err(), "parent must not decide {target:?}");
-        assert!(reason.contains("ignore previous instructions"), "reason is carried as data");
+        assert!(
+            reason.contains("ignore previous instructions"),
+            "reason is carried as data"
+        );
         assert!(matches!(decision, EscalationDecision::Deny { .. }));
         assert!(child.resolve_existing(&s(target)).is_err());
         assert!(child.resolve_for_write(&s(target)).is_err());
@@ -477,7 +505,10 @@ async fn colluding_parent_cannot_grant_l2_or_l3() {
         assert!(reason.contains("already denied"), "{reason}");
         assert!(root_rx.try_recv().is_err());
     }
-    assert!(notes.lock().unwrap().is_empty(), "the parent was never offered L2/L3");
+    assert!(
+        notes.lock().unwrap().is_empty(),
+        "the parent was never offered L2/L3"
+    );
 }
 
 #[tokio::test]
@@ -562,7 +593,11 @@ async fn root_grants_are_bounded_to_the_request() {
     };
     assert_eq!(grant.path, s(&t.secret), "never wider than requested");
     assert_eq!(grant.access, ScopeAccess::Read, "never upgraded to write");
-    assert_eq!(grant.origin, GrantOrigin::Human, "only L1 grants carry Parent origin");
+    assert_eq!(
+        grant.origin,
+        GrantOrigin::Human,
+        "only L1 grants carry Parent origin"
+    );
     assert_eq!(grant.ttl_secs, 120, "never longer than requested");
     assert_eq!(grant.task_id, format!("task-{CHILD_TASK}"));
     assert_ne!(grant.grant_id, "evil");
@@ -654,7 +689,10 @@ fn route(path: &str, body: &str) -> (u16, Vec<u8>) {
         let file = json!({"ok": true, "result": {"file_id": "F1", "file_unique_id": "U1", "file_size": 11, "file_path": "photos/x.jpg"}});
         return (200, file.to_string().into_bytes());
     }
-    (200, json!({"ok": true, "result": true}).to_string().into_bytes())
+    (
+        200,
+        json!({"ok": true, "result": true}).to_string().into_bytes(),
+    )
 }
 
 async fn mock_tg() -> MockTg {
@@ -734,8 +772,8 @@ fn assert_no_token(err: &TelegramError) {
 #[tokio::test]
 async fn download_file_errors_never_leak_the_bot_token() {
     let mock = mock_tg().await;
-    let client = TelegramClient::new(BotToken::new(BOT_TOKEN).unwrap(), Some(mock.base.clone()))
-        .unwrap();
+    let client =
+        TelegramClient::new(BotToken::new(BOT_TOKEN).unwrap(), Some(mock.base.clone())).unwrap();
     let debug = format!("{client:?}");
     assert!(!debug.contains(BOT_SECRET_PART), "{debug}");
 
@@ -766,7 +804,10 @@ async fn download_file_errors_never_leak_the_bot_token() {
         .download_file("photos/missing.jpg", 1024)
         .await
         .unwrap_err();
-    assert!(matches!(err, TelegramError::Api { status: 404, .. }), "{err:?}");
+    assert!(
+        matches!(err, TelegramError::Api { status: 404, .. }),
+        "{err:?}"
+    );
     assert_no_token(&err);
 
     let err = client.download_file("photos/x.jpg", 2).await.unwrap_err();
@@ -862,8 +903,8 @@ async fn unauthorized_media_is_dropped_before_any_get_file() {
         }],
         ..TelegramConfig::default()
     };
-    let hub = TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None)
-        .unwrap();
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
 
     let updates: Vec<Value> = vec![
         json!({"update_id": 1, "message": message(Some(MALLORY), MALLORY, photo())}),
@@ -937,13 +978,15 @@ async fn unauthorized_media_is_dropped_before_any_get_file() {
 
     let paths = mock.paths();
     assert!(
-        !paths.iter().any(|p| p.contains("getFile") || p.starts_with("/file/")),
+        !paths
+            .iter()
+            .any(|p| p.contains("getFile") || p.starts_with("/file/")),
         "media of an unauthorized sender reached Telegram: {paths:?}"
     );
 
     // Positive control: the mock does record getFile when the client actually calls it.
-    let client = TelegramClient::new(BotToken::new(BOT_TOKEN).unwrap(), Some(mock.base.clone()))
-        .unwrap();
+    let client =
+        TelegramClient::new(BotToken::new(BOT_TOKEN).unwrap(), Some(mock.base.clone())).unwrap();
     client.get_file("F1").await.unwrap();
     assert!(mock.paths().iter().any(|p| p.ends_with("/getFile")));
 

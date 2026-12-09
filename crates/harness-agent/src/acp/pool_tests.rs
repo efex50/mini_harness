@@ -91,6 +91,8 @@ impl Fixture {
             resume_session: None,
             persist_history: false,
             allowed_tools: None,
+            account: None,
+            role_fallback: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let session = AcpSession::connect_pooled(&config, self.guard(), tx, &[], None, primer)

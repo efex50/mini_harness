@@ -528,13 +528,17 @@ mod tests {
     #[test]
     fn redact_secrets_with_extra_scrubs_exact_and_pattern_secrets() {
         let input = "err: custom_tok_xyz and custom_tok_xyz_longer plus mh_0123456789abcdef and password=custom_tok_xyz";
-        let out = redact_secrets_with_extra(input, &["", "custom_tok_xyz", "custom_tok_xyz_longer"]);
+        let out =
+            redact_secrets_with_extra(input, &["", "custom_tok_xyz", "custom_tok_xyz_longer"]);
         assert_eq!(
             out,
             "err: [REDACTED] and [REDACTED] plus [REDACTED] and password=[REDACTED]"
         );
         assert_eq!(redact_secrets_with_extra("", &["secret"]), "");
-        assert_eq!(redact_secrets_with_extra("plain text", &["", "nope"]), "plain text");
+        assert_eq!(
+            redact_secrets_with_extra("plain text", &["", "nope"]),
+            "plain text"
+        );
         // Idempotent when called repeatedly.
         assert_eq!(redact_secrets(&out), out);
     }

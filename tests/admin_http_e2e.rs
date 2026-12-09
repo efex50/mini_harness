@@ -260,7 +260,7 @@ async fn connect_worker_with_shell_reattach(
             shell_pty: true,
             shell_reattach: true,
             introspect: false,
-                    configure: false,
+            configure: false,
             remote_approval: false,
             sessions: false,
             files: false,
@@ -5001,7 +5001,7 @@ async fn worker_sessions_http_endpoints_step_up_and_audit() {
             shell_pty: false,
             shell_reattach: false,
             introspect: false,
-                    configure: false,
+            configure: false,
             remote_approval: false,
             sessions: true,
             files: false,
@@ -5347,7 +5347,7 @@ async fn worker_files_http_endpoints_rbac_step_up_and_audit() {
             shell_pty: false,
             shell_reattach: false,
             introspect: false,
-                    configure: false,
+            configure: false,
             remote_approval: false,
             sessions: false,
             files: true,
@@ -6794,7 +6794,14 @@ async fn task_lease_grant_and_revoke_are_signed_admin_only_and_audited() {
 
     let offline = post("/api/workers/nope/leases", body.clone()).await;
     assert_eq!(offline.status, 404, "{}", offline.body);
-    let anon = send_http(h.admin_addr, "POST", "/api/workers/lw/leases", &[], Some(&body)).await;
+    let anon = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/workers/lw/leases",
+        &[],
+        Some(&body),
+    )
+    .await;
     assert_eq!(anon.status, 401);
 
     let created = post(
@@ -6819,11 +6826,18 @@ async fn task_lease_grant_and_revoke_are_signed_admin_only_and_audited() {
                 continue;
             };
             let Some(id) = msg.get("id") else { continue };
-            if msg["method"].as_str().is_some_and(|m| m.starts_with("worker/")) {
+            if msg["method"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("worker/"))
+            {
                 let _ = tx.send(msg.clone());
             }
             let reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "revoked": true } });
-            if writer.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+            if writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
                 break;
             }
         }

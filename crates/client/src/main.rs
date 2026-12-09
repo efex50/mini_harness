@@ -227,6 +227,8 @@ async fn main() -> anyhow::Result<()> {
         resume_session: None,
         persist_history: !cli.no_history,
         allowed_tools: Some(allowed_tools),
+        account: None,
+        role_fallback: None,
     };
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
     let switcher = SessionSwitcher {

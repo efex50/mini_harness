@@ -468,6 +468,7 @@ pub(super) fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&
         ["tokens"] => Some("token create"),
         ["tokens", _, "renew"] => Some("token renew"),
         ["enroll"] => Some("worker enrollment"),
+        ["pairings", "approve"] | ["pairings", _, "approve"] => Some("worker pairing approval"),
         ["workers", _, "revoke" | "reactivate"] => Some("worker identity revoke/reactivate"),
         ["workers", _, "shell", "ticket"] => Some("remote shell"),
         ["workers", _, "files", "upload"] => Some("file upload"),

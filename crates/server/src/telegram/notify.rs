@@ -18,6 +18,7 @@ use crate::telegram::render::{escape_html, safe_html};
 pub enum CoalesceKey {
     RmmAlert { event: String, worker: String },
     EnrollmentPending { worker_id: String },
+    PairingPending { fingerprint: String },
 }
 
 struct WindowEntry {
@@ -86,6 +87,8 @@ pub fn fleet_event_name(ev: &FleetEvent) -> &str {
         FleetEvent::WorkerApprovalResolved { .. } => "approval.resolved",
         FleetEvent::EnrollmentPending { .. } => "enrollment.pending",
         FleetEvent::EnrollmentResolved { .. } => "enrollment.resolved",
+        FleetEvent::PairingPending { .. } => "pairing.pending",
+        FleetEvent::PairingResolved { .. } => "pairing.resolved",
         FleetEvent::ProvisionRequested { .. } => "provision.requested",
         FleetEvent::ProvisionResolved { .. } => "provision.resolved",
     }
@@ -148,6 +151,9 @@ pub fn coalesce_key_for(ev: &FleetEvent) -> Option<CoalesceKey> {
         }
         FleetEvent::EnrollmentPending { worker_id, .. } => Some(CoalesceKey::EnrollmentPending {
             worker_id: worker_id.clone(),
+        }),
+        FleetEvent::PairingPending { fingerprint, .. } => Some(CoalesceKey::PairingPending {
+            fingerprint: fingerprint.clone(),
         }),
         _ => None,
     }
@@ -260,6 +266,64 @@ pub fn format_fleet_event_html(
                 "{verb} enrollment for <code>{}</code> by {}",
                 safe_html(worker_id, bot_token),
                 safe_html(by, bot_token),
+            )
+        }
+        FleetEvent::PairingPending {
+            pair_id,
+            pair_code,
+            fingerprint,
+            worker_name,
+            hostname,
+            os,
+            arch,
+            peer,
+            tags,
+            ..
+        } => {
+            let name_line = worker_name
+                .as_deref()
+                .map(|n| format!("\n<b>Name:</b> <code>{}</code>", safe_html(n, bot_token)))
+                .unwrap_or_default();
+            let tags_str = if tags.is_empty() {
+                "(none)".to_string()
+            } else {
+                tags.join(", ")
+            };
+            format!(
+                "🔗 <b>Worker Pairing Request</b>\n<b>Code:</b> <code>{}</code>\n<b>Fingerprint:</b> <code>{}</code>\n<b>ID:</b> <code>{}</code>{}\n<b>Host:</b> <code>{}</code> ({}/{})\n<b>Peer:</b> <code>{}</code>\n<b>Tags:</b> {}{suffix}",
+                safe_html(pair_code, bot_token),
+                safe_html(fingerprint, bot_token),
+                safe_html(pair_id, bot_token),
+                name_line,
+                safe_html(hostname, bot_token),
+                safe_html(os, bot_token),
+                safe_html(arch, bot_token),
+                safe_html(peer, bot_token),
+                safe_html(&tags_str, bot_token),
+            )
+        }
+        FleetEvent::PairingResolved {
+            pair_id,
+            worker_id,
+            approved,
+            by,
+            source,
+        } => {
+            let verb = if *approved {
+                "✅ Approved"
+            } else {
+                "❌ Denied"
+            };
+            let wid_part = worker_id
+                .as_deref()
+                .map(|w| format!(" as <code>{}</code>", safe_html(w, bot_token)))
+                .unwrap_or_default();
+            format!(
+                "{verb} pairing <code>{}</code>{} by {} ({})",
+                safe_html(pair_id, bot_token),
+                wid_part,
+                safe_html(by, bot_token),
+                escape_html(source),
             )
         }
         FleetEvent::ProvisionRequested {

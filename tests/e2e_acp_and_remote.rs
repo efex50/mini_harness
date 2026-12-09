@@ -462,6 +462,8 @@ async fn e2e_remote_server_executes_tools_on_client_and_enforces_auth() {
         allowed_tools: None,
         resume_session: None,
         persist_history: false,
+        account: None,
+        role_fallback: None,
     };
     let (tx_bad, _rx_bad) = mpsc::unbounded_channel();
     let bad_conn = AcpSession::connect_remote(
@@ -820,6 +822,8 @@ async fn e2e_model_switching_config_option_and_legacy_fallback() {
         allowed_tools: None,
         resume_session: None,
         persist_history: false,
+        account: None,
+        role_fallback: None,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sess = AcpSession::connect_local(&cfg_modern, guard.clone(), tx, false)
@@ -853,6 +857,8 @@ async fn e2e_model_switching_config_option_and_legacy_fallback() {
         allowed_tools: None,
         resume_session: None,
         persist_history: false,
+        account: None,
+        role_fallback: None,
     };
     let (tx2, mut rx2) = mpsc::unbounded_channel();
     let mut sess2 = AcpSession::connect_local(&cfg_legacy, guard.clone(), tx2, false)
@@ -1224,6 +1230,8 @@ async fn e2e_remote_subagent_routes_through_server_and_executes_tools_on_client(
         allowed_tools: None,
         resume_session: None,
         persist_history: false,
+        account: None,
+        role_fallback: None,
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();

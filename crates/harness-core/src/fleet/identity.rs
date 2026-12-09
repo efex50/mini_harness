@@ -91,6 +91,24 @@ pub fn validate_pubkey_b64(pubkey_b64: &str) -> anyhow::Result<[u8; 32]> {
     Ok(arr)
 }
 
+/// Computes a human-readable fingerprint of a 32-byte raw Ed25519 public key.
+///
+/// Uses the first 8 bytes of SHA-256 formatted as 16 uppercase hex characters (`XXXX-XXXX-XXXX-XXXX`).
+pub fn pubkey_fingerprint(raw_pubkey: &[u8; 32]) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, raw_pubkey);
+    let bytes = &hash.as_ref()[..8];
+    format!(
+        "{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]
+    )
+}
+
+/// Decodes a base64-encoded 32-byte Ed25519 public key and computes its fingerprint.
+pub fn pubkey_fingerprint_from_b64(pubkey_b64: &str) -> anyhow::Result<String> {
+    let raw = validate_pubkey_b64(pubkey_b64)?;
+    Ok(pubkey_fingerprint(&raw))
+}
+
 /// Verifies a base64-encoded Ed25519 signature over the worker auth transcript.
 pub fn verify_auth_signature(
     pubkey_b64: &str,
@@ -549,5 +567,34 @@ mod tests {
         let fallback_id = build_registered_worker_id(None, "!!!").unwrap();
         assert!(fallback_id.starts_with("worker-host-"));
         validate_worker_id(&fallback_id).unwrap();
+    }
+
+    #[test]
+    fn pubkey_fingerprint_deterministic_and_b64_roundtrip() {
+        let raw = [0x42u8; 32];
+        let fp1 = pubkey_fingerprint(&raw);
+        let fp2 = pubkey_fingerprint(&raw);
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1.len(), 19);
+        let parts: Vec<&str> = fp1.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        for part in parts {
+            assert_eq!(part.len(), 4);
+            assert!(part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')));
+        }
+
+        let b64 = b64_encode(&raw);
+        assert_eq!(pubkey_fingerprint_from_b64(&b64).unwrap(), fp1);
+
+        let (_, kp_pub) = generate_ed25519_keypair().unwrap();
+        let kp_raw: [u8; 32] = kp_pub.as_slice().try_into().unwrap();
+        let kp_b64 = b64_encode(&kp_raw);
+        assert_eq!(
+            pubkey_fingerprint_from_b64(&kp_b64).unwrap(),
+            pubkey_fingerprint(&kp_raw)
+        );
+
+        assert!(pubkey_fingerprint_from_b64("not-valid-b64!").is_err());
+        assert!(pubkey_fingerprint_from_b64(&b64_encode(&[1u8; 16])).is_err());
     }
 }

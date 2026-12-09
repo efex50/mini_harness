@@ -11,14 +11,15 @@ pub use client::{
     admin_http, design, diag, escalation, main_client, nvim_bridge, nvim_launcher, repl, session,
 };
 
-pub use harness_agent::{acp, backends, config, history, mcp, primer, settings, tools, usage};
+pub use harness_agent::{
+    accounts, acp, backends, config, history, mcp, primer, settings, tools, usage,
+};
 pub use harness_core::{permission, proxy_proto, rpc};
 
 /// Signed self-update primitives (F8/R9).
 pub mod update {
     pub use harness_core::update::*;
 }
-
 
 pub mod fleet {
     pub use harness_agent::fleet::*;

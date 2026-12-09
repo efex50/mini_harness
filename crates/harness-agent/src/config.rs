@@ -63,6 +63,11 @@ pub struct HarnessConfig {
     pub resume_session: Option<String>,
     pub persist_history: bool,
     pub allowed_tools: Option<Vec<String>>,
+    /// Pinned account name (`claude@<account>`); `None` lets the default account apply.
+    pub account: Option<String>,
+    /// Role name (`coder` | `designer` | `fast`) enabling live catalog fallback when the
+    /// role's configured/default model is not advertised by the backend. `None` fails closed.
+    pub role_fallback: Option<String>,
 }
 
 impl Default for HarnessConfig {
@@ -81,6 +86,8 @@ impl Default for HarnessConfig {
             resume_session: None,
             persist_history: true,
             allowed_tools: None,
+            account: None,
+            role_fallback: None,
         }
     }
 }

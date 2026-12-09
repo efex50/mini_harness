@@ -135,9 +135,9 @@ fn effective_shell_command(command: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct BwrapCaps {
-    available: bool,
-    unshare_net: bool,
+pub struct BwrapCaps {
+    pub available: bool,
+    pub unshare_net: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -176,8 +176,7 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
     let started = Instant::now();
     let command = effective_shell_command(&args.command);
 
-    let (mut cmd, sandbox_desc) =
-        build_shell_command(guard, &cwd, &command, args.sandbox).await?;
+    let (mut cmd, sandbox_desc) = build_shell_command(guard, &cwd, &command, args.sandbox).await?;
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -316,8 +315,7 @@ pub async fn run_shell_streaming(
     let started = Instant::now();
     let command = effective_shell_command(&args.command);
 
-    let (mut cmd, sandbox_desc) =
-        build_shell_command(guard, &cwd, &command, args.sandbox).await?;
+    let (mut cmd, sandbox_desc) = build_shell_command(guard, &cwd, &command, args.sandbox).await?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -553,6 +551,86 @@ fn worktree_git_bind_args(workspace_root: &Path) -> Vec<OsString> {
     args
 }
 
+const PROTECTED_SKILL_DIRS: &[&str] = &[".mini_harness/skills", ".mini_harness/manager/skills"];
+
+fn empty_ro_mount_source() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("mini-harness-empty-ro-{}", std::process::id()));
+    let create = {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)
+    };
+    match create {
+        Ok(()) => Some(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&dir).ok()?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // SAFETY: geteuid is always safe to call.
+                if meta.uid() != unsafe { libc::geteuid() } {
+                    return None;
+                }
+            }
+            std::fs::read_dir(&dir)
+                .ok()
+                .is_some_and(|mut it| it.next().is_none())
+                .then_some(dir)
+        }
+        Err(_) => None,
+    }
+}
+
+fn ancestors_are_dirs_or_absent(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return false,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Bind-mount args that keep `.mini_harness/{,manager/}skills` read-only inside bwrap,
+/// including when absent so a sandboxed process cannot create them post-mount.
+fn protected_skill_bind_args(workspace_root: &Path) -> Vec<OsString> {
+    let mut args = Vec::new();
+    let mut empty_src: Option<Option<PathBuf>> = None;
+    for rel in PROTECTED_SKILL_DIRS {
+        let protected = workspace_root.join(rel);
+        if protected.exists() {
+            args.push(OsString::from("--ro-bind"));
+            args.push(protected.as_os_str().to_owned());
+            args.push(protected.into_os_string());
+        } else if ancestors_are_dirs_or_absent(workspace_root, Path::new(rel)) {
+            let src = empty_src
+                .get_or_insert_with(empty_ro_mount_source)
+                .clone()
+                .or_else(|| {
+                    let dev_null = PathBuf::from("/dev/null");
+                    dev_null.exists().then_some(dev_null)
+                });
+            if let Some(src) = src {
+                args.push(OsString::from("--ro-bind"));
+                args.push(src.into_os_string());
+                args.push(protected.into_os_string());
+            }
+        }
+    }
+    args
+}
+
 fn rust_toolchain_bind_args() -> Vec<OsString> {
     let mut args = Vec::new();
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
@@ -728,21 +806,26 @@ async fn build_sandboxed_command(
         ])
         .arg(guard.root())
         .arg(guard.root());
-        for rel in [
-            ".git/hooks",
-            ".git/config",
-            ".mini_harness/skills",
-            ".mini_harness/manager/skills",
-        ] {
+        for rel in [".git/hooks", ".git/config"] {
             let protected = guard.root().join(rel);
             if protected.exists() {
                 c.arg("--ro-bind").arg(&protected).arg(&protected);
             }
         }
+        c.args(protected_skill_bind_args(guard.root()));
         c.args(worktree_git_bind_args(guard.root()));
         c.args(rust_toolchain_bind_args());
         // After every other bind, so nothing re-exposes a protected path read-write.
-        c.args(scope_bind_args(&guard.scope().take_shell_binds(guard.root())));
+        c.args(scope_bind_args(
+            &guard.scope().take_shell_binds(guard.root()),
+        ));
+        // Mask the credential store, but only when it exists inside the workspace root.
+        let masked = crate::paths::accounts_dir()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .filter(|d| d.is_dir() && d.starts_with(guard.root()));
+        if let Some(accounts) = masked {
+            c.arg("--tmpfs").arg(accounts);
+        }
         c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
         match program {
             ShellProgram::Command(command) => {
@@ -860,8 +943,9 @@ fn probe_bwrap() -> BwrapCaps {
     }
 }
 
+/// Probed (and cached) bwrap capabilities; all-false when not on Linux or bwrap is missing.
 #[cfg(target_os = "linux")]
-async fn bwrap_caps() -> BwrapCaps {
+pub async fn bwrap_caps() -> BwrapCaps {
     if let Some(&cached) = BWRAP_CAPS.get() {
         return cached;
     }
@@ -870,8 +954,9 @@ async fn bwrap_caps() -> BwrapCaps {
         .unwrap_or_default()
 }
 
+/// Non-Linux stub: bwrap is never available, so no capabilities.
 #[cfg(not(target_os = "linux"))]
-async fn bwrap_caps() -> BwrapCaps {
+pub async fn bwrap_caps() -> BwrapCaps {
     BwrapCaps::default()
 }
 
@@ -1952,7 +2037,11 @@ mod tests {
         ];
         for (confine, bwrap, grants, ok) in table {
             let got = require_bwrap_for_grants(confine, bwrap, grants);
-            assert_eq!(got.is_ok(), ok, "confine={confine} bwrap={bwrap} grants={grants}");
+            assert_eq!(
+                got.is_ok(),
+                ok,
+                "confine={confine} bwrap={bwrap} grants={grants}"
+            );
             if let Err(err) = got {
                 assert!(err.to_string().contains("bwrap"), "{err}");
             }
@@ -1976,10 +2065,16 @@ mod tests {
         std::fs::write(rw.join(".git/config"), "").unwrap();
         std::fs::create_dir_all(ro.join(".git/hooks")).unwrap();
 
-        let args = scope_bind_args(&[(rw.clone(), ScopeAccess::Write), (ro.clone(), ScopeAccess::Read)]);
+        let args = scope_bind_args(&[
+            (rw.clone(), ScopeAccess::Write),
+            (ro.clone(), ScopeAccess::Read),
+        ]);
         let rw_bind = bind_pos(&args, "--bind", &rw).expect("writable bind");
         assert!(bind_pos(&args, "--ro-bind", &ro).is_some());
-        assert!(bind_pos(&args, "--bind", &ro).is_none(), "read grant never bound rw");
+        assert!(
+            bind_pos(&args, "--bind", &ro).is_none(),
+            "read grant never bound rw"
+        );
         let hooks = bind_pos(&args, "--ro-bind", &rw.join(".git/hooks")).expect("hooks ro");
         let config = bind_pos(&args, "--ro-bind", &rw.join(".git/config")).expect("config ro");
         // Later binds win in bwrap: the read-only overlays must follow the writable bind.
@@ -2030,5 +2125,53 @@ mod tests {
             let err = result.err().expect("must fail closed without bwrap");
             assert!(format!("{err:#}").contains("bwrap"), "{err:#}");
         }
+    }
+
+    #[tokio::test]
+    async fn absent_protected_skill_dirs_are_ro_bound_and_unwritable_in_bwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        let skills = ws.join(".mini_harness/skills");
+        let mgr_skills = ws.join(".mini_harness/manager/skills");
+        assert!(!skills.exists());
+        assert!(!mgr_skills.exists());
+
+        // Even when absent, protected_skill_bind_args emits --ro-bind for both targets.
+        let args = protected_skill_bind_args(&ws);
+        let ro_flag = OsString::from("--ro-bind");
+        for target in [&skills, &mgr_skills] {
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == ro_flag && w[2].as_os_str() == target.as_os_str()),
+                "missing --ro-bind for absent {target:?} in {args:?}"
+            );
+        }
+
+        // Under bwrap, a confined shell cannot create skills inside either absent directory.
+        let caps = bwrap_caps().await;
+        if !caps.available {
+            return;
+        }
+        let guard = WorkspaceGuard::new(ws.clone(), false).unwrap();
+        let out = run_shell(
+            &guard,
+            ShellArgs {
+                command: "mkdir -p .mini_harness/skills/evil 2>&1; echo rc1=$?; mkdir -p .mini_harness/manager/skills/evil 2>&1; echo rc2=$?"
+                    .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("rc1=1"),
+            "expected skills mkdir to fail:\n{out}"
+        );
+        assert!(
+            out.contains("rc2=1"),
+            "expected manager/skills mkdir to fail:\n{out}"
+        );
+        assert!(!skills.join("evil").exists());
+        assert!(!mgr_skills.join("evil").exists());
     }
 }

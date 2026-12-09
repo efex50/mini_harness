@@ -1,5 +1,6 @@
 pub mod design;
 pub mod fleet;
+pub mod role_catalog;
 pub mod roles;
 pub mod scope;
 pub mod subagent;

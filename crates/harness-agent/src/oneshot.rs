@@ -10,9 +10,10 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::accounts::{self, AccountStore};
 use crate::acp::callbacks::{HarnessEvent, PermissionDecision};
 use crate::acp::{AcpSession, TokenUsage};
-use crate::config::{HarnessConfig, PermissionMode};
+use crate::config::{BackendPreset, HarnessConfig, PermissionMode};
 use crate::settings::TargetSpec;
 use crate::tools::design::{DesignCapture, DesignTool};
 use crate::tools::subagent::{DEPTH_ENV, current_depth_from_env};
@@ -94,6 +95,8 @@ pub struct OneshotOutput {
     pub stop_reason: String,
     pub usage: TokenUsage,
     pub cost_usd: Option<f64>,
+    /// Account the answering attempt ran under, when accounts are in use.
+    pub account: Option<String>,
     /// Earlier targets of the chain that failed.
     pub failures: Vec<AttemptFailure>,
 }
@@ -136,35 +139,90 @@ pub async fn run_with_events(
 ) -> Result<OneshotOutput, OneshotError> {
     let mut failures = Vec::new();
     for (index, target) in request.targets.iter().enumerate() {
-        match attempt(guard, request, target, observer).await {
-            Ok(mut output) => {
-                output.failures = failures;
-                return Ok(output);
-            }
-            Err((kind, detail)) => {
-                let label = target.label();
-                if index + 1 < request.targets.len() {
-                    observer(&HarnessEvent::Status(format!(
-                        "{label} failed ({detail}); falling back to the next target"
-                    )));
+        // A pinned account is used as is; otherwise accounts rotate on quota errors.
+        let rotating = target.account.is_none();
+        let mut excluded: Vec<String> = Vec::new();
+        loop {
+            let account = match &target.account {
+                Some(pinned) => Some(pinned.clone()),
+                None => match pick_account(target.backend, &excluded) {
+                    Ok(account) => account,
+                    Err(err) => {
+                        if excluded.is_empty() {
+                            let (kind, detail) = classify(&err, FailureKind::Unavailable);
+                            failures.push(AttemptFailure {
+                                target: target.label(),
+                                kind,
+                                detail,
+                            });
+                        }
+                        break;
+                    }
+                },
+            };
+            let label = labeled(target, account.as_deref());
+            match attempt(guard, request, target, account.clone(), observer).await {
+                Ok(mut output) => {
+                    output.failures = failures;
+                    return Ok(output);
                 }
-                failures.push(AttemptFailure {
-                    target: label,
-                    kind,
-                    detail,
-                });
+                Err((kind, detail)) => {
+                    if rotating
+                        && kind == FailureKind::Quota
+                        && let Some(name) = account
+                    {
+                        excluded.push(name);
+                        observer(&HarnessEvent::Status(format!(
+                            "{label} hit a quota ({detail}); trying another account"
+                        )));
+                        failures.push(AttemptFailure {
+                            target: label,
+                            kind,
+                            detail,
+                        });
+                        continue;
+                    }
+                    if index + 1 < request.targets.len() {
+                        observer(&HarnessEvent::Status(format!(
+                            "{label} failed ({detail}); falling back to the next target"
+                        )));
+                    }
+                    failures.push(AttemptFailure {
+                        target: label,
+                        kind,
+                        detail,
+                    });
+                    break;
+                }
             }
         }
     }
     Err(OneshotError { failures })
 }
 
+/// Label of `target` running under `account` (`None` for the default account).
+fn labeled(target: &TargetSpec, account: Option<&str>) -> String {
+    let mut target = target.clone();
+    target.account = account.map(str::to_string);
+    target.label()
+}
+
+/// Next account for `backend` outside `excluded`; `None` when accounts do not apply.
+fn pick_account(backend: BackendPreset, excluded: &[String]) -> anyhow::Result<Option<String>> {
+    if accounts::AccountBackend::from_preset(backend).is_none() {
+        return Ok(None);
+    }
+    let Ok(store) = AccountStore::open_default() else {
+        return Ok(None);
+    };
+    let strategy = crate::settings::load_settings().account_strategy;
+    let selection = accounts::select(&store, backend, None, None, strategy, excluded)?;
+    Ok(selection.account.map(|account| account.name))
+}
+
 fn classify(err: &anyhow::Error, otherwise: FailureKind) -> (FailureKind, String) {
     let detail = format!("{err:#}");
-    let lower = detail.to_ascii_lowercase();
-    let quota = ["quota", "rate limit", "rate_limit", "429", "usage limit"]
-        .iter()
-        .any(|needle| lower.contains(needle));
+    let quota = accounts::is_quota_error(&detail);
     (if quota { FailureKind::Quota } else { otherwise }, detail)
 }
 
@@ -225,6 +283,7 @@ async fn attempt(
     guard: &WorkspaceGuard,
     request: &OneshotRequest,
     target: &TargetSpec,
+    account: Option<String>,
     observer: &mut (dyn FnMut(&HarnessEvent) + Send),
 ) -> Result<OneshotOutput, (FailureKind, String)> {
     let deadline = request.timeout.map(|t| Instant::now() + t);
@@ -251,6 +310,8 @@ async fn attempt(
                 .map(Toolset::harness_tools)
                 .unwrap_or_default(),
         ),
+        account,
+        role_fallback: None,
     };
     let capture = request
         .capture
@@ -295,6 +356,7 @@ async fn attempt(
         observer,
     )
     .await;
+    let session_account = session.account().map(str::to_string);
     let stats = session.usage_stats();
     session.shutdown().await;
     let (text, stop_reason, invalid_output) = result?;
@@ -310,10 +372,11 @@ async fn attempt(
         text,
         payload,
         invalid_output,
-        effective_target: target.label(),
+        effective_target: labeled(target, session_account.as_deref()),
         stop_reason,
         usage: stats.total,
         cost_usd: stats.cost_usd,
+        account: session_account,
         failures: Vec::new(),
     })
 }

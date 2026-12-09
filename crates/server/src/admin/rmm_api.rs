@@ -197,7 +197,22 @@ fn selector_matches(selector: &Selector, id: &str, tags: &[String]) -> bool {
     }
 }
 
-fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> HttpResponse {
+/// Account quota/usage for the `/api/usage` view. Never fails: an unavailable store, a failed
+/// report or a non-serializable result all degrade to `null`. The report type is not assumed:
+/// it is converted with `serde_json::to_value`.
+async fn accounts_usage() -> Value {
+    match harness_agent::accounts::AccountStore::open_default() {
+        Ok(store) => {
+            let report = harness_agent::accounts::usage_report(&store, None)
+                .await
+                .unwrap_or_default();
+            serde_json::to_value(report).unwrap_or_default()
+        }
+        Err(_) => Value::Null,
+    }
+}
+
+async fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> HttpResponse {
     let query = req.query.as_deref();
     let group = match query_param(query, "group_by").as_deref() {
         None | Some("worker") => GroupBy::Worker,
@@ -205,6 +220,8 @@ fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> Ht
         Some(_) => return HttpResponse::error_json(400, "group_by must be worker or token"),
     };
     let allowed = allowed_workers(app, identity, AdminLevel::Viewer);
+    // Account usage is fleet-wide, so it is attached only for unscoped Admin identities.
+    let unscoped_admin = allowed.is_none() && identity.principal.level == AdminLevel::Admin;
     if allowed.is_some() && group == GroupBy::Token {
         return HttpResponse::error_json(403, "per-token usage is not available to scoped roles");
     }
@@ -229,22 +246,23 @@ fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> Ht
         GroupBy::Token => "token",
     };
     let (rpm, burst) = app.rate_limiter.summary();
-    HttpResponse::json(
-        200,
-        &json!({
-            "usage": rows,
-            "total": total,
-            "timeline": timeline,
-            "group_by": group_by,
-            "from": from,
-            "to": to,
-            "row_count": rows.len(),
-            "rate_limit": {
-                "rpm": rpm,
-                "burst": burst,
-            },
-        }),
-    )
+    let mut body = json!({
+        "usage": rows,
+        "total": total,
+        "timeline": timeline,
+        "group_by": group_by,
+        "from": from,
+        "to": to,
+        "row_count": rows.len(),
+        "rate_limit": {
+            "rpm": rpm,
+            "burst": burst,
+        },
+    });
+    if unscoped_admin {
+        body["accounts"] = accounts_usage().await;
+    }
+    HttpResponse::json(200, &body)
 }
 
 #[derive(Deserialize)]
@@ -280,7 +298,7 @@ pub(super) async fn dispatch(
             ),
             Err((status, msg)) => HttpResponse::error_json(status, &msg),
         },
-        ("GET", ["usage"]) => usage(app, req, identity),
+        ("GET", ["usage"]) => usage(app, req, identity).await,
         ("GET", ["jobs"]) => HttpResponse::json(200, &json!({ "jobs": rmm.jobs.list() })),
         ("POST", ["jobs"]) => match parse::<DeploymentJob>(req) {
             Ok(job) => {

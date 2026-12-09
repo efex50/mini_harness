@@ -1,0 +1,267 @@
+use super::*;
+
+const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+impl AdminAgent {
+    pub(super) fn spawn_acp_dispatcher(
+        self: &Arc<Self>,
+        mut req_rx: mpsc::UnboundedReceiver<IncomingRequest>,
+        mut notif_rx: mpsc::UnboundedReceiver<IncomingNotification>,
+    ) -> Vec<JoinHandle<()>> {
+        let notif_agent = Arc::clone(self);
+        let notif_task = tokio::spawn(async move {
+            while let Some(notif) = notif_rx.recv().await {
+                notif_agent.handle_acp_notification(notif);
+            }
+        });
+
+        let req_agent = Arc::clone(self);
+        let req_task = tokio::spawn(async move {
+            while let Some(req) = req_rx.recv().await {
+                let agent = Arc::clone(&req_agent);
+                tokio::spawn(async move {
+                    agent.handle_acp_request(req).await;
+                });
+            }
+        });
+
+        vec![notif_task, req_task]
+    }
+
+    pub(super) fn handle_acp_notification(&self, notif: IncomingNotification) {
+        if notif.method != "session/update" {
+            return;
+        }
+        match parse_session_update(&notif.params) {
+            SessionUpdateEvent::AgentMessageChunk(text) => {
+                if !text.is_empty() {
+                    self.emit(json!({ "kind": "agent", "text": text }));
+                }
+            }
+            SessionUpdateEvent::AgentThoughtChunk(text) => {
+                if !text.is_empty() {
+                    self.emit(json!({ "kind": "thought", "text": text }));
+                }
+            }
+            SessionUpdateEvent::ToolCall {
+                id,
+                title,
+                kind: _,
+                status,
+            } => {
+                self.emit(json!({
+                    "kind": "tool_call",
+                    "id": id,
+                    "title": title,
+                    "status": status,
+                }));
+            }
+            SessionUpdateEvent::ToolCallUpdate {
+                id,
+                title,
+                status,
+                output,
+            } => {
+                let capped = output.as_deref().map(|s| truncate_utf8_bytes(s, 4096));
+                self.emit(json!({
+                    "kind": "tool_update",
+                    "id": id,
+                    "title": title,
+                    "status": status,
+                    "output": capped,
+                }));
+            }
+            SessionUpdateEvent::Plan(plan) => {
+                if !plan.is_empty() {
+                    self.emit(json!({
+                        "kind": "status",
+                        "text": format!("Plan:\n{plan}"),
+                    }));
+                }
+            }
+            SessionUpdateEvent::ConfigOptionsUpdated(updated) => {
+                {
+                    let mut st = self
+                        .status_state
+                        .lock()
+                        .expect("status_state lock poisoned");
+                    let merged_available =
+                        merge_available_for_backend(&updated.available, st.backend);
+                    st.models.apply_update(updated, merged_available);
+                }
+                self.emit(json!({
+                    "kind": "config_updated",
+                    "status": self.status(),
+                }));
+            }
+            SessionUpdateEvent::Unknown(_) => {}
+        }
+    }
+
+    pub(super) async fn handle_acp_request(&self, req: IncomingRequest) {
+        match req.method.as_str() {
+            "session/request_permission" => {
+                let tool_call = req.params.get("toolCall").unwrap_or(&Value::Null);
+                let title = tool_call
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let raw_input = tool_call.get("rawInput").unwrap_or(&Value::Null);
+                let meta = tool_call.get("_meta");
+                let options: Vec<PermissionOption> = req
+                    .params
+                    .get("options")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+
+                let resp = if is_admin_mcp_tool(title, raw_input, meta).is_some() {
+                    allow_permission_response(&options)
+                } else {
+                    self.emit(json!({
+                        "kind": "blocked",
+                        "title": title,
+                    }));
+                    reject_permission_response(&options)
+                };
+                let _ = req.responder.ok(resp).await;
+            }
+            other => {
+                self.emit(json!({
+                    "kind": "blocked",
+                    "title": other,
+                }));
+                let _ = req
+                    .responder
+                    .err(-32601, format!("method disabled for admin agent: {other}"))
+                    .await;
+            }
+        }
+    }
+
+    pub(super) async fn spawn_admin_mcp_bridge(
+        self: &Arc<Self>,
+        expected_secret: String,
+    ) -> Result<(String, JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let agent = Arc::clone(self);
+
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _peer)) = listener.accept().await {
+                let agent_conn = Arc::clone(&agent);
+                let secret = expected_secret.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut buf_reader = BufReader::new(reader);
+
+                    let first_line = match tokio::time::timeout(
+                        BRIDGE_AUTH_TIMEOUT,
+                        read_line_capped(&mut buf_reader, 64 * 1024),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(line))) => line,
+                        _ => return,
+                    };
+
+                    let Ok(auth_msg) = serde_json::from_str::<Value>(first_line.trim()) else {
+                        return;
+                    };
+                    if auth_msg.get("type").and_then(Value::as_str) != Some("admin_bridge_auth") {
+                        return;
+                    }
+                    let Some(presented) = auth_msg.get("secret").and_then(Value::as_str) else {
+                        return;
+                    };
+                    if !constant_time_eq(presented.as_bytes(), secret.as_bytes()) {
+                        return;
+                    }
+
+                    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+                    let writer_task = tokio::spawn(async move {
+                        while let Some(mut line) = out_rx.recv().await {
+                            if !line.ends_with('\n') {
+                                line.push('\n');
+                            }
+                            if writer.write_all(line.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if writer.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    while let Ok(Some(line)) =
+                        read_line_capped(&mut buf_reader, BRIDGE_MAX_LINE_BYTES).await
+                    {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                            continue;
+                        };
+                        let Some(id) = val.get("id").cloned() else {
+                            continue;
+                        };
+                        let method = val
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let params = val.get("params").cloned().unwrap_or(Value::Null);
+
+                        let agent_req = Arc::clone(&agent_conn);
+                        let tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = if method == "harness/tool_call" {
+                                match agent_req.handle_admin_tool_call(&params).await {
+                                    Ok(result) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": result,
+                                    }),
+                                    Err((code, message)) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": code, "message": message },
+                                    }),
+                                }
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("unsupported admin bridge method: {method}"),
+                                    }
+                                })
+                            };
+                            if let Ok(encoded) = serde_json::to_string(&resp) {
+                                let _ = tx.send(encoded);
+                            }
+                        });
+                    }
+
+                    writer_task.abort();
+                });
+            }
+        });
+
+        Ok((addr, task))
+    }
+}
+
+pub(super) fn loopback_dial_addr(raw: &str) -> String {
+    let norm = normalize_fleet_server_addr(raw);
+    if let Some(port) = norm.strip_prefix("0.0.0.0:") {
+        return format!("127.0.0.1:{port}");
+    }
+    if let Some(port) = norm.strip_prefix("[::]:") {
+        return format!("[::1]:{port}");
+    }
+    norm
+}

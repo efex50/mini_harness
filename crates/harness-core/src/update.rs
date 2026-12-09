@@ -431,7 +431,8 @@ mod tests {
                 .contains("allow_downgrade")
         );
         m.allow_downgrade = true;
-        m.verify(&bytes, &sig, &[pubkey], "0.9.3", target, now).unwrap();
+        m.verify(&bytes, &sig, &[pubkey], "0.9.3", target, now)
+            .unwrap();
 
         // Older version is refused unless the manifest explicitly allows it.
         m.allow_downgrade = false;

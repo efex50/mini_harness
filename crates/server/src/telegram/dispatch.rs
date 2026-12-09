@@ -15,6 +15,7 @@ use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent};
 use crate::projects::ProjectPermission;
 use crate::telegram::TelegramHub;
+use crate::telegram::accounts;
 use crate::telegram::auth::TgPrincipal;
 use crate::telegram::config::TelegramRoute;
 use crate::telegram::interact::{
@@ -48,6 +49,7 @@ pub enum ParsedCommand {
     Token,
     Cancel,
     Mode { args: String },
+    Accounts { args: String },
     Run { worker_id: String, task: String },
     Exec { worker_id: String, command: String },
     Ask { prompt: String },
@@ -131,6 +133,9 @@ pub fn parse_message_command(
             "mode" => ParsedCommand::Mode {
                 args: rest.trim().to_string(),
             },
+            "accounts" => ParsedCommand::Accounts {
+                args: rest.trim().to_string(),
+            },
             "run" => {
                 let mut parts = rest.splitn(2, char::is_whitespace);
                 let worker_id = parts.next().unwrap_or("").trim().to_string();
@@ -210,6 +215,11 @@ pub async fn handle_authorized_update(
 }
 
 async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrincipal) {
+    // A pending `/accounts add` login consumes the next plain-text message as its code, so
+    // the code never reaches the agent. Runs after authorization and before command parsing.
+    if accounts::try_feed_login_code(hub, &msg, &principal).await {
+        return;
+    }
     let bot_username = hub.bot_username();
     let bot_id = hub.bot_id();
     let cmd = parse_message_command(&msg, bot_username.as_deref(), bot_id);
@@ -217,6 +227,9 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
 
     match cmd {
         ParsedCommand::Ignore => {}
+        ParsedCommand::Accounts { args } => {
+            accounts::handle_accounts(hub, &principal, msg.message_id, &args).await;
+        }
         ParsedCommand::Status => {
             let overview = hub.core.overview();
             let workers = hub.core.list_workers();
@@ -633,7 +646,7 @@ fn apply_mode(hub: &TelegramHub, principal: &TgPrincipal, args: &str) -> Result<
     }
 }
 
-async fn post_step_up_confirm(
+pub(crate) async fn post_step_up_confirm(
     hub: &Arc<TelegramHub>,
     principal: &TgPrincipal,
     reply_to: Option<i64>,
@@ -678,6 +691,7 @@ async fn handle_list_approvals(
     reply_to: Option<i64>,
 ) {
     let worker_approvals = hub.core.fleet.list_approvals();
+    let pending_pairings = hub.core.list_pairings();
     let pending_enrollments: Vec<_> = hub
         .core
         .list_workers()
@@ -698,7 +712,11 @@ async fn handle_list_approvals(
         }
     }
 
-    if worker_approvals.is_empty() && pending_enrollments.is_empty() && agent_approvals.is_empty() {
+    if worker_approvals.is_empty()
+        && pending_pairings.is_empty()
+        && pending_enrollments.is_empty()
+        && agent_approvals.is_empty()
+    {
         let _ = hub
             .send_html(
                 principal.chat_id,
@@ -739,6 +757,51 @@ async fn handle_list_approvals(
                     approval_id: ap.approval_id,
                     worker_id: ap.worker_id,
                     title: ap.title,
+                },
+                chat_id: principal.chat_id,
+                message_id: sent.message_id,
+                allowed_users: allowed_users.clone(),
+                min_level: AdminLevel::Admin,
+                expires_at: Instant::now() + ttl,
+                base_html: html,
+            });
+        }
+    }
+
+    for p in pending_pairings {
+        let nonce = InteractionStore::generate_nonce();
+        let kb = InteractionStore::approve_deny_keyboard(&nonce);
+        let name_line = p
+            .worker_name
+            .as_deref()
+            .map(|n| format!("\n<b>Name:</b> <code>{}</code>", hub.safe_html(n)))
+            .unwrap_or_default();
+        let html = format!(
+            "🔗 <b>Pending Worker Pairing</b>\n<b>Code:</b> <code>{}</code>\n<b>Fingerprint:</b> <code>{}</code>\n<b>ID:</b> <code>{}</code>{}\n<b>Host:</b> <code>{}</code> ({}/{})",
+            hub.safe_html(&p.pair_code),
+            hub.safe_html(&p.fingerprint),
+            hub.safe_html(&p.id),
+            name_line,
+            hub.safe_html(&p.hostname),
+            hub.safe_html(&p.os),
+            hub.safe_html(&p.arch),
+        );
+        if let Ok(sent) = hub
+            .send_html(
+                principal.chat_id,
+                principal.thread_id,
+                reply_to,
+                html.clone(),
+                Some(kb),
+            )
+            .await
+        {
+            hub.interactions.insert(PendingInteraction {
+                nonce,
+                kind: InteractionKind::Pairing {
+                    pair_id: p.id,
+                    pair_code: p.pair_code,
+                    fingerprint: p.fingerprint,
                 },
                 chat_id: principal.chat_id,
                 message_id: sent.message_id,
@@ -1389,6 +1452,102 @@ async fn resolve_taken_interaction(
                 }
             }
         }
+        InteractionKind::Pairing {
+            pair_id,
+            pair_code,
+            fingerprint,
+        } => {
+            let approve = choice_index == 1;
+            if approve {
+                match hub.core.approve_pairing(
+                    Some(&pair_id),
+                    Some(&pair_code),
+                    Some(&fingerprint),
+                    None,
+                    &principal.user_name,
+                    "telegram",
+                ) {
+                    Ok((view, _)) => {
+                        let _ = hub
+                            .answer_callback(callback_id, Some("✅ Paired".to_string()), false)
+                            .await;
+                        let _ = hub
+                            .edit_html(
+                                entry.chat_id,
+                                entry.message_id,
+                                format!(
+                                    "{}\n\n✅ Paired as <code>{}</code> by {user_label} (telegram)",
+                                    entry.base_html,
+                                    hub.safe_html(&view.id),
+                                ),
+                                Some(InlineKeyboardMarkup::empty()),
+                            )
+                            .await;
+                    }
+                    Err((status, msg)) => {
+                        let cb_text = if status == 404 || status == 410 {
+                            "Resolved elsewhere".to_string()
+                        } else {
+                            format!("Error: {msg}")
+                        };
+                        let _ = hub
+                            .answer_callback(
+                                callback_id,
+                                Some(cb_text),
+                                status != 404 && status != 410,
+                            )
+                            .await;
+                        let _ = hub
+                            .edit_html(
+                                entry.chat_id,
+                                entry.message_id,
+                                format!("{}\n\nℹ️ Resolved elsewhere", entry.base_html),
+                                Some(InlineKeyboardMarkup::empty()),
+                            )
+                            .await;
+                    }
+                }
+            } else {
+                match hub
+                    .core
+                    .deny_pairing(&pair_id, &principal.user_name, "telegram")
+                {
+                    Ok(_) => {
+                        let _ = hub
+                            .answer_callback(callback_id, Some("❌ Denied".to_string()), false)
+                            .await;
+                        let _ = hub
+                            .edit_html(
+                                entry.chat_id,
+                                entry.message_id,
+                                format!(
+                                    "{}\n\n❌ Denied by {user_label} (telegram)",
+                                    entry.base_html
+                                ),
+                                Some(InlineKeyboardMarkup::empty()),
+                            )
+                            .await;
+                    }
+                    Err(_) => {
+                        let _ = hub
+                            .answer_callback(
+                                callback_id,
+                                Some("Resolved elsewhere".to_string()),
+                                false,
+                            )
+                            .await;
+                        let _ = hub
+                            .edit_html(
+                                entry.chat_id,
+                                entry.message_id,
+                                format!("{}\n\nℹ️ Resolved elsewhere", entry.base_html),
+                                Some(InlineKeyboardMarkup::empty()),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
         InteractionKind::Enrollment { worker_id } => {
             let approve = choice_index == 1;
             if approve {
@@ -1716,6 +1875,18 @@ async fn execute_confirmed_action(
     reply_to_msg_id: i64,
 ) {
     match action {
+        PendingAction::Account(account_action) => {
+            let text = accounts::execute_account_action(hub, &principal, account_action).await;
+            let _ = hub
+                .send_html(
+                    chat_id,
+                    principal.thread_id,
+                    Some(reply_to_msg_id),
+                    hub.safe_html(&text),
+                    None,
+                )
+                .await;
+        }
         PendingAction::ExecCmd { worker_id, command } => {
             let Some(worker) = hub.core.fleet.worker(&worker_id) else {
                 let _ = hub

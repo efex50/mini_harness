@@ -1,0 +1,638 @@
+use super::*;
+
+pub fn current_depth_from_env() -> usize {
+    parse_env_usize(DEPTH_ENV)
+        .unwrap_or(0)
+        .max(parse_env_usize(subagent_broker::BROKER_DEPTH_ENV).unwrap_or(0))
+}
+
+pub async fn run_subagent(guard: &WorkspaceGuard, args: SubagentArgs) -> anyhow::Result<String> {
+    run_subagent_with_depth(guard, args, current_depth_from_env()).await
+}
+
+pub async fn run_subagent_with_depth(
+    guard: &WorkspaceGuard,
+    args: SubagentArgs,
+    current_depth: usize,
+) -> anyhow::Result<String> {
+    run_subagent_with_context(guard, args, current_depth, None).await
+}
+
+pub async fn run_subagent_with_context(
+    guard: &WorkspaceGuard,
+    args: SubagentArgs,
+    current_depth: usize,
+    remote: Option<RemoteSubagentTarget>,
+) -> anyhow::Result<String> {
+    run_subagent_with_full_context(guard, args, current_depth, remote, None).await
+}
+
+pub async fn run_subagent_with_full_context(
+    guard: &WorkspaceGuard,
+    args: SubagentArgs,
+    current_depth: usize,
+    remote: Option<RemoteSubagentTarget>,
+    advisor_runtime: Option<Arc<AdvisorRuntime>>,
+) -> anyhow::Result<String> {
+    run_subagent_with_allowed(guard, args, current_depth, remote, advisor_runtime, None).await
+}
+
+pub async fn run_subagent_with_allowed(
+    guard: &WorkspaceGuard,
+    args: SubagentArgs,
+    current_depth: usize,
+    remote: Option<RemoteSubagentTarget>,
+    advisor_runtime: Option<Arc<AdvisorRuntime>>,
+    parent_allowed_tools: Option<Vec<String>>,
+) -> anyhow::Result<String> {
+    let action = args
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("run")
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "list" => handle_background_list_jobs().await,
+        "primer" => match args.prompt.trim() {
+            arg @ ("" | "status" | "show" | "refresh") => primer::command(guard.root(), arg),
+            _ => bail!("action \"primer\" accepts prompt 'status', 'show' or 'refresh'"),
+        },
+        "list_backends" => format_backend_catalog(guard, &args, remote.as_ref()),
+        "status" => subagent_status(args.job_id.as_deref()).await,
+        "wait" => subagent_wait(args.job_id.as_deref(), args.timeout_ms).await,
+        "cancel" => subagent_cancel(args.job_id.as_deref()).await,
+        "grant" | "deny" => {
+            let request_id = non_empty_opt(args.request_id.as_deref())
+                .with_context(|| format!("action \"{action}\" requires request_id"))?;
+            subagent_broker::broker().decide(
+                &request_id,
+                subagent_broker::current_task(),
+                guard,
+                action == "grant",
+            )
+        }
+        "advise" => handle_advise(guard, &args, current_depth, remote, advisor_runtime).await,
+        "run" => {
+            if args.dry_run == Some(true) {
+                return format_backend_catalog(guard, &args, remote.as_ref());
+            }
+            if let Some(worker_id) = args
+                .worker
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if args.prompt.trim().is_empty() {
+                    bail!("subagent prompt cannot be empty");
+                }
+                if args.scope_grants.as_ref().is_some_and(|g| !g.is_empty()) {
+                    bail!("scope_grants cannot be delegated to a remote worker");
+                }
+                // Roles resolve locally; availability of backends on the worker is unknown, so
+                // none is assumed missing (no fallback).
+                let (selection, child_advisor) = resolve_remote_prompt(
+                    args.role.as_deref(),
+                    args.backend.as_deref(),
+                    args.model.as_deref(),
+                    args.reasoning.as_deref(),
+                    args.advisor,
+                    args.advisor_role.as_deref(),
+                    args.advisor_backend.as_deref(),
+                    args.advisor_model.as_deref(),
+                    args.advisor_max_calls,
+                )?;
+                let target = super::super::fleet::resolve_fleet_target(None, remote.as_ref());
+                let timeout_secs = args
+                    .timeout_ms
+                    .map(|ms| ms.div_ceil(1000).max(1))
+                    .unwrap_or(1800);
+                return crate::fleet::ctl::call_fleet_prompt(
+                    &target,
+                    worker_id,
+                    &args.prompt,
+                    selection.backend.as_deref(),
+                    selection.model.as_deref(),
+                    selection.reasoning.as_deref(),
+                    timeout_secs,
+                    30,
+                    child_advisor,
+                )
+                .await;
+            }
+            let mut prepared = prepare_run_with_allowed(
+                guard,
+                &args,
+                current_depth,
+                remote,
+                parent_allowed_tools,
+            )?;
+            if prepared.remote.is_none()
+                && let Some(client) = BrokerClient::from_env()
+            {
+                // The root staggers and pools; this process only relays.
+                prepared.stagger_enabled = false;
+                let forwarded_allowed = prepared.config.allowed_tools.clone();
+                prepared.forward = Some(Forward {
+                    client,
+                    spec: args.clone(),
+                    workspace_root: guard.root().to_path_buf(),
+                    allow_outside: guard.allow_outside(),
+                    allowed_tools: forwarded_allowed,
+                });
+            }
+            if args.background == Some(true) {
+                return spawn_background_run(prepared).await;
+            }
+            execute_prepared_run(prepared, None).await
+        }
+        other => bail!(
+            "unknown subagent action `{other}` (expected 'run', 'advise', 'list', 'list_backends', 'status', 'wait', 'cancel', 'grant', 'deny', or 'primer')"
+        ),
+    }
+}
+
+/// Runs a request received by the root broker, which has already admitted it.
+pub(crate) async fn run_forwarded(
+    run: ForwardedRun,
+) -> (anyhow::Result<String>, crate::acp::TokenUsage) {
+    let mut used = crate::acp::TokenUsage::default();
+    let broker = subagent_broker::broker();
+    // A forwarded run stays attenuated by the task that asked for it.
+    let parent = broker
+        .task(run.task_id)
+        .and_then(|t| t.parent)
+        .and_then(|p| broker.task_binding(p));
+    let inherited = parent
+        .as_ref()
+        .and_then(|b| b.guard.as_ref())
+        .filter(|g| g.can_delegate(&run.workspace_root, ScopeAccess::Write));
+    let guard = match inherited {
+        Some(g) => WorkspaceGuard::with_scope(
+            run.workspace_root.clone(),
+            run.allow_outside,
+            g.scope().attenuate(&run.workspace_root),
+        ),
+        None => WorkspaceGuard::new(run.workspace_root.clone(), run.allow_outside),
+    };
+    let prepared = guard.and_then(|guard| {
+        prepare_run_with_allowed(&guard, &run.spec, run.depth, None, run.allowed_tools)
+    });
+    let result = match prepared {
+        Ok(mut prepared) => {
+            prepared.parent_task = None;
+            if let Some(context) = parent.and_then(|b| b.context) {
+                prepared.context = Some(context);
+            }
+            execute_admitted(prepared, None, run.task_id, run.progress_tx, &mut used).await
+        }
+        Err(err) => Err(err),
+    };
+    (result, used)
+}
+
+/// Forwards to the root broker when nested, otherwise admits through the local one (C13).
+pub(super) async fn execute_prepared_run(
+    mut prepared: PreparedRun,
+    bg_job: Option<Arc<BackgroundSubagentJob>>,
+) -> anyhow::Result<String> {
+    if let Some(fwd) = prepared.forward.take() {
+        let depth = prepared.next_depth - 1;
+        match fwd
+            .client
+            .run_with_allowed(
+                &fwd.spec,
+                &fwd.workspace_root,
+                fwd.allow_outside,
+                depth,
+                fwd.allowed_tools.as_deref(),
+            )
+            .await
+        {
+            Ok((output, _usage)) => return Ok(output),
+            Err(ForwardError::Failed(err)) => return Err(err),
+            Err(ForwardError::Unreachable(err)) => eprintln!(
+                "[broker] warning: {} unreachable ({err}); running the subagent locally",
+                fwd.client.sock.display()
+            ),
+        }
+    }
+    let ticket = subagent_broker::broker()
+        .admit(prepared.parent_task, prepared.next_depth - 1)
+        .await?;
+    let mut used = crate::acp::TokenUsage::default();
+    let cancelled = ticket.cancelled();
+    let result = tokio::select! {
+        result = execute_admitted(prepared, bg_job, ticket.id(), None, &mut used) => result,
+        _ = cancelled => bail!("subagent task was cancelled with its parent"),
+    };
+    ticket.finish(used).await;
+    result
+}
+
+pub(super) async fn execute_admitted(
+    prepared: PreparedRun,
+    bg_job: Option<Arc<BackgroundSubagentJob>>,
+    task_id: u64,
+    progress_tx: Option<mpsc::Sender<BrokerProgress>>,
+    used: &mut crate::acp::TokenUsage,
+) -> anyhow::Result<String> {
+    // Releases followers of a stagger gate when this run produced output, ended or was aborted.
+    let stagger_gate = prepared.stagger_leader.clone();
+    let _gate_guard = stagger_gate.clone().map(GateGuard);
+
+    let mut meta = RunMeta {
+        role: prepared.selection.role.clone(),
+        reasoning: prepared.config.reasoning.clone(),
+        note: prepared.selection.note.clone(),
+    };
+    // C6: only local, preset-backend, advisor-less sessions are parked (a pooled advisor runtime
+    // would carry its used-call budget over to the next turn).
+    let poolable = prepared.remote.is_none()
+        && prepared.config.custom_cmd.is_none()
+        && prepared.advisor.is_none()
+        && !prepared.pool_ttl.is_zero();
+    let canonical_tools = prepared.config.canonical_allowed_tools();
+    let key_for = |session_id: &str| {
+        subagent_pool::pool_key(
+            &prepared.backend_label,
+            prepared.config.model.as_deref(),
+            prepared.config.reasoning.as_deref(),
+            &prepared.config.cwd,
+            &prepared.config.permission.to_string(),
+            prepared.config.allow_agent_tools,
+            canonical_tools.as_deref(),
+            // Keeps a parked guard from being reused under a different parent.
+            &format!(
+                "{}:{}",
+                prepared.parent_guard.root().display(),
+                prepared.parent_guard.allow_outside()
+            ),
+            session_id,
+        )
+    };
+    let pooled = if poolable && prepared.has_resume {
+        prepared
+            .config
+            .resume_session
+            .as_deref()
+            .and_then(|sid| subagent_pool::session_pool().take(&key_for(sid)))
+    } else {
+        None
+    };
+    // The process may be full by now; then resume through a fresh session instead.
+    let pooled = match pooled {
+        Some(mut p) => {
+            if p.session.unpark() {
+                Some(p)
+            } else {
+                p.session.shutdown().await;
+                None
+            }
+        }
+        None => None,
+    };
+    let from_pool = pooled.is_some();
+
+    let (sub_events_tx, fresh_rx) = mpsc::unbounded_channel();
+    let (mut session, mut sub_events_rx) = if let Some(p) = pooled {
+        (p.session, p.events)
+    } else {
+        let session = if let Some(mut target) = prepared.remote.clone()
+            && prepared.config.custom_cmd.is_none()
+        {
+            target.advisor = prepared.advisor.clone();
+            Box::pin(AcpSession::connect_remote_target(
+                &target,
+                Some(prepared.config.backend),
+                &prepared.config,
+                prepared.sub_guard.clone(),
+                sub_events_tx,
+                false,
+                prepared.next_depth,
+            ))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to launch `{}` subagent on remote server `{}`",
+                    prepared.backend_label, target.server_addr
+                )
+            })?
+        } else {
+            let mut extra_env = vec![(DEPTH_ENV.to_string(), prepared.next_depth.to_string())];
+            extra_env.extend(subagent_broker::child_env(
+                &prepared.sub_guard,
+                Some(task_id),
+                prepared.next_depth,
+            ));
+            if prepared.context.is_some() || bg_job.is_some() {
+                extra_env.push((
+                    MCP_EXTRA_TOOLS_ENV.to_string(),
+                    SCOPE_REQUEST_TOOL.to_string(),
+                ));
+            }
+            // C11/C12: reuse a warm process when one has a free session slot.
+            subagent_broker::with_escalation_context(
+                prepared.context.clone(),
+                crate::skills::with_skill_index(
+                    prepared.skills.clone(),
+                    AcpSession::connect_pooled(
+                        &prepared.config,
+                        prepared.sub_guard.clone(),
+                        sub_events_tx,
+                        &extra_env,
+                        prepared.advisor.clone(),
+                        prepared.primer.as_ref(),
+                    ),
+                ),
+            )
+            .await
+            .with_context(|| format!("failed to launch `{}` subagent", prepared.backend_label))?
+        };
+        (session, fresh_rx)
+    };
+
+    if !from_pool {
+        if let Some(model_err) = session.model_selection_error().map(str::to_string) {
+            session.shutdown().await;
+            bail!(
+                "subagent `{}` failed to select requested model: {model_err}",
+                prepared.backend_label
+            );
+        }
+        if let Some(reasoning_err) = session.reasoning_selection_error().map(str::to_string) {
+            session.shutdown().await;
+            bail!(
+                "subagent `{}` failed to select requested reasoning: {reasoning_err}",
+                prepared.backend_label
+            );
+        }
+    }
+
+    if let Some(fallback_note) = session.model_fallback_note() {
+        match &mut meta.note {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(fallback_note);
+            }
+            None => meta.note = Some(fallback_note.to_string()),
+        }
+    }
+
+    if prepared.has_resume && !from_pool {
+        let native_loaded = session.resumed_mode() == Some("native session/load")
+            && prepared
+                .config
+                .resume_session
+                .as_deref()
+                .is_none_or(|req| req == session.session_id());
+        if !native_loaded && prepared.prior_turns.is_none() {
+            session.shutdown().await;
+            bail!(
+                "subagent resume_session `{}` was not found (neither in subagent session cache nor on `{}` ACP server)",
+                prepared.config.resume_session.as_deref().unwrap_or(""),
+                prepared.backend_label
+            );
+        }
+    }
+
+    session.mark_subagent();
+    session.set_broker_task(task_id);
+    // Only a background parent is free to answer; a foreground one is blocked on this run.
+    let parent_decider = bg_job.as_ref().map(|job| {
+        job.task_id.store(task_id, Ordering::SeqCst);
+        let job = Arc::clone(job);
+        ParentDecider {
+            task: prepared.parent_task,
+            notify: Arc::new(move |_| job.notify.notify_waiters()),
+        }
+    });
+    let mut binding = EscalationBinding::subagent(
+        task_id,
+        u32::try_from(prepared.next_depth.saturating_sub(1)).unwrap_or(u32::MAX),
+        session.guard().clone(),
+        prepared.parent_guard.clone(),
+        parent_decider,
+        prepared.context.clone(),
+    );
+    // A nested harness hears about escalations through its progress stream.
+    if let (Some(parent), Some(tx)) = (binding.parent.as_mut(), progress_tx.clone()) {
+        let local = Arc::clone(&parent.notify);
+        parent.notify = Arc::new(move |note: BrokerProgress| {
+            let _ = tx.try_send(note.clone());
+            local(note);
+        });
+    }
+    session.set_escalation(binding.clone());
+    subagent_broker::broker().bind_task(task_id, binding.clone());
+    let _task_grants = TaskGrants {
+        guard: session.guard().clone(),
+        task: format!("task-{task_id}"),
+    };
+    for spec in &prepared.scope_grants {
+        let mut spec = spec.clone();
+        spec.task_id = format!("task-{task_id}");
+        let inserted = spec
+            .to_grant(Instant::now())
+            .and_then(|g| session.guard().scope().insert(g));
+        if let Err(err) = inserted {
+            session.shutdown().await;
+            return Err(err.context("failed to delegate scope_grants"));
+        }
+    }
+    // A pooled, forked or natively loaded session already carries the primer.
+    if !from_pool
+        && !session.forked()
+        && session.resumed_mode() != Some("native session/load")
+        && let Some(p) = &prepared.primer
+    {
+        session.set_primer(primer::prompt_block(p));
+    }
+    let usage_before = session.usage_stats().total;
+
+    let agent_name = session.agent_name().to_string();
+    let session_id = session.session_id().to_string();
+    let active_model = session
+        .models()
+        .read()
+        .await
+        .current_model
+        .clone()
+        .or(prepared.requested_model.clone())
+        .unwrap_or_else(|| "default".to_string());
+
+    if let Some(job) = &bg_job {
+        *job.model.lock().unwrap() = active_model.clone();
+        *job.session_id.lock().unwrap() = Some(session_id.clone());
+    }
+
+    // The index goes after the primer and role directive, never into the shared primer. Pooled
+    // and natively loaded sessions have already seen it; forked ones have not.
+    let task_prompt = match &prepared.skills {
+        Some(index)
+            if !from_pool
+                && session.has_skill_read()
+                && session.resumed_mode() != Some("native session/load") =>
+        {
+            session.set_skill_index(Arc::clone(index), String::new());
+            insert_after_directive(
+                &prepared.prompt,
+                roles::role_directive(&prepared.selection.role),
+                &crate::skills::render_index(index, &prepared.prompt),
+            )
+        }
+        _ => prepared.prompt.clone(),
+    };
+
+    // A pooled session still holds the conversation natively: no replay needed.
+    let effective_prompt = if prepared.has_resume
+        && !from_pool
+        && session.resumed_mode() != Some("native session/load")
+        && let Some(turns) = &prepared.prior_turns
+    {
+        let replay = format_subagent_replay(
+            turns,
+            crate::settings::load_settings().replay_subagent_chars(),
+        );
+        if replay.is_empty() {
+            task_prompt
+        } else {
+            format!("{replay}{task_prompt}")
+        }
+    } else {
+        task_prompt
+    };
+
+    // Defense-in-depth: drain any pre-prompt buffered events (e.g. session/load replay)
+    // before collecting output for the new turn.
+    while sub_events_rx.try_recv().is_ok() {}
+
+    let collected = Arc::new(Mutex::new(CollectedSubagentEvents::default()));
+    let progress = progress_tx
+        .map(|tx| ProgressEmitter::new(tx, task_id, prepared.next_depth.saturating_sub(1)));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let collector_task = tokio::spawn(collect_events(
+        sub_events_rx,
+        Arc::clone(&collected),
+        bg_job.clone(),
+        stagger_gate,
+        progress,
+        Approvals::new(binding),
+        stop_rx,
+    ));
+
+    let started = Instant::now();
+    let prompt_fut = session.prompt(&effective_prompt);
+    let prompt_result = match prepared.timeout_ms {
+        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), prompt_fut).await,
+        None => Ok(prompt_fut.await),
+    };
+
+    match prompt_result {
+        Err(_) => {
+            *used = session.usage_stats().total.since(&usage_before);
+            let _ = session.cancel().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            session.discard_process();
+            session.shutdown().await;
+            drop(session);
+            let _ = finish_collector(stop_tx, collector_task).await;
+
+            let timeout_ms = prepared.timeout_ms.unwrap_or(0);
+            let elapsed_ms = started.elapsed().as_millis();
+            let snapshot = collected.lock().await;
+            let formatted = format_subagent_output(
+                &prepared.backend_label,
+                &agent_name,
+                &active_model,
+                &session_id,
+                &format!("timeout({timeout_ms}ms)"),
+                elapsed_ms,
+                &meta,
+                &snapshot,
+            );
+            bail!("subagent timed out after {timeout_ms} ms\n{formatted}");
+        }
+        Ok(Err(err)) => {
+            *used = session.usage_stats().total.since(&usage_before);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            session.discard_process();
+            session.shutdown().await;
+            drop(session);
+            let _ = finish_collector(stop_tx, collector_task).await;
+
+            let elapsed_ms = started.elapsed().as_millis();
+            let snapshot = collected.lock().await;
+            if snapshot.agent_output.trim().is_empty() && snapshot.errors.is_empty() {
+                return Err(err.context(format!("subagent `{}` failed", prepared.backend_label)));
+            }
+            let formatted = format_subagent_output(
+                &prepared.backend_label,
+                &agent_name,
+                &active_model,
+                &session_id,
+                "error",
+                elapsed_ms,
+                &meta,
+                &snapshot,
+            );
+            bail!(
+                "subagent `{}` failed: {err:#}\n{formatted}",
+                prepared.backend_label
+            );
+        }
+        Ok(Ok(stop_reason)) => {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let events = finish_collector(stop_tx, collector_task).await;
+
+            let elapsed_ms = started.elapsed().as_millis();
+            let turn_usage = session.usage_stats().total.since(&usage_before);
+            *used = turn_usage;
+            usage::tracker().set_role(&session_id, &meta.role);
+            let output = {
+                let snapshot = collected.lock().await;
+                record_subagent_turn(
+                    &session_id,
+                    prepared.prior_turns.clone(),
+                    &prepared.prompt,
+                    snapshot.agent_output.trim(),
+                );
+                let turns = worker_turns(&session_id);
+                if let Some(job) = &bg_job {
+                    job.turns.store(turns, Ordering::Relaxed);
+                }
+                let formatted = format_subagent_output(
+                    &prepared.backend_label,
+                    &agent_name,
+                    &active_model,
+                    &session_id,
+                    &stop_reason,
+                    elapsed_ms,
+                    &meta,
+                    &snapshot,
+                );
+                add_worker_stats(&formatted, turns, &turn_usage)
+            };
+
+            match events {
+                Some(events) if poolable && !session_id.is_empty() => {
+                    session.shutdown_advisor().await;
+                    session.park();
+                    subagent_pool::session_pool()
+                        .put(
+                            key_for(&session_id),
+                            PooledSession { session, events },
+                            prepared.pool_ttl,
+                        )
+                        .await;
+                }
+                _ => {
+                    session.shutdown().await;
+                    drop(session);
+                }
+            }
+            Ok(output)
+        }
+    }
+}

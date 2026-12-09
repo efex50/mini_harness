@@ -192,6 +192,8 @@ pub struct PoolKey {
     /// Canonicalized working directory.
     pub cwd: PathBuf,
     pub permission: String,
+    /// Pinned account; warm processes never cross accounts.
+    pub account: Option<String>,
     /// Command line, extra env, tool policy.
     pub cfg_hash: u64,
 }
@@ -773,6 +775,7 @@ mod tests {
             reasoning: None,
             cwd: PathBuf::from("/w"),
             permission: "auto-read".into(),
+            account: None,
             cfg_hash: 1,
         }
     }

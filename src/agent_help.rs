@@ -111,6 +111,7 @@ Direct deterministic tool execution (no LLM turn):
   MINI_HARNESS_TLS_CA          Custom CA PEM path
   MINI_HARNESS_MAIN_TOKEN      Main Agent token (for `main` / `ui --main`)
   MINI_HARNESS_ADMIN_TOKEN     Admin HTTP token (for `ui --admin-url`)
+  Account management (`mini_harness account ...` / Telegram `/accounts`) is human-only; agents must not run it.
 
 Run `mini_harness --help` for full CLI flags or `mini_harness <subcommand> --help` for details.
 "#;
@@ -136,15 +137,8 @@ mod tests {
             "help",
             "agent"
         ])));
-        assert!(is_agent_help_request(&s(&[
-            "mini_harness",
-            "-h",
-            "AGENTS"
-        ])));
-        assert!(is_agent_help_request(&s(&[
-            "mini_harness",
-            "--help-agent"
-        ])));
+        assert!(is_agent_help_request(&s(&["mini_harness", "-h", "AGENTS"])));
+        assert!(is_agent_help_request(&s(&["mini_harness", "--help-agent"])));
     }
 
     #[test]

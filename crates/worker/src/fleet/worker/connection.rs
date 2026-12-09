@@ -42,6 +42,9 @@ pub(super) async fn wait_shutdown_flag(rx: &mut watch::Receiver<bool>) {
 /// Runs the persistent fleet worker daemon with automatic reconnect, heartbeat watchdog,
 /// strict workspace/permission enforcement, and graceful signal shutdown.
 pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
+    if cfg.pair && cfg.tls.as_ref().is_none_or(|t| !t.is_enabled()) {
+        anyhow::bail!("--pair requires TLS");
+    }
     validate_worker_id(&cfg.id)?;
     if cfg.managed {
         apply_managed_file(&mut cfg);
@@ -108,8 +111,9 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
         .map(ToString::to_string);
     let mut pending_rotate = cfg.rotate_key;
     let mut pending_reactivate = cfg.reactivate;
+    let mut pending_pair = cfg.pair;
     let identity_path: Option<PathBuf> = cfg.identity_file.clone().or_else(|| {
-        (pending_activation_token.is_some() || pending_rotate || pending_reactivate)
+        (pending_activation_token.is_some() || pending_rotate || pending_reactivate || pending_pair)
             .then(default_worker_identity_path)
     });
 
@@ -132,6 +136,7 @@ pub async fn run_worker(mut cfg: WorkerConfig) -> anyhow::Result<i32> {
             &mut pending_activation_token,
             &mut pending_rotate,
             &mut pending_reactivate,
+            &mut pending_pair,
             policy_host.clone(),
             Arc::clone(&desktop_host),
         )
@@ -244,6 +249,75 @@ pub(super) async fn read_welcome<R: tokio::io::AsyncBufRead + Unpin>(
         .context("invalid welcome handshake JSON from fleet server")
 }
 
+pub(super) enum PairAckOrWelcome {
+    Pending(PairPending),
+    Welcome(Welcome),
+}
+
+pub(super) async fn read_pair_ack_or_welcome<R: tokio::io::AsyncBufRead + Unpin>(
+    buf_reader: &mut R,
+) -> anyhow::Result<PairAckOrWelcome> {
+    let line = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_line_capped(buf_reader, 64 * 1024),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out waiting for pair acknowledgement"))??
+    .ok_or_else(|| anyhow!("fleet server closed connection during pair handshake"))?;
+    let trimmed = line.trim();
+    let first: FirstLine =
+        serde_json::from_str(trimmed).context("invalid pair handshake JSON from fleet server")?;
+    match first.msg_type.as_str() {
+        "pair_pending" => {
+            let pending: PairPending = serde_json::from_str(trimmed)
+                .context("invalid pair_pending JSON from fleet server")?;
+            Ok(PairAckOrWelcome::Pending(pending))
+        }
+        "welcome" => {
+            let welcome: Welcome =
+                serde_json::from_str(trimmed).context("invalid welcome JSON from fleet server")?;
+            Ok(PairAckOrWelcome::Welcome(welcome))
+        }
+        other => anyhow::bail!("unexpected pair handshake message type `{other}`"),
+    }
+}
+
+pub(super) async fn read_pair_welcome<R: tokio::io::AsyncBufRead + Unpin>(
+    buf_reader: &mut R,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<Option<Welcome>> {
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            anyhow::bail!("timed out waiting for pairing approval");
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let read_timeout = remaining.min(Duration::from_secs(PAIR_READ_TIMEOUT_SECS));
+
+        let line = tokio::select! {
+            _ = wait_shutdown_flag(shutdown_rx) => return Ok(None),
+            res = tokio::time::timeout(read_timeout, read_line_capped(buf_reader, 64 * 1024)) => {
+                res.map_err(|_| anyhow!("timed out waiting for pairing approval/keepalive"))??
+                    .ok_or_else(|| anyhow!("fleet server closed connection while waiting for pairing approval"))?
+            }
+        };
+
+        let trimmed = line.trim();
+        let first: FirstLine =
+            serde_json::from_str(trimmed).context("invalid pair wait JSON from fleet server")?;
+        match first.msg_type.as_str() {
+            "pair_wait" => continue,
+            "welcome" => {
+                let welcome: Welcome = serde_json::from_str(trimmed)
+                    .context("invalid welcome JSON from fleet server")?;
+                return Ok(Some(welcome));
+            }
+            other => anyhow::bail!("unexpected pair wait message type `{other}`"),
+        }
+    }
+}
+
 pub(super) async fn write_json_line<W: tokio::io::AsyncWriteExt + Unpin, T: serde::Serialize>(
     writer: &mut W,
     msg: &T,
@@ -266,6 +340,7 @@ pub(super) async fn run_worker_connection(
     pending_activation_token: &mut Option<String>,
     pending_rotate: &mut bool,
     pending_reactivate: &mut bool,
+    pending_pair: &mut bool,
     policy_host: Option<Arc<PolicyHost>>,
     desktop_host: Arc<DesktopHost>,
 ) -> anyhow::Result<ConnectionExit> {
@@ -337,6 +412,16 @@ pub(super) async fn run_worker_connection(
         };
 
         if let Some(cred) = existing_cred {
+            if *pending_pair && cred.server != cfg.server {
+                wlog!(
+                    log,
+                    error: "existing worker identity at {} is bound to server `{}` (not `{}`); refusing to reuse for --pair",
+                    id_path.display(),
+                    cred.server,
+                    cfg.server
+                );
+                return Ok(ConnectionExit::Fatal(2));
+            }
             effective_worker_id = cred.worker_id.clone();
             if *pending_rotate {
                 let (new_pkcs8, new_pub) = generate_ed25519_keypair()?;
@@ -397,7 +482,7 @@ pub(super) async fn run_worker_connection(
                 );
                 write_json_line(&mut writer, &hello).await?;
 
-                match read_challenge_or_welcome(&mut buf_reader).await? {
+                let w = match read_challenge_or_welcome(&mut buf_reader).await? {
                     ChallengeOrWelcome::Welcome(w) => w,
                     ChallengeOrWelcome::Challenge(chal) => {
                         let sig = sign_auth_challenge(
@@ -417,7 +502,11 @@ pub(super) async fn run_worker_connection(
                         .await?;
                         read_welcome(&mut buf_reader).await?
                     }
+                };
+                if w.ok {
+                    *pending_pair = false;
                 }
+                w
             }
         } else if let Some(act_tok) = pending_activation_token.as_ref() {
             let (pkcs8, pubkey) = generate_ed25519_keypair()?;
@@ -470,6 +559,103 @@ pub(super) async fn run_worker_connection(
                         effective_worker_id = assigned_id.clone();
                     }
                     w
+                }
+            }
+        } else if *pending_pair {
+            if cfg.tls.as_ref().is_some_and(|t| t.insecure_skip_verify) {
+                wlog!(
+                    log,
+                    warn: "pairing with --tls-insecure; verify the key fingerprint on the server carefully"
+                );
+            }
+            let (pkcs8, pubkey) = generate_ed25519_keypair()?;
+            let pkcs8_b64 = b64_encode(&pkcs8);
+            let pub_b64 = b64_encode(&pubkey);
+            let local_fp = pubkey_fingerprint_from_b64(&pub_b64)?;
+            let hello = make_hello(
+                None,
+                cfg.id.clone(),
+                Some(WORKER_AUTH_PAIR),
+                Some(pub_b64.clone()),
+                None,
+                cfg.worker_name.clone().or_else(|| Some(cfg.id.clone())),
+            );
+            write_json_line(&mut writer, &hello).await?;
+
+            match read_challenge_or_welcome(&mut buf_reader).await? {
+                ChallengeOrWelcome::Welcome(w) => w,
+                ChallengeOrWelcome::Challenge(chal) => {
+                    let sig = sign_auth_challenge(
+                        &pkcs8_b64,
+                        PAIR_AUTH_TRANSCRIPT_ID,
+                        &chal.challenge,
+                        nonce,
+                        None,
+                    )?;
+                    write_json_line(
+                        &mut writer,
+                        &AuthResponse {
+                            msg_type: "auth_response".to_string(),
+                            signature: sig,
+                        },
+                    )
+                    .await?;
+                    match read_pair_ack_or_welcome(&mut buf_reader).await? {
+                        PairAckOrWelcome::Welcome(w) => w,
+                        PairAckOrWelcome::Pending(pending) => {
+                            if !constant_time_eq(
+                                pending.fingerprint.as_bytes(),
+                                local_fp.as_bytes(),
+                            ) {
+                                wlog!(
+                                    log,
+                                    error: "server returned mismatched key fingerprint during pairing (expected {}, got {}); aborting",
+                                    local_fp,
+                                    pending.fingerprint
+                                );
+                                return Ok(ConnectionExit::Fatal(2));
+                            }
+                            eprintln!(
+                                "Pair code: {} | Key fingerprint: {} — Approve in Telegram or Admin Web UI",
+                                pending.pair_code, pending.fingerprint
+                            );
+                            wlog!(
+                                log,
+                                "pairing pending: code={} fingerprint={} expires_in={}s",
+                                pending.pair_code,
+                                pending.fingerprint,
+                                pending.expires_in_secs
+                            );
+                            let wait_secs =
+                                pending.expires_in_secs.clamp(60, PAIR_CODE_TTL_SECS) + 30;
+                            let deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+                            let Some(w) =
+                                read_pair_welcome(&mut buf_reader, shutdown_rx, deadline).await?
+                            else {
+                                return Ok(ConnectionExit::Shutdown);
+                            };
+                            if w.ok {
+                                let Some(assigned_id) = w.worker_id.clone() else {
+                                    wlog!(log, error: "pair welcome missing worker_id");
+                                    return Ok(ConnectionExit::Fatal(2));
+                                };
+                                let cred = WorkerCredentialFile {
+                                    version: WORKER_CREDENTIAL_VERSION,
+                                    worker_id: assigned_id.clone(),
+                                    server: cfg.server.clone(),
+                                    pkcs8_b64,
+                                    pubkey_b64: pub_b64,
+                                    created_at: now_ms() / 1000,
+                                };
+                                save_credential_file(id_path, &cred)?;
+                                *pending_pair = false;
+                                *pending_reactivate = false;
+                                effective_worker_id = assigned_id;
+                            }
+                            w
+                        }
+                    }
                 }
             }
         } else if *pending_rotate {
@@ -562,6 +748,18 @@ pub(super) async fn run_worker_connection(
                         .unwrap_or_else(|| "worker is waiting for admin approval".to_string()),
                     healthy_uptime: false,
                 })
+            }
+            Some(
+                code @ ("tls_required" | "pair_denied" | "pair_expired" | "pair_already_pending"),
+            ) => {
+                let detail = welcome.message.as_deref().unwrap_or(code);
+                wlog!(log, error: "pairing failed ({code}): {detail}");
+                Ok(ConnectionExit::Fatal(2))
+            }
+            Some("rate_limited") if *pending_pair => {
+                let detail = welcome.message.as_deref().unwrap_or("pairing rate limited");
+                wlog!(log, error: "pairing failed (rate_limited): {detail}");
+                Ok(ConnectionExit::Fatal(2))
             }
             other => {
                 let code = other.unwrap_or("unknown error");

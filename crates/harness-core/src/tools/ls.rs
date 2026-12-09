@@ -118,6 +118,10 @@ fn walk_dir(
         let is_dir = !is_symlink && ft.is_dir();
 
         let path = entry.path();
+        // Never list or descend into the account store (symlinks are shown, not followed).
+        if crate::paths::is_account_path(&path) {
+            continue;
+        }
         let rel_for_ignore = path
             .strip_prefix(guard.root())
             .unwrap_or_else(|_| Path::new(&name));

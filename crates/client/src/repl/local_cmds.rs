@@ -29,6 +29,15 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("default ({DEFAULT_COMPACT_TIMEOUT_SECS})"))
         );
+        let stale_ttl = settings.compact_stale_ttl_secs();
+        let stale_note = if stale_ttl == 0 {
+            " (disabled)"
+        } else if settings.compact_stale_ttl_secs.is_none() {
+            " (default 48h)"
+        } else {
+            ""
+        };
+        println!("  compact_stale_ttl_secs: {stale_ttl}{stale_note}");
         println!("  native_compact:    {}", settings.native_compact);
         println!("  rtk_condense:      {}", settings.rtk_condense);
         println!(
@@ -48,7 +57,7 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
             out_pal.reset()
         );
         println!(
-            "{}Hint: /settings compact native on|off  |  /settings compact-model <spec>  |  /settings compact-reasoning <level>  |  /settings advisor-model <spec>  |  /settings reset{}",
+            "{}Hint: /settings compact native on|off  |  /settings compact stale-ttl <secs|default>  |  /settings compact-model <spec>  |  /settings compact-reasoning <level>  |  /settings advisor-model <spec>  |  /settings reset{}",
             out_pal.dim(),
             out_pal.reset()
         );
@@ -224,7 +233,7 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
     }
 
     println!(
-        "{}Usage: /settings [show | compact native on|off | rtk on|off | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
+        "{}Usage: /settings [show | compact native on|off | compact stale-ttl <secs|default> | rtk on|off | compact-model <spec> |compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
         out_pal.yellow(),
         out_pal.reset()
     );

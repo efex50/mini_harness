@@ -604,3 +604,149 @@ fn totp_audit_actions_never_log_secrets_or_codes() {
     assert!(!serialized.contains("654321"));
     assert!(!serialized.contains("SECRETRECOV1"));
 }
+
+#[test]
+fn pairing_sse_alert_is_admin_unscoped_only_and_omits_peer_and_pair_code() {
+    let allowed: HashSet<String> = ["w-in".to_string()].into_iter().collect();
+    let pending = FleetEvent::PairingPending {
+        pair_id: "pr_a1b2c3d4".into(),
+        pair_code: "ABCD-EFGH".into(),
+        fingerprint: "sha256:0123456789abcdef".into(),
+        worker_name: Some("gpu-node".into()),
+        hostname: "worker-host-1".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        peer: "10.99.88.77:54321".into(),
+        tags: vec!["gpu".into()],
+        expires_at: 1_700_000_600,
+        ts_ms: 88888,
+    };
+    assert!(sanitize_fleet_alert(&pending, Some(&allowed), AdminLevel::Admin).is_none());
+    assert!(sanitize_fleet_alert(&pending, None, AdminLevel::Operator).is_none());
+    assert!(sanitize_fleet_alert(&pending, None, AdminLevel::Viewer).is_none());
+
+    let out = sanitize_fleet_alert(&pending, None, AdminLevel::Admin).unwrap();
+    let serialized = out.to_string();
+    assert_eq!(out["kind"], "pairing.pending");
+    assert_eq!(out["tag"], "pairing:pr_a1b2c3d4");
+    assert!(
+        !serialized.contains("10.99.88.77"),
+        "SSE alert leaked peer IP: {serialized}"
+    );
+    assert!(
+        !serialized.contains("ABCD-EFGH") && !serialized.contains("ABCDEFGH"),
+        "SSE alert leaked pair_code: {serialized}"
+    );
+
+    let resolved = FleetEvent::PairingResolved {
+        pair_id: "pr_a1b2c3d4".into(),
+        worker_id: Some("w-paired".into()),
+        approved: true,
+        by: "admin".into(),
+        source: "web".into(),
+    };
+    assert!(sanitize_fleet_alert(&resolved, None, AdminLevel::Admin).is_none());
+}
+
+#[test]
+fn pairing_audit_actions_never_log_pair_code_and_step_up_is_required_for_approve() {
+    assert_eq!(
+        admin_audit_action("POST", "/api/pairings/approve"),
+        ("worker.pair.approve".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/pairings/pr_deadbeef/approve"),
+        (
+            "worker.pair.approve".to_string(),
+            Some("pr_deadbeef".to_string())
+        )
+    );
+    assert_eq!(
+        admin_audit_action("POST", "/api/pairings/pr_deadbeef/deny"),
+        (
+            "worker.pair.deny".to_string(),
+            Some("pr_deadbeef".to_string())
+        )
+    );
+
+    let audit = crate::fleet::audit::AuditLog::memory();
+    let req = HttpRequest {
+        method: "POST".to_string(),
+        raw_target: "/api/pairings/approve".to_string(),
+        path: "/api/pairings/approve".to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: serde_json::to_vec(&json!({
+            "pair_code": "ZXCV-BNMK",
+            "code": "ZXCV-BNMK",
+            "fingerprint": "sha256:abcd",
+            "approved_tags": ["gpu"],
+        }))
+        .unwrap(),
+    };
+    let resp = HttpResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "pair_id": "pr_deadbeef",
+            "worker": { "id": "w-new" },
+        }),
+    );
+    record_admin_audit(&audit, &req, AuditActor::new("admin_web"), &resp);
+    let recs = audit.recent(&AuditQuery::default());
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].action, "worker.pair.approve");
+    assert_eq!(recs[0].detail["pair_id"], "pr_deadbeef");
+    let serialized = serde_json::to_string(&recs[0]).unwrap();
+    assert!(
+        !serialized.contains("ZXCV-BNMK"),
+        "audit record leaked pair_code: {serialized}"
+    );
+
+    // Step-up is required for pairing approve endpoints, not for list or deny.
+    let state = Arc::new(crate::fleet::server::FleetState::new(
+        crate::fleet::proto::FleetServerConfig::default(),
+        None,
+    ));
+    let core = state.admin_core();
+    let (auth, _) = AdminAuth::new(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0",
+        Some("test-admin-token-0123456789abcdef"),
+        &[],
+    )
+    .unwrap();
+    let agent = AdminAgent::new(core.clone(), AdminAgentConfig::default());
+    let app = AdminAppState {
+        core: core.clone(),
+        agent,
+        workers: AdminWorkerHub::new(core.clone()),
+        bulk: BulkExecManager::new(core),
+        auth,
+        rate_limiter: TokenRateLimiter::from_rpm(Some(0)),
+        shell_tickets: ShellTicketStore::new(),
+        shell_limit: Arc::new(Semaphore::new(1)),
+        tunnel_tickets: TunnelTicketStore::new(),
+        tunnel_limit: Arc::new(Semaphore::new(1)),
+        guacd_addr: None,
+        recordings: RecordingStore::open(None, false),
+        tls_enabled: false,
+        scheme: "http",
+        fleet_addr: "127.0.0.1:7878".to_string(),
+        fleet_tls: false,
+    };
+    let mk_req = |method: &str, path: &str| HttpRequest {
+        method: method.to_string(),
+        raw_target: path.to_string(),
+        path: path.to_string(),
+        query: None,
+        version: "HTTP/1.1".to_string(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    assert!(step_up_reason(&app, &mk_req("POST", "/api/pairings/approve")).is_some());
+    assert!(step_up_reason(&app, &mk_req("POST", "/api/pairings/pr_deadbeef/approve")).is_some());
+    assert!(step_up_reason(&app, &mk_req("POST", "/api/pairings/pr_deadbeef/deny")).is_none());
+    assert!(step_up_reason(&app, &mk_req("GET", "/api/pairings")).is_none());
+}

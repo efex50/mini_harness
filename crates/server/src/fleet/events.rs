@@ -70,4 +70,26 @@ pub enum FleetEvent {
         approved: bool,
         by: String,
     },
+    /// A worker connected in `pair` mode and is awaiting admin approval with a pairing code.
+    PairingPending {
+        pair_id: String,
+        pair_code: String,
+        fingerprint: String,
+        worker_name: Option<String>,
+        hostname: String,
+        os: String,
+        arch: String,
+        peer: String,
+        tags: Vec<String>,
+        expires_at: u64,
+        ts_ms: u64,
+    },
+    /// A pending pairing request was approved, denied, cancelled, or expired.
+    PairingResolved {
+        pair_id: String,
+        worker_id: Option<String>,
+        approved: bool,
+        by: String,
+        source: String,
+    },
 }

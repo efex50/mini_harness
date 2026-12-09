@@ -103,6 +103,7 @@ impl AdminCore {
             loop {
                 tick.tick().await;
                 core.sweep_expired_tokens(now_unix_secs());
+                core.sweep_expired_pairings();
                 core.enforce_audit_retention();
             }
         })
@@ -253,6 +254,7 @@ impl AdminCore {
         let known = self.list_workers();
         let workers_known = known.len();
         let workers_pending = known.iter().filter(|w| !w.approved).count();
+        let pairings_pending = self.fleet.pairings.pending_count();
         let workers_offline = known.iter().filter(|w| w.approved && !w.online).count();
         // TODO(F8 follow-up): self-update with signed binaries (checksum + ed25519 + rollback);
         // for now a version mismatch is only reported, never fixed.
@@ -262,6 +264,7 @@ impl AdminCore {
             "workers_known": workers_known,
             "workers_offline": workers_offline,
             "workers_pending": workers_pending,
+            "pairings_pending": pairings_pending,
             "workers_version_mismatch": workers_version_mismatch,
             "server_version": env!("CARGO_PKG_VERSION"),
             "clients": clients,
@@ -418,6 +421,181 @@ impl AdminCore {
             by: by.to_string(),
         });
         Ok(())
+    }
+
+    /// Lists all active pending device-pairing requests (`worker --pair`).
+    pub fn list_pairings(&self) -> Vec<PairingView> {
+        self.fleet.pairings.list()
+    }
+
+    /// Approves a pending device-pairing request by `id` or `code`, registers the worker in
+    /// inventory as approved, wakes the waiting worker connection, audits `"worker.paired"`
+    /// (never logging `pair_code`), and emits [`FleetEvent::PairingResolved`].
+    pub fn approve_pairing(
+        &self,
+        id: Option<&str>,
+        code: Option<&str>,
+        expected_fingerprint: Option<&str>,
+        approved_tags: Option<Vec<String>>,
+        by: &str,
+        source: &str,
+    ) -> std::result::Result<(WorkerInventoryView, String), (u16, String)> {
+        let map_resolve_err = |err: PairResolveError| -> (u16, String) {
+            let status = match err {
+                PairResolveError::NotFound => 404,
+                PairResolveError::Expired | PairResolveError::WorkerDisconnected => 410,
+                PairResolveError::CodeMismatch | PairResolveError::FingerprintMismatch => 409,
+            };
+            (status, err.to_string())
+        };
+
+        let entry = match (id, code) {
+            (Some(pair_id), raw_code) => self
+                .fleet
+                .pairings
+                .take_by_id(pair_id, raw_code, expected_fingerprint)
+                .map_err(map_resolve_err)?,
+            (None, Some(raw_code)) => self
+                .fleet
+                .pairings
+                .take_by_code(raw_code, expected_fingerprint)
+                .map_err(map_resolve_err)?,
+            (None, None) => {
+                return Err((400, "pairing id or pair_code is required".to_string()));
+            }
+        };
+
+        let final_tags = match approved_tags {
+            Some(tags) => {
+                normalize_tags(&tags).map_err(|err| (400, format!("invalid tags: {err:#}")))?
+            }
+            None => entry.tags.clone(),
+        };
+
+        let token_id = format!("pair:{}", entry.id);
+        let token_name = format!("device-pair ({by})");
+        let rec = self
+            .inventory
+            .register_activated_worker(
+                entry.worker_name.as_deref(),
+                &entry.hostname,
+                &entry.os,
+                &entry.arch,
+                &entry.version,
+                &entry.peer.to_string(),
+                &entry.pubkey_b64,
+                &token_id,
+                &token_name,
+                final_tags.clone(),
+                entry.tags.clone(),
+                true,
+                now_unix_secs(),
+            )
+            .map_err(|err| (409, format!("worker registration failed: {err:#}")))?;
+
+        let worker_id = rec.id.clone();
+        if entry
+            .decision_tx
+            .send(PairDecision::Approved {
+                worker_id: worker_id.clone(),
+                approved_tags: final_tags.clone(),
+            })
+            .is_err()
+        {
+            self.inventory.forget(&worker_id);
+            return Err((
+                410,
+                "worker disconnected before pairing decision could be delivered".to_string(),
+            ));
+        }
+
+        // NEVER log `pair_code` in audit records.
+        self.audit.ok(
+            "worker.paired",
+            AuditActor::new(source).token(by.to_string(), by.to_string()),
+            Some(worker_id.clone()),
+            json!({
+                "pair_id": entry.id,
+                "worker": worker_id,
+                "fingerprint": entry.fingerprint,
+                "approved_tags": final_tags,
+                "by": by,
+                "source": source,
+            }),
+        );
+        self.emit_fleet_event(FleetEvent::PairingResolved {
+            pair_id: entry.id.clone(),
+            worker_id: Some(worker_id.clone()),
+            approved: true,
+            by: by.to_string(),
+            source: source.to_string(),
+        });
+
+        Ok((self.worker_inventory_view(&rec), entry.id))
+    }
+
+    /// Denies a pending device-pairing request by `id`, wakes the waiting worker with `Denied`,
+    /// audits `"worker.pair_denied"` (never logging `pair_code`), and emits
+    /// [`FleetEvent::PairingResolved`].
+    pub fn deny_pairing(
+        &self,
+        id: &str,
+        by: &str,
+        source: &str,
+    ) -> std::result::Result<PairingView, (u16, String)> {
+        let entry = self
+            .fleet
+            .pairings
+            .take_by_id(id, None, None)
+            .map_err(|err| {
+                let status = match err {
+                    PairResolveError::NotFound => 404,
+                    PairResolveError::Expired | PairResolveError::WorkerDisconnected => 410,
+                    PairResolveError::CodeMismatch | PairResolveError::FingerprintMismatch => 409,
+                };
+                (status, err.to_string())
+            })?;
+        let view = entry.view();
+        let _ = entry.decision_tx.send(PairDecision::Denied {
+            by: by.to_string(),
+            source: source.to_string(),
+        });
+        // NEVER log `pair_code` in audit records.
+        self.audit.ok(
+            "worker.pair_denied",
+            AuditActor::new(source).token(by.to_string(), by.to_string()),
+            Some(view.id.clone()),
+            json!({
+                "pair_id": view.id,
+                "fingerprint": view.fingerprint,
+                "by": by,
+                "source": source,
+            }),
+        );
+        self.emit_fleet_event(FleetEvent::PairingResolved {
+            pair_id: view.id.clone(),
+            worker_id: None,
+            approved: false,
+            by: by.to_string(),
+            source: source.to_string(),
+        });
+        Ok(view)
+    }
+
+    /// Sweeps expired pending device-pairing requests and emits `PairingResolved` for each.
+    pub fn sweep_expired_pairings(&self) -> usize {
+        let expired = self.fleet.pairings.sweep_expired();
+        let count = expired.len();
+        for view in expired {
+            self.emit_fleet_event(FleetEvent::PairingResolved {
+                pair_id: view.id,
+                worker_id: None,
+                approved: false,
+                by: "system".to_string(),
+                source: "expired".to_string(),
+            });
+        }
+        count
     }
 
     /// Builds a `WorkerInventoryView` for `rec`, enriched with live connection metrics if online.

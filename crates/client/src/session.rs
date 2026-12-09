@@ -1361,6 +1361,8 @@ for line in sys.stdin:
             resume_session: None,
             persist_history: false,
             allowed_tools: None,
+            account: None,
+            role_fallback: None,
         };
         let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();

@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::accounts::{self, AccountLease, AccountStore, LaunchPlan};
 use crate::acp::callbacks::{
     CallbackHandler, HarnessEvent, spawn_dispatcher, spawn_local_mcp_bridge,
 };
@@ -131,6 +132,7 @@ pub struct AcpSession {
     resumed_mode: Option<&'static str>,
     pending_replay_context: Mutex<Option<String>>,
     model_selection_error: Option<String>,
+    model_fallback_note: Option<String>,
     reasoning_selection_error: Option<String>,
     remote_workspace: Option<String>,
     events: mpsc::UnboundedSender<HarnessEvent>,
@@ -139,6 +141,12 @@ pub struct AcpSession {
     modes: std::sync::Mutex<SessionModes>,
     mode_before_plan: std::sync::Mutex<Option<String>>,
     usage: Arc<std::sync::Mutex<UsageStats>>,
+    /// Account this session is billed to (`None` for default-less and remote sessions).
+    account: Option<String>,
+    /// Holds the account's in-flight slot while the session is active.
+    _account_lease: Option<AccountLease>,
+    /// Cost already attributed to the account, so each turn bills only its delta.
+    billed_cost: std::sync::Mutex<f64>,
 }
 
 impl AcpSession {
@@ -176,15 +184,24 @@ impl AcpSession {
         advisor: Option<crate::fleet::proto::AdvisorPolicy>,
     ) -> Result<Self> {
         let (program, args) = config.resolve_agent_command()?;
-        let process = AcpProcess::spawn(
-            program,
-            args,
+        let (account_config, plan, account_lease) = account_launch(config, program, args).await?;
+        let config = &account_config;
+        let account = config.account.clone();
+        let process = match AcpProcess::spawn(
+            plan,
             guard.root(),
             extra_env,
             config.allow_agent_tools,
             &events,
         )
-        .await?;
+        .await
+        {
+            Ok(process) => process,
+            Err(err) => {
+                note_account_failure(account.as_deref(), &err);
+                return Err(err);
+            }
+        };
         let opened = Self::open_on(
             &process,
             config,
@@ -196,10 +213,17 @@ impl AcpSession {
             None,
         )
         .await;
-        if opened.is_err() {
-            process.terminate().await;
+        match opened {
+            Ok(mut session) => {
+                session._account_lease = account_lease;
+                Ok(session)
+            }
+            Err(err) => {
+                note_account_failure(account.as_deref(), &err);
+                process.terminate().await;
+                Err(err)
+            }
         }
-        opened
     }
 
     /// Opens a session on a warm pooled process, spawning one only when none has a free slot
@@ -235,7 +259,17 @@ impl AcpSession {
             .filter(|(k, _)| k != crate::tools::subagent_broker::PARENT_TASK_ENV)
             .cloned()
             .collect();
-        let key = pool_key_for(config, guard.root(), &program, &args, &process_env);
+        let (account_config, plan, mut account_lease) =
+            account_launch(config, program, args).await?;
+        let config = &account_config;
+        let account = config.account.clone();
+        let key = pool_key_for(
+            config,
+            guard.root(),
+            &plan.program,
+            &plan.args,
+            &process_env,
+        );
         let pool = subagent_pool::process_pool();
 
         let mut retried = false;
@@ -249,15 +283,21 @@ impl AcpSession {
             let (lease, reused) = match pool.acquire(&key) {
                 Some(lease) => (lease, true),
                 None => {
-                    let process = AcpProcess::spawn(
-                        program.clone(),
-                        args.clone(),
+                    let process = match AcpProcess::spawn(
+                        plan.clone(),
                         guard.root(),
                         &process_env,
                         config.allow_agent_tools,
                         &events,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(process) => process,
+                        Err(err) => {
+                            note_account_failure(account.as_deref(), &err);
+                            return Err(err);
+                        }
+                    };
                     (pool.insert(key.clone(), process, limits), false)
                 }
             };
@@ -289,6 +329,7 @@ impl AcpSession {
             {
                 Ok(mut session) => {
                     session.slot = Slot::Leased(lease);
+                    session._account_lease = account_lease.take();
                     return Ok(session);
                 }
                 Err(err) => {
@@ -296,6 +337,7 @@ impl AcpSession {
                     lease.release().await;
                     // A stale warm process gets one retry on a fresh one.
                     if !reused || retried {
+                        note_account_failure(account.as_deref(), &err);
                         return Err(err);
                     }
                     retried = true;
@@ -598,10 +640,26 @@ impl AcpSession {
         );
         *models.write().await = parsed_models;
 
+        let account = config.account.clone();
+        if let Some(name) = account.as_deref() {
+            match AccountStore::open_default() {
+                Ok(store) => {
+                    if let Err(err) = accounts::bind_session(&store, &opened.session_id, name) {
+                        tracing::warn!(target: "mh::acp", "account bind failed: {err:#}");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(target: "mh::acp", "account store unavailable: {err:#}");
+                }
+            }
+        }
         let mut session = Self {
             rpc,
             session_id: opened.session_id,
             agent_name: process.agent_name.clone(),
+            account,
+            _account_lease: None,
+            billed_cost: std::sync::Mutex::new(0.0),
             backend: config.backend,
             permission_mode,
             models,
@@ -626,6 +684,7 @@ impl AcpSession {
             resumed_mode: opened.resumed_mode,
             pending_replay_context: Mutex::new(opened.pending_replay),
             model_selection_error: None,
+            model_fallback_note: None,
             reasoning_selection_error: None,
             remote_workspace: None,
             events: events.clone(),
@@ -636,8 +695,15 @@ impl AcpSession {
             usage,
         };
 
-        apply_requested_model(&mut session, config.model.as_deref(), &events).await;
-        apply_requested_reasoning(&mut session, config.reasoning.as_deref(), &events).await;
+        let effective_reasoning = Box::pin(apply_requested_model(
+            &mut session,
+            config.model.as_deref(),
+            config.reasoning.as_deref(),
+            config.role_fallback.as_deref(),
+            &events,
+        ))
+        .await;
+        apply_requested_reasoning(&mut session, effective_reasoning.as_deref(), &events).await;
 
         if config.persist_history {
             let current_model = session.models.read().await.current_model.clone();
@@ -746,6 +812,9 @@ impl AcpSession {
         interactive: bool,
         subagent_depth: usize,
     ) -> Result<Self> {
+        if config.account.is_some() {
+            return Err(anyhow!("accounts are not supported for remote sessions"));
+        }
         let transport = crate::tls::connect_stream(&target.server_addr, target.tls.as_ref())
             .await
             .with_context(|| {
@@ -891,6 +960,9 @@ impl AcpSession {
             session_id: opened.session_id,
             agent_name,
             backend,
+            account: None,
+            _account_lease: None,
+            billed_cost: std::sync::Mutex::new(0.0),
             permission_mode,
             models,
             allow_agent_tools: config.allow_agent_tools,
@@ -913,6 +985,7 @@ impl AcpSession {
             resumed_mode: opened.resumed_mode,
             pending_replay_context: Mutex::new(opened.pending_replay),
             model_selection_error: None,
+            model_fallback_note: None,
             reasoning_selection_error: None,
             remote_workspace: Some(client_cwd),
             events: events.clone(),
@@ -923,8 +996,15 @@ impl AcpSession {
             usage,
         };
 
-        apply_requested_model(&mut session, config.model.as_deref(), &events).await;
-        apply_requested_reasoning(&mut session, config.reasoning.as_deref(), &events).await;
+        let effective_reasoning = Box::pin(apply_requested_model(
+            &mut session,
+            config.model.as_deref(),
+            config.reasoning.as_deref(),
+            config.role_fallback.as_deref(),
+            &events,
+        ))
+        .await;
+        apply_requested_reasoning(&mut session, effective_reasoning.as_deref(), &events).await;
 
         if config.persist_history {
             let current_model = session.models.read().await.current_model.clone();
@@ -990,8 +1070,17 @@ impl AcpSession {
         self.model_selection_error.as_deref()
     }
 
+    pub fn model_fallback_note(&self) -> Option<&str> {
+        self.model_fallback_note.as_deref()
+    }
+
     pub fn reasoning_selection_error(&self) -> Option<&str> {
         self.reasoning_selection_error.as_deref()
+    }
+
+    /// Name of the account this session is billed to, when one was selected.
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
     }
 
     pub fn history_store(&self) -> &HistoryStore {
@@ -1082,6 +1171,8 @@ impl AcpSession {
             && let Slot::Leased(lease) = std::mem::replace(&mut self.slot, Slot::Private)
         {
             self.slot = Slot::Parked(lease.park());
+            // A parked session holds no account slot until it is resumed.
+            self._account_lease = None;
         }
     }
 
@@ -1371,7 +1462,13 @@ impl AcpSession {
             );
         }
 
-        let res = rpc_res?;
+        let res = match rpc_res {
+            Ok(res) => res,
+            Err(err) => {
+                note_account_failure(self.account.as_deref(), &err);
+                return Err(err);
+            }
+        };
         let turn_usage = types::parse_prompt_usage(&res);
         let kind = if self.subagent_usage.load(Ordering::SeqCst) {
             UsageKind::Subagent
@@ -1391,6 +1488,23 @@ impl AcpSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .record_turn(u);
+        }
+        if let Some(name) = self.account.as_deref() {
+            let total = self
+                .usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cost_usd
+                .unwrap_or(0.0);
+            let delta = {
+                let mut billed = self.billed_cost.lock().unwrap_or_else(|e| e.into_inner());
+                let delta = total - *billed;
+                *billed = (*billed).max(total);
+                (delta > 0.0).then_some(delta)
+            };
+            if let Ok(store) = AccountStore::open_default() {
+                accounts::record_turn(&store, name, turn_usage, delta);
+            }
         }
 
         Ok(res
@@ -1570,6 +1684,58 @@ fn offer_skill_read(
     Some(index)
 }
 
+/// Chooses the account for one launch and wraps the agent command for it. Without an account
+/// store an unpinned launch runs the command unchanged; a pinned account is then an error.
+async fn account_launch(
+    config: &HarnessConfig,
+    program: String,
+    args: Vec<String>,
+) -> Result<(HarnessConfig, LaunchPlan, Option<AccountLease>)> {
+    let store = match AccountStore::open_default() {
+        Ok(store) => store,
+        Err(_) if config.account.is_none() => {
+            let plan = LaunchPlan {
+                program: program.clone(),
+                args: args.clone(),
+                label_program: program,
+                label_args: args,
+                env_set: Vec::new(),
+                env_remove: Vec::new(),
+            };
+            return Ok((config.clone(), plan, None));
+        }
+        Err(err) => return Err(err),
+    };
+    let strategy = crate::settings::load_settings().account_strategy;
+    let resume = config.resume_session.as_deref().map(|id| {
+        HistoryStore::default_store()
+            .resolve_session_id(id)
+            .unwrap_or_else(|_| id.to_string())
+    });
+    let selection = accounts::select(
+        &store,
+        config.backend,
+        config.account.as_deref(),
+        resume.as_deref(),
+        strategy,
+        &[],
+    )?;
+    let plan = accounts::launch_plan(&store, selection.account.as_ref(), program, args).await?;
+    let mut config = config.clone();
+    config.account = selection
+        .account
+        .as_ref()
+        .map(|account| account.name.clone());
+    Ok((config, plan, selection.lease))
+}
+
+/// Records a failed launch or open against the account it was attempted with.
+fn note_account_failure(account: Option<&str>, err: &anyhow::Error) {
+    if let (Some(name), Ok(store)) = (account, AccountStore::open_default()) {
+        accounts::note_failure(&store, name, &format!("{err:#}"));
+    }
+}
+
 /// Everything fixed when an ACP process is spawned or that must not differ between its sessions.
 fn pool_key_for(
     config: &HarnessConfig,
@@ -1599,6 +1765,7 @@ fn pool_key_for(
         reasoning: config.reasoning.clone(),
         cwd: std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
         permission: config.permission.to_string(),
+        account: config.account.clone(),
         cfg_hash: hasher.finish(),
     }
 }
@@ -1671,7 +1838,7 @@ fn normalize_model_key(s: &str) -> String {
         .collect()
 }
 
-fn resolve_live_model_id(requested: &str, available: &[types::ModelInfo]) -> String {
+pub(crate) fn resolve_live_model_id(requested: &str, available: &[types::ModelInfo]) -> String {
     let trimmed = requested.trim();
     if available.is_empty() {
         return trimmed.to_string();
@@ -1735,32 +1902,72 @@ fn resolve_reasoning_id(requested: &str, available: &[types::ModelInfo]) -> Stri
 async fn apply_requested_model(
     session: &mut AcpSession,
     requested_model: Option<&str>,
+    requested_reasoning: Option<&str>,
+    role_fallback: Option<&str>,
     events: &mpsc::UnboundedSender<HarnessEvent>,
-) {
-    if let Some(model) = requested_model
-        && !model.trim().is_empty()
-        && let Err(err) = session.set_model(model).await
-    {
-        let avail: Vec<String> = session
-            .models
-            .read()
-            .await
-            .available
+) -> Option<String> {
+    let default_reasoning = requested_reasoning.map(str::to_string);
+    let Some(model) = requested_model.filter(|m| !m.trim().is_empty()) else {
+        return default_reasoning;
+    };
+    let Err(err) = session.set_model(model).await else {
+        return default_reasoning;
+    };
+
+    let (available, current) = {
+        let guard = session.models.read().await;
+        (guard.available.clone(), guard.current_model.clone())
+    };
+    let model_in_catalog = !available.is_empty()
+        && available
             .iter()
-            .map(|m| m.id.clone())
-            .collect();
-        let avail_hint = if avail.is_empty() {
-            String::new()
+            .any(|m| m.id == resolve_live_model_id(model, &available));
+
+    if let Some(role) = role_fallback
+        && !available.is_empty()
+        && !model_in_catalog
+        && let Some((fallback_model, fallback_reasoning)) =
+            crate::tools::role_catalog::select_role_model_from_catalog(
+                role,
+                session.backend_id(),
+                model,
+                requested_reasoning,
+                &available,
+                current.as_deref(),
+            )
+        && session.set_model(&fallback_model).await.is_ok()
+    {
+        let reasoning_changed = fallback_reasoning.as_deref() != requested_reasoning;
+        if reasoning_changed && let Some(level) = fallback_reasoning.as_deref() {
+            let _ = session.set_reasoning(level).await;
+        }
+        let mut note = format!(
+            "role `{role}` model `{model}` not in catalog; fell back to `{fallback_model}`"
+        );
+        if reasoning_changed && let Some(level) = fallback_reasoning.as_deref() {
+            note.push_str(&format!(" (reasoning={level})"));
+        }
+        let _ = events.send(HarnessEvent::Status(note.clone()));
+        session.model_fallback_note = Some(note);
+        return if reasoning_changed {
+            None
         } else {
-            format!(" Available: {}", avail.join(", "))
+            fallback_reasoning
         };
-        session.model_selection_error = Some(format!(
-            "could not select model `{model}` ({err}).{avail_hint}"
-        ));
-        let msg =
-            format!("Could not select model `{model}` ({err}); staying on default.{avail_hint}");
-        let _ = events.send(HarnessEvent::Error(msg));
     }
+
+    let avail: Vec<String> = available.iter().map(|m| m.id.clone()).collect();
+    let avail_hint = if avail.is_empty() {
+        String::new()
+    } else {
+        format!(" Available: {}", avail.join(", "))
+    };
+    session.model_selection_error = Some(format!(
+        "could not select model `{model}` ({err}).{avail_hint}"
+    ));
+    let msg = format!("Could not select model `{model}` ({err}); staying on default.{avail_hint}");
+    let _ = events.send(HarnessEvent::Error(msg));
+    default_reasoning
 }
 
 async fn apply_requested_reasoning(

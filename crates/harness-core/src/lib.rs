@@ -5,6 +5,7 @@ pub mod httpc;
 pub mod inventory_detail;
 pub mod kvkk;
 pub mod lease;
+pub mod paths;
 pub mod permission;
 pub mod policy;
 pub mod proxy_proto;

@@ -275,8 +275,30 @@ pub(super) fn sanitize_fleet_alert(
                 "tag": format!("provision:{id}"),
             }))
         }
+        FleetEvent::PairingPending {
+            pair_id,
+            fingerprint,
+            hostname,
+            ts_ms,
+            ..
+        } => {
+            if allowed.is_some() || level < AdminLevel::Admin {
+                return None;
+            }
+            let pid = safe_id(pair_id);
+            let fp = safe_id(fingerprint);
+            let host = safe_id(hostname);
+            Some(json!({
+                "kind": "pairing.pending",
+                "title": "Worker pairing pending",
+                "body": format!("Host {host} ({fp}) is awaiting pairing approval"),
+                "tag": format!("pairing:{pid}"),
+                "ts_ms": ts_ms,
+            }))
+        }
         FleetEvent::WorkerApprovalResolved { .. }
         | FleetEvent::EnrollmentResolved { .. }
+        | FleetEvent::PairingResolved { .. }
         | FleetEvent::ProvisionResolved { .. } => None,
     }
 }

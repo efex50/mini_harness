@@ -1,3 +1,5 @@
+#[cfg(any(feature = "client", feature = "server"))]
+mod account_cli;
 mod agent_help;
 
 #[cfg(not(any(feature = "worker", feature = "client", feature = "server")))]
@@ -20,10 +22,10 @@ use mini_harness::acp::AcpSession;
 use mini_harness::acp::callbacks::{HarnessEvent, PermissionDecision};
 #[cfg(any(feature = "client", feature = "server"))]
 use mini_harness::config::BackendPreset;
-#[cfg(feature = "client")]
-use mini_harness::config::{HarnessConfig, parse_backend_name};
 #[cfg(any(feature = "client", feature = "worker"))]
 use mini_harness::config::PermissionMode;
+#[cfg(feature = "client")]
+use mini_harness::config::{HarnessConfig, parse_backend_name};
 #[cfg(feature = "client")]
 use mini_harness::fleet::ctl::{
     EXIT_CTL_ERR, OutputFormat, parse_duration_arg, parse_octal_mode, run_fleet_cancel,
@@ -47,9 +49,7 @@ use mini_harness::repl::run_repl;
 #[cfg(feature = "server")]
 use mini_harness::serve_cli::{self, ServeArgs, serve_has_flags};
 #[cfg(feature = "client")]
-use mini_harness::session::{
-    OutputFilter, SessionSwitcher, resolve_allowed_tools, run_oneshot,
-};
+use mini_harness::session::{OutputFilter, SessionSwitcher, resolve_allowed_tools, run_oneshot};
 use mini_harness::settings::{
     HarnessSettings, default_settings_path, format_advisor_model_setting,
     format_compact_model_setting, load_settings, parse_model_spec, save_settings,
@@ -60,13 +60,13 @@ use mini_harness::tls::TlsClientOptions;
 use mini_harness::tls::generate_self_signed_cert;
 #[cfg(feature = "client")]
 use mini_harness::tools::Toolset;
-use mini_harness::tools::{WorkspaceGuard, parse_harness_tool_spec};
 use mini_harness::tools::edit::{EditArgs, run_edit};
 use mini_harness::tools::ls::{LsArgs, run_ls};
 use mini_harness::tools::read::{ReadArgs, run_read};
 use mini_harness::tools::search::{SearchArgs, run_search};
 use mini_harness::tools::shell::{ShellArgs, run_shell};
 use mini_harness::tools::subagent::{SubagentArgs, run_subagent};
+use mini_harness::tools::{WorkspaceGuard, parse_harness_tool_spec};
 #[cfg(feature = "worker")]
 use mini_harness::worker_cli::{WorkerArgs, WorkerSubcommand};
 
@@ -573,6 +573,13 @@ enum Commands {
         action: Option<SettingsSubcommand>,
     },
 
+    /// Manage isolated provider accounts (human-only; refused inside subagents)
+    #[cfg(any(feature = "client", feature = "server"))]
+    Account {
+        #[command(subcommand)]
+        action: account_cli::AccountCommand,
+    },
+
     /// Direct local tool execution for testing
     Tool(ToolCli),
 }
@@ -981,11 +988,7 @@ async fn real_main() -> anyhow::Result<()> {
             } else {
                 Toolset::Cli
             };
-            let allowed_tools = resolve_allowed_tools(
-                toolset,
-                tools.as_deref(),
-                default_toolset,
-            )?;
+            let allowed_tools = resolve_allowed_tools(toolset, tools.as_deref(), default_toolset)?;
             let config = HarnessConfig {
                 backend: preset_opt.unwrap_or(BackendPreset::Agy),
                 custom_cmd: None,
@@ -1000,6 +1003,8 @@ async fn real_main() -> anyhow::Result<()> {
                 resume_session,
                 persist_history: !no_history,
                 allowed_tools: Some(allowed_tools),
+                account: None,
+                role_fallback: None,
             };
             let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
             let switcher = SessionSwitcher {
@@ -1123,6 +1128,8 @@ async fn real_main() -> anyhow::Result<()> {
         #[cfg(feature = "server")]
         Some(Commands::TlsKeygen { out_dir, sans }) => run_tls_keygen(out_dir, sans),
         Some(Commands::Settings { action }) => run_settings_command(action),
+        #[cfg(any(feature = "client", feature = "server"))]
+        Some(Commands::Account { action }) => account_cli::run(action).await,
         Some(Commands::Tool(tool_cli)) => run_local_tool(tool_cli).await,
         None => {
             #[cfg(feature = "client")]
@@ -1148,11 +1155,8 @@ async fn real_main() -> anyhow::Result<()> {
                 } else {
                     Toolset::Cli
                 };
-                let allowed_tools = resolve_allowed_tools(
-                    cli.toolset,
-                    cli.tools.as_deref(),
-                    default_toolset,
-                )?;
+                let allowed_tools =
+                    resolve_allowed_tools(cli.toolset, cli.tools.as_deref(), default_toolset)?;
                 let config = HarnessConfig {
                     backend: effective_backend,
                     custom_cmd: cli.cmd,
@@ -1167,6 +1171,8 @@ async fn real_main() -> anyhow::Result<()> {
                     resume_session,
                     persist_history: !cli.no_history,
                     allowed_tools: Some(allowed_tools),
+                    account: None,
+                    role_fallback: None,
                 };
                 let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                 let switcher = SessionSwitcher {
@@ -2117,9 +2123,7 @@ fn parse_advise_target(
         if let Some(explicit) = backend
             && explicit != parsed_backend
         {
-            bail!(
-                "conflicting backends: `--backend {explicit}` conflicts with target `{trimmed}`"
-            );
+            bail!("conflicting backends: `--backend {explicit}` conflicts with target `{trimmed}`");
         }
         return Ok(AdviseTarget {
             backend: parsed_backend,
@@ -2271,7 +2275,9 @@ fn emit_advise_event(
             eprintln!("[error] {err}");
             let _ = io::stderr().flush();
         }
-        HarnessEvent::ThoughtChunk(chunk) if output_filter == OutputFilter::Raw && show_thoughts => {
+        HarnessEvent::ThoughtChunk(chunk)
+            if output_filter == OutputFilter::Raw && show_thoughts =>
+        {
             eprintln!("[thought] {chunk}");
             let _ = io::stderr().flush();
         }
@@ -2412,8 +2418,11 @@ async fn run_advise_attempt(
 async fn run_advise_command(args: AdviseArgs) -> anyhow::Result<()> {
     let guard = WorkspaceGuard::new(args.cwd.clone(), false)?;
     let piped_stdin = read_piped_stdin()?;
-    let prompt =
-        resolve_advise_prompt(args.prompt.clone(), &args.prompt_words, piped_stdin.as_deref())?;
+    let prompt = resolve_advise_prompt(
+        args.prompt.clone(),
+        &args.prompt_words,
+        piped_stdin.as_deref(),
+    )?;
 
     let settings = load_settings();
     let primary = resolve_primary_advise_target(
@@ -2456,6 +2465,8 @@ async fn run_advise_command(args: AdviseArgs) -> anyhow::Result<()> {
             resume_session: None,
             persist_history: false,
             allowed_tools: allowed_tools.clone(),
+            account: None,
+            role_fallback: None,
         };
 
         match run_advise_attempt(

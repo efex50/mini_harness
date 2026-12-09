@@ -243,6 +243,17 @@ pub(super) fn format_settings_lines(
     {
         obj.insert("show_thoughts".into(), json!(thoughts));
     }
+    if let Some(obj) = val.as_object_mut() {
+        let ttl = settings.compact_stale_ttl_secs();
+        let shown = if ttl == 0 {
+            json!("0 (disabled)")
+        } else if settings.compact_stale_ttl_secs.is_none() {
+            json!(format!("{ttl} (default 48h)"))
+        } else {
+            json!(ttl)
+        };
+        obj.insert("compact_stale_ttl_secs".into(), shown);
+    }
     serde_json::to_string_pretty(&val)
         .map(|s| s.lines().map(str::to_string).collect())
         .unwrap_or_default()

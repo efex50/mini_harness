@@ -20,8 +20,16 @@ pub const STEP_UP_CONFIRM_TTL: Duration = Duration::from_secs(60);
 /// Mutating command held behind a 60s `[Confirm] [Abort]` step-up gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
-    RunTask { worker_id: String, task: String },
-    ExecCmd { worker_id: String, command: String },
+    RunTask {
+        worker_id: String,
+        task: String,
+    },
+    ExecCmd {
+        worker_id: String,
+        command: String,
+    },
+    /// `/accounts` mutation (add/enable/disable/tag/remove), run by `accounts::execute_account_action`.
+    Account(super::accounts::AccountAction),
 }
 
 /// Result returned by [`crate::telegram::TelegramHub::ask`].
@@ -67,6 +75,11 @@ pub enum InteractionKind {
     },
     Enrollment {
         worker_id: String,
+    },
+    Pairing {
+        pair_id: String,
+        pair_code: String,
+        fingerprint: String,
     },
     /// Approve/deny only: Telegram never claims or shows an activation secret.
     Provision {
@@ -126,6 +139,7 @@ pub enum TakeOutcome {
 pub enum ExternalTarget<'a> {
     WorkerApproval(&'a str),
     Enrollment(&'a str),
+    Pairing(&'a str),
     AgentApproval(&'a str),
     Provision(&'a str),
 }
@@ -291,6 +305,9 @@ impl InteractionStore {
                     ) => approval_id == id,
                     (InteractionKind::Enrollment { worker_id }, ExternalTarget::Enrollment(id)) => {
                         worker_id == id
+                    }
+                    (InteractionKind::Pairing { pair_id, .. }, ExternalTarget::Pairing(id)) => {
+                        pair_id == id
                     }
                     (
                         InteractionKind::AgentApproval { req_id, .. },

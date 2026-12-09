@@ -811,6 +811,46 @@ fn command_parser_handles_dm_and_group_privacy_rules() {
 }
 
 #[test]
+fn accounts_command_keeps_its_arguments_and_respects_bot_targeting() {
+    let dm = make_message(
+        1111,
+        "private",
+        Some(make_user(1111, false)),
+        "/accounts add work claude alpha",
+    );
+    assert_eq!(
+        parse_message_command(&dm, Some("mh_bot"), Some(999)),
+        ParsedCommand::Accounts {
+            args: "add work claude alpha".to_string()
+        }
+    );
+
+    let grp = make_message(
+        -100,
+        "supergroup",
+        Some(make_user(1111, false)),
+        "/accounts@mh_bot check",
+    );
+    assert_eq!(
+        parse_message_command(&grp, Some("mh_bot"), Some(999)),
+        ParsedCommand::Accounts {
+            args: "check".to_string()
+        }
+    );
+
+    let other = make_message(
+        -100,
+        "supergroup",
+        Some(make_user(1111, false)),
+        "/accounts@other_bot list",
+    );
+    assert_eq!(
+        parse_message_command(&other, Some("mh_bot"), Some(999)),
+        ParsedCommand::Ignore
+    );
+}
+
+#[test]
 fn state_persists_offset_dedups_and_enforces_flock_singleton() {
     let dir = tempfile::tempdir().unwrap();
     let lock1 = PollerLock::acquire(dir.path()).unwrap();

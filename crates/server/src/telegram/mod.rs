@@ -2,6 +2,7 @@
 //! webhook update ingestion, fail-closed Admin/Notify RBAC, isolated agent session pool,
 //! and interactive approval / `ask_human` resolution.
 
+mod accounts;
 pub mod auth;
 pub mod client;
 pub mod config;
@@ -69,6 +70,7 @@ fn default_commands() -> Vec<BotCommand> {
         BotCommand::new("approvals", "Pending approvals"),
         BotCommand::new("cancel", "Cancel the running turn"),
         BotCommand::new("mode", "Main agent ve proje izin modlarini gor/degistir"),
+        BotCommand::new("accounts", "Manage accounts, quota and usage"),
     ]
 }
 
@@ -152,6 +154,8 @@ pub struct TelegramHub {
     inbound_limiter: InboundRateLimiter,
     pub(crate) interactions: Arc<InteractionStore>,
     pub(crate) sessions: Arc<SessionPool>,
+    /// In-flight `/accounts add` login processes awaiting a pasted code.
+    pub(crate) pending_logins: Arc<accounts::PendingLogins>,
     coalescer: AlertCoalescer,
     web_agent: RwLock<Option<Arc<AdminAgent>>>,
     bot_id: AtomicI64,
@@ -215,6 +219,7 @@ impl TelegramHub {
             inbound_limiter: InboundRateLimiter::default(),
             interactions: Arc::new(InteractionStore::new()),
             sessions,
+            pending_logins: Arc::new(accounts::PendingLogins::default()),
             coalescer,
             web_agent: RwLock::new(web_agent.clone()),
             bot_id: AtomicI64::new(0),
@@ -615,6 +620,22 @@ impl TelegramHub {
                     .await;
                 return;
             }
+            FleetEvent::PairingResolved {
+                pair_id,
+                approved,
+                by,
+                source,
+                ..
+            } => {
+                self.sync_external_resolution(
+                    ExternalTarget::Pairing(pair_id),
+                    *approved,
+                    by,
+                    source,
+                )
+                .await;
+                return;
+            }
             _ => {}
         }
 
@@ -667,6 +688,7 @@ impl TelegramHub {
                     ev,
                     FleetEvent::WorkerApprovalRequested { .. }
                         | FleetEvent::EnrollmentPending { .. }
+                        | FleetEvent::PairingPending { .. }
                         | FleetEvent::ProvisionRequested { .. }
                 );
             if attach_buttons {
@@ -699,6 +721,16 @@ impl TelegramHub {
                                 worker_id: worker_id.clone(),
                             }
                         }
+                        FleetEvent::PairingPending {
+                            pair_id,
+                            pair_code,
+                            fingerprint,
+                            ..
+                        } => InteractionKind::Pairing {
+                            pair_id: pair_id.clone(),
+                            pair_code: pair_code.clone(),
+                            fingerprint: fingerprint.clone(),
+                        },
                         FleetEvent::ProvisionRequested {
                             id, params_hash, ..
                         } => InteractionKind::Provision {

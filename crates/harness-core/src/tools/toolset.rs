@@ -17,16 +17,7 @@ const ADMIN_TOOL_NAMES: &[&str] = &["admin_tokens", "admin_connections"];
 
 /// Logical grouping of built-in harness and admin tools.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    serde::Serialize,
-    serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolGroup {
@@ -93,15 +84,7 @@ impl fmt::Display for ToolGroup {
 
 /// Named per-agent toolset presets built from [`ToolGroup`]s.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    clap::ValueEnum,
-    serde::Serialize,
-    serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, Hash, clap::ValueEnum, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum Toolset {
@@ -351,10 +334,22 @@ mod tests {
 
     #[test]
     fn tool_group_parse_and_tools() {
-        assert_eq!(ToolGroup::parse("workspace-read"), Some(ToolGroup::WorkspaceRead));
-        assert_eq!(ToolGroup::parse(" FS-READ "), Some(ToolGroup::WorkspaceRead));
-        assert_eq!(ToolGroup::parse("workspace-write"), Some(ToolGroup::WorkspaceWrite));
-        assert_eq!(ToolGroup::parse("fs-write"), Some(ToolGroup::WorkspaceWrite));
+        assert_eq!(
+            ToolGroup::parse("workspace-read"),
+            Some(ToolGroup::WorkspaceRead)
+        );
+        assert_eq!(
+            ToolGroup::parse(" FS-READ "),
+            Some(ToolGroup::WorkspaceRead)
+        );
+        assert_eq!(
+            ToolGroup::parse("workspace-write"),
+            Some(ToolGroup::WorkspaceWrite)
+        );
+        assert_eq!(
+            ToolGroup::parse("fs-write"),
+            Some(ToolGroup::WorkspaceWrite)
+        );
         assert_eq!(ToolGroup::parse("exec"), Some(ToolGroup::Exec));
         assert_eq!(ToolGroup::parse("subagent"), Some(ToolGroup::Subagent));
         assert_eq!(ToolGroup::parse("fleet"), Some(ToolGroup::Fleet));
@@ -415,13 +410,22 @@ mod tests {
             Toolset::Interactive.harness_tools(),
             vec!["ls", "read", "edit", "shell", "search", "subagent", "fleet"]
         );
-        assert_eq!(Toolset::ReadOnly.harness_tools(), vec!["ls", "read", "search"]);
-        assert_eq!(Toolset::All.harness_tools(), Toolset::Interactive.harness_tools());
+        assert_eq!(
+            Toolset::ReadOnly.harness_tools(),
+            vec!["ls", "read", "search"]
+        );
+        assert_eq!(
+            Toolset::All.harness_tools(),
+            Toolset::Interactive.harness_tools()
+        );
     }
 
     #[test]
     fn canonicalize_harness_tools_orders_dedups_and_validates() {
-        assert_eq!(canonicalize_harness_tools(&[]).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            canonicalize_harness_tools(&[]).unwrap(),
+            Vec::<String>::new()
+        );
 
         let out = canonicalize_harness_tools(&[
             " SHELL ".into(),

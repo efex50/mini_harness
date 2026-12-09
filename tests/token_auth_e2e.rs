@@ -105,7 +105,7 @@ async fn send_worker_hello(
             shell_pty: false,
             shell_reattach: false,
             introspect: false,
-                    configure: false,
+            configure: false,
             remote_approval: false,
             sessions: false,
             files: false,

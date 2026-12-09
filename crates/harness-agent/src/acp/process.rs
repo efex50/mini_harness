@@ -182,27 +182,41 @@ pub struct AcpProcess {
 impl AcpProcess {
     /// Spawns the agent and runs `initialize`.
     pub(crate) async fn spawn(
-        program: String,
-        args: Vec<String>,
+        plan: crate::accounts::LaunchPlan,
         cwd: &std::path::Path,
         extra_env: &[(String, String)],
         allow_agent_tools: bool,
         events: &mpsc::UnboundedSender<HarnessEvent>,
     ) -> Result<Arc<Self>> {
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
+        let program = plan.label_program.clone();
+        let args = plan.label_args.clone();
+        let mut cmd = Command::new(&plan.program);
+        cmd.args(&plan.args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for key in &plan.env_remove {
+            cmd.env_remove(key);
+        }
         for (key, val) in extra_env {
             cmd.env(key, val);
         }
+        for (key, val) in &plan.env_set {
+            cmd.env(key, val);
+        }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn ACP agent `{program}`"))?;
+        let mut child = cmd.spawn().with_context(|| {
+            if plan.program == program {
+                format!("failed to spawn ACP agent `{program}`")
+            } else {
+                format!(
+                    "failed to spawn ACP agent `{program}` (via `{}`)",
+                    plan.program
+                )
+            }
+        })?;
 
         let stdin = child
             .stdin

@@ -252,6 +252,16 @@ struct EnrollBody {
 }
 
 #[derive(Default, Deserialize)]
+struct PairApproveBody {
+    #[serde(default, alias = "code")]
+    pair_code: Option<String>,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    approved_tags: Option<Vec<String>>,
+}
+
+#[derive(Default, Deserialize)]
 struct ReactivateWorkerBody {
     #[serde(default)]
     ttl_secs: Option<u64>,

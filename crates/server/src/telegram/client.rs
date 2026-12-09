@@ -414,6 +414,21 @@ impl TelegramClient {
         .await
     }
 
+    /// Deletes one message (used to remove a pasted login code from the chat).
+    pub async fn delete_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<bool, TelegramError> {
+        self.post_json(
+            "deleteMessage",
+            &json!({ "chat_id": chat_id, "message_id": message_id }),
+            SEND_TIMEOUT,
+            SEND_RESPONSE_MAX_BYTES,
+        )
+        .await
+    }
+
     pub async fn delete_webhook(&self, drop_pending_updates: bool) -> Result<bool, TelegramError> {
         self.post_json(
             "deleteWebhook",

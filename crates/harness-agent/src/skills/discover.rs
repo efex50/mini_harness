@@ -338,6 +338,14 @@ impl SkillIndex {
             }
             SkillSource::Memory(parsed) => ((**parsed).clone(), entry.sha256.clone()),
         };
+        let changed_since_index = sha256 != entry.sha256;
+        if entry.tier == SkillTier::Repo && changed_since_index {
+            bail!(
+                "refusing to read repo skill `{id}`: file changed on disk since indexing (indexed sha256 {}, current {sha256})",
+                entry.sha256
+            );
+        }
+
         // The caller's remainder can never exceed the session budget.
         *budget = (*budget).min(SESSION_READ_BUDGET);
         if parsed.body.len() > *budget {
@@ -364,7 +372,7 @@ impl SkillIndex {
         Ok(SkillRead {
             id: entry.id.clone(),
             tier: entry.tier,
-            changed_since_index: sha256 != entry.sha256,
+            changed_since_index,
             sha256,
             truncated: parsed.truncated,
             body,
@@ -409,14 +417,37 @@ mod tests {
         assert_eq!(budget, SESSION_READ_BUDGET - 3);
 
         write_skill(&root, "b-two", "roles: coder\n", "changed");
+        let err = index.read_skill("repo:b-two", &mut budget).unwrap_err();
         assert!(
-            index
-                .read_skill("repo:b-two", &mut budget)
-                .unwrap()
-                .changed_since_index
+            format!("{err:#}").contains("changed on disk since indexing"),
+            "{err:#}"
         );
-        assert!(index.read_skill("repo:b-two", &mut 1).is_err());
+        assert!(index.read_skill("repo:a-one", &mut 1).is_err());
         assert!(index.read_skill("user:b-two", &mut budget).is_err());
+    }
+
+    #[test]
+    fn repo_skill_modified_after_index_is_refused_without_charging_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(REPO_SKILLS_REL);
+        write_skill(&root, "audited", "", "trusted body");
+
+        let (entries, _) = repo_skills(dir.path()).unwrap();
+        let index = SkillIndex::new(entries);
+
+        let mut budget = SESSION_READ_BUDGET;
+        let first = index.read_skill("repo:audited", &mut budget).unwrap();
+        assert!(!first.changed_since_index);
+        assert!(first.body.contains("trusted body"));
+        let after_first = budget;
+
+        write_skill(&root, "audited", "", "injected body after index");
+        let err = index.read_skill("repo:audited", &mut budget).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("refusing to read repo skill"), "{msg}");
+        assert!(msg.contains("changed on disk since indexing"), "{msg}");
+        assert!(!msg.contains("injected body"), "{msg}");
+        assert_eq!(budget, after_first, "refused read must not charge budget");
     }
 
     #[cfg(unix)]

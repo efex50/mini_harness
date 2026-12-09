@@ -602,9 +602,16 @@ impl MainAgentHub {
             }
             "list" => serde_json::to_string(&self.schedules.list())?,
             "cancel" => {
+                let principal = principal.ok_or_else(|| anyhow!("no principal for this turn"))?;
                 let id = args["id"]
                     .as_str()
                     .ok_or_else(|| anyhow!("`id` is required"))?;
+                if let Some(existing) = self.schedules.get(id)
+                    && principal.level != AdminLevel::Admin
+                    && existing.created_by != principal.token_id
+                {
+                    bail!("only the schedule creator or an admin may cancel `{id}`");
+                }
                 let cancelled = self.schedules.cancel(id)?;
                 if cancelled {
                     self.core.audit.ok(
@@ -750,5 +757,127 @@ mod tests {
             tokens["inputSchema"]["properties"]["action"]["enum"],
             json!(["list"])
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_cancel_enforces_ownership_unless_admin() {
+        use crate::admin::agent::AdminAgentConfig;
+        use crate::config::BackendPreset;
+        use crate::fleet::proto::FleetServerConfig;
+        use crate::fleet::server::FleetState;
+        use crate::main_agent::MainAgentOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let cfg = AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        };
+        let options = MainAgentOptions {
+            root: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+
+        let alice = AdminPrincipal {
+            level: AdminLevel::Operator,
+            token_id: "tk_alice".into(),
+            token_name: "alice".into(),
+        };
+        let bob = AdminPrincipal {
+            level: AdminLevel::Operator,
+            token_id: "tk_bob".into(),
+            token_name: "bob".into(),
+        };
+        let admin = AdminPrincipal {
+            level: AdminLevel::Admin,
+            token_id: "tk_admin".into(),
+            token_name: "admin".into(),
+        };
+
+        let created_raw = hub
+            .call_tool(
+                "schedule",
+                &json!({
+                    "action": "create",
+                    "label": "check",
+                    "prompt": "check fleet",
+                    "delay_secs": 60
+                }),
+                Some(alice.clone()),
+            )
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_str(&created_raw).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+
+        // Missing principal is rejected.
+        assert!(
+            hub.call_tool("schedule", &json!({ "action": "cancel", "id": id }), None)
+                .await
+                .is_err()
+        );
+
+        // Non-creator operator cannot cancel Alice's schedule.
+        let err = hub
+            .call_tool(
+                "schedule",
+                &json!({ "action": "cancel", "id": id }),
+                Some(bob.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("creator or an admin"));
+        assert!(hub.schedules.get(&id).is_some());
+
+        // Creator can cancel their own schedule.
+        let ok_raw = hub
+            .call_tool(
+                "schedule",
+                &json!({ "action": "cancel", "id": id }),
+                Some(alice.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&ok_raw).unwrap()["cancelled"],
+            true
+        );
+        assert!(hub.schedules.get(&id).is_none());
+
+        // Admin can cancel another user's schedule.
+        let bob_job_raw = hub
+            .call_tool(
+                "schedule",
+                &json!({
+                    "action": "create",
+                    "label": "bob-check",
+                    "prompt": "check",
+                    "delay_secs": 60
+                }),
+                Some(bob),
+            )
+            .await
+            .unwrap();
+        let bob_id = serde_json::from_str::<Value>(&bob_job_raw).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let admin_cancel_raw = hub
+            .call_tool(
+                "schedule",
+                &json!({ "action": "cancel", "id": bob_id }),
+                Some(admin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&admin_cancel_raw).unwrap()["cancelled"],
+            true
+        );
+        assert!(hub.schedules.get(&bob_id).is_none());
     }
 }

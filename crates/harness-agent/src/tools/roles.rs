@@ -6,10 +6,27 @@
 
 use anyhow::{anyhow, bail};
 
+use crate::accounts::{AccountBackend, AccountStore, FamilyHealth, family_health};
 use crate::config::{BackendPreset, parse_backend_name, resolve_backend_command};
 use crate::settings::{HarnessSettings, ROLE_BACKENDS, SUBAGENT_ROLES};
 
 pub const ROLE_CUSTOM: &str = "custom";
+
+/// Runtime health of a candidate subagent backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendHealth {
+    Ready,
+    Degraded(String),
+    Missing,
+}
+
+/// Provenance of the selected model for a role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSource {
+    Explicit,
+    RoleSetting,
+    RoleDefault,
+}
 
 /// Outcome of role resolution; what the subagent will actually run with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +37,8 @@ pub struct RoleSelection {
     pub backend: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
+    /// Where `model` came from (explicit request, user role setting, or built-in default).
+    pub model_source: ModelSource,
     /// Human-readable remark (fallback / ignored override), reported in the result.
     pub note: Option<String>,
 }
@@ -47,6 +66,32 @@ pub fn backend_command_installed(id: &str) -> bool {
     match resolve_backend_command(preset, None) {
         Ok((prog, _)) => super::subagent::is_program_installed(&prog),
         Err(_) => false,
+    }
+}
+
+/// Probes local installation and account-family health for `id`.
+pub fn local_backend_health(id: &str) -> BackendHealth {
+    if !backend_command_installed(id) {
+        return BackendHealth::Missing;
+    }
+    if id == "opencode" {
+        return BackendHealth::Ready;
+    }
+    let Some(family) = parse_backend_name(id)
+        .ok()
+        .and_then(AccountBackend::from_preset)
+    else {
+        return BackendHealth::Ready;
+    };
+    let Ok(store) = AccountStore::open_default() else {
+        return BackendHealth::Ready;
+    };
+    match family_health(&store, family) {
+        FamilyHealth::Ready => BackendHealth::Ready,
+        FamilyHealth::Cooling { reset_in_secs } => BackendHealth::Degraded(format!(
+            "{id}: all accounts cooling down (reset in {reset_in_secs}s)"
+        )),
+        FamilyHealth::Disabled => BackendHealth::Degraded(format!("{id}: all accounts disabled")),
     }
 }
 
@@ -87,6 +132,28 @@ pub fn resolve_role(
     settings: &HarnessSettings,
     installed: &dyn Fn(&str) -> bool,
 ) -> anyhow::Result<RoleSelection> {
+    resolve_role_with(role, backend, model, reasoning, has_cmd, settings, |id| {
+        if installed(id) {
+            BackendHealth::Ready
+        } else {
+            BackendHealth::Missing
+        }
+    })
+}
+
+/// Resolves the effective role, backend, model and reasoning using a backend health probe.
+pub fn resolve_role_with<F>(
+    role: Option<&str>,
+    backend: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    has_cmd: bool,
+    settings: &HarnessSettings,
+    health: F,
+) -> anyhow::Result<RoleSelection>
+where
+    F: Fn(&str) -> BackendHealth,
+{
     let clean = |v: Option<&str>| {
         v.map(str::trim)
             .filter(|s| !s.is_empty())
@@ -131,11 +198,17 @@ pub fn resolve_role(
     let requested_backend = spec_backend.or(backend);
 
     if role_name == ROLE_CUSTOM {
+        let model_source = if model.is_some() {
+            ModelSource::Explicit
+        } else {
+            ModelSource::RoleDefault
+        };
         return Ok(RoleSelection {
             role: role_name,
             backend: requested_backend,
             model,
             reasoning,
+            model_source,
             note: None,
         });
     }
@@ -143,29 +216,101 @@ pub fn resolve_role(
         bail!("`cmd` can only be used with role=custom (or no role)");
     }
 
-    let chosen = match requested_backend.as_deref() {
-        Some(b) => primary_backend_id(b)?,
-        None => match settings.subagent_default_backend.as_deref() {
-            Some(b) if !b.trim().is_empty() => primary_backend_id(b)?,
-            _ => "agy",
-        },
-    };
     let mut note = None;
-    let (final_backend, model_override, reasoning_override) = if !installed(chosen)
-        && let Some(other) = ROLE_BACKENDS
+    let (final_backend, model_override, reasoning_override) = if let Some(b) =
+        requested_backend.as_deref()
+    {
+        // Backend is pinned: keep missing-binary fallback only; cooldown does not reroute.
+        let chosen = primary_backend_id(b)?;
+        if matches!(health(chosen), BackendHealth::Missing) {
+            let others: Vec<(&'static str, BackendHealth)> = ROLE_BACKENDS
+                .iter()
+                .copied()
+                .filter(|cand| *cand != chosen)
+                .map(|cand| (cand, health(cand)))
+                .collect();
+            let fallback = others
+                .iter()
+                .find(|(_, h)| matches!(h, BackendHealth::Ready))
+                .or_else(|| {
+                    others
+                        .iter()
+                        .find(|(_, h)| !matches!(h, BackendHealth::Missing))
+                })
+                .map(|(cand, _)| *cand);
+            if let Some(other) = fallback {
+                let mut n = format!("backend `{chosen}` is not installed; fell back to `{other}`");
+                if model.is_some() {
+                    n.push_str(
+                        " (explicit model override ignored: model ids are backend-specific)",
+                    );
+                }
+                note = Some(n);
+                (other, None, reasoning.clone())
+            } else {
+                (chosen, model.clone(), reasoning.clone())
+            }
+        } else {
+            (chosen, model.clone(), reasoning.clone())
+        }
+    } else {
+        // Backend is unpinned: evaluate candidate order against backend health.
+        let candidates: Vec<&'static str> = if settings
+            .subagent_default_backend
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+        {
+            match role_name.as_str() {
+                "fast" => vec!["agy", "claude", "opencode"],
+                _ => vec!["claude", "agy", "opencode"],
+            }
+        } else {
+            let primary = match settings.subagent_default_backend.as_deref() {
+                Some(b) if !b.trim().is_empty() => primary_backend_id(b)?,
+                _ => "agy",
+            };
+            std::iter::once(primary)
+                .chain(ROLE_BACKENDS.iter().copied().filter(|b| *b != primary))
+                .collect()
+        };
+        let statuses: Vec<(&'static str, BackendHealth)> = candidates
             .iter()
             .copied()
-            .filter(|b| *b != chosen)
-            .find(|b| installed(b))
-    {
-        let mut n = format!("backend `{chosen}` is not installed; fell back to `{other}`");
-        if model.is_some() {
-            n.push_str(" (explicit model override ignored: model ids are backend-specific)");
+            .map(|cand| (cand, health(cand)))
+            .collect();
+        let picked = statuses
+            .iter()
+            .find(|(_, h)| matches!(h, BackendHealth::Ready))
+            .or_else(|| {
+                statuses
+                    .iter()
+                    .find(|(_, h)| !matches!(h, BackendHealth::Missing))
+            })
+            .map(|(cand, _)| *cand)
+            .unwrap_or(candidates[0]);
+        if picked != candidates[0] {
+            let mut n = match &statuses[0].1 {
+                BackendHealth::Missing => format!(
+                    "backend `{}` is not installed; fell back to `{picked}`",
+                    candidates[0]
+                ),
+                BackendHealth::Degraded(reason) => format!(
+                    "backend `{}` unavailable ({reason}); rerouted to `{picked}`",
+                    candidates[0]
+                ),
+                BackendHealth::Ready => {
+                    format!("backend `{}` rerouted to `{picked}`", candidates[0])
+                }
+            };
+            if model.is_some() {
+                n.push_str(" (explicit model override ignored: model ids are backend-specific)");
+            }
+            note = Some(n);
+            (picked, None, reasoning.clone())
+        } else {
+            (picked, model.clone(), reasoning.clone())
         }
-        note = Some(n);
-        (other, None, reasoning.clone())
-    } else {
-        (chosen, model.clone(), reasoning.clone())
     };
 
     let defaults = settings
@@ -173,11 +318,23 @@ pub fn resolve_role(
         .ok_or_else(|| {
             anyhow!("no model configured for role `{role_name}` on `{final_backend}`")
         })?;
+    let model_source = if model_override.is_some() {
+        ModelSource::Explicit
+    } else if settings
+        .subagent_roles
+        .get(&role_name)
+        .is_some_and(|m| m.contains_key(final_backend))
+    {
+        ModelSource::RoleSetting
+    } else {
+        ModelSource::RoleDefault
+    };
     Ok(RoleSelection {
         role: role_name,
         backend: Some(final_backend.to_string()),
         model: model_override.or(Some(defaults.model)),
         reasoning: reasoning_override.or(defaults.reasoning),
+        model_source,
         note,
     })
 }
@@ -485,5 +642,170 @@ mod tests {
             role_label("custom", "agy", None, None),
             "custom/agy:default"
         );
+    }
+
+    #[test]
+    fn unpinned_reroutes_on_cooldown_and_drops_explicit_model() {
+        let health = |b: &str| match b {
+            "agy" => {
+                BackendHealth::Degraded("agy: all accounts cooling down (reset in 120s)".into())
+            }
+            "claude" => BackendHealth::Ready,
+            _ => BackendHealth::Ready,
+        };
+        let s = resolve_role_with(
+            Some("coder"),
+            None,
+            Some("gemini-4-neon"),
+            None,
+            false,
+            &HarnessSettings::default(),
+            health,
+        )
+        .unwrap();
+        assert_eq!(s.backend.as_deref(), Some("claude"));
+        assert_eq!(s.model.as_deref(), Some("sonnet"));
+        assert_eq!(s.model_source, ModelSource::RoleDefault);
+        let note = s.note.expect("reroute note");
+        assert!(note.contains("rerouted to `claude`"), "{note}");
+        assert!(note.contains("ignored"), "{note}");
+    }
+
+    #[test]
+    fn pinned_backend_does_not_reroute_on_cooldown() {
+        let health = |b: &str| match b {
+            "agy" => {
+                BackendHealth::Degraded("agy: all accounts cooling down (reset in 60s)".into())
+            }
+            _ => BackendHealth::Ready,
+        };
+        let s = resolve_role_with(
+            Some("coder/agy"),
+            None,
+            Some("gemini-4-neon"),
+            None,
+            false,
+            &HarnessSettings::default(),
+            health,
+        )
+        .unwrap();
+        assert_eq!(s.backend.as_deref(), Some("agy"));
+        assert_eq!(s.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(s.model_source, ModelSource::Explicit);
+        assert!(s.note.is_none());
+    }
+
+    #[test]
+    fn auto_default_backend_follows_per_role_order() {
+        let settings = HarnessSettings {
+            subagent_default_backend: Some("auto".into()),
+            ..Default::default()
+        };
+        let all_ready = |_: &str| BackendHealth::Ready;
+
+        // fast -> agy, claude, opencode
+        let fast =
+            resolve_role_with(Some("fast"), None, None, None, false, &settings, all_ready).unwrap();
+        assert_eq!(fast.backend.as_deref(), Some("agy"));
+        assert!(fast.note.is_none());
+
+        // coder & designer -> claude, agy, opencode
+        let coder = resolve_role_with(Some("coder"), None, None, None, false, &settings, all_ready)
+            .unwrap();
+        assert_eq!(coder.backend.as_deref(), Some("claude"));
+        assert!(coder.note.is_none());
+
+        let designer = resolve_role_with(
+            Some("designer"),
+            None,
+            None,
+            None,
+            false,
+            &settings,
+            all_ready,
+        )
+        .unwrap();
+        assert_eq!(designer.backend.as_deref(), Some("claude"));
+        assert!(designer.note.is_none());
+
+        // coder when claude is degraded -> reroutes to agy
+        let claude_cooling = |b: &str| match b {
+            "claude" => {
+                BackendHealth::Degraded("claude: all accounts cooling down (reset in 30s)".into())
+            }
+            _ => BackendHealth::Ready,
+        };
+        let coder_rerouted = resolve_role_with(
+            Some("coder"),
+            None,
+            None,
+            None,
+            false,
+            &settings,
+            claude_cooling,
+        )
+        .unwrap();
+        assert_eq!(coder_rerouted.backend.as_deref(), Some("agy"));
+        assert!(
+            coder_rerouted
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("rerouted to `agy`")
+        );
+    }
+
+    #[test]
+    fn all_degraded_picks_first_installed() {
+        let settings = HarnessSettings {
+            subagent_default_backend: Some("auto".into()),
+            ..Default::default()
+        };
+        // coder order is claude, agy, opencode; claude is Missing, agy & opencode are Degraded
+        let health = |b: &str| match b {
+            "claude" => BackendHealth::Missing,
+            "agy" => {
+                BackendHealth::Degraded("agy: all accounts cooling down (reset in 45s)".into())
+            }
+            _ => BackendHealth::Degraded("opencode: unavailable".into()),
+        };
+        let s =
+            resolve_role_with(Some("coder"), None, None, None, false, &settings, health).unwrap();
+        assert_eq!(s.backend.as_deref(), Some("agy"));
+        assert!(s.note.as_deref().unwrap().contains("fell back to `agy`"));
+    }
+
+    #[test]
+    fn model_source_distinguishes_explicit_setting_and_default() {
+        let mut settings = HarnessSettings::default();
+        crate::settings::apply_role_command(&mut settings, "coder claude opus high").unwrap();
+
+        let from_setting = resolve_role(
+            Some("coder/claude"),
+            None,
+            None,
+            None,
+            false,
+            &settings,
+            &all,
+        )
+        .unwrap();
+        assert_eq!(from_setting.model_source, ModelSource::RoleSetting);
+
+        let from_default =
+            resolve_role(Some("coder/agy"), None, None, None, false, &settings, &all).unwrap();
+        assert_eq!(from_default.model_source, ModelSource::RoleDefault);
+
+        let explicit = resolve_role(
+            Some("coder/claude"),
+            None,
+            Some("sonnet"),
+            None,
+            false,
+            &settings,
+            &all,
+        )
+        .unwrap();
+        assert_eq!(explicit.model_source, ModelSource::Explicit);
     }
 }

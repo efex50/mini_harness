@@ -834,6 +834,7 @@ pub async fn run(
                 "main_agent",
             ),
             design,
+            compact_stale_ttl_secs: None,
         };
         let main = MainAgentHub::new(state.admin_core(), agent_cfg.clone(), options)?;
         state.set_main_hub(main);

@@ -1,0 +1,162 @@
+use super::*;
+
+pub(super) async fn cleanup_failed_spawn(child: &mut Child, mut tasks: Vec<JoinHandle<()>>) {
+    for task in tasks.drain(..) {
+        task.abort();
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+pub(super) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub(super) fn push_ring_event(buf: &mut VecDeque<AdminAgentEvent>, ev: AdminAgentEvent) {
+    if buf.len() >= EVENT_RING_CAPACITY {
+        buf.pop_front();
+    }
+    buf.push_back(ev);
+}
+
+pub(super) fn startup_timeout(program: &str) -> Duration {
+    if let Ok(raw) = std::env::var("MINI_HARNESS_STARTUP_TIMEOUT_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+        && secs > 0
+    {
+        return Duration::from_secs(secs);
+    }
+    let default_secs = if matches!(program, "npx" | "bunx") {
+        45
+    } else {
+        20
+    };
+    Duration::from_secs(default_secs)
+}
+
+/// True for any non-read-only `admin_tokens` call (create/freeze/unfreeze/revoke/unknown).
+pub(super) fn is_token_mutation(name: &str, args: &Value) -> bool {
+    name == "admin_tokens" && !is_admin_tool_read_only(name, args)
+}
+
+pub(super) fn normalized_action(args: &Value) -> Result<String> {
+    match args.get("action") {
+        None | Some(Value::Null) => Ok("list".to_string()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok("list".to_string())
+            } else {
+                Ok(trimmed.to_ascii_lowercase())
+            }
+        }
+        Some(_) => bail!("'action' must be a string"),
+    }
+}
+
+pub(super) fn optional_nonempty_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn require_nonempty_str<'a>(args: &'a Value, key: &str, ctx: &str) -> Result<&'a str> {
+    optional_nonempty_str(args, key).with_context(|| format!("{ctx} requires non-empty '{key}'"))
+}
+
+pub(super) fn summarize_admin_call(name: &str, args: &Value) -> String {
+    let raw = format!("{name} {args}");
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(180).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+pub(super) fn format_fleet_list(snap: &FleetListSnapshot, selector: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    if snap.workers.is_empty() {
+        if selector.is_some() {
+            lines.push("No workers matched.".to_string());
+        } else {
+            lines.push("No workers connected.".to_string());
+        }
+    } else {
+        for w in &snap.workers {
+            let tags = if w.tags.is_empty() {
+                "-".to_string()
+            } else {
+                w.tags.join(",")
+            };
+            lines.push(format!(
+                "{} ({}/{}) tags={} perm={} cwd={} status={} tasks={}/{}",
+                w.id, w.os, w.arch, tags, w.permission, w.cwd, w.status, w.active_tasks, w.inflight
+            ));
+        }
+    }
+    lines.push(format!("ACP: {}/{}", snap.acp_active, snap.acp_max));
+    lines.join("\n")
+}
+
+fn selected_response(option_id: &str) -> Value {
+    json!({
+        "outcome": {
+            "outcome": "selected",
+            "optionId": option_id
+        }
+    })
+}
+
+pub(super) fn allow_permission_response(options: &[PermissionOption]) -> Value {
+    if let Some(opt) = options
+        .iter()
+        .find(|o| o.kind == "allow_once" || o.kind == "allow_always")
+        .or_else(|| options.iter().find(|o| o.kind.starts_with("allow")))
+        .or_else(|| options.first())
+    {
+        selected_response(&opt.option_id)
+    } else {
+        json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}
+
+pub(super) fn reject_permission_response(options: &[PermissionOption]) -> Value {
+    if let Some(opt) = options
+        .iter()
+        .find(|o| o.kind == "reject_always")
+        .or_else(|| options.iter().find(|o| o.kind == "reject_once"))
+        .or_else(|| options.iter().find(|o| o.kind.starts_with("reject")))
+    {
+        selected_response(&opt.option_id)
+    } else {
+        json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}
+
+pub(super) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
+/// G11 (neon review): worker-sourced `fleet exec`/`fleet tool` output is untrusted LLM
+/// input. The banner and size cap are applied here — at the LLM boundary — so raw
+/// `fleet/tool` ctl RPC results stay untouched for programmatic callers, and exec output
+/// is covered too (it previously kept no marker).
+pub(super) fn format_untrusted_worker_report(report: &str) -> String {
+    format!(
+        "[untrusted worker output]\n{}",
+        truncate_utf8_bytes(report, ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES)
+    )
+}

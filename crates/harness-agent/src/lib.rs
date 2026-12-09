@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod acp;
 pub mod backends;
 pub mod config;

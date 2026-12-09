@@ -92,4 +92,33 @@ mod tests {
         assert!(session.call(&json!({ "id": "../x" })).is_err());
         assert!(session.skills_read().is_empty());
     }
+
+    #[test]
+    fn skill_read_refuses_modified_repo_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(super::super::REPO_SKILLS_REL).join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_file = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: demo\ndescription: demo skill\n---\noriginal\n",
+        )
+        .unwrap();
+
+        let (entries, _) = super::super::repo_skills(dir.path()).unwrap();
+        let mut session = SkillSession::default();
+        session.set_index(Arc::new(SkillIndex::new(entries)));
+
+        // Tamper on disk after indexing before skill_read is called.
+        std::fs::write(
+            &skill_file,
+            "---\nname: demo\ndescription: demo skill\n---\ntampered\n",
+        )
+        .unwrap();
+
+        let err = session.call(&json!({ "id": "repo:demo" })).unwrap_err();
+        assert!(err.contains("changed on disk since indexing"), "{err}");
+        assert!(!err.contains("tampered"), "{err}");
+        assert!(session.skills_read().is_empty());
+    }
 }

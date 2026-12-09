@@ -25,6 +25,9 @@ use crate::fleet::inventory::{
     IdentityStatus, WorkerInventory, WorkerInventoryView, WorkerRecord, default_inventory_path_for,
     normalize_tags,
 };
+use crate::fleet::pairing::{
+    CreatePairingParams, PairCreateError, PairDecision, PairResolveError, PairingStore, PairingView,
+};
 use crate::fleet::proto::TUNNEL_OPEN;
 use crate::fleet::proto::{
     APPROVAL_DEFAULT_TIMEOUT_SECS, APPROVAL_MAX_PENDING, APPROVAL_MAX_PENDING_PER_TASK,
@@ -33,12 +36,13 @@ use crate::fleet::proto::{
     ControlAction, CtlHello, ERR_ACP_CAPACITY, ERR_DENIED, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ERR_NO_WORKERS, ERR_TARGET_EXISTS, ERR_TIMEOUT, ERR_WORKER_BUSY,
     ERR_WORKER_DISCONNECTED, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES, FILE_UPLOAD_MAX_BYTES,
-    FLEET_PROTO_VERSION, FileWriteParams, FleetServerConfig, PermissionRequestParams,
-    RunTaskParams, SESSIONS_LIST_MAX, Selector, ToolCallParams, WORKER_AUTH_ACTIVATE,
-    WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE, Welcome, WorkerCaps, WorkerHello, WorkerInfo,
-    WorkerView, b64_decode, b64_encode, constant_time_eq, digest_hex, parse_shell_exit_code,
-    random_hex, random_hex_secure, read_line_capped, validate_session_id, validate_upload_id,
-    validate_worker_id,
+    FLEET_PROTO_VERSION, FileWriteParams, FleetServerConfig, PAIR_AUTH_TRANSCRIPT_ID,
+    PAIR_CODE_TTL_SECS, PAIR_KEEPALIVE_SECS, PAIR_MAX_ATTEMPTS_PER_MIN, PairPending, PairWait,
+    PermissionRequestParams, RunTaskParams, SESSIONS_LIST_MAX, Selector, ToolCallParams,
+    WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_PAIR, WORKER_AUTH_ROTATE, Welcome,
+    WorkerCaps, WorkerHello, WorkerInfo, WorkerView, b64_decode, b64_encode, constant_time_eq,
+    digest_hex, parse_shell_exit_code, random_hex, random_hex_secure, read_line_capped,
+    validate_session_id, validate_upload_id, validate_worker_id,
 };
 use crate::fleet::registry::{ConnEntry, ConnEvent, ConnKind, ConnRegistry, ConnView};
 use crate::fleet::runbooks::{RunbookStore, default_runbooks_path_for};
@@ -76,9 +80,9 @@ use admin::*;
 use admin_remote::*;
 #[allow(unused_imports)]
 use approvals::*;
-pub use connection::handle_worker;
 #[allow(unused_imports)]
 use connection::*;
+pub use connection::{handle_worker, handle_worker_with_tls};
 pub use ctl::handle_ctl;
 #[allow(unused_imports)]
 use ctl::*;
@@ -109,6 +113,8 @@ pub struct FleetState {
     pub audit: Arc<AuditLog>,
     /// Persistent known-workers inventory (F6) incl. admin tag overrides and notes (F10).
     pub inventory: Arc<WorkerInventory>,
+    /// In-memory pending device-pairing requests (`worker --pair`).
+    pub pairings: Arc<PairingStore>,
     /// Persistent fleet task history (F12).
     pub history: Arc<TaskHistory>,
     /// Persistent parameterized runbooks (F14).
@@ -127,6 +133,8 @@ pub struct FleetState {
     pending_audit_last: std::sync::Mutex<HashMap<String, Instant>>,
     /// G10: per-IP sliding window for worker enrollment / activation attempts.
     enroll_attempts: std::sync::Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    /// Per-IP sliding window for `worker --pair` attempts (5/min).
+    pair_attempts: std::sync::Mutex<HashMap<IpAddr, (Instant, u32)>>,
     fleet_events: broadcast::Sender<FleetEvent>,
     telegram_hub: std::sync::RwLock<Option<Arc<crate::telegram::TelegramHub>>>,
     /// Project registry (`<data>/projects.json`).
@@ -446,6 +454,7 @@ impl FleetState {
             registry,
             audit,
             inventory,
+            pairings: Arc::new(PairingStore::new()),
             history,
             runbooks,
             rmm,
@@ -458,6 +467,7 @@ impl FleetState {
             tunnels: Default::default(),
             pending_audit_last: std::sync::Mutex::new(HashMap::new()),
             enroll_attempts: std::sync::Mutex::new(HashMap::new()),
+            pair_attempts: std::sync::Mutex::new(HashMap::new()),
             fleet_events,
             telegram_hub: std::sync::RwLock::new(None),
             projects,
@@ -616,6 +626,31 @@ impl FleetState {
         }
         entry.1 = entry.1.saturating_add(1);
         true
+    }
+
+    /// Whether `ip` may initiate another `worker --pair` attempt now (5/min sliding window).
+    pub fn check_pair_rate(&self, ip: IpAddr) -> bool {
+        const WINDOW: Duration = Duration::from_secs(60);
+        let now = Instant::now();
+        let mut attempts = self.pair_attempts.lock().expect("pair rate lock poisoned");
+        if attempts.len() > 10_000 {
+            attempts.retain(|_, (start, _)| now.duration_since(*start) < WINDOW);
+        }
+        let entry = attempts.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= WINDOW {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= PAIR_MAX_ATTEMPTS_PER_MIN {
+            return false;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        true
+    }
+
+    /// Lists all active pending device-pairing requests.
+    pub fn list_pairings(&self) -> Vec<PairingView> {
+        self.pairings.list()
     }
 
     /// Validates a fleet task ticket and claims an ACP slot plus a kill-signal receiver and token attribution.

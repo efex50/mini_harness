@@ -3,7 +3,11 @@ use worker::cli::{WorkerArgs, WorkerSubcommand};
 use worker::fleet::worker::run_worker;
 
 #[derive(Parser, Debug)]
-#[command(name = "worker-lite", version, about = "Minimal fleet worker daemon (exec, files, health, inventory; no ACP/PTY)")]
+#[command(
+    name = "worker-lite",
+    version,
+    about = "Minimal fleet worker daemon (exec, files, health, inventory; no ACP/PTY)"
+)]
 struct Cli {
     #[command(flatten)]
     args: WorkerArgs,

@@ -19,7 +19,7 @@ use crate::acp::types::{is_harness_mcp_tool, mcp_server_stdio};
 use crate::config::{BackendPreset, resolve_backend_command};
 use crate::fleet::proto::{CtlHello, FirstLine, FleetServerConfig, WorkerHello, read_line_capped};
 use crate::fleet::registry::{ConnEntry, ConnKind};
-use crate::fleet::server::{FleetState, handle_ctl, handle_worker};
+use crate::fleet::server::{FleetState, handle_ctl, handle_worker_with_tls};
 use crate::fleet::tokens::Role;
 use crate::remote_slot::{ConnState, SessionState, is_heartbeat};
 use crate::tools::HARNESS_MCP_SERVER_NAME;
@@ -145,9 +145,17 @@ pub async fn serve_with_listener(
                     return;
                 }
             };
+            let tls_active = acceptor_clone.is_some();
             let (reader_half, writer_half) = tokio::io::split(transport);
-            if let Err(err) =
-                handle_client(reader_half, writer_half, peer, cfg_clone, fleet_clone).await
+            if let Err(err) = handle_client(
+                reader_half,
+                writer_half,
+                peer,
+                cfg_clone,
+                fleet_clone,
+                tls_active,
+            )
+            .await
             {
                 eprintln!("remote client {peer} ended: {err:#}");
             }
@@ -161,6 +169,7 @@ async fn handle_client<R, W>(
     peer: SocketAddr,
     cfg: ServerConfig,
     fleet: Arc<FleetState>,
+    tls_active: bool,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -218,7 +227,7 @@ where
                     return Ok(());
                 }
             };
-            handle_worker(client_reader, tcp_writer, peer, fleet, hello).await
+            handle_worker_with_tls(client_reader, tcp_writer, peer, fleet, hello, tls_active).await
         }
         "ctl_hello" => {
             let hello: CtlHello = match serde_json::from_str(trimmed) {

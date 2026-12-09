@@ -48,10 +48,7 @@ fn rewrite_atomic(
 ) -> anyhow::Result<PathBuf> {
     let existing = target.ancestors().find(|p| p.symlink_metadata().is_ok());
     if !existing.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|c| c == p)) {
-        bail!(
-            "path changed while editing: {}",
-            guard.display_rel(target)
-        );
+        bail!("path changed while editing: {}", guard.display_rel(target));
     }
     write_resolved(guard, target.to_path_buf(), content)
 }

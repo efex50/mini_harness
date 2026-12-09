@@ -27,6 +27,9 @@ pub struct HarnessSettings {
     pub compact_reasoning: Option<String>,
     #[serde(default)]
     pub compact_timeout_secs: Option<u64>,
+    /// Idle seconds after which a session counts as stale (`0` disables).
+    #[serde(default)]
+    pub compact_stale_ttl_secs: Option<u64>,
     /// `/compact` uses the agent's own `/compact` on backends that have one (C9, default off).
     #[serde(default)]
     pub native_compact: bool,
@@ -42,7 +45,7 @@ pub struct HarnessSettings {
     pub advisor_model: Option<String>,
     #[serde(default)]
     pub advisor_reasoning: Option<String>,
-    /// Default backend (`agy` | `claude` | `opencode`) for role-based subagents when none is given.
+    /// Default backend (`agy` | `claude` | `opencode` | `auto`) for role-based subagents when none is given.
     #[serde(default)]
     pub subagent_default_backend: Option<String>,
     /// Role -> backend -> model/reasoning overrides (merged over built-in defaults).
@@ -105,6 +108,9 @@ pub struct HarnessSettings {
     /// Canonical cwd -> repo skill index digest the user approved (used by `skills_repo: ask`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trusted_skill_dirs: BTreeMap<String, String>,
+    /// How accounts are chosen when several are configured (`accounts` module).
+    #[serde(default)]
+    pub account_strategy: crate::accounts::AccountStrategy,
 }
 
 /// Trust gate of repo-supplied skills.
@@ -147,6 +153,8 @@ pub struct TargetSpec {
     pub custom_name: Option<String>,
     /// Command line of that backend.
     pub custom_cmd: Option<String>,
+    /// Pinned account (`<backend>@<account>`); `None` uses the default selection.
+    pub account: Option<String>,
 }
 
 impl TargetSpec {
@@ -155,7 +163,15 @@ impl TargetSpec {
             Some(name) => format!("custom:{name}"),
             None => self.backend.to_string(),
         };
-        format!("{backend}/{}", self.model.as_deref().unwrap_or("default"))
+        let account = self
+            .account
+            .as_deref()
+            .map(|a| format!("@{a}"))
+            .unwrap_or_default();
+        format!(
+            "{backend}{account}/{}",
+            self.model.as_deref().unwrap_or("default")
+        )
     }
 }
 
@@ -176,7 +192,21 @@ pub fn parse_target_spec(
         }
         None => (spec, None),
     };
+    let (head, account) = match head.split_once('@') {
+        Some((head, account)) => {
+            let account = account.trim();
+            if account.is_empty() {
+                anyhow::bail!("invalid target `{spec}`: empty account");
+            }
+            crate::accounts::validate_name(account)?;
+            (head.trim(), Some(account.to_string()))
+        }
+        None => (head, None),
+    };
     if let Some(name) = head.strip_prefix("custom:") {
+        if account.is_some() {
+            anyhow::bail!("accounts are not supported for custom backends: `{spec}`");
+        }
         let name = name.trim();
         let Some(backend) = custom_backends.get(name) else {
             anyhow::bail!("unknown custom backend `{name}`; define it under `custom_backends`");
@@ -189,17 +219,22 @@ pub fn parse_target_spec(
             model,
             custom_name: Some(name.to_string()),
             custom_cmd: Some(backend.command_line()),
+            account: None,
         });
     }
     let backend = parse_backend_name(head)?;
     if backend == BackendPreset::Custom {
         anyhow::bail!("name the custom backend: `custom:<name>/<model>`");
     }
+    if account.is_some() && crate::accounts::AccountBackend::from_preset(backend).is_none() {
+        anyhow::bail!("accounts are not supported for backend `{backend}`: `{spec}`");
+    }
     Ok(TargetSpec {
         backend,
         model,
         custom_name: None,
         custom_cmd: None,
+        account,
     })
 }
 
@@ -268,6 +303,11 @@ impl HarnessSettings {
             .and_then(|m| m.get(backend))
             .cloned()
             .or_else(|| default_role_model(role, backend))
+    }
+
+    pub fn compact_stale_ttl_secs(&self) -> u64 {
+        self.compact_stale_ttl_secs
+            .unwrap_or(crate::history::DEFAULT_COMPACT_STALE_TTL_SECS)
     }
 
     pub fn session_ttl_secs(&self) -> u64 {
@@ -439,7 +479,7 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
 /// Applies `/settings subagent <key> <value>`; keys: default-backend, session-ttl,
 /// stagger, root-cwd, max-timeout.
 pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str = "Usage: subagent <default-backend agy|claude|opencode|default | session-ttl <secs> | idle-ttl <secs> | max-pool <n> | max-sessions <n> | cap-claude|cap-opencode|cap-agy|cap-custom <n> | primer on|off | stagger on|off | root-cwd on|off | max-timeout <ms>>";
+    const USAGE: &str = "Usage: subagent <default-backend agy|claude|opencode|auto|default | session-ttl <secs> | idle-ttl <secs> | max-pool <n> | max-sessions <n> | cap-claude|cap-opencode|cap-agy|cap-custom <n> | primer on|off | stagger on|off | root-cwd on|off | max-timeout <ms>>";
     let mut it = args.split_whitespace();
     let (Some(key), Some(val)) = (it.next(), it.next()) else {
         anyhow::bail!(USAGE);
@@ -452,13 +492,17 @@ pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Res
         "default-backend" => {
             if is_default {
                 settings.subagent_default_backend = None;
+            } else if val.eq_ignore_ascii_case("auto") {
+                settings.subagent_default_backend = Some("auto".to_string());
             } else {
                 let b = match val.to_ascii_lowercase().as_str() {
                     "agy" | "gemini" | "gemini-acp" => "agy",
                     "claude" | "claude-adapter" | "claude-agent-acp" => "claude",
                     "opencode" | "opencode-acp" => "opencode",
                     other => {
-                        anyhow::bail!("unknown backend `{other}` (expected agy|claude|opencode)")
+                        anyhow::bail!(
+                            "unknown backend `{other}` (expected agy|claude|opencode|auto)"
+                        )
                     }
                 };
                 settings.subagent_default_backend = Some(b.to_string());
@@ -773,7 +817,7 @@ pub fn format_advisor_model_setting(settings: &HarnessSettings) -> String {
     )
 }
 
-/// Applies `/settings compact native on|off`.
+/// Applies `/settings compact native on|off` and `/settings compact stale-ttl <secs|default>`.
 pub fn apply_compact_setting(settings: &mut HarnessSettings, args: &str) -> Result<String> {
     let mut it = args.split_whitespace();
     match (it.next(), it.next(), it.next()) {
@@ -781,7 +825,20 @@ pub fn apply_compact_setting(settings: &mut HarnessSettings, args: &str) -> Resu
             settings.native_compact = parse_toggle(val)?;
             Ok(format!("native_compact = {}", settings.native_compact))
         }
-        _ => anyhow::bail!("Usage: /settings compact native on|off"),
+        (Some(key), Some(val), None) if key.eq_ignore_ascii_case("stale-ttl") => {
+            settings.compact_stale_ttl_secs = if val.eq_ignore_ascii_case("default") {
+                None
+            } else {
+                Some(val.parse::<u64>().with_context(|| {
+                    format!("invalid stale-ttl `{val}`: expected seconds or `default`")
+                })?)
+            };
+            Ok(format!(
+                "compact_stale_ttl_secs = {}",
+                settings.compact_stale_ttl_secs()
+            ))
+        }
+        _ => anyhow::bail!("Usage: /settings compact native on|off | stale-ttl <secs|default>"),
     }
 }
 
@@ -1130,6 +1187,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_target_account_suffix() {
+        let none = BTreeMap::new();
+        let pinned = parse_target_spec("claude@work/default", &none).unwrap();
+        assert_eq!(pinned.backend, BackendPreset::Claude);
+        assert_eq!(pinned.account.as_deref(), Some("work"));
+        assert_eq!(pinned.model.as_deref(), Some("default"));
+        assert_eq!(pinned.label(), "claude@work/default");
+
+        let plain = parse_target_spec("claude/sonnet", &none).unwrap();
+        assert_eq!(plain.account, None);
+        assert_eq!(plain.label(), "claude/sonnet");
+
+        assert!(parse_target_spec("claude@/sonnet", &none).is_err());
+        assert!(parse_target_spec("claude@", &none).is_err());
+
+        let custom = BTreeMap::from([(
+            "x".to_string(),
+            CustomBackendSpec {
+                cmd: "echo".to_string(),
+                args: Vec::new(),
+            },
+        )]);
+        assert!(parse_target_spec("custom:x@work/m", &custom).is_err());
+    }
+
+    #[test]
     fn path_precedence_for_settings_and_history() {
         assert_eq!(
             resolve_settings_path(
@@ -1447,11 +1530,18 @@ mod tests {
             })
         );
 
-        // subagent default-backend opencode / opencode-acp
+        // subagent default-backend opencode / opencode-acp / auto
         apply_subagent_setting(&mut s, "default-backend opencode").unwrap();
         assert_eq!(s.subagent_default_backend.as_deref(), Some("opencode"));
         apply_subagent_setting(&mut s, "default-backend opencode-acp").unwrap();
         assert_eq!(s.subagent_default_backend.as_deref(), Some("opencode"));
+        apply_subagent_setting(&mut s, "default-backend auto").unwrap();
+        assert_eq!(s.subagent_default_backend.as_deref(), Some("auto"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save_settings_to(&path, &s).unwrap();
+        let reloaded = load_settings_from(&path);
+        assert_eq!(reloaded.subagent_default_backend.as_deref(), Some("auto"));
         apply_subagent_setting(&mut s, "default-backend default").unwrap();
         assert_eq!(s.subagent_default_backend, None);
     }
@@ -1468,6 +1558,31 @@ mod tests {
         assert!(!s.native_compact);
         assert!(apply_compact_setting(&mut s, "native").is_err());
         assert!(apply_compact_setting(&mut s, "native maybe").is_err());
+    }
+
+    #[test]
+    fn compact_stale_ttl_default_roundtrip_and_backward_compat() {
+        let mut s = HarnessSettings::default();
+        assert_eq!(s.compact_stale_ttl_secs(), 172_800);
+
+        for (arg, stored, effective) in [
+            ("stale-ttl 0", Some(0), 0),
+            ("stale-ttl 86400", Some(86_400), 86_400),
+            ("stale-ttl default", None, 172_800),
+        ] {
+            apply_compact_setting(&mut s, arg).unwrap();
+            let json = serde_json::to_string(&s).unwrap();
+            let loaded: HarnessSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.compact_stale_ttl_secs, stored, "{arg}");
+            assert_eq!(loaded.compact_stale_ttl_secs(), effective, "{arg}");
+        }
+        assert!(apply_compact_setting(&mut s, "stale-ttl").is_err());
+        assert!(apply_compact_setting(&mut s, "stale-ttl -1").is_err());
+        assert!(apply_compact_setting(&mut s, "stale-ttl soon").is_err());
+
+        let legacy: HarnessSettings =
+            serde_json::from_str(r#"{"compact_model": "haiku"}"#).unwrap();
+        assert_eq!(legacy.compact_stale_ttl_secs, None);
     }
 
     #[test]

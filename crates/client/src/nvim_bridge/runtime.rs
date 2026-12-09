@@ -313,6 +313,8 @@ impl BridgeArgs {
                 resume_session: None,
                 persist_history: !self.no_history,
                 allowed_tools: Some(allowed_tools),
+                account: None,
+                role_fallback: None,
             };
             Some(SessionSpec {
                 config,

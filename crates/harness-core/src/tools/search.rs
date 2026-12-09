@@ -317,6 +317,10 @@ fn collect_files(
             continue;
         }
         let path = entry.path();
+        // Never collect or descend into the account store (symlinks are skipped above).
+        if crate::paths::is_account_path(&path) {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let rel_for_ignore = path
             .strip_prefix(guard.root())

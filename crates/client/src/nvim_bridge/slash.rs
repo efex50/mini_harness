@@ -344,7 +344,7 @@ impl UiActor {
             Ok("settings reset to defaults".to_string())
         } else {
             Err(anyhow::anyhow!(
-                "Usage: /settings [show | rtk on|off | thoughts on|off | compact native on|off | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role ... | subagent ... | replay ... | reset]"
+                "Usage: /settings [show | rtk on|off | thoughts on|off | compact native on|off | compact stale-ttl <secs|default> | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role ... | subagent ... | replay ... | reset]"
             ))
         };
 

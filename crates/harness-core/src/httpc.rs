@@ -193,7 +193,8 @@ fn dechunk(mut raw: &[u8], max_bytes: usize) -> anyhow::Result<Vec<u8>> {
             .windows(2)
             .position(|w| w == b"\r\n")
             .context("truncated chunked body")?;
-        let size_line = std::str::from_utf8(&raw[..eol]).map_err(|_| anyhow::anyhow!("invalid chunk size"))?;
+        let size_line =
+            std::str::from_utf8(&raw[..eol]).map_err(|_| anyhow::anyhow!("invalid chunk size"))?;
         let size_str = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_str, 16)
             .map_err(|_| anyhow::anyhow!("invalid chunk size"))?;
@@ -275,7 +276,12 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn validate_request(url: &Url, method: &str, headers: &[(String, String)]) -> anyhow::Result<()> {
-    if url.host.is_empty() || url.host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if url.host.is_empty()
+        || url
+            .host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
         bail!("invalid HTTP host");
     }
     let label = endpoint_label(url);
@@ -288,7 +294,10 @@ fn validate_request(url: &Url, method: &str, headers: &[(String, String)]) -> an
     if url.target.is_empty()
         || !url.target.starts_with('/')
         || url.target.contains(['\r', '\n', '\0', ' '])
-        || url.target.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url
+            .target
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
         bail!("invalid HTTP request target for {label}");
     }
@@ -314,7 +323,15 @@ pub async fn request(
     headers: &[(String, String)],
     body: &[u8],
 ) -> anyhow::Result<Response> {
-    request_with_options(url, addrs, method, headers, body, &HttpClientOptions::default()).await
+    request_with_options(
+        url,
+        addrs,
+        method,
+        headers,
+        body,
+        &HttpClientOptions::default(),
+    )
+    .await
 }
 
 /// Sends one request with custom timeout and response size cap.
@@ -484,7 +501,10 @@ mod tests {
             DEFAULT_MAX_RESPONSE_BYTES,
         )
         .unwrap();
-        assert_eq!((r2.status, r2.body.as_slice()), (200, b"hello world".as_slice()));
+        assert_eq!(
+            (r2.status, r2.body.as_slice()),
+            (200, b"hello world".as_slice())
+        );
 
         // Truncated chunked body fails.
         assert!(
@@ -538,7 +558,13 @@ mod tests {
             msg.contains(&format!("http://127.0.0.1:{}", closed_addr.port())),
             "expected endpoint label in error: {msg}"
         );
-        for leaked in [token, "SECRET_TOKEN", "QUERY_SECRET", hdr_secret, body_secret] {
+        for leaked in [
+            token,
+            "SECRET_TOKEN",
+            "QUERY_SECRET",
+            hdr_secret,
+            body_secret,
+        ] {
             assert!(!msg.contains(leaked), "leaked `{leaked}` in error: {msg}");
         }
 
@@ -707,8 +733,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let addrs = [addr];
 
-        let serve_once = |acc: tokio_rustls::TlsAcceptor,
-                          resp_bytes: &'static [u8]| {
+        let serve_once = |acc: tokio_rustls::TlsAcceptor, resp_bytes: &'static [u8]| {
             let listener_ref = &listener;
             async move {
                 let (tcp, _) = listener_ref.accept().await.unwrap();

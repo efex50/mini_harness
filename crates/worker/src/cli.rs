@@ -147,6 +147,10 @@ pub struct WorkerArgs {
     #[arg(long = "reactivate", default_value_t = false)]
     pub reactivate: bool,
 
+    /// Pair this worker with the server via a one-time device code (requires TLS; no secret in CLI)
+    #[arg(long = "pair", default_value_t = false)]
+    pub pair: bool,
+
     /// Enable TLS for server connection
     #[arg(long, env = "MINI_HARNESS_TLS", default_value_t = false)]
     pub tls: bool,
@@ -238,6 +242,10 @@ pub struct WorkerArgs {
 
     #[arg(long = "approval-timeout-secs", default_value_t = 120)]
     pub approval_timeout_secs: u64,
+
+    /// Resumed sessions idle longer than this start fresh from a checkpoint (0 disables).
+    #[arg(long = "resume-stale-ttl-secs", default_value_t = 172_800)]
+    pub resume_stale_ttl_secs: u64,
 
     #[arg(long = "no-history", default_value_t = false)]
     pub no_history: bool,
@@ -475,6 +483,22 @@ impl WorkerArgs {
             };
             if opts.is_enabled() { Some(opts) } else { None }
         };
+        if self.pair {
+            if tls.as_ref().is_none_or(|t| !t.is_enabled()) {
+                anyhow::bail!(
+                    "--pair requires TLS (--tls or --tls-ca <cert.pem>); pairing over plaintext is refused"
+                );
+            }
+            if self.token.is_some()
+                || self.activation_token.is_some()
+                || self.activation_token_file.is_some()
+                || self.rotate_key
+            {
+                anyhow::bail!(
+                    "--pair cannot be combined with --token, --activation-token, or --rotate-key"
+                );
+            }
+        }
         let allow_tools = match self.allow_tools {
             Some(raw) if raw.trim().is_empty() => Some(Vec::new()),
             Some(raw) => Some(
@@ -523,6 +547,7 @@ impl WorkerArgs {
             worker_name: self.name,
             rotate_key: self.rotate_key,
             reactivate: self.reactivate,
+            pair: self.pair,
             tls,
             id: self.id.unwrap_or_else(default_worker_id),
             tags: self.tag,
@@ -538,6 +563,7 @@ impl WorkerArgs {
             max_inflight: self.max_inflight,
             max_task_secs: self.max_task_secs,
             approval_timeout_secs: self.approval_timeout_secs,
+            resume_stale_ttl_secs: self.resume_stale_ttl_secs,
             persist_history: !self.no_history,
             allow_remote_control: self.allow_remote_control,
             allow_remote_shell: self.allow_remote_shell,
@@ -622,5 +648,44 @@ mod tests {
         let bad =
             TestCli::try_parse_from(["worker", "127.0.0.1", "--allow-tools", "bogus"]).unwrap();
         assert!(bad.args.into_config().is_err());
+    }
+
+    #[test]
+    fn pair_requires_tls_and_rejects_conflicting_flags() {
+        // Without --tls / --tls-ca -> fail
+        let no_tls = TestCli::try_parse_from(["worker", "127.0.0.1", "--pair"]).unwrap();
+        let err = no_tls.args.into_config().unwrap_err();
+        assert!(err.to_string().contains("--pair requires TLS"), "{err:#}");
+
+        // Conflicting credential flags -> fail
+        for extra in [
+            vec!["--token", "secret"],
+            vec!["--activation-token", "mht_123"],
+            vec!["--activation-token-file", "/tmp/tok"],
+            vec!["--rotate-key"],
+        ] {
+            let mut argv = vec!["worker", "127.0.0.1", "--pair", "--tls"];
+            argv.extend(extra);
+            let cli = TestCli::try_parse_from(argv).unwrap();
+            let err = cli.args.into_config().unwrap_err();
+            assert!(
+                err.to_string().contains("--pair cannot be combined"),
+                "{err:#}"
+            );
+        }
+
+        // --pair --tls -> succeeds and sets cfg.pair == true
+        let ok = TestCli::try_parse_from(["worker", "127.0.0.1", "--pair", "--tls"]).unwrap();
+        let cfg = ok.args.into_config().unwrap();
+        assert!(cfg.pair);
+        assert!(cfg.tls.as_ref().is_some_and(|t| t.is_enabled()));
+
+        // --pair --tls-ca -> also enables TLS and succeeds
+        let ok_ca =
+            TestCli::try_parse_from(["worker", "127.0.0.1", "--pair", "--tls-ca", "/tmp/ca.pem"])
+                .unwrap();
+        let cfg_ca = ok_ca.args.into_config().unwrap();
+        assert!(cfg_ca.pair);
+        assert!(cfg_ca.tls.as_ref().is_some_and(|t| t.is_enabled()));
     }
 }

@@ -10,6 +10,7 @@ fn test_worker_config(cwd: PathBuf, permission: PermissionMode) -> WorkerConfig 
         worker_name: None,
         rotate_key: false,
         reactivate: false,
+        pair: false,
         tls: None,
         id: "test-worker".to_string(),
         tags: vec![],
@@ -28,6 +29,7 @@ fn test_worker_config(cwd: PathBuf, permission: PermissionMode) -> WorkerConfig 
         max_inflight: 4,
         max_task_secs: 60,
         approval_timeout_secs: crate::fleet::proto::APPROVAL_DEFAULT_TIMEOUT_SECS,
+        resume_stale_ttl_secs: 172_800,
         persist_history: false,
         allow_remote_control: false,
         allow_remote_shell: false,
@@ -2738,4 +2740,114 @@ async fn default_worker_rejects_fleet_tool_call() {
     assert_eq!(denied["isError"], true);
     assert_eq!(denied["output"], "tool 'fleet' is disabled on this worker");
     task.abort();
+}
+
+#[cfg(feature = "acp")]
+const RESUME_TEST_NOW: u64 = 1_000_000;
+#[cfg(feature = "acp")]
+const RESUME_TEST_TTL: u64 = 172_800;
+
+#[cfg(feature = "acp")]
+fn resume_turn(ts_secs: u64, chars: usize) -> HistoryEntry {
+    HistoryEntry::Turn {
+        role: "user".to_string(),
+        text: "x".repeat(chars),
+        model: None,
+        ts_secs,
+    }
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn plan_resume_stale_session_starts_fresh_with_checkpoint() {
+    let entries = vec![resume_turn(RESUME_TEST_NOW - 200_000, 10)];
+    for backend in [BackendPreset::Claude, BackendPreset::Agy] {
+        let action = plan_resume(backend, &entries, None, RESUME_TEST_NOW, RESUME_TEST_TTL);
+        assert!(matches!(
+            action,
+            ResumeAction::FreshWithCheckpoint {
+                reason: "stale",
+                ..
+            }
+        ));
+    }
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn plan_resume_oversized_by_entries_compacts_claude_backends() {
+    let entries: Vec<HistoryEntry> = (0..=RESUME_COMPACT_MAX_ENTRIES)
+        .map(|_| resume_turn(RESUME_TEST_NOW - 10, 1))
+        .collect();
+    for backend in [BackendPreset::Claude, BackendPreset::ClaudeAdapter] {
+        let action = plan_resume(backend, &entries, None, RESUME_TEST_NOW, RESUME_TEST_TTL);
+        assert_eq!(action, ResumeAction::ResumeAndCompact);
+    }
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn plan_resume_oversized_by_chars_starts_fresh_for_agy() {
+    let entries = vec![resume_turn(
+        RESUME_TEST_NOW - 10,
+        RESUME_COMPACT_MAX_CHARS + 1,
+    )];
+    let action = plan_resume(
+        BackendPreset::Agy,
+        &entries,
+        None,
+        RESUME_TEST_NOW,
+        RESUME_TEST_TTL,
+    );
+    assert!(matches!(
+        action,
+        ResumeAction::FreshWithCheckpoint {
+            reason: "oversized",
+            ..
+        }
+    ));
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn plan_resume_oversized_by_entries_starts_fresh_for_agy() {
+    let entries: Vec<HistoryEntry> = (0..=RESUME_COMPACT_MAX_ENTRIES)
+        .map(|_| resume_turn(RESUME_TEST_NOW - 10, 1))
+        .collect();
+    let action = plan_resume(
+        BackendPreset::Agy,
+        &entries,
+        None,
+        RESUME_TEST_NOW,
+        RESUME_TEST_TTL,
+    );
+    assert!(matches!(
+        action,
+        ResumeAction::FreshWithCheckpoint {
+            reason: "oversized",
+            ..
+        }
+    ));
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn plan_resume_fresh_small_session_resumes() {
+    let entries = vec![resume_turn(RESUME_TEST_NOW - 10, 20)];
+    let action = plan_resume(
+        BackendPreset::Agy,
+        &entries,
+        None,
+        RESUME_TEST_NOW,
+        RESUME_TEST_TTL,
+    );
+    assert_eq!(action, ResumeAction::Resume);
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn plan_resume_zero_ttl_disables_stale_check() {
+    let entries = vec![resume_turn(RESUME_TEST_NOW - 200_000, 20)];
+    let action = plan_resume(BackendPreset::Agy, &entries, None, RESUME_TEST_NOW, 0);
+    assert_eq!(action, ResumeAction::Resume);
 }

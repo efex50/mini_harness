@@ -29,7 +29,8 @@ use crate::fleet::health::{self, WorkerHealth};
 use crate::fleet::hints::with_hint;
 use crate::fleet::identity::{
     WORKER_CREDENTIAL_VERSION, WorkerCredentialFile, default_worker_identity_path,
-    generate_ed25519_keypair, load_credential_file, save_credential_file, sign_auth_challenge,
+    generate_ed25519_keypair, load_credential_file, pubkey_fingerprint_from_b64,
+    save_credential_file, sign_auth_challenge,
 };
 use crate::fleet::proto::PortAllowlist;
 use crate::fleet::proto::{
@@ -40,12 +41,13 @@ use crate::fleet::proto::{
     ExecCancelParams, ExecStreamParams, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES,
     FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS, FILE_UPLOAD_MAX_BYTES,
     FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams, FileReadParams,
-    FileStatParams, FileWriteParams, FirstLine, LogLine, PermissionRequestParams, ShellCloseParams,
-    ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_ROTATE,
-    WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerConfigureParams, WorkerConfigureResult,
-    WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_decode, b64_encode,
-    backoff_delay, digest_hex, random_hex, read_line_capped, validate_upload_id,
-    validate_worker_id,
+    FileStatParams, FileWriteParams, FirstLine, LogLine, PAIR_AUTH_TRANSCRIPT_ID,
+    PAIR_CODE_TTL_SECS, PAIR_READ_TIMEOUT_SECS, PairPending, PermissionRequestParams,
+    ShellCloseParams, ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_PAIR,
+    WORKER_AUTH_ROTATE, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerConfigureParams,
+    WorkerConfigureResult, WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess,
+    b64_decode, b64_encode, backoff_delay, constant_time_eq, digest_hex, random_hex,
+    read_line_capped, validate_upload_id, validate_worker_id,
 };
 #[cfg(feature = "acp")]
 use crate::fleet::proto::{
@@ -91,6 +93,7 @@ pub struct WorkerConfig {
     pub worker_name: Option<String>,
     pub rotate_key: bool,
     pub reactivate: bool,
+    pub pair: bool,
     pub tls: Option<crate::tls::TlsClientOptions>,
     pub id: String,
     pub tags: Vec<String>,
@@ -109,6 +112,8 @@ pub struct WorkerConfig {
     pub max_inflight: usize,
     pub max_task_secs: u64,
     pub approval_timeout_secs: u64,
+    /// Idle TTL after which a resumed session is replaced by a checkpoint (0 disables).
+    pub resume_stale_ttl_secs: u64,
     pub persist_history: bool,
     /// Accept `worker/control` (drain/undrain/shutdown/restart) from the fleet server.
     pub allow_remote_control: bool,
