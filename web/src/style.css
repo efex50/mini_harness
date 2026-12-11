@@ -4679,6 +4679,30 @@ pre,
   font-size: 0.84rem;
 }
 
+.skill-modal {
+  width: min(760px, 100%);
+}
+
+.skill-modal-subtitle {
+  margin: 2px 0 0;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.skill-content-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.skill-content-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 /* Server settings view */
 .settings-form {
   display: flex;

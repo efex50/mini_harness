@@ -1,3 +1,5 @@
+pub mod browser;
+pub mod container;
 pub mod design;
 pub mod fleet;
 pub mod role_catalog;
@@ -6,8 +8,12 @@ pub mod scope;
 pub mod subagent;
 pub mod subagent_broker;
 pub mod subagent_pool;
+pub mod tg_reply;
+pub mod web;
 
+// The local `browser` and `web` modules deliberately shadow the core ones they wrap.
 pub use harness_core::tools::*;
+pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink};
 
 /// Env var on an MCP server entry naming the opt-in tools of that session. The `--tools` flag
 /// cannot carry them: it only accepts [`HARNESS_TOOL_NAMES`].
@@ -19,6 +25,11 @@ pub const EXTRA_TOOL_NAMES: &[&str] = &[
     DESIGN_REVIEW_TOOL,
     DESIGN_EDIT_TOOL,
     SKILL_READ_TOOL,
+    container::CONTAINER_RUN_TOOL,
+    web::WEB_SEARCH_TOOL,
+    web::WEB_FETCH_TOOL,
+    browser::BROWSER_TOOL,
+    tg_reply::TELEGRAM_REPLY_TOOL,
 ];
 
 /// Known names of a comma-separated [`MCP_EXTRA_TOOLS_ENV`] value, in [`EXTRA_TOOL_NAMES`] order.
@@ -36,6 +47,11 @@ pub fn extra_tool_schema(name: &str) -> Option<serde_json::Value> {
         DESIGN_REVIEW_TOOL => Some(design::review_schema()),
         DESIGN_EDIT_TOOL => Some(design::edit_schema()),
         SKILL_READ_TOOL => Some(crate::skills::schema()),
+        container::CONTAINER_RUN_TOOL => Some(container::container_run_tool_schema()),
+        web::WEB_SEARCH_TOOL => Some(web::web_search_schema()),
+        web::WEB_FETCH_TOOL => Some(web::web_fetch_schema()),
+        browser::BROWSER_TOOL => Some(browser::schema()),
+        tg_reply::TELEGRAM_REPLY_TOOL => Some(tg_reply::schema()),
         _ => None,
     }
 }
@@ -47,7 +63,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
     schemas.extend(vec![
         serde_json::json!({
             "name": "subagent",
-            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session. Reuse a worker with resume_session for sequential tasks; spawn new workers only for parallel work.",
+            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, research, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session. Reuse a worker with resume_session for sequential tasks; spawn new workers only for parallel work.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -79,7 +95,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     },
                     "role": {
                         "type": "string",
-                        "description": "Subagent role, resolved to a backend-specific model and reasoning level from settings. 'coder': write or fix code. 'designer': architecture, UI/UX and design decisions. 'fast': quick searches, summaries, mechanical edits. 'custom' (default when role is omitted): special needs, you choose backend/model/reasoning freely. Short form 'role/backend' (e.g. 'coder/claude', 'fast/agy') is accepted. With a role, 'backend' is optional (settings default, falls back to the other backend if not installed; the result states the role, backend, model and reasoning actually used), and an explicit 'model' or 'reasoning' overrides that role's default. Unknown roles fail with an error."
+                        "description": "Subagent role, resolved to a backend-specific model and reasoning level from settings. 'coder': write or fix code. 'designer': architecture, UI/UX and design decisions. 'fast': quick searches, summaries, mechanical edits. 'research': read-only web research (web_search, web_fetch, grant-gated browser). 'custom' (default when role is omitted): special needs, you choose backend/model/reasoning freely. Short form 'role/backend' (e.g. 'coder/claude', 'fast/agy') is accepted. With a role, 'backend' is optional (settings default, falls back to the other backend if not installed; the result states the role, backend, model and reasoning actually used), and an explicit 'model' or 'reasoning' overrides that role's default. Unknown roles fail with an error."
                     },
                     "backend": {
                         "type": "string",
@@ -107,8 +123,8 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "minimum": 1000,
-                        "description": "Timeout in milliseconds (minimum 1000). Default 120000 for foreground runs; background runs have no timeout unless this is set. The upper bound is configurable (settings subagent_max_timeout_ms, default 3600000)."
+                        "minimum": 0,
+                        "description": "Timeout in milliseconds (0 = unlimited / no timeout; positive values minimum 1000). Default 120000 for foreground runs; background runs have no timeout unless this is set. The upper bound is configurable (settings subagent_max_timeout_ms, default 3600000; 0 disables upper bound)."
                     },
                     "allow_agent_tools": {
                         "type": "boolean",
@@ -208,8 +224,8 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "minimum": 100,
-                        "description": "Timeout in milliseconds (default 30000 for 'exec'/'tool', or converted to seconds with 1800s default for 'prompt')."
+                        "minimum": 0,
+                        "description": "Timeout in milliseconds (default 30000 for 'exec'/'tool'; for 'prompt', converted to seconds with 1800s default, or 0 for unlimited / no timeout)."
                     },
                     "parallel": {
                         "type": "integer",
@@ -426,11 +442,13 @@ mod tests {
             );
         }
         assert!(sub_props["timeout_ms"].get("maximum").is_none());
+        assert_eq!(sub_props["timeout_ms"]["minimum"], 0);
 
         let fleet_props =
             schemas.iter().find(|s| s["name"] == "fleet").unwrap()["inputSchema"]["properties"]
                 .as_object()
                 .unwrap();
+        assert_eq!(fleet_props["timeout_ms"]["minimum"], 0);
         for key in [
             "action",
             "selector",

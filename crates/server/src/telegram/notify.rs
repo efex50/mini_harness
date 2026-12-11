@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use harness_core::tools::ScopeAccess;
+
 use crate::fleet::events::FleetEvent;
+use crate::fleet::server::ScopeApproval;
 use crate::telegram::config::{ChatRole, TelegramChatRule, TelegramConfig};
 use crate::telegram::render::{escape_html, safe_html};
 
@@ -159,6 +162,236 @@ pub fn coalesce_key_for(ev: &FleetEvent) -> Option<CoalesceKey> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WorkerApprovalCardContext {
+    pub project_id: Option<String>,
+    pub kind: Option<String>,
+    pub summary: Option<String>,
+    pub scope: Option<ScopeApproval>,
+    pub recommendation: Option<String>,
+}
+
+fn truncate_card_text(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn infer_approval_reason(
+    kind: Option<&str>,
+    title: &str,
+    scope: Option<&ScopeApproval>,
+) -> &'static str {
+    if let Some(s) = scope {
+        return match s.level {
+            "L2" => "Requested path is outside the project workspace (L2: inside worker root)",
+            "L3" => "Requested path is outside the worker root (L3: host escape)",
+            _ => "Requested path requires a scope escape grant",
+        };
+    }
+
+    let raw = kind
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| title.split([':', ' ', '(']).next().unwrap_or("").trim());
+    let norm = raw.to_ascii_lowercase();
+
+    match norm.as_str() {
+        "shell" | "exec" | "execute" | "bash" => {
+            "Shell command requires operator approval under current permission policy"
+        }
+        "edit" | "write" | "file_write" | "delete" => {
+            "File modification requires approval under current permission policy"
+        }
+        "browser" | "web" => {
+            "Browser/network action requires approval under project network policy"
+        }
+        "container" | "podman" => "Container action requires approval under project Podman policy",
+        "git" => "Host git action requires approval under project git policy",
+        s if s.starts_with("mcp") || s.starts_with("tool") => {
+            "Tool/MCP call requires approval under current permission policy"
+        }
+        _ => "Action requires approval under active permission policy",
+    }
+}
+
+/// Formats a worker approval card with optional enriched context (project, scope, summary, advisory).
+pub fn format_worker_approval_card_html(
+    approval_id: &str,
+    worker_id: &str,
+    task_id: Option<&str>,
+    owner: &str,
+    title: &str,
+    ctx: Option<&WorkerApprovalCardContext>,
+    bot_token: Option<&str>,
+) -> String {
+    let task_part = task_id
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| format!(" · Task: <code>{}</code>", safe_html(t, bot_token)))
+        .unwrap_or_default();
+
+    let mut lines = Vec::new();
+    if let Some(scope) = ctx.and_then(|c| c.scope.as_ref()) {
+        lines.push(format!(
+            "🛡️ <b>Approval Required — Scope Escape ({})</b>",
+            safe_html(scope.level, bot_token)
+        ));
+        let project = ctx
+            .and_then(|c| c.project_id.as_deref())
+            .or(scope.project_id.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        if let Some(project) = project {
+            lines.push(format!(
+                "<b>Project:</b> <code>{}</code> · <b>Worker:</b> <code>{}</code>",
+                safe_html(project, bot_token),
+                safe_html(worker_id, bot_token),
+            ));
+        } else {
+            lines.push(format!(
+                "<b>Worker:</b> <code>{}</code>",
+                safe_html(worker_id, bot_token)
+            ));
+        }
+        let access = match scope.access {
+            ScopeAccess::Read => "read",
+            ScopeAccess::Write => "write",
+        };
+        lines.push(format!(
+            "<b>Access:</b> <code>{access}</code> on <code>{}</code> (TTL {}s)",
+            safe_html(&scope.path_canon, bot_token),
+            scope.ttl_secs,
+        ));
+        let why = infer_approval_reason(ctx.and_then(|c| c.kind.as_deref()), title, Some(scope));
+        lines.push(format!("<b>Why:</b> {}", safe_html(why, bot_token)));
+        if !scope.reason.trim().is_empty() {
+            lines.push(format!(
+                "<b>Reason (untrusted):</b> <i>{}</i>",
+                safe_html(&truncate_card_text(scope.reason.trim(), 300), bot_token),
+            ));
+        }
+        if let Some(rec) = ctx
+            .and_then(|c| c.recommendation.as_deref())
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            lines.push(format!(
+                "<b>Advisory (untrusted):</b> <i>{}</i>",
+                safe_html(&truncate_card_text(rec, 300), bot_token),
+            ));
+        }
+        let short_binding: String = scope.binding_hash.chars().take(12).collect();
+        lines.push(format!(
+            "<i>ID: <code>{}</code>{task_part} · Binding: <code>{}</code></i>",
+            safe_html(approval_id, bot_token),
+            safe_html(&short_binding, bot_token),
+        ));
+    } else {
+        lines.push("🛡️ <b>Approval Required</b>".to_string());
+        if let Some(project) = ctx
+            .and_then(|c| c.project_id.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            lines.push(format!(
+                "<b>Project:</b> <code>{}</code> · <b>Worker:</b> <code>{}</code>",
+                safe_html(project, bot_token),
+                safe_html(worker_id, bot_token),
+            ));
+        } else {
+            lines.push(format!(
+                "<b>Worker:</b> <code>{}</code>",
+                safe_html(worker_id, bot_token)
+            ));
+        }
+        let kind_opt = ctx
+            .and_then(|c| c.kind.as_deref())
+            .map(str::trim)
+            .filter(|k| !k.is_empty());
+        if let Some(kind) = kind_opt {
+            lines.push(format!(
+                "<b>Tool:</b> <code>{}</code> — <code>{}</code>",
+                safe_html(kind, bot_token),
+                safe_html(title, bot_token),
+            ));
+        } else {
+            lines.push(format!(
+                "<b>Action:</b> <code>{}</code>",
+                safe_html(title, bot_token)
+            ));
+        }
+        let why = infer_approval_reason(kind_opt, title, None);
+        lines.push(format!("<b>Why:</b> {}", safe_html(why, bot_token)));
+        if let Some(summary) = ctx
+            .and_then(|c| c.summary.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != title.trim())
+        {
+            lines.push(format!(
+                "<b>Details:</b>\n<pre>{}</pre>",
+                safe_html(&truncate_card_text(summary, 800), bot_token),
+            ));
+        }
+        if let Some(rec) = ctx
+            .and_then(|c| c.recommendation.as_deref())
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            lines.push(format!(
+                "<b>Advisory (untrusted):</b> <i>{}</i>",
+                safe_html(&truncate_card_text(rec, 300), bot_token),
+            ));
+        }
+        lines.push(format!(
+            "<i>ID: <code>{}</code>{task_part} · Owner: {}</i>",
+            safe_html(approval_id, bot_token),
+            safe_html(owner, bot_token),
+        ));
+    }
+
+    lines.join("\n")
+}
+
+/// Formats an agent-initiated approval request card for Telegram.
+pub fn format_agent_approval_card_html(
+    req_id: &str,
+    agent_label: &str,
+    tool: &str,
+    summary: &str,
+    reason: Option<&str>,
+    bot_token: Option<&str>,
+) -> String {
+    let mut lines = vec![
+        "🤖 <b>Approval Required — Agent</b>".to_string(),
+        format!(
+            "<b>Agent:</b> <code>{}</code>",
+            safe_html(agent_label, bot_token)
+        ),
+        format!("<b>Tool:</b> <code>{}</code>", safe_html(tool, bot_token)),
+    ];
+    let why = reason
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| infer_approval_reason(Some(tool), tool, None));
+    lines.push(format!("<b>Why:</b> {}", safe_html(why, bot_token)));
+    if !summary.trim().is_empty() {
+        lines.push(format!(
+            "<b>Details:</b>\n<pre>{}</pre>",
+            safe_html(&truncate_card_text(summary.trim(), 800), bot_token),
+        ));
+    }
+    lines.push(format!(
+        "<i>ID: <code>{}</code></i>",
+        safe_html(req_id, bot_token)
+    ));
+    lines.join("\n")
+}
+
 /// Formats a [`FleetEvent`] into a redacted, HTML-escaped Telegram message.
 pub fn format_fleet_event_html(
     ev: &FleetEvent,
@@ -194,20 +427,15 @@ pub fn format_fleet_event_html(
             owner,
             title,
             ..
-        } => {
-            let task_line = task_id
-                .as_deref()
-                .map(|t| format!("\n<b>Task:</b> <code>{}</code>", safe_html(t, bot_token)))
-                .unwrap_or_default();
-            format!(
-                "🛡️ <b>Worker Approval Needed</b>\n<b>ID:</b> <code>{}</code>\n<b>Worker:</b> <code>{}</code>{}\n<b>Owner:</b> {}\n<b>Action:</b> {}",
-                safe_html(approval_id, bot_token),
-                safe_html(worker_id, bot_token),
-                task_line,
-                safe_html(owner, bot_token),
-                safe_html(title, bot_token),
-            )
-        }
+        } => format_worker_approval_card_html(
+            approval_id,
+            worker_id,
+            task_id.as_deref(),
+            owner,
+            title,
+            None,
+            bot_token,
+        ),
         FleetEvent::WorkerApprovalResolved {
             approval_id,
             worker_id,
@@ -243,7 +471,7 @@ pub fn format_fleet_event_html(
                 tags.join(", ")
             };
             format!(
-                "🆕 <b>Worker Enrollment Pending</b>\n<b>Worker:</b> <code>{}</code>\n<b>Host:</b> <code>{}</code> ({}/{})\n<b>Peer:</b> <code>{}</code>\n<b>Tags:</b> {}{suffix}",
+                "🆕 <b>Approval Required — Worker Enrollment</b>\n<b>Worker:</b> <code>{}</code>\n<b>Host:</b> <code>{}</code> ({}/{})\n<b>Peer:</b> <code>{}</code>\n<b>Tags:</b> {}\n<b>Why:</b> New worker requires admin enrollment approval{suffix}",
                 safe_html(worker_id, bot_token),
                 safe_html(hostname, bot_token),
                 safe_html(os, bot_token),
@@ -290,16 +518,16 @@ pub fn format_fleet_event_html(
                 tags.join(", ")
             };
             format!(
-                "🔗 <b>Worker Pairing Request</b>\n<b>Code:</b> <code>{}</code>\n<b>Fingerprint:</b> <code>{}</code>\n<b>ID:</b> <code>{}</code>{}\n<b>Host:</b> <code>{}</code> ({}/{})\n<b>Peer:</b> <code>{}</code>\n<b>Tags:</b> {}{suffix}",
+                "🔗 <b>Approval Required — Worker Pairing</b>\n<b>Code:</b> <code>{}</code>\n<b>Fingerprint:</b> <code>{}</code>{}\n<b>Host:</b> <code>{}</code> ({}/{})\n<b>Peer:</b> <code>{}</code>\n<b>Tags:</b> {}\n<b>Why:</b> Verify code and fingerprint before approving device pairing\n<i>ID: <code>{}</code></i>{suffix}",
                 safe_html(pair_code, bot_token),
                 safe_html(fingerprint, bot_token),
-                safe_html(pair_id, bot_token),
                 name_line,
                 safe_html(hostname, bot_token),
                 safe_html(os, bot_token),
                 safe_html(arch, bot_token),
                 safe_html(peer, bot_token),
                 safe_html(&tags_str, bot_token),
+                safe_html(pair_id, bot_token),
             )
         }
         FleetEvent::PairingResolved {
@@ -336,14 +564,23 @@ pub fn format_fleet_event_html(
             ..
         } => {
             let params = serde_json::to_string(kind).unwrap_or_default();
+            let note_line = if note.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n<b>Note (untrusted):</b> <i>{}</i>",
+                    safe_html(&truncate_card_text(note.trim(), 300), bot_token)
+                )
+            };
+            let short_hash: String = params_hash.chars().take(12).collect();
             format!(
-                "🧩 <b>Provision Request</b>\n<b>ID:</b> <code>{}</code>\n<b>Name:</b> <code>{}</code>\n<b>Params:</b> <code>{}</code>\n<b>From:</b> {}\n<b>Note (untrusted):</b> <i>{}</i>\n<b>Hash:</b> <code>{}</code>",
-                safe_html(id, bot_token),
+                "🧩 <b>Approval Required — Provision</b>\n<b>From:</b> {} · <b>Name:</b> <code>{}</code>\n<b>Params:</b> <code>{}</code>\n<b>Why:</b> Provisioning always requires explicit human approval{}\n<i>ID: <code>{}</code> · Hash: <code>{}</code></i>",
+                safe_html(origin, bot_token),
                 safe_html(name, bot_token),
                 safe_html(&params, bot_token),
-                safe_html(origin, bot_token),
-                safe_html(note, bot_token),
-                safe_html(params_hash.get(..12).unwrap_or(params_hash), bot_token),
+                note_line,
+                safe_html(id, bot_token),
+                safe_html(&short_hash, bot_token),
             )
         }
         FleetEvent::ProvisionResolved {

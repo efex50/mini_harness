@@ -8,6 +8,10 @@ local M = {}
 
 local current = nil
 
+local plugin_dir = vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p'))
+local safe = package.loaded['mh.safe'] or dofile(plugin_dir .. '/safe.lua')
+package.loaded['mh.safe'] = safe
+
 local BUILTIN_COMMANDS = {
   { name = '/help', aliases = {}, usage = '/help', help = 'Show help', busy = 'immediate', takes_arg = false },
   { name = '/backend', aliases = {}, usage = '/backend [name] [--model <id>]', help = 'Switch active backend', busy = 'reject', takes_arg = true },
@@ -19,6 +23,7 @@ local BUILTIN_COMMANDS = {
   { name = '/role', aliases = {}, usage = '/role <role> <backend> <model> [reasoning]', help = 'Set subagent role model', busy = 'immediate', takes_arg = true },
   { name = '/subagent', aliases = {}, usage = '/subagent <backend> [--model M] <task>', help = 'Run a one-shot subagent', busy = 'queue_until_idle', takes_arg = true },
   { name = '/primer', aliases = {}, usage = '/primer [status|show|refresh]', help = 'Project primer shared by subagents', busy = 'queue_until_idle', takes_arg = true },
+  { name = '/skills', aliases = {}, usage = '/skills [read <name>]', help = 'List loaded skills or read one', busy = 'immediate', takes_arg = true },
   { name = '/workers', aliases = {}, usage = '/workers [selector]', help = 'List connected fleet workers', busy = 'immediate', takes_arg = true },
   { name = '/fleet', aliases = {}, usage = '/fleet [selector]', help = 'List connected fleet workers (alias for /workers)', busy = 'immediate', takes_arg = true },
   { name = '/ls', aliases = {}, usage = '/ls [path]', help = 'List workspace files locally', busy = 'immediate', takes_arg = true },
@@ -52,6 +57,9 @@ local FIXED_ARGS = {
     { 'refresh', 'Regenerate the project primer' },
     { 'off', 'Disable the primer' },
     { 'on', 'Enable the primer' },
+  },
+  skills = {
+    { 'read', "Display a skill's SKILL.md body" },
   },
   debug = {
     { 'level', 'Set capture level: level <level> [target]' },
@@ -497,19 +505,17 @@ end
 
 local function scratch(modifiable)
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = 'nofile'
-  vim.bo[buf].bufhidden = 'wipe'
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].undolevels = -1
-  vim.bo[buf].modeline = false
-  vim.bo[buf].modifiable = modifiable == true
+  safe.set_bo(buf, 'buftype', 'nofile')
+  safe.set_bo(buf, 'bufhidden', 'wipe')
+  safe.set_bo(buf, 'swapfile', false)
+  safe.set_bo(buf, 'undolevels', -1)
+  safe.set_bo(buf, 'modeline', false)
+  safe.set_bo(buf, 'modifiable', modifiable == true)
   return buf
 end
 
 local function set_lines(buf, lines)
-  vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
+  safe.set_lines(buf, 0, -1, lines)
 end
 
 local function dimensions()
@@ -654,7 +660,7 @@ local function render_list(p)
       hl_group = 'MhPickerMatch',
     })
   end
-  pcall(vim.api.nvim_win_set_cursor, p.list_win, { p.index - p.offset, 0 })
+  safe.set_cursor(p.list_win, { p.index - p.offset, 0 })
 end
 
 local function render_preview(p)
@@ -729,7 +735,7 @@ local function render_preview(p)
       })
     end
   end
-  pcall(vim.api.nvim_win_set_cursor, p.preview_win, { 1, 0 })
+  safe.set_cursor(p.preview_win, { 1, 0 })
 end
 
 local function update_titles(p)
@@ -798,13 +804,11 @@ local function set_input(p, line)
   line = tostring(line or ''):gsub('[\r\n]', ' ')
   p.syncing = true
   p.line = line
-  pcall(vim.api.nvim_buf_set_lines, p.input_buf, 0, -1, false, { line })
+  safe.set_lines(p.input_buf, 0, -1, { line })
   p.syncing = false
   p.last_key = nil
   p.index = 1
-  if vim.api.nvim_win_is_valid(p.input_win) then
-    pcall(vim.api.nvim_win_set_cursor, p.input_win, { 1, #line })
-  end
+  safe.set_cursor(p.input_win, { 1, #line })
   refresh(p)
 end
 
@@ -881,7 +885,7 @@ function M.open(opts)
   local input_buf = scratch(true)
   local list_buf = scratch(false)
   local preview_buf = scratch(false)
-  vim.bo[input_buf].filetype = 'mh_palette'
+  safe.set_bo(input_buf, 'filetype', 'mh_palette')
 
   local p = {
     opts = opts,
@@ -947,17 +951,17 @@ function M.open(opts)
 
   for _, win in ipairs({ input_win, list_win, preview_win }) do
     vim.w[win].mh_palette = true
-    vim.wo[win].winhl = 'Normal:MhPickerNormal,FloatBorder:MhPickerBorder'
-    vim.wo[win].number = false
-    vim.wo[win].relativenumber = false
-    vim.wo[win].signcolumn = 'no'
-    vim.wo[win].foldcolumn = '0'
+    safe.set_wo(win, 'winhl', 'Normal:MhPickerNormal,FloatBorder:MhPickerBorder')
+    safe.set_wo(win, 'number', false)
+    safe.set_wo(win, 'relativenumber', false)
+    safe.set_wo(win, 'signcolumn', 'no')
+    safe.set_wo(win, 'foldcolumn', '0')
   end
-  vim.wo[list_win].cursorline = true
-  vim.wo[list_win].winhl = 'Normal:MhPickerNormal,FloatBorder:MhPickerBorder,CursorLine:MhPickerSelection'
-  vim.wo[list_win].wrap = false
-  vim.wo[preview_win].wrap = true
-  vim.wo[input_win].wrap = false
+  safe.set_wo(list_win, 'cursorline', true)
+  safe.set_wo(list_win, 'winhl', 'Normal:MhPickerNormal,FloatBorder:MhPickerBorder,CursorLine:MhPickerSelection')
+  safe.set_wo(list_win, 'wrap', false)
+  safe.set_wo(preview_win, 'wrap', true)
+  safe.set_wo(input_win, 'wrap', false)
 
   map_input(p, '<CR>', function()
     M.select(p)
@@ -1039,10 +1043,10 @@ function M.open(opts)
   end
   p.syncing = true
   p.line = line
-  vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { line })
+  safe.set_lines(input_buf, 0, -1, { line })
   p.syncing = false
   refresh(p)
-  pcall(vim.api.nvim_win_set_cursor, input_win, { 1, #line })
+  safe.set_cursor(input_win, { 1, #line })
   pcall(vim.cmd, 'startinsert')
   return p
 end
@@ -1064,14 +1068,10 @@ function M.close(p)
   end
   p.closed = true
   for _, win in ipairs({ p.input_win, p.list_win, p.preview_win }) do
-    if win and vim.api.nvim_win_is_valid(win) then
-      pcall(vim.api.nvim_win_close, win, true)
-    end
+    safe.close_win(win, true)
   end
   for _, buf in ipairs({ p.input_buf, p.list_buf, p.preview_buf }) do
-    if buf and vim.api.nvim_buf_is_valid(buf) then
-      pcall(vim.api.nvim_buf_delete, buf, { force = true })
-    end
+    safe.del_buf(buf)
   end
   if current == p then
     current = nil

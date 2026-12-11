@@ -133,6 +133,18 @@ fn permission_for(
             }
             (format!("Subagent permission: {}", clean(title, 80)), lines)
         }
+        EscalationKind::Browser {
+            ttl_secs,
+            max_actions,
+        } => (
+            format!("Browser access request ({ttl_secs}s, {max_actions} actions)"),
+            vec![
+                format!("from:    {}", requester(request)),
+                "access:  isolated web browser (container)".to_string(),
+                format!("ttl:     {ttl_secs}s"),
+                format!("actions: {max_actions}"),
+            ],
+        ),
     };
     if !request.reason.is_empty() {
         lines.push(format!(

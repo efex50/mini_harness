@@ -14,20 +14,30 @@ use crate::fleet::task_history::TaskQuery;
 use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent};
 use crate::projects::ProjectPermission;
+use crate::provision::Origin;
 use crate::telegram::TelegramHub;
 use crate::telegram::accounts;
+use crate::telegram::acl::CHANNEL_TOKEN_PREFIX;
+use crate::telegram::acl_cmd;
 use crate::telegram::auth::TgPrincipal;
+use crate::telegram::bugs_cmd::{self, BugsCmdOutcome, BugsCommand};
+use crate::telegram::commands::{self, CommandKind, CommandSpec, TelegramCommand};
 use crate::telegram::config::TelegramRoute;
 use crate::telegram::interact::{
     ExternalTarget, HumanAnswer, InteractionKind, InteractionStore, PendingAction,
-    PendingInteraction, STEP_UP_CONFIRM_TTL, TakeOutcome, now_ms,
+    PendingInteraction, STEP_UP_CONFIRM_TTL, TakeOutcome, format_resolved_card_html, now_ms,
 };
 use crate::telegram::media;
+use crate::telegram::project_cmd;
+use crate::telegram::project_route;
+use crate::telegram::projects_cmd;
 use crate::telegram::render::{
     RenderedOutput, escape_html, redact_for_telegram, render_progress_html, render_text, safe_html,
 };
-use crate::telegram::types::{CallbackQuery, InlineKeyboardMarkup, Message, Update};
+use crate::telegram::targets::ChatTarget;
+use crate::telegram::types::{BotCommand, CallbackQuery, InlineKeyboardMarkup, Message, Update};
 use crate::telegram::update_cmd;
+use crate::telegram::yolo_cmd;
 
 const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
@@ -52,10 +62,200 @@ pub enum ParsedCommand {
     Mode { args: String },
     Accounts { args: String },
     Update { args: String },
+    Bugs { args: String },
+    Project { args: String },
+    Projects { args: String },
+    Yolo { args: String },
+    ChannelToken { args: String },
+    Chats,
+    RevokeChat { args: String },
+    AllowUser { args: String },
+    RevokeUser { args: String },
+    Users,
     Run { worker_id: String, task: String },
     Exec { worker_id: String, command: String },
     Ask { prompt: String },
     Ignore,
+}
+
+impl TelegramCommand for ParsedCommand {
+    fn spec(&self) -> Option<&'static CommandSpec> {
+        let kind = match self {
+            ParsedCommand::Status => CommandKind::Status,
+            ParsedCommand::Workers { .. } => CommandKind::Workers,
+            ParsedCommand::Tasks => CommandKind::Tasks,
+            ParsedCommand::Task { .. } => CommandKind::Task,
+            ParsedCommand::Approvals => CommandKind::Approvals,
+            ParsedCommand::Token => CommandKind::Token,
+            ParsedCommand::Cancel => CommandKind::Cancel,
+            ParsedCommand::Mode { .. } => CommandKind::Mode,
+            ParsedCommand::Accounts { .. } => CommandKind::Accounts,
+            ParsedCommand::Update { .. } => CommandKind::Update,
+            ParsedCommand::Bugs { .. } => CommandKind::Bugs,
+            ParsedCommand::Project { .. } => CommandKind::Project,
+            ParsedCommand::Projects { .. } => CommandKind::Projects,
+            ParsedCommand::Yolo { .. } => CommandKind::Yolo,
+            ParsedCommand::ChannelToken { .. } => CommandKind::ChannelToken,
+            ParsedCommand::Chats => CommandKind::Chats,
+            ParsedCommand::RevokeChat { .. } => CommandKind::RevokeChat,
+            ParsedCommand::AllowUser { .. } => CommandKind::AllowUser,
+            ParsedCommand::RevokeUser { .. } => CommandKind::RevokeUser,
+            ParsedCommand::Users => CommandKind::Users,
+            ParsedCommand::Run { .. } => CommandKind::Run,
+            ParsedCommand::Exec { .. } => CommandKind::Exec,
+            ParsedCommand::Ask { .. } => CommandKind::Ask,
+            ParsedCommand::Ignore => return None,
+        };
+        Some(kind.spec())
+    }
+
+    fn menu_commands() -> Vec<BotCommand> {
+        commands::menu_commands()
+    }
+
+    fn all_specs() -> &'static [CommandSpec] {
+        commands::all_specs()
+    }
+}
+
+/// Byte ranges of `@<bot_username>` mentions (ASCII case-insensitive, whole word only).
+fn mention_ranges(text: &str, bot_username: &str) -> Vec<std::ops::Range<usize>> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    if bot_username.is_empty() {
+        return out;
+    }
+    for (start, _) in text.match_indices('@') {
+        let end = start + 1 + bot_username.len();
+        // `get` is `None` out of bounds or inside a multi-byte character.
+        if !text
+            .get(start + 1..end)
+            .is_some_and(|name| name.eq_ignore_ascii_case(bot_username))
+        {
+            continue;
+        }
+        let before = text[..start].chars().next_back();
+        if before.is_some_and(|c| is_word(c) || matches!(c, '@' | '.' | '-')) {
+            continue;
+        }
+        let mut after = text[end..].chars();
+        match after.next() {
+            Some(c) if is_word(c) || c == '@' => continue,
+            // `@bot.com` is a domain, `@bot.` ends a sentence.
+            Some('.') if after.next().is_some_and(is_word) => continue,
+            _ => {}
+        }
+        out.push(start..end);
+    }
+    out
+}
+
+/// `text` without mentions of this bot, trimmed.
+pub fn strip_bot_mention(text: &str, bot_username: Option<&str>) -> String {
+    let mut out = text.to_string();
+    if let Some(bn) = bot_username {
+        // Back to front so earlier ranges stay valid.
+        for range in mention_ranges(text, bn).into_iter().rev() {
+            let mut end = range.end;
+            // Do not leave a double space behind.
+            let space_before = out[..range.start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c == ' ');
+            if space_before && out[end..].starts_with(' ') {
+                end += 1;
+            }
+            out.replace_range(range.start..end, "");
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Whether a message is meant for the bot. Always true in private chats. In groups it takes a
+/// mention, a reply to one of the bot's messages or a command not aimed at another bot.
+/// This only ever filters: it grants nothing.
+pub fn is_addressed_to_bot(msg: &Message, bot_id: Option<i64>, bot_username: Option<&str>) -> bool {
+    if msg.chat.id > 0 {
+        return true;
+    }
+    let raw = msg
+        .text
+        .as_deref()
+        .or(msg.caption.as_deref())
+        .unwrap_or("")
+        .trim();
+    if let Some(after_slash) = raw.strip_prefix('/') {
+        let head = after_slash.split_whitespace().next().unwrap_or("");
+        return match head.split_once('@') {
+            Some((_, target)) => bot_username.is_some_and(|bn| bn.eq_ignore_ascii_case(target)),
+            None => !head.is_empty(),
+        };
+    }
+    let reply_to_bot = msg
+        .reply_to_message
+        .as_deref()
+        .and_then(|replied| replied.from.as_ref())
+        .is_some_and(|u| bot_id == Some(u.id));
+    reply_to_bot || bot_username.is_some_and(|bn| !mention_ranges(raw, bn).is_empty())
+}
+
+/// Lowest level that may run `cmd`; mirrors the Web API's role table.
+fn required_level(cmd: &ParsedCommand) -> AdminLevel {
+    match cmd {
+        ParsedCommand::Ignore
+        | ParsedCommand::Status
+        | ParsedCommand::Workers { .. }
+        | ParsedCommand::Tasks
+        | ParsedCommand::Task { .. }
+        | ParsedCommand::Token
+        | ParsedCommand::Projects { .. } => AdminLevel::Viewer,
+        ParsedCommand::Mode { args } if args.is_empty() => AdminLevel::Viewer,
+        ParsedCommand::Ask { .. }
+        | ParsedCommand::Run { .. }
+        | ParsedCommand::Exec { .. }
+        | ParsedCommand::Cancel => AdminLevel::Operator,
+        ParsedCommand::Bugs { args } => match bugs_cmd::parse_bugs_args(args) {
+            Ok(BugsCommand::Fix { .. } | BugsCommand::Close { .. } | BugsCommand::Auto { .. }) => {
+                AdminLevel::Admin
+            }
+            Ok(BugsCommand::List { .. } | BugsCommand::Show { .. }) => AdminLevel::Operator,
+            Err(_) => {
+                let head = args
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(head.as_str(), "fix" | "close" | "auto") {
+                    AdminLevel::Admin
+                } else {
+                    AdminLevel::Operator
+                }
+            }
+        },
+        _ => AdminLevel::Admin,
+    }
+}
+
+/// Checks whether `principal` may execute `cmd`, allowing `principal.static_admin` in
+/// authorized non-Notify groups to reach group-safe ACL and read-only `/accounts` commands.
+fn command_allowed(cmd: &ParsedCommand, principal: &TgPrincipal) -> bool {
+    let is_dm = principal.chat_id > 0 && principal.chat_id == principal.user_id;
+    match cmd {
+        ParsedCommand::AllowUser { .. }
+        | ParsedCommand::RevokeUser { .. }
+        | ParsedCommand::Users => principal.static_admin,
+        ParsedCommand::Accounts { args } => {
+            if is_dm {
+                principal.level >= AdminLevel::Admin
+            } else {
+                principal.static_admin && accounts::is_group_readonly_subcommand(args)
+            }
+        }
+        ParsedCommand::Bugs { .. } => {
+            principal.static_admin || principal.level >= required_level(cmd)
+        }
+        _ => principal.level >= required_level(cmd),
+    }
 }
 
 /// Parses an inbound message according to DM vs group routing rules.
@@ -68,10 +268,11 @@ pub fn parse_message_command(
     bot_id: Option<i64>,
 ) -> ParsedCommand {
     let has_media = media::has_media(msg);
+    let has_own_media = media::has_own_media(msg);
     let raw = msg
         .text
         .as_deref()
-        .or(msg.caption.as_deref().filter(|_| has_media))
+        .or(msg.caption.as_deref().filter(|_| has_own_media))
         .unwrap_or("")
         .trim();
     if raw.is_empty() && !has_media {
@@ -104,7 +305,7 @@ pub fn parse_message_command(
 
     if let Some(after_slash) = raw
         .strip_prefix('/')
-        .filter(|rest| !has_media || rest.starts_with("ask"))
+        .filter(|rest| !has_own_media || rest.starts_with("ask"))
     {
         let mut split = after_slash.splitn(2, char::is_whitespace);
         let head = split.next().unwrap_or("");
@@ -120,41 +321,67 @@ pub fn parse_message_command(
         {
             return ParsedCommand::Ignore;
         }
-        return match cmd.as_str() {
-            "status" => ParsedCommand::Status,
-            "workers" => ParsedCommand::Workers {
+        return match commands::lookup_command(&cmd) {
+            Some(CommandKind::Status) => ParsedCommand::Status,
+            Some(CommandKind::Workers) => ParsedCommand::Workers {
                 group: (!rest.is_empty()).then(|| rest.to_string()),
             },
-            "tasks" => ParsedCommand::Tasks,
-            "task" => ParsedCommand::Task {
+            Some(CommandKind::Tasks) => ParsedCommand::Tasks,
+            Some(CommandKind::Task) => ParsedCommand::Task {
                 id: rest.to_string(),
             },
-            "approvals" => ParsedCommand::Approvals,
-            "token" | "tokens" => ParsedCommand::Token,
-            "cancel" => ParsedCommand::Cancel,
-            "mode" => ParsedCommand::Mode {
+            Some(CommandKind::Approvals) => ParsedCommand::Approvals,
+            Some(CommandKind::Token) => ParsedCommand::Token,
+            Some(CommandKind::Cancel) => ParsedCommand::Cancel,
+            Some(CommandKind::Mode) => ParsedCommand::Mode {
                 args: rest.trim().to_string(),
             },
-            "accounts" => ParsedCommand::Accounts {
+            Some(CommandKind::Accounts) => ParsedCommand::Accounts {
                 args: rest.trim().to_string(),
             },
-            "update" => ParsedCommand::Update {
+            Some(CommandKind::Update) => ParsedCommand::Update {
                 args: rest.trim().to_string(),
             },
-            "run" => {
+            Some(CommandKind::Bugs) => ParsedCommand::Bugs {
+                args: rest.trim().to_string(),
+            },
+            Some(CommandKind::Project) => ParsedCommand::Project {
+                args: rest.trim().to_string(),
+            },
+            Some(CommandKind::Projects) => ParsedCommand::Projects {
+                args: rest.trim().to_string(),
+            },
+            Some(CommandKind::Yolo) => ParsedCommand::Yolo {
+                args: rest.trim().to_string(),
+            },
+            Some(CommandKind::ChannelToken) => ParsedCommand::ChannelToken {
+                args: rest.to_string(),
+            },
+            Some(CommandKind::Chats) => ParsedCommand::Chats,
+            Some(CommandKind::RevokeChat) => ParsedCommand::RevokeChat {
+                args: rest.to_string(),
+            },
+            Some(CommandKind::AllowUser) => ParsedCommand::AllowUser {
+                args: rest.to_string(),
+            },
+            Some(CommandKind::RevokeUser) => ParsedCommand::RevokeUser {
+                args: rest.to_string(),
+            },
+            Some(CommandKind::Users) => ParsedCommand::Users,
+            Some(CommandKind::Run) => {
                 let mut parts = rest.splitn(2, char::is_whitespace);
                 let worker_id = parts.next().unwrap_or("").trim().to_string();
                 let task = parts.next().unwrap_or("").trim().to_string();
                 ParsedCommand::Run { worker_id, task }
             }
-            "exec" => {
+            Some(CommandKind::Exec) => {
                 let mut parts = rest.splitn(2, char::is_whitespace);
                 let worker_id = parts.next().unwrap_or("").trim().to_string();
                 let command = parts.next().unwrap_or("").trim().to_string();
                 ParsedCommand::Exec { worker_id, command }
             }
-            "ask" => {
-                if rest.is_empty() {
+            Some(CommandKind::Ask) => {
+                if rest.is_empty() && !has_media && media::quoted_text_block(msg).is_none() {
                     ParsedCommand::Ignore
                 } else {
                     ParsedCommand::Ask {
@@ -162,22 +389,19 @@ pub fn parse_message_command(
                     }
                 }
             }
-            _ => ParsedCommand::Ignore,
+            Some(CommandKind::Auth | CommandKind::Help | CommandKind::Start) | None => {
+                ParsedCommand::Ignore
+            }
         };
     }
 
     if is_group {
-        if let Some(bn) = bot_username {
-            let mention = format!("@{bn}");
-            let lower = raw.to_ascii_lowercase();
-            let mention_lower = mention.to_ascii_lowercase();
-            if lower.contains(&mention_lower) {
-                let cleaned = strip_case_insensitive(raw, &mention).trim().to_string();
-                if cleaned.is_empty() {
-                    return ParsedCommand::Ignore;
-                }
-                return ParsedCommand::Ask { prompt: cleaned };
+        if bot_username.is_some_and(|bn| !mention_ranges(raw, bn).is_empty()) {
+            let prompt = strip_bot_mention(raw, bot_username);
+            if prompt.is_empty() && !has_media && media::quoted_text_block(msg).is_none() {
+                return ParsedCommand::Ignore;
             }
+            return ParsedCommand::Ask { prompt };
         }
         if reply_to_bot {
             return ParsedCommand::Ask {
@@ -193,19 +417,6 @@ pub fn parse_message_command(
     }
 }
 
-fn strip_case_insensitive(input: &str, needle: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let needle_lower = needle.to_ascii_lowercase();
-    if let Some(pos) = lower.find(&needle_lower) {
-        let mut out = String::with_capacity(input.len());
-        out.push_str(&input[..pos]);
-        out.push_str(&input[pos + needle.len()..]);
-        out
-    } else {
-        input.to_string()
-    }
-}
-
 /// Dispatches an authorized [`Update`] (message or callback query).
 pub async fn handle_authorized_update(
     hub: &Arc<TelegramHub>,
@@ -213,9 +424,9 @@ pub async fn handle_authorized_update(
     principal: TgPrincipal,
 ) {
     if let Some(cb) = update.callback_query {
-        handle_callback_query(hub, cb, principal).await;
+        Box::pin(handle_callback_query(hub, cb, principal)).await;
     } else if let Some(msg) = update.message {
-        handle_message(hub, msg, principal).await;
+        Box::pin(handle_message(hub, msg, principal)).await;
     }
 }
 
@@ -230,13 +441,86 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
     let cmd = parse_message_command(&msg, bot_username.as_deref(), bot_id);
     let reply_to = Some(msg.message_id);
 
+    if !command_allowed(&cmd, &principal) {
+        hub.core.audit.denied(
+            "tg.denied",
+            principal.audit_actor(),
+            None,
+            json!({ "chat_id": principal.chat_id, "message_id": msg.message_id }),
+            "insufficient role for this command",
+        );
+        return;
+    }
+
     match cmd {
         ParsedCommand::Ignore => {}
         ParsedCommand::Accounts { args } => {
-            accounts::handle_accounts(hub, &principal, msg.message_id, &args).await;
+            Box::pin(accounts::handle_accounts(
+                hub,
+                &principal,
+                msg.message_id,
+                &args,
+            ))
+            .await;
         }
         ParsedCommand::Update { args } => {
-            update_cmd::handle_update(hub, &principal, msg.message_id, &args).await;
+            Box::pin(update_cmd::handle_update(
+                hub,
+                &principal,
+                msg.message_id,
+                &args,
+            ))
+            .await;
+        }
+        ParsedCommand::Bugs { args } => {
+            Box::pin(handle_bugs_command(hub, &principal, msg.message_id, &args)).await;
+        }
+        ParsedCommand::Project { args } => {
+            // Boxed: command futures are large and would otherwise be inlined into
+            // `handle_message`, overflowing 2 MiB task/test stacks in debug builds.
+            Box::pin(project_cmd::handle_project(
+                hub,
+                &principal,
+                msg.message_id,
+                &args,
+            ))
+            .await;
+        }
+        ParsedCommand::Projects { args } => {
+            Box::pin(projects_cmd::handle_projects(
+                hub,
+                &principal,
+                msg.message_id,
+                &args,
+            ))
+            .await;
+        }
+        ParsedCommand::Yolo { args } => {
+            Box::pin(yolo_cmd::handle_yolo(
+                hub,
+                &principal,
+                msg.message_id,
+                &args,
+            ))
+            .await;
+        }
+        ParsedCommand::ChannelToken { args } => {
+            acl_cmd::handle_channel_token(hub, &principal, msg.message_id, &args).await;
+        }
+        ParsedCommand::Chats => {
+            acl_cmd::handle_chats(hub, &principal, msg.message_id).await;
+        }
+        ParsedCommand::RevokeChat { args } => {
+            acl_cmd::handle_revoke_chat(hub, &principal, msg.message_id, &args).await;
+        }
+        ParsedCommand::AllowUser { args } => {
+            acl_cmd::handle_allow_user(hub, &principal, &msg, &args).await;
+        }
+        ParsedCommand::RevokeUser { args } => {
+            acl_cmd::handle_revoke_user(hub, &principal, &msg, &args).await;
+        }
+        ParsedCommand::Users => {
+            acl_cmd::handle_users(hub, &principal, msg.message_id).await;
         }
         ParsedCommand::Status => {
             let overview = hub.core.overview();
@@ -338,7 +622,11 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
             }
             let mut lines = vec![format!("📋 <b>Recent Tasks ({})</b>", tasks.len())];
             for t in tasks {
-                let preview: String = t.text.chars().take(60).collect();
+                let preview: String = if principal.level == AdminLevel::Viewer {
+                    "[redacted]".to_string()
+                } else {
+                    t.text.chars().take(60).collect()
+                };
                 lines.push(format!(
                     "• <code>{}</code> [<b>{}</b>] {} — {}",
                     hub.safe_html(&t.id),
@@ -371,7 +659,12 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                 return;
             }
             match hub.core.history.get(&id) {
-                Some(t) => {
+                Some(mut t) => {
+                    if principal.level == AdminLevel::Viewer {
+                        t.text = "[redacted]".to_string();
+                        t.summary = String::new();
+                        t.error = None;
+                    }
                     let mut text = format!(
                         "Task: {}\nStatus: {}\nWorkers: {}\nPrompt/Cmd: {}\n",
                         t.id,
@@ -432,6 +725,7 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                 .sessions
                 .cancel((principal.chat_id, principal.thread_id))
                 .await;
+            cancelled |= hub.cancel_project_task((principal.chat_id, principal.thread_id));
             if let Some(main) = routed_main(hub)
                 && main.status().busy
             {
@@ -511,19 +805,42 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
             .await;
         }
         ParsedCommand::Ask { prompt } => {
+            // A pasted channel token must not end up in an agent transcript.
+            if prompt.contains(CHANNEL_TOKEN_PREFIX) {
+                let _ = hub
+                    .send_html(
+                        principal.chat_id,
+                        principal.thread_id,
+                        reply_to,
+                        "Channel tokens are only used with <code>/auth</code> in a group."
+                            .to_string(),
+                        None,
+                    )
+                    .await;
+                return;
+            }
+            let target = hub.targets.resolve(principal.chat_id, principal.thread_id);
             let hub_clone = Arc::clone(hub);
             tokio::spawn(async move {
-                match routed_main(&hub_clone) {
-                    Some(main) => run_main_prompt(&hub_clone, main, principal, msg, prompt).await,
-                    None => {
-                        let Some(input) =
-                            collect_media(&hub_clone, &principal, &msg, &Value::Null, None).await
-                        else {
-                            return;
-                        };
-                        let prompt = format!("{prompt}{}", input.text);
-                        run_agent_prompt(&hub_clone, principal, msg.message_id, prompt).await;
+                match target {
+                    ChatTarget::Project { project_id } => {
+                        project_route::route(&hub_clone, principal, msg, prompt, project_id).await;
                     }
+                    ChatTarget::Main => match routed_main(&hub_clone) {
+                        Some(main) => {
+                            run_main_prompt(&hub_clone, main, principal, msg, prompt).await
+                        }
+                        None => {
+                            let Some(input) =
+                                collect_media(&hub_clone, &principal, &msg, &Value::Null, None)
+                                    .await
+                            else {
+                                return;
+                            };
+                            let prompt = assemble_prompt(&prompt, &msg, &input.text);
+                            run_agent_prompt(&hub_clone, principal, msg.message_id, prompt).await;
+                        }
+                    },
                 }
             });
         }
@@ -559,6 +876,97 @@ async fn handle_mode(
     let _ = hub
         .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
         .await;
+}
+
+async fn handle_bugs_command(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    reply_to: i64,
+    args: &str,
+) {
+    let Some(main) = hub.core.fleet.main_hub() else {
+        if !project_route::is_notify_chat(hub, principal.chat_id) {
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    Some(reply_to),
+                    "❌ Main Agent is not running.".to_string(),
+                    None,
+                )
+                .await;
+        }
+        return;
+    };
+    let Some(store) = main.bugs() else {
+        if !project_route::is_notify_chat(hub, principal.chat_id) {
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    Some(reply_to),
+                    "❌ Bug store is unavailable.".to_string(),
+                    None,
+                )
+                .await;
+        }
+        return;
+    };
+
+    match bugs_cmd::handle_bugs(
+        hub,
+        &store,
+        main.bugs_config(),
+        main.bug_autofix(),
+        principal,
+        reply_to,
+        args,
+    )
+    .await
+    {
+        BugsCmdOutcome::Replied | BugsCmdOutcome::Denied => {}
+        BugsCmdOutcome::FixStarted { bug, prompt } => {
+            let admin_p = principal.admin_principal();
+            let origin = Origin {
+                frontend: "telegram".to_string(),
+                principal_id: admin_p.token_id,
+                level: admin_p.level,
+            };
+            match main.launch_bug_fix_handoff(&bug, prompt, origin, Some(principal.chat_id)) {
+                Ok(handoff) => {
+                    let project_id = handoff.project_id.as_deref().unwrap_or("mini-harness");
+                    let _ = hub
+                        .send_html(
+                            principal.chat_id,
+                            principal.thread_id,
+                            Some(reply_to),
+                            format!(
+                                "🚀 Fix handoff <code>{}</code> started on project <code>{}</code>.",
+                                hub.safe_html(&handoff.id),
+                                hub.safe_html(project_id),
+                            ),
+                            None,
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    let _ = hub
+                        .send_html(
+                            principal.chat_id,
+                            principal.thread_id,
+                            Some(reply_to),
+                            format!(
+                                "⚠️ Could not start fix handoff for <code>{}</code>: {} (returned to <code>open</code>).",
+                                hub.safe_html(&bug.id),
+                                hub.safe_html(&err),
+                            ),
+                            None,
+                        )
+                        .await;
+                }
+            }
+        }
+    }
 }
 
 fn mode_summary(hub: &TelegramHub) -> String {
@@ -662,6 +1070,10 @@ pub(crate) async fn post_step_up_confirm(
     summary: String,
     html: String,
 ) {
+    let min_level = match action {
+        PendingAction::RunTask { .. } | PendingAction::ExecCmd { .. } => AdminLevel::Operator,
+        _ => AdminLevel::Admin,
+    };
     let nonce = InteractionStore::generate_nonce();
     let kb = InteractionStore::confirm_abort_keyboard(&nonce);
     match hub
@@ -682,7 +1094,7 @@ pub(crate) async fn post_step_up_confirm(
                 message_id: sent.message_id,
                 // Strict step-up invariant: ONLY the originating user can confirm.
                 allowed_users: vec![principal.user_id],
-                min_level: AdminLevel::Admin,
+                min_level,
                 expires_at: Instant::now() + STEP_UP_CONFIRM_TTL,
                 base_html: html,
             });
@@ -709,15 +1121,27 @@ async fn handle_list_approvals(
 
     let mut agent_approvals: Vec<(Arc<AdminAgent>, crate::admin::agent::PendingApprovalView)> =
         Vec::new();
-    for agent in hub.sessions.agents() {
+    let mut seen_agents: Vec<Arc<AdminAgent>> = Vec::new();
+    let mut collect_agent = |agent: Arc<AdminAgent>| {
+        if seen_agents
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &agent))
+        {
+            return;
+        }
+        seen_agents.push(Arc::clone(&agent));
         for view in agent.status().pending_approvals {
             agent_approvals.push((Arc::clone(&agent), view));
         }
+    };
+    for agent in hub.sessions.agents() {
+        collect_agent(agent);
     }
     if let Some(web_agent) = hub.web_agent() {
-        for view in web_agent.status().pending_approvals {
-            agent_approvals.push((Arc::clone(&web_agent), view));
-        }
+        collect_agent(web_agent);
+    }
+    if let Some(main_hub) = hub.core.fleet.main_hub() {
+        collect_agent(Arc::clone(main_hub.agent()));
     }
 
     if worker_approvals.is_empty()
@@ -739,8 +1163,17 @@ async fn handle_list_approvals(
 
     let ttl = Duration::from_secs(hub.approval_ttl_secs());
     let allowed_users = hub.allowed_users_for_chat(principal.chat_id, principal.thread_id);
+    let now = Instant::now();
+    let mut posted_any = false;
 
     for ap in worker_approvals {
+        let target = ExternalTarget::WorkerApproval(&ap.approval_id);
+        if hub
+            .interactions
+            .has_active_external(principal.chat_id, target, now)
+        {
+            continue;
+        }
         let nonce = InteractionStore::generate_nonce();
         let kb = InteractionStore::approve_deny_keyboard(&nonce);
         let html = format!(
@@ -759,6 +1192,7 @@ async fn handle_list_approvals(
             )
             .await
         {
+            posted_any = true;
             hub.interactions.insert(PendingInteraction {
                 nonce,
                 kind: InteractionKind::WorkerApproval {
@@ -777,6 +1211,13 @@ async fn handle_list_approvals(
     }
 
     for p in pending_pairings {
+        let target = ExternalTarget::Pairing(&p.id);
+        if hub
+            .interactions
+            .has_active_external(principal.chat_id, target, now)
+        {
+            continue;
+        }
         let nonce = InteractionStore::generate_nonce();
         let kb = InteractionStore::approve_deny_keyboard(&nonce);
         let name_line = p
@@ -804,6 +1245,7 @@ async fn handle_list_approvals(
             )
             .await
         {
+            posted_any = true;
             hub.interactions.insert(PendingInteraction {
                 nonce,
                 kind: InteractionKind::Pairing {
@@ -822,6 +1264,13 @@ async fn handle_list_approvals(
     }
 
     for w in pending_enrollments {
+        let target = ExternalTarget::Enrollment(&w.id);
+        if hub
+            .interactions
+            .has_active_external(principal.chat_id, target, now)
+        {
+            continue;
+        }
         let nonce = InteractionStore::generate_nonce();
         let kb = InteractionStore::approve_deny_keyboard(&nonce);
         let html = format!(
@@ -839,6 +1288,7 @@ async fn handle_list_approvals(
             )
             .await
         {
+            posted_any = true;
             hub.interactions.insert(PendingInteraction {
                 nonce,
                 kind: InteractionKind::Enrollment { worker_id: w.id },
@@ -853,6 +1303,13 @@ async fn handle_list_approvals(
     }
 
     for (agent, view) in agent_approvals {
+        let target = ExternalTarget::AgentApproval(&view.req_id);
+        if hub
+            .interactions
+            .has_active_external(principal.chat_id, target, now)
+        {
+            continue;
+        }
         let nonce = InteractionStore::generate_nonce();
         let kb = InteractionStore::approve_deny_keyboard(&nonce);
         let html = format!(
@@ -871,6 +1328,7 @@ async fn handle_list_approvals(
             )
             .await
         {
+            posted_any = true;
             hub.interactions.insert(PendingInteraction {
                 nonce,
                 kind: InteractionKind::AgentApproval {
@@ -886,6 +1344,18 @@ async fn handle_list_approvals(
                 base_html: html,
             });
         }
+    }
+
+    if !posted_any {
+        let _ = hub
+            .send_html(
+                principal.chat_id,
+                principal.thread_id,
+                reply_to,
+                "ℹ️ Pending approval cards are already active above in this chat.".to_string(),
+                None,
+            )
+            .await;
     }
 }
 
@@ -922,7 +1392,7 @@ async fn run_agent_prompt(
                     message_id: sent.message_id,
                     allowed_users: hub
                         .allowed_users_for_chat(principal.chat_id, principal.thread_id),
-                    min_level: AdminLevel::Admin,
+                    min_level: AdminLevel::Operator,
                     expires_at: Instant::now() + Duration::from_secs(300),
                     base_html: html,
                 });
@@ -979,8 +1449,14 @@ fn routed_main(hub: &TelegramHub) -> Option<Arc<MainAgentHub>> {
         .flatten()
 }
 
+/// Appends any quoted-message block and collected media text to the user's prompt.
+pub(crate) fn assemble_prompt(prompt: &str, msg: &Message, media_text: &str) -> String {
+    let quoted = media::quoted_text_block(msg).unwrap_or_default();
+    format!("{prompt}{quoted}{media_text}")
+}
+
 /// Downloads the message's media; on failure tells the user and returns `None`.
-async fn collect_media(
+pub(crate) async fn collect_media(
     hub: &Arc<TelegramHub>,
     principal: &TgPrincipal,
     msg: &Message,
@@ -1039,7 +1515,7 @@ async fn run_main_prompt(
     else {
         return;
     };
-    let text = format!("{prompt}{}", input.text);
+    let text = assemble_prompt(&prompt, &msg, &input.text);
 
     // Subscribe before prompting so the start of the turn is not missed.
     let (_backlog, events_rx) = main.subscribe(None);
@@ -1079,13 +1555,14 @@ async fn run_main_prompt(
     stream_turn(hub, &principal, msg.message_id, agent, events_rx, turn).await;
 }
 
-struct TurnMessage {
-    cancel_nonce: String,
-    message_id: i64,
+pub(crate) struct TurnMessage {
+    pub(crate) cancel_nonce: String,
+    pub(crate) message_id: i64,
+    pub(crate) send_seq: u64,
 }
 
 /// Sends the `Working...` message carrying the `[Cancel]` button.
-async fn post_placeholder(
+pub(crate) async fn post_placeholder(
     hub: &Arc<TelegramHub>,
     principal: &TgPrincipal,
     reply_to_msg_id: i64,
@@ -1104,24 +1581,135 @@ async fn post_placeholder(
         .await
     {
         Ok(sent) => {
+            let send_seq = hub.current_send_seq(principal.chat_id, principal.thread_id);
             hub.interactions.insert(PendingInteraction {
                 nonce: cancel_nonce.clone(),
                 kind,
                 chat_id: principal.chat_id,
                 message_id: sent.message_id,
                 allowed_users: hub.allowed_users_for_chat(principal.chat_id, principal.thread_id),
-                min_level: AdminLevel::Admin,
+                min_level: AdminLevel::Operator,
                 expires_at: Instant::now() + Duration::from_secs(1800),
                 base_html: html,
             });
             Some(TurnMessage {
                 cancel_nonce,
                 message_id: sent.message_id,
+                send_seq,
             })
         }
         Err(err) => {
             eprintln!("[telegram] failed to send working placeholder: {err}");
             None
+        }
+    }
+}
+
+/// Delivers the final turn output to Telegram.
+///
+/// If no newer bot messages (such as approval cards, `ask_human`, or `telegram_reply` updates)
+/// were posted in this chat/thread after the working placeholder, edits the placeholder in place
+/// for zero message churn. Otherwise deletes (or collapses) the stale placeholder and sends the
+/// final reply as a fresh message at the bottom so approval cards never bury the report.
+pub(crate) async fn deliver_turn_output(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    reply_to_msg_id: i64,
+    turn: Option<&TurnMessage>,
+    output: RenderedOutput,
+) {
+    let relocated = turn.is_some_and(|t| {
+        hub.has_newer_message_after(principal.chat_id, principal.thread_id, t.send_seq)
+    });
+    if relocated && let Some(t) = turn {
+        if !matches!(
+            hub.delete_message(principal.chat_id, t.message_id).await,
+            Ok(true)
+        ) {
+            let _ = hub
+                .edit_html(
+                    principal.chat_id,
+                    t.message_id,
+                    "<i>(Yanıt aşağıda gönderildi ↓)</i>".to_string(),
+                    Some(InlineKeyboardMarkup::empty()),
+                )
+                .await;
+        }
+    }
+
+    let edit_target = if relocated {
+        None
+    } else {
+        turn.map(|t| t.message_id)
+    };
+
+    match output {
+        RenderedOutput::Chunks(chunks) => {
+            let mut iter = chunks.into_iter();
+            if let Some(first) = iter.next() {
+                if let Some(placeholder_id) = edit_target {
+                    let sent = hub
+                        .edit_html(
+                            principal.chat_id,
+                            placeholder_id,
+                            first,
+                            Some(InlineKeyboardMarkup::empty()),
+                        )
+                        .await;
+                    log_reply_failure(hub, sent);
+                } else {
+                    let sent = hub
+                        .send_html(
+                            principal.chat_id,
+                            principal.thread_id,
+                            Some(reply_to_msg_id),
+                            first,
+                            None,
+                        )
+                        .await;
+                    log_reply_failure(hub, sent);
+                }
+            }
+            for chunk in iter {
+                let sent = hub
+                    .send_html(
+                        principal.chat_id,
+                        principal.thread_id,
+                        Some(reply_to_msg_id),
+                        chunk,
+                        None,
+                    )
+                    .await;
+                log_reply_failure(hub, sent);
+            }
+        }
+        RenderedOutput::Document {
+            caption,
+            filename,
+            bytes,
+        } => {
+            if let Some(placeholder_id) = edit_target {
+                let edited = hub
+                    .edit_html(
+                        principal.chat_id,
+                        placeholder_id,
+                        caption.clone(),
+                        Some(InlineKeyboardMarkup::empty()),
+                    )
+                    .await;
+                log_reply_failure(hub, edited);
+            }
+            let sent = hub
+                .send_document(
+                    principal.chat_id,
+                    principal.thread_id,
+                    Some(reply_to_msg_id),
+                    Some(&caption),
+                    &filename,
+                    &bytes,
+                )
+                .await;
+            log_reply_failure(hub, sent);
         }
     }
 }
@@ -1152,11 +1740,9 @@ async fn stream_turn<E: TurnEvent>(
     mut events_rx: broadcast::Receiver<E>,
     turn: TurnMessage,
 ) {
-    let TurnMessage {
-        cancel_nonce,
-        message_id: placeholder_msg_id,
-    } = turn;
-    let cancel_kb = InteractionStore::cancel_keyboard(&cancel_nonce);
+    let placeholder_msg_id = turn.message_id;
+    let placeholder_send_seq = turn.send_seq;
+    let cancel_kb = InteractionStore::cancel_keyboard(&turn.cancel_nonce);
     // Skips what a previous turn may still be flushing.
     let mut started = false;
     let mut accumulated = String::new();
@@ -1166,6 +1752,7 @@ async fn stream_turn<E: TurnEvent>(
     let mut edit_tick = tokio::time::interval(STREAM_EDIT_INTERVAL);
     let mut turn_error: Option<String> = None;
     let mut blocked_tools: Vec<String> = Vec::new();
+    let mut turn_approval_nonces: Vec<String> = Vec::new();
 
     let allowed_users = hub.allowed_users_for_chat(principal.chat_id, principal.thread_id);
     let ttl = Duration::from_secs(hub.approval_ttl_secs());
@@ -1179,6 +1766,11 @@ async fn stream_turn<E: TurnEvent>(
                 if !accumulated.is_empty()
                     && accumulated != last_edited_text
                     && last_edit.elapsed() >= STREAM_EDIT_INTERVAL
+                    && !hub.has_newer_message_after(
+                        principal.chat_id,
+                        principal.thread_id,
+                        placeholder_send_seq,
+                    )
                 {
                     let preview = render_progress_html(&accumulated, hub.token_str());
                     if !preview.is_empty() {
@@ -1214,7 +1806,24 @@ async fn stream_turn<E: TurnEvent>(
                                 let req_id = payload.get("req_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 let tool = payload.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
                                 let summary = payload.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let required_level = payload
+                                    .get("required_level")
+                                    .cloned()
+                                    .and_then(|v| serde_json::from_value::<AdminLevel>(v).ok())
+                                    .map(|lvl| lvl.max(AdminLevel::Operator))
+                                    .unwrap_or(AdminLevel::Admin);
                                 if !req_id.is_empty() {
+                                    let ext = ExternalTarget::AgentApproval(&req_id);
+                                    if !agent.is_approval_pending(&req_id)
+                                        || hub.interactions.was_recently_resolved(ext)
+                                        || hub.interactions.has_active_external(
+                                            principal.chat_id,
+                                            ext,
+                                            Instant::now(),
+                                        )
+                                    {
+                                        continue;
+                                    }
                                     let nonce = InteractionStore::generate_nonce();
                                     let kb = InteractionStore::approve_deny_keyboard(&nonce);
                                     let html = format!(
@@ -1233,6 +1842,18 @@ async fn stream_turn<E: TurnEvent>(
                                         )
                                         .await
                                     {
+                                        if !agent.is_approval_pending(&req_id)
+                                            || hub.interactions.was_recently_resolved(ext)
+                                        {
+                                            hub.cleanup_raced_approval_message(
+                                                principal.chat_id,
+                                                sent.message_id,
+                                                &html,
+                                            )
+                                            .await;
+                                            continue;
+                                        }
+                                        turn_approval_nonces.push(nonce.clone());
                                         hub.interactions.insert(PendingInteraction {
                                             nonce,
                                             kind: InteractionKind::AgentApproval {
@@ -1243,7 +1864,7 @@ async fn stream_turn<E: TurnEvent>(
                                             chat_id: principal.chat_id,
                                             message_id: sent.message_id,
                                             allowed_users: allowed_users.clone(),
-                                            min_level: AdminLevel::Admin,
+                                            min_level: required_level,
                                             expires_at: Instant::now() + ttl,
                                             base_html: html,
                                         });
@@ -1296,7 +1917,47 @@ async fn stream_turn<E: TurnEvent>(
         }
     }
 
-    hub.interactions.remove_nonce(&cancel_nonce);
+    // Drain any buffered approval resolutions before sweeping leftover turn approval cards.
+    while let Ok(ev) = events_rx.try_recv() {
+        let payload = ev.payload();
+        if payload.get("kind").and_then(|v| v.as_str()) == Some("approval_resolved")
+            && let Some(req_id) = payload.get("req_id").and_then(|v| v.as_str())
+        {
+            let allowed = payload
+                .get("allowed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let by = payload
+                .get("by")
+                .and_then(|v| v.as_str())
+                .unwrap_or("operator");
+            let source = payload
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("web");
+            hub.sync_external_resolution(
+                ExternalTarget::AgentApproval(req_id),
+                allowed,
+                by,
+                source,
+            )
+            .await;
+        }
+    }
+
+    // Never leave dangling live approval buttons from a finished turn.
+    for (chat_id, msg_id, base_html) in hub.interactions.remove_by_nonces(&turn_approval_nonces) {
+        let _ = hub
+            .edit_html(
+                chat_id,
+                msg_id,
+                format_resolved_card_html(&base_html, "ℹ️ Closed (turn ended)"),
+                Some(InlineKeyboardMarkup::empty()),
+            )
+            .await;
+    }
+
+    hub.interactions.remove_nonce(&turn.cancel_nonce);
 
     let final_raw = if !accumulated.trim().is_empty() {
         accumulated
@@ -1308,60 +1969,8 @@ async fn stream_turn<E: TurnEvent>(
         "(empty response)".to_string()
     };
 
-    match render_text(&final_raw, hub.token_str(), false, "agent_response.txt") {
-        RenderedOutput::Chunks(chunks) => {
-            let mut iter = chunks.into_iter();
-            if let Some(first) = iter.next() {
-                let sent = hub
-                    .edit_html(
-                        principal.chat_id,
-                        placeholder_msg_id,
-                        first,
-                        Some(InlineKeyboardMarkup::empty()),
-                    )
-                    .await;
-                log_reply_failure(hub, sent);
-            }
-            for chunk in iter {
-                let sent = hub
-                    .send_html(
-                        principal.chat_id,
-                        principal.thread_id,
-                        Some(reply_to_msg_id),
-                        chunk,
-                        None,
-                    )
-                    .await;
-                log_reply_failure(hub, sent);
-            }
-        }
-        RenderedOutput::Document {
-            caption,
-            filename,
-            bytes,
-        } => {
-            let edited = hub
-                .edit_html(
-                    principal.chat_id,
-                    placeholder_msg_id,
-                    caption.clone(),
-                    Some(InlineKeyboardMarkup::empty()),
-                )
-                .await;
-            log_reply_failure(hub, edited);
-            let sent = hub
-                .send_document(
-                    principal.chat_id,
-                    principal.thread_id,
-                    Some(reply_to_msg_id),
-                    Some(&caption),
-                    &filename,
-                    &bytes,
-                )
-                .await;
-            log_reply_failure(hub, sent);
-        }
-    }
+    let output = render_text(&final_raw, hub.token_str(), false, "agent_response.txt");
+    deliver_turn_output(hub, principal, reply_to_msg_id, Some(&turn), output).await;
 }
 
 /// Message shown instead of `(empty response)` when every tool call of a turn was
@@ -1376,7 +1985,7 @@ fn callback_error(hub: &TelegramHub, msg: &str) -> String {
 }
 
 /// Logs a final reply Telegram did not accept; the turn is over, so nothing retries it.
-fn log_reply_failure<T, E: std::fmt::Display>(hub: &TelegramHub, result: Result<T, E>) {
+pub(crate) fn log_reply_failure<T, E: std::fmt::Display>(hub: &TelegramHub, result: Result<T, E>) {
     if let Err(err) = result {
         let err = redact_for_telegram(&err.to_string(), hub.token_str());
         eprintln!("[telegram] failed to deliver the final reply: {err}");
@@ -1439,7 +2048,7 @@ async fn handle_callback_query(hub: &Arc<TelegramHub>, cb: CallbackQuery, princi
                 .edit_html(
                     chat_id,
                     message_id,
-                    format!("{base_html}\n\n⌛ Expired"),
+                    format_resolved_card_html(&base_html, "⌛ Expired"),
                     Some(InlineKeyboardMarkup::empty()),
                 )
                 .await;
@@ -1484,12 +2093,24 @@ async fn resolve_taken_interaction(
                         .edit_html(
                             entry.chat_id,
                             entry.message_id,
-                            format!("{}\n\n{verb} by {user_label} (telegram)", entry.base_html),
+                            format_resolved_card_html(
+                                &entry.base_html,
+                                &format!("{verb} by {user_label} (telegram)"),
+                            ),
                             Some(InlineKeyboardMarkup::empty()),
                         )
                         .await;
+                    hub.sync_external_resolution(
+                        ExternalTarget::WorkerApproval(&approval_id),
+                        allow,
+                        &principal.user_name,
+                        "telegram",
+                    )
+                    .await;
                 }
                 Ok(false) => {
+                    hub.interactions
+                        .mark_resolved(ExternalTarget::WorkerApproval(&approval_id));
                     let _ = hub
                         .answer_callback(callback_id, Some("Resolved elsewhere".to_string()), false)
                         .await;
@@ -1497,7 +2118,7 @@ async fn resolve_taken_interaction(
                         .edit_html(
                             entry.chat_id,
                             entry.message_id,
-                            format!("{}\n\nℹ️ Resolved elsewhere", entry.base_html),
+                            format_resolved_card_html(&entry.base_html, "ℹ️ Resolved elsewhere"),
                             Some(InlineKeyboardMarkup::empty()),
                         )
                         .await;
@@ -1525,6 +2146,8 @@ async fn resolve_taken_interaction(
                     "telegram",
                 ) {
                     Ok((view, _)) => {
+                        hub.interactions
+                            .mark_resolved(ExternalTarget::Pairing(&pair_id));
                         let _ = hub
                             .answer_callback(callback_id, Some("✅ Paired".to_string()), false)
                             .await;
@@ -1532,14 +2155,23 @@ async fn resolve_taken_interaction(
                             .edit_html(
                                 entry.chat_id,
                                 entry.message_id,
-                                format!(
-                                    "{}\n\n✅ Paired as <code>{}</code> by {user_label} (telegram)",
-                                    entry.base_html,
-                                    hub.safe_html(&view.id),
+                                format_resolved_card_html(
+                                    &entry.base_html,
+                                    &format!(
+                                        "✅ Paired as <code>{}</code> by {user_label} (telegram)",
+                                        hub.safe_html(&view.id),
+                                    ),
                                 ),
                                 Some(InlineKeyboardMarkup::empty()),
                             )
                             .await;
+                        hub.sync_external_resolution(
+                            ExternalTarget::Pairing(&pair_id),
+                            true,
+                            &principal.user_name,
+                            "telegram",
+                        )
+                        .await;
                     }
                     Err((status, msg)) => {
                         let cb_text = if status == 404 || status == 410 {
@@ -1610,6 +2242,8 @@ async fn resolve_taken_interaction(
             if approve {
                 match hub.core.approve_worker_by(&worker_id, &principal.user_name) {
                     Ok((_, true)) => {
+                        hub.interactions
+                            .mark_resolved(ExternalTarget::Enrollment(&worker_id));
                         hub.core.audit.ok(
                             "worker.approve",
                             principal.audit_actor(),
@@ -1623,13 +2257,20 @@ async fn resolve_taken_interaction(
                             .edit_html(
                                 entry.chat_id,
                                 entry.message_id,
-                                format!(
-                                    "{}\n\n✅ Approved by {user_label} (telegram)",
-                                    entry.base_html
+                                format_resolved_card_html(
+                                    &entry.base_html,
+                                    &format!("✅ Approved by {user_label} (telegram)"),
                                 ),
                                 Some(InlineKeyboardMarkup::empty()),
                             )
                             .await;
+                        hub.sync_external_resolution(
+                            ExternalTarget::Enrollment(&worker_id),
+                            true,
+                            &principal.user_name,
+                            "telegram",
+                        )
+                        .await;
                     }
                     Ok((_, false)) => {
                         let _ = hub
@@ -1724,12 +2365,24 @@ async fn resolve_taken_interaction(
                         .edit_html(
                             entry.chat_id,
                             entry.message_id,
-                            format!("{}\n\n{verb} by {user_label} (telegram)", entry.base_html),
+                            format_resolved_card_html(
+                                &entry.base_html,
+                                &format!("{verb} by {user_label} (telegram)"),
+                            ),
                             Some(InlineKeyboardMarkup::empty()),
                         )
                         .await;
+                    hub.sync_external_resolution(
+                        ExternalTarget::AgentApproval(&req_id),
+                        allow,
+                        &principal.user_name,
+                        "telegram",
+                    )
+                    .await;
                 }
                 ApproveOutcome::Unknown => {
+                    hub.interactions
+                        .mark_resolved(ExternalTarget::AgentApproval(&req_id));
                     let _ = hub
                         .answer_callback(callback_id, Some("Resolved elsewhere".to_string()), false)
                         .await;
@@ -1737,7 +2390,7 @@ async fn resolve_taken_interaction(
                         .edit_html(
                             entry.chat_id,
                             entry.message_id,
-                            format!("{}\n\nℹ️ Resolved elsewhere", entry.base_html),
+                            format_resolved_card_html(&entry.base_html, "ℹ️ Resolved elsewhere"),
                             Some(InlineKeyboardMarkup::empty()),
                         )
                         .await;
@@ -1755,6 +2408,13 @@ async fn resolve_taken_interaction(
         }
         InteractionKind::Confirm { action, summary } => {
             if choice_index != 1 {
+                if let PendingAction::BindUser {
+                    user_id,
+                    ref username_lc,
+                } = action
+                {
+                    acl_cmd::reject_binding(hub, &principal, user_id, username_lc);
+                }
                 let _ = hub
                     .answer_callback(callback_id, Some("Aborted".to_string()), false)
                     .await;
@@ -1811,6 +2471,8 @@ async fn resolve_taken_interaction(
             );
             match decided {
                 Ok(_) => {
+                    hub.interactions
+                        .mark_resolved(ExternalTarget::Provision(&id));
                     let verb = if approve {
                         "✅ Approved"
                     } else {
@@ -1833,13 +2495,20 @@ async fn resolve_taken_interaction(
                         .edit_html(
                             entry.chat_id,
                             entry.message_id,
-                            format!(
-                                "{}\n\n{verb} by {user_label} (telegram){next}",
-                                entry.base_html
+                            format_resolved_card_html(
+                                &entry.base_html,
+                                &format!("{verb} by {user_label} (telegram){next}"),
                             ),
                             Some(InlineKeyboardMarkup::empty()),
                         )
                         .await;
+                    hub.sync_external_resolution(
+                        ExternalTarget::Provision(&id),
+                        approve,
+                        &principal.user_name,
+                        "telegram",
+                    )
+                    .await;
                 }
                 Err((_, msg)) => {
                     let _ = hub
@@ -1877,6 +2546,7 @@ async fn resolve_taken_interaction(
                 .answer_callback(callback_id, Some("Cancelling...".to_string()), false)
                 .await;
             let _ = hub.sessions.cancel((chat_id, thread_id)).await;
+            let _ = hub.cancel_project_task((chat_id, thread_id));
             let _ = hub
                 .edit_html(
                     entry.chat_id,
@@ -1932,6 +2602,24 @@ async fn execute_confirmed_action(
     reply_to_msg_id: i64,
 ) {
     match action {
+        action @ (PendingAction::ChannelToken { .. }
+        | PendingAction::AllowUser { .. }
+        | PendingAction::RevokeUser { .. }
+        | PendingAction::RevokeChat { .. }
+        | PendingAction::BindUser { .. }) => {
+            // `None`: silently refused.
+            if let Some(html) = acl_cmd::execute_acl_action(hub, &principal, action).await {
+                let _ = hub
+                    .send_html(
+                        chat_id,
+                        principal.thread_id,
+                        Some(reply_to_msg_id),
+                        html,
+                        None,
+                    )
+                    .await;
+            }
+        }
         PendingAction::Account(account_action) => {
             let text = accounts::execute_account_action(hub, &principal, account_action).await;
             let _ = hub
@@ -1955,6 +2643,20 @@ async fn execute_confirmed_action(
                     None,
                 )
                 .await;
+        }
+        PendingAction::YoloEnable { target, ttl_mins } => {
+            // `None`: silently refused.
+            if let Some(html) = yolo_cmd::execute_yolo_enable(hub, &principal, target, ttl_mins) {
+                let _ = hub
+                    .send_html(
+                        chat_id,
+                        principal.thread_id,
+                        Some(reply_to_msg_id),
+                        html,
+                        None,
+                    )
+                    .await;
+            }
         }
         PendingAction::ExecCmd { worker_id, command } => {
             let Some(worker) = hub.core.fleet.worker(&worker_id) else {
@@ -2102,11 +2804,145 @@ async fn execute_confirmed_action(
 mod tests {
     use super::*;
 
+    fn group_msg(text: &str) -> Message {
+        serde_json::from_value(json!({
+            "message_id": 1,
+            "chat": { "id": -100, "type": "supergroup" },
+            "text": text,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn mention_gate_matches_whole_words_only() {
+        let addressed =
+            |text: &str| is_addressed_to_bot(&group_msg(text), Some(999), Some("mh_bot"));
+        for yes in [
+            "@mh_bot hi",
+            "@MH_Bot hi",
+            "selam @mh_bot.",
+            "(@mh_bot)",
+            "/status",
+            "/status@MH_BOT",
+            "şğ 🚀@mh_bot🚀",
+        ] {
+            assert!(addressed(yes), "{yes}");
+        }
+        for no in [
+            "@mh_bot_evil hi",
+            "x@mh_bot.com",
+            "mail @mh_bot.com",
+            "@mh_botç",
+            "@mh_bo🚀",
+            "/status@other_bot @mh_bot",
+            "hello",
+            "/",
+        ] {
+            assert!(!addressed(no), "{no}");
+        }
+        let dm: Message = serde_json::from_value(json!({
+            "message_id": 1,
+            "chat": { "id": 5, "type": "private" },
+            "text": "hello",
+        }))
+        .unwrap();
+        assert!(is_addressed_to_bot(&dm, None, None));
+        // Without a known identity, mentions stay closed.
+        assert!(!is_addressed_to_bot(&group_msg("@mh_bot hi"), None, None));
+        assert!(!is_addressed_to_bot(
+            &group_msg("/status@mh_bot"),
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn reply_to_bot_is_addressed() {
+        let reply = |id: i64| -> Message {
+            serde_json::from_value(json!({
+                "message_id": 2,
+                "chat": { "id": -100, "type": "supergroup" },
+                "text": "and this?",
+                "reply_to_message": {
+                    "message_id": 1,
+                    "chat": { "id": -100, "type": "supergroup" },
+                    "from": { "id": id, "is_bot": true },
+                },
+            }))
+            .unwrap()
+        };
+        assert!(is_addressed_to_bot(&reply(999), Some(999), None));
+        assert!(!is_addressed_to_bot(&reply(998), Some(999), None));
+    }
+
+    #[test]
+    fn mention_stripping_is_utf8_safe() {
+        let strip = |text: &str| strip_bot_mention(text, Some("mh_bot"));
+        assert_eq!(strip("@mh_bot diski kontrol et"), "diski kontrol et");
+        assert_eq!(
+            strip("lütfen @MH_BOT şu işi 🚀 yap"),
+            "lütfen şu işi 🚀 yap"
+        );
+        assert_eq!(strip("🚀@mh_bot ığ @mh_bot"), "🚀 ığ");
+        assert_eq!(strip("x@mh_bot.com kalsın"), "x@mh_bot.com kalsın");
+        assert_eq!(strip("@mh_bot"), "");
+    }
+
+    #[test]
+    fn command_levels() {
+        let level = |text: &str| {
+            let msg: Message = serde_json::from_value(json!({
+                "message_id": 1,
+                "chat": { "id": 1, "type": "private" },
+                "text": text,
+            }))
+            .unwrap();
+            required_level(&parse_message_command(&msg, None, None))
+        };
+        assert_eq!(level("/status"), AdminLevel::Viewer);
+        assert_eq!(level("/exec w ls"), AdminLevel::Operator);
+        assert_eq!(level("hello"), AdminLevel::Operator);
+        for admin in [
+            "/mode main auto-all",
+            "/accounts list",
+            "/update",
+            "/yolo main",
+            "/approvals",
+            "/channel-token",
+            "/allow-user 5",
+        ] {
+            assert_eq!(level(admin), AdminLevel::Admin, "{admin}");
+        }
+    }
+
     #[test]
     fn blocked_tools_notice_replaces_empty_response() {
         let msg = format_blocked_tools_notice(&["Bash".to_string(), "Read".to_string()]);
         assert_eq!(msg, "⚠️ Araç izin katmanında engellendi: Bash, Read");
         assert!(!msg.contains("(empty response)"));
+    }
+
+    #[test]
+    fn parse_project_command_variants() {
+        for (text, expected) in [
+            ("/project net proj-a on", "net proj-a on"),
+            ("/project@mybot podman proj-a ask", "podman proj-a ask"),
+            ("/project", ""),
+        ] {
+            let msg: Message = serde_json::from_value(json!({
+                "message_id": 1,
+                "chat": { "id": 1, "type": "private" },
+                "text": text,
+            }))
+            .unwrap();
+            assert_eq!(
+                parse_message_command(&msg, Some("mybot"), None),
+                ParsedCommand::Project {
+                    args: expected.to_string()
+                },
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -2130,6 +2966,184 @@ mod tests {
                 },
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_yolo_command_variants() {
+        for (text, expected) in [
+            ("/yolo proj-a", "proj-a"),
+            ("/yolo main 60", "main 60"),
+            ("/yolo@mybot proj-a off", "proj-a off"),
+            ("/dangerously-skip-permissions proj-a 45", "proj-a 45"),
+            ("/dangerously-skip-permissions@mybot main off", "main off"),
+        ] {
+            let msg: Message = serde_json::from_value(json!({
+                "message_id": 1,
+                "chat": { "id": 1, "type": "private" },
+                "text": text,
+            }))
+            .unwrap();
+            assert_eq!(
+                parse_message_command(&msg, Some("mybot"), None),
+                ParsedCommand::Yolo {
+                    args: expected.to_string()
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mention_only_reply_to_text_or_media_is_not_dropped() {
+        let reply_text: Message = serde_json::from_value(json!({
+            "message_id": 2,
+            "chat": { "id": -100, "type": "supergroup" },
+            "text": "@mh_bot",
+            "reply_to_message": {
+                "message_id": 1,
+                "chat": { "id": -100, "type": "supergroup" },
+                "from": { "id": 7, "first_name": "Alice" },
+                "text": "bu hata ne?",
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_message_command(&reply_text, Some("mh_bot"), Some(999)),
+            ParsedCommand::Ask {
+                prompt: String::new()
+            }
+        );
+
+        let reply_gif: Message = serde_json::from_value(json!({
+            "message_id": 3,
+            "chat": { "id": -100, "type": "supergroup" },
+            "text": "@mh_bot",
+            "reply_to_message": {
+                "message_id": 1,
+                "chat": { "id": -100, "type": "supergroup" },
+                "animation": { "file_id": "G1", "file_unique_id": "ug1", "duration": 2 },
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_message_command(&reply_gif, Some("mh_bot"), Some(999)),
+            ParsedCommand::Ask {
+                prompt: String::new()
+            }
+        );
+
+        // Plain @mention with no reply and no media is still ignored.
+        assert_eq!(
+            parse_message_command(&group_msg("@mh_bot"), Some("mh_bot"), Some(999)),
+            ParsedCommand::Ignore
+        );
+
+        // Replying with a slash command to a media message still executes the command.
+        let reply_cmd: Message = serde_json::from_value(json!({
+            "message_id": 4,
+            "chat": { "id": -100, "type": "supergroup" },
+            "text": "/status",
+            "reply_to_message": {
+                "message_id": 1,
+                "chat": { "id": -100, "type": "supergroup" },
+                "animation": { "file_id": "G1", "file_unique_id": "ug1", "duration": 2 },
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_message_command(&reply_cmd, Some("mh_bot"), Some(999)),
+            ParsedCommand::Status
+        );
+
+        let assembled = assemble_prompt(
+            "bunu açıkla",
+            &reply_text,
+            "\n\n<data type=\"attachment\" name=\"a\">x</data>",
+        );
+        assert!(
+            assembled.starts_with("bunu açıkla\n\n<data type=\"quoted_message\" name=\"Alice\">")
+        );
+        assert!(assembled.contains("bu hata ne?"));
+        assert!(assembled.ends_with("<data type=\"attachment\" name=\"a\">x</data>"));
+    }
+
+    #[test]
+    fn parse_bugs_command_and_permissions() {
+        let parse = |text: &str| {
+            let msg: Message = serde_json::from_value(json!({
+                "message_id": 1,
+                "chat": { "id": 1, "type": "private" },
+                "text": text,
+            }))
+            .unwrap();
+            parse_message_command(&msg, Some("mybot"), None)
+        };
+        for (text, expected) in [
+            ("/bugs", ""),
+            ("/bugs list open", "list open"),
+            ("/bugs@mybot show bug_1", "show bug_1"),
+            ("/bugs fix bug_1", "fix bug_1"),
+            ("/bugs close bug_1 dup", "close bug_1 dup"),
+            ("/bugs auto on", "auto on"),
+        ] {
+            let cmd = parse(text);
+            assert_eq!(
+                cmd,
+                ParsedCommand::Bugs {
+                    args: expected.to_string()
+                },
+                "{text}"
+            );
+            assert_eq!(cmd.spec().map(|s| s.name), Some("bugs"));
+        }
+
+        let viewer = TgPrincipal {
+            user_id: 1,
+            user_name: "v".into(),
+            chat_id: 1,
+            thread_id: None,
+            level: AdminLevel::Viewer,
+            toolset: harness_core::tools::Toolset::All,
+            static_admin: false,
+        };
+        let operator = TgPrincipal {
+            level: AdminLevel::Operator,
+            ..viewer.clone()
+        };
+        let static_admin_group = TgPrincipal {
+            chat_id: -100,
+            level: AdminLevel::Operator,
+            static_admin: true,
+            ..viewer.clone()
+        };
+        let admin_dm = TgPrincipal {
+            level: AdminLevel::Admin,
+            ..viewer.clone()
+        };
+
+        for read_cmd in [
+            parse("/bugs"),
+            parse("/bugs list open"),
+            parse("/bugs show bug_1"),
+        ] {
+            assert_eq!(required_level(&read_cmd), AdminLevel::Operator);
+            assert!(!command_allowed(&read_cmd, &viewer));
+            assert!(command_allowed(&read_cmd, &operator));
+            assert!(command_allowed(&read_cmd, &static_admin_group));
+            assert!(command_allowed(&read_cmd, &admin_dm));
+        }
+
+        for admin_cmd in [
+            parse("/bugs fix bug_1"),
+            parse("/bugs close bug_1 reason"),
+            parse("/bugs auto on"),
+        ] {
+            assert_eq!(required_level(&admin_cmd), AdminLevel::Admin);
+            assert!(!command_allowed(&admin_cmd, &viewer));
+            assert!(!command_allowed(&admin_cmd, &operator));
+            assert!(command_allowed(&admin_cmd, &static_admin_group));
+            assert!(command_allowed(&admin_cmd, &admin_dm));
         }
     }
 }

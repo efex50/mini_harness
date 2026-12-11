@@ -549,6 +549,7 @@ impl CliTokenEntry {
 
 pub(super) struct TokenStoreInner {
     pub(super) path: Option<PathBuf>,
+    pub(super) db: Option<Arc<crate::db::ServerDb>>,
     pub(super) records: HashMap<String, TokenRecord>,
     pub(super) cli_legacy: Option<CliTokenEntry>,
     pub(super) cli_worker: Option<CliTokenEntry>,

@@ -96,6 +96,16 @@ impl UiActor {
             return;
         };
         let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+        // Answered once the background refresh has finished.
+        if method == "accounts/usage"
+            && self.state.initialized
+            && let Some(request) = id.clone()
+        {
+            if let Err(err) = self.accounts_usage(&params, Some(request.clone())) {
+                self.outbox.push_back(error_response(request, err));
+            }
+            return;
+        }
         let mark = self.outbox.len();
         let result = match method {
             "ui/init" => self.ui_init(&params),
@@ -967,6 +977,12 @@ impl UiActor {
                 }
             },
             Event::Tab { tab, event } => self.handle_tab_event(&tab, event),
+            Event::AccountsUsage { request, accounts } => {
+                if let Some(id) = request {
+                    self.outbox
+                        .push_back(json!({"jsonrpc": "2.0", "id": id, "result": accounts}));
+                }
+            }
         }
     }
 

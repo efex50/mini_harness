@@ -420,19 +420,7 @@ impl FleetState {
             .lock()
             .expect("approvals lock poisoned")
             .values()
-            .map(|a| ApprovalView {
-                approval_id: a.approval_id.clone(),
-                task_id: a.task_id.clone(),
-                worker_id: a.worker_id.clone(),
-                owner: a.owner,
-                title: a.title.clone(),
-                kind: a.kind.clone(),
-                summary: a.summary.clone(),
-                created_ms: a.created_ms,
-                expires_ms: a.expires_ms,
-                scope: a.scope.clone(),
-                recommendation: a.recommendation.clone(),
-            })
+            .map(approval_view)
             .collect();
         views.sort_by(|a, b| {
             a.created_ms
@@ -440,6 +428,24 @@ impl FleetState {
                 .then_with(|| a.approval_id.cmp(&b.approval_id))
         });
         views
+    }
+
+    /// Looks up a single pending remote approval by ID.
+    pub fn get_approval(&self, approval_id: &str) -> Option<ApprovalView> {
+        self.approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .get(approval_id)
+            .map(approval_view)
+    }
+
+    /// Returns the bound `project_id` of a currently running task, if any.
+    pub fn task_project_id(&self, task_id: &str) -> Option<String> {
+        self.tasks
+            .lock()
+            .expect("tasks lock poisoned")
+            .get(task_id)
+            .and_then(|entry| entry.project_id.clone())
     }
 
     /// Attaches an advisory note to a pending approval. Never resolves it.
@@ -531,27 +537,35 @@ impl FleetState {
             project_id,
         };
         if let Some(project) = &project {
-            if project.escape.mode == EscapeMode::Deny {
+            if project.escape.mode == EscapeMode::Deny && !project.escape.allow_outside_workspace {
                 return Err(deny("the project's escape policy denies this"));
             }
             // L3 is never pre-granted by the registry.
-            if inside_root
-                && let Some(grant) = project.escape.preapproved(&root, &path, params.access)
-            {
-                card.ttl_secs = card.ttl_secs.min(grant.ttl_secs);
-                return Err(
-                    match self
-                        .apply_scope(worker, task_id, &card, GrantOrigin::Project)
-                        .await
-                    {
-                        Ok(()) => json!({ "decision": "allow", "approval_id": Value::Null }),
-                        Err(reason) => json!({
-                            "decision": "deny",
-                            "approval_id": Value::Null,
-                            "reason": reason,
-                        }),
-                    },
-                );
+            if inside_root {
+                let pregrant_ttl = if project.escape.allow_outside_workspace {
+                    Some(card.ttl_secs)
+                } else {
+                    project
+                        .escape
+                        .preapproved(&root, &path, params.access)
+                        .map(|grant| card.ttl_secs.min(grant.ttl_secs))
+                };
+                if let Some(ttl_secs) = pregrant_ttl {
+                    card.ttl_secs = ttl_secs;
+                    return Err(
+                        match self
+                            .apply_scope(worker, task_id, &card, GrantOrigin::Project)
+                            .await
+                        {
+                            Ok(()) => json!({ "decision": "allow", "approval_id": Value::Null }),
+                            Err(reason) => json!({
+                                "decision": "deny",
+                                "approval_id": Value::Null,
+                                "reason": reason,
+                            }),
+                        },
+                    );
+                }
             }
         }
         Ok(card)
@@ -663,6 +677,22 @@ impl FleetState {
             .expect("approvals lock poisoned")
             .get(approval_id)
             .map(|a| a.worker_id.clone())
+    }
+}
+
+fn approval_view(a: &ApprovalEntry) -> ApprovalView {
+    ApprovalView {
+        approval_id: a.approval_id.clone(),
+        task_id: a.task_id.clone(),
+        worker_id: a.worker_id.clone(),
+        owner: a.owner,
+        title: a.title.clone(),
+        kind: a.kind.clone(),
+        summary: a.summary.clone(),
+        created_ms: a.created_ms,
+        expires_ms: a.expires_ms,
+        scope: a.scope.clone(),
+        recommendation: a.recommendation.clone(),
     }
 }
 

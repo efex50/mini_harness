@@ -71,7 +71,7 @@ impl WorkerRuntime {
                     backend: task_backend,
                     model: task_model,
                     session_id: Arc::clone(&active_session_id),
-                    scope: ScopeSet::new(),
+                    scope: build_task_scope(&params),
                 },
             );
         }
@@ -122,6 +122,37 @@ impl WorkerRuntime {
         self.end_task_leases(&params.task_id).await;
         let _ = req.responder.ok(json!({})).await;
     }
+}
+
+/// Resolves the effective prompt task timeout in seconds from the request's `timeout_secs`
+/// and the worker's local `max_task_secs` cap.
+///
+/// `0` means unlimited (no deadline). A positive `max_task_secs` still caps any request
+/// (including `Some(0)` and `None`).
+#[cfg(any(feature = "acp", test))]
+pub(super) fn effective_task_timeout_secs(
+    requested: Option<u64>,
+    max_task_secs: u64,
+) -> Option<u64> {
+    match (requested, max_task_secs) {
+        (Some(0), 0) | (None, 0) => None,
+        (Some(0), cap) | (None, cap) => Some(cap),
+        (Some(req), 0) => Some(req),
+        (Some(req), cap) => Some(req.min(cap)),
+    }
+}
+
+/// The scope of one task, carrying the project's network and container policy. The task id
+/// names the net session, so an `ask` grant is never usable by another task.
+#[cfg(feature = "acp")]
+pub(super) fn build_task_scope(params: &RunTaskParams) -> ScopeSet {
+    let scope = ScopeSet::new();
+    scope.set_net_policy(params.net_policy);
+    scope.set_podman_policy(params.podman_policy);
+    scope.set_git_policy(params.git_policy);
+    scope.set_podman_limits(&params.podman_limits.clamped());
+    scope.bind_net_session(&params.task_id);
+    scope
 }
 
 #[cfg(feature = "acp")]
@@ -330,15 +361,26 @@ pub(super) async fn execute_fleet_task(
         .get(&params.task_id)
         .map(|e| e.scope.clone())
         .unwrap_or_default();
-    // A project task is confined to its directory whatever the worker-level flag says.
+    // A project (subdir) task stays confined unless both project policy and worker flag opt in.
     let (cwd, allow_outside) = match params.subdir.as_deref() {
         Some(rel) => match scope::resolve_subdir(&rt.guard, rel) {
-            Ok(dir) => (dir, false),
+            Ok(dir) => (
+                dir,
+                scope::task_allow_outside(
+                    true,
+                    params.allow_outside_workspace,
+                    rt.cfg.allow_outside_workspace,
+                ),
+            ),
             Err(err) => return (None, Some(format!("invalid subdir: {err:#}"))),
         },
         None => (
             rt.guard.root().to_path_buf(),
-            rt.cfg.allow_outside_workspace,
+            scope::task_allow_outside(
+                false,
+                params.allow_outside_workspace,
+                rt.cfg.allow_outside_workspace,
+            ),
         ),
     };
     let task_guard =
@@ -578,19 +620,31 @@ pub(super) async fn execute_fleet_task(
         }),
         Some(rt.guard.root().to_path_buf()),
     );
+    let tg_sink: Option<Arc<dyn harness_agent::tools::tg_reply::TgReplySink>> =
+        params.origin.as_ref().map(|origin| {
+            Arc::new(tg_relay::WorkerTgSink::new(
+                origin.clone(),
+                rt.tg_tx.clone(),
+                Arc::clone(&rt.tg_pending),
+                Arc::clone(&rt.tg_next_req_id),
+            )) as Arc<dyn harness_agent::tools::tg_reply::TgReplySink>
+        });
     // Always scoped, so a session never inherits an outer skill index (None = no skill_read).
     let connect_fut = with_escalation_context(
         Some(escalation.clone()),
-        harness_agent::skills::with_skill_index(
-            task_skills.clone(),
-            AcpSession::connect_remote_target(
-                &target,
-                Some(backend),
-                &hcfg,
-                task_guard.clone(),
-                ev_tx,
-                interactive,
-                0,
+        harness_agent::tools::tg_reply::with_tg_reply(
+            tg_sink,
+            harness_agent::skills::with_skill_index(
+                task_skills.clone(),
+                AcpSession::connect_remote_target(
+                    &target,
+                    Some(backend),
+                    &hcfg,
+                    task_guard.clone(),
+                    ev_tx,
+                    interactive,
+                    0,
+                ),
             ),
         ),
     );
@@ -679,16 +733,17 @@ pub(super) async fn execute_fleet_task(
         task_prompt
     };
 
-    let timeout_secs = params
-        .timeout_secs
-        .unwrap_or(rt.cfg.max_task_secs)
-        .min(rt.cfg.max_task_secs);
-    let timeout_dur = Duration::from_secs(timeout_secs);
+    let timeout_secs = effective_task_timeout_secs(params.timeout_secs, rt.cfg.max_task_secs);
     let result = {
         let prompt_fut =
             with_escalation_context(Some(escalation), session.prompt(&effective_prompt));
         tokio::pin!(prompt_fut);
-        let sleep_fut = tokio::time::sleep(timeout_dur);
+        let sleep_fut = async {
+            match timeout_secs {
+                Some(secs) => tokio::time::sleep(Duration::from_secs(secs)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::pin!(sleep_fut);
 
         tokio::select! {
@@ -697,11 +752,12 @@ pub(super) async fn execute_fleet_task(
                 Err(err) => (None, Some(format!("{err:#}"))),
             },
             _ = &mut sleep_fut => {
+                let secs = timeout_secs.unwrap_or(0);
                 let _ = session.cancel().await;
                 let _ = tokio::time::timeout(Duration::from_secs(5), &mut prompt_fut).await;
                 (
                     Some("timeout".to_string()),
-                    Some(format!("task timed out after {timeout_secs}s")),
+                    Some(format!("task timed out after {secs}s")),
                 )
             }
             _ = wait_cancelled(&mut cancel_rx) => {
@@ -720,7 +776,8 @@ pub(super) async fn execute_fleet_task(
         "cache_read": total.cached_read,
     }));
     session.shutdown().await;
-    let _ = tokio::time::timeout(Duration::from_millis(250), pump_task).await;
+    drop(session);
+    let _ = tokio::time::timeout(Duration::from_secs(2), pump_task).await;
     result
 }
 

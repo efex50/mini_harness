@@ -828,7 +828,8 @@ fn spawn_call(
             };
             let mut request = OneshotRequest::new(call.prompt, member.chain);
             request.reasoning = member.reasoning;
-            request.timeout = Some(Duration::from_secs(call.timeout_secs.max(1)));
+            request.timeout =
+                (call.timeout_secs > 0).then(|| Duration::from_secs(call.timeout_secs));
             request.toolset = grounded.then(|| tool.toolset());
             request.capture = Some(CaptureSpec {
                 tool,

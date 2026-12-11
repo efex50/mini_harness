@@ -270,6 +270,7 @@ async fn connect_worker_with_shell_reattach(
             scope: false,
             skills: false,
             backends: Vec::new(),
+            ..WorkerCaps::default()
         },
         auth_mode: None,
         pubkey: None,
@@ -335,6 +336,7 @@ async fn connect_worker_with_caps(
             scope: false,
             skills: false,
             backends: Vec::new(),
+            ..WorkerCaps::default()
         },
         auth_mode: None,
         pubkey: None,
@@ -5011,6 +5013,7 @@ async fn worker_sessions_http_endpoints_step_up_and_audit() {
             scope: false,
             skills: false,
             backends: Vec::new(),
+            ..WorkerCaps::default()
         },
         auth_mode: None,
         pubkey: None,
@@ -5357,6 +5360,7 @@ async fn worker_files_http_endpoints_rbac_step_up_and_audit() {
             scope: false,
             skills: false,
             backends: Vec::new(),
+            ..WorkerCaps::default()
         },
         auth_mode: None,
         pubkey: None,
@@ -6885,4 +6889,252 @@ async fn task_lease_grant_and_revoke_are_signed_admin_only_and_audited() {
     assert!(audit.body.contains("worker.lease.grant"), "{}", audit.body);
     assert!(audit.body.contains("worker.lease.revoke"), "{}", audit.body);
     worker.abort();
+}
+
+struct SettingsEnvGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    prev_cfg: Option<std::ffi::OsString>,
+    prev_accounts: Option<std::ffi::OsString>,
+}
+
+impl SettingsEnvGuard {
+    async fn enter(config_dir: &std::path::Path, accounts_dir: &std::path::Path) -> Self {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let lock = LOCK.lock().await;
+        let prev_cfg = std::env::var_os("MINI_HARNESS_CONFIG_DIR");
+        let prev_accounts = std::env::var_os("MINI_HARNESS_ACCOUNTS_DIR");
+        // SAFETY: serialized via LOCK across env-mutating tests and restored on Drop.
+        unsafe {
+            std::env::set_var("MINI_HARNESS_CONFIG_DIR", config_dir);
+            std::env::set_var("MINI_HARNESS_ACCOUNTS_DIR", accounts_dir);
+        }
+        Self {
+            _lock: lock,
+            prev_cfg,
+            prev_accounts,
+        }
+    }
+}
+
+impl Drop for SettingsEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores original environment values on exit/panic.
+        unsafe {
+            match &self.prev_cfg {
+                Some(v) => std::env::set_var("MINI_HARNESS_CONFIG_DIR", v),
+                None => std::env::remove_var("MINI_HARNESS_CONFIG_DIR"),
+            }
+            match &self.prev_accounts {
+                Some(v) => std::env::set_var("MINI_HARNESS_ACCOUNTS_DIR", v),
+                None => std::env::remove_var("MINI_HARNESS_ACCOUNTS_DIR"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn accounts_strategy_rbac_step_up_and_audit() {
+    let env_dir = TempDir::new().unwrap();
+    let config_dir = env_dir.path().join("config");
+    let accounts_dir = env_dir.path().join("accounts");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&accounts_dir).unwrap();
+    let settings_file = config_dir.join("settings.json");
+    std::fs::write(
+        &settings_file,
+        r#"{"compact_model":"haiku","show_thoughts":true,"design":{"panels":{}}}"#,
+    )
+    .unwrap();
+    let _env = SettingsEnvGuard::enter(&config_dir, &accounts_dir).await;
+
+    let h = spawn_harness_with(Some(Duration::from_millis(120))).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let auth_hdrs = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+
+    let initial = send_http(h.admin_addr, "GET", "/api/accounts", &auth_hdrs[..1], None).await;
+    assert_eq!(initial.status, 200, "{}", initial.body);
+    let initial_json = initial.json();
+    assert_eq!(initial_json["account_strategy"], "failover");
+    let strategies = initial_json["account_strategies"].as_array().unwrap();
+    assert!(strategies.contains(&json!("cache_robin")), "{strategies:?}");
+
+    for raw in ["cache_robin", "sticky_robin"] {
+        let body = json!({ "strategy": raw }).to_string();
+        let resp = send_http(
+            h.admin_addr,
+            "PATCH",
+            "/api/accounts/strategy",
+            &auth_hdrs,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{raw}: {}", resp.body);
+        assert_eq!(resp.json()["account_strategy"], "cache_robin");
+    }
+
+    for bad_body in [
+        json!({ "strategy": "bogus" }),
+        json!({ "strategy": "cache_robin", "extra": true }),
+        json!({}),
+    ] {
+        let s = bad_body.to_string();
+        let resp = send_http(
+            h.admin_addr,
+            "PATCH",
+            "/api/accounts/strategy",
+            &auth_hdrs,
+            Some(&s),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "{s}: {}", resp.body);
+    }
+
+    // Existing settings keys remain intact.
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+    assert_eq!(saved["account_strategy"], "cache_robin");
+    assert_eq!(saved["compact_model"], "haiku");
+    assert_eq!(saved["show_thoughts"], true);
+    assert_eq!(saved["design"], json!({"panels": {}}));
+
+    // Non-admin callers (viewer, operator) and group-scoped admins are denied with 403.
+    let mut denied_tokens = Vec::new();
+    for (name, level) in [
+        ("acct-viewer", "viewer"),
+        ("acct-op", "operator"),
+        ("acct-scoped", "admin"),
+    ] {
+        let tok_body = json!({
+            "name": name,
+            "role": "admin",
+            "admin_level": level,
+            "ttl_secs": 3600,
+        })
+        .to_string();
+        let tok_resp = send_http(
+            h.admin_addr,
+            "POST",
+            "/api/tokens",
+            &auth_hdrs,
+            Some(&tok_body),
+        )
+        .await;
+        assert_eq!(tok_resp.status, 201, "{}", tok_resp.body);
+        denied_tokens.push(tok_resp.json()["secret"].as_str().unwrap().to_string());
+    }
+    let grp_body = json!({
+        "subject": "token:acct-scoped",
+        "role": "admin",
+        "scope_tags": ["dept:finance"],
+    })
+    .to_string();
+    let grp_resp = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/groups",
+        &auth_hdrs,
+        Some(&grp_body),
+    )
+    .await;
+    assert_eq!(grp_resp.status, 201, "{}", grp_resp.body);
+
+    for secret in &denied_tokens {
+        let b = format!("Bearer {secret}");
+        let h_get = [("Authorization", b.as_str())];
+        let g = send_http(h.admin_addr, "GET", "/api/accounts", &h_get, None).await;
+        assert_eq!(g.status, 403, "GET /api/accounts: {}", g.body);
+
+        let h_patch = [
+            ("Authorization", b.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let p_body = json!({ "strategy": "failover" }).to_string();
+        let p = send_http(
+            h.admin_addr,
+            "PATCH",
+            "/api/accounts/strategy",
+            &h_patch,
+            Some(&p_body),
+        )
+        .await;
+        assert_eq!(p.status, 403, "PATCH /api/accounts/strategy: {}", p.body);
+    }
+
+    // Cookie session step-up enforcement.
+    let login_payload = json!({ "token": ADMIN_TOKEN }).to_string();
+    let login = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/login",
+        &[("Content-Type", "application/json")],
+        Some(&login_payload),
+    )
+    .await;
+    assert_eq!(login.status, 200);
+    let csrf = login.json()["csrf"].as_str().unwrap().to_string();
+    let cookie_kv = login
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let origin = format!("http://{}", h.admin_addr);
+    let cookie_hdrs = [
+        ("Cookie", cookie_kv.as_str()),
+        ("Origin", origin.as_str()),
+        ("X-MH-CSRF", csrf.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let patch_failover = json!({ "strategy": "failover" }).to_string();
+    let stale = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/accounts/strategy",
+        &cookie_hdrs,
+        Some(&patch_failover),
+    )
+    .await;
+    assert_eq!(stale.status, 403, "{}", stale.body);
+    assert_eq!(stale.json()["step_up_required"], true);
+
+    let reauth = send_http(
+        h.admin_addr,
+        "POST",
+        "/api/reauth",
+        &cookie_hdrs,
+        Some(&login_payload),
+    )
+    .await;
+    assert_eq!(reauth.status, 200, "{}", reauth.body);
+    let fresh = send_http(
+        h.admin_addr,
+        "PATCH",
+        "/api/accounts/strategy",
+        &cookie_hdrs,
+        Some(&patch_failover),
+    )
+    .await;
+    assert_eq!(fresh.status, 200, "{}", fresh.body);
+    assert_eq!(fresh.json()["account_strategy"], "failover");
+
+    let audit = send_http(
+        h.admin_addr,
+        "GET",
+        "/api/audit?limit=100",
+        &auth_hdrs[..1],
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, 200);
+    assert!(
+        audit.body.contains("accounts.strategy.updated"),
+        "{}",
+        audit.body
+    );
 }

@@ -70,8 +70,10 @@ mod connection;
 mod ctl;
 mod ctl_ops;
 mod exec;
+pub(crate) mod origin;
 mod shell;
 mod tasks;
+mod tg_relay;
 mod transport;
 
 #[allow(unused_imports)]
@@ -137,8 +139,16 @@ pub struct FleetState {
     pair_attempts: std::sync::Mutex<HashMap<IpAddr, (Instant, u32)>>,
     fleet_events: broadcast::Sender<FleetEvent>,
     telegram_hub: std::sync::RwLock<Option<Arc<crate::telegram::TelegramHub>>>,
-    /// Project registry (`<data>/projects.json`).
+    /// Persistent SQLite database (`<data>/mini_harness.db`) when configured.
+    db: Option<Arc<crate::db::ServerDb>>,
+    /// Project registry (`<data>/projects.json` or SQLite `projects`).
     pub projects: Arc<crate::projects::ProjectRegistry>,
+    /// In-memory reply-origin capability registry for Middle Manager -> Telegram relay.
+    pub origins: Arc<origin::OriginRegistry>,
+    /// Per-project turn exclusion gate shared by Telegram routing and MainAgent handoffs.
+    pub project_gate: Arc<crate::project_gate::ProjectGate>,
+    /// Dedicated bounded MM -> Telegram relay channel (cap 64; never `admin_events_tx`).
+    tg_relay_tx: OnceLock<mpsc::Sender<crate::telegram::relay::RelayRequest>>,
     /// Secret-blind machine provisioning (`<data>/provision.json`).
     pub provision: Arc<crate::provision::ProvisionBroker>,
     main_hub: std::sync::RwLock<Option<Arc<crate::main_agent::MainAgentHub>>>,
@@ -147,6 +157,7 @@ pub struct FleetState {
     acp_slots: Arc<Semaphore>,
     conn_seq: AtomicU64,
     task_seq: AtomicU64,
+    probe_seq: AtomicU64,
 }
 
 /// Unified administrative facade shared by the TCP fleet server and HTTP web admin panel.
@@ -305,6 +316,10 @@ pub struct TaskProject {
     pub project_id: String,
     pub subdir: String,
     pub permission: PermissionMode,
+    pub net_policy: harness_core::net_policy::NetPolicy,
+    pub podman_policy: harness_core::net_policy::PodmanPolicy,
+    pub git_policy: harness_core::net_policy::GitPolicy,
+    pub podman_limits: harness_core::net_policy::PodmanLimits,
 }
 
 #[derive(Debug, Default)]
@@ -395,15 +410,43 @@ impl FleetState {
     /// Creates a new fleet registry, returning an error if loading `cfg.token_store_path` fails.
     pub fn try_new(cfg: FleetServerConfig, fallback_token: Option<String>) -> Result<Self> {
         let max_acp = cfg.max_acp.max(1);
-        let tokens = Arc::new(TokenStore::new(
-            cfg.token_store_path.clone(),
-            fallback_token,
-            cfg.worker_token.clone(),
-            cfg.ctl_token.clone(),
-        )?);
-        let audit = Arc::new(match cfg.audit_log_path.as_ref() {
-            Some(path) => AuditLog::open(path)?,
-            None => AuditLog::memory(),
+        let db = match cfg.token_store_path.as_deref() {
+            Some(token_path) => {
+                let data_dir = token_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let db_path = data_dir.join(crate::db::DB_FILE_NAME);
+                let db = Arc::new(crate::db::ServerDb::open(&db_path)?);
+                let legacy = crate::db::LegacyJsonPaths::from_data_dir(data_dir, Some(token_path));
+                let report = crate::db::import_legacy_json(&db, &legacy)?;
+                let imported = report.total_imported();
+                if imported > 0 {
+                    eprintln!("[db] imported {imported} legacy JSON record(s) into SQLite");
+                }
+                Some(db)
+            }
+            None => None,
+        };
+        let tokens = Arc::new(match db.as_ref() {
+            Some(db) => TokenStore::new_with_db(
+                cfg.token_store_path.clone(),
+                fallback_token,
+                cfg.worker_token.clone(),
+                cfg.ctl_token.clone(),
+                Arc::clone(db),
+            )?,
+            None => TokenStore::new(
+                cfg.token_store_path.clone(),
+                fallback_token,
+                cfg.worker_token.clone(),
+                cfg.ctl_token.clone(),
+            )?,
+        });
+        let audit = Arc::new(match (cfg.audit_log_path.as_ref(), db.as_ref()) {
+            (Some(path), Some(db)) => AuditLog::open_with_db(path, Arc::clone(db))?,
+            (Some(path), None) => AuditLog::open(path)?,
+            (None, _) => AuditLog::memory(),
         });
         let registry = Arc::new(ConnRegistry::with_audit(Arc::clone(&audit)));
         let inventory = Arc::new(match cfg.token_store_path.as_deref() {
@@ -424,9 +467,13 @@ impl FleetState {
         let lease_key = super::leases::LeaseKey::open(cfg.token_store_path.as_deref())?;
         let sibling =
             |name| crate::fleet::store_util::sibling(cfg.token_store_path.as_deref(), name);
-        let projects = Arc::new(crate::projects::ProjectRegistry::open(sibling(
-            "projects.json",
-        ))?);
+        let projects = Arc::new(match db.as_ref() {
+            Some(db) => crate::projects::ProjectRegistry::open_with_db(
+                sibling("projects.json"),
+                Arc::clone(db),
+            )?,
+            None => crate::projects::ProjectRegistry::open(sibling("projects.json"))?,
+        });
         let provision = Arc::new(crate::provision::ProvisionBroker::open(sibling(
             "provision.json",
         ))?);
@@ -470,13 +517,18 @@ impl FleetState {
             pair_attempts: std::sync::Mutex::new(HashMap::new()),
             fleet_events,
             telegram_hub: std::sync::RwLock::new(None),
+            db,
             projects,
+            origins: Arc::new(origin::OriginRegistry::new()),
+            project_gate: Arc::new(crate::project_gate::ProjectGate::new()),
+            tg_relay_tx: OnceLock::new(),
             provision,
             main_hub: std::sync::RwLock::new(None),
             scope_ledger: std::sync::Mutex::new(HashMap::new()),
             acp_slots: Arc::new(Semaphore::new(max_acp)),
             conn_seq: AtomicU64::new(1),
             task_seq: AtomicU64::new(now_ms().max(1)),
+            probe_seq: AtomicU64::new(1),
         })
     }
 
@@ -498,6 +550,11 @@ impl FleetState {
         }
     }
 
+    /// Returns the shared SQLite handle when server persistence is configured.
+    pub fn db(&self) -> Option<Arc<crate::db::ServerDb>> {
+        self.db.clone()
+    }
+
     /// Subscribes to internal fleet broadcast events (RMM alerts, approvals, enrollments).
     pub fn subscribe_fleet_events(&self) -> broadcast::Receiver<FleetEvent> {
         self.fleet_events.subscribe()
@@ -514,6 +571,17 @@ impl FleetState {
             .telegram_hub
             .write()
             .expect("telegram_hub lock poisoned") = hub;
+    }
+
+    /// Registers the dedicated bounded Middle Manager -> Telegram relay sender.
+    pub fn set_tg_relay(&self, tx: mpsc::Sender<crate::telegram::relay::RelayRequest>) -> bool {
+        self.tg_relay_tx.set(tx).is_ok()
+    }
+
+    pub(super) fn tg_relay_tx(
+        &self,
+    ) -> Option<&mpsc::Sender<crate::telegram::relay::RelayRequest>> {
+        self.tg_relay_tx.get()
     }
 
     /// Returns the attached Telegram Bot API hub, if any.
@@ -968,10 +1036,22 @@ impl TaskHandle {
     }
 
     /// Waits for the task to finish (worker `fleet/task_done`, disconnect, cancel or timeout).
-    pub async fn wait(mut self) -> std::result::Result<Value, (i64, String)> {
+    /// When `timeout_secs == 0`, no timeout deadline is enforced.
+    pub async fn wait(self) -> std::result::Result<Value, (i64, String)> {
+        self.wait_with_grace(Duration::from_secs(15)).await
+    }
+
+    pub(crate) async fn wait_with_grace(
+        mut self,
+        grace: Duration,
+    ) -> std::result::Result<Value, (i64, String)> {
         let done_rx = self.done_rx.take().expect("wait called once");
-        let deadline = Duration::from_secs(self.timeout_secs.saturating_add(15));
-        let res = tokio::time::timeout(deadline, done_rx).await;
+        let res = if self.timeout_secs == 0 {
+            Ok(done_rx.await)
+        } else {
+            let deadline = Duration::from_secs(self.timeout_secs).saturating_add(grace);
+            tokio::time::timeout(deadline, done_rx).await
+        };
         self.finished = true;
         let _ = self.state.finish_task(&self.task_id);
         match res {

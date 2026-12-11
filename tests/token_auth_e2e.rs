@@ -115,6 +115,7 @@ async fn send_worker_hello(
             scope: false,
             skills: false,
             backends: Vec::new(),
+            ..WorkerCaps::default()
         },
         auth_mode: None,
         pubkey: None,

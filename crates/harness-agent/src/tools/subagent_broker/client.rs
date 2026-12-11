@@ -139,6 +139,7 @@ where
 {
     use tokio::io::{AsyncWriteExt, BufReader};
 
+    let parent_account = crate::accounts::current_parent_account();
     let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -146,6 +147,7 @@ where
         "params": {
             "token": client.token,
             "parent_task": client.parent_task,
+            "parent_account": parent_account,
             "depth": depth.max(client.depth),
             "spec": spec,
             "workspace_root": workspace_root,

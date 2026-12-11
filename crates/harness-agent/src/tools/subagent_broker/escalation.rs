@@ -1,3 +1,5 @@
+use harness_core::net_policy::{NetPolicy, PodmanPolicy};
+
 use super::*;
 
 /// What a subagent asks permission for.
@@ -16,6 +18,9 @@ pub enum EscalationKind {
         level: ScopeLevel,
         ttl_secs: u64,
     },
+    /// Isolated browser access. A distinct variant so that no agent-chosen tool title can pass
+    /// for it (or turn its approval into another permission).
+    Browser { ttl_secs: u64, max_actions: u32 },
 }
 
 /// Distance of a path from the requesting agent (plan §5.1).
@@ -86,6 +91,10 @@ impl EscalationRequest {
                 ttl_secs,
                 ..
             } => json!([self.task_id, "scope", path_canon, access, ttl_secs]),
+            EscalationKind::Browser {
+                ttl_secs,
+                max_actions,
+            } => json!([self.task_id, "browser", ttl_secs, max_actions]),
         };
         sha256_hex(bound.to_string().as_bytes())
     }
@@ -112,6 +121,17 @@ impl EscalationDecision {
             reason: reason.into(),
         }
     }
+}
+
+/// Who produced the verdict of [`Broker::escalate_with_origin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalationDecider {
+    /// The parent agent that spawned the requester (`task` is `None` for a top-level parent).
+    Parent { task: Option<u64> },
+    /// The root decider of the session tree (the human approval route).
+    Root,
+    /// The harness itself (caps, denial cache, no decider); nobody was asked.
+    Harness,
 }
 
 pub type EscalationFuture = Pin<Box<dyn Future<Output = EscalationDecision> + Send>>;
@@ -337,6 +357,18 @@ impl Drop for PendingSlot<'_> {
     }
 }
 
+/// Whether the human-set policies of `guard` leave room for a browser at all.
+fn browser_ceiling_open(guard: &WorkspaceGuard) -> bool {
+    guard.scope().net_policy() != NetPolicy::Off
+        && guard.scope().podman_policy() != PodmanPolicy::Off
+}
+
+/// A parent agent may only pass on a browser that the human already enabled outright. Under
+/// `ask` its approval would be an agent approving what only a human may.
+fn browser_parent_may_approve(guard: &WorkspaceGuard) -> bool {
+    guard.scope().net_policy() == NetPolicy::On && guard.scope().podman_policy() == PodmanPolicy::On
+}
+
 /// The grant the harness hands out: the requested path, never wider or longer than asked.
 pub(super) fn bounded_grant(
     req: &EscalationRequest,
@@ -416,7 +448,8 @@ impl Broker {
     }
 
     /// A parent agent's answer to an L1 request. Only the parent that spawned the requester may
-    /// answer, and a grant beyond its own scope is forwarded to the root instead.
+    /// answer, and a grant beyond its own scope (or any browser grant without an `on` / `on`
+    /// policy) is forwarded to the root instead.
     pub fn decide(
         &self,
         request_id: &str,
@@ -437,6 +470,21 @@ impl Broker {
                 EscalationDecision::deny("denied by the parent agent"),
                 "denied",
             )
+        } else if matches!(entry.request.kind, EscalationKind::Browser { .. }) {
+            // A parent may only approve within its own human-set ceiling.
+            if browser_parent_may_approve(caller_guard) {
+                (EscalationDecision::Grant { grant: None }, "granted")
+            } else if browser_ceiling_open(caller_guard) {
+                (
+                    EscalationDecision::ForwardUp,
+                    "only a human may approve this browser; forwarded to the root decider",
+                )
+            } else {
+                (
+                    EscalationDecision::deny("net or podman policy is off"),
+                    "denied (your net or podman policy is off)",
+                )
+            }
         } else if matches!(
             &entry.request.kind,
             EscalationKind::Scope { path_canon, access, .. }
@@ -461,8 +509,18 @@ impl Broker {
     pub async fn escalate(
         &self,
         binding: &EscalationBinding,
-        mut req: EscalationRequest,
+        req: EscalationRequest,
     ) -> EscalationDecision {
+        self.escalate_with_origin(binding, req).await.0
+    }
+
+    /// Like [`Broker::escalate`], also naming who produced the verdict.
+    pub async fn escalate_with_origin(
+        &self,
+        binding: &EscalationBinding,
+        mut req: EscalationRequest,
+    ) -> (EscalationDecision, EscalationDecider) {
+        let unasked = |decision: EscalationDecision| (decision, EscalationDecider::Harness);
         req.task_id = binding.task_id;
         req.depth = binding.depth;
         req.reason = truncate_bytes(&req.reason, MAX_REASON_BYTES);
@@ -477,6 +535,8 @@ impl Broker {
             EscalationKind::Tool {
                 title, args_hash, ..
             } => (format!("tool:{title}:{args_hash}"), None),
+            // One key whatever the budget, so a denial cannot be re-asked with other numbers.
+            EscalationKind::Browser { .. } => ("browser".to_string(), None),
             EscalationKind::Scope {
                 path_canon,
                 access,
@@ -485,7 +545,9 @@ impl Broker {
             } => {
                 let path = Path::new(path_canon.as_str());
                 if !std::fs::canonicalize(path).is_ok_and(|c| c.as_os_str() == path.as_os_str()) {
-                    return EscalationDecision::deny("path is not canonical on this host");
+                    return unasked(EscalationDecision::deny(
+                        "path is not canonical on this host",
+                    ));
                 }
                 *ttl_secs = (*ttl_secs).clamp(1, SCOPE_GRANT_MAX_TTL_SECS);
                 *level = match &binding.guard {
@@ -499,7 +561,7 @@ impl Broker {
                     None => ScopeLevel::L3,
                 };
                 if *level == ScopeLevel::L0 {
-                    return EscalationDecision::Grant { grant: None };
+                    return unasked(EscalationDecision::Grant { grant: None });
                 }
                 // The parent's own grants are part of its scope too.
                 if parent.is_some_and(|p| p.can_delegate(path, *access)) {
@@ -512,17 +574,19 @@ impl Broker {
         let _slot = {
             let mut ledger = lock(&binding.ledger);
             if ledger.denied.contains(&key) {
-                return EscalationDecision::deny("already denied for this task; do not ask again");
+                return unasked(EscalationDecision::deny(
+                    "already denied for this task; do not ask again",
+                ));
             }
             if ledger.total >= MAX_TOTAL_ESCALATIONS {
-                return EscalationDecision::deny(format!(
+                return unasked(EscalationDecision::deny(format!(
                     "escalation limit reached ({MAX_TOTAL_ESCALATIONS} per task)"
-                ));
+                )));
             }
             if ledger.pending >= MAX_PENDING_ESCALATIONS {
-                return EscalationDecision::deny(format!(
+                return unasked(EscalationDecision::deny(format!(
                     "too many pending escalations (max {MAX_PENDING_ESCALATIONS}); wait for an answer"
-                ));
+                )));
             }
             ledger.total += 1;
             ledger.pending += 1;
@@ -535,12 +599,23 @@ impl Broker {
         };
 
         let mut decision = EscalationDecision::ForwardUp;
-        if scope_level == Some(ScopeLevel::L1)
-            && let (Some(decider), Some(parent_guard)) = (&binding.parent, parent)
-            && let EscalationKind::Scope {
+        let mut decided_by = EscalationDecider::Root;
+        // What the parent agent may be asked, and how it is announced.
+        let for_parent = parent.and_then(|parent_guard| match &req.kind {
+            EscalationKind::Scope {
                 path_canon, access, ..
-            } = &req.kind
-            && parent_guard.can_delegate(Path::new(path_canon), *access)
+            } if scope_level == Some(ScopeLevel::L1)
+                && parent_guard.can_delegate(Path::new(path_canon), *access) =>
+            {
+                Some(("scope_request", path_canon.clone()))
+            }
+            EscalationKind::Browser { .. } if browser_parent_may_approve(parent_guard) => {
+                Some(("scope_request", "browser".to_string()))
+            }
+            _ => None,
+        });
+        if let (Some(decider), Some(parent_guard), Some((tool, subject))) =
+            (&binding.parent, parent, for_parent)
         {
             let (tx, rx) = tokio::sync::oneshot::channel();
             lock(&self.pending_l1).insert(
@@ -559,13 +634,16 @@ impl Broker {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                 kind: "escalation".to_string(),
-                tool: Some("scope_request".to_string()),
-                summary: Some(format!("{} {path_canon}", req.request_id)),
+                tool: Some(tool.to_string()),
+                summary: Some(format!("{} {subject}", req.request_id)),
                 text: None,
                 is_error: false,
             });
             let timeout = *lock(&self.l1_timeout);
             if let Ok(Ok(answer)) = tokio::time::timeout(timeout, rx).await {
+                if !matches!(answer, EscalationDecision::ForwardUp) {
+                    decided_by = EscalationDecider::Parent { task: decider.task };
+                }
                 decision = answer;
             }
             lock(&self.pending_l1).remove(&req.request_id);
@@ -574,12 +652,14 @@ impl Broker {
         if matches!(decision, EscalationDecision::ForwardUp) {
             let Some(context) = &binding.context else {
                 // Not a verdict, so not cached.
-                return EscalationDecision::deny("no decider is available for this request");
+                return unasked(EscalationDecision::deny(
+                    "no decider is available for this request",
+                ));
             };
             decision = context.escalator.escalate(req.clone()).await;
         }
 
-        match decision {
+        let decision = match decision {
             EscalationDecision::Grant { grant } => EscalationDecision::Grant {
                 grant: scope_level.and_then(|level| bounded_grant(&req, level, grant.as_ref())),
             },
@@ -588,6 +668,48 @@ impl Broker {
                 EscalationDecision::Deny { reason }
             }
             EscalationDecision::ForwardUp => EscalationDecision::deny("no decider above this one"),
+        };
+        (decision, decided_by)
+    }
+}
+
+#[cfg(test)]
+mod browser_tier_tests {
+    use super::*;
+
+    #[test]
+    fn a_parent_under_ask_cannot_decide_a_browser_request() {
+        for (net, podman) in [
+            (NetPolicy::Ask, PodmanPolicy::Ask),
+            (NetPolicy::On, PodmanPolicy::Ask),
+            (NetPolicy::Ask, PodmanPolicy::On),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+            parent.scope().set_net_policy(net);
+            parent.scope().set_podman_policy(podman);
+            assert!(!browser_parent_may_approve(&parent));
+
+            // Even a request that is already queued for the parent is passed on.
+            let local = broker();
+            let kind = EscalationKind::Browser {
+                ttl_secs: 60,
+                max_actions: 1,
+            };
+            let request = EscalationRequest::new(1, 0, kind, "why");
+            let id = request.request_id.clone();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            lock(&local.pending_l1).insert(
+                id.clone(),
+                PendingL1 {
+                    request,
+                    owner_task: None,
+                    owner_root: parent.root().to_path_buf(),
+                    tx,
+                },
+            );
+            local.decide(&id, None, &parent, true).unwrap();
+            assert!(matches!(rx.try_recv(), Ok(EscalationDecision::ForwardUp)));
         }
     }
 }

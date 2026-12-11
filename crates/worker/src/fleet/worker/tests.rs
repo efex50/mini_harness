@@ -1548,6 +1548,12 @@ async fn worker_rpc_sessions_and_execute_resume_validation() {
         scope_grants: Vec::new(),
         permission: None,
         skills: Vec::new(),
+        net_policy: Default::default(),
+        podman_policy: Default::default(),
+        git_policy: harness_core::net_policy::GitPolicy::Off,
+        podman_limits: Default::default(),
+        origin: None,
+        allow_outside_workspace: false,
     };
     let (sr, err_msg) =
         execute_fleet_task(&rt, bad_params, crx, Arc::clone(&sid_slot), &mut None).await;
@@ -1570,12 +1576,65 @@ async fn worker_rpc_sessions_and_execute_resume_validation() {
         scope_grants: Vec::new(),
         permission: None,
         skills: Vec::new(),
+        net_policy: Default::default(),
+        podman_policy: Default::default(),
+        git_policy: harness_core::net_policy::GitPolicy::Off,
+        podman_limits: Default::default(),
+        origin: None,
+        allow_outside_workspace: false,
     };
     let (sr, err_msg) = execute_fleet_task(&rt, no_hist_params, crx2, sid_slot, &mut None).await;
     assert!(sr.is_none());
     assert!(err_msg.unwrap().contains("persist_history"));
 
     task.abort();
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn task_scope_carries_net_and_podman_policy() {
+    use harness_core::net_policy::{
+        GitPolicy, NetGrant, NetMode, NetPolicy, PodmanLimits, PodmanPolicy,
+    };
+
+    let mut params: RunTaskParams = serde_json::from_value(json!({
+        "task_id": "t-net",
+        "ticket": "tk",
+        "prompt": "hi",
+    }))
+    .expect("minimal params");
+    let scope = build_task_scope(&params);
+    assert_eq!(scope.net_policy(), NetPolicy::Off);
+    assert_eq!(scope.podman_policy(), PodmanPolicy::Off);
+    assert_eq!(scope.git_policy(), GitPolicy::Off);
+
+    params.net_policy = NetPolicy::Ask;
+    params.podman_policy = PodmanPolicy::On;
+    params.git_policy = GitPolicy::On;
+    params.podman_limits = PodmanLimits {
+        max_memory_mb: u32::MAX,
+        max_pids: 64,
+        ..Default::default()
+    };
+    let scope = build_task_scope(&params);
+    assert_eq!(scope.net_policy(), NetPolicy::Ask);
+    assert_eq!(scope.podman_policy(), PodmanPolicy::On);
+    assert_eq!(scope.git_policy(), GitPolicy::On);
+    assert_eq!(scope.podman_limits().max_pids, 64);
+    assert_eq!(scope.podman_limits(), params.podman_limits.clamped());
+
+    // The net session is bound to the task id: only its grant opens the network.
+    assert_eq!(scope.current_net().0, NetMode::None);
+    scope
+        .grant_net(NetGrant {
+            project_id: "p".into(),
+            session_id: "t-net".into(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+            approved_by: "admin".into(),
+            request_id: [1; 16],
+        })
+        .expect("grant under ask");
+    assert_eq!(scope.current_net().0, NetMode::UserNet);
 }
 
 #[tokio::test]
@@ -2850,4 +2909,310 @@ fn plan_resume_zero_ttl_disables_stale_check() {
     let entries = vec![resume_turn(RESUME_TEST_NOW - 200_000, 20)];
     let action = plan_resume(BackendPreset::Agy, &entries, None, RESUME_TEST_NOW, 0);
     assert_eq!(action, ResumeAction::Resume);
+}
+
+#[tokio::test]
+async fn probe_subdir_validates_dirs_files_missing_and_escapes() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("ws");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(root.join("proj/nested")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("notes.txt"), "hello").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("sym_out")).unwrap();
+        std::os::unix::fs::symlink(root.join("proj"), root.join("sym_in")).unwrap();
+    }
+
+    let mut cfg = test_worker_config(root.clone(), PermissionMode::AutoRead);
+    // ProbeSubdir must remain confined to root even if allow_outside_workspace is true.
+    cfg.allow_outside_workspace = true;
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    let probe = |req_id: u64, subdir: &str| {
+        let peer = peer.clone();
+        let subdir = subdir.to_string();
+        async move {
+            let val = peer
+                .request(
+                    PROBE_SUBDIR,
+                    serde_json::to_value(ProbeSubdirParams {
+                        req_id,
+                        subdir,
+                        create: false,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            serde_json::from_value::<ProbeSubdirResult>(val).unwrap()
+        }
+    };
+
+    assert_eq!(
+        probe(1, "proj/nested").await,
+        ProbeSubdirResult {
+            req_id: 1,
+            outcome: ProbeOutcome::Ok { is_dir: true },
+        }
+    );
+    assert_eq!(
+        probe(2, "notes.txt").await,
+        ProbeSubdirResult {
+            req_id: 2,
+            outcome: ProbeOutcome::Ok { is_dir: false },
+        }
+    );
+    assert_eq!(
+        probe(3, "missing_dir").await,
+        ProbeSubdirResult {
+            req_id: 3,
+            outcome: ProbeOutcome::NotFound,
+        }
+    );
+    assert_eq!(
+        probe(4, "../outside").await,
+        ProbeSubdirResult {
+            req_id: 4,
+            outcome: ProbeOutcome::OutsideRoot,
+        }
+    );
+    assert_eq!(
+        probe(5, "/etc").await,
+        ProbeSubdirResult {
+            req_id: 5,
+            outcome: ProbeOutcome::OutsideRoot,
+        }
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            probe(6, "sym_out").await,
+            ProbeSubdirResult {
+                req_id: 6,
+                outcome: ProbeOutcome::OutsideRoot,
+            }
+        );
+        assert_eq!(
+            probe(7, "sym_in").await,
+            ProbeSubdirResult {
+                req_id: 7,
+                outcome: ProbeOutcome::Ok { is_dir: true },
+            }
+        );
+    }
+
+    task.abort();
+}
+
+#[cfg(feature = "acp")]
+#[tokio::test]
+async fn worker_tg_sink_sends_resolves_times_out_and_cleans_up() {
+    use harness_agent::tools::tg_reply::TgReplySink;
+    use harness_core::fleet::proto::{
+        OriginRef, TG_SEND, TgSendError, TgSendOutcome, TgSendParams, TgSendResult,
+    };
+    use harness_core::sync::lock_or_recover;
+
+    let origin = OriginRef::generate().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pending: tg_relay::TgPendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let next_req_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+    let sink = tg_relay::WorkerTgSink::new(
+        origin.clone(),
+        tx.clone(),
+        Arc::clone(&pending),
+        Arc::clone(&next_req_id),
+    )
+    .with_timeout(Duration::from_millis(80));
+
+    // 1. Successful send & monotonic req_id.
+    let pending_c = Arc::clone(&pending);
+    let responder = tokio::spawn(async move {
+        let p1 = rx.recv().await.unwrap();
+        assert_eq!(p1.req_id, 1);
+        assert_eq!(p1.origin, origin);
+        assert_eq!(p1.text, "hello");
+        tg_relay::resolve_tg_result(
+            &pending_c,
+            TgSendResult {
+                req_id: p1.req_id,
+                outcome: TgSendOutcome::Sent,
+            },
+        );
+
+        let p2 = rx.recv().await.unwrap();
+        assert_eq!(p2.req_id, 2);
+        assert_eq!(p2.text, "rate");
+        tg_relay::resolve_tg_result(
+            &pending_c,
+            TgSendResult {
+                req_id: p2.req_id,
+                outcome: TgSendOutcome::Denied {
+                    reason: TgSendError::RateLimited {
+                        retry_after_secs: 5,
+                    },
+                },
+            },
+        );
+
+        // 3. Let req_id 3 time out without resolving.
+        let p3 = rx.recv().await.unwrap();
+        assert_eq!(p3.req_id, 3);
+
+        // 4. Dropped future: req_id 4 is received, then sink future is aborted.
+        let p4 = rx.recv().await.unwrap();
+        assert_eq!(p4.req_id, 4);
+    });
+
+    assert_eq!(TgReplySink::send(&sink, "hello".to_string()).await, Ok(()));
+    assert_eq!(
+        TgReplySink::send(&sink, "rate".to_string()).await,
+        Err(TgSendError::RateLimited {
+            retry_after_secs: 5
+        })
+    );
+    assert_eq!(
+        TgReplySink::send(&sink, "slow".to_string()).await,
+        Err(TgSendError::Unavailable)
+    );
+    assert!(lock_or_recover(&pending, "test").is_empty());
+
+    // Dropping an in-flight future cleans up its pending entry.
+    let sink_arc = Arc::new(sink);
+    let sink_task = Arc::clone(&sink_arc);
+    let handle = tokio::spawn(async move {
+        let _ = TgReplySink::send(sink_task.as_ref(), "aborted".to_string()).await;
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    handle.abort();
+    let _ = handle.await;
+    assert!(lock_or_recover(&pending, "test").is_empty());
+
+    responder.await.unwrap();
+
+    // Closed outbound channel returns Unavailable immediately and cleans up.
+    drop(tx);
+    let (closed_tx, closed_rx) = mpsc::unbounded_channel::<TgSendParams>();
+    drop(closed_rx);
+    let closed_sink = tg_relay::WorkerTgSink::new(
+        OriginRef::generate().unwrap(),
+        closed_tx,
+        Arc::clone(&pending),
+        Arc::clone(&next_req_id),
+    );
+    assert_eq!(
+        closed_sink.send_text("offline".to_string()).await,
+        Err(TgSendError::Unavailable)
+    );
+    assert!(lock_or_recover(&pending, "test").is_empty());
+
+    // End-to-end dispatch_tg_send over RpcClient duplex.
+    let (w_stream, s_stream) = tokio::io::duplex(16 * 1024);
+    let (w_read, w_write) = tokio::io::split(w_stream);
+    let (s_read, s_write) = tokio::io::split(s_stream);
+    let (w_rpc, _w_req, _w_notif) = RpcClient::spawn(w_read, w_write);
+    let (_s_rpc, mut s_req, _s_notif) = RpcClient::spawn(s_read, s_write);
+
+    let (e2e_tx, mut e2e_rx) = mpsc::unbounded_channel();
+    let e2e_pending: tg_relay::TgPendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let e2e_sink = tg_relay::WorkerTgSink::new(
+        OriginRef::generate().unwrap(),
+        e2e_tx,
+        Arc::clone(&e2e_pending),
+        Arc::new(std::sync::atomic::AtomicU64::new(10)),
+    );
+    let log = WorkerLog::new();
+    let pending_dispatch = Arc::clone(&e2e_pending);
+    let pump = tokio::spawn(async move {
+        while let Some(p) = e2e_rx.recv().await {
+            tg_relay::dispatch_tg_send(&w_rpc, &pending_dispatch, &log, p).await;
+        }
+    });
+    let server = tokio::spawn(async move {
+        let req = s_req.recv().await.unwrap();
+        assert_eq!(req.method, TG_SEND);
+        let params: TgSendParams = serde_json::from_value(req.params).unwrap();
+        assert_eq!(params.req_id, 10);
+        assert_eq!(params.text, "ping");
+        let res = TgSendResult {
+            req_id: params.req_id,
+            outcome: TgSendOutcome::Sent,
+        };
+        req.responder
+            .ok(serde_json::to_value(res).unwrap())
+            .await
+            .unwrap();
+    });
+
+    assert_eq!(e2e_sink.send_text("ping".to_string()).await, Ok(()));
+    server.await.unwrap();
+    drop(e2e_sink);
+    pump.await.unwrap();
+}
+
+#[test]
+fn effective_task_timeout_supports_zero_unlimited_and_positive_caps() {
+    // Worker max_task_secs == 0 (unlimited): 0 / None disables timeout; positive stays exact.
+    assert_eq!(fleet_task::effective_task_timeout_secs(Some(0), 0), None);
+    assert_eq!(fleet_task::effective_task_timeout_secs(None, 0), None);
+    assert_eq!(
+        fleet_task::effective_task_timeout_secs(Some(3600), 0),
+        Some(3600)
+    );
+    assert_eq!(
+        fleet_task::effective_task_timeout_secs(Some(45), 0),
+        Some(45)
+    );
+
+    // Worker max_task_secs > 0: explicit local ceiling still caps unlimited / larger requests.
+    assert_eq!(
+        fleet_task::effective_task_timeout_secs(Some(0), 600),
+        Some(600)
+    );
+    assert_eq!(
+        fleet_task::effective_task_timeout_secs(None, 600),
+        Some(600)
+    );
+    assert_eq!(
+        fleet_task::effective_task_timeout_secs(Some(3600), 600),
+        Some(600)
+    );
+    assert_eq!(
+        fleet_task::effective_task_timeout_secs(Some(120), 600),
+        Some(120)
+    );
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn worker_without_allow_outside_flag_never_grants_outside_access() {
+    let params: RunTaskParams = serde_json::from_value(json!({
+        "task_id": "t-escape",
+        "ticket": "tk",
+        "prompt": "hi",
+        "subdir": "proj-a",
+        "allow_outside_workspace": true,
+    }))
+    .expect("params with allow_outside_workspace");
+    assert!(params.allow_outside_workspace);
+
+    assert!(!scope::task_allow_outside(
+        params.subdir.is_some(),
+        params.allow_outside_workspace,
+        false,
+    ));
+    assert!(!scope::task_allow_outside(
+        false,
+        params.allow_outside_workspace,
+        false,
+    ));
+    assert!(scope::task_allow_outside(
+        params.subdir.is_some(),
+        params.allow_outside_workspace,
+        true,
+    ));
+    assert!(!scope::task_allow_outside(true, false, true));
 }

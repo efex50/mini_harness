@@ -46,6 +46,7 @@ pub struct TranscriptBlock {
 pub enum TranscriptOp {
     Append { block: TranscriptBlock },
     Delta { id: BlockId, text: String },
+    UpdateTitle { id: BlockId, title: String },
     Finish { id: BlockId, status: FinishStatus },
     Clear,
 }
@@ -79,6 +80,15 @@ pub enum NoticeLevel {
     Error,
 }
 
+/// One prompt or slash command waiting in the turn queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedItem {
+    /// Stable monotonic identifier (avoids index races between UI and core).
+    pub id: u64,
+    /// Single-line display preview of the queued prompt/command.
+    pub text: String,
+}
+
 /// Session facts shown in prompts and status lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
@@ -91,6 +101,9 @@ pub struct StatusSnapshot {
     pub busy: bool,
     /// Owned by the core, like `busy`.
     pub queued: usize,
+    /// Owned by the core; previews of queued items in FIFO order.
+    #[serde(default)]
+    pub queued_items: Vec<QueuedItem>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +147,12 @@ pub struct Catalog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplCommand {
     Submit(String),
+    /// Submit immediately: preempts any running turn without clearing the rest of the queue.
+    SubmitNow(String),
+    /// Promote a queued item (by stable id) to run immediately, preempting any running turn.
+    SendQueuedNow(u64),
+    /// Remove a queued item (by stable id) in any phase.
+    DropQueued(u64),
     Cancel,
     DecideApproval {
         id: u64,
@@ -215,6 +234,12 @@ pub enum SessionEvent {
         call_id: String,
         title: String,
     },
+    /// Updated title for an already open tool call.
+    ToolTitle {
+        turn: u64,
+        call_id: String,
+        title: String,
+    },
     /// A chunk of tool output, appended to earlier chunks.
     ToolDelta {
         turn: u64,
@@ -249,6 +274,7 @@ impl SessionEvent {
             Self::TextDelta { turn, .. }
             | Self::ThoughtDelta { turn, .. }
             | Self::ToolStart { turn, .. }
+            | Self::ToolTitle { turn, .. }
             | Self::ToolDelta { turn, .. }
             | Self::ToolEnd { turn, .. }
             | Self::TurnEnd { turn }

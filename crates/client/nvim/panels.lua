@@ -1,6 +1,12 @@
 -- Hidden panel buffers, patch application and terminal windows.
 local M = {}
 
+local safe = package.loaded['mh.safe']
+if not safe then
+  safe = dofile(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)) .. '/safe.lua')
+  package.loaded['mh.safe'] = safe
+end
+
 local NAMES = {
   chat = true,
   workers = true,
@@ -31,13 +37,13 @@ end
 
 local function scratch(name)
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = 'nofile'
-  vim.bo[buf].bufhidden = 'hide'
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].undolevels = -1
-  vim.bo[buf].modeline = false
-  vim.bo[buf].filetype = 'mh_' .. name
-  vim.bo[buf].modifiable = false
+  safe.set_bo(buf, 'buftype', 'nofile')
+  safe.set_bo(buf, 'bufhidden', 'hide')
+  safe.set_bo(buf, 'swapfile', false)
+  safe.set_bo(buf, 'undolevels', -1)
+  safe.set_bo(buf, 'modeline', false)
+  safe.set_bo(buf, 'filetype', 'mh_' .. name)
+  safe.set_bo(buf, 'modifiable', false)
   vim.api.nvim_buf_set_name(buf, 'mh://' .. name .. '/' .. buf)
   return buf
 end
@@ -63,7 +69,8 @@ function M.rev(name)
 end
 
 function M.apply(patch)
-  if not NAMES[patch.panel] or patch.panel == 'term' then
+  patch = safe.tbl(patch)
+  if not NAMES[patch.panel] or patch.panel == 'term' or type(patch.rev) ~= 'number' then
     return
   end
   local buf = M.get(patch.panel)
@@ -91,9 +98,7 @@ function M.apply(patch)
   if marks.clear then
     vim.api.nvim_buf_clear_namespace(buf, ns, patch.start, -1)
   end
-  vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, patch.start, patch['end'], false, patch.lines or {})
-  vim.bo[buf].modifiable = false
+  safe.set_lines(buf, patch.start, patch['end'], patch.lines or {})
 
   for _, mark in ipairs(marks.marks or {}) do
     pcall(vim.api.nvim_buf_set_extmark, buf, ns, mark.line, mark.col, {
@@ -107,7 +112,7 @@ function M.apply(patch)
   if patch.panel == 'chat' or patch.panel == 'logs' then
     local new_count = vim.api.nvim_buf_line_count(buf)
     for _, win in ipairs(follow) do
-      vim.api.nvim_win_set_cursor(win, { new_count, 0 })
+      safe.set_cursor(win, { new_count, 0 })
     end
   end
 end
@@ -138,15 +143,16 @@ function M.toggle(name)
   end
   local win = vim.fn.bufwinid(bufs[name])
   if #vim.api.nvim_tabpage_list_wins(0) > 1 then
-    vim.api.nvim_win_close(win, false)
+    safe.close_win(win, false)
   elseif name ~= 'chat' then
     vim.api.nvim_win_set_buf(win, M.get('chat'))
   end
 end
 
 function M.toast(params)
+  params = safe.tbl(params)
   local levels = { info = vim.log.levels.INFO, warn = vim.log.levels.WARN, error = vim.log.levels.ERROR }
-  vim.notify(params.msg, levels[params.level] or vim.log.levels.INFO)
+  vim.notify(safe.str(params.msg), levels[params.level] or vim.log.levels.INFO)
 end
 
 -- Only the harness binary itself may be run, always as an argv list (no shell).
@@ -163,6 +169,7 @@ function M.valid_command(cmd)
 end
 
 function M.open_term(params)
+  params = safe.tbl(params)
   if not M.valid_command(params.cmd) then
     vim.notify('refused to run an unexpected terminal command', vim.log.levels.ERROR)
     return
@@ -170,12 +177,12 @@ function M.open_term(params)
   local old = bufs.term
   if old and vim.api.nvim_buf_is_valid(old) then
     for _, win in ipairs(vim.fn.win_findbuf(old)) do
-      pcall(vim.api.nvim_win_close, win, false)
+      safe.close_win(win, false)
     end
   end
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = 'hide'
-  vim.bo[buf].modeline = false
+  safe.set_bo(buf, 'bufhidden', 'hide')
+  safe.set_bo(buf, 'modeline', false)
   bufs.term = buf
   vim.api.nvim_open_win(buf, true, { split = 'below', win = -1, height = math.max(10, math.floor(vim.o.lines / 2)) })
   vim.fn.jobstart(params.cmd, { term = true, cwd = params.cwd })

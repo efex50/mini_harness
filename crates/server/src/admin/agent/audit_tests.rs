@@ -626,3 +626,348 @@ async fn g16_agent_cannot_create_never_expiring_or_unscoped_tokens() {
         Some(vec!["list".to_string()])
     );
 }
+
+#[tokio::test]
+async fn main_agent_auto_all_approves_fleet_with_level_check_and_never_skips_update_request() {
+    use crate::main_agent::{MainAgentOptions, MainApprovalMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let cfg = AdminAgentConfig {
+        default_backend: BackendPreset::Custom,
+        custom_cmd: Some("false".to_string()),
+        fleet_addr: "127.0.0.1:1".to_string(),
+        fleet_tls: None,
+        ..AdminAgentConfig::default()
+    };
+    let options = MainAgentOptions {
+        root: Some(dir.path().join("main_agent")),
+        ..Default::default()
+    };
+    let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+    state.set_main_hub(Arc::clone(&hub));
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]").unwrap();
+    hub.configure_update(
+        crate::update::UpdateConfig {
+            source_repo: repo.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        dir.path().to_path_buf(),
+    );
+
+    hub.set_approval_mode(MainApprovalMode::AutoAll).unwrap();
+
+    // G11: even in AutoAll, a Viewer prompt does not satisfy fleet exec's Operator requirement.
+    set_principal(hub.agent(), AdminLevel::Viewer);
+    let a_viewer = Arc::clone(hub.agent());
+    let viewer_run = tokio::spawn(async move {
+        a_viewer
+            .handle_admin_tool_call(&json!({
+                "name": "fleet",
+                "arguments": { "action": "exec", "selector": "all", "command": "id" }
+            }))
+            .await
+            .unwrap()
+    });
+    let req_id = wait_pending(hub.agent()).await;
+    assert_eq!(
+        hub.agent().status().pending_approvals[0].required_level,
+        AdminLevel::Operator
+    );
+    assert_eq!(
+        hub.agent()
+            .approve(&req_id, false, &principal(AdminLevel::Operator)),
+        ApproveOutcome::Resolved
+    );
+    let viewer_out = viewer_run.await.unwrap();
+    assert_eq!(viewer_out["isError"], true);
+    assert_eq!(viewer_out["output"], "Action denied by operator.");
+
+    // Operator principal satisfies G11 -> fleet exec auto-approves under AutoAll.
+    set_principal(hub.agent(), AdminLevel::Operator);
+    let _op_out = hub
+        .agent()
+        .handle_admin_tool_call(&json!({
+            "name": "fleet",
+            "arguments": { "action": "exec", "selector": "all", "command": "id" }
+        }))
+        .await
+        .unwrap();
+    assert!(hub.agent().pending_approvals.lock().unwrap().is_empty());
+    let approval_recs = records(&state, "admin_agent.approval");
+    assert!(
+        approval_recs.iter().any(|r| {
+            r.outcome == AuditOutcome::Ok
+                && r.detail["tool"] == "fleet"
+                && r.detail["by"] == "policy"
+                && r.detail["source"] == "main-mode:auto-all"
+        }),
+        "expected policy auto-approval audit for fleet: {approval_recs:?}"
+    );
+
+    // `update_request` is NEVER skipped by AutoAll, even for an Admin principal.
+    set_principal(hub.agent(), AdminLevel::Admin);
+    let a_admin = Arc::clone(hub.agent());
+    let update_run = tokio::spawn(async move {
+        a_admin
+            .handle_admin_tool_call(&json!({
+                "name": "update_request",
+                "arguments": { "action": "request", "mode": "source", "pull": false }
+            }))
+            .await
+            .unwrap()
+    });
+    let upd_req_id = wait_pending(hub.agent()).await;
+    let upd_view = &hub.agent().status().pending_approvals[0];
+    assert_eq!(upd_view.tool, "update_request");
+    assert_eq!(upd_view.required_level, AdminLevel::Admin);
+    assert_eq!(
+        hub.agent()
+            .approve(&upd_req_id, false, &principal(AdminLevel::Admin)),
+        ApproveOutcome::Resolved
+    );
+    let upd_out = update_run.await.unwrap();
+    assert_eq!(upd_out["isError"], true);
+    assert_eq!(upd_out["output"], "Action denied by operator.");
+
+    // `admin_tokens` remains strictly read-only for Main Agent even in AutoAll.
+    let tok_out = hub
+        .agent()
+        .handle_admin_tool_call(&json!({
+            "name": "admin_tokens",
+            "arguments": { "action": "create", "name": "x", "role": "worker", "ttl_secs": 3600 }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(tok_out["isError"], true);
+    assert!(
+        tok_out["output"]
+            .as_str()
+            .unwrap()
+            .contains("The Main Agent can only list tokens")
+    );
+}
+
+#[tokio::test]
+async fn live_mode_switch_resolves_pending_fleet_approval_but_not_update_request() {
+    use crate::main_agent::{MainAgentOptions, MainApprovalMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let cfg = AdminAgentConfig {
+        default_backend: BackendPreset::Custom,
+        custom_cmd: Some("false".to_string()),
+        fleet_addr: "127.0.0.1:1".to_string(),
+        fleet_tls: None,
+        ..AdminAgentConfig::default()
+    };
+    let options = MainAgentOptions {
+        root: Some(dir.path().join("main_agent")),
+        ..Default::default()
+    };
+    let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+    state.set_main_hub(Arc::clone(&hub));
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]").unwrap();
+    hub.configure_update(
+        crate::update::UpdateConfig {
+            source_repo: repo.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        dir.path().to_path_buf(),
+    );
+
+    set_principal(hub.agent(), AdminLevel::Admin);
+
+    let a1 = Arc::clone(hub.agent());
+    let fleet_run = tokio::spawn(async move {
+        a1.handle_admin_tool_call(&json!({
+            "name": "fleet",
+            "arguments": { "action": "exec", "selector": "all", "command": "id" }
+        }))
+        .await
+        .unwrap()
+    });
+
+    let a2 = Arc::clone(hub.agent());
+    let update_run = tokio::spawn(async move {
+        a2.handle_admin_tool_call(&json!({
+            "name": "update_request",
+            "arguments": { "action": "request", "mode": "source", "pull": false }
+        }))
+        .await
+        .unwrap()
+    });
+
+    let pending = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let list = hub.agent().status().pending_approvals;
+            if list.len() == 2 {
+                break list;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected both approvals pending");
+    assert!(pending.iter().any(|p| p.tool == "fleet"));
+    assert!(pending.iter().any(|p| p.tool == "update_request"));
+
+    let resolved = hub
+        .agent()
+        .resolve_pending_approvals_by_policy("main-mode:auto-all", |tool, args| {
+            MainApprovalMode::AutoAll.allows(tool, args)
+        });
+    assert_eq!(resolved, 1);
+
+    let fleet_out = tokio::time::timeout(Duration::from_secs(5), fleet_run)
+        .await
+        .expect("fleet task must finish after policy resolution")
+        .unwrap();
+    assert!(
+        fleet_out["output"]
+            .as_str()
+            .is_none_or(|s| !s.contains("denied")),
+        "{fleet_out}"
+    );
+
+    let remaining = hub.agent().status().pending_approvals;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].tool, "update_request");
+
+    let approval_recs = records(&state, "admin_agent.approval");
+    assert!(
+        approval_recs.iter().any(|r| {
+            r.outcome == AuditOutcome::Ok
+                && r.detail["tool"] == "fleet"
+                && r.detail["by"] == "policy"
+                && r.detail["source"] == "main-mode:auto-all"
+        }),
+        "expected fleet policy approval audit: {approval_recs:?}"
+    );
+
+    assert_eq!(
+        hub.agent()
+            .approve(&remaining[0].req_id, false, &principal(AdminLevel::Admin)),
+        ApproveOutcome::Resolved
+    );
+    let upd_out = tokio::time::timeout(Duration::from_secs(5), update_run)
+        .await
+        .expect("update task must finish after operator denial")
+        .unwrap();
+    assert_eq!(upd_out["isError"], true);
+    assert_eq!(upd_out["output"], "Action denied by operator.");
+}
+
+#[tokio::test]
+async fn acp_blocked_non_admin_tool_is_audited_without_secrets() {
+    let (state, agent) = agent(false);
+    set_principal(&agent, AdminLevel::Admin);
+    let (_sr, mut events_rx) = agent.subscribe(None);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_r, client_w) = tokio::io::split(client_io);
+    let (server_r, server_w) = tokio::io::split(server_io);
+    let (agent_rpc, mut req_rx, _agent_notifs) = RpcClient::spawn(client_r, client_w);
+    let (peer_rpc, _peer_reqs, _peer_notifs) = RpcClient::spawn(server_r, server_w);
+
+    let handler_agent = Arc::clone(&agent);
+    let handler_task = tokio::spawn(async move {
+        while let Some(req) = req_rx.recv().await {
+            handler_agent.handle_acp_request(req).await;
+        }
+    });
+
+    let title_secret = "mht_title_secret_0123456789abcdef";
+    let input_secret = "mht_input_secret_fedcba9876543210";
+    let options = json!([
+        { "optionId": "allow_1", "name": "Allow once", "kind": "allow_once" },
+        { "optionId": "reject_1", "name": "Reject once", "kind": "reject_once" }
+    ]);
+
+    let blocked_resp = peer_rpc
+        .request(
+            "session/request_permission",
+            json!({
+                "toolCall": {
+                    "title": format!("Bash: run {title_secret}"),
+                    "kind": "execute",
+                    "rawInput": { "command": format!("echo {input_secret}") },
+                    "_meta": { "claudeCode": { "toolName": "Bash" } }
+                },
+                "options": options,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp["outcome"]["outcome"], "selected");
+    assert_eq!(blocked_resp["outcome"]["optionId"], "reject_1");
+
+    let recs = records(&state, "admin_agent.acp_blocked");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].outcome, AuditOutcome::Denied);
+    assert_eq!(
+        recs[0].error.as_deref(),
+        Some("non-admin tool blocked by policy")
+    );
+    assert_eq!(recs[0].detail["kind"], "execute");
+    assert_eq!(recs[0].detail["meta_keys"], json!(["claudeCode"]));
+    assert_eq!(recs[0].detail["on_behalf_of"]["level"], "admin");
+    assert!(recs[0].detail.get("rawInput").is_none());
+    assert!(recs[0].detail.get("raw_input").is_none());
+    let rec_json = serde_json::to_string(&recs[0]).unwrap();
+    assert!(
+        !rec_json.contains(title_secret),
+        "title secret leaked in audit: {rec_json}"
+    );
+    assert!(
+        !rec_json.contains(input_secret),
+        "rawInput secret leaked in audit: {rec_json}"
+    );
+    assert!(
+        recs[0].detail["title"]
+            .as_str()
+            .is_some_and(|t| t.contains("Bash") && t.contains("[REDACTED]")),
+        "{:?}",
+        recs[0].detail
+    );
+
+    let mut saw_blocked_ev = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        let raw = serde_json::to_string(&ev).unwrap();
+        assert!(!raw.contains(title_secret), "secret in event: {raw}");
+        assert!(!raw.contains(input_secret), "secret in event: {raw}");
+        if ev.payload["kind"] == "blocked" {
+            assert_eq!(ev.payload["reason"], "non-admin tool blocked by policy");
+            saw_blocked_ev = true;
+        }
+    }
+    assert!(saw_blocked_ev);
+
+    let allowed_resp = peer_rpc
+        .request(
+            "session/request_permission",
+            json!({
+                "toolCall": {
+                    "title": "mcp(mini-harness-admin/knowledge)",
+                    "kind": "other",
+                    "rawInput": { "action": "search", "query": "architecture" }
+                },
+                "options": options,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed_resp["outcome"]["outcome"], "selected");
+    assert_eq!(allowed_resp["outcome"]["optionId"], "allow_1");
+    assert_eq!(records(&state, "admin_agent.acp_blocked").len(), 1);
+
+    drop(peer_rpc);
+    drop(agent_rpc);
+    handler_task.abort();
+}

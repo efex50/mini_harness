@@ -1,4 +1,8 @@
 -- Shared helpers for the modular Volt dashboard tabs (dashboard/*.lua).
+local dashboard_dir = vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p'))
+local safe = package.loaded['mh.safe'] or dofile(vim.fs.dirname(dashboard_dir) .. '/safe.lua')
+package.loaded['mh.safe'] = safe
+
 local M = {}
 
 local api = vim.api
@@ -67,7 +71,7 @@ end
 --- Joins a tag list (or scalar) into display text.
 function M.tags_text(tags)
   if type(tags) == 'table' then
-    return #tags > 0 and table.concat(tags, ', ') or '—'
+    return #tags > 0 and table.concat(vim.tbl_map(tostring, tags), ', ') or '—'
   end
   if tags == nil or tags == '' then
     return '—'
@@ -82,22 +86,24 @@ end
 
 --- Returns the panel payload (`data`) for `name`, from `snapshot.panels[name]`.
 function M.panel(snapshot, name)
-  local panels = type(snapshot.panels) == 'table' and snapshot.panels or {}
-  local data = panels[name]
-  if type(data) ~= 'table' then
-    return {}
-  end
-  return data
+  return safe.tbl(safe.tbl(safe.tbl(snapshot).panels)[name])
+end
+
+--- The table entries of a list; anything else (including a non-list) is dropped.
+function M.records(list)
+  return vim.tbl_filter(function(item)
+    return type(item) == 'table'
+  end, safe.tbl(list))
 end
 
 --- True unless the bridge explicitly reported that no admin connection exists.
 function M.admin_enabled(snapshot)
-  return snapshot.admin_enabled ~= false
+  return safe.tbl(snapshot).admin_enabled ~= false
 end
 
 function M.header(title, inner_w, ui, buttons)
   local row = { { title .. '  ', 'MhDashTitle' } }
-  for _, b in ipairs(buttons or {}) do
+  for _, b in ipairs(safe.tbl(buttons)) do
     row[#row + 1] = b
     row[#row + 1] = { ' ' }
   end
@@ -108,6 +114,7 @@ function M.header(title, inner_w, ui, buttons)
 end
 
 function M.error_line(data)
+  data = safe.tbl(data)
   if type(data.error) == 'string' and data.error ~= '' then
     return { { 'error: ' .. M.truncate(data.error, 70), 'ExRed' } }
   end

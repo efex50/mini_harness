@@ -237,7 +237,8 @@ pub struct WorkerArgs {
     #[arg(long, default_value_t = 8)]
     pub max_inflight: usize,
 
-    #[arg(long, default_value_t = 1800)]
+    /// Maximum prompt task duration in seconds (0 = unlimited; caps per-task timeout when > 0)
+    #[arg(long, default_value_t = 0)]
     pub max_task_secs: u64,
 
     #[arg(long = "approval-timeout-secs", default_value_t = 120)]
@@ -687,5 +688,15 @@ mod tests {
         let cfg_ca = ok_ca.args.into_config().unwrap();
         assert!(cfg_ca.pair);
         assert!(cfg_ca.tls.as_ref().is_some_and(|t| t.is_enabled()));
+    }
+
+    #[test]
+    fn max_task_secs_defaults_to_zero_unlimited_and_accepts_positive_cap() {
+        let default_cli = TestCli::try_parse_from(["worker", "127.0.0.1"]).unwrap();
+        assert_eq!(default_cli.args.into_config().unwrap().max_task_secs, 0);
+
+        let capped =
+            TestCli::try_parse_from(["worker", "127.0.0.1", "--max-task-secs", "600"]).unwrap();
+        assert_eq!(capped.args.into_config().unwrap().max_task_secs, 600);
     }
 }

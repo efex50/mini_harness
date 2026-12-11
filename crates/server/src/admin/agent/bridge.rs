@@ -1,3 +1,5 @@
+use harness_core::fleet::redact::redact_secrets;
+
 use super::*;
 
 const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,14 +35,15 @@ impl AdminAgent {
         if notif.method != "session/update" {
             return;
         }
+        let suppress = self.suppress_replay.load(Ordering::SeqCst);
         match parse_session_update(&notif.params) {
             SessionUpdateEvent::AgentMessageChunk(text) => {
-                if !text.is_empty() {
+                if !suppress && !text.is_empty() {
                     self.emit(json!({ "kind": "agent", "text": text }));
                 }
             }
             SessionUpdateEvent::AgentThoughtChunk(text) => {
-                if !text.is_empty() {
+                if !suppress && !text.is_empty() {
                     self.emit(json!({ "kind": "thought", "text": text }));
                 }
             }
@@ -50,12 +53,14 @@ impl AdminAgent {
                 kind: _,
                 status,
             } => {
-                self.emit(json!({
-                    "kind": "tool_call",
-                    "id": id,
-                    "title": title,
-                    "status": status,
-                }));
+                if !suppress {
+                    self.emit(json!({
+                        "kind": "tool_call",
+                        "id": id,
+                        "title": title,
+                        "status": status,
+                    }));
+                }
             }
             SessionUpdateEvent::ToolCallUpdate {
                 id,
@@ -63,17 +68,19 @@ impl AdminAgent {
                 status,
                 output,
             } => {
-                let capped = output.as_deref().map(|s| truncate_utf8_bytes(s, 4096));
-                self.emit(json!({
-                    "kind": "tool_update",
-                    "id": id,
-                    "title": title,
-                    "status": status,
-                    "output": capped,
-                }));
+                if !suppress {
+                    let capped = output.as_deref().map(|s| truncate_utf8_bytes(s, 4096));
+                    self.emit(json!({
+                        "kind": "tool_update",
+                        "id": id,
+                        "title": title,
+                        "status": status,
+                        "output": capped,
+                    }));
+                }
             }
             SessionUpdateEvent::Plan(plan) => {
-                if !plan.is_empty() {
+                if !suppress && !plan.is_empty() {
                     self.emit(json!({
                         "kind": "status",
                         "text": format!("Plan:\n{plan}"),
@@ -124,12 +131,26 @@ impl AdminAgent {
                         .and_then(Value::as_object)
                         .map(|o| o.keys().map(String::as_str).collect())
                         .unwrap_or_default();
+                    let redacted_title = redact_secrets(title);
                     eprintln!(
-                        "[admin-agent] blocked non-admin tool: title={title} kind={kind} meta_keys={meta_keys:?}"
+                        "[admin-agent] blocked non-admin tool: title={redacted_title} kind={kind} meta_keys={meta_keys:?}"
+                    );
+                    self.admin.audit.denied(
+                        "admin_agent.acp_blocked",
+                        Self::audit_actor(),
+                        None,
+                        json!({
+                            "title": truncate_detail(&redacted_title),
+                            "kind": kind,
+                            "meta_keys": meta_keys,
+                            "on_behalf_of": self.on_behalf_of(),
+                        }),
+                        "non-admin tool blocked by policy",
                     );
                     self.emit(json!({
                         "kind": "blocked",
-                        "title": title,
+                        "title": redacted_title,
+                        "reason": "non-admin tool blocked by policy",
                     }));
                     reject_permission_response(&options)
                 };

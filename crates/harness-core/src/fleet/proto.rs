@@ -305,6 +305,12 @@ pub struct WorkerCaps {
     /// Worker honors `RunTaskParams.scope_grants` and `scope/grant`.
     #[serde(default)]
     pub scope: bool,
+    /// Worker honors `RunTaskParams.origin` and may send [`TG_SEND`] requests.
+    #[serde(default)]
+    pub tg_relay: bool,
+    /// Worker answers [`PROBE_SUBDIR`] requests.
+    #[serde(default)]
+    pub probe_subdir: bool,
     /// Agent backend commands installed on the worker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
@@ -499,6 +505,156 @@ pub struct RunTaskParams {
     /// Skills pushed by the server for this task; requires `WorkerCaps.skills`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<PushedSkill>,
+    /// Human-authored project network policy; defaults to `Off`.
+    #[serde(default)]
+    pub net_policy: crate::net_policy::NetPolicy,
+    /// Human-authored project rootless Podman policy; defaults to `Off`.
+    #[serde(default)]
+    pub podman_policy: crate::net_policy::PodmanPolicy,
+    /// Human-authored project policy for host `git`/`gh`; defaults to `Off`.
+    #[serde(default)]
+    pub git_policy: crate::net_policy::GitPolicy,
+    /// Human-authored Podman resource/registry limits; clamped by worker/core.
+    #[serde(default)]
+    pub podman_limits: crate::net_policy::PodmanLimits,
+    /// Opaque reply handle for [`TG_SEND`]; requires `WorkerCaps.tg_relay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<OriginRef>,
+    /// Human-authored project escape flag; only effective when the worker also opted in with `--allow-outside-workspace`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_outside_workspace: bool,
+}
+
+/// Maximum characters accepted in one [`TgSendParams::text`].
+pub const TG_RELAY_MAX_CHARS: usize = 3500;
+
+/// Worker -> server request method carrying [`TgSendParams`].
+pub const TG_SEND: &str = "fleet/tg_send";
+/// Server -> worker request method carrying [`ProbeSubdirParams`].
+pub const PROBE_SUBDIR: &str = "worker/probe_subdir";
+
+const ORIGIN_REF_LEN: usize = 43;
+
+/// Opaque capability handle (32 random bytes, unpadded base64url).
+///
+/// The raw value is a bearer secret: `Debug` redacts it and there is no `Display`.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OriginRef(String);
+
+impl OriginRef {
+    /// Generates a fresh handle from the system CSPRNG.
+    pub fn generate() -> anyhow::Result<Self> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut buf = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut buf)
+            .map_err(|_| anyhow::anyhow!("CSPRNG random fill failed"))?;
+        let encoded: String = b64_encode(&buf)
+            .chars()
+            .filter(|&c| c != '=')
+            .map(|c| match c {
+                '+' => '-',
+                '/' => '_',
+                c => c,
+            })
+            .collect();
+        Self::new_validated(encoded).map_err(anyhow::Error::msg)
+    }
+
+    /// Wraps `s` if it is exactly 43 base64url characters. The error never echoes `s`.
+    pub fn new_validated(s: String) -> Result<Self, String> {
+        let valid = s.len() == ORIGIN_REF_LEN
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if valid {
+            Ok(Self(s))
+        } else {
+            Err("invalid origin ref".to_string())
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OriginRef {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::new_validated(s)
+    }
+}
+
+impl From<OriginRef> for String {
+    fn from(origin: OriginRef) -> Self {
+        origin.0
+    }
+}
+
+impl std::fmt::Debug for OriginRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OriginRef(…)")
+    }
+}
+
+/// Worker -> server [`TG_SEND`] request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TgSendParams {
+    pub req_id: u64,
+    pub origin: OriginRef,
+    pub text: String,
+}
+
+/// Server -> worker reply to [`TG_SEND`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TgSendResult {
+    pub req_id: u64,
+    pub outcome: TgSendOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TgSendOutcome {
+    Sent,
+    Denied { reason: TgSendError },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TgSendError {
+    Expired,
+    Forbidden,
+    RateLimited { retry_after_secs: u32 },
+    TooLarge,
+    Unavailable,
+}
+
+/// Server -> worker [`PROBE_SUBDIR`] request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeSubdirParams {
+    pub req_id: u64,
+    pub subdir: String,
+    /// When true, create the directory (strictly under the worker root) if it does not yet exist.
+    #[serde(default)]
+    pub create: bool,
+}
+
+/// Worker -> server reply to [`PROBE_SUBDIR`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeSubdirResult {
+    pub req_id: u64,
+    pub outcome: ProbeOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProbeOutcome {
+    Ok { is_dir: bool },
+    NotFound,
+    OutsideRoot,
+    Error { msg: String },
 }
 
 /// A skill pushed from the server to a worker. Plain data only; no skill logic lives here.
@@ -537,6 +693,10 @@ pub struct ExecStreamParams {
     /// Total output bytes the worker forwards before it stops sending (rest is counted only).
     #[serde(default)]
     pub max_bytes: Option<u64>,
+    /// Milliseconds of network permission left for this command; absent means no network.
+    /// Peers that do not know the field ignore it and stay offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_until_ms: Option<u64>,
 }
 
 /// Server -> worker `fleet/exec_cancel`.
@@ -1581,6 +1741,18 @@ mod tests {
     }
 
     #[test]
+    fn exec_params_without_net_until_mean_no_network() {
+        let old: ExecStreamParams =
+            serde_json::from_value(json!({"exec_id": "e", "command": "true"})).unwrap();
+        assert_eq!(old.net_until_ms, None);
+        assert!(
+            !serde_json::to_string(&old)
+                .unwrap()
+                .contains("net_until_ms")
+        );
+    }
+
+    #[test]
     fn port_allowlist_parse_and_enforce() {
         let list = PortAllowlist::parse("5900, 3389,8080-8090").unwrap();
         for ok in [5900, 3389, 8080, 8085, 8090] {
@@ -1634,6 +1806,153 @@ mod tests {
             assert_eq!(norm.len(), 8);
             assert_eq!(format_pair_code(&norm), code);
         }
+    }
+
+    #[test]
+    fn origin_ref_validation_and_redacted_debug() {
+        let raw = format!("{}-_9", "a".repeat(40));
+        assert_eq!(raw.len(), 43);
+        let origin = OriginRef::try_from(raw.clone()).unwrap();
+        assert_eq!(origin.as_str(), raw);
+        assert_eq!(String::from(origin.clone()), raw);
+        assert_eq!(format!("{origin:?}"), "OriginRef(…)");
+
+        for bad in [
+            String::new(),
+            "a".repeat(42),
+            "a".repeat(44),
+            format!("{}+", "a".repeat(42)),
+            format!("{}/", "a".repeat(42)),
+            format!("{}=", "a".repeat(42)),
+            format!("{} ", "a".repeat(42)),
+            // 43 bytes, but not ASCII.
+            format!("{}é", "a".repeat(41)),
+        ] {
+            assert!(OriginRef::new_validated(bad.clone()).is_err(), "{bad}");
+            assert!(serde_json::from_value::<OriginRef>(json!(bad)).is_err());
+        }
+
+        let first = OriginRef::generate().unwrap();
+        let second = OriginRef::generate().unwrap();
+        assert!(OriginRef::new_validated(first.as_str().to_string()).is_ok());
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn worker_caps_without_relay_fields_default_false() {
+        let caps: WorkerCaps = serde_json::from_value(json!({
+            "tools": [], "prompt": true, "max_tasks": 1, "max_inflight": 1, "subdir": true
+        }))
+        .unwrap();
+        assert!(!caps.tg_relay);
+        assert!(!caps.probe_subdir);
+    }
+
+    fn roundtrip<T>(value: &T) -> T
+    where
+        T: Serialize + serde::de::DeserializeOwned,
+    {
+        serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn tg_send_and_probe_subdir_roundtrip() {
+        let send = TgSendParams {
+            req_id: 7,
+            origin: OriginRef::generate().unwrap(),
+            text: "merhaba".to_string(),
+        };
+        assert_eq!(roundtrip(&send), send);
+        assert!(!format!("{send:?}").contains(send.origin.as_str()));
+
+        for outcome in [
+            TgSendOutcome::Sent,
+            TgSendOutcome::Denied {
+                reason: TgSendError::Expired,
+            },
+            TgSendOutcome::Denied {
+                reason: TgSendError::Forbidden,
+            },
+            TgSendOutcome::Denied {
+                reason: TgSendError::RateLimited {
+                    retry_after_secs: 30,
+                },
+            },
+            TgSendOutcome::Denied {
+                reason: TgSendError::TooLarge,
+            },
+            TgSendOutcome::Denied {
+                reason: TgSendError::Unavailable,
+            },
+        ] {
+            let result = TgSendResult { req_id: 7, outcome };
+            assert_eq!(roundtrip(&result), result);
+        }
+
+        let probe = ProbeSubdirParams {
+            req_id: 8,
+            subdir: "crates/server".to_string(),
+            create: false,
+        };
+        assert_eq!(roundtrip(&probe), probe);
+        let probe_create = ProbeSubdirParams {
+            req_id: 9,
+            subdir: "new_proj".to_string(),
+            create: true,
+        };
+        assert_eq!(roundtrip(&probe_create), probe_create);
+
+        for outcome in [
+            ProbeOutcome::Ok { is_dir: true },
+            ProbeOutcome::NotFound,
+            ProbeOutcome::OutsideRoot,
+            ProbeOutcome::Error {
+                msg: "boom".to_string(),
+            },
+        ] {
+            let result = ProbeSubdirResult { req_id: 8, outcome };
+            assert_eq!(roundtrip(&result), result);
+        }
+    }
+
+    #[test]
+    fn run_task_origin_is_optional_on_the_wire() {
+        let old: RunTaskParams = serde_json::from_value(json!({
+            "task_id": "t-1", "ticket": "k-1", "prompt": "hello"
+        }))
+        .unwrap();
+        assert!(old.origin.is_none());
+        assert!(serde_json::to_value(&old).unwrap().get("origin").is_none());
+
+        let origin = OriginRef::generate().unwrap();
+        let with = RunTaskParams {
+            origin: Some(origin.clone()),
+            ..old
+        };
+        assert_eq!(roundtrip(&with).origin, Some(origin));
+    }
+
+    #[test]
+    fn run_task_allow_outside_workspace_defaults_and_roundtrips() {
+        let old: RunTaskParams = serde_json::from_value(json!({
+            "task_id": "t-1", "ticket": "k-1", "prompt": "hello"
+        }))
+        .unwrap();
+        assert!(!old.allow_outside_workspace);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("allow_outside_workspace")
+                .is_none()
+        );
+
+        let with = RunTaskParams {
+            allow_outside_workspace: true,
+            ..old
+        };
+        let encoded = serde_json::to_value(&with).unwrap();
+        assert_eq!(encoded.get("allow_outside_workspace"), Some(&json!(true)));
+        assert!(roundtrip(&with).allow_outside_workspace);
     }
 
     #[test]

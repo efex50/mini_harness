@@ -79,6 +79,8 @@ pub struct ServeConfig {
     pub no_audit_log: Option<bool>,
     pub max_acp: Option<usize>,
     pub remote_idle_release_secs: Option<u64>,
+    /// Default timeout in seconds for Middle Manager handoffs and direct project turns (`0` = unlimited).
+    pub manager_timeout_secs: Option<u64>,
     pub allow_agent_tools: Option<bool>,
     pub admin_agent_autoapprove: Option<bool>,
     pub require_worker_approval: Option<bool>,
@@ -538,6 +540,7 @@ impl ServeConfig {
             "no_audit_log" => self.no_audit_log = Some(boolean(value)?),
             "max_acp" => self.max_acp = Some(usize::try_from(uint(value)?)?),
             "remote_idle_release_secs" => self.remote_idle_release_secs = Some(uint(value)?),
+            "manager_timeout_secs" => self.manager_timeout_secs = Some(uint(value)?),
             "allow_agent_tools" => self.allow_agent_tools = Some(boolean(value)?),
             "admin_agent_autoapprove" => self.admin_agent_autoapprove = Some(boolean(value)?),
             "require_worker_approval" => self.require_worker_approval = Some(boolean(value)?),
@@ -912,5 +915,18 @@ vision = "claude/opus"
         let cfg = ServeConfig::load(&path).unwrap();
         assert_eq!(cfg.token_store.unwrap(), dir.path().join("tokens.json"));
         assert_eq!(cfg.tls_cert.unwrap(), PathBuf::from("/abs/c"));
+    }
+
+    #[test]
+    fn manager_and_build_timeout_zero_parse_cleanly() {
+        let cfg =
+            ServeConfig::parse("manager_timeout_secs = 0\n[update]\nbuild_timeout_secs = 0\n")
+                .unwrap();
+        assert_eq!(cfg.manager_timeout_secs, Some(0));
+        assert_eq!(cfg.update.build_timeout_secs, 0);
+
+        let pos = ServeConfig::parse("manager_timeout_secs = 900\n").unwrap();
+        assert_eq!(pos.manager_timeout_secs, Some(900));
+        assert!(ServeConfig::parse("manager_timeout_secs = -1\n").is_err());
     }
 }

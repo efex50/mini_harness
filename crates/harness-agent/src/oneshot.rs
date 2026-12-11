@@ -123,6 +123,16 @@ impl std::fmt::Display for OneshotError {
 
 impl std::error::Error for OneshotError {}
 
+/// Detects an `agy` in-band quota warning returned as a normal assistant turn (exit 0): a short
+/// trailing `⚠` line that matches [`accounts::is_quota_error`], optionally after normal text
+/// (see [`accounts::in_band_quota_warning_text`]).
+pub fn in_band_quota_warning(backend: BackendPreset, answer: &str) -> Option<&str> {
+    if !matches!(backend, BackendPreset::Agy | BackendPreset::Gemini) {
+        return None;
+    }
+    accounts::in_band_quota_warning_text(answer)
+}
+
 pub async fn run(
     guard: &WorkspaceGuard,
     request: &OneshotRequest,
@@ -137,18 +147,74 @@ pub async fn run_with_events(
     request: &OneshotRequest,
     observer: &mut (dyn FnMut(&HarnessEvent) + Send),
 ) -> Result<OneshotOutput, OneshotError> {
+    let strategy = crate::settings::load_settings().account_strategy;
+    let mut runner = RealAttemptRunner;
+    run_with_runner(guard, request, strategy, observer, &mut runner).await
+}
+
+trait AttemptRunner: Send {
+    fn run<'a>(
+        &'a mut self,
+        guard: &'a WorkspaceGuard,
+        request: &'a OneshotRequest,
+        target: &'a TargetSpec,
+        account: Option<String>,
+        observer: &'a mut (dyn FnMut(&HarnessEvent) + Send),
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<OneshotOutput, (FailureKind, String)>>
+                + Send
+                + 'a,
+        >,
+    >;
+}
+
+struct RealAttemptRunner;
+
+impl AttemptRunner for RealAttemptRunner {
+    fn run<'a>(
+        &'a mut self,
+        guard: &'a WorkspaceGuard,
+        request: &'a OneshotRequest,
+        target: &'a TargetSpec,
+        account: Option<String>,
+        observer: &'a mut (dyn FnMut(&HarnessEvent) + Send),
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<OneshotOutput, (FailureKind, String)>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(attempt(guard, request, target, account, observer))
+    }
+}
+
+async fn run_with_runner(
+    guard: &WorkspaceGuard,
+    request: &OneshotRequest,
+    strategy: accounts::AccountStrategy,
+    observer: &mut (dyn FnMut(&HarnessEvent) + Send),
+    runner: &mut dyn AttemptRunner,
+) -> Result<OneshotOutput, OneshotError> {
     let mut failures = Vec::new();
     for (index, target) in request.targets.iter().enumerate() {
         // A pinned account is used as is; otherwise accounts rotate on quota errors.
         let rotating = target.account.is_none();
         let mut excluded: Vec<String> = Vec::new();
         if rotating {
-            refresh_quota_once(target.backend).await;
+            refresh_quota_once(target.backend, strategy).await;
         }
         loop {
             let account = match &target.account {
                 Some(pinned) => Some(pinned.clone()),
-                None => match pick_account(target.backend, &excluded) {
+                None => match pick_account(
+                    target.backend,
+                    guard.root(),
+                    target.model.as_deref(),
+                    strategy,
+                    &excluded,
+                ) {
                     Ok(account) => account,
                     Err(err) => {
                         if excluded.is_empty() {
@@ -158,18 +224,32 @@ pub async fn run_with_events(
                                 kind,
                                 detail,
                             });
+                        } else if index + 1 < request.targets.len() {
+                            observer(&HarnessEvent::Status(format!(
+                                "{} accounts exhausted ({err:#}); falling back to the next target",
+                                target.label()
+                            )));
                         }
                         break;
                     }
                 },
             };
             let label = labeled(target, account.as_deref());
-            match attempt(guard, request, target, account.clone(), observer).await {
+            match runner
+                .run(guard, request, target, account.clone(), observer)
+                .await
+            {
                 Ok(mut output) => {
                     output.failures = failures;
                     return Ok(output);
                 }
                 Err((kind, detail)) => {
+                    if kind == FailureKind::Quota
+                        && let Some(name) = account.as_deref()
+                        && let Ok(store) = AccountStore::open_default()
+                    {
+                        accounts::note_failure(&store, name, &detail);
+                    }
                     if rotating
                         && kind == FailureKind::Quota
                         && let Some(name) = account
@@ -210,13 +290,16 @@ fn labeled(target: &TargetSpec, account: Option<&str>) -> String {
     target.label()
 }
 
-/// Refreshes stale quota snapshots once before account selection when `HighestQuota` is active.
-async fn refresh_quota_once(backend: BackendPreset) {
+/// Refreshes stale quota snapshots once before account selection when a quota-aware strategy is
+/// active.
+async fn refresh_quota_once(backend: BackendPreset, strategy: accounts::AccountStrategy) {
     let Some(family) = accounts::AccountBackend::from_preset(backend) else {
         return;
     };
-    if crate::settings::load_settings().account_strategy != accounts::AccountStrategy::HighestQuota
-    {
+    if !matches!(
+        strategy,
+        accounts::AccountStrategy::HighestQuota | accounts::AccountStrategy::CacheRobin
+    ) {
         return;
     }
     let Ok(store) = AccountStore::open_default() else {
@@ -230,19 +313,33 @@ async fn refresh_quota_once(backend: BackendPreset) {
 }
 
 /// Next account for `backend` outside `excluded`; `None` when accounts do not apply.
-fn pick_account(backend: BackendPreset, excluded: &[String]) -> anyhow::Result<Option<String>> {
+fn pick_account(
+    backend: BackendPreset,
+    cwd: &std::path::Path,
+    model: Option<&str>,
+    strategy: accounts::AccountStrategy,
+    excluded: &[String],
+) -> anyhow::Result<Option<String>> {
     if accounts::AccountBackend::from_preset(backend).is_none() {
         return Ok(None);
     }
     let Ok(store) = AccountStore::open_default() else {
         return Ok(None);
     };
-    let strategy = crate::settings::load_settings().account_strategy;
-    let selection = accounts::select(&store, backend, None, None, strategy, excluded)?;
+    let hint = accounts::AffinityHint {
+        cwd: Some(cwd.to_path_buf()),
+        model: model.map(str::to_string),
+        parent_account: accounts::current_parent_account(),
+    };
+    let selection =
+        accounts::select_with_hint(&store, backend, None, None, strategy, excluded, Some(&hint))?;
     Ok(selection.account.map(|account| account.name))
 }
 
 fn classify(err: &anyhow::Error, otherwise: FailureKind) -> (FailureKind, String) {
+    if let Some(in_band) = err.downcast_ref::<accounts::InBandQuotaError>() {
+        return (FailureKind::Quota, in_band.warning.clone());
+    }
     let detail = format!("{err:#}");
     let quota = accounts::is_quota_error(&detail);
     (if quota { FailureKind::Quota } else { otherwise }, detail)
@@ -351,8 +448,10 @@ async fn attempt(
     }
 
     let (events_tx, mut events) = mpsc::unbounded_channel();
-    let connect =
-        AcpSession::connect_local_with_env(&config, guard.clone(), events_tx, false, &env);
+    let connect = crate::tools::tg_reply::with_tg_reply(
+        None,
+        AcpSession::connect_local_with_env(&config, guard.clone(), events_tx, false, &env),
+    );
     let connected = match deadline {
         Some(at) => tokio::time::timeout_at(at, connect)
             .await
@@ -382,6 +481,10 @@ async fn attempt(
     let stats = session.usage_stats();
     session.shutdown().await;
     let (text, stop_reason, invalid_output) = result?;
+
+    if let Some(warning) = in_band_quota_warning(target.backend, &text) {
+        return Err((FailureKind::Quota, warning.to_string()));
+    }
 
     let payload = capture.as_ref().and_then(|c| c.payload());
     if payload.is_none() && text.trim().is_empty() {
@@ -418,6 +521,9 @@ async fn converse(
         session, prompt, blocks, events, deadline, &mut text, observer,
     )
     .await?;
+    if in_band_quota_warning(session.backend(), &text).is_some() {
+        return Ok((text, stop, None));
+    }
     let Some(capture) = capture else {
         return Ok((text, stop, None));
     };
@@ -520,5 +626,368 @@ done
         let out = run(&guard, &request).await.unwrap();
         assert!(out.payload.is_none());
         assert!(out.invalid_output.unwrap().contains("design_review"));
+    }
+
+    fn agy_mock_target(dir: &std::path::Path, name: &str, reply: &str) -> TargetSpec {
+        let script = dir.join(format!("{name}.sh"));
+        std::fs::write(&script, AGENT).unwrap();
+        let cmd = format!(
+            "env REPLY_TEXT='{}' sh '{}'",
+            reply.replace('\'', "'\\''"),
+            script.display()
+        );
+        TargetSpec {
+            backend: BackendPreset::Agy,
+            model: None,
+            custom_name: None,
+            custom_cmd: Some(cmd),
+            account: None,
+        }
+    }
+
+    struct MockAccountResponses {
+        replies: BTreeMap<(String, Option<String>), String>,
+    }
+
+    impl AttemptRunner for MockAccountResponses {
+        fn run<'a>(
+            &'a mut self,
+            _guard: &'a WorkspaceGuard,
+            _request: &'a OneshotRequest,
+            target: &'a TargetSpec,
+            account: Option<String>,
+            _observer: &'a mut (dyn FnMut(&HarnessEvent) + Send),
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<OneshotOutput, (FailureKind, String)>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let reply = self
+                .replies
+                .get(&(target.backend.to_string(), account.clone()))
+                .cloned()
+                .unwrap_or_else(|| "default reply".to_string());
+            let label = labeled(target, account.as_deref());
+            Box::pin(async move {
+                if let Some(warning) = in_band_quota_warning(target.backend, &reply) {
+                    return Err((FailureKind::Quota, warning.to_string()));
+                }
+                Ok(OneshotOutput {
+                    text: reply,
+                    payload: None,
+                    invalid_output: None,
+                    effective_target: label,
+                    stop_reason: "end_turn".to_string(),
+                    usage: TokenUsage::default(),
+                    cost_usd: None,
+                    account,
+                    failures: Vec::new(),
+                })
+            })
+        }
+    }
+
+    fn setup_agy_accounts(dir: &std::path::Path, names: &[&str]) -> AccountStore {
+        let store = AccountStore::open(dir.join("accounts"));
+        for name in names {
+            store
+                .add(
+                    name,
+                    accounts::AccountBackend::Agy,
+                    std::collections::BTreeSet::new(),
+                )
+                .unwrap();
+            store.set_enabled(name, true).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn in_band_quota_warning_detects_only_agy_quota_warnings() {
+        for backend in [BackendPreset::Agy, BackendPreset::Gemini] {
+            assert_eq!(
+                in_band_quota_warning(
+                    backend,
+                    "  ⚠ Third-party quota reached for claude-opus-4-6. Please try again later.\n"
+                ),
+                Some("⚠ Third-party quota reached for claude-opus-4-6. Please try again later.")
+            );
+            assert!(in_band_quota_warning(backend, "⚠ QUOTA REACHED").is_some());
+            assert!(in_band_quota_warning(backend, "⚠ Warning: unused variable x").is_none());
+            assert!(
+                in_band_quota_warning(backend, "Here is why third-party quota reached happens")
+                    .is_none()
+            );
+            assert!(in_band_quota_warning(backend, "Normal answer").is_none());
+        }
+
+        for other in [
+            BackendPreset::Claude,
+            BackendPreset::ClaudeAdapter,
+            BackendPreset::OpenCode,
+            BackendPreset::Custom,
+        ] {
+            assert!(
+                in_band_quota_warning(other, "⚠ Third-party quota reached.").is_none(),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_band_quota_warning_accepts_a_warning_after_normal_text() {
+        let answer = "Working on it, step 1 done.\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h9m7s.\n";
+        assert_eq!(
+            in_band_quota_warning(BackendPreset::Agy, answer),
+            Some(
+                "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h9m7s."
+            )
+        );
+        assert!(in_band_quota_warning(BackendPreset::Claude, answer).is_none());
+        // A warning glyph in the middle of a sentence is not a standalone notice.
+        assert!(
+            in_band_quota_warning(BackendPreset::Agy, "see ⚠ quota reached in the docs").is_none()
+        );
+    }
+
+    #[test]
+    fn classify_maps_in_band_quota_errors_to_quota() {
+        let err = anyhow::Error::new(accounts::InBandQuotaError {
+            account: Some("a1".into()),
+            warning: "⚠ Individual quota reached. Resets in 2h9m7s.".into(),
+        });
+        let (kind, detail) = classify(&err, FailureKind::BackendCrash);
+        assert_eq!(kind, FailureKind::Quota);
+        assert_eq!(detail, "⚠ Individual quota reached. Resets in 2h9m7s.");
+    }
+
+    #[tokio::test]
+    async fn agy_in_band_quota_warning_falls_back_via_real_acp_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let agy_warn = agy_mock_target(
+            dir.path(),
+            "agy_warn",
+            "⚠ Third-party quota reached for gemini-4-neon.",
+        );
+        let fallback = target(dir.path(), "recovered via fallback");
+        let mut request = OneshotRequest::new("hi", vec![agy_warn, fallback]);
+        request.timeout = Some(Duration::from_secs(20));
+
+        let mut events = Vec::new();
+        let out = accounts::TEST_ACCOUNTS_DIR
+            .scope(
+                Some(dir.path().join("accounts")),
+                run_with_events(&guard, &request, &mut |ev| events.push(format!("{ev:?}"))),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.text, "recovered via fallback");
+        assert_eq!(out.effective_target, "custom:mock/default");
+        assert_eq!(out.failures.len(), 1);
+        assert_eq!(out.failures[0].kind, FailureKind::Quota);
+        assert!(out.failures[0].detail.contains("Third-party quota reached"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("falling back to the next target"))
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_in_band_quota_cools_down_account_and_rotates_to_next_agy_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let store = setup_agy_accounts(dir.path(), &["a1", "a2"]);
+        let agy_target = TargetSpec {
+            backend: BackendPreset::Agy,
+            model: Some("gemini-4-neon".into()),
+            custom_name: None,
+            custom_cmd: None,
+            account: None,
+        };
+        let request = OneshotRequest::new("hi", vec![agy_target]);
+        let mut runner = MockAccountResponses {
+            replies: BTreeMap::from([
+                (
+                    ("agy".into(), Some("a1".into())),
+                    "⚠ Third-party quota reached for model; retry after 600s".into(),
+                ),
+                (("agy".into(), Some("a2".into())), "ok from a2".into()),
+            ]),
+        };
+        let mut statuses = Vec::new();
+        let out = accounts::TEST_ACCOUNTS_DIR
+            .scope(
+                Some(store.root().to_path_buf()),
+                run_with_runner(
+                    &guard,
+                    &request,
+                    accounts::AccountStrategy::Failover,
+                    &mut |ev| {
+                        if let HarnessEvent::Status(msg) = ev {
+                            statuses.push(msg.clone());
+                        }
+                    },
+                    &mut runner,
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.text, "ok from a2");
+        assert_eq!(out.account.as_deref(), Some("a2"));
+        assert_eq!(out.effective_target, "agy@a2/gemini-4-neon");
+        assert_eq!(out.failures.len(), 1);
+        assert_eq!(out.failures[0].kind, FailureKind::Quota);
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.contains("trying another account"))
+        );
+
+        let summaries = store.summaries().unwrap();
+        let a1 = summaries.iter().find(|s| s.name == "a1").unwrap();
+        let a2 = summaries.iter().find(|s| s.name == "a2").unwrap();
+        assert!(a1.cooldown_until.is_some());
+        assert!(a2.cooldown_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn agy_in_band_quota_falls_back_to_fallback_target_when_all_agy_accounts_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let store = setup_agy_accounts(dir.path(), &["a1", "a2"]);
+        let agy_target = TargetSpec {
+            backend: BackendPreset::Agy,
+            model: Some("gemini-4-neon".into()),
+            custom_name: None,
+            custom_cmd: None,
+            account: None,
+        };
+        let claude_fallback = TargetSpec {
+            backend: BackendPreset::Claude,
+            model: Some("sonnet".into()),
+            custom_name: None,
+            custom_cmd: None,
+            account: None,
+        };
+        let request = OneshotRequest::new("hi", vec![agy_target, claude_fallback]);
+        let mut runner = MockAccountResponses {
+            replies: BTreeMap::from([
+                (
+                    ("agy".into(), Some("a1".into())),
+                    "⚠ Third-party quota reached on a1".into(),
+                ),
+                (
+                    ("agy".into(), Some("a2".into())),
+                    "⚠ Quota reached on a2".into(),
+                ),
+                (
+                    ("claude".into(), None),
+                    "answered by fallback claude".into(),
+                ),
+            ]),
+        };
+
+        let out = accounts::TEST_ACCOUNTS_DIR
+            .scope(
+                Some(store.root().to_path_buf()),
+                run_with_runner(
+                    &guard,
+                    &request,
+                    accounts::AccountStrategy::Failover,
+                    &mut |_| {},
+                    &mut runner,
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.text, "answered by fallback claude");
+        assert_eq!(out.effective_target, "claude/sonnet");
+        assert_eq!(out.failures.len(), 2);
+        assert!(out.failures.iter().all(|f| f.kind == FailureKind::Quota));
+        let summaries = store.summaries().unwrap();
+        assert!(summaries.iter().all(|s| s.cooldown_until.is_some()));
+    }
+
+    #[tokio::test]
+    async fn normal_agy_and_non_agy_responses_do_not_trigger_in_band_quota_failover() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let store = setup_agy_accounts(dir.path(), &["a1", "a2"]);
+        let agy_target = TargetSpec {
+            backend: BackendPreset::Agy,
+            model: Some("gemini-4-neon".into()),
+            custom_name: None,
+            custom_cmd: None,
+            account: None,
+        };
+        let request = OneshotRequest::new("hi", vec![agy_target]);
+        let mut runner = MockAccountResponses {
+            replies: BTreeMap::from([(
+                ("agy".into(), Some("a1".into())),
+                "⚠ Warning: deprecated option (will be removed in v2)".into(),
+            )]),
+        };
+        let out = accounts::TEST_ACCOUNTS_DIR
+            .scope(
+                Some(store.root().to_path_buf()),
+                run_with_runner(
+                    &guard,
+                    &request,
+                    accounts::AccountStrategy::Failover,
+                    &mut |_| {},
+                    &mut runner,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.account.as_deref(), Some("a1"));
+        assert!(out.failures.is_empty());
+        assert!(
+            store
+                .summaries()
+                .unwrap()
+                .iter()
+                .all(|s| s.cooldown_until.is_none())
+        );
+
+        let claude_target = TargetSpec {
+            backend: BackendPreset::Claude,
+            model: Some("sonnet".into()),
+            custom_name: None,
+            custom_cmd: None,
+            account: None,
+        };
+        let request_claude = OneshotRequest::new("hi", vec![claude_target]);
+        let mut claude_runner = MockAccountResponses {
+            replies: BTreeMap::from([(
+                ("claude".into(), None),
+                "⚠ Third-party quota reached quoted in documentation".into(),
+            )]),
+        };
+        let out_claude = accounts::TEST_ACCOUNTS_DIR
+            .scope(
+                Some(store.root().to_path_buf()),
+                run_with_runner(
+                    &guard,
+                    &request_claude,
+                    accounts::AccountStrategy::Failover,
+                    &mut |_| {},
+                    &mut claude_runner,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out_claude.text,
+            "⚠ Third-party quota reached quoted in documentation"
+        );
+        assert!(out_claude.failures.is_empty());
     }
 }

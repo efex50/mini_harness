@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod acp;
+pub mod agy_store;
 pub mod backends;
 pub mod capabilities;
 pub mod config;

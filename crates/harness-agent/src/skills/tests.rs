@@ -47,7 +47,7 @@ fn read(index: &SkillIndex, id: &str) -> SkillRead {
 #[test]
 fn valid_skill_round_trips_through_parser_and_discovery() {
     let raw = doc(
-        "name: full\ndescription: 'All the keys'\nroles: [root, manager, coder, designer, fast, custom]\ntriggers: [deploy, roll_back]\ntools: [shell, read]\nglobs: [src/**/*.rs, docs/*.md]\nmax_bytes: 16384",
+        "name: full\ndescription: 'All the keys'\nroles: [root, manager, coder, designer, fast, research, custom]\ntriggers: [deploy, roll_back]\ntools: [shell, read]\nglobs: [src/**/*.rs, docs/*.md]\nmax_bytes: 16384",
         "# Title\n\nLine two.\n",
     );
     let parsed = parse_skill(&raw, "full").unwrap();

@@ -133,6 +133,8 @@ pub(super) struct ActiveAdminSession {
     pub(super) rpc: RpcClient,
     pub(super) session_id: String,
     pub(super) backend: BackendPreset,
+    pub(super) account_name: Option<String>,
+    pub(super) _account_lease: Option<harness_agent::accounts::AccountLease>,
     pub(super) first_turn: AtomicBool,
     pub(super) child: Option<Child>,
     pub(super) tasks: Vec<JoinHandle<()>>,
@@ -184,4 +186,6 @@ pub struct AdminAgent {
     pub(super) session_epoch: AtomicU64,
     /// Set by `cancel`, cleared when a turn is admitted.
     pub(super) cancel_requested: AtomicBool,
+    /// Suppresses historical `session/update` replay while `session/load` is in flight.
+    pub(super) suppress_replay: AtomicBool,
 }

@@ -196,6 +196,8 @@ fn test_worker_hello(id: &str, nonce: &str, token: Option<&str>) -> WorkerHello 
             upload: false,
             ed25519_auth: false,
             skills: false,
+            tg_relay: false,
+            probe_subdir: false,
         },
         auth_mode: None,
         pubkey: None,
@@ -3446,4 +3448,180 @@ async fn g13_rotate_while_pending_keeps_key_and_returns_pending_approval() {
             .as_deref(),
         Some(pub_b64.as_str())
     );
+}
+
+#[tokio::test]
+async fn prompt_request_and_task_handle_timeout_zero_is_unlimited_and_positive_times_out() {
+    // 1. PromptRequest::from_params parses 0, positive, and default (1800).
+    let zero_req = PromptRequest::from_params(&json!({
+        "selector": "w-to",
+        "prompt": "long task",
+        "timeout_secs": 0
+    }))
+    .unwrap();
+    assert_eq!(zero_req.timeout_secs, 0);
+
+    let pos_req = PromptRequest::from_params(&json!({
+        "selector": "w-to",
+        "prompt": "short task",
+        "timeout_secs": 1
+    }))
+    .unwrap();
+    assert_eq!(pos_req.timeout_secs, 1);
+
+    let def_req = PromptRequest::from_params(&json!({
+        "selector": "w-to",
+        "prompt": "default task"
+    }))
+    .unwrap();
+    assert_eq!(def_req.timeout_secs, 1800);
+
+    // 2. End-to-end TaskHandle::wait_with_grace over duplex RPC.
+    let cfg = FleetServerConfig {
+        heartbeat: Duration::from_secs(86_400),
+        ping_timeout: Duration::from_secs(86_400),
+        ..FleetServerConfig::default()
+    };
+    let state = Arc::new(FleetState::new(cfg, None));
+    let mut hello = test_worker_hello("w-to", "node-to", None);
+    hello.caps.prompt = true;
+    hello.caps.max_tasks = 2;
+    let (srv, cli) = duplex(16 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(srv);
+    let (cli_r, mut cli_w) = tokio::io::split(cli);
+    let worker_task = tokio::spawn(handle_worker(
+        srv_r,
+        srv_w,
+        "127.0.0.1:50620".parse().unwrap(),
+        Arc::clone(&state),
+        hello,
+    ));
+
+    // Read the initial welcome line from server.
+    let mut cli_lines = BufReader::new(cli_r);
+    let mut welcome_line = String::new();
+    cli_lines.read_line(&mut welcome_line).await.unwrap();
+    assert!(welcome_line.contains("\"ok\":true"));
+
+    let (finish_zero_tx, finish_zero_rx) = tokio::sync::oneshot::channel::<()>();
+    let (seen_zero_tx, seen_zero_rx) = tokio::sync::oneshot::channel::<Option<u64>>();
+    let (seen_cancel_tx, seen_cancel_rx) = tokio::sync::oneshot::channel::<String>();
+    let mock_worker = tokio::spawn(async move {
+        let mut finish_zero_rx = Some(finish_zero_rx);
+        let mut seen_zero_tx = Some(seen_zero_tx);
+        let mut seen_cancel_tx = Some(seen_cancel_tx);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = cli_lines.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let msg: Value = serde_json::from_str(line.trim()).unwrap();
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            if method == "fleet/run_task" {
+                let id = msg["id"].clone();
+                let params: RunTaskParams = serde_json::from_value(msg["params"].clone()).unwrap();
+                let ack = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "accepted": true }
+                });
+                let mut out = serde_json::to_string(&ack).unwrap();
+                out.push('\n');
+                cli_w.write_all(out.as_bytes()).await.unwrap();
+                cli_w.flush().await.unwrap();
+
+                if params.timeout_secs == Some(0) {
+                    if let Some(tx) = seen_zero_tx.take() {
+                        let _ = tx.send(params.timeout_secs);
+                    }
+                    if let Some(rx) = finish_zero_rx.take() {
+                        let _ = rx.await;
+                    }
+                    let done = json!({
+                        "jsonrpc": "2.0",
+                        "method": "fleet/task_done",
+                        "params": {
+                            "task_id": params.task_id,
+                            "stop_reason": "end_turn",
+                            "error": null,
+                            "duration_ms": 100
+                        }
+                    });
+                    let mut out = serde_json::to_string(&done).unwrap();
+                    out.push('\n');
+                    cli_w.write_all(out.as_bytes()).await.unwrap();
+                    cli_w.flush().await.unwrap();
+                }
+            } else if method == "fleet/cancel" {
+                let tid = msg["params"]["task_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(tx) = seen_cancel_tx.take() {
+                    let _ = tx.send(tid);
+                }
+                let ack = json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {}
+                });
+                let mut out = serde_json::to_string(&ack).unwrap();
+                out.push('\n');
+                cli_w.write_all(out.as_bytes()).await.unwrap();
+                cli_w.flush().await.unwrap();
+                break;
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.worker("w-to").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // timeout_secs == 0: worker receives Some(0) and wait_with_grace(ZERO) does NOT time out.
+    let handle_zero = state
+        .start_prompt(&zero_req, TaskOwner::Admin(1), None, None)
+        .await
+        .unwrap();
+    assert_eq!(seen_zero_rx.await.unwrap(), Some(0));
+    let mut wait_zero = tokio::spawn(handle_zero.wait_with_grace(Duration::ZERO));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !wait_zero.is_finished(),
+        "timeout_secs=0 task must not time out even with zero grace"
+    );
+    let _ = finish_zero_tx.send(());
+    let done_val = (&mut wait_zero).await.unwrap().unwrap();
+    assert_eq!(done_val["stop_reason"], "end_turn");
+
+    // timeout_secs == 1: wait_with_grace(ZERO) DOES time out after ~1s and cancels on worker.
+    let handle_pos = state
+        .start_prompt(&pos_req, TaskOwner::Admin(2), None, None)
+        .await
+        .unwrap();
+    let expected_tid = handle_pos.task_id.clone();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle_pos.wait_with_grace(Duration::ZERO),
+    )
+    .await
+    .expect("positive timeout must fire")
+    .unwrap_err();
+    assert_eq!(err.0, ERR_TIMEOUT);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), seen_cancel_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        expected_tid
+    );
+
+    let _ = mock_worker.await;
+    worker_task.abort();
 }

@@ -5,10 +5,19 @@ pub(super) fn mini_harness_settings_subagent_lines(settings: &HarnessSettings) -
 }
 
 pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Palette) {
+    let path = default_settings_path();
+    handle_settings_command_at(&path, rest, out_pal, err_pal);
+}
+
+pub(super) fn handle_settings_command_at(
+    settings_path: &std::path::Path,
+    rest: &str,
+    out_pal: Palette,
+    err_pal: Palette,
+) {
     let trimmed = rest.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("show") {
-        let settings = load_settings();
-        let path = default_settings_path();
+        let settings = crate::settings::load_settings_from(settings_path);
         println!("{}Settings:{}", out_pal.bold(), out_pal.reset());
         println!(
             "  compact_model:     {}",
@@ -41,6 +50,10 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
         println!("  native_compact:    {}", settings.native_compact);
         println!("  rtk_condense:      {}", settings.rtk_condense);
         println!(
+            "  account_strategy:  {}",
+            crate::settings::format_account_strategy(settings.account_strategy)
+        );
+        println!(
             "  advisor_model:     {}",
             format_advisor_model_setting(&settings)
         );
@@ -50,9 +63,9 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
         for line in mini_harness_settings_subagent_lines(&settings) {
             println!("  {line}");
         }
-        println!("  file:              {}", path.display());
+        println!("  file:              {}", settings_path.display());
         println!(
-            "{}Hint: /role <role> <backend> <model> [reasoning]  |  /settings subagent <key> <value>  |  /settings replay <key> <value>{}",
+            "{}Hint: /role <role> <backend> <model> [reasoning]  |  /settings account-strategy <name>  |  /settings subagent <key> <value>  |  /settings replay <key> <value>{}",
             out_pal.dim(),
             out_pal.reset()
         );
@@ -90,7 +103,7 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
             );
             return;
         }
-        let mut settings = load_settings();
+        let mut settings = crate::settings::load_settings_from(settings_path);
         let (backend, model) = parse_model_spec(arg);
         if is_advisor {
             settings.advisor_backend = backend;
@@ -99,7 +112,7 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
             settings.compact_backend = backend;
             settings.compact_model = model;
         }
-        match save_settings_keeping_design(&settings) {
+        match save_settings_keeping_design_at(settings_path, &settings) {
             Ok(path) => {
                 let formatted = if is_advisor {
                     format_advisor_model_setting(&settings)
@@ -129,7 +142,7 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
             );
             return;
         }
-        let mut settings = load_settings();
+        let mut settings = crate::settings::load_settings_from(settings_path);
         settings.compact_reasoning = if matches!(
             arg.to_ascii_lowercase().as_str(),
             "default" | "none" | "clear" | "reset"
@@ -138,7 +151,7 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
         } else {
             Some(arg.to_string())
         };
-        match save_settings_keeping_design(&settings) {
+        match save_settings_keeping_design_at(settings_path, &settings) {
             Ok(path) => {
                 let shown = settings.compact_reasoning.as_deref().unwrap_or("default");
                 println!(
@@ -168,9 +181,9 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
                 return;
             }
         };
-        let mut settings = load_settings();
+        let mut settings = crate::settings::load_settings_from(settings_path);
         settings.rtk_condense = enabled;
-        match save_settings_keeping_design(&settings) {
+        match save_settings_keeping_design_at(settings_path, &settings) {
             Ok(path) => {
                 crate::tools::shell::set_rtk_enabled(enabled);
                 println!(
@@ -187,12 +200,36 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
         return;
     }
 
+    if subcmd.eq_ignore_ascii_case("account-strategy")
+        || subcmd.eq_ignore_ascii_case("account_strategy")
+    {
+        if arg.is_empty() {
+            println!(
+                "{}Usage: /settings account-strategy <failover|least_loaded|round_robin|highest_quota|cache_robin|default>{}",
+                out_pal.yellow(),
+                out_pal.reset()
+            );
+            return;
+        }
+        match crate::settings::save_account_strategy_to(settings_path, arg) {
+            Ok(strategy) => println!(
+                "{}[settings] account_strategy = {} (saved to {}){}",
+                out_pal.green(),
+                crate::settings::format_account_strategy(strategy),
+                settings_path.display(),
+                out_pal.reset()
+            ),
+            Err(err) => eprintln!("{}✗ [settings] {err:#}{}", err_pal.red(), err_pal.reset()),
+        }
+        return;
+    }
+
     if subcmd.eq_ignore_ascii_case("role")
         || subcmd.eq_ignore_ascii_case("compact")
         || subcmd.eq_ignore_ascii_case("subagent")
         || subcmd.eq_ignore_ascii_case("replay")
     {
-        let mut settings = load_settings();
+        let mut settings = crate::settings::load_settings_from(settings_path);
         let applied = if subcmd.eq_ignore_ascii_case("role") {
             crate::settings::apply_role_command(&mut settings, arg)
         } else if subcmd.eq_ignore_ascii_case("compact") {
@@ -202,7 +239,9 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
         } else {
             crate::settings::apply_replay_setting(&mut settings, arg)
         };
-        match applied.and_then(|msg| save_settings_keeping_design(&settings).map(|p| (msg, p))) {
+        match applied.and_then(|msg| {
+            save_settings_keeping_design_at(settings_path, &settings).map(|p| (msg, p))
+        }) {
             Ok((msg, path)) => println!(
                 "{}[settings] {msg} (saved to {}){}",
                 out_pal.green(),
@@ -216,7 +255,7 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
 
     if subcmd.eq_ignore_ascii_case("reset") && arg.is_empty() {
         let settings = HarnessSettings::default();
-        match save_settings_keeping_design(&settings) {
+        match save_settings_keeping_design_at(settings_path, &settings) {
             Ok(path) => {
                 println!(
                     "{}[settings] reset to defaults (saved to {}){}",
@@ -233,7 +272,7 @@ pub(super) fn handle_settings_command(rest: &str, out_pal: Palette, err_pal: Pal
     }
 
     println!(
-        "{}Usage: /settings [show | compact native on|off | compact stale-ttl <secs|default> | rtk on|off | compact-model <spec> |compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
+        "{}Usage: /settings [show | account-strategy <name> | compact native on|off | compact stale-ttl <secs|default> | rtk on|off | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role <role> <backend> <model> [reasoning] | subagent <key> <value> | replay <key> <value> | reset]{}",
         out_pal.yellow(),
         out_pal.reset()
     );
@@ -567,8 +606,12 @@ pub(super) fn print_workers_snapshot(snapshot: &FleetListSnapshot, server: &str,
     );
 }
 
-pub(super) fn save_settings_keeping_design(
+pub(super) fn save_settings_keeping_design_at(
+    path: &std::path::Path,
     settings: &HarnessSettings,
 ) -> anyhow::Result<std::path::PathBuf> {
-    crate::design::preserving_design(&default_settings_path(), || save_settings(settings))
+    crate::design::preserving_design(path, || {
+        crate::settings::save_settings_to(path, settings)?;
+        Ok(path.to_path_buf())
+    })
 }

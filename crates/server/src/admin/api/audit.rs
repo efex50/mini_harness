@@ -146,6 +146,9 @@ pub(super) fn admin_audit_action(method: &str, path: &str) -> (String, Option<St
             Some((*id).to_string()),
         ),
         ["agent", op] => (format!("admin_agent.{op}"), None),
+        ["accounts", "strategy"] if method == "PATCH" => {
+            ("accounts.strategy.update".to_string(), None)
+        }
         ["main", "schedules", id] if method == "DELETE" => {
             ("main.schedule.cancel".to_string(), Some((*id).to_string()))
         }
@@ -156,6 +159,12 @@ pub(super) fn admin_audit_action(method: &str, path: &str) -> (String, Option<St
         ["projects", id] if method == "PUT" => {
             ("project.update".to_string(), Some((*id).to_string()))
         }
+        [
+            "projects",
+            id,
+            "escape",
+            field @ ("net_policy" | "podman_policy"),
+        ] if method == "PUT" => (format!("project.{field}.set"), Some((*id).to_string())),
         ["projects", id] if method == "DELETE" => {
             ("project.delete".to_string(), Some((*id).to_string()))
         }
@@ -185,6 +194,11 @@ pub(super) fn audit_admin_request(
     resp: &HttpResponse,
 ) {
     record_admin_audit(&app.core.audit, req, actor, resp);
+    if let Some(db) = app.core.fleet.db()
+        && let Err(err) = app.core.audit.sync_index_with_db(&db)
+    {
+        eprintln!("[audit] sqlite index sync failed: {err:#}");
+    }
 }
 
 pub(super) fn record_admin_audit(
@@ -253,6 +267,26 @@ pub(super) fn record_admin_audit(
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             detail.insert(key.to_string(), v.clone());
+        }
+    }
+    // Only the two policy fields, and only when they hold a policy word.
+    let policy_key = match action.as_str() {
+        "project.net_policy.set" => Some("net_policy"),
+        "project.podman_policy.set" => Some("podman_policy"),
+        _ => None,
+    };
+    if let Some(key) = policy_key {
+        let word = |v: Option<&Value>| {
+            v.and_then(Value::as_str)
+                .filter(|s| matches!(*s, "off" | "ask" | "on"))
+                .map(str::to_string)
+        };
+        if let Some(new) = word(body.get(key)) {
+            detail.insert(key.to_string(), Value::String(new));
+        }
+        let resp_body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        if let Some(old) = word(resp_body.get("previous")) {
+            detail.insert("previous".to_string(), Value::String(old));
         }
     }
     if action == "token.enroll" {
@@ -474,7 +508,16 @@ pub(super) fn handle_audit_query(
             _ => {}
         }
     }
-    let mut records = app.core.audit.recent(&q);
+    let mut records = match app.core.fleet.db() {
+        Some(db) => match app.core.audit.query_indexed_with_db(&db, &q) {
+            Ok(recs) => recs,
+            Err(err) => {
+                eprintln!("[audit] sqlite index query failed, falling back to ring: {err:#}");
+                app.core.audit.recent(&q)
+            }
+        },
+        None => app.core.audit.recent(&q),
+    };
     // G9: Viewer-level responses must not leak command text / worker output summaries,
     // which live in audit `detail` and `error`.
     if identity.principal.level == AdminLevel::Viewer {

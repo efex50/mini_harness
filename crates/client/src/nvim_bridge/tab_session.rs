@@ -8,6 +8,7 @@ impl UiActor {
             self.connect_main(id);
             return;
         }
+        let store = self.account_store();
         let Some(tab) = self.state.tabs.get_mut(id) else {
             return;
         };
@@ -31,6 +32,15 @@ impl UiActor {
         )));
         let mut config = spec.config.clone();
         config.permission = tab.permission;
+        config.account = accounts::resolve_account(&tab.account_override, config.backend);
+        // The account may have been disabled since it was picked; there is no fallback.
+        let pinned =
+            config
+                .account
+                .clone()
+                .zip(harness_agent::accounts::AccountBackend::from_preset(
+                    config.backend,
+                ));
         tracing::info!(
             target: "mh::bridge",
             tab = %id,
@@ -52,13 +62,21 @@ impl UiActor {
         let inbound = self.inbound.clone();
         let tab_id = id.to_string();
         tab.tasks.push(tokio::spawn(async move {
-            let connect = switcher.connect_initial(&spec.guard);
-            let event = match with_escalation_context(Some(escalation), connect).await {
-                Ok(session) => {
-                    let info = session_info(&session).await;
-                    TabEvent::Ready(Arc::new(session), info)
+            let usable = pinned.map_or(Ok(()), |(name, family)| {
+                accounts::check_account(store.as_ref(), family, &name)
+            });
+            let event = match usable {
+                Err(err) => TabEvent::Failed(err),
+                Ok(()) => {
+                    let connect = switcher.connect_initial(&spec.guard);
+                    match with_escalation_context(Some(escalation), connect).await {
+                        Ok(session) => {
+                            let info = session_info(&session).await;
+                            TabEvent::Ready(Arc::new(session), info)
+                        }
+                        Err(err) => TabEvent::Failed(redact_secrets(&format!("{err:#}"))),
+                    }
                 }
-                Err(err) => TabEvent::Failed(redact_secrets(&format!("{err:#}"))),
             };
             let event = Event::Tab { tab: tab_id, event };
             let _ = inbound.send(Inbound::event(event)).await;
@@ -309,6 +327,7 @@ impl UiActor {
                 if let Some(session) = &tab.session {
                     tab.info.usage = session.usage_stats().report_lines();
                 }
+                self.update_tab_activity(id, Some(None), Some(None), true);
                 self.feed(id, CoreInput::Session(event));
             }
             TabEvent::Info(Ok(info)) => {
@@ -353,6 +372,8 @@ impl UiActor {
             "failed" => Some(false),
             _ => None,
         };
+        let mut activity_tool_update: Option<Option<String>> = None;
+        let mut activity_plan_update: Option<Option<String>> = None;
         let events = match event {
             HarnessEvent::AgentChunk(text) => vec![SessionEvent::TextDelta { turn, text }],
             HarnessEvent::ThoughtChunk(text) if tab.show_thoughts => {
@@ -364,12 +385,18 @@ impl UiActor {
                 title,
                 status,
             } => {
+                let done = finished(&status);
+                if done.is_some() {
+                    activity_tool_update = Some(None);
+                } else {
+                    activity_tool_update = Some(Some(normalize_activity_tool(&title)));
+                }
                 let mut events = vec![SessionEvent::ToolStart {
                     turn,
                     call_id: call_id.clone(),
                     title,
                 }];
-                if let Some(ok) = finished(&status) {
+                if let Some(ok) = done {
                     events.push(SessionEvent::ToolEnd { turn, call_id, ok });
                 }
                 events
@@ -377,12 +404,25 @@ impl UiActor {
             // Output in an update replaces earlier output, so only the final one is appended.
             HarnessEvent::ToolUpdate {
                 id: call_id,
+                title,
                 status,
                 output,
-                ..
-            } => match status.as_deref().and_then(finished) {
-                Some(ok) => {
-                    let mut events = Vec::new();
+            } => {
+                let mut events = Vec::new();
+                if let Some(ref updated_title) = title
+                    && !updated_title.trim().is_empty()
+                {
+                    if status.as_deref().and_then(finished).is_none() {
+                        activity_tool_update = Some(Some(normalize_activity_tool(updated_title)));
+                    }
+                    events.push(SessionEvent::ToolTitle {
+                        turn,
+                        call_id: call_id.clone(),
+                        title: updated_title.clone(),
+                    });
+                }
+                if let Some(ok) = status.as_deref().and_then(finished) {
+                    activity_tool_update = Some(None);
                     if let Some(text) = output {
                         events.push(SessionEvent::ToolDelta {
                             turn,
@@ -391,10 +431,9 @@ impl UiActor {
                         });
                     }
                     events.push(SessionEvent::ToolEnd { turn, call_id, ok });
-                    events
                 }
-                None => Vec::new(),
-            },
+                events
+            }
             HarnessEvent::BlockedBuiltinTool { title } => {
                 tracing::info!(target: "mh::bridge", "blocked built-in tool: {title}");
                 Vec::new()
@@ -405,10 +444,19 @@ impl UiActor {
                 is_error,
             } => {
                 tracing::info!(target: "mh::bridge", is_error, "{name}: {summary}");
+                let label = if summary.trim().is_empty() {
+                    name
+                } else {
+                    format!("{name} · {}", truncate_activity(&summary, 48))
+                };
+                activity_tool_update = Some(Some(label));
                 Vec::new()
             }
             HarnessEvent::Status(status) => {
                 tracing::info!(target: "mh::bridge", "{status}");
+                if let Some(plan_body) = status.strip_prefix("Plan:\n") {
+                    activity_plan_update = Some(summarize_plan_activity(plan_body));
+                }
                 Vec::new()
             }
             // Not fatal for the turn, so it must not become `SessionEvent::Error`.
@@ -430,6 +478,52 @@ impl UiActor {
         for event in events {
             self.feed(id, CoreInput::Session(event));
         }
+        if activity_tool_update.is_some() || activity_plan_update.is_some() {
+            self.update_tab_activity(id, activity_tool_update, activity_plan_update, false);
+        }
+    }
+
+    pub(super) fn update_tab_activity(
+        &mut self,
+        id: &str,
+        tool: Option<Option<String>>,
+        plan: Option<Option<String>>,
+        force: bool,
+    ) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(next_tool) = tool
+            && tab.activity_tool != next_tool
+        {
+            tab.activity_tool = next_tool;
+            changed = true;
+        }
+        if let Some(next_plan) = plan
+            && tab.activity_plan != next_plan
+        {
+            tab.activity_plan = next_plan;
+            changed = true;
+        }
+        if !changed && !force {
+            return;
+        }
+        let now = Instant::now();
+        if !force
+            && tab
+                .last_activity_emit
+                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(100))
+        {
+            return;
+        }
+        tab.last_activity_emit = Some(now);
+        let payload = json!({
+            "tab": id,
+            "tool": tab.activity_tool,
+            "plan": tab.activity_plan,
+        });
+        self.notify_ui("activity/update", payload);
     }
 
     // ----- per-tab approvals ------------------------------------------------
@@ -630,4 +724,83 @@ impl UiActor {
             ))
         }
     }
+}
+
+fn truncate_activity(raw: &str, max_chars: usize) -> String {
+    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in single.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn normalize_activity_tool(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("MCP Tool ") {
+        s = rest.trim();
+    } else if let Some(rest) = s.strip_prefix("Run ").or_else(|| s.strip_prefix("run ")) {
+        s = rest.trim();
+    }
+    for prefix in [
+        "mcp__mini-harness__",
+        "mcp__mini_harness__",
+        "mcp_mini-harness_",
+        "mcp_mini_harness_",
+        "mini-harness/",
+        "mini_harness/",
+        "mini-harness:",
+        "mini_harness:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if let Some(inner) = s
+        .strip_prefix("mcp(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        && let Some((_, tool)) = inner.split_once('/')
+    {
+        s = tool.trim();
+    }
+    truncate_activity(if s.is_empty() { "tool" } else { s }, 56)
+}
+
+pub(super) fn summarize_plan_activity(plan_body: &str) -> Option<String> {
+    let lines: Vec<&str> = plan_body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let active = lines
+        .iter()
+        .find(|l| l.starts_with("[in_progress]") || l.starts_with("[running]"))
+        .or_else(|| lines.iter().find(|l| l.starts_with("[pending]")))
+        .copied()
+        .unwrap_or(lines[0]);
+    let done = lines
+        .iter()
+        .filter(|l| l.starts_with("[completed]") || l.starts_with("[done]"))
+        .count();
+    let cleaned = active
+        .trim_start_matches("[in_progress]")
+        .trim_start_matches("[running]")
+        .trim_start_matches("[pending]")
+        .trim_start_matches("[completed]")
+        .trim_start_matches("[done]")
+        .trim();
+    let summary = if lines.len() > 1 {
+        format!("{done}/{} {}", lines.len(), truncate_activity(cleaned, 48))
+    } else {
+        truncate_activity(cleaned, 56)
+    };
+    (!summary.is_empty()).then_some(summary)
 }

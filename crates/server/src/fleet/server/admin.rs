@@ -95,9 +95,11 @@ impl AdminCore {
     }
 
     /// Spawns the periodic expiry sweep (runs until the returned handle is aborted). The same
-    /// task also refreshes idle provider accounts every 30 minutes, starting 30 minutes after boot.
+    /// task also refreshes idle provider accounts and runs `agy` session garbage collection every
+    /// 30 minutes, starting 30 minutes after boot.
     pub fn spawn_expiry_sweep(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         const ACCOUNT_REFRESH_PERIOD: Duration = Duration::from_secs(30 * 60);
+        const AGY_GC_PERIOD: Duration = Duration::from_secs(30 * 60);
         let core = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
@@ -107,6 +109,11 @@ impl AdminCore {
                 ACCOUNT_REFRESH_PERIOD,
             );
             account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut agy_gc_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + AGY_GC_PERIOD,
+                AGY_GC_PERIOD,
+            );
+            agy_gc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
@@ -125,9 +132,112 @@ impl AdminCore {
                             .await;
                         }
                     }
+                    _ = agy_gc_tick.tick() => {
+                        if !cfg!(test) {
+                            core.run_agy_session_gc_default().await;
+                        }
+                    }
                 }
             }
         })
+    }
+
+    /// Runs one periodic `agy` session GC pass against the default ledger and account store.
+    async fn run_agy_session_gc_default(&self) {
+        let core = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(ledger) = harness_agent::agy_store::AgyLedger::open_default() else {
+                return;
+            };
+            let Ok(store) = harness_agent::accounts::AccountStore::open_default() else {
+                return;
+            };
+            let live_ids = core.collect_live_agy_session_ids();
+            let cfg = harness_agent::agy_store::RetentionConfig::default();
+            let _ = core.run_agy_session_gc_with(
+                &ledger,
+                store.root(),
+                now_unix_secs(),
+                &cfg,
+                &live_ids,
+            );
+        })
+        .await;
+    }
+
+    /// Runs one `agy` session GC pass against `ledger` and `accounts_root`, prunes trashed
+    /// session IDs from `ledger`, and emits a metadata-only `agy.gc` audit event when any
+    /// sessions were removed or any errors occurred.
+    pub(super) fn run_agy_session_gc_with(
+        &self,
+        ledger: &harness_agent::agy_store::AgyLedger,
+        accounts_root: &Path,
+        now: u64,
+        cfg: &harness_agent::agy_store::RetentionConfig,
+        live_ids: &HashSet<String>,
+    ) -> harness_agent::agy_store::GcReport {
+        let entries = ledger.load();
+        let sizes = harness_agent::agy_store::measure_session_sizes(accounts_root, &entries);
+        let actions = harness_agent::agy_store::plan_gc(&entries, now, cfg, live_ids, &sizes);
+        let mut report = if actions.is_empty() {
+            harness_agent::agy_store::GcReport::default()
+        } else {
+            harness_agent::agy_store::execute_gc(&actions, accounts_root, false)
+        };
+        let trashed_ids: HashSet<String> = report.removed_ids.iter().cloned().collect();
+        if !trashed_ids.is_empty()
+            && let Err(err) = ledger.remove_ids(&trashed_ids)
+        {
+            report
+                .errors
+                .push(format!("failed to prune ledger entries: {err:#}"));
+        }
+        self.audit_agy_gc(&report);
+        report
+    }
+
+    fn collect_live_agy_session_ids(&self) -> HashSet<String> {
+        let mut live_ids = HashSet::new();
+        for project in self.fleet.projects.list() {
+            if project.status != crate::projects::ProjectStatus::Archived
+                && let Some(sid) = project.manager_session_id
+                && !sid.is_empty()
+            {
+                live_ids.insert(sid);
+            }
+        }
+        if let Some(hub) = self.fleet.main_hub()
+            && let Ok(Some(persisted)) = hub.store().load_acp_session()
+            && !persisted.session_id.is_empty()
+        {
+            live_ids.insert(persisted.session_id);
+        }
+        live_ids
+    }
+
+    fn audit_agy_gc(&self, report: &harness_agent::agy_store::GcReport) {
+        let errors = report.errors.len();
+        if report.removed == 0 && errors == 0 {
+            return;
+        }
+        // Metadata-only: NEVER log session IDs or filesystem paths.
+        let detail = json!({
+            "planned": report.planned,
+            "removed": report.removed,
+            "bytes_freed": report.bytes_freed,
+            "errors": errors,
+        });
+        if errors == 0 {
+            self.audit.ok("agy.gc", AuditActor::system(), None, detail);
+        } else {
+            self.audit.error(
+                "agy.gc",
+                AuditActor::system(),
+                None,
+                detail,
+                format!("{errors} agy session GC error(s)"),
+            );
+        }
     }
 
     /// Deletes rotated audit files older than the configured retention (U2).
@@ -894,4 +1004,122 @@ pub(super) fn worker_metrics(w: &WorkerHandle) -> (String, Option<u64>, usize, u
         "online".to_string()
     };
     (status, rtt_ms, active_tasks, inflight)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::audit::{AuditOutcome, AuditQuery};
+    use harness_agent::agy_store::{AgyLedger, LedgerEntry, RetentionConfig, SessionPurpose};
+
+    #[test]
+    fn agy_session_gc_helper_evicts_expired_and_emits_metadata_only_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts_root = tmp.path().join("accounts");
+        std::fs::create_dir_all(&accounts_root).unwrap();
+        let ledger = AgyLedger::open(tmp.path().join("agy_sessions/ledger.jsonl"));
+
+        let now: u64 = 10_000_000;
+        let expired_id = "aaaa-0001";
+        let live_id = "aaaa-0002";
+        let fresh_id = "aaaa-0003";
+
+        let mk_dir = |sid: &str, bytes: &[u8]| {
+            let dir = accounts_root
+                .join("alice")
+                .join("antigravity-cli")
+                .join("brain")
+                .join(sid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("data.bin"), bytes).unwrap();
+            dir
+        };
+
+        let expired_dir = mk_dir(expired_id, b"expired-bytes");
+        let live_dir = mk_dir(live_id, b"live-keep");
+        let fresh_dir = mk_dir(fresh_id, b"fresh");
+
+        ledger
+            .record(&LedgerEntry::new(
+                expired_id,
+                "alice",
+                &SessionPurpose::Advise,
+                now - 2 * 86_400,
+            ))
+            .unwrap();
+        ledger
+            .record(&LedgerEntry::new(
+                live_id,
+                "alice",
+                &SessionPurpose::Advise,
+                now - 2 * 86_400,
+            ))
+            .unwrap();
+        ledger
+            .record(&LedgerEntry::new(
+                fresh_id,
+                "alice",
+                &SessionPurpose::Advise,
+                now - 60,
+            ))
+            .unwrap();
+
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+        let live_ids: HashSet<String> = [live_id.to_string()].into_iter().collect();
+        let cfg = RetentionConfig::default();
+
+        let report = core.run_agy_session_gc_with(&ledger, &accounts_root, now, &cfg, &live_ids);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.bytes_freed, 13);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.removed_ids, vec![expired_id.to_string()]);
+
+        assert!(!expired_dir.exists());
+        assert!(live_dir.exists());
+        assert!(fresh_dir.exists());
+
+        let remaining: Vec<_> = ledger.load().into_iter().map(|e| e.session_id).collect();
+        assert_eq!(remaining, vec![live_id.to_string(), fresh_id.to_string()]);
+
+        let audits = core.audit.recent(&AuditQuery {
+            action_prefix: Some("agy.gc".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "agy.gc");
+        assert_eq!(audits[0].outcome, AuditOutcome::Ok);
+        assert_eq!(audits[0].actor, AuditActor::system());
+        assert!(audits[0].target.is_none());
+        assert_eq!(
+            audits[0].detail,
+            json!({
+                "planned": 1,
+                "removed": 1,
+                "bytes_freed": 13,
+                "errors": 0,
+            })
+        );
+        let serialized = serde_json::to_string(&audits[0]).unwrap();
+        assert!(!serialized.contains(expired_id));
+        assert!(!serialized.contains("alice"));
+        assert!(!serialized.contains(tmp.path().to_string_lossy().as_ref()));
+
+        // Second pass has nothing left to evict and emits no extra audit record.
+        let second = core.run_agy_session_gc_with(&ledger, &accounts_root, now, &cfg, &live_ids);
+        assert_eq!(second.planned, 0);
+        assert_eq!(second.removed, 0);
+        assert_eq!(second.bytes_freed, 0);
+        assert!(second.errors.is_empty());
+        assert_eq!(
+            core.audit
+                .recent(&AuditQuery {
+                    action_prefix: Some("agy.gc".to_string()),
+                    ..Default::default()
+                })
+                .len(),
+            1
+        );
+    }
 }

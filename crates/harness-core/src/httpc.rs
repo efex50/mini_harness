@@ -183,7 +183,20 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,
+    /// Header names are lowercased; order and duplicates are preserved. May hold secrets
+    /// (cookies, redirect targets): never log them unredacted.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl Response {
+    /// First value of the header `name` (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 fn dechunk(mut raw: &[u8], max_bytes: usize) -> anyhow::Result<Vec<u8>> {
@@ -239,8 +252,15 @@ fn parse_response(raw: &[u8], max_response_bytes: usize) -> anyhow::Result<Respo
             false
         }
     });
+    let headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
     Ok(Response {
         status,
+        headers,
         body: if chunked {
             dechunk(body, max_response_bytes)?
         } else {

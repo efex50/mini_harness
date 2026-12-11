@@ -176,8 +176,8 @@ pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value> {
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "minimum": 100,
-                        "description": "Timeout in milliseconds (default 30000 for 'exec'/'tool', or converted to seconds with 1800s default for 'prompt')."
+                        "minimum": 0,
+                        "description": "Timeout in milliseconds (default 30000 for 'exec'/'tool'; for 'prompt', converted to seconds with 1800s default, or 0 for unlimited / no timeout)."
                     },
                     "parallel": {
                         "type": "integer",
@@ -318,20 +318,18 @@ pub(crate) async fn exec_telegram_tool(
 }
 
 fn canonical_admin_tool(name: &str) -> Option<&'static str> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "admin_tokens" => Some("admin_tokens"),
-        "admin_connections" => Some("admin_connections"),
-        "fleet" => Some("fleet"),
+    let lower = name.trim().to_ascii_lowercase();
+    for &tool in ADMIN_TOOL_NAMES
+        .iter()
+        .chain(crate::main_agent::tools::MAIN_TOOL_NAMES.iter())
+    {
+        if tool == lower {
+            return Some(tool);
+        }
+    }
+    match lower.as_str() {
         "ask_human" => Some(ASK_HUMAN_TOOL_NAME),
-        "provision" => Some("provision"),
-        "update_request" => Some("update_request"),
-        "project" => Some("project"),
-        "handoff" => Some("handoff"),
-        "main_memory" => Some("main_memory"),
         "telegram" => Some(TELEGRAM_TOOL_NAME),
-        "schedule" => Some("schedule"),
-        "diagnostics" => Some("diagnostics"),
-        "skill_read" => Some("skill_read"),
         _ => None,
     }
 }
@@ -392,6 +390,13 @@ fn parse_mcp_paren_admin_tool(text: &str) -> Option<&'static str> {
 
 fn parse_title_prefixed_admin_tool(title: &str) -> Option<&'static str> {
     if let Some(found) = parse_mcp_paren_admin_tool(title) {
+        return Some(found);
+    }
+    if let Some(rest) = title
+        .strip_prefix("Run ")
+        .or_else(|| title.strip_prefix("run "))
+        && let Some(found) = parse_mcp_paren_admin_tool(rest)
+    {
         return Some(found);
     }
     let trimmed = title.trim();
@@ -911,5 +916,88 @@ mod tests {
             &json!({ "action": "prompt", "selector": "w1", "prompt": "hi" })
         ));
         assert!(!is_admin_tool_read_only("unknown", &json!({})));
+    }
+
+    #[test]
+    fn all_main_and_admin_tools_recognized_by_is_admin_mcp_tool() {
+        let null = Value::Null;
+        assert!(crate::main_agent::tools::MAIN_TOOL_NAMES.contains(&"knowledge"));
+
+        for &tool in ADMIN_TOOL_NAMES
+            .iter()
+            .chain(crate::main_agent::tools::MAIN_TOOL_NAMES.iter())
+        {
+            assert_eq!(
+                is_admin_mcp_tool(&format!("mcp(mini-harness-admin/{tool})"), &null, None),
+                Some(tool),
+                "paren form for `{tool}`"
+            );
+            assert_eq!(
+                is_admin_mcp_tool(&format!("MCP Tool {tool}"), &null, None),
+                Some(tool),
+                "MCP Tool form for `{tool}`"
+            );
+            assert_eq!(
+                is_admin_mcp_tool(&format!("mini-harness-admin/{tool}"), &null, None),
+                Some(tool),
+                "slash form for `{tool}`"
+            );
+            assert_eq!(
+                is_admin_mcp_tool(&format!("mcp__mini-harness-admin__{tool}"), &null, None),
+                Some(tool),
+                "double-underscore form for `{tool}`"
+            );
+            assert_eq!(
+                is_admin_mcp_tool(&format!("Run mcp(mini-harness-admin/{tool})"), &null, None),
+                Some(tool),
+                "Run paren form for `{tool}`"
+            );
+            assert_eq!(
+                is_admin_mcp_tool(&format!("run mcp(mini-harness-admin/{tool})"), &null, None),
+                Some(tool),
+                "run paren form for `{tool}`"
+            );
+
+            let dunder = format!("mcp__mini-harness-admin__{tool}");
+            let paren = format!("mcp(mini-harness-admin/{tool})");
+            let meta_server = json!({ "serverName": "mini-harness-admin", "toolName": tool });
+            assert_eq!(
+                is_admin_mcp_tool("Tool call", &null, Some(&meta_server)),
+                Some(tool),
+                "meta serverName+toolName for `{tool}`"
+            );
+            let meta_cc_dunder = json!({ "claudeCode": { "toolName": dunder } });
+            assert_eq!(
+                is_admin_mcp_tool("Tool call", &null, Some(&meta_cc_dunder)),
+                Some(tool),
+                "meta claudeCode dunder for `{tool}`"
+            );
+            let meta_cc_paren = json!({ "claudeCode": { "toolName": paren } });
+            assert_eq!(
+                is_admin_mcp_tool("Tool call", &null, Some(&meta_cc_paren)),
+                Some(tool),
+                "meta claudeCode paren for `{tool}`"
+            );
+            let meta_tool_only = json!({ "toolName": tool });
+            assert_eq!(
+                is_admin_mcp_tool("Tool call", &null, Some(&meta_tool_only)),
+                Some(tool),
+                "meta toolName only for `{tool}`"
+            );
+        }
+
+        // Spoofed `Run mcp(...)` titles remain rejected.
+        for spoof in [
+            "Run mcp(mini-harness-admin/knowledge) && id",
+            "Run mcp(evil/knowledge)",
+            "Run  mcp(mini-harness-admin/knowledge)",
+            "Run mcp(mini-harness-admin/knowledge) ",
+        ] {
+            assert_eq!(
+                is_admin_mcp_tool(spoof, &null, None),
+                None,
+                "expected spoofed title `{spoof}` to be rejected"
+            );
+        }
     }
 }

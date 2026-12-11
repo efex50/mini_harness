@@ -73,6 +73,16 @@ mod audit;
 #[cfg(test)]
 mod audit_helper_tests;
 mod handlers;
+
+#[cfg(test)]
+pub(super) fn test_app() -> Arc<AdminAppState> {
+    audit_helper_tests::test_app()
+}
+
+#[cfg(test)]
+pub(super) fn test_req(method: &str, path: &str, body: Value) -> HttpRequest {
+    audit_helper_tests::test_req(method, path, body)
+}
 mod helpers;
 mod routes_access;
 mod routes_admin;
@@ -860,7 +870,7 @@ async fn dispatch_authenticated(
             .header("Set-Cookie", build_clear_cookie(app.tls_enabled));
     }
 
-    if let Some(resp) = rmm_api::dispatch(app, req, identity).await {
+    if let Some(resp) = rmm_api::dispatch(app, req, identity, actor).await {
         return resp;
     }
     if let Some(resp) = main_api::dispatch(app, req, identity, actor).await {

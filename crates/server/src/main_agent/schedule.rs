@@ -57,6 +57,7 @@ pub struct NewSchedule {
 
 pub struct ScheduleStore {
     path: PathBuf,
+    db: Option<Arc<crate::db::ServerDb>>,
     entries: Mutex<Vec<MainSchedule>>,
 }
 
@@ -65,6 +66,16 @@ impl ScheduleStore {
         let entries: Vec<MainSchedule> = store_util::load(Some(&path))?;
         Ok(Self {
             path,
+            db: None,
+            entries: Mutex::new(entries),
+        })
+    }
+
+    pub fn open_with_db(path: PathBuf, db: Arc<crate::db::ServerDb>) -> anyhow::Result<Self> {
+        let entries = db.load_schedules()?;
+        Ok(Self {
+            path,
+            db: Some(db),
             entries: Mutex::new(entries),
         })
     }
@@ -74,7 +85,11 @@ impl ScheduleStore {
     }
 
     fn save(&self, entries: &[MainSchedule]) -> anyhow::Result<()> {
-        store_util::save(Some(&self.path), &entries)
+        if let Some(ref db) = self.db {
+            db.save_schedules(entries)
+        } else {
+            store_util::save(Some(&self.path), &entries)
+        }
     }
 
     pub fn list(&self) -> Vec<MainSchedule> {

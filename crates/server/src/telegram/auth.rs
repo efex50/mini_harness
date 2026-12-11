@@ -17,6 +17,7 @@ use serde_json::json;
 use crate::admin::auth::AdminPrincipal;
 use crate::fleet::audit::{AuditActor, AuditLog};
 use crate::fleet::tokens::AdminLevel;
+use crate::telegram::acl::TelegramAcl;
 use crate::telegram::config::{ChatRole, TelegramConfig};
 use crate::telegram::types::Update;
 
@@ -24,7 +25,7 @@ pub const INBOUND_RATE_LIMIT_MAX: usize = 10;
 pub const INBOUND_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_USERS: usize = 1024;
 
-/// Verified Telegram admin principal.
+/// Verified Telegram principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TgPrincipal {
     pub user_id: i64,
@@ -33,6 +34,7 @@ pub struct TgPrincipal {
     pub thread_id: Option<i64>,
     pub level: AdminLevel,
     pub toolset: Toolset,
+    pub(crate) static_admin: bool,
 }
 
 impl TgPrincipal {
@@ -127,6 +129,18 @@ fn audit_denied(
     update_id: i64,
     reason: &str,
 ) {
+    audit_denied_action(audit, "tg.denied", chat_id, user_id, update_id, reason);
+}
+
+/// Coalesced denial record under `action`, keyed per `(chat_id, user_id)`.
+pub(crate) fn audit_denied_action(
+    audit: &AuditLog,
+    action: &str,
+    chat_id: Option<i64>,
+    user_id: Option<i64>,
+    update_id: i64,
+    reason: &str,
+) {
     let mut actor = AuditActor::new("telegram");
     if let Some(uid) = user_id {
         actor = actor.token(format!("tg:{uid}"), format!("tg:{uid}"));
@@ -135,7 +149,7 @@ fn audit_denied(
         actor = actor.peer_str(format!("tg:chat:{cid}"));
     }
     audit.denied_coalesced(
-        "tg.denied",
+        action,
         actor,
         tg_denial_ip(chat_id, user_id),
         json!({
@@ -155,6 +169,19 @@ pub fn resolve_principal(
     update: &Update,
     bot_id: Option<i64>,
     config: &TelegramConfig,
+    audit: &AuditLog,
+    limiter: &InboundRateLimiter,
+) -> Option<TgPrincipal> {
+    resolve_principal_with_acl(update, bot_id, config, None, audit, limiter)
+}
+
+/// [`resolve_principal`] extended with the dynamic ACL. Static rules always take precedence and
+/// the resulting level is `min(chat cap, user role)`.
+pub fn resolve_principal_with_acl(
+    update: &Update,
+    bot_id: Option<i64>,
+    config: &TelegramConfig,
+    acl: Option<&TelegramAcl>,
     audit: &AuditLog,
     limiter: &InboundRateLimiter,
 ) -> Option<TgPrincipal> {
@@ -272,58 +299,67 @@ pub fn resolve_principal(
         return None;
     }
 
-    let Some(chat_rule) = config.find_chat(chat.id, thread_id) else {
+    let deny = |reason: &str| {
         audit_denied(
             audit,
             Some(chat.id),
             Some(from.id),
             update.update_id,
-            "chat_not_allowlisted",
+            reason,
         );
-        return None;
     };
-    if chat_rule.role != ChatRole::Admin {
-        audit_denied(
-            audit,
-            Some(chat.id),
-            Some(from.id),
-            update.update_id,
-            "notify_chat_inbound_rejected",
-        );
-        return None;
-    }
-
-    let Some(user_rule) = config.find_user(from.id) else {
-        audit_denied(
-            audit,
-            Some(chat.id),
-            Some(from.id),
-            update.update_id,
-            "user_not_allowlisted",
-        );
-        return None;
-    };
-
     let is_private = chat.kind == "private" || chat.id > 0;
-    if is_private {
-        if chat.id != from.id {
-            audit_denied(
-                audit,
-                Some(chat.id),
-                Some(from.id),
-                update.update_id,
-                "private_chat_user_mismatch",
-            );
+    // A chat named in serve.toml is governed by serve.toml, whatever the dynamic file says.
+    let static_chat = TelegramAcl::is_static_chat(config, chat.id);
+    let chat_rule = config.find_chat(chat.id, thread_id);
+    let chat_level = match chat_rule {
+        Some(rule) if rule.role != ChatRole::Admin => {
+            deny("notify_chat_inbound_rejected");
             return None;
         }
-    } else if !chat_rule.users.contains(&from.id) {
-        audit_denied(
-            audit,
-            Some(chat.id),
-            Some(from.id),
-            update.update_id,
-            "user_not_in_group_allowlist",
-        );
+        Some(_) => AdminLevel::Admin,
+        None if static_chat => {
+            deny("chat_not_allowlisted");
+            return None;
+        }
+        None if is_private => match acl.and_then(|a| a.dynamic_user(config, from.id)) {
+            Some(_) => AdminLevel::Admin,
+            None => {
+                deny("chat_not_allowlisted");
+                return None;
+            }
+        },
+        None => match acl.and_then(|a| a.dynamic_chat_cap(config, chat.id)) {
+            Some(cap) => match cap.level() {
+                Some(level) => level,
+                None => {
+                    deny("notify_chat_inbound_rejected");
+                    return None;
+                }
+            },
+            None => {
+                deny("chat_not_allowlisted");
+                return None;
+            }
+        },
+    };
+
+    let (user_name, user_level, is_static_admin) = if let Some(rule) = config.find_user(from.id) {
+        (rule.name.clone(), AdminLevel::Admin, true)
+    } else if let Some((role, name)) = acl.and_then(|a| a.dynamic_user(config, from.id)) {
+        (name, role.level(), false)
+    } else {
+        deny("user_not_allowlisted");
+        return None;
+    };
+
+    if is_private {
+        if chat.id != from.id {
+            deny("private_chat_user_mismatch");
+            return None;
+        }
+    } else if chat_rule.is_some_and(|rule| !rule.users.contains(&from.id)) {
+        deny("user_not_in_group_allowlist");
         return None;
     }
 
@@ -338,12 +374,25 @@ pub fn resolve_principal(
         return None;
     }
 
+    let non_notify_chat = match chat_rule {
+        Some(rule) => rule.role == ChatRole::Admin,
+        None if is_private => true,
+        None => acl
+            .and_then(|a| a.dynamic_chat_cap(config, chat.id))
+            .is_some_and(|cap| cap != crate::telegram::acl::ChatCap::Notify),
+    };
+    let level = chat_level.min(user_level);
     Some(TgPrincipal {
-        user_id: user_rule.id,
-        user_name: user_rule.name.clone(),
+        user_id: from.id,
+        user_name,
         chat_id: chat.id,
-        thread_id: chat_rule.thread_id.or(thread_id),
-        level: AdminLevel::Admin,
-        toolset: Toolset::Admin,
+        thread_id: chat_rule.and_then(|r| r.thread_id).or(thread_id),
+        level,
+        toolset: if level == AdminLevel::Viewer {
+            Toolset::ReadOnly
+        } else {
+            Toolset::Admin
+        },
+        static_admin: is_static_admin && user_level == AdminLevel::Admin && non_notify_chat,
     })
 }

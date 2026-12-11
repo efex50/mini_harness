@@ -302,6 +302,39 @@ async fn subagent_permission_prompts_reach_the_root_decider() {
 }
 
 #[test]
+fn web_tools_follow_the_project_policy_and_the_session_kind() {
+    use crate::tools::Toolset;
+    use harness_core::net_policy::{NetPolicy, PodmanPolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    let env = vec![(
+        MCP_EXTRA_TOOLS_ENV.to_string(),
+        "web_search,web_fetch,browser".to_string(),
+    )];
+    let cli = HarnessConfig::default().with_toolset(Toolset::Cli);
+    let ro = HarnessConfig::default().with_toolset(Toolset::ReadOnly);
+    let offered = |config: &HarnessConfig, env: &[(String, String)]| {
+        let mut tools = session_extra_tools(config, env, false);
+        offer_web_tools(config, env, &mut tools, &guard);
+        tools
+    };
+
+    // Policy off (the default): naming the tools does not enable them.
+    assert!(offered(&cli, &env).is_empty());
+    guard.scope().set_net_policy(NetPolicy::Ask);
+    assert_eq!(offered(&cli, &[]), ["web_search", "web_fetch"]);
+    assert!(offered(&ro, &[]).is_empty());
+    guard.scope().set_podman_policy(PodmanPolicy::Ask);
+    assert_eq!(
+        offered(&ro, &env),
+        ["scope_request", "web_search", "web_fetch", "browser"]
+    );
+    let mut plan = ro.clone();
+    plan.permission = PermissionMode::Plan;
+    assert_eq!(offered(&plan, &env), ["web_search", "web_fetch"]);
+}
+
+#[test]
 fn scope_request_is_only_offered_to_sessions_that_can_act_and_escalate() {
     use crate::tools::Toolset;
     let env = |v: &str| vec![(MCP_EXTRA_TOOLS_ENV.to_string(), v.to_string())];
@@ -318,4 +351,94 @@ fn scope_request_is_only_offered_to_sessions_that_can_act_and_escalate() {
         session_extra_tools(&review, &env("design_review"), true),
         ["design_review"]
     );
+}
+
+struct PoolTestTgSink;
+
+impl crate::tools::TgReplySink for PoolTestTgSink {
+    fn send(&self, _text: String) -> crate::tools::TgReplyFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn tg_reply_extra_tools_requires_sink_and_respects_mcp_flags() {
+    use crate::tools::{TELEGRAM_REPLY_TOOL, Toolset};
+
+    let env = vec![(
+        MCP_EXTRA_TOOLS_ENV.to_string(),
+        TELEGRAM_REPLY_TOOL.to_string(),
+    )];
+    let cli = HarnessConfig::default().with_toolset(Toolset::Cli);
+    assert!(session_extra_tools(&cli, &env, false).is_empty());
+
+    let mut tools = Vec::new();
+    offer_tg_reply(&cli, &mut tools, false);
+    assert!(tools.is_empty());
+    offer_tg_reply(&cli, &mut tools, true);
+    assert_eq!(tools, [TELEGRAM_REPLY_TOOL]);
+
+    let mut no_mcp = cli.clone();
+    no_mcp.disable_mcp = true;
+    offer_tg_reply(&no_mcp, &mut tools, true);
+    assert!(tools.is_empty());
+
+    let empty = HarnessConfig::default().with_allowed_tools(Some(Vec::new()));
+    offer_tg_reply(&empty, &mut tools, true);
+    assert!(tools.is_empty());
+
+    let mut design_tools = vec![DESIGN_REVIEW_TOOL];
+    offer_tg_reply(&cli, &mut design_tools, true);
+    assert_eq!(design_tools, [DESIGN_REVIEW_TOOL]);
+}
+
+#[tokio::test]
+async fn tg_reply_session_exposes_tool_only_when_sink_is_scoped() {
+    use crate::tools::{TELEGRAM_REPLY_TOOL, TgReplySink, Toolset, tg_reply::with_tg_reply};
+
+    let fx = Fixture::new("plain");
+    let config = HarnessConfig {
+        backend: BackendPreset::Custom,
+        custom_cmd: Some(fx.cmd.clone()),
+        cwd: fx.dir.path().to_path_buf(),
+        permission: PermissionMode::AutoRead,
+        allow_agent_tools: false,
+        allow_outside_workspace: false,
+        show_thoughts: false,
+        disable_mcp: false,
+        model: None,
+        reasoning: None,
+        resume_session: None,
+        persist_history: false,
+        allowed_tools: Some(Toolset::Cli.harness_tools()),
+        account: None,
+        role_fallback: None,
+    };
+
+    // Without sink: telegram_reply is absent.
+    let (tx_none, mut rx_none) = mpsc::unbounded_channel();
+    let mut sess_none = with_tg_reply(
+        None,
+        AcpSession::connect_local(&config, fx.guard(), tx_none, false),
+    )
+    .await
+    .unwrap();
+    assert!(!sess_none.has_tg_reply());
+    let echoed_none = echo(&sess_none, &mut rx_none).await;
+    assert!(!echoed_none.contains(TELEGRAM_REPLY_TOOL), "{echoed_none}");
+    sess_none.shutdown().await;
+
+    // With sink: telegram_reply is present.
+    let sink: Arc<dyn TgReplySink> = Arc::new(PoolTestTgSink);
+    let (tx_some, mut rx_some) = mpsc::unbounded_channel();
+    let mut sess_some = with_tg_reply(
+        Some(sink),
+        AcpSession::connect_local(&config, fx.guard(), tx_some, false),
+    )
+    .await
+    .unwrap();
+    assert!(sess_some.has_tg_reply());
+    let echoed_some = echo(&sess_some, &mut rx_some).await;
+    assert!(echoed_some.contains(TELEGRAM_REPLY_TOOL), "{echoed_some}");
+    sess_some.shutdown().await;
 }

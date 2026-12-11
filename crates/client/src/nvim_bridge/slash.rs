@@ -192,6 +192,61 @@ impl UiActor {
         self.show_result(id, label.trim_end(), "markdown", result);
     }
 
+    pub(super) fn slash_skills(&mut self, id: &str, args: &str) {
+        let Some(guard) = self.require_workspace(id) else {
+            return;
+        };
+        let is_remote = self.state.tabs.get(id).and_then(TabState::server).is_some();
+        let settings_path = self.settings_path();
+        let trimmed = args.trim();
+        let label = if trimmed.is_empty() {
+            "/skills".to_string()
+        } else {
+            format!("/skills {trimmed}")
+        };
+        let result =
+            crate::skills_cmd::run_skills_command(guard.root(), &settings_path, trimmed, is_remote);
+        self.show_result(id, &label, "markdown", result);
+    }
+
+    pub(super) fn slash_net(&mut self, id: &str, args: &str) {
+        let trimmed = args.trim();
+        let Some(guard) = self.require_workspace(id) else {
+            return;
+        };
+        let is_remote = self.state.tabs.get(id).and_then(TabState::server).is_some();
+        if trimmed.is_empty() {
+            let current = guard.scope().net_policy();
+            let note = if is_remote {
+                format!(
+                    "net policy (local guard; remote server controls project EscapePolicy): {current}"
+                )
+            } else {
+                format!("net policy: {current}")
+            };
+            self.tab_notice(id, NoticeLevel::Info, note);
+            return;
+        }
+        if is_remote {
+            self.tab_notice(
+                id,
+                NoticeLevel::Error,
+                "remote session network policy is governed by the server EscapePolicy; use /projects net <id> <off|ask|on>",
+            );
+            return;
+        }
+        match trimmed.parse::<NetPolicy>() {
+            Ok(policy) => {
+                guard.scope().set_net_policy(policy);
+                self.emit_tab_status(id);
+                self.tab_notice(id, NoticeLevel::Info, format!("net policy: {policy}"));
+            }
+            Err(_) => {
+                self.tab_notice(id, NoticeLevel::Error, "usage: /net [off|ask|on]");
+            }
+        }
+    }
+
     pub(super) fn slash_role(&mut self, id: &str, args: &str) {
         let path = self.settings_path();
         let (mut settings, show_thoughts, _) = load_settings_with_ui(&path);
@@ -536,6 +591,7 @@ impl UiActor {
         let mut config = spec.config.clone();
         config.permission = tab.permission;
         config.resume_session = None;
+        config.account = accounts::resolve_account(&tab.account_override, config.backend);
         let escalation = local_escalation_context(events_tx.clone());
         let switcher = SessionSwitcher {
             base_config: config,

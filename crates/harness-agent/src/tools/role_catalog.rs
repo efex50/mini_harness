@@ -44,6 +44,8 @@ pub fn select_role_model_from_catalog(
         ("coder", "claude") => &[("sonnet", None), ("opus", None)],
         ("designer", "agy") => &[("neon", None), ("pro", None), ("hydrogen", None)],
         ("designer", "claude") => &[("opus", None), ("sonnet", None)],
+        ("research", "agy") => &[("hydrogen", None), ("neon", None)],
+        ("research", "claude") => &[("sonnet", None), ("opus", None)],
         (_, "opencode") => &[("free", None)],
         _ => &[],
     };

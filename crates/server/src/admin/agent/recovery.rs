@@ -120,6 +120,17 @@ fn next_step(
     }
 }
 
+fn should_discard_on_stop(class: &ErrorClass, process_exited: bool) -> bool {
+    process_exited
+        || matches!(
+            class,
+            ErrorClass::SessionBroken
+                | ErrorClass::Transient
+                | ErrorClass::ContextOverflow
+                | ErrorClass::QuotaRateLimit { .. }
+        )
+}
+
 /// Inputs of one turn, replayed unchanged by every attempt.
 pub(super) struct TurnInput<'a> {
     pub(super) backend: BackendPreset,
@@ -166,6 +177,19 @@ impl AdminAgent {
             };
 
             let raw = format!("{err:#}");
+            if harness_agent::accounts::is_quota_error(&raw) {
+                let account_name = self
+                    .session
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|s| s.account_name.clone());
+                session::note_account_quota_failure(account_name.as_deref(), &raw);
+                if account_name.is_some() {
+                    self.discard_session().await;
+                    return Err(err);
+                }
+            }
             let class = if self.turn_interrupted(turn_gen) {
                 ErrorClass::UserCancelled
             } else {
@@ -200,9 +224,13 @@ impl AdminAgent {
                     self.emit(json!({ "kind": "error", "text": RECOVERY_NOTICE }));
                 }
                 Step::Stop => {
-                    // Never hand a possibly dead `RpcClient` to the next turn.
-                    self.discard_session().await;
-                    if broken || matches!(class, ErrorClass::SecurityRefusal) {
+                    let process_exited = self.session_process_exited().await;
+                    if should_discard_on_stop(&class, process_exited) {
+                        self.discard_session().await;
+                    } else {
+                        self.reject_all_pending_approvals(true);
+                    }
+                    if broken {
                         self.downgrade_approval_mode();
                     }
                     return Err(err);
@@ -241,6 +269,9 @@ impl AdminAgent {
         let old = self.session.lock().await.take();
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
         self.reject_all_pending_approvals(true);
+        if let Some(hub) = self.main_hub() {
+            hub.clear_persisted_acp_session();
+        }
         let Some(session) = old else {
             return Vec::new();
         };
@@ -333,5 +364,45 @@ mod tests {
             next_step(&ErrorClass::Transient, 1, 0, false, true),
             Step::Retry { backoff_ms: 4000 }
         );
+    }
+
+    #[test]
+    fn should_discard_on_stop_preserves_live_session_for_non_broken_errors() {
+        for class in [
+            ErrorClass::SessionBroken,
+            ErrorClass::Transient,
+            ErrorClass::ContextOverflow,
+            ErrorClass::QuotaRateLimit {
+                retry_after_secs: None,
+            },
+            ErrorClass::QuotaRateLimit {
+                retry_after_secs: Some(60),
+            },
+        ] {
+            assert!(
+                should_discard_on_stop(&class, false),
+                "expected discard for {class:?} even when process is running"
+            );
+            assert!(
+                should_discard_on_stop(&class, true),
+                "expected discard for {class:?} when process exited"
+            );
+        }
+
+        for class in [
+            ErrorClass::ToolError,
+            ErrorClass::SecurityRefusal,
+            ErrorClass::UserCancelled,
+            ErrorClass::Permanent,
+        ] {
+            assert!(
+                !should_discard_on_stop(&class, false),
+                "expected live session preserved for {class:?} when process is running"
+            );
+            assert!(
+                should_discard_on_stop(&class, true),
+                "expected discard for {class:?} when process exited"
+            );
+        }
     }
 }

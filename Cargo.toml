@@ -46,6 +46,7 @@ unicode-width = "0.2"
 vt100 = "0.15"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 
 [package]
 name = "mini_harness"

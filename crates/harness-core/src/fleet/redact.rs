@@ -5,6 +5,7 @@ const TOKEN_PREFIXES: &[&str] = &[
     "sk_live_",
     "mht_",
     "mhi_",
+    "mhc_",
     "mh_",
     "sk-",
     "ghp_",
@@ -332,6 +333,13 @@ fn redact_prefixed_tokens(input: &str) -> String {
                     | b','
                     | b';'
                     | b'<'
+                    // Markdown emphasis/quote/table markers and URL path separators:
+                    // `**mht_…**`, `~~mht_…~~`, `> mht_…`, `| mht_… |`, `…/mht_…`.
+                    | b'*'
+                    | b'~'
+                    | b'|'
+                    | b'>'
+                    | b'/'
             );
         if boundary {
             let rest = &input[i..];
@@ -356,7 +364,13 @@ fn redact_prefixed_tokens(input: &str) -> String {
 fn scan_prefixed_word_end(input: &str, start: usize) -> usize {
     let mut i = start;
     for ch in input[start..].chars() {
-        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';' | '>')
+        // Token alphabets never contain Markdown markers, so stop there to keep `**mht_…**`
+        // rendering as `**[REDACTED]**` instead of swallowing the closing emphasis.
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';' | '>' | '<' | '*' | '~' | '|'
+            )
         {
             break;
         }
@@ -452,6 +466,7 @@ mod tests {
         let cases = [
             "token mht_0123456789abcdef done",
             "use \"mhi_0123456789abcdef\" now",
+            "enroll mhc_0123456789abcdef ok",
             "admin mh_0123456789abcdef ok",
             "key='sk-0123456789abcdef'",
             "live sk_live_0123456789abcdef",
@@ -480,6 +495,7 @@ mod tests {
         // Shorter than 16 chars stays unchanged.
         assert_eq!(redact_secrets("sk-short123"), "sk-short123");
         assert_eq!(redact_secrets("mht_short"), "mht_short");
+        assert_eq!(redact_secrets("mhc_short"), "mhc_short");
         assert_eq!(redact_secrets("mh_short"), "mh_short");
         // Not at word boundary stays unchanged.
         assert_eq!(
@@ -489,6 +505,42 @@ mod tests {
         assert_eq!(
             redact_secrets("prefix-mh_0123456789abcdef"),
             "prefix-mh_0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn redacts_prefixed_tokens_inside_markdown_markers() {
+        for input in [
+            "**mht_secretvalue1234567890**",
+            "~~mht_secretvalue1234567890~~",
+            "> mht_secretvalue1234567890",
+            "|mht_secretvalue1234567890|",
+            "https://host/api/mht_secretvalue1234567890",
+            "***sk-0123456789abcdef***",
+        ] {
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains("secretvalue1234567890") && !out.contains("0123456789abcdef"),
+                "secret leaked in `{out}`"
+            );
+        }
+        assert_eq!(
+            redact_secrets("**mht_secretvalue1234567890**"),
+            "**[REDACTED]**"
+        );
+    }
+
+    #[test]
+    fn redacts_mhc_channel_enrollment_tokens() {
+        let tok = "mhc_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        assert_eq!(redact_secrets(tok), "[REDACTED]");
+        assert_eq!(
+            redact_secrets(&format!("enrollment token {tok} issued")),
+            "enrollment token [REDACTED] issued"
+        );
+        assert_eq!(
+            redact_secrets(&format!(r#"{{"token":"{tok}"}}"#)),
+            r#"{"token":"[REDACTED]"}"#
         );
     }
 

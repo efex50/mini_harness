@@ -5,6 +5,12 @@
 -- restores the tab/window the user came from and removes the orphan tab.
 local M = {}
 
+local safe = package.loaded['mh.safe']
+if not safe then
+  safe = dofile(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)) .. '/safe.lua')
+  package.loaded['mh.safe'] = safe
+end
+
 local requests, views = {}, {}
 local action = function() end
 local decider = nil
@@ -77,9 +83,7 @@ function M.close(id)
   end
 
   for _, buf in ipairs(view.bufs) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      pcall(vim.api.nvim_buf_delete, buf, { force = true })
-    end
+    safe.del_buf(buf)
   end
 end
 
@@ -156,16 +160,16 @@ end
 
 local function make_buf(id, side, text, filetype, editable)
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = 'nofile'
-  vim.bo[buf].bufhidden = 'wipe'
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].undolevels = -1
-  vim.bo[buf].modeline = false
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text or '', '\n', { plain = true }))
-  vim.bo[buf].modifiable = editable and true or false
+  safe.set_bo(buf, 'buftype', 'nofile')
+  safe.set_bo(buf, 'bufhidden', 'wipe')
+  safe.set_bo(buf, 'swapfile', false)
+  safe.set_bo(buf, 'undolevels', -1)
+  safe.set_bo(buf, 'modeline', false)
+  safe.set_lines(buf, 0, -1, vim.split(safe.str(text), '\n', { plain = true }))
+  safe.set_bo(buf, 'modifiable', editable and true or false)
   vim.api.nvim_buf_set_name(buf, ('mh-diff://%s/%s'):format(id, side))
-  if filetype and filetype ~= '' then
-    vim.bo[buf].filetype = filetype
+  if type(filetype) == 'string' and filetype ~= '' then
+    safe.set_bo(buf, 'filetype', filetype)
   end
   local function map(lhs, fn, desc)
     vim.keymap.set('n', lhs, fn, { buffer = buf, nowait = true, silent = true, desc = desc })
@@ -211,16 +215,14 @@ local function show(params)
   local new = make_buf(id, 'new', params.new, params.filetype, true)
   vim.cmd.tabnew()
   local placeholder = vim.api.nvim_get_current_buf()
-  vim.bo[placeholder].bufhidden = 'wipe'
+  safe.set_bo(placeholder, 'bufhidden', 'wipe')
   vim.api.nvim_win_set_buf(0, old)
   vim.cmd.diffthis()
   local right = vim.api.nvim_open_win(new, true, { split = 'right', win = 0 })
   vim.cmd.diffthis()
   local bar = titlebar(params)
-  pcall(function()
-    vim.wo[right].winbar = bar
-    vim.wo[0].winbar = bar
-  end)
+  safe.set_wo(right, 'winbar', bar)
+  safe.set_wo(vim.api.nvim_get_current_win(), 'winbar', bar)
   views[id] = {
     tab = vim.api.nvim_get_current_tabpage(),
     origin_tab = origin_tab,
@@ -233,8 +235,8 @@ local function show(params)
 end
 
 function M.open(params)
-  params = params or {}
-  if params.diff then
+  params = safe.tbl(params)
+  if type(params.diff) == 'table' then
     local diff = params.diff
     params.old = params.old or diff.old
     params.new = params.new or diff.new

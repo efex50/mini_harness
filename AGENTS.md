@@ -9,8 +9,8 @@ Bu dosya, `mini_harness` deposunda çalışan tüm AI ajanları (Lead Orchestrat
 Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
 - **Kök Mimari:** `architecture.md`
 - **Crate Mimarileri:** `crates/<crate>/architecture.md` (`harness-core`, `harness-agent`, `workflow-core`, `repl-core`, `harness-diag`, `worker`, `worker-lite`, `server`, `client`)
-- **Açık İşler & Fikirler:** `TODO.md`
-- **Bilinen Hatalar:** `bug.md`
+- **Açık İşler & Fikirler:** `TODO.md` ve `todo/info.md` (`todo/açık/`, `todo/biten/`, `todo/fikir/`)
+- **Bilinen Hatalar:** `bug/` klasörü (her hata ayrı `NNN-*.md`; kurallar `bug/README.md`, düzeltilip doğrulanan hatanın dosyası silinir)
 - **Detaylı Tasarım Planları:** `docs/orchestrator_architecture_plan.md`, `docs/design_loop_plan.md`, `docs/telegram_api_plan.md`
 - **Ajan CLI Rehberi:** `mini_harness -h agent` (`src/agent_help.rs`)
 
@@ -90,6 +90,7 @@ Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middl
 4. **Telegram İzolasyonu:**
    - `MainAgentHub` asla `admin_events_tx`'e abone olmaz (`admin_events_receiver_count() == 0`).
    - `Notify` rolündeki sohbetler asla inline onay butonu almaz; yetkisiz kullanıcı/sohbetler sessizce reddedilir (`tg.denied` audit).
+   - Middle Manager Telegram çıktısı yalnızca sunucu tarafından üretilen tek-projeli opak `OriginRef` üzerinden iletilir; model/worker asla `chat_id` görmez veya hedef seçemez, subagent'lar `telegram_reply` aracını asla devralmaz.
 
 ---
 
@@ -138,6 +139,6 @@ cargo test -p <etkilenen-crate> --quiet   # büyük değişikliklerde: cargo tes
 
 ---
 
-## 6. Onay Kısıtları (`TODO.md`)
+## 6. Onay Kısıtları (`todo/fikir/`)
 
-`TODO.md` içindeki **"Gelecek Fikirler (Kullanıcı Onayı Olmadan Başlanmayacak)"** bölümündeki hiçbir maddeye (örn. **Büke + `efevm` Dinamik Mod Sistemi**, **MainAgent Bilgi Bankası / Wiki**, **Telegram Direkt Middle Manager Kanalı**) kullanıcı açıkça onay vermeden tasarım, kodlama veya bağımlılık ekleme işlemine **asla başlama**.
+`todo/info.md` kuralları gereği `todo/fikir/` dizinindeki (**ONAYSIZ BAŞLAMA** işaretli) hiçbir maddeye (örn. **Büke + `efevm` Dinamik Mod Sistemi**, **MainAgent Bilgi Bankası / Wiki**, **Otomatik Bug Report → Fix → Self-Update Döngüsü**) kullanıcı açıkça onay vermeden tasarım, kodlama veya bağımlılık ekleme işlemine **asla başlama**.

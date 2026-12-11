@@ -1461,6 +1461,9 @@ export interface ProjectPermission {
 
 export type EscapeMode = 'deny' | 'ask' | 'preapproved';
 
+export type NetPolicy = 'off' | 'ask' | 'on';
+export type PodmanPolicy = 'off' | 'ask' | 'on';
+
 export interface PreapprovedGrant {
   path: string;
   access: 'read' | 'write';
@@ -1470,6 +1473,8 @@ export interface PreapprovedGrant {
 export interface EscapePolicy {
   mode: EscapeMode;
   grants: PreapprovedGrant[];
+  net_policy?: NetPolicy;
+  podman_policy?: PodmanPolicy;
 }
 
 export type ProjectStatus = 'active' | 'paused' | 'archived';
@@ -1494,6 +1499,16 @@ export interface Project extends ProjectSpec {
 
 export interface ProjectsResponse {
   projects: Project[];
+}
+
+export interface ProjectNetPolicyResponse {
+  project: Project;
+  previous: NetPolicy;
+}
+
+export interface ProjectPodmanPolicyResponse {
+  project: Project;
+  previous: PodmanPolicy;
 }
 
 export interface ProjectDeleteResponse {
@@ -1575,8 +1590,21 @@ export interface AccountUsage {
   provider_label?: string | null;
 }
 
+export type AccountStrategy =
+  | 'failover'
+  | 'least_loaded'
+  | 'round_robin'
+  | 'highest_quota'
+  | 'cache_robin';
+
 export interface AccountsResponse {
-  accounts: AccountUsage[];
+  accounts: AccountUsage[] | null;
+  account_strategy?: AccountStrategy;
+  account_strategies?: AccountStrategy[];
+}
+
+export interface AccountStrategyResponse {
+  account_strategy: AccountStrategy;
 }
 
 // ---------------------------------------------------------------- Pairing

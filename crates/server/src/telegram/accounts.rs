@@ -170,8 +170,15 @@ fn kill(child: &mut Child) {
 
 // ---------------------------------------------------------------- parsing (pure)
 
-/// Parses `/accounts` arguments. `is_private` is `chat_id > 0`; `add` is refused otherwise.
-/// Errors are plain text (the caller adds the usage text).
+/// Returns `true` when `/accounts <args>` names a group-safe read-only subcommand (`list` or `usage`).
+pub(crate) fn is_group_readonly_subcommand(args: &str) -> bool {
+    let sub = args.split_whitespace().next().unwrap_or("");
+    sub.is_empty() || sub.eq_ignore_ascii_case("list") || sub.eq_ignore_ascii_case("usage")
+}
+
+/// Parses `/accounts` arguments. `is_private` is `chat_id > 0`; only `list` and `usage` are
+/// allowed outside private DMs (`check`, `add`, `enable`, `disable`, `tag`, `priority`, `remove`
+/// are DM-only). Errors are plain text (the caller adds the usage text).
 pub(crate) fn parse_accounts_args(args: &str, is_private: bool) -> Result<AccountsCommand, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
     let (sub, rest): (String, &[&str]) = match words.split_first() {
@@ -181,14 +188,18 @@ pub(crate) fn parse_accounts_args(args: &str, is_private: bool) -> Result<Accoun
     let name_of = |raw: &&str| valid_word(raw, MAX_NAME_LEN, "account name");
     match (sub.as_str(), rest) {
         ("list", []) => Ok(AccountsCommand::List),
-        ("check", []) => Ok(AccountsCommand::Check(None)),
-        ("check", [name]) => Ok(AccountsCommand::Check(Some(name_of(name)?))),
         ("usage", []) => Ok(AccountsCommand::Usage(None)),
         ("usage", [name]) => Ok(AccountsCommand::Usage(Some(name_of(name)?))),
+        ("check" | "add" | "enable" | "disable" | "remove" | "tag" | "priority", _)
+            if !is_private =>
+        {
+            Err(format!(
+                "{sub} is only available in a private chat with the bot."
+            ))
+        }
+        ("check", []) => Ok(AccountsCommand::Check(None)),
+        ("check", [name]) => Ok(AccountsCommand::Check(Some(name_of(name)?))),
         ("add", [name, backend, tags @ ..]) => {
-            if !is_private {
-                return Err("add is only available in a private chat with the bot.".to_string());
-            }
             let name = name_of(name)?;
             let backend = backend_from_word(backend)
                 .ok_or_else(|| "backend must be claude or agy".to_string())?;
@@ -495,7 +506,28 @@ pub(crate) async fn handle_accounts(
     reply_to: i64,
     args: &str,
 ) {
-    let cmd = match parse_accounts_args(args, principal.chat_id > 0) {
+    let is_dm = principal.chat_id > 0 && principal.chat_id == principal.user_id;
+    if !is_dm && !(principal.static_admin && is_group_readonly_subcommand(args)) {
+        hub.core.audit.denied(
+            "tg.denied",
+            principal.audit_actor(),
+            None,
+            json!({ "command": "accounts", "chat_id": principal.chat_id }),
+            "admin + private chat required",
+        );
+        return;
+    }
+    if is_dm && principal.level < crate::fleet::tokens::AdminLevel::Admin {
+        hub.core.audit.denied(
+            "tg.denied",
+            principal.audit_actor(),
+            None,
+            json!({ "command": "accounts", "chat_id": principal.chat_id }),
+            "admin role required",
+        );
+        return;
+    }
+    let cmd = match parse_accounts_args(args, is_dm) {
         Ok(cmd) => cmd,
         Err(msg) => {
             let html = format!("❌ {}\n{USAGE_TEXT}", hub.safe_html(&msg));
@@ -601,6 +633,19 @@ pub(crate) async fn execute_account_action(
     principal: &TgPrincipal,
     action: AccountAction,
 ) -> String {
+    if principal.chat_id <= 0
+        || principal.chat_id != principal.user_id
+        || principal.level < crate::fleet::tokens::AdminLevel::Admin
+    {
+        hub.core.audit.denied(
+            "tg.denied",
+            principal.audit_actor(),
+            None,
+            json!({ "command": "accounts", "stage": "execute", "chat_id": principal.chat_id }),
+            "admin + private chat required",
+        );
+        return "Account mutations are only available in a private Admin chat.".to_string();
+    }
     match action {
         AccountAction::Add {
             name,
@@ -1203,14 +1248,33 @@ mod tests {
     }
 
     #[test]
-    fn add_is_refused_outside_private_chat() {
-        assert!(parse_accounts_args("add work claude", false).is_err());
-        assert!(parse_accounts_args("add work claude", true).is_ok());
-        // Read-only and mutation forms that are not `add` still work in groups.
+    fn only_list_and_usage_are_allowed_outside_private_chat() {
+        assert_eq!(parse_accounts_args("", false), Ok(AccountsCommand::List));
         assert_eq!(
             parse_accounts_args("list", false),
             Ok(AccountsCommand::List)
         );
+        assert_eq!(
+            parse_accounts_args("usage", false),
+            Ok(AccountsCommand::Usage(None))
+        );
+        assert_eq!(
+            parse_accounts_args("usage work", false),
+            Ok(AccountsCommand::Usage(Some("work".to_string())))
+        );
+        for dm_only in [
+            "add work claude",
+            "remove work",
+            "enable work",
+            "disable work",
+            "tag work alpha",
+            "priority work 10",
+            "check",
+            "check work",
+        ] {
+            assert!(parse_accounts_args(dm_only, false).is_err(), "{dm_only}");
+            assert!(parse_accounts_args(dm_only, true).is_ok(), "{dm_only}");
+        }
     }
 
     #[test]
@@ -1321,8 +1385,9 @@ mod tests {
         ] {
             assert!(cmd(bad).is_err(), "{bad}");
         }
-        // Allowed in groups too (only `add` needs a private chat).
-        assert!(parse_accounts_args("priority a 5", false).is_ok());
+        // Mutating `priority` is restricted to private DM chats.
+        assert!(parse_accounts_args("priority a 5", false).is_err());
+        assert!(parse_accounts_args("priority a 5", true).is_ok());
     }
 
     #[test]

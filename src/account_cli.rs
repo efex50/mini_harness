@@ -1,8 +1,12 @@
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use mini_harness::accounts::{self, Account, AccountBackend, AccountStore};
 
 /// How often `agy` is checked for exit or for a completed login.
@@ -60,6 +64,14 @@ pub enum AccountCommand {
         #[arg(long, default_value_t = false)]
         yes: bool,
     },
+    /// Launch the account's native interactive CLI (`claude` TUI or `agy` REPL) with no sandbox restrictions
+    Cli {
+        /// Account name (e.g. `efe-gemini`, `efe`)
+        name: String,
+        /// Optional arguments passed through to `claude` or `agy` (after `--`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 pub async fn run(cmd: AccountCommand) -> Result<()> {
@@ -110,19 +122,44 @@ pub async fn run(cmd: AccountCommand) -> Result<()> {
             println!("removed '{name}'");
             Ok(())
         }
+        AccountCommand::Cli { name, args } => cli_cmd(&name, &args),
     }
 }
 
-/// Mutations are human-only: refuse when running inside a subagent.
+/// Mutations and interactive launches are human-only: refuse when running inside a subagent.
 fn refuse_if_subagent() -> Result<()> {
     let depth = std::env::var("MINI_HARNESS_SUBAGENT_DEPTH")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
+    refuse_if_subagent_depth(depth)
+}
+
+fn refuse_if_subagent_depth(depth: u32) -> Result<()> {
     if depth > 0 {
         bail!("account mutations are human-only; refusing inside a subagent");
     }
     Ok(())
+}
+
+fn command_with_inherited_stdio(
+    program: &str,
+    args: &[String],
+    env_remove: &[&str],
+    env_set: &[(String, String)],
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    for key in env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, val) in env_set {
+        cmd.env(key, val);
+    }
+    cmd
 }
 
 fn open_store() -> Result<AccountStore> {
@@ -153,17 +190,8 @@ async fn add(name: &str, backend: AccountBackend, tags: &[String], no_login: boo
     }
 
     let plan = accounts::login_plan(&store, &account).await?;
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    for key in &plan.env_remove {
-        cmd.env_remove(key);
-    }
-    for (key, val) in &plan.env_set {
-        cmd.env(key, val);
-    }
+    let mut cmd =
+        command_with_inherited_stdio(&plan.program, &plan.args, &plan.env_remove, &plan.env_set);
     if is_agy {
         // `agy` stays in an interactive REPL after sign-in, so waiting on its exit would hang.
         match cmd.spawn() {
@@ -303,4 +331,486 @@ async fn usage_cmd(name: Option<&str>, json_out: bool) -> Result<()> {
         .unwrap_or(0);
     print!("{}", accounts::format_account_usage_text(&rows, now_unix));
     Ok(())
+}
+
+/// Launch specification for an unrestricted interactive account CLI (`claude` or `agy`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliLaunchPlan {
+    program: String,
+    args: Vec<String>,
+    env_set: Vec<(String, String)>,
+    env_remove: Vec<&'static str>,
+}
+
+/// Builds an unrestricted interactive CLI launch plan for `backend`.
+///
+/// Keeps real `$HOME`, `$PWD`, network, and system tools accessible while isolating only the
+/// provider's auth/config directory.
+fn build_cli_launch_plan(
+    backend: AccountBackend,
+    account_dir: &Path,
+    user_home: &Path,
+    extra_args: &[String],
+) -> Result<CliLaunchPlan> {
+    if account_dir.as_os_str().is_empty() {
+        bail!("account directory path cannot be empty");
+    }
+    let account_dir_str = path_str(account_dir)?;
+    match backend {
+        AccountBackend::Claude => Ok(CliLaunchPlan {
+            program: "claude".to_string(),
+            args: extra_args.to_vec(),
+            env_set: vec![("CLAUDE_CONFIG_DIR".to_string(), account_dir_str)],
+            env_remove: vec![
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+        }),
+        AccountBackend::Agy => {
+            if user_home.as_os_str().is_empty() {
+                bail!("HOME must be set for agy accounts");
+            }
+            let gemini_dir = path_str(&user_home.join(".gemini"))?;
+            let mut args = vec![
+                "--dev-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--bind".to_string(),
+                account_dir_str,
+                gemini_dir,
+                "--".to_string(),
+                "agy".to_string(),
+            ];
+            args.extend(extra_args.iter().cloned());
+            Ok(CliLaunchPlan {
+                program: "bwrap".to_string(),
+                args,
+                env_set: Vec::new(),
+                env_remove: vec![
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "GOOGLE_APPLICATION_CREDENTIALS",
+                    "GOOGLE_CLOUD_PROJECT",
+                ],
+            })
+        }
+    }
+}
+
+fn cli_cmd(name: &str, args: &[String]) -> Result<()> {
+    refuse_if_subagent()?;
+    let store = open_store()?;
+    let user_home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    cli_cmd_with(
+        &store,
+        user_home.as_deref(),
+        path_env.as_deref(),
+        name,
+        args,
+    )
+}
+
+fn cli_cmd_with(
+    store: &AccountStore,
+    user_home: Option<&Path>,
+    path_env: Option<&OsStr>,
+    name: &str,
+    args: &[String],
+) -> Result<()> {
+    let account = store
+        .get(name)?
+        .with_context(|| format!("unknown account '{name}'"))?;
+    accounts::validate_name(&account.name)?;
+    let account_dir = store.home(&account.name);
+    check_private_dir(&account_dir)?;
+
+    let user_home_path = user_home.unwrap_or_else(|| Path::new(""));
+    let plan = build_cli_launch_plan(account.backend, &account_dir, user_home_path, args)?;
+    if matches!(account.backend, AccountBackend::Agy) && !has_binary_in_path("bwrap", path_env) {
+        bail!(
+            "`bwrap` (bubblewrap) was not found in PATH; `bwrap` is required to bind `~/.gemini` for named `agy` accounts"
+        );
+    }
+
+    let cmd =
+        command_with_inherited_stdio(&plan.program, &plan.args, &plan.env_remove, &plan.env_set);
+    run_inherited_command(cmd, &plan.program, account.backend)
+}
+
+fn run_inherited_command(mut cmd: Command, program: &str, backend: AccountBackend) -> Result<()> {
+    let status = match cmd.status() {
+        Ok(status) => status,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if matches!(backend, AccountBackend::Agy) && program == "bwrap" {
+                bail!(
+                    "`bwrap` (bubblewrap) was not found in PATH; `bwrap` is required to bind `~/.gemini` for named `agy` accounts"
+                );
+            }
+            bail!("`{program}` was not found in PATH; install it or ensure it is on PATH");
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to launch `{program}`"));
+        }
+    };
+    if !status.success() {
+        match status.code() {
+            Some(code) => bail!("`{program}` exited with status {code}"),
+            None => bail!("`{program}` terminated by signal"),
+        }
+    }
+    Ok(())
+}
+
+fn path_str(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(str::to_string)
+        .with_context(|| format!("path `{}` is not valid UTF-8", path.display()))
+}
+
+/// Fails unless `path` is a real directory accessible only by its owner.
+fn check_private_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect `{}`", path.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("`{}` must be a directory and not a symlink", path.display());
+    }
+    check_mode(path, &meta)
+}
+
+#[cfg(unix)]
+fn check_mode(path: &Path, meta: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        bail!(
+            "`{}` is accessible to other users (mode {mode:o}); restrict it to the owner",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_mode(_: &Path, _: &fs::Metadata) -> Result<()> {
+    Ok(())
+}
+
+fn has_binary_in_path(binary: &str, path_env: Option<&OsStr>) -> bool {
+    let Some(path_val) = path_env else {
+        return false;
+    };
+    std::env::split_paths(path_val).any(|dir| is_executable_file(&dir.join(binary)))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use tempfile::TempDir;
+
+    #[derive(Parser)]
+    struct TestAccountCli {
+        #[command(subcommand)]
+        action: AccountCommand,
+    }
+
+    fn temp_store() -> (TempDir, AccountStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = AccountStore::open(dir.path().join("accounts"));
+        (dir, store)
+    }
+
+    #[test]
+    fn claude_cli_launch_plan_is_unrestricted_and_scrubs_auth_envs() {
+        let account_dir = Path::new("/home/efe/.local/share/mini_harness/accounts/efe");
+        let user_home = Path::new("/home/efe");
+        let extra = vec![
+            "--resume".to_string(),
+            "sess-123".to_string(),
+            "-p".to_string(),
+            "hello world".to_string(),
+        ];
+
+        let plan = build_cli_launch_plan(AccountBackend::Claude, account_dir, user_home, &extra)
+            .expect("claude launch plan");
+
+        assert_eq!(plan.program, "claude");
+        assert_eq!(plan.args, extra);
+        assert!(!plan.args.iter().any(|a| a == "bwrap" || a == "--tmpfs"));
+        assert!(!plan.args.iter().any(|a| a.starts_with("--unshare-")));
+        assert_eq!(
+            plan.env_set,
+            vec![(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                account_dir.to_string_lossy().into_owned(),
+            )]
+        );
+        assert!(plan.env_remove.contains(&"ANTHROPIC_API_KEY"));
+        assert!(plan.env_remove.contains(&"ANTHROPIC_AUTH_TOKEN"));
+        assert!(plan.env_remove.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
+    }
+
+    #[test]
+    fn agy_cli_launch_plan_binds_gemini_without_sandbox_restrictions() {
+        let account_dir = Path::new("/home/efe/.local/share/mini_harness/accounts/efe-gemini");
+        let user_home = Path::new("/home/efe");
+        let extra = vec!["--model".to_string(), "gemini-2.5-pro".to_string()];
+
+        let plan = build_cli_launch_plan(AccountBackend::Agy, account_dir, user_home, &extra)
+            .expect("agy launch plan");
+
+        assert_eq!(plan.program, "bwrap");
+        assert_eq!(
+            plan.args,
+            vec![
+                "--dev-bind",
+                "/",
+                "/",
+                "--bind",
+                "/home/efe/.local/share/mini_harness/accounts/efe-gemini",
+                "/home/efe/.gemini",
+                "--",
+                "agy",
+                "--model",
+                "gemini-2.5-pro",
+            ]
+        );
+        assert!(!plan.args.iter().any(|a| a == "--tmpfs"));
+        assert!(!plan.args.iter().any(|a| a.starts_with("--unshare-")));
+        assert!(plan.env_set.is_empty());
+        assert!(plan.env_remove.contains(&"GEMINI_API_KEY"));
+        assert!(plan.env_remove.contains(&"GOOGLE_API_KEY"));
+        assert!(plan.env_remove.contains(&"GOOGLE_APPLICATION_CREDENTIALS"));
+        assert!(plan.env_remove.contains(&"GOOGLE_CLOUD_PROJECT"));
+    }
+
+    #[test]
+    fn cli_launch_plan_handles_empty_paths_and_claude_without_home() {
+        let account_dir = Path::new("/tmp/accounts/efe");
+        let empty = Path::new("");
+
+        assert!(
+            build_cli_launch_plan(AccountBackend::Claude, empty, Path::new("/h"), &[]).is_err()
+        );
+        assert!(build_cli_launch_plan(AccountBackend::Agy, account_dir, empty, &[]).is_err());
+
+        let claude_no_home = build_cli_launch_plan(AccountBackend::Claude, account_dir, empty, &[])
+            .expect("claude does not depend on HOME");
+        assert_eq!(claude_no_home.program, "claude");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_launch_plan_rejects_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bad = Path::new(OsStr::from_bytes(b"/tmp/\xff/acc"));
+        let good = Path::new("/tmp/acc");
+        let home = Path::new("/home/efe");
+        assert!(build_cli_launch_plan(AccountBackend::Claude, bad, home, &[]).is_err());
+        assert!(build_cli_launch_plan(AccountBackend::Agy, good, bad, &[]).is_err());
+    }
+
+    #[test]
+    fn command_with_inherited_stdio_applies_env_scrubs_and_overrides() {
+        let plan = build_cli_launch_plan(
+            AccountBackend::Claude,
+            Path::new("/tmp/accounts/work"),
+            Path::new("/home/efe"),
+            &["--continue".to_string()],
+        )
+        .expect("plan");
+
+        let cmd = command_with_inherited_stdio(
+            &plan.program,
+            &plan.args,
+            &plan.env_remove,
+            &plan.env_set,
+        );
+        assert_eq!(cmd.get_program(), "claude");
+        let argv: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(argv, vec![OsStr::new("--continue")]);
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            OsStr::new("CLAUDE_CONFIG_DIR"),
+            Some(OsStr::new("/tmp/accounts/work")),
+        )));
+        assert!(envs.contains(&(OsStr::new("ANTHROPIC_API_KEY"), None)));
+        assert!(envs.contains(&(OsStr::new("ANTHROPIC_AUTH_TOKEN"), None)));
+        assert!(envs.contains(&(OsStr::new("CLAUDE_CODE_OAUTH_TOKEN"), None)));
+    }
+
+    #[test]
+    fn account_cli_subcommand_parses_trailing_args_with_and_without_separator() {
+        let bare = TestAccountCli::try_parse_from(["account", "cli", "efe"]).expect("parse bare");
+        assert!(matches!(
+            bare.action,
+            AccountCommand::Cli { name, args } if name == "efe" && args.is_empty()
+        ));
+
+        let with_sep = TestAccountCli::try_parse_from([
+            "account",
+            "cli",
+            "efe-gemini",
+            "--",
+            "--help",
+            "-p",
+            "hello",
+        ])
+        .expect("parse with --");
+        assert!(matches!(
+            with_sep.action,
+            AccountCommand::Cli { name, args }
+                if name == "efe-gemini" && args == vec!["--help", "-p", "hello"]
+        ));
+
+        let without_sep = TestAccountCli::try_parse_from([
+            "account",
+            "cli",
+            "efe",
+            "--resume",
+            "abc",
+            "--verbose",
+        ])
+        .expect("parse without --");
+        assert!(matches!(
+            without_sep.action,
+            AccountCommand::Cli { name, args }
+                if name == "efe" && args == vec!["--resume", "abc", "--verbose"]
+        ));
+    }
+
+    #[test]
+    fn cli_cmd_with_validates_account_home_and_bwrap_presence() {
+        let (_dir, store) = temp_store();
+        let home_dir = tempfile::tempdir().expect("home");
+
+        let unknown = cli_cmd_with(&store, Some(home_dir.path()), None, "missing", &[])
+            .expect_err("unknown account must fail");
+        assert!(unknown.to_string().contains("unknown account 'missing'"));
+
+        store
+            .add("efe-gemini", AccountBackend::Agy, BTreeSet::new())
+            .expect("add agy");
+
+        let no_home = cli_cmd_with(&store, None, Some(OsStr::new("/bin")), "efe-gemini", &[])
+            .expect_err("agy requires HOME");
+        assert!(no_home.to_string().contains("HOME"));
+
+        let no_bwrap = cli_cmd_with(
+            &store,
+            Some(home_dir.path()),
+            Some(OsStr::new("")),
+            "efe-gemini",
+            &[],
+        )
+        .expect_err("missing bwrap must fail clearly");
+        let msg = no_bwrap.to_string();
+        assert!(msg.contains("bwrap"), "unexpected error: {msg}");
+        assert!(msg.contains("~/.gemini"), "unexpected error: {msg}");
+
+        #[cfg(unix)]
+        {
+            let bin_dir = tempfile::tempdir().expect("bin");
+            let fake_bwrap = bin_dir.path().join("bwrap");
+            fs::write(&fake_bwrap, "#!/bin/sh\n").expect("write non-exec");
+            let non_exec = cli_cmd_with(
+                &store,
+                Some(home_dir.path()),
+                Some(bin_dir.path().as_os_str()),
+                "efe-gemini",
+                &[],
+            )
+            .expect_err("non-executable bwrap must not satisfy PATH check");
+            assert!(non_exec.to_string().contains("bwrap"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_private_dir_and_has_binary_in_path_enforce_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let ok_dir = dir.path().join("ok");
+        fs::create_dir(&ok_dir).expect("mkdir");
+        fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        check_private_dir(&ok_dir).expect("0700 dir passes");
+
+        let wide_dir = dir.path().join("wide");
+        fs::create_dir(&wide_dir).expect("mkdir");
+        fs::set_permissions(&wide_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let err = check_private_dir(&wide_dir).expect_err("0755 dir rejected");
+        assert!(err.to_string().contains("accessible to other users"));
+
+        let link_path = dir.path().join("link");
+        symlink(&ok_dir, &link_path).expect("symlink");
+        let link_err = check_private_dir(&link_path).expect_err("symlink rejected");
+        assert!(link_err.to_string().contains("symlink"));
+
+        let bin_file = dir.path().join("mytool");
+        fs::write(&bin_file, "#!/bin/sh\n").expect("write");
+        assert!(!has_binary_in_path("mytool", Some(dir.path().as_os_str())));
+        fs::set_permissions(&bin_file, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        assert!(has_binary_in_path("mytool", Some(dir.path().as_os_str())));
+        assert!(!has_binary_in_path("mytool", None));
+    }
+
+    #[test]
+    fn refuse_if_subagent_depth_rejects_nonzero_depth() {
+        refuse_if_subagent_depth(0).expect("depth 0 allowed");
+        assert!(refuse_if_subagent_depth(1).is_err());
+        assert!(refuse_if_subagent_depth(2).is_err());
+    }
+
+    #[test]
+    fn run_inherited_command_reports_missing_binary_and_exit_status() {
+        let missing_dir = tempfile::tempdir().expect("dir");
+        let missing_prog = missing_dir.path().join("missing-bin");
+        let missing_cmd = Command::new(&missing_prog);
+        let agy_err = run_inherited_command(missing_cmd, "bwrap", AccountBackend::Agy)
+            .expect_err("missing bwrap");
+        assert!(agy_err.to_string().contains("bwrap"));
+        assert!(agy_err.to_string().contains("~/.gemini"));
+
+        let missing_claude = Command::new(&missing_prog);
+        let claude_err = run_inherited_command(missing_claude, "claude", AccountBackend::Claude)
+            .expect_err("missing claude");
+        assert!(claude_err.to_string().contains("claude"));
+
+        #[cfg(unix)]
+        if Path::new("/bin/sh").is_file() {
+            let mut ok_cmd = Command::new("/bin/sh");
+            ok_cmd.args(["-c", "exit 0"]);
+            run_inherited_command(ok_cmd, "sh", AccountBackend::Claude).expect("exit 0");
+
+            let mut fail_cmd = Command::new("/bin/sh");
+            fail_cmd.args(["-c", "exit 7"]);
+            let err = run_inherited_command(fail_cmd, "sh", AccountBackend::Claude)
+                .expect_err("exit 7 must fail");
+            assert!(err.to_string().contains("exited with status 7"));
+        }
+    }
 }

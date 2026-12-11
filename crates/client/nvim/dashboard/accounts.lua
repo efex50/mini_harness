@@ -1,5 +1,9 @@
 -- Tab 5: Accounts & Quotas (read-only; no account mutation is ever offered from nvim).
-local util = dofile((debug.getinfo(1, 'S').source:sub(2):gsub('[^/]+$', '')) .. 'util.lua')
+local dashboard_dir = vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p'))
+local safe = package.loaded['mh.safe'] or dofile(vim.fs.dirname(dashboard_dir) .. '/safe.lua')
+package.loaded['mh.safe'] = safe
+
+local util = safe.load('dashboard/util')
 
 local M = {}
 
@@ -7,7 +11,7 @@ local first_defined, truncate, make_button = util.first_defined, util.truncate, 
 
 local function get_data(snap)
   local data = util.panel(snap, 'accounts')
-  return type(data.accounts) == 'table' and data.accounts or {}, data
+  return util.records(data.accounts), data
 end
 
 --- Compact one-line quota summary used by the Overview tab.
@@ -109,7 +113,7 @@ function M.build_accounts_sections(inner_w, state, ctx)
             head[#head + 1] = { '  cooldown ' .. util.relative_unix(a.cooldown_until), 'ExRed' }
           end
           lines[#lines + 1] = head
-          local quotas = type(a.quotas) == 'table' and a.quotas or {}
+          local quotas = util.records(a.quotas)
           if #quotas == 0 then
             lines[#lines + 1] = { { '    (no quota data)', 'CommentFg' } }
           end

@@ -63,6 +63,7 @@ fn project_registry_crud_and_persistence() {
             access: ScopeAccess::Read,
             ttl_secs: 600,
         }],
+        ..Default::default()
     };
     a.workflow_default = Some("design_loop".into());
     let created = reg.create(a, "admin").unwrap();
@@ -168,7 +169,7 @@ fn project_validation_rejects_escapes() {
             "subdir {bad:?}"
         );
     }
-    for bad_id in ["", "UPPER", "a_b", "../x", &"x".repeat(49)] {
+    for bad_id in ["UPPER", "a.b", "../x", &"x".repeat(49)] {
         assert!(
             reg.create(spec(bad_id, "ok"), "admin").is_err(),
             "{bad_id:?}"
@@ -183,6 +184,7 @@ fn project_validation_rejects_escapes() {
                 access: ScopeAccess::Write,
                 ttl_secs: ttl,
             }],
+            ..Default::default()
         };
         s
     };
@@ -196,6 +198,11 @@ fn project_validation_rejects_escapes() {
     wf.workflow_default = Some("shell".into());
     assert!(reg.create(wf, "admin").is_err());
     assert!(reg.list().is_empty(), "nothing invalid was stored");
+    // An empty id is derived from the subdir basename, never left empty.
+    assert_eq!(
+        reg.create(spec("", "derived"), "admin").unwrap().id,
+        "derived"
+    );
 
     // Policy fields are typed and closed: no model-invented switches.
     let injected = json!({

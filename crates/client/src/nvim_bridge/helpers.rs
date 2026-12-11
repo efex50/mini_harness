@@ -30,6 +30,22 @@ pub(super) fn u64_param(params: &Value, keys: &[&str]) -> Option<u64> {
     })
 }
 
+pub(super) fn fresh_tab_guard(
+    root: &Path,
+    allow_outside: bool,
+    template: Option<&SessionSpec>,
+    is_remote: bool,
+) -> anyhow::Result<WorkspaceGuard> {
+    let guard = WorkspaceGuard::new(root.to_path_buf(), allow_outside)?;
+    if !is_remote {
+        let net = template
+            .filter(|s| s.remote_addr.is_none())
+            .map_or(NetPolicy::Ask, |s| s.guard.scope().net_policy());
+        guard.scope().set_net_policy(net);
+    }
+    Ok(guard)
+}
+
 pub(super) fn catalog_json(tab: &str, catalog: &Catalog) -> Value {
     // The Lua completer reads `value`/`name`, not `id`.
     let items = |values: &[CatalogItem]| -> Vec<Value> {
@@ -66,6 +82,11 @@ pub(super) fn wire_op(op: TranscriptOp, active_model: Option<&str>) -> Value {
                 "title": block.title,
                 "text": text,
             });
+            if block.kind == BlockKind::Tool
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("prefenced".into(), json!(true));
+            }
             if block.kind == BlockKind::Assistant
                 && let Some(model) = active_model.map(str::trim).filter(|m| !m.is_empty())
                 && let Some(map) = obj.as_object_mut()
@@ -75,6 +96,7 @@ pub(super) fn wire_op(op: TranscriptOp, active_model: Option<&str>) -> Value {
             obj
         }
         TranscriptOp::Delta { id, text } => json!({"op": "delta", "id": id, "text": text}),
+        TranscriptOp::UpdateTitle { id, title } => json!({"op": "title", "id": id, "title": title}),
         TranscriptOp::Finish { id, status } => {
             json!({"op": "finish", "id": id, "status": status})
         }
@@ -675,7 +697,7 @@ pub(super) fn parse_subagent_slash(args: &str) -> Result<SubagentArgs, &'static 
     let first = args.split_whitespace().next().unwrap_or("");
     let head = first.split('/').next().unwrap_or("");
     let names_target = parse_backend_name(head).is_ok()
-        || matches!(head, "coder" | "designer" | "fast" | "custom");
+        || matches!(head, "coder" | "designer" | "fast" | "research" | "custom");
     if names_target || first.is_empty() {
         return crate::repl::parse_subagent_args(args);
     }

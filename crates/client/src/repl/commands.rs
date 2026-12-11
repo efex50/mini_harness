@@ -1,4 +1,5 @@
 use super::*;
+use harness_core::net_policy::NetPolicy;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_slash_command(
@@ -91,6 +92,9 @@ pub(super) async fn handle_slash_command(
                 );
             }
         },
+        "/net" => {
+            handle_net_command(guard, remote_addr, rest, out_pal, err_pal);
+        }
         "/backend" => {
             handle_backend_command(
                 session,
@@ -267,6 +271,9 @@ pub(super) async fn handle_slash_command(
             Ok(text) => println!("{text}"),
             Err(err) => eprintln!("{}✗ [primer] {err:#}{}", err_pal.red(), err_pal.reset()),
         },
+        "/skills" => {
+            handle_skills_command(guard, remote_addr, rest, out_pal, err_pal);
+        }
         other => {
             println!(
                 "{}Unknown command: {other} (type /help for commands){}",
@@ -277,6 +284,95 @@ pub(super) async fn handle_slash_command(
     }
 
     SlashAction::Continue
+}
+
+pub(super) fn handle_net_command(
+    guard: &WorkspaceGuard,
+    remote_addr: Option<&str>,
+    rest: &str,
+    out_pal: Palette,
+    err_pal: Palette,
+) {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        let current = guard.scope().net_policy();
+        if remote_addr.is_some() {
+            println!(
+                "{}Network policy (local guard; remote server controls project EscapePolicy): {current}{}",
+                out_pal.dim(),
+                out_pal.reset()
+            );
+        } else {
+            println!(
+                "{}Network policy: {current}{}",
+                out_pal.dim(),
+                out_pal.reset()
+            );
+        }
+        return;
+    }
+    if remote_addr.is_some() {
+        eprintln!(
+            "{}✗ [net] remote session network policy is governed by the server EscapePolicy; use /projects net <id> <off|ask|on>{}",
+            err_pal.red(),
+            err_pal.reset()
+        );
+        return;
+    }
+    match trimmed.parse::<NetPolicy>() {
+        Ok(policy) => {
+            guard.scope().set_net_policy(policy);
+            println!(
+                "{}Network policy updated to {policy}{}",
+                out_pal.green(),
+                out_pal.reset()
+            );
+        }
+        Err(_) => {
+            println!(
+                "{}Usage: /net [off|ask|on]{}",
+                out_pal.yellow(),
+                out_pal.reset()
+            );
+        }
+    }
+}
+
+pub(super) fn handle_skills_command(
+    guard: &WorkspaceGuard,
+    remote_addr: Option<&str>,
+    rest: &str,
+    out_pal: Palette,
+    err_pal: Palette,
+) {
+    let settings_path = default_settings_path();
+    handle_skills_command_at(guard, &settings_path, remote_addr, rest, out_pal, err_pal);
+}
+
+pub(super) fn handle_skills_command_at(
+    guard: &WorkspaceGuard,
+    settings_path: &std::path::Path,
+    remote_addr: Option<&str>,
+    rest: &str,
+    out_pal: Palette,
+    err_pal: Palette,
+) {
+    match crate::skills_cmd::run_skills_command(
+        guard.root(),
+        settings_path,
+        rest,
+        remote_addr.is_some(),
+    ) {
+        Ok(out) => println!("{out}"),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if msg.starts_with("usage:") {
+                println!("{}{msg}{}", out_pal.yellow(), out_pal.reset());
+            } else {
+                eprintln!("{}✗ [skills] {msg}{}", err_pal.red(), err_pal.reset());
+            }
+        }
+    }
 }
 
 pub(super) fn print_help(pal: Palette) {
@@ -318,6 +414,11 @@ pub(super) fn print_help(pal: Palette) {
     );
     println!(
         "  {}/mode <auto-read|plan|ask|auto-all>{}  Switch permission mode live",
+        pal.cyan(),
+        pal.reset()
+    );
+    println!(
+        "  {}/net [off|ask|on]{}                   Show or switch network policy live",
         pal.cyan(),
         pal.reset()
     );
@@ -390,6 +491,11 @@ pub(super) fn print_help(pal: Palette) {
     );
     println!(
         "  {}/primer [refresh|show|off|on]{}        Project primer shared by subagents",
+        pal.cyan(),
+        pal.reset()
+    );
+    println!(
+        "  {}/skills [read <name>]{}                 List loaded skills or read one",
         pal.cyan(),
         pal.reset()
     );

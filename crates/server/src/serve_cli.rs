@@ -208,6 +208,14 @@ pub struct ServeArgs {
     #[arg(long = "guacd-addr", value_name = "IP:PORT")]
     pub guacd_addr: Option<String>,
 
+    /// Default timeout in seconds for Middle Manager handoffs and direct project turns (0 = unlimited)
+    #[arg(
+        long = "manager-timeout-secs",
+        value_name = "SECS",
+        env = "MINI_HARNESS_MANAGER_TIMEOUT_SECS"
+    )]
+    pub manager_timeout_secs: Option<u64>,
+
     /// Enable the Telegram Bot API bridge (off by default)
     #[arg(long = "telegram-enabled", num_args = 0..=1, require_equals = true,
           default_missing_value = "true", value_parser = BoolishValueParser::new())]
@@ -312,6 +320,7 @@ pub struct ServePlan {
     pub telegram_reset_webhook: bool,
     pub design: DesignConfig,
     pub update: crate::update::UpdateConfig,
+    pub manager_timeout_secs: Option<u64>,
 }
 
 fn read_token_file(path: &Path) -> anyhow::Result<String> {
@@ -692,6 +701,7 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
         telegram_reset_webhook: args.telegram_reset_webhook,
         design: file.design,
         update: file.update,
+        manager_timeout_secs: args.manager_timeout_secs.or(file.manager_timeout_secs),
     })
 }
 
@@ -790,6 +800,7 @@ pub async fn run(
         telegram_reset_webhook,
         design,
         update,
+        manager_timeout_secs,
     } = plan;
     if telegram_reset_webhook {
         let Some(ref raw_token) = telegram.bot_token else {
@@ -810,6 +821,11 @@ pub async fn run(
         server.fleet.clone(),
         server.token.clone(),
     )?);
+    if let Some(db) = state.db()
+        && let Some(db_path) = db.path()
+    {
+        eprintln!("database: {}", db_path.display());
+    }
     state
         .settings
         .install(settings, overrides, settings_path, context);
@@ -837,6 +853,8 @@ pub async fn run(
             root: main_root.clone(),
             design,
             compact_stale_ttl_secs: None,
+            db: state.db(),
+            manager_timeout_secs,
         };
         let main = MainAgentHub::new(state.admin_core(), agent_cfg.clone(), options)?;
         state.set_main_hub(Arc::clone(&main));

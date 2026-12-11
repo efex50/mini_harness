@@ -5,7 +5,7 @@ static TEMP_SAVE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 impl TokenStoreInner {
     pub(super) fn maybe_flush_last_used(&mut self) {
-        if self.path.is_none() {
+        if self.path.is_none() && self.db.is_none() {
             return;
         }
         let should_flush = self
@@ -19,11 +19,19 @@ impl TokenStoreInner {
     }
 
     pub(super) fn save_to_disk(&mut self) -> anyhow::Result<()> {
+        if self.db.is_none() && self.path.is_none() {
+            return Ok(());
+        }
+        let mut tokens: Vec<TokenRecord> = self.records.values().cloned().collect();
+        tokens.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        if let Some(ref db) = self.db {
+            db.save_tokens(&tokens)?;
+            self.last_flush = Some(Instant::now());
+            return Ok(());
+        }
         let Some(ref path) = self.path else {
             return Ok(());
         };
-        let mut tokens: Vec<TokenRecord> = self.records.values().cloned().collect();
-        tokens.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         let payload = PersistedStore { version: 1, tokens };
         let mut json =
             serde_json::to_vec_pretty(&payload).context("failed to serialize token store")?;

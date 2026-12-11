@@ -3,6 +3,10 @@ local M = {}
 
 local api = vim.api
 
+local plugin_dir = vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p'))
+local safe = package.loaded['mh.safe'] or dofile(plugin_dir .. '/safe.lua')
+package.loaded['mh.safe'] = safe
+
 local ok_volt, volt = pcall(require, 'volt')
 local ok_ui, volt_ui = pcall(require, 'volt.ui')
 local ok_volt_state, volt_state = pcall(require, 'volt.state')
@@ -10,49 +14,39 @@ local ok_volt_events, volt_events = pcall(require, 'volt.events')
 local ok_volt_utils, volt_utils = pcall(require, 'volt.utils')
 
 local TAB_NAMES = {
-  '1 Overview',
+  '1 Menu',
   '2 Fleet & Pairing',
   '3 Main & Schedules',
   '4 Projects & Modes',
   '5 Accounts & Quotas',
   '6 Security & Skills',
   '7 Settings',
+  '8 Overview',
 }
 -- Short labels used for inactive tabs when the full bar does not fit.
-local TAB_SHORT = { '1', '2 Fleet', '3 Main', '4 Proj', '5 Acct', '6 Sec', '7 Set' }
-local TAB_ALIASES = {
-  overview = 1,
-  fleet = 2,
-  workers = 2,
-  pairing = 2,
-  pairings = 2,
-  main = 3,
-  schedules = 3,
-  projects = 4,
-  modes = 4,
-  accounts = 5,
-  quotas = 5,
-  security = 6,
-  skills = 6,
-  settings = 7,
-}
+local TAB_SHORT = { '1 Menu', '2 Fleet', '3 Main', '4 Proj', '5 Acct', '6 Sec', '7 Set', '8 Ovw' }
+local TAB = { menu = 1, fleet = 2, main = 3, projects = 4, accounts = 5, security = 6, settings = 7, overview = 8 }
+local TAB_ALIASES = vim.tbl_extend('error', {
+  workers = TAB.fleet,
+  pairing = TAB.fleet,
+  pairings = TAB.fleet,
+  schedules = TAB.main,
+  modes = TAB.projects,
+  quotas = TAB.accounts,
+  skills = TAB.security,
+}, TAB)
 
 local function load_module(name)
-  local src = debug.getinfo(1, 'S').source:sub(2)
-  local dir = src:gsub('[^/]+$', '')
-  local ok, mod = pcall(dofile, dir .. 'dashboard/' .. name .. '.lua')
+  local ok, mod = pcall(safe.load, 'dashboard/' .. name)
   if ok then
     return mod
-  end
-  local ok_req, req = pcall(require, 'dashboard.' .. name)
-  if ok_req then
-    return req
   end
   vim.notify('volt_dashboard: cannot load dashboard/' .. name .. ': ' .. tostring(mod), vim.log.levels.ERROR)
   return {}
 end
 
 local util = load_module('util')
+local menu_tab = load_module('menu')
 local fleet = load_module('fleet')
 local main_tab = load_module('main')
 local accounts_tab = load_module('accounts')
@@ -106,13 +100,7 @@ end
 
 ensure_highlights()
 
-local function is_valid_buf(buf)
-  return type(buf) == 'number' and api.nvim_buf_is_valid(buf)
-end
-
-local function is_valid_win(win)
-  return type(win) == 'number' and api.nvim_win_is_valid(win)
-end
+local is_valid_buf, is_valid_win = safe.buf_ok, safe.win_ok
 
 local function merge_snapshot(base, patch)
   local out = vim.deepcopy(type(base) == 'table' and base or {})
@@ -244,7 +232,7 @@ local function focus_first_clickable()
   local target_col = best_col or fallback_col or 0
   local line_count = api.nvim_buf_line_count(state.buf)
   target_row = clamp(target_row, 1, math.max(1, line_count))
-  pcall(api.nvim_win_set_cursor, state.win, { target_row, target_col })
+  safe.set_cursor(state.win, { target_row, target_col })
 end
 
 local function preserve_or_fix_cursor()
@@ -256,7 +244,7 @@ local function preserve_or_fix_cursor()
   local row = clamp(cur[1], 1, math.max(1, line_count))
   local line = api.nvim_buf_get_lines(state.buf, row - 1, row, false)[1] or ''
   local col = clamp(cur[2], 0, math.max(0, #line - 1))
-  pcall(api.nvim_win_set_cursor, state.win, { row, col })
+  safe.set_cursor(state.win, { row, col })
 end
 
 -- Shared context handed to the dashboard/*.lua section builders and key handlers.
@@ -272,9 +260,27 @@ function ctx.admin(method, params)
   invoke_cb(state.opts.on_admin, method, params or {})
 end
 
+function ctx.settings_get(cb)
+  if type(state.opts.on_settings_get) ~= 'function' then
+    cb({ message = 'settings RPC unavailable' })
+    return
+  end
+  invoke_cb(state.opts.on_settings_get, cb)
+end
+
+function ctx.settings_update(key, value, rev, cb)
+  if type(state.opts.on_settings_update) ~= 'function' then
+    cb({ message = 'settings RPC unavailable' })
+    return
+  end
+  invoke_cb(state.opts.on_settings_update, { key = key, value = value, rev = rev }, cb)
+end
+
 -- Per-tab data loaders, run when a tab becomes active.
 local function on_enter_tab(idx)
-  if idx == 2 then
+  if idx == TAB.settings then
+    settings_tab.on_enter(ctx)
+  elseif idx == 2 then
     fleet.on_enter(ctx)
   elseif idx == 3 then
     main_tab.on_enter_main(ctx)
@@ -287,7 +293,11 @@ end
 
 -- Key handlers for the active tab: lhs -> fn(ctx, clickable_actions).
 local function tab_keys(idx)
-  if idx == 2 then
+  if idx == TAB.menu then
+    return menu_tab.keys
+  elseif idx == TAB.settings then
+    return settings_tab.keys
+  elseif idx == 2 then
     return fleet.keys
   elseif idx == 3 then
     return main_tab.keys
@@ -337,12 +347,21 @@ local function build_tabs_section()
         end
         return w + (#labels - 1)
       end
+      local function collapsed(short)
+        local out = {}
+        for i, name in ipairs(TAB_NAMES) do
+          out[i] = (i == state.active_tab) and name or short(i)
+        end
+        return out
+      end
       local labels = TAB_NAMES
       if total_width(labels) > inner_w then
-        labels = {}
-        for i, name in ipairs(TAB_NAMES) do
-          labels[i] = (i == state.active_tab) and name or TAB_SHORT[i]
-        end
+        labels = collapsed(function(i)
+          return TAB_SHORT[i]
+        end)
+      end
+      if total_width(labels) > inner_w then
+        labels = collapsed(tostring)
       end
       local row = {}
       for i, label in ipairs(labels) do
@@ -513,25 +532,43 @@ end
 ctx.toggle_setting = toggle_setting
 ctx.select_mode = select_mode
 
+function ctx.rerender()
+  if is_valid_win(state.win) and is_valid_buf(state.buf) then
+    render()
+    preserve_or_fix_cursor()
+  end
+end
+
+function ctx.run_menu_action(action)
+  action = safe.tbl(action)
+  if action.tab then
+    switch_tab(TAB_ALIASES[action.tab])
+  elseif action.open then
+    invoke_cb(state.opts[action.open])
+  end
+end
+
 local function build_layout()
   local inner_w = math.max(20, state.width - (state.xpad * 2))
   local layout = { build_tabs_section() }
   local body
   local tab = state.active_tab
-  if tab == 1 then
-    body = build_overview_sections(inner_w)
-  elseif tab == 2 then
+  if tab == TAB.menu then
+    body = menu_tab.build_menu_sections(inner_w, state, ctx)
+  elseif tab == TAB.fleet then
     body = fleet.build_fleet_sections(inner_w, state, ctx)
-  elseif tab == 3 then
+  elseif tab == TAB.main then
     body = main_tab.build_main_sections(inner_w, state, ctx)
-  elseif tab == 4 then
+  elseif tab == TAB.projects then
     body = main_tab.build_projects_sections(inner_w, state, ctx)
-  elseif tab == 5 then
+  elseif tab == TAB.accounts then
     body = accounts_tab.build_accounts_sections(inner_w, state, ctx)
-  elseif tab == 6 then
+  elseif tab == TAB.security then
     body = security_tab.build_security_sections(inner_w, state, ctx)
-  else
+  elseif tab == TAB.settings then
     body = settings_tab.build_settings_sections(inner_w, state, ctx)
+  else
+    body = build_overview_sections(inner_w)
   end
   for _, sec in ipairs(body) do
     layout[#layout + 1] = sec
@@ -559,10 +596,15 @@ render = function()
   local v = ok_volt_state and volt_state[buf]
   local total_h = math.max(state.height, (v and v.h) or state.height)
   api.nvim_buf_clear_namespace(buf, state.ns, 0, -1)
-  vim.bo[buf].modifiable = true
-  volt.set_empty_lines(buf, total_h, state.width)
-  volt.redraw(buf, 'all')
-  vim.bo[buf].modifiable = false
+  safe.set_bo(buf, 'modifiable', true)
+  local ok, err = pcall(function()
+    volt.set_empty_lines(buf, total_h, state.width)
+    volt.redraw(buf, 'all')
+  end)
+  safe.set_bo(buf, 'modifiable', false)
+  if not ok then
+    error(err, 0)
+  end
 end
 
 local function cleanup(target_buf, opts)
@@ -599,18 +641,19 @@ local function cleanup(target_buf, opts)
     end
   end
 
-  if is_valid_win(win) then
-    pcall(api.nvim_win_close, win, true)
-  end
-  if not opts.from_wipeout and is_valid_buf(buf) then
-    pcall(api.nvim_buf_delete, buf, { force = true })
+  safe.close_win(win, true)
+  if not opts.from_wipeout then
+    safe.del_buf(buf)
   end
 
   vim.g.nvmark_hovered = nil
   state.closing = false
 
   vim.schedule(function()
-    if is_valid_win(origin) then
+    -- A menu action may already have opened another float (palette, picker);
+    -- do not steal its focus.
+    local current = api.nvim_get_current_win()
+    if is_valid_win(origin) and api.nvim_win_get_config(current).relative == '' then
       pcall(api.nvim_set_current_win, origin)
     end
   end)
@@ -703,7 +746,7 @@ local function move_row_clickable(buf, step)
     target_row = target_row or rows[#rows]
   end
   local first = v.clickables[target_row][1]
-  pcall(api.nvim_win_set_cursor, state.win, { target_row, first.col_start })
+  safe.set_cursor(state.win, { target_row, first.col_start })
 end
 
 local function move_col_clickable(buf, step)
@@ -724,11 +767,13 @@ local function move_col_clickable(buf, step)
     end
   end
   local next_idx = ((idx - 1 + step) % #list) + 1
-  pcall(api.nvim_win_set_cursor, state.win, { row, list[next_idx].col_start })
+  safe.set_cursor(state.win, { row, list[next_idx].col_start })
 end
 
 local function setup_keymaps_and_autocmds(buf)
-  volt_events.add(buf)
+  if ok_volt_events and volt_events and type(volt_events.add) == 'function' then
+    volt_events.add(buf)
+  end
 
   state.mapping_cfg = {
     bufs = { buf },
@@ -737,11 +782,34 @@ local function setup_keymaps_and_autocmds(buf)
       cleanup(buf)
     end,
   }
-  volt.mappings(state.mapping_cfg)
-
   local map_opts = { buffer = buf, silent = true, nowait = true }
 
-  -- Tab switching: 1-7, <Tab>, <S-Tab>.
+  if ok_volt_events then
+    volt.mappings(state.mapping_cfg)
+  else
+    -- volt's own close path requires volt.events, so close without it.
+    for _, lhs in ipairs({ 'q', '<Esc>' }) do
+      vim.keymap.set('n', lhs, function()
+        cleanup(buf)
+      end, map_opts)
+    end
+    api.nvim_create_autocmd('WinClosed', {
+      pattern = tostring(state.win),
+      once = true,
+      callback = function()
+        vim.schedule(function()
+          cleanup(buf)
+        end)
+      end,
+    })
+  end
+
+  -- Tab switching: 1-8, <Tab>, <S-Tab>; - and <BS> return to the menu.
+  for _, lhs in ipairs({ '-', '<BS>' }) do
+    vim.keymap.set('n', lhs, function()
+      switch_tab(TAB.menu)
+    end, map_opts)
+  end
   for i = 1, #TAB_NAMES do
     vim.keymap.set('n', tostring(i), function()
       switch_tab(i)
@@ -773,18 +841,6 @@ local function setup_keymaps_and_autocmds(buf)
   vim.keymap.set('n', '<Up>', function()
     move_row_clickable(buf, -1)
   end, map_opts)
-  vim.keymap.set('n', 'l', function()
-    move_col_clickable(buf, 1)
-  end, map_opts)
-  vim.keymap.set('n', '<Right>', function()
-    move_col_clickable(buf, 1)
-  end, map_opts)
-  vim.keymap.set('n', 'h', function()
-    move_col_clickable(buf, -1)
-  end, map_opts)
-  vim.keymap.set('n', '<Left>', function()
-    move_col_clickable(buf, -1)
-  end, map_opts)
   -- Row-scoped action table (worker_id / pairing_id / schedule_id) under the cursor.
   local function actions_at_cursor()
     if not is_valid_win(state.win) then
@@ -792,24 +848,55 @@ local function setup_keymaps_and_autocmds(buf)
     end
     local row = api.nvim_win_get_cursor(state.win)[1]
     for _, item in ipairs(row_clickables(buf, row)) do
-      if type(item.actions) == 'table' and (item.actions.worker_id or item.actions.pairing_id or item.actions.schedule_id) then
-        return item.actions
+      local actions = item.actions
+      if type(actions) == 'table'
+        and (actions.worker_id or actions.pairing_id or actions.schedule_id or actions.setting_key)
+      then
+        return actions
       end
     end
     return nil
   end
 
-  -- Tab-scoped keys (a/d/x/R/S/U/m/r). Mutating handlers always ask for confirmation
-  -- themselves and are reachable only from these dashboard keymaps.
-  for _, lhs in ipairs({ 'a', 'd', 'x', 'R', 'S', 'U', 'm', 'r' }) do
+  -- Tab-scoped keys. Mutating handlers ask for confirmation (or validate, for
+  -- settings) themselves and are reachable only from these dashboard keymaps.
+  local function run_tab_key(lhs)
+    local handler = tab_keys(state.active_tab)[lhs]
+    if type(handler) ~= 'function' then
+      return false
+    end
+    local ok, err = pcall(handler, ctx, actions_at_cursor())
+    if not ok then
+      vim.notify('volt_dashboard: ' .. tostring(err), vim.log.levels.WARN)
+    end
+    return true
+  end
+  for _, lhs in ipairs({ 'a', 'd', 'x', 'R', 'S', 'U', 'm', 'r', 'o', 'f', 'p', 's', 'M', 'c', 'i', '?' }) do
     vim.keymap.set('n', lhs, function()
-      local handler = tab_keys(state.active_tab)[lhs]
-      if type(handler) == 'function' then
-        local ok, err = pcall(handler, ctx, actions_at_cursor())
-        if not ok then
-          vim.notify('volt_dashboard: ' .. tostring(err), vim.log.levels.WARN)
-        end
-      end
+      run_tab_key(lhs)
+    end, map_opts)
+  end
+
+  -- h/l and Left/Right cycle an enum setting, else move between clickables.
+  local function horizontal(step)
+    if state.active_tab == TAB.settings and settings_tab.cycle_at(ctx, actions_at_cursor(), step) then
+      return
+    end
+    move_col_clickable(buf, step)
+  end
+  vim.keymap.set('n', 'h', function()
+    -- On the menu, `h` is the Sessions shortcut.
+    if state.active_tab == TAB.menu and run_tab_key('h') then
+      return
+    end
+    horizontal(-1)
+  end, map_opts)
+  vim.keymap.set('n', '<Left>', function()
+    horizontal(-1)
+  end, map_opts)
+  for _, lhs in ipairs({ 'l', '<Right>' }) do
+    vim.keymap.set('n', lhs, function()
+      horizontal(1)
     end, map_opts)
   end
 
@@ -915,7 +1002,9 @@ function M.open(opts)
   state.origin_win = api.nvim_get_current_win()
   state.opts = opts
   state.snapshot = merge_snapshot({}, initial_snap)
-  state.active_tab = clamp(tonumber(opts.tab) or 1, 1, #TAB_NAMES)
+  local tab = type(opts.tab) == 'string' and TAB_ALIASES[opts.tab:lower()] or tonumber(opts.tab)
+  state.active_tab = clamp(math.floor(tab or TAB.menu), 1, #TAB_NAMES)
+  state.editor = settings_tab.new_editor and settings_tab.new_editor() or nil
   state.closing = false
 
   local cols = vim.o.columns
@@ -926,12 +1015,12 @@ function M.open(opts)
   local col = math.max(0, math.floor((cols - state.width) / 2))
 
   local buf = api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = 'nofile'
-  vim.bo[buf].bufhidden = 'hide'
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].undolevels = -1
-  vim.bo[buf].modeline = false
-  vim.bo[buf].filetype = 'VoltWindow'
+  safe.set_bo(buf, 'buftype', 'nofile')
+  safe.set_bo(buf, 'bufhidden', 'hide')
+  safe.set_bo(buf, 'swapfile', false)
+  safe.set_bo(buf, 'undolevels', -1)
+  safe.set_bo(buf, 'modeline', false)
+  safe.set_bo(buf, 'filetype', 'VoltWindow')
 
   local win = api.nvim_open_win(buf, true, {
     relative = 'editor',
@@ -946,14 +1035,12 @@ function M.open(opts)
     zindex = 60,
   })
 
-  vim.wo[win].wrap = false
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = 'no'
-  vim.wo[win].cursorline = false
-  pcall(function()
-    vim.wo[win].winhighlight = 'NormalFloat:Normal,FloatBorder:MhDashBorder'
-  end)
+  safe.set_wo(win, 'wrap', false)
+  safe.set_wo(win, 'number', false)
+  safe.set_wo(win, 'relativenumber', false)
+  safe.set_wo(win, 'signcolumn', 'no')
+  safe.set_wo(win, 'cursorline', false)
+  safe.set_wo(win, 'winhighlight', 'NormalFloat:Normal,FloatBorder:MhDashBorder')
 
   state.buf = buf
   state.win = win

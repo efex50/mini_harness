@@ -374,6 +374,8 @@ pub(super) async fn run_worker_connection(
         subdir: true,
         scope: cfg!(feature = "acp"),
         skills: cfg!(feature = "acp"),
+        tg_relay: cfg!(feature = "acp"),
+        probe_subdir: true,
         backends: installed_backends(),
     };
 
@@ -834,6 +836,10 @@ pub(super) async fn run_worker_connection(
     }
 
     let mut exit_rx = runtime.exit_tx.subscribe();
+    #[cfg(feature = "acp")]
+    let mut tg_rx = runtime.tg_rx.lock().await.take();
+    #[cfg(not(feature = "acp"))]
+    let mut tg_rx = ();
 
     let disconnect_reason = loop {
         let elapsed = runtime.last_ping.lock().await.elapsed();
@@ -857,6 +863,19 @@ pub(super) async fn run_worker_connection(
                     break "RPC notification channel closed".to_string();
                 };
                 runtime.handle_notification(notif).await;
+            }
+            tg_params = recv_tg_send(&mut tg_rx) => {
+                #[cfg(feature = "acp")]
+                {
+                    let rpc_c = rpc.clone();
+                    let pending_c = Arc::clone(&runtime.tg_pending);
+                    let log_c = log.clone();
+                    tokio::spawn(async move {
+                        tg_relay::dispatch_tg_send(&rpc_c, &pending_c, &log_c, tg_params).await;
+                    });
+                }
+                #[cfg(not(feature = "acp"))]
+                match tg_params {}
             }
             _ = tokio::time::sleep(remaining) => {
                 if runtime.last_ping.lock().await.elapsed() >= watchdog_timeout {
@@ -899,4 +918,23 @@ pub(super) async fn run_worker_connection(
         reason: disconnect_reason,
         healthy_uptime: up_since.elapsed() >= Duration::from_secs(60),
     })
+}
+
+#[cfg(feature = "acp")]
+async fn recv_tg_send(rx: &mut Option<mpsc::UnboundedReceiver<TgSendParams>>) -> TgSendParams {
+    match rx {
+        Some(r) => match r.recv().await {
+            Some(p) => p,
+            None => {
+                *rx = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(not(feature = "acp"))]
+async fn recv_tg_send(_rx: &mut ()) -> std::convert::Infallible {
+    std::future::pending().await
 }

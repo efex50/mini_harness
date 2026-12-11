@@ -1,4 +1,5 @@
 use super::*;
+use harness_core::net_policy::NetPolicy;
 
 pub(super) struct PreparedRun {
     pub(super) config: HarnessConfig,
@@ -29,6 +30,10 @@ pub(super) struct PreparedRun {
     pub(super) scope_grants: Vec<ScopeGrantSpec>,
     /// Root decider inherited from the caller.
     pub(super) context: Option<EscalationContext>,
+    /// Always `None`: subagents must never inherit `telegram_reply`.
+    pub(super) tg_reply: Option<Arc<dyn crate::tools::TgReplySink>>,
+    /// Parent account inherited by child runs when `CacheRobin` is active.
+    pub(super) parent_account: Option<String>,
 }
 
 pub(super) struct Forward {
@@ -102,25 +107,29 @@ pub(super) fn resolve_advisor_role(args: &SubagentArgs) -> anyhow::Result<Option
 }
 
 /// Effective upper bound for `timeout_ms`: env override, then settings, then the default.
+/// `0` disables the upper bound (unlimited).
 pub fn effective_max_timeout_ms() -> u64 {
-    let from_env = std::env::var(MAX_TIMEOUT_ENV)
+    let raw = std::env::var(MAX_TIMEOUT_ENV)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v > 0);
-    from_env
-        .unwrap_or_else(|| crate::settings::load_settings().max_timeout_ms())
-        .max(MIN_TIMEOUT_MS)
+        .unwrap_or_else(|| crate::settings::load_settings().max_timeout_ms());
+    if raw == 0 { 0 } else { raw.max(MIN_TIMEOUT_MS) }
 }
 
 /// Foreground default: 120 s. Background jobs without an explicit `timeout_ms` run unbounded.
+/// `requested == Some(0)` explicitly disables the timeout (unbounded), even for foreground runs.
+/// `max_ms == 0` disables the upper bound cap.
 pub(super) fn resolve_timeout(
     requested: Option<u64>,
     background: bool,
     max_ms: u64,
 ) -> Option<u64> {
     match requested {
+        Some(0) => None,
+        Some(ms) if max_ms == 0 => Some(ms.max(MIN_TIMEOUT_MS)),
         Some(ms) => Some(ms.clamp(MIN_TIMEOUT_MS, max_ms.max(MIN_TIMEOUT_MS))),
         None if background => None,
+        None if max_ms == 0 => Some(DEFAULT_TIMEOUT_MS),
         None => Some(DEFAULT_TIMEOUT_MS.min(max_ms.max(MIN_TIMEOUT_MS))),
     }
 }
@@ -224,6 +233,16 @@ pub(super) fn prepare_run_with_allowed(
     )?;
 
     let selection = select_role(args, remote.is_some())?;
+    let research = selection.role == roles::ROLE_RESEARCH;
+    if research && remote.is_some() {
+        // A remote target cannot be held to the research tool allowlist.
+        bail!("role `research` is not available for remote subagents");
+    }
+    if research && guard.scope().net_policy() == NetPolicy::Off {
+        bail!(
+            "research subagent requires network policy ask or on (currently off); enable via --net ask|on, /net ask|on, or /projects net <id> ask|on"
+        );
+    }
     let (backend, custom_cmd) = resolve_backend_and_cmd(args, &selection)?;
     let backend_label = backend.to_string();
     let permission = parse_permission_mode(args.permission.as_deref())?;
@@ -285,6 +304,15 @@ pub(super) fn prepare_run_with_allowed(
         }
         None => cli_tools,
     };
+    // Local tools of a researcher are read-only; the web tools travel as opt-in extras.
+    let child_allowed_tools = if research {
+        super::super::intersect_tools(
+            &child_allowed_tools,
+            &super::super::Toolset::ReadOnly.harness_tools(),
+        )
+    } else {
+        child_allowed_tools
+    };
 
     // `manager` resolves to `designer` for models but keeps its own skill audience.
     let skill_role = match args.role.as_deref().map(roles::split_role_spec) {
@@ -303,7 +331,8 @@ pub(super) fn prepare_run_with_allowed(
         custom_cmd,
         cwd,
         permission,
-        allow_agent_tools: args.allow_agent_tools.unwrap_or(false),
+        // Built-in agent tools would bypass the researcher's allowlist.
+        allow_agent_tools: !research && args.allow_agent_tools.unwrap_or(false),
         allow_outside_workspace: guard.allow_outside(),
         show_thoughts: false,
         disable_mcp: false,
@@ -340,6 +369,9 @@ pub(super) fn prepare_run_with_allowed(
         parent_guard: guard.clone(),
         scope_grants,
         context: subagent_broker::current_escalation_context(),
+        // Security invariant: subagents never inherit `telegram_reply` from a parent session.
+        tg_reply: None,
+        parent_account: crate::accounts::current_parent_account(),
     })
 }
 

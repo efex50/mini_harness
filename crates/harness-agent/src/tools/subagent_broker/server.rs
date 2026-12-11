@@ -426,16 +426,27 @@ async fn handle(
         None | Some(Value::Null) => None,
         Some(val) => Some(serde_json::from_value(val.clone()).context("invalid allowed_tools")?),
     };
+    let parent_account = params["parent_account"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| crate::accounts::validate_name(s).is_ok())
+        .map(str::to_string);
     let ticket = broker.admit(params["parent_task"].as_u64(), depth).await?;
-    let run = runner(ForwardedRun {
-        spec,
-        workspace_root: root,
-        allow_outside: granted && params["allow_outside"].as_bool() == Some(true),
-        task_id: ticket.id(),
-        depth: ticket.depth(),
-        allowed_tools,
-        progress_tx: Some(progress_tx),
-    });
+    let run = crate::accounts::with_parent_account(
+        parent_account,
+        crate::tools::tg_reply::with_tg_reply(
+            None,
+            runner(ForwardedRun {
+                spec,
+                workspace_root: root,
+                allow_outside: granted && params["allow_outside"].as_bool() == Some(true),
+                task_id: ticket.id(),
+                depth: ticket.depth(),
+                allowed_tools,
+                progress_tx: Some(progress_tx),
+            }),
+        ),
+    );
     let cancelled = ticket.cancelled();
     let (result, usage) = tokio::select! {
         out = run => out,

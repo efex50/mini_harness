@@ -28,6 +28,13 @@ impl UiActor {
             "sessions/list" => return self.sessions_list(params),
             "sessions/preview" => return self.sessions_preview(params),
             "sessions/resume" => return self.sessions_resume(params),
+            "settings/get" => return self.settings_get(),
+            "settings/update" => return self.settings_update(params),
+            // Requests are answered later by `handle_line`; this is the notification form.
+            "accounts/usage" => {
+                self.accounts_usage(params, None)?;
+                return Ok(json!({"accepted": true}));
+            }
             _ => {}
         }
         if method == "design/reply" {
@@ -50,14 +57,40 @@ impl UiActor {
                 if text.len() > MAX_PROMPT_BYTES {
                     return Err(invalid_params("prompt exceeds 64 KiB; split it"));
                 }
+                let now = params.get("now").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(result) = self.orchestrator_submit(&id, text) {
                     return result;
                 }
                 if let Some(tab) = self.state.tabs.get_mut(&id) {
                     tab.slash_alias = text.split_whitespace().next().map(str::to_string);
                 }
-                self.feed(&id, CoreInput::Cmd(ReplCommand::Submit(text.to_string())));
+                let cmd = if now {
+                    ReplCommand::SubmitNow(text.to_string())
+                } else {
+                    ReplCommand::Submit(text.to_string())
+                };
+                self.feed(&id, CoreInput::Cmd(cmd));
                 Ok(json!({"accepted": true}))
+            }
+            "repl/queue_send_now" => {
+                if self.is_main_tab(&id) {
+                    return Err(invalid_params(
+                        "queue controls are not supported on the main tab",
+                    ));
+                }
+                let qid = self.resolve_queue_item_id(&id, params)?;
+                self.feed(&id, CoreInput::Cmd(ReplCommand::SendQueuedNow(qid)));
+                Ok(json!({"ok": true}))
+            }
+            "repl/queue_drop" => {
+                if self.is_main_tab(&id) {
+                    return Err(invalid_params(
+                        "queue controls are not supported on the main tab",
+                    ));
+                }
+                let qid = self.resolve_queue_item_id(&id, params)?;
+                self.feed(&id, CoreInput::Cmd(ReplCommand::DropQueued(qid)));
+                Ok(json!({"ok": true}))
             }
             "repl/cancel" => {
                 if self.is_main_tab(&id) {
@@ -85,39 +118,7 @@ impl UiActor {
                           "path_prefix": done.path_prefix}))
             }
             "approval/decide" => self.decide(&id, params),
-            "ui/pick_result" => {
-                let pick_id = u64_param(params, &["pick_id", "picker_id"])
-                    .ok_or_else(|| invalid_params("missing `pick_id`"))?;
-                let cancelled = params.get("cancelled").and_then(Value::as_bool) == Some(true);
-                let value = match opt_str(params, "value")? {
-                    Some(v) => Some(v),
-                    None => opt_str(params, "selected")?,
-                }
-                .filter(|_| !cancelled)
-                .map(str::to_string);
-                if let Some(tab) = self.state.tabs.get_mut(&id)
-                    && tab.session_pick == Some(pick_id)
-                {
-                    tab.session_pick = None;
-                    tab.pick = None;
-                    if let Some(session) = value
-                        && let Err(err) = self.resume_in_tab(&id, &session)
-                    {
-                        self.tab_notice(&id, NoticeLevel::Error, err);
-                    }
-                    return Ok(json!({"ok": true}));
-                }
-                if let Some(tab) = self.state.tabs.get_mut(&id)
-                    && tab.pick == Some(pick_id)
-                {
-                    tab.pick = None;
-                }
-                self.feed(
-                    &id,
-                    CoreInput::Cmd(ReplCommand::PickResult { pick_id, value }),
-                );
-                Ok(json!({"ok": true}))
-            }
+            "ui/pick_result" => self.pick_result(&id, params),
             "view/resync" => {
                 self.view_resync(&id);
                 Ok(json!({"ok": true}))
@@ -148,6 +149,11 @@ impl UiActor {
                     "status": b.status,
                     "finished": b.status.is_some(),
                 });
+                if b.kind == BlockKind::Tool
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    obj.insert("prefenced".into(), json!(true));
+                }
                 if b.kind == BlockKind::Assistant
                     && let Some(model) = active_model.as_deref()
                     && let Some(obj) = item.as_object_mut()
@@ -171,6 +177,21 @@ impl UiActor {
         });
         self.notify_ui("view/snapshot", params);
         self.announce_tab(id);
+    }
+
+    /// Resolves a queued item by stable `id`, or falls back to a 0-based `index`.
+    fn resolve_queue_item_id(&self, tab_id: &str, params: &Value) -> Result<u64, RpcError> {
+        if let Some(id) = u64_param(params, &["id", "item_id"]) {
+            return Ok(id);
+        }
+        if let Some(index) = u64_param(params, &["index"])
+            && let Ok(idx) = usize::try_from(index)
+            && let Some(tab) = self.state.tabs.get(tab_id)
+            && let Some(item) = tab.core.snapshot().status.queued_items.get(idx)
+        {
+            return Ok(item.id);
+        }
+        Err(invalid_params("missing or unknown queued item `id`"))
     }
 
     /// Builds the session settings of a new tab from `tab/open` parameters.
@@ -227,16 +248,23 @@ impl UiActor {
             }
             (None, None) => {}
         }
-        if let Some(cwd) = cwd {
-            let allow = spec.config.allow_outside_workspace;
-            let guard = spec
+        let root = match cwd {
+            Some(cwd) => spec
                 .guard
                 .resolve_existing(cwd)
-                .and_then(|dir| WorkspaceGuard::new(dir, allow))
-                .map_err(|e| invalid_params(format!("bad cwd: {e:#}")))?;
-            spec.config.cwd = guard.root().to_path_buf();
-            spec.guard = guard;
-        }
+                .map_err(|e| invalid_params(format!("bad cwd: {e:#}")))?,
+            None => spec.guard.root().to_path_buf(),
+        };
+        let is_remote = spec.remote_addr.is_some();
+        let guard = fresh_tab_guard(
+            &root,
+            spec.config.allow_outside_workspace,
+            self.cfg.session.as_ref(),
+            is_remote,
+        )
+        .map_err(|e| invalid_params(format!("bad cwd: {e:#}")))?;
+        spec.config.cwd = guard.root().to_path_buf();
+        spec.guard = guard;
         spec.config.resume_session = session.map(str::to_string);
         Ok(Some(spec))
     }

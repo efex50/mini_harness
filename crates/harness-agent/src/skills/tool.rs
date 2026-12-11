@@ -1,5 +1,6 @@
 //! The `skill_read` MCP tool. It takes an index id only, never a path.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -53,6 +54,19 @@ impl SkillSession {
     /// Replaces the index; the budget and provenance of the session are kept.
     pub fn set_index(&mut self, index: Arc<SkillIndex>) {
         self.index = Some(index);
+    }
+
+    /// Refreshes the indexed hash/metadata for a repo skill edited via an approved tool call.
+    pub fn refresh_repo_entry(&mut self, path: &Path) -> anyhow::Result<bool> {
+        let Some(index_arc) = self.index.as_mut() else {
+            return Ok(false);
+        };
+        let mut updated = (**index_arc).clone();
+        let refreshed = updated.refresh_repo_entry(path)?;
+        if refreshed {
+            *index_arc = Arc::new(updated);
+        }
+        Ok(refreshed)
     }
 
     /// Ids loaded by this session, in first-read order.

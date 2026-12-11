@@ -234,6 +234,11 @@ impl UiActor {
                         ));
                     }
                 }
+                let groups = if model_meta.is_some() {
+                    self.picker_groups(id)
+                } else {
+                    Vec::new()
+                };
                 let picker_items: Vec<Value> = if let Some((
                     ref tab_backend,
                     _,
@@ -251,11 +256,18 @@ impl UiActor {
                         let Some(p) = crate::backends::provider_for(preset) else {
                             continue;
                         };
-                        grouped.push(json!({
+                        let mut header = json!({
                             "header": true,
                             "label": p.display_name(),
                             "backend": p.id(),
-                        }));
+                        });
+                        if let Some(group) = groups.iter().find(|g| g.backend == p.id()) {
+                            header["focusable"] = json!(group.focusable);
+                            header["selected_account"] = json!(group.selected_account);
+                            header["auto_target"] = json!(group.auto_target);
+                            header["accounts"] = json!(group.accounts);
+                        }
+                        grouped.push(header);
                         if p.id() == tab_backend && !tab_models.is_empty() {
                             for model_id in tab_models {
                                 let desc = items
@@ -332,6 +344,7 @@ impl UiActor {
                 if let Some((backend, current, current_reasoning, reasoning_levels, _)) = model_meta
                     && let Some(obj) = payload.as_object_mut()
                 {
+                    obj.insert("groups".into(), json!(groups));
                     obj.insert("backend".into(), json!(backend));
                     obj.insert("current".into(), json!(current));
                     obj.insert("current_reasoning".into(), json!(current_reasoning));
@@ -483,6 +496,7 @@ impl UiActor {
                     "usage: /mode <plan|auto-read|ask|auto-all>",
                 ),
             },
+            "net" => self.slash_net(id, args),
             "model" => {
                 let (target_backend, model, reasoning) =
                     match parse_model_slash_args_with_backend(args) {
@@ -589,11 +603,17 @@ impl UiActor {
                 }
             }
             "status" | "stats" => {
+                let net = tab
+                    .spec
+                    .as_ref()
+                    .or(self.cfg.session.as_ref())
+                    .map_or(NetPolicy::Off, |s| s.guard.scope().net_policy());
                 let mut lines = vec![format!(
-                    "backend {} · model {} · mode {}",
+                    "backend {} · model {} · mode {} · net {}",
                     tab.info.backend,
                     tab.info.model.as_deref().unwrap_or("default"),
-                    tab.permission
+                    tab.permission,
+                    net
                 )];
                 if name == "stats" {
                     lines.extend(tab.info.usage.iter().cloned());
@@ -620,6 +640,7 @@ impl UiActor {
             "ls" => self.slash_ls(id, args),
             "read" => self.slash_read(id, args),
             "primer" => self.slash_primer(id, args),
+            "skills" => self.slash_skills(id, args),
             "role" => self.slash_role(id, args),
             "compact" => self.slash_compact(id, args),
             "subagent" => self.slash_subagent(id, args),

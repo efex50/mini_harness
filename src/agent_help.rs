@@ -35,11 +35,15 @@ pub const AGENT_HELP: &str = r#"mini_harness — AI Agent Usage Guide
 1. ONE-SHOT AUTOMATION (non-interactive)
 ----------------------------------------
 Run a single autonomous task and exit:
+  mini_harness --role coder --cwd /path/to/repo --permission auto-all \
+    --output-filter clean --no-history -p "Your task prompt"
   mini_harness --backend claude --model sonnet --cwd /path/to/repo \
     --permission auto-all --output-filter clean --no-history \
     -p "Your task prompt"
 
 Key flags:
+  --role <fast|coder|designer|research>
+                                Resolve backend/model/reasoning from role defaults & settings
   --backend <agy|claude|claude-adapter|opencode|gemini|custom>
   --model <name>                Model override (or backend/model in advise)
   --reasoning <low|medium|high> Reasoning effort (alias: --effort)
@@ -50,12 +54,18 @@ Key flags:
   -c / -r <id>                  Continue latest or resume specific session
   --allow-outside-workspace     Needed if shell commands must access paths outside --cwd
                                 (e.g. ~/.cargo, ~/.rustup). Without it, bwrap hides $HOME.
+  --dangerously-skip-permissions
+                                HUMAN-ONLY (interactive/one-shot and `ui` only): sets
+                                permission=auto-all, allow-outside-workspace, net=on, podman=on.
+                                Refused in subagents (MINI_HARNESS_SUBAGENT_DEPTH > 0) and daemon
+                                subcommands (`serve`, `worker`, `account`, `update`, etc.);
+                                accounts hard-deny and secret redaction remain enforced.
 
 2. SUBAGENT ORCHESTRATION (`subagent` MCP tool)
 -----------------------------------------------
 Inside a harness session (default MCP enabled), the agent can spawn child agents
 in parallel using the `subagent` MCP tool:
-  - action="spawn":   Start a background subagent. Params: prompt, role ("fast"|"coder"|"designer"),
+  - action="spawn":   Start a background subagent. Params: prompt, role ("fast"|"coder"|"designer"|"research"),
                       backend ("claude"|"agy"|"opencode"), model, cwd, scope_grants.
   - action="wait":    Wait for one or more spawned subagents to finish.
   - action="status":  Inspect running/completed subagents.
@@ -85,6 +95,7 @@ Direct deterministic tool execution (no LLM turn):
 4. SPECIALIZED SUBCOMMANDS FOR AGENTS
 -------------------------------------
   advise   One-shot consultation (tool-less by default; reads piped stdin):
+           mini_harness advise --role designer "Review this architecture"
            cat plan.md | mini_harness advise --model claude/opus --fallback agy/claude-opus-5-5
            mini_harness advise --read-only "Audit crates/server/src/admin/auth.rs"
 

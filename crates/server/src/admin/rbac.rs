@@ -217,10 +217,12 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         // Provision decisions/claims and project mutations are admin.
         ("POST", ["provision", _, "approve" | "deny" | "claim"]) => AdminLevel::Admin,
         ("POST", ["projects"]) | ("PUT" | "DELETE", ["projects", _]) => AdminLevel::Admin,
-        // Account quotas, Main Agent mode/config and schedules are fleet-wide: admin only.
+        // Network and container policy of a project: admin.
+        ("PUT", ["projects", _, "escape", "net_policy" | "podman_policy"]) => AdminLevel::Admin,
+        // Account quotas/strategy, Main Agent mode/config and schedules are fleet-wide: admin only.
         ("GET", ["accounts"] | ["main", "config" | "schedules"])
         | ("PUT", ["main", "mode"])
-        | ("PATCH", ["main", "config"])
+        | ("PATCH", ["main", "config"] | ["accounts", "strategy"])
         | ("DELETE", ["main", "schedules", _]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,
     }
@@ -463,6 +465,7 @@ mod tests {
             // Account quotas, Main Agent mode/config and schedules are Admin-only.
             ("GET", "/api/accounts", Admin),
             ("POST", "/api/accounts", Admin),
+            ("PATCH", "/api/accounts/strategy", Admin),
             ("GET", "/api/main/config", Admin),
             ("PATCH", "/api/main/config", Admin),
             ("PUT", "/api/main/mode", Admin),
@@ -485,6 +488,7 @@ mod tests {
     fn accounts_and_main_config_routes_are_admin_and_deny_scoped_sessions() {
         for (m, p) in [
             ("GET", "/api/accounts"),
+            ("PATCH", "/api/accounts/strategy"),
             ("GET", "/api/main/config"),
             ("PATCH", "/api/main/config"),
             ("PUT", "/api/main/mode"),
@@ -492,6 +496,17 @@ mod tests {
             ("DELETE", "/api/main/schedules/sch-1"),
         ] {
             assert_eq!(scope_rule(m, p), ScopeRule::Deny, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn project_policy_routes_are_admin_and_deny_scoped_sessions() {
+        for p in [
+            "/api/projects/p/escape/net_policy",
+            "/api/projects/p/escape/podman_policy",
+        ] {
+            assert_eq!(scope_rule("PUT", p), ScopeRule::Deny, "{p}");
+            assert_eq!(required_level("PUT", p), Admin, "{p}");
         }
     }
 

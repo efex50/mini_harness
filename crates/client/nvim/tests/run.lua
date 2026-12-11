@@ -1970,6 +1970,105 @@ test('chat: <details> and fenced code fold, prose never does, <CR> toggles', fun
   mh.chat.clear(tab)
 end)
 
+test('chat: 3+ consecutive tool calls collapse into a summary group, <CR> toggles, prose stays unfolded', function()
+  local mh, tab, cwin = layout()
+  local cbuf = mh.chat.get(tab)
+  mh.chat.clear(tab)
+  vim.api.nvim_set_current_win(cwin)
+
+  mh.chat.begin_block('u1', { kind = 'user' }, tab)
+  mh.chat.append('u1', 'inspect repo', tab)
+  mh.chat.finish('u1', tab)
+
+  local tools = {
+    { id = 't1', title = 'read a.rs', text = 'line a1\nline a2' },
+    { id = 't2', title = 'read b.rs', text = 'line b1\nline b2' },
+    { id = 't3', title = 'read c.rs', text = 'line c1\nline c2' },
+    { id = 't4', title = 'search foo', text = 'match 1\nmatch 2' },
+    { id = 't5', title = 'search bar', text = 'match 3\nmatch 4' },
+  }
+
+  -- First 2 tool calls stay individual folds (< 3).
+  for i = 1, 2 do
+    mh.chat.begin_block(tools[i].id, { kind = 'tool', title = tools[i].title }, tab)
+    mh.chat.append(tools[i].id, tools[i].text, tab)
+    mh.chat.finish(tools[i].id, tab)
+  end
+  local two_ranges = mh.chat.fold_ranges(tab)
+  eq(#two_ranges, 2)
+  eq(two_ranges[1].kind, 'tool')
+  eq(two_ranges[2].kind, 'tool')
+
+  -- 3rd..5th consecutive tool calls merge into a single collapsed group;
+  -- streaming updates the count cleanly without reopening.
+  mh.chat.begin_block(tools[3].id, { kind = 'tool', title = tools[3].title }, tab)
+  mh.chat.append(tools[3].id, tools[3].text, tab)
+  local group_start = mh.chat.fold_ranges(tab)[1].start + 1
+  eq(#mh.chat.fold_ranges(tab), 1)
+  eq(mh.chat.fold_ranges(tab)[1].kind, 'tool_group')
+  eq(vim.fn.foldclosed(group_start), group_start)
+  ok(find(mh.chat.foldtext(group_start), '3 tool calls'), mh.chat.foldtext(group_start))
+  mh.chat.finish(tools[3].id, tab)
+
+  for i = 4, 5 do
+    mh.chat.begin_block(tools[i].id, { kind = 'tool', title = tools[i].title }, tab)
+    mh.chat.append(tools[i].id, tools[i].text, tab)
+    mh.chat.finish(tools[i].id, tab)
+  end
+
+  mh.chat.begin_block('a1', { kind = 'assistant' }, tab)
+  mh.chat.append('a1', 'prose line 1\nprose line 2', tab)
+  mh.chat.finish('a1', tab)
+
+  local ranges = mh.chat.fold_ranges(tab)
+  eq(#ranges, 1)
+  eq(ranges[1].kind, 'tool_group')
+  eq(ranges[1].count, 5)
+  local group_end = ranges[1]['end'] + 1
+  eq(vim.fn.foldclosed(group_start), group_start, '5 tool calls must start collapsed')
+  eq(vim.fn.foldclosedend(group_start), group_end)
+  local summary = mh.chat.foldtext(group_start)
+  eq(summary, '▸ 5 tool calls (read×3, search×2)')
+  eq(vim.fn.foldtextresult(group_start), summary)
+
+  -- User and assistant prose stay unfolded.
+  local last = vim.api.nvim_buf_line_count(cbuf)
+  for _, lnum in ipairs({ 1, last - 1, last }) do
+    eq(mh.chat.foldexpr(lnum), '0', 'prose line ' .. lnum)
+    eq(vim.fn.foldlevel(lnum), 0, 'prose line ' .. lnum)
+    eq(vim.fn.foldclosed(lnum), -1, 'prose line ' .. lnum)
+  end
+
+  -- <CR> expands L1 tool_group while leaving each child tool collapsed as an L2 box.
+  vim.api.nvim_win_set_cursor(cwin, { group_start, 0 })
+  press('<CR>')
+  local child1 = ranges[1].children[1]
+  local child2 = ranges[1].children[2]
+  eq(vim.fn.foldclosed(group_start), group_start, 'tool 1 must stay collapsed at level 2 after opening group')
+  eq(vim.fn.foldclosedend(group_start), child1['end'] + 1, 'L1 group opened; L2 tool 1 ends at its own tail')
+  eq(vim.fn.foldtextresult(group_start), '▸ tool · read a.rs (4 lines)')
+  eq(vim.fn.foldclosed(child2.start + 1), child2.start + 1, 'tool 2 must stay collapsed at level 2')
+  eq(vim.fn.foldtextresult(child2.start + 1), '▸ tool · read b.rs (4 lines)')
+
+  -- Second <CR> on tool 1 opens ONLY tool 1; tool 2 stays collapsed.
+  press('<CR>')
+  eq(vim.fn.foldclosed(group_start), -1, 'second <CR> opens individual tool 1')
+  eq(vim.fn.foldclosed(child2.start + 1), child2.start + 1, 'tool 2 remains closed while tool 1 is open')
+
+  -- <CR> inside open tool 1 closes tool 1 back to its level-2 box.
+  press('<CR>')
+  eq(vim.fn.foldclosed(group_start), group_start)
+  eq(vim.fn.foldclosedend(group_start), child1['end'] + 1)
+
+  -- <S-CR> collapses the entire enclosing tool_group back to level 1.
+  vim.api.nvim_win_set_cursor(cwin, { group_end, 0 })
+  press('<S-CR>')
+  eq(vim.fn.foldclosed(group_start), group_start, '<S-CR> inside group must collapse L1 group back')
+  eq(vim.fn.foldclosedend(group_start), group_end)
+  eq(vim.fn.foldtextresult(group_start), summary)
+  mh.chat.clear(tab)
+end)
+
 local function job_running(job)
   return vim.fn.jobwait({ job }, 0)[1] == -1
 end
@@ -2646,6 +2745,1070 @@ test('redaction: rpc.redact and debug log mask pair_code and secret values', fun
   ok(find(text, 'Bearer [REDACTED]'), 'Bearer credential was not masked: ' .. text)
   ok(not find(text, 'FIELDSECRET7'), 'camelCase field value leaked into the debug log')
   ok(find(text, 'worker=w-2'), 'non-secret field was dropped from the second record')
+end)
+
+-- safe.*, picker accounts, settings editor and dashboard menu ----------------
+do
+  local safe = package.loaded['mh.safe']
+
+  local function tick()
+    vim.wait(30, function()
+      return false
+    end)
+  end
+
+  -- Buffer text plus virtual text (Volt draws everything as extmarks).
+  local function screen_text(buf)
+    local parts = { buffer_text(buf) }
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+      local line = {}
+      for _, chunk in ipairs(mark[4] and mark[4].virt_text or {}) do
+        line[#line + 1] = chunk[1]
+      end
+      parts[#parts + 1] = table.concat(line)
+    end
+    return table.concat(parts, '\n')
+  end
+
+  test('safe: stale handles and nil input are ignored', function()
+    for _, handle in ipairs({ 999999, 'x', false }) do
+      eq(safe.buf_ok(handle), false)
+      eq(safe.set_lines(handle, 0, -1, { 'a' }), false)
+      eq(safe.set_bo(handle, 'modifiable', true), false)
+      eq(safe.set_wo(handle, 'wrap', true), false)
+      eq(safe.close_win(handle, true), false)
+      eq(safe.del_buf(handle), false)
+      eq(safe.set_cursor(handle, { 1, 0 }), false)
+    end
+    eq(safe.close_win(nil), false)
+    eq(safe.del_buf(nil), false)
+    eq(safe.tbl(nil), {})
+    eq(safe.str(nil, 'd'), 'd')
+    eq(safe.num('x', 3), 3)
+  end)
+
+  test('safe: set_lines splits embedded newlines and stringifies values', function()
+    local buf = vim.api.nvim_create_buf(false, true)
+    safe.set_bo(buf, 'modifiable', false)
+    eq(safe.set_lines(buf, 0, -1, { 'a\nb', 7 }), true)
+    eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { 'a', 'b', '7' })
+    eq(vim.bo[buf].modifiable, false)
+    eq(safe.set_lines(buf, 0, -1, nil), true)
+    safe.del_buf(buf)
+  end)
+
+  test('safe: feedkeys only ever feeds a translated string (prompt tab_complete regression)', function()
+    local old = vim.api.nvim_feedkeys
+    local fed = {}
+    vim.api.nvim_feedkeys = function(keys)
+      fed[#fed + 1] = keys
+    end
+    local ok_test, err = pcall(function()
+      eq(safe.feedkeys('<Tab>', 'n'), true)
+      eq(fed[1], '\t')
+      eq(safe.feedkeys(nil), false)
+      eq(#fed, 1)
+      local buf = vim.api.nvim_create_buf(false, true)
+      prompt.tab_complete(buf)
+      eq(type(fed[#fed]), 'string')
+      safe.del_buf(buf)
+    end)
+    vim.api.nvim_feedkeys = old
+    ok(ok_test, err)
+  end)
+
+  test('safe: load caches modules', function()
+    ok(safe.load('dashboard/util') == safe.load('dashboard/util'))
+    ok(safe.load('dashboard/util') == package.loaded['mh.dashboard/util'])
+  end)
+
+  local function account_items()
+    return {
+      { header = true, focusable = true, backend = 'claude', label = 'Claude' },
+      { id = 'opus', value = 'opus', label = 'opus', backend = 'claude' },
+      { header = true, focusable = true, backend = 'agy', label = 'AGY' },
+      { id = 'gem', value = 'gem', label = 'gem', backend = 'agy' },
+    }
+  end
+
+  local function account_groups()
+    return {
+      {
+        backend = 'claude',
+        selected_account = 'auto',
+        accounts = {
+          { name = 'a', priority = 1, enabled = true },
+          { name = 'off', priority = 2, enabled = false },
+          { name = 'b', priority = 3, enabled = true, exhausted = true, quota_hint = '5h 100%' },
+        },
+      },
+      { backend = 'agy', selected_account = 'auto', accounts = {} },
+    }
+  end
+
+  local function open_picker(extra)
+    return picker.open(vim.tbl_extend('force', {
+      title = 'model',
+      backend = 'claude',
+      items = account_items(),
+      groups = account_groups(),
+    }, extra or {}))
+  end
+
+  test('picker: headers are focusable and cycle auto -> a -> b -> auto, skipping disabled', function()
+    local p = open_picker()
+    eq(p.index, 2)
+    press('j')
+    eq(p.index, 3, 'j did not land on the next header')
+    press('k')
+    press('k')
+    eq(p.index, 1)
+    press('l')
+    eq(p.pending.claude, 'a')
+    press('l')
+    eq(p.pending.claude, 'b')
+    local text = buffer_text(p.list_buf)
+    ok(find(text, 'b*'), text)
+    ok(find(text, '⚠'), 'exhausted account is not marked: ' .. text)
+    press('l')
+    eq(p.pending.claude, nil)
+    press('h')
+    eq(p.pending.claude, 'b')
+    picker.cancel(p)
+    tick()
+  end)
+
+  test('picker: <CR> on a header emits the account, on a model the model plus pending account', function()
+    local metas = {}
+    local function on_select(_, _, _, meta)
+      metas[#metas + 1] = meta
+    end
+    local p = open_picker({ on_select = on_select })
+    press('k')
+    press('l')
+    press('<CR>')
+    eq(metas[1].kind, 'account')
+    eq(metas[1].backend, 'claude')
+    eq(metas[1].account, 'a')
+    tick()
+
+    p = open_picker({ on_select = on_select })
+    picker.set_account(p, 'claude', 'a')
+    press('<CR>')
+    eq(metas[2].kind, 'model')
+    eq(metas[2].model, 'opus')
+    eq(metas[2].account, 'a')
+    tick()
+  end)
+
+  test('picker: closing the window cancels exactly once', function()
+    local cancels = 0
+    local p = open_picker({
+      on_cancel = function()
+        cancels = cancels + 1
+      end,
+    })
+    vim.api.nvim_win_close(p.list_win, true)
+    tick()
+    picker.cancel(p)
+    eq(cancels, 1)
+    ok(p.closed)
+  end)
+
+  test('picker: nil and non-table input is tolerated; filtering keeps matching headers', function()
+    local model = safe.load('picker/model')
+    eq(model.normalize(nil), nil)
+    eq(model.normalize(1), nil)
+    eq(picker.filter(nil, ''), {})
+    eq(#picker.filter({ 1, 'x' }, ''), 1)
+    local out = picker.filter(account_items(), 'claude', model.index_groups(account_groups()))
+    eq(out[1].header, true)
+    eq(out[1].item.backend, 'claude')
+    local p = picker.open(nil)
+    ok(p)
+    picker.cancel(p)
+    tick()
+  end)
+
+  test('picker: r refreshes the quota badge', function()
+    local p = open_picker({
+      on_refresh_accounts = function(backend, cb)
+        eq(backend, 'claude')
+        cb({ accounts = { { name = 'a', enabled = true, quota_hint = '5h 7%' } }, auto_target = 'a' })
+      end,
+    })
+    press('k')
+    press('r')
+    ok(not find(buffer_text(p.list_buf), '5h 7%'), 'list header should not overflow with quota hint')
+    ok(find(buffer_text(p.preview_buf), '5h 7%'), buffer_text(p.preview_buf))
+    picker.cancel(p)
+    tick()
+  end)
+
+  local settings_model = safe.load('dashboard/settings_model')
+
+  local function mock_view(values, rev)
+    local function spec(key, section, kind, default, extra)
+      return vim.tbl_extend('force', {
+        key = key,
+        section = section,
+        label = 'L-' .. key,
+        help = 'H-' .. key,
+        kind = kind,
+        default = default,
+        applies = 'live',
+        read_only = false,
+      }, extra or {})
+    end
+    return {
+      rev = rev or 'r1',
+      values = vim.tbl_extend('force', {
+        show_thoughts = false,
+        account_strategy = 'failover',
+        compact_stale_ttl_secs = 3600,
+        locked = true,
+      }, values or {}),
+      schema = {
+        spec('show_thoughts', 'View', { kind = 'bool' }, false),
+        spec('account_strategy', 'Accounts', { kind = 'enum', options = { 'failover', 'round_robin' } }, 'failover'),
+        spec('compact_stale_ttl_secs', 'Context', { kind = 'int', min = 0, max = 86400, step = 300 }, 3600, {
+          applies = 'next_session',
+        }),
+        spec('locked', 'Context', { kind = 'bool' }, false, { read_only = true }),
+      },
+    }
+  end
+
+  test('settings_model: rows, enum cycling and int validation', function()
+    local rows = settings_model.build_rows(mock_view())
+    eq(rows[1], { type = 'section', title = 'View' })
+    eq(rows[2].key, 'show_thoughts')
+    eq(rows[2].value, false)
+    ok(settings_model.find(nil, 'skills_repo'), 'fallback schema is missing')
+    ok(not settings_model.is_loaded(nil))
+    local enum = settings_model.find(mock_view(), 'account_strategy').field
+    eq(settings_model.cycle_enum(enum, 'failover', 1), 'round_robin')
+    eq(settings_model.cycle_enum(enum, 'failover', -1), 'round_robin')
+    eq(settings_model.cycle_enum(enum, 'unknown', 1), 'failover')
+    local int = settings_model.find(mock_view(), 'compact_stale_ttl_secs').field
+    eq({ settings_model.validate_int(int, ' 600 ') }, { true, 600 })
+    for _, bad in ipairs({ 'x', '', '1.5', '-300', '601', '86700' }) do
+      eq(settings_model.validate_int(int, bad), false, 'accepted ' .. bad)
+    end
+  end)
+
+  -- Opens the Settings tab against a mock bridge; `respond` answers updates.
+  local function with_settings(body)
+    local mh = _G.mini_harness
+    if mh.dashboard.is_open() then
+      mh.dashboard.close()
+    end
+    local env = { view = mock_view(), updates = {}, gets = 0, notices = {} }
+    local old_request, old_notify, old_input = mh.rpc.request, vim.notify, vim.ui.input
+    mh.rpc.request = function(method, params, cb)
+      if method == 'settings/get' then
+        env.gets = env.gets + 1
+        cb(nil, env.view)
+      elseif method == 'settings/update' then
+        env.updates[#env.updates + 1] = params
+        if env.respond then
+          env.respond(params, cb)
+        end
+      end
+    end
+    vim.notify = function(msg)
+      env.notices[#env.notices + 1] = tostring(msg)
+    end
+    local ok_test, err = pcall(function()
+      mh.open_dashboard(7)
+      env.buf = vim.api.nvim_get_current_buf()
+      env.go = function(key)
+        for row, items in pairs(require('volt.state')[env.buf].clickables) do
+          for _, item in ipairs(items) do
+            if type(item.actions) == 'table' and item.actions.setting_key == key then
+              vim.api.nvim_win_set_cursor(0, { row, item.col_start })
+              return
+            end
+          end
+        end
+        error('no settings row for ' .. key)
+      end
+      body(env)
+    end)
+    if mh.dashboard.is_open() then
+      mh.dashboard.close()
+    end
+    mh.rpc.request, vim.notify, vim.ui.input = old_request, old_notify, old_input
+    ok(ok_test, err)
+  end
+
+  test('settings tab: renders the schema and edits bool, enum and int fields', function()
+    with_settings(function(env)
+      local text = screen_text(env.buf)
+      ok(find(text, 'L-show_thoughts'), text)
+      ok(find(text, '⟳'), 'next_session marker is missing')
+
+      env.respond = function(params, cb)
+        env.view = mock_view({ [params.key] = params.value }, params.rev .. 'x')
+        cb(nil, env.view)
+      end
+      env.go('show_thoughts')
+      press('<CR>')
+      eq(env.updates[1], { key = 'show_thoughts', value = true, rev = 'r1' })
+      env.go('account_strategy')
+      press('l')
+      eq(env.updates[2], { key = 'account_strategy', value = 'round_robin', rev = 'r1x' })
+
+      vim.ui.input = function(_, on_confirm)
+        on_confirm('600')
+      end
+      env.go('compact_stale_ttl_secs')
+      press('i')
+      eq(env.updates[3].value, 600)
+      vim.ui.input = function(_, on_confirm)
+        on_confirm('601')
+      end
+      env.go('compact_stale_ttl_secs')
+      press('<CR>')
+      eq(#env.updates, 3, 'out-of-range int must not send an RPC')
+
+      env.go('show_thoughts')
+      press('?')
+      ok(find(screen_text(env.buf), 'H-show_thoughts'), 'help is not shown')
+    end)
+  end)
+
+  test('settings tab: pending marker, error rollback, stale reload and read_only', function()
+    with_settings(function(env)
+      local answer
+      env.respond = function(_, cb)
+        answer = cb
+      end
+      env.go('show_thoughts')
+      press('<CR>')
+      ok(find(screen_text(env.buf), '…'), 'in-flight marker is missing')
+      answer({ code = -1, message = 'boom' })
+      ok(find(screen_text(env.buf), '☐ off'), 'value was not rolled back')
+      ok(find(table.concat(env.notices, '\n'), 'boom'), 'error was not reported')
+      eq(env.gets, 1)
+
+      env.go('show_thoughts')
+      press('<CR>')
+      answer({ code = -2, message = 'stale: settings.json changed on disk' })
+      eq(env.gets, 2, 'stale did not reload')
+
+      local sent = #env.updates
+      env.go('locked')
+      press('<CR>')
+      press('r')
+      eq(#env.updates, sent, 'read_only field was written')
+
+      env.go('account_strategy')
+      press('r')
+      eq(env.updates[#env.updates].value, 'failover')
+      press('R')
+      eq(env.gets, 3)
+    end)
+  end)
+
+  test('dashboard: menu items open their targets and - returns to the menu', function()
+    local mh = _G.mini_harness
+    local dashboard = mh.dashboard
+    if dashboard.is_open() then
+      dashboard.close()
+    end
+    local menu = safe.load('dashboard/menu')
+    local old_request, old_submit = mh.rpc.request, mh.rpc.repl_submit
+    local methods, submitted = {}, {}
+    mh.rpc.request = function(method)
+      methods[#methods + 1] = method
+    end
+    mh.rpc.repl_submit = function(_, text)
+      submitted[#submitted + 1] = text
+    end
+
+    local ok_test, err = pcall(function()
+      local expected = { overview = 8, fleet = 2, main = 3, projects = 4, accounts = 5, security = 6, settings = 7 }
+      mh.open_dashboard()
+      eq(dashboard.active_tab(), 1)
+      for _, item in ipairs(menu.ITEMS) do
+        if item.action.tab then
+          press(item.key)
+          eq(dashboard.active_tab(), expected[item.action.tab], 'menu key ' .. item.key)
+          press('-')
+          eq(dashboard.active_tab(), 1, '- did not return from ' .. item.label)
+        end
+      end
+      eq(dashboard.switch_tab('overview'), 8)
+      eq(dashboard.switch_tab('menu'), 1)
+
+      press('M')
+      ok(not dashboard.is_open())
+      eq(submitted, { '/model' })
+      tick()
+
+      mh.open_dashboard()
+      press('h')
+      ok(vim.tbl_contains(methods, 'sessions/list'), 'h did not request sessions')
+      tick()
+
+      mh.open_dashboard()
+      press('c')
+      tick()
+      ok(mh.palette.is_open(), 'c did not open the palette')
+      eq(vim.bo.filetype, 'mh_palette', 'closing the dashboard stole the palette focus')
+      mh.palette.close()
+    end)
+
+    if dashboard.is_open() then
+      dashboard.close()
+    end
+    mh.rpc.request, mh.rpc.repl_submit = old_request, old_submit
+    pcall(vim.cmd, 'stopinsert')
+    ok(ok_test, err)
+  end)
+
+  test('dashboard: renders when volt.events is unavailable', function()
+    local old_loaded, old_preload = package.loaded['volt.events'], package.preload['volt.events']
+    package.loaded['volt.events'] = nil
+    package.preload['volt.events'] = function()
+      error('volt.events is absent')
+    end
+    local ok_test, err = pcall(function()
+      local fresh = dofile(root .. '/volt_dashboard.lua')
+      ok(fresh.open({}), 'dashboard did not open')
+      ok(#screen_text(vim.api.nvim_get_current_buf()) > 0)
+      press('q')
+      ok(not fresh.is_open(), 'q did not close the dashboard')
+      tick()
+    end)
+    package.loaded['volt.events'], package.preload['volt.events'] = old_loaded, old_preload
+    ok(ok_test, err)
+  end)
+end
+
+-- Markdown file:// links, readonly tabpage viewer & confirmation-gated edit --
+do
+  local safe = package.loaded['mh.safe']
+  local file_link = safe.load('file_link')
+  local uv = vim.uv or vim.loop
+
+  test('file_link: parses single, range, bare, %20, multi-link lines, cursor lookup, and renders chat extmarks', function()
+    local mh, tab, cwin = layout()
+    local cbuf = mh.chat.get(tab)
+    mh.chat.clear(tab)
+    vim.api.nvim_set_current_win(cwin)
+
+    local line = 'See [roles.rs](file:///tmp/my%20dir/roles.rs#L16-L49), '
+      .. '[init.lua](file:///tmp/init.lua#L16), '
+      .. '[bare.txt](file:///tmp/bare.txt) and '
+      .. '[web](https://example.com/ignored).'
+    local links = file_link.parse_line(line)
+    eq(#links, 3)
+
+    eq(links[1].label, 'roles.rs')
+    eq(links[1].path, '/tmp/my dir/roles.rs')
+    eq(links[1].line, 16)
+    eq(links[1].end_line, 49)
+
+    eq(links[2].label, 'init.lua')
+    eq(links[2].path, '/tmp/init.lua')
+    eq(links[2].line, 16)
+    eq(links[2].end_line, nil)
+
+    eq(links[3].label, 'bare.txt')
+    eq(links[3].path, '/tmp/bare.txt')
+    eq(links[3].line, nil)
+    eq(links[3].end_line, nil)
+
+    -- Hit testing by 0-based byte column (exact boundaries).
+    eq(file_link.link_at(line, links[1].col_start - 1), nil)
+    eq(file_link.link_at(line, links[1].col_start).label, 'roles.rs')
+    eq(file_link.link_at(line, links[1].col_end - 1).label, 'roles.rs')
+    eq(file_link.link_at(line, links[1].col_end), nil)
+    eq(file_link.link_at(line, links[2].col_start + 2).label, 'init.lua')
+    eq(file_link.link_at(line, links[3].col_rbracket).label, 'bare.txt')
+
+    -- Adjacent links and unclosed `[` earlier on line.
+    local tricky = 'arr[i and [a](file:///tmp/a.lua#L1)[b](file:///tmp/b.lua#L2)'
+    local tlinks = file_link.parse_line(tricky)
+    eq(#tlinks, 2)
+    eq(tlinks[1].label, 'a')
+    eq(tlinks[2].label, 'b')
+    eq(file_link.link_at(tricky, tlinks[1].col_end).label, 'b')
+
+    -- Chat rendering: extmarks conceal URI, highlight label, add inline line suffix,
+    -- preserve underlying buffer text, and skip fenced code blocks.
+    mh.chat.begin_block('fl_render', { kind = 'assistant' }, tab)
+    mh.chat.append('fl_render', line .. '\n```markdown\n[code.lua](file:///tmp/code.lua#L1)\n```', tab)
+    mh.chat.finish('fl_render', tab)
+
+    local buf_lines = vim.api.nvim_buf_get_lines(cbuf, 0, -1, false)
+    eq(buf_lines[1], line, 'underlying chat text must remain parseable')
+
+    local ns = file_link.namespace()
+    local marks = vim.api.nvim_buf_get_extmarks(cbuf, ns, 0, -1, { details = true })
+    local hl_count, conceal_count, suffixes = 0, 0, {}
+    for _, m in ipairs(marks) do
+      eq(m[2], 0, 'fenced code block link should not receive conceal/link extmarks')
+      local d = m[4]
+      if d.hl_group == 'MhFileLink' then
+        hl_count = hl_count + 1
+      end
+      if d.conceal == '' then
+        conceal_count = conceal_count + 1
+      end
+      if d.virt_text and d.virt_text[1] then
+        suffixes[#suffixes + 1] = d.virt_text[1][1]
+      end
+    end
+    eq(hl_count, 3)
+    eq(conceal_count, 3)
+    eq(suffixes, { ':L16-L49', ':L16' })
+
+    -- Cursor-under-link helper in chat window.
+    vim.api.nvim_win_set_cursor(cwin, { 1, links[2].col_start + 1 })
+    local under = file_link.link_at_cursor(cbuf, cwin)
+    ok(under ~= nil)
+    eq(under.label, 'init.lua')
+    eq(under.line, 16)
+
+    mh.chat.clear(tab)
+  end)
+
+  test('file_link: security denylist blocks accounts, credential paths, and symlinks to denied targets', function()
+    local tmp = vim.fn.tempname()
+    vim.fn.mkdir(tmp, 'p')
+    local old_xdg = vim.env.XDG_DATA_HOME
+    local old_state = vim.env.MINI_HARNESS_STATE_DIR
+    local old_notify = vim.notify
+    local notices = {}
+    vim.notify = function(msg, level)
+      notices[#notices + 1] = { msg = tostring(msg), level = level }
+    end
+
+    local ok_test, err = pcall(function()
+      local custom_xdg = tmp .. '/xdg_data'
+      local custom_state = tmp .. '/mh_state'
+      local custom_accounts = tmp .. '/custom_accounts/mini_harness/accounts'
+      vim.fn.mkdir(custom_xdg .. '/mini_harness/accounts', 'p')
+      vim.fn.mkdir(custom_state .. '/accounts', 'p')
+      vim.fn.mkdir(custom_accounts, 'p')
+      vim.fn.mkdir(tmp .. '/.ssh', 'p')
+
+      vim.env.XDG_DATA_HOME = custom_xdg
+      vim.env.MINI_HARNESS_STATE_DIR = custom_state
+
+      local real_cred = tmp .. '/.credentials.json'
+      local real_tok = tmp .. '/admin.token'
+      local real_ssh = tmp .. '/.ssh/id_test'
+      local real_acct = custom_accounts .. '/alice.json'
+      vim.fn.writefile({ '{"secret":"x"}' }, real_cred)
+      vim.fn.writefile({ 'mht_secret' }, real_tok)
+      vim.fn.writefile({ 'PRIVATE KEY' }, real_ssh)
+      vim.fn.writefile({ '{"oauth":"x"}' }, real_acct)
+
+      -- Symlink pointing to denied targets (and symlinked parent dir).
+      local sym_cred = tmp .. '/harmless.txt'
+      local sym_acct = tmp .. '/profile.json'
+      local sym_ssh_dir = tmp .. '/ssh_alias'
+      assert(uv.fs_symlink(real_cred, sym_cred))
+      assert(uv.fs_symlink(real_acct, sym_acct))
+      assert(uv.fs_symlink(tmp .. '/.ssh', sym_ssh_dir))
+
+      local denied_paths = {
+        (vim.env.HOME or '/home/user') .. '/.local/share/mini_harness/accounts/bob.json',
+        custom_xdg .. '/mini_harness/accounts/x.json',
+        custom_state .. '/accounts/y.json',
+        real_acct,
+        '/home/efe/.ssh/id_ed25519',
+        '/home/efe/.gnupg/secring.gpg',
+        '/home/efe/.aws/credentials',
+        real_cred,
+        real_tok,
+        tmp .. '/ctl.token',
+        tmp .. '/serve.toml',
+        tmp .. '/secrets.json',
+        tmp .. '/.env',
+        tmp .. '/safe/../../' .. vim.fs.basename(tmp) .. '/.ssh/id_test',
+        sym_cred,
+        sym_acct,
+        sym_ssh_dir .. '/id_test',
+      }
+
+      local tabs_before = #vim.api.nvim_list_tabpages()
+      for _, p in ipairs(denied_paths) do
+        local denied = file_link.is_denied(p)
+        ok(denied, 'expected denylist match for ' .. p)
+        eq(file_link.open_uri('file://' .. p), false, 'open_uri must refuse ' .. p)
+      end
+      eq(#vim.api.nvim_list_tabpages(), tabs_before, 'denied paths must never open a tabpage')
+      ok(#notices >= #denied_paths)
+
+      -- Benign file + benign symlink must not be denied.
+      local benign = tmp .. '/benign.lua'
+      local benign_link = tmp .. '/benign_link.lua'
+      vim.fn.writefile({ 'return 1' }, benign)
+      assert(uv.fs_symlink(benign, benign_link))
+      eq(file_link.is_denied(benign), false)
+      eq(file_link.is_denied(benign_link), false)
+    end)
+
+    vim.env.XDG_DATA_HOME = old_xdg
+    vim.env.MINI_HARNESS_STATE_DIR = old_state
+    vim.notify = old_notify
+    vim.fn.delete(tmp, 'rf')
+    ok(ok_test, err)
+  end)
+
+  test('chat: <CR>, gf, and mouse open file:// links in readonly tabpage with temporary highlight; non-links fall back', function()
+    local mh, tab, cwin = layout()
+    local cbuf = mh.chat.get(tab)
+    mh.chat.clear(tab)
+    vim.api.nvim_set_current_win(cwin)
+
+    local ws = vim.fn.tempname()
+    vim.fn.mkdir(ws, 'p')
+    local target = ws .. '/sample.lua'
+    local lines = {}
+    for i = 1, 25 do
+      lines[i] = ('local line_%02d = %d'):format(i, i)
+    end
+    vim.fn.writefile(lines, target)
+
+    local old_ws = mh.chat.state(tab).workspace_root
+    mh.chat.setup({ workspace_root = ws })
+    file_link.setup({ workspace_root = ws, highlight_ms = 2500 })
+
+    local ok_test, err = pcall(function()
+      mh.chat.begin_block('fl_open', { kind = 'assistant' }, tab)
+      local body = table.concat({
+        'Range: [sample.lua](file://' .. target .. '#L12-L16)',
+        'Single: [sample.lua](file://' .. target .. '#L7)',
+        '<details>',
+        '<summary>FoldMe</summary>',
+        'hidden text',
+        '</details>',
+      }, '\n')
+      mh.chat.append('fl_open', body, tab)
+      mh.chat.finish('fl_open', tab)
+
+      -- 1. <CR> on range link opens new tabpage readonly, jumps to L12, highlights L12..L16.
+      local tabs_before = #vim.api.nvim_list_tabpages()
+      local link1 = file_link.parse_line(vim.api.nvim_buf_get_lines(cbuf, 0, 1, false)[1])[1]
+      vim.api.nvim_win_set_cursor(cwin, { 1, link1.col_start + 2 })
+      press('<CR>')
+
+      eq(#vim.api.nvim_list_tabpages(), tabs_before + 1)
+      local ro_buf = vim.api.nvim_get_current_buf()
+      local ro_win = vim.api.nvim_get_current_win()
+      eq(vim.bo[ro_buf].readonly, true)
+      eq(vim.bo[ro_buf].modifiable, false)
+      eq(vim.b[ro_buf].mh_file_link_readonly, true)
+      eq(vim.api.nvim_win_get_cursor(ro_win)[1], 12)
+      ok(find(_G.MhTabline(), 'RO'), 'tabline should show RO marker: ' .. _G.MhTabline())
+      ok(find(_G.MhWinbar(), '[RO]'), 'winbar should show [RO]: ' .. _G.MhWinbar())
+
+      local tns = file_link.target_namespace()
+      local hl_marks = vim.api.nvim_buf_get_extmarks(ro_buf, tns, 0, -1, { details = true })
+      eq(#hl_marks, 5)
+      eq(hl_marks[1][2], 11)
+      eq(hl_marks[5][2], 15)
+      eq(hl_marks[1][4].line_hl_group, 'MhFileLinkTarget')
+
+      -- CursorMoved clears highlight immediately.
+      vim.api.nvim_win_set_cursor(ro_win, { 18, 0 })
+      vim.api.nvim_exec_autocmds('CursorMoved', { buffer = ro_buf })
+      eq(#vim.api.nvim_buf_get_extmarks(ro_buf, tns, 0, -1, {}), 0, 'CursorMoved did not clear range highlight')
+
+      -- q closes readonly tab and restores chat tab & window.
+      press('q')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+      eq(vim.api.nvim_get_current_tabpage(), tab)
+      eq(vim.api.nvim_get_current_win(), cwin)
+
+      -- 2. gf on single-line link #L7 + timer auto-clear.
+      file_link.setup({ highlight_ms = 40 })
+      local link2 = file_link.parse_line(vim.api.nvim_buf_get_lines(cbuf, 1, 2, false)[1])[1]
+      vim.api.nvim_win_set_cursor(cwin, { 2, link2.col_start + 1 })
+      press('gf')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before + 1)
+      local ro_buf2 = vim.api.nvim_get_current_buf()
+      eq(vim.api.nvim_win_get_cursor(0)[1], 7)
+      eq(vim.bo[ro_buf2].modifiable, false)
+      eq(vim.bo[ro_buf2].readonly, true)
+      local hl_single = vim.api.nvim_buf_get_extmarks(ro_buf2, tns, 0, -1, {})
+      eq(#hl_single, 1)
+      eq(hl_single[1][2], 6)
+      local cleared = vim.wait(250, function()
+        return #vim.api.nvim_buf_get_extmarks(ro_buf2, tns, 0, -1, {}) == 0
+      end, 15)
+      ok(cleared, 'highlight timer did not clear target extmark')
+      press('q')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+
+      -- 3. <LeftMouse> and <2-LeftMouse> open link (headless cursor fallback).
+      vim.api.nvim_set_current_win(cwin)
+      vim.api.nvim_win_set_cursor(cwin, { 2, link2.col_start + 3 })
+      press('<LeftMouse>')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before + 1)
+      eq(vim.api.nvim_win_get_cursor(0)[1], 7)
+      press('q')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+
+      vim.api.nvim_set_current_win(cwin)
+      vim.api.nvim_win_set_cursor(cwin, { 1, link1.col_start + 3 })
+      press('<2-LeftMouse>')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before + 1)
+      eq(vim.api.nvim_win_get_cursor(0)[1], 12)
+      press('q')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+
+      -- 4. Non-link <CR> on <details> still toggles fold cleanly.
+      vim.api.nvim_set_current_win(cwin)
+      vim.api.nvim_win_set_cursor(cwin, { 3, 0 })
+      eq(vim.fn.foldclosed(3), 3)
+      press('<CR>')
+      eq(vim.fn.foldclosed(3), -1, 'non-link <CR> must still toggle folds')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+    end)
+
+    while #vim.api.nvim_list_tabpages() > 1 and vim.api.nvim_get_current_tabpage() ~= tab do
+      pcall(vim.cmd, 'tabclose!')
+    end
+    mh.chat.setup({ workspace_root = old_ws or '' })
+    file_link.setup({ workspace_root = old_ws or '', highlight_ms = 2500 })
+    mh.chat.clear(tab)
+    vim.fn.delete(ws, 'rf')
+    ok(ok_test, err)
+  end)
+
+  test('file_link: e and :MhEditFile require confirmation and warn when outside workspace', function()
+    local mh, tab = layout()
+    local ws = vim.fn.tempname()
+    local outside_dir = vim.fn.tempname()
+    vim.fn.mkdir(ws, 'p')
+    vim.fn.mkdir(outside_dir, 'p')
+
+    local inside_file = ws .. '/inside.lua'
+    local outside_file = outside_dir .. '/outside.lua'
+    local symlink_out = ws .. '/link_out.lua'
+    vim.fn.writefile({ 'local a = 1', 'local b = 2' }, inside_file)
+    vim.fn.writefile({ 'local out = true' }, outside_file)
+    assert(uv.fs_symlink(outside_file, symlink_out))
+
+    local old_confirm = mh.confirm
+    local old_ws = mh.chat.state(tab).workspace_root
+    local old_notify = vim.notify
+    vim.notify = function() end
+    mh.chat.setup({ workspace_root = ws })
+    file_link.setup({ workspace_root = ws })
+
+    local ok_test, err = pcall(function()
+      -- Inside workspace: cancel then accept via :MhEditFile.
+      local prompts = {}
+      mh.confirm = function(msg)
+        prompts[#prompts + 1] = msg
+        return false
+      end
+      ok(file_link.open_uri('file://' .. inside_file .. '#L2'))
+      local in_buf = vim.api.nvim_get_current_buf()
+      press('e')
+      eq(#prompts, 1)
+      ok(not find(prompts[1], 'OUTSIDE'), 'inside-workspace file must not trigger outside warning')
+      eq(vim.bo[in_buf].modifiable, false)
+      eq(vim.bo[in_buf].readonly, true)
+      eq(vim.b[in_buf].mh_file_link_readonly, true)
+
+      mh.confirm = function(msg)
+        prompts[#prompts + 1] = msg
+        return true
+      end
+      vim.cmd('MhEditFile')
+      eq(vim.bo[in_buf].modifiable, true)
+      eq(vim.bo[in_buf].readonly, false)
+      eq(vim.b[in_buf].mh_file_link_readonly, false)
+      ok(find(_G.MhTabline(), 'EDIT'), 'tabline should update to EDIT: ' .. _G.MhTabline())
+      pcall(vim.cmd, 'tabclose!')
+
+      -- Outside workspace (via symlink inside ws pointing outside): must include outside warning.
+      prompts = {}
+      mh.confirm = function(msg)
+        prompts[#prompts + 1] = msg
+        return false
+      end
+      ok(file_link.open_uri('file://' .. symlink_out .. '#L1'))
+      local out_buf = vim.api.nvim_get_current_buf()
+      vim.cmd('MhEditFile')
+      eq(#prompts, 1)
+      ok(find(prompts[1], 'OUTSIDE'), 'outside-workspace confirm missing OUTSIDE warning: ' .. prompts[1])
+      ok(find(prompts[1], 'workspace'), 'outside-workspace confirm missing workspace context: ' .. prompts[1])
+      eq(vim.bo[out_buf].modifiable, false)
+      eq(vim.bo[out_buf].readonly, true)
+
+      mh.confirm = function(msg)
+        prompts[#prompts + 1] = msg
+        return true
+      end
+      press('e')
+      eq(vim.bo[out_buf].modifiable, true)
+      eq(vim.bo[out_buf].readonly, false)
+      eq(vim.b[out_buf].mh_file_link_readonly, false)
+      pcall(vim.cmd, 'tabclose!')
+    end)
+
+    while #vim.api.nvim_list_tabpages() > 1 and vim.api.nvim_get_current_tabpage() ~= tab do
+      pcall(vim.cmd, 'tabclose!')
+    end
+    mh.confirm = old_confirm
+    vim.notify = old_notify
+    mh.chat.setup({ workspace_root = old_ws or '' })
+    file_link.setup({ workspace_root = old_ws or '' })
+    vim.fn.delete(ws, 'rf')
+    vim.fn.delete(outside_dir, 'rf')
+    ok(ok_test, err)
+  end)
+
+  test('file_link: handles missing files, directories, unreadable files, non-file URIs, and invalid lines via safe.*', function()
+    local mh, tab, cwin = layout()
+    local tmp = vim.fn.tempname()
+    vim.fn.mkdir(tmp, 'p')
+    local short_file = tmp .. '/short.lua'
+    vim.fn.writefile({ 'line 1', 'line 2', 'line 3' }, short_file)
+    local locked_file = tmp .. '/locked.lua'
+    vim.fn.writefile({ 'secret' }, locked_file)
+
+    local old_notify = vim.notify
+    local notices = {}
+    vim.notify = function(msg, level)
+      notices[#notices + 1] = { msg = tostring(msg), level = level }
+    end
+
+    local ok_test, err = pcall(function()
+      local tabs_before = #vim.api.nvim_list_tabpages()
+
+      -- Missing file
+      eq(file_link.open_uri('file://' .. tmp .. '/missing_999.lua'), false)
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+      ok(find(notices[#notices].msg, 'does not exist'), notices[#notices].msg)
+
+      -- Directory
+      eq(file_link.open_uri('file://' .. tmp), false)
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+      ok(find(notices[#notices].msg, 'directory'), notices[#notices].msg)
+
+      -- Non-file URI
+      eq(file_link.open_uri('https://example.com/test.lua'), false)
+      eq(file_link.open_uri('file://remotehost/etc/passwd'), false)
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+
+      -- Invalid line specifiers
+      eq(file_link.open_uri('file://' .. short_file .. '#L0'), false)
+      eq(file_link.open_uri('file://' .. short_file .. '#Labc'), false)
+      eq(file_link.open_uri('file://' .. short_file .. '#L10-L5'), false)
+      eq(file_link.open({ path = short_file, line = -2 }), false)
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+
+      -- Unreadable file (skip permission failure assertion when running as root UID 0)
+      if uv.getuid() ~= 0 then
+        uv.fs_chmod(locked_file, 0)
+        eq(file_link.open_uri('file://' .. locked_file), false)
+        eq(#vim.api.nvim_list_tabpages(), tabs_before)
+        ok(find(notices[#notices].msg, 'cannot read'), notices[#notices].msg)
+      end
+
+      -- Out-of-bounds line clamps safely with a warning notice
+      local count_before = #notices
+      ok(file_link.open_uri('file://' .. short_file .. '#L9999'))
+      eq(#vim.api.nvim_list_tabpages(), tabs_before + 1)
+      eq(vim.api.nvim_win_get_cursor(0)[1], 3)
+      ok(#notices > count_before and find(notices[#notices].msg, 'clamped'), 'expected clamp warning')
+      pcall(vim.cmd, 'tabclose!')
+      eq(#vim.api.nvim_list_tabpages(), tabs_before)
+
+      -- :MhEditFile on chat buffer refuses safely and keeps chat read-only
+      vim.api.nvim_set_current_tabpage(tab)
+      vim.api.nvim_set_current_win(cwin)
+      local cbuf = mh.chat.get(tab)
+      vim.cmd('MhEditFile')
+      eq(vim.bo[cbuf].modifiable, false)
+      ok(find(notices[#notices].msg, 'not a file-link buffer'), notices[#notices].msg)
+    end)
+
+    pcall(uv.fs_chmod, locked_file, tonumber('644', 8))
+    vim.notify = old_notify
+    vim.fn.delete(tmp, 'rf')
+    ok(ok_test, err)
+  end)
+end
+
+test('chat: MCP tool title normalization, set_title, prefenced no double-wrap, and 1-line tool fold', function()
+  local mh, tab, cwin = layout()
+  mh.chat.clear(tab)
+  vim.api.nvim_set_current_win(cwin)
+
+  local samples = {
+    { id = 'm1', title = 'MCP Tool ls', body = 'MCP Tool ls\n```\nCargo.toml\n```\n' },
+    { id = 'm2', title = 'Run mcp_mini-harness_read', body = 'MCP Tool read\n```\nline1\n```\n' },
+    { id = 'm3', title = 'mcp__mini-harness__edit', body = 'ok' },
+  }
+  for _, s in ipairs(samples) do
+    mh.chat.begin_block(s.id, { kind = 'tool', title = s.title, prefenced = true }, tab)
+    mh.chat.append(s.id, s.body, tab)
+    mh.chat.finish(s.id, tab)
+  end
+
+  -- Prefenced tool block must NOT be double-wrapped in ````.
+  local b1_text = mh.chat.block_text('m1', tab)
+  eq(b1_text:find('````', 1, true), nil, 'prefenced tool must not get double backtick fence')
+  ok(b1_text:find('```', 1, true) ~= nil, 'single fence preserved')
+
+  -- Normalized tool group summary shows canonical tool names (not MCP/Run).
+  local ranges = mh.chat.fold_ranges(tab)
+  eq(#ranges, 1)
+  eq(ranges[1].kind, 'tool_group')
+  local gstart = ranges[1].start + 1
+  eq(mh.chat.foldtext(gstart, 1), '▸ 3 tool calls (ls, read, edit)')
+  -- Level-2 child foldtext shows normalized tool name and 1-line tool folds cleanly.
+  eq(mh.chat.foldtext(ranges[1].children[1].start + 1, 2), '▸ tool · ls (5 lines)')
+  eq(mh.chat.foldtext(ranges[1].children[3].start + 1, 2), '▸ tool · edit (1 line)')
+  eq(vim.wo[cwin][0].foldminlines, 0)
+
+  -- Dynamic set_title updates both child label and group summary.
+  ok(mh.chat.set_title('m3', 'MCP Tool shell', tab))
+  eq(mh.chat.foldtext(gstart, 1), '▸ 3 tool calls (ls, read, shell)')
+  eq(mh.chat.foldtext(ranges[1].children[3].start + 1, 2), '▸ tool · shell (1 line)')
+  mh.chat.clear(tab)
+end)
+
+test('chat: markdown extmark conceal hides **, *, `, ###, --- and fences while preserving code & links', function()
+  local mh, tab, cwin = layout()
+  local cbuf = mh.chat.get(tab)
+  mh.chat.clear(tab)
+  vim.api.nvim_set_current_win(cwin)
+
+  local md_ns = vim.api.nvim_get_namespaces().mh_chat_md
+  ok(md_ns ~= nil, 'mh_chat_md namespace must exist')
+
+  mh.chat.begin_block('md1', { kind = 'assistant' }, tab)
+  mh.chat.append('md1', table.concat({
+    '### Başlık',
+    'Bu **kalın**, *italik* ve `kod` metni.',
+    '---',
+    '**[chat.lua](file:///tmp/chat.lua#L10)**',
+    '```lua',
+    'local x = "**not_bold**"',
+    '```',
+  }, '\n'), tab)
+  mh.chat.finish('md1', tab)
+
+  local marks = vim.api.nvim_buf_get_extmarks(cbuf, md_ns, 0, -1, { details = true })
+  local has_heading, has_bold, has_italic, has_code, has_hr, has_fence_close, code_line_marked =
+    false, false, false, false, false, false, false
+  for _, m in ipairs(marks) do
+    local row, d = m[2], m[4]
+    if row == 5 then
+      code_line_marked = true
+    end
+    if d.hl_group == 'MhMdHeading' then has_heading = true end
+    if d.hl_group == 'MhMdBold' then has_bold = true end
+    if d.hl_group == 'MhMdItalic' then has_italic = true end
+    if d.hl_group == 'MhMdInlineCode' then has_code = true end
+    if row == 2 and d.conceal == '' and d.virt_text then has_hr = true end
+    if row == 6 and d.conceal == '' and d.virt_text then has_fence_close = true end
+  end
+  ok(has_heading, 'expected MhMdHeading')
+  ok(has_bold, 'expected MhMdBold')
+  ok(has_italic, 'expected MhMdItalic')
+  ok(has_code, 'expected MhMdInlineCode')
+  ok(has_hr, 'expected concealed HR rule')
+  ok(has_fence_close, 'expected concealed closing fence')
+  eq(code_line_marked, false, 'markdown marks must not touch lines inside code fence')
+
+  -- file_link extmarks still present on line 3 (**[chat.lua](file:///tmp/chat.lua#L10)**).
+  local link_marks = vim.api.nvim_buf_get_extmarks(cbuf, mh.file_link.namespace(), { 3, 0 }, { 3, -1 }, { details = true })
+  ok(#link_marks > 0, 'file_link extmarks must coexist with bold conceal')
+  mh.chat.clear(tab)
+end)
+
+test('store & init: activity/update shows active tool and plan summary without noisy redraws', function()
+  local mh, tab = layout()
+  local tid = mh.tab_id(tab)
+  mh.handlers['status/update']({ tab = tid, status = { busy = true } })
+  mh.store.flush_now()
+  mh.handlers['activity/update']({ tab = tid, tool = 'edit · chat.lua', plan = '1/3 Fix folding' })
+  local txt = mh.store.activity_text(tab)
+  ok(find(txt, 'edit · chat.lua'), txt)
+  ok(find(txt, 'plan: 1/3 Fix folding'), txt)
+
+  -- Identical update is a no-op (no dirty flag).
+  mh.store.flush_now()
+  mh.handlers['activity/update']({ tab = tid, tool = 'edit · chat.lua', plan = '1/3 Fix folding' })
+  eq(mh.store.flush_now(), false, 'identical activity update must not trigger redraw')
+
+  -- Turning idle clears active tool and plan.
+  mh.handlers['status/update']({ tab = tid, status = { busy = false } })
+  mh.store.flush_now()
+  eq(mh.store.activity_text(tab), nil)
+end)
+
+test('init & prompt: queue popup (<Space>q) sends now or drops item, and prompt winbar reflects queue count', function()
+  local mh, tab, _, pwin = layout()
+  local tid = mh.tab_id(tab)
+  local sent_now, dropped, submitted_now = {}, {}, {}
+  local old_send = mh.rpc.repl_queue_send_now
+  local old_drop = mh.rpc.repl_queue_drop
+  local old_submit_now = mh.rpc.repl_submit_now
+  mh.rpc.repl_queue_send_now = function(t, id) sent_now[#sent_now + 1] = { tab = t, id = id } end
+  mh.rpc.repl_queue_drop = function(t, id) dropped[#dropped + 1] = { tab = t, id = id } end
+  mh.rpc.repl_submit_now = function(t, text) submitted_now[#submitted_now + 1] = { tab = t, text = text } end
+
+  local ok_run, err = pcall(function()
+    mh.handlers['status/update']({
+      tab = tid,
+      status = {
+        busy = true,
+        queued = 2,
+        queued_items = {
+          { id = 11, text = 'first queued prompt' },
+          { id = 12, text = 'second queued prompt' },
+        },
+      },
+    })
+    mh.store.flush_now()
+    ok(find(vim.wo[pwin][0].winbar, 'Queue: 2'), vim.wo[pwin][0].winbar)
+
+    -- Open queue popup, move to 2nd item, press <CR> to send now.
+    ok(mh.open_queue(tab), 'open_queue should open popup')
+    press('j')
+    press('<CR>')
+    eq(#sent_now, 1)
+    eq(sent_now[1].id, 12)
+
+    -- Re-open queue popup, press d to drop 1st item.
+    ok(mh.open_queue(tab), 'open_queue should re-open')
+    press('d')
+    eq(#dropped, 1)
+    eq(dropped[1].id, 11)
+    press('q')
+
+    -- Direct prompt submit_now calls repl_submit_now.
+    local pbuf = mh.prompt.get(tab)
+    mh.prompt.set_text(pbuf, 'urgent fix')
+    ok(mh.prompt.submit_now(pbuf))
+    eq(#submitted_now, 1)
+    eq(submitted_now[1].text, 'urgent fix')
+
+    -- Clearing queue restores default prompt winbar.
+    mh.handlers['status/update']({ tab = tid, status = { busy = false, queued = 0, queued_items = {} } })
+    mh.store.flush_now()
+    eq(find(vim.wo[pwin][0].winbar, 'Queue:'), false)
+  end)
+
+  mh.rpc.repl_queue_send_now = old_send
+  mh.rpc.repl_queue_drop = old_drop
+  mh.rpc.repl_submit_now = old_submit_now
+  ok(ok_run, err)
 end)
 
 print(('\n%d tests, %d failed'):format(total, failed))

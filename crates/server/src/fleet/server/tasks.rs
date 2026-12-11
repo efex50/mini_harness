@@ -56,6 +56,20 @@ impl FleetState {
         start_audit: Option<PromptStartAudit>,
         project: Option<TaskProject>,
     ) -> std::result::Result<TaskHandle, (i64, String)> {
+        self.start_prompt_with_origin(req, owner, scope, start_audit, project, None)
+            .await
+    }
+
+    /// [`FleetState::start_prompt_with`] with an optional Telegram reply [`OriginRef`].
+    pub async fn start_prompt_with_origin(
+        self: &Arc<Self>,
+        req: &PromptRequest,
+        owner: TaskOwner,
+        scope: Option<&TokenScope>,
+        start_audit: Option<PromptStartAudit>,
+        project: Option<TaskProject>,
+        origin: Option<harness_core::fleet::proto::OriginRef>,
+    ) -> std::result::Result<TaskHandle, (i64, String)> {
         if let Some(ref sid) = req.resume_session {
             validate_session_id(sid)
                 .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid `resume_session`: {e}")))?;
@@ -212,6 +226,21 @@ impl FleetState {
             subdir: project.as_ref().map(|p| p.subdir.clone()),
             scope_grants: Vec::new(),
             permission: project.as_ref().map(|p| p.permission),
+            net_policy: project.as_ref().map(|p| p.net_policy).unwrap_or_default(),
+            podman_policy: project
+                .as_ref()
+                .map(|p| p.podman_policy)
+                .unwrap_or_default(),
+            git_policy: project.as_ref().map(|p| p.git_policy).unwrap_or_default(),
+            podman_limits: project
+                .as_ref()
+                .map(|p| p.podman_limits.clamped())
+                .unwrap_or_default(),
+            origin: origin.filter(|_| worker.caps().tg_relay),
+            allow_outside_workspace: project.as_ref().is_some_and(|p| {
+                self.projects
+                    .effective_allow_outside_workspace(&p.project_id)
+            }),
         };
         let run_payload = serde_json::to_value(&run_params)
             .map_err(|e| (-32000, format!("failed to serialize run_task params: {e}")))?;

@@ -118,8 +118,8 @@ fn walk_dir(
         let is_dir = !is_symlink && ft.is_dir();
 
         let path = entry.path();
-        // Never list or descend into the account store (symlinks are shown, not followed).
-        if crate::paths::is_account_path(&path) {
+        // Never list or descend into the account store or telegram state (symlinks are shown, not followed).
+        if crate::paths::is_account_path(&path) || crate::paths::is_telegram_path(&path) {
             continue;
         }
         let rel_for_ignore = path

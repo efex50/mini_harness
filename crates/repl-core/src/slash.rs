@@ -78,6 +78,7 @@ const PRIMER_WORDS: &[(&str, &str)] = &[
     ("off", "Disable the primer"),
     ("on", "Enable the primer"),
 ];
+const SKILLS_WORDS: &[(&str, &str)] = &[("read", "Display a skill's SKILL.md body")];
 const WORKER_WORDS: &[(&str, &str)] = &[
     ("all", "Match all connected workers"),
     ("tag:", "Filter workers by tag"),
@@ -92,6 +93,17 @@ const DEBUG_WORDS: &[(&str, &str)] = &[
     ("export", "Write the redacted ring to a file"),
 ];
 const RECORD_WORDS: &[(&str, &str)] = &[("on", "Start recording"), ("off", "Stop recording")];
+const NET_WORDS: &[(&str, &str)] = &[
+    (
+        "off",
+        "Deny network access (web tools & network egress disabled)",
+    ),
+    (
+        "ask",
+        "Allow web_search/web_fetch; ask human for egress/browser",
+    ),
+    ("on", "Allow network access without asking"),
+];
 
 use ArgKind as A;
 use BusyPolicy::{Immediate as Now, QueueUntilIdle as Queue, Reject};
@@ -102,12 +114,14 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     spec("/backend", &[], "/backend [name] [--model <id>]", "Switch active backend", Reject, A::Backend),
     spec("/model", &[], "/model [model] [reasoning]", "List or switch model & reasoning", Reject, A::Model),
     spec("/mode", &[], "/mode <auto-read|plan|ask|auto-all>", "Switch permission mode", Now, A::Mode),
+    spec("/net", &[], "/net [off|ask|on]", "Show or switch network policy", Now, A::Words(NET_WORDS)),
     spec("/session", &["/sessions", "/resume"], "/session [list|new|<id>]", "List, start, or resume sessions", Reject, A::Session),
     spec("/compact", &[], "/compact [focus...]", "Compact conversation into a new session", Queue, A::Free),
     spec("/settings", &["/config"], "/settings [show|...]", "Show or update harness settings", Now, A::Words(SETTINGS_WORDS)),
     spec("/role", &[], "/role <role> <backend> <model> [reasoning]", "Set subagent role model", Now, A::Role),
     spec("/subagent", &[], "/subagent <backend> [--model M] <task>", "Run a one-shot subagent", Queue, A::Backend),
     spec("/primer", &[], "/primer [refresh|show|off|on]", "Project primer shared by subagents", Queue, A::Words(PRIMER_WORDS)),
+    spec("/skills", &[], "/skills [read <name>]", "List loaded skills or read one", Now, A::Words(SKILLS_WORDS)),
     spec("/workers", &[], "/workers [selector]", "List connected fleet workers", Now, A::Words(WORKER_WORDS)),
     spec("/fleet", &[], "/fleet [selector]", "List connected fleet workers (alias for /workers)", Now, A::Words(WORKER_WORDS)),
     spec("/ls", &[], "/ls [path]", "List workspace files locally", Now, A::Path),
@@ -333,10 +347,11 @@ mod tests {
             }
             assert!(help_text().contains(s.usage));
         }
-        for name in "help backend model mode session compact settings role subagent primer workers \
+        for name in
+            "help backend model mode net session compact settings role subagent primer skills workers \
                      fleet ls read shell thoughts history status stats debug open diff servers \
                      recordings replay record clear exit quit"
-            .split_whitespace()
+                .split_whitespace()
         {
             assert!(find_spec(&format!("/{name}")).is_some(), "missing /{name}");
         }
@@ -374,6 +389,8 @@ mod tests {
         assert_eq!(inserts("/model so", &c), ["sonnet"]);
         assert_eq!(inserts("/model sonnet h", &c), ["high"]);
         assert_eq!(inserts("/mode ", &c), ["plan"]);
+        assert_eq!(inserts("/net ", &c), ["off", "ask", "on"]);
+        assert_eq!(inserts("/net a", &c), ["ask"]);
         assert_eq!(inserts("/resume ", &c), ["new", "list", "sess-abc"]);
         assert_eq!(inserts("/role ", &c), ["coder"]);
         assert_eq!(inserts("/debug c", &c), ["console", "clear"]);
@@ -392,5 +409,27 @@ mod tests {
         let got = SlashCompleter.complete("/read é", 7, &c);
         assert_eq!(got.end, 6);
         assert_eq!(SlashCompleter.complete("/he", 99, &c).items.len(), 1);
+    }
+
+    #[test]
+    fn skills_command_parses_helps_and_completes() {
+        let c = catalog();
+        assert!(help_text().contains("/skills [read <name>]"));
+
+        let list = parse_slash("/skills").unwrap();
+        assert_eq!(
+            (list.name(), list.args.as_str(), list.spec.busy),
+            ("skills", "", BusyPolicy::Immediate)
+        );
+        let read = parse_slash("  /skills   read rust-errors ").unwrap();
+        assert_eq!(
+            (read.name(), read.args.as_str(), read.spec.busy),
+            ("skills", "read rust-errors", BusyPolicy::Immediate)
+        );
+
+        assert_eq!(inserts("/sk", &c), ["/skills"]);
+        assert_eq!(inserts("/skills ", &c), ["read"]);
+        assert_eq!(inserts("/skills r", &c), ["read"]);
+        assert!(inserts("/skills read ", &c).is_empty());
     }
 }

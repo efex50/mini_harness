@@ -1,10 +1,14 @@
+pub mod browser;
+pub mod container;
 pub mod edit;
 pub mod ignore;
 pub mod ls;
 pub mod read;
 pub mod search;
 pub mod shell;
+mod shell_chain;
 pub mod toolset;
+pub mod web;
 
 pub use toolset::*;
 
@@ -15,6 +19,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::net_policy::{
+    BrowserGrant, GitPolicy, NetGrant, NetMode, NetPolicy, PodmanLimits, PodmanPolicy,
+    effective_net,
+};
 
 pub const HARNESS_MCP_SERVER_NAME: &str = "mini-harness";
 pub const HARNESS_TOOL_NAMES: &[&str] =
@@ -168,6 +177,32 @@ pub struct ScopeSet {
     roots: Arc<RwLock<Vec<PathBuf>>>,
     /// Parent set and the child root used to filter what is inherited from it.
     parent: Option<(Arc<ScopeSet>, PathBuf)>,
+    /// Network and container policy. Independent of the path grants above.
+    net: Arc<RwLock<NetState>>,
+}
+
+/// `None` means "off" on a root set and "inherit" on a child set.
+#[derive(Debug, Default)]
+struct NetState {
+    net_policy: Option<NetPolicy>,
+    /// The grant and the parent's revocation epoch at the time it was made.
+    net_grant: Option<(NetGrant, u64)>,
+    podman_policy: Option<PodmanPolicy>,
+    podman_limits: Option<PodmanLimits>,
+    git_policy: Option<GitPolicy>,
+    session_id: Option<String>,
+    /// Bumped on every revocation so descendants' grants die with it.
+    epoch: u64,
+    /// Never inherited. The number is the parent's browser epoch at the time of the grant.
+    browser_grant: Option<(BrowserGrant, u64)>,
+    browser_epoch: u64,
+}
+
+impl NetState {
+    fn drop_browser_grant(&mut self) {
+        self.browser_grant = None;
+        self.browser_epoch = self.browser_epoch.wrapping_add(1);
+    }
 }
 
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -219,6 +254,9 @@ fn credential_paths() -> Vec<PathBuf> {
     }
     if let Some(accounts) = crate::paths::accounts_dir() {
         out.push(accounts);
+    }
+    if let Some(telegram) = crate::paths::telegram_dir() {
+        out.push(telegram);
     }
     // A credential directory may itself be a symlink: deny its target too.
     let targets: Vec<PathBuf> = out
@@ -421,6 +459,226 @@ impl ScopeSet {
             grants: Arc::default(),
             roots: Arc::new(RwLock::new(vec![sub_root.clone()])),
             parent: Some((Arc::new(self.clone()), sub_root)),
+            net: Arc::default(),
+        }
+    }
+
+    /// Sets the network policy. Anything other than `Ask` drops the active grant. On a child set
+    /// this can only tighten what the parent allows.
+    pub fn set_net_policy(&self, policy: NetPolicy) {
+        let mut net = write_lock(&self.net);
+        net.net_policy = Some(policy);
+        if policy == NetPolicy::Off {
+            net.drop_browser_grant();
+        }
+        if policy != NetPolicy::Ask {
+            net.net_grant = None;
+            net.epoch = net.epoch.wrapping_add(1);
+        }
+    }
+
+    /// Effective policy: a child never exceeds its parent.
+    pub fn net_policy(&self) -> NetPolicy {
+        let own = read_lock(&self.net).net_policy;
+        match &self.parent {
+            None => own.unwrap_or_default(),
+            Some((parent, _)) => {
+                let inherited = parent.net_policy();
+                own.map_or(inherited, |p| p.min(inherited))
+            }
+        }
+    }
+
+    fn parent_net_epoch(&self) -> u64 {
+        self.parent.as_ref().map_or(0, |(parent, _)| {
+            let own = read_lock(&parent.net).epoch;
+            own.wrapping_add(parent.parent_net_epoch())
+        })
+    }
+
+    /// Stores a human-approved grant. Only valid while the policy is `Ask`.
+    pub fn grant_net(&self, grant: NetGrant) -> anyhow::Result<()> {
+        grant.validate(Instant::now())?;
+        // Read before the policy check: a concurrent parent revocation then voids this grant.
+        let epoch = self.parent_net_epoch();
+        let policy = self.net_policy();
+        if policy != NetPolicy::Ask {
+            bail!("net grant refused: net policy is {policy}, not ask");
+        }
+        let mut net = write_lock(&self.net);
+        if net.net_policy.is_some_and(|p| p != NetPolicy::Ask) {
+            bail!("net grant refused: net policy changed");
+        }
+        net.net_grant = Some((grant, epoch));
+        Ok(())
+    }
+
+    /// Drops the grant of this set and voids those of its children.
+    pub fn revoke_net(&self) {
+        let mut net = write_lock(&self.net);
+        net.net_grant = None;
+        net.epoch = net.epoch.wrapping_add(1);
+    }
+
+    fn live_net_grant(&self) -> Option<NetGrant> {
+        let (grant, epoch) = read_lock(&self.net).net_grant.clone()?;
+        (epoch == self.parent_net_epoch()).then_some(grant)
+    }
+
+    pub fn net_mode(&self, session_id: &str) -> NetMode {
+        effective_net(
+            self.net_policy(),
+            self.live_net_grant().as_ref(),
+            Instant::now(),
+            session_id,
+        )
+    }
+
+    /// Time left on the grant that gives `session_id` its network. `None` when there is no
+    /// time limit (policy `On`) or no network at all.
+    pub fn net_remaining(&self, session_id: &str) -> Option<Duration> {
+        if self.net_policy() != NetPolicy::Ask {
+            return None;
+        }
+        let grant = self.live_net_grant()?;
+        if session_id.is_empty() || grant.session_id != session_id {
+            return None;
+        }
+        grant
+            .expires_at
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Names the session whose grants the shell tool acts under. Never inherited by children.
+    pub fn bind_net_session(&self, session_id: impl Into<String>) {
+        write_lock(&self.net).session_id = Some(session_id.into());
+    }
+
+    /// Network mode and remaining TTL for the bound session, taken as one snapshot. Without a
+    /// bound session an `Ask` policy yields no network.
+    pub fn current_net(&self) -> (NetMode, Option<Duration>) {
+        let session = read_lock(&self.net).session_id.clone().unwrap_or_default();
+        match self.net_policy() {
+            NetPolicy::Off => (NetMode::None, None),
+            NetPolicy::On => (NetMode::UserNet, None),
+            NetPolicy::Ask => match self.net_remaining(&session) {
+                Some(left) => (NetMode::UserNet, Some(left)),
+                None => (NetMode::None, None),
+            },
+        }
+    }
+
+    pub fn set_podman_policy(&self, policy: PodmanPolicy) {
+        let mut net = write_lock(&self.net);
+        net.podman_policy = Some(policy);
+        if policy == PodmanPolicy::Off {
+            net.drop_browser_grant();
+        }
+    }
+
+    fn parent_browser_epoch(&self) -> u64 {
+        self.parent.as_ref().map_or(0, |(parent, _)| {
+            let own = read_lock(&parent.net).browser_epoch;
+            own.wrapping_add(parent.parent_browser_epoch())
+        })
+    }
+
+    fn browser_ceiling_open(&self) -> bool {
+        self.net_policy() != NetPolicy::Off && self.podman_policy() != PodmanPolicy::Off
+    }
+
+    /// Stores an approved browser grant for this set. Refused while either ceiling is `off`.
+    pub fn grant_browser(&self, grant: BrowserGrant) -> anyhow::Result<()> {
+        grant.validate(Instant::now())?;
+        // Read before the policy check: a concurrent parent revocation then voids this grant.
+        let epoch = self.parent_browser_epoch();
+        if !self.browser_ceiling_open() {
+            bail!("browser grant refused: net or podman policy is off");
+        }
+        let mut net = write_lock(&self.net);
+        if net.net_policy == Some(NetPolicy::Off) || net.podman_policy == Some(PodmanPolicy::Off) {
+            bail!("browser grant refused: policy changed");
+        }
+        net.browser_grant = Some((grant, epoch));
+        Ok(())
+    }
+
+    /// Drops the browser grant of this set and voids those of its children.
+    pub fn revoke_browser(&self) {
+        write_lock(&self.net).drop_browser_grant();
+    }
+
+    pub fn has_browser_grant(&self, session_id: &str) -> bool {
+        if !self.browser_ceiling_open() {
+            return false;
+        }
+        let epoch = self.parent_browser_epoch();
+        read_lock(&self.net)
+            .browser_grant
+            .as_ref()
+            .is_some_and(|(g, at)| *at == epoch && g.permits(session_id, Instant::now()))
+    }
+
+    /// Spends one browser action, re-checking the ceilings, the holder and the deadline.
+    pub fn consume_browser_action(&self, session_id: &str) -> anyhow::Result<()> {
+        if !self.browser_ceiling_open() {
+            bail!("browser denied: net or podman policy is off");
+        }
+        let epoch = self.parent_browser_epoch();
+        let mut net = write_lock(&self.net);
+        match net.browser_grant.as_mut() {
+            Some((grant, at)) if *at == epoch && grant.permits(session_id, Instant::now()) => {
+                grant.actions_used = grant.actions_used.saturating_add(1);
+                Ok(())
+            }
+            _ => bail!("browser denied: no active grant (missing, expired or used up)"),
+        }
+    }
+
+    pub fn podman_policy(&self) -> PodmanPolicy {
+        let own = read_lock(&self.net).podman_policy;
+        match &self.parent {
+            None => own.unwrap_or_default(),
+            Some((parent, _)) => {
+                let inherited = parent.podman_policy();
+                own.map_or(inherited, |p| p.min(inherited))
+            }
+        }
+    }
+
+    pub fn set_git_policy(&self, policy: GitPolicy) {
+        write_lock(&self.net).git_policy = Some(policy);
+    }
+
+    /// Effective policy: a child never exceeds its parent.
+    pub fn git_policy(&self) -> GitPolicy {
+        let own = read_lock(&self.net).git_policy;
+        match &self.parent {
+            None => own.unwrap_or_default(),
+            Some((parent, _)) => {
+                let inherited = parent.git_policy();
+                own.map_or(inherited, |p| p.min(inherited))
+            }
+        }
+    }
+
+    /// Limits are clamped to the server-side bounds on the way in.
+    pub fn set_podman_limits(&self, limits: &PodmanLimits) {
+        write_lock(&self.net).podman_limits = Some(limits.clamped());
+    }
+
+    pub fn podman_limits(&self) -> PodmanLimits {
+        let own = read_lock(&self.net).podman_limits.clone();
+        match &self.parent {
+            None => own.unwrap_or_default(),
+            Some((parent, _)) => {
+                let inherited = parent.podman_limits();
+                match own {
+                    Some(own) => own.intersect(&inherited),
+                    None => inherited,
+                }
+            }
         }
     }
 
@@ -473,6 +731,12 @@ impl WorkspaceGuard {
         if crate::paths::is_account_path(&canonical) {
             bail!(
                 "access to accounts directory is forbidden: {}",
+                canonical.display()
+            );
+        }
+        if crate::paths::is_telegram_path(&canonical) {
+            bail!(
+                "access to telegram directory is forbidden: {}",
                 canonical.display()
             );
         }
@@ -540,6 +804,20 @@ impl WorkspaceGuard {
     }
 
     pub fn resolve_for_write(&self, raw: &str) -> anyhow::Result<PathBuf> {
+        self.resolve_for_write_inner(raw, false)
+    }
+
+    /// Like [`WorkspaceGuard::resolve_for_write`], but permits writes into `.mini_harness/skills`
+    /// and `.mini_harness/manager/skills` inside the workspace after explicit human approval.
+    pub fn resolve_for_skill_write(&self, raw: &str) -> anyhow::Result<PathBuf> {
+        self.resolve_for_write_inner(raw, true)
+    }
+
+    fn resolve_for_write_inner(
+        &self,
+        raw: &str,
+        allow_skill_write: bool,
+    ) -> anyhow::Result<PathBuf> {
         if raw.trim().is_empty() {
             bail!("path cannot be empty");
         }
@@ -550,7 +828,13 @@ impl WorkspaceGuard {
                 if candidate.exists() {
                     let canonical = std::fs::canonicalize(&candidate)
                         .with_context(|| format!("failed to resolve path: {raw}"))?;
-                    self.check_scope(&canonical, ScopeAccess::Write, raw, true)?;
+                    self.check_scope_inner(
+                        &canonical,
+                        ScopeAccess::Write,
+                        raw,
+                        true,
+                        allow_skill_write,
+                    )?;
                     return Ok(canonical);
                 }
                 bail!("refusing to write through dangling symlink: {raw}");
@@ -591,7 +875,7 @@ impl WorkspaceGuard {
             resolved.push(part);
         }
         // Checked on the full path so a new `.git/hooks/...` tail cannot slip through a grant.
-        self.check_scope(&resolved, ScopeAccess::Write, raw, true)?;
+        self.check_scope_inner(&resolved, ScopeAccess::Write, raw, true, allow_skill_write)?;
         Ok(resolved)
     }
 
@@ -635,10 +919,25 @@ impl WorkspaceGuard {
         raw: &str,
         consume: bool,
     ) -> anyhow::Result<()> {
+        self.check_scope_inner(canonical, access, raw, consume, false)
+    }
+
+    fn check_scope_inner(
+        &self,
+        canonical: &Path,
+        access: ScopeAccess,
+        raw: &str,
+        consume: bool,
+        allow_skill_write: bool,
+    ) -> anyhow::Result<()> {
         if crate::paths::is_account_path(canonical) {
             bail!("access to accounts directory is forbidden: {raw}");
         }
-        if access == ScopeAccess::Write && is_protected_skill_path(canonical) {
+        if crate::paths::is_telegram_path(canonical) {
+            bail!("access to telegram directory is forbidden: {raw}");
+        }
+        if access == ScopeAccess::Write && !allow_skill_write && is_protected_skill_path(canonical)
+        {
             bail!("refusing write to protected harness skill path: {raw}");
         }
         if self.allow_outside
@@ -1006,8 +1305,35 @@ pub async fn execute_core_tool(
 mod tests {
     use super::*;
 
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &Path) -> Self {
+            let previous = std::env::var_os(key);
+            // SAFETY: callers hold `crate::paths::TEST_ENV_LOCK` for the guard's lifetime.
+            unsafe { std::env::set_var(key, val) };
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                // SAFETY: restores the value saved in `set`, under `TEST_ENV_LOCK`.
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
     #[test]
     fn accounts_dir_is_denied_to_guards() {
+        let _lock = crate::paths::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         let accounts = base.join("accounts");
@@ -1016,10 +1342,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(accounts.join("alice").join("token.json"), "{}").unwrap();
 
-        // One test owns this variable, so nothing else in the crate races on it. Restored below.
-        let previous = std::env::var_os(crate::paths::ACCOUNTS_DIR_ENV);
-        // SAFETY: only this test mutates the environment; the value is restored before returning.
-        unsafe { std::env::set_var(crate::paths::ACCOUNTS_DIR_ENV, &accounts) };
+        let _env = EnvGuard::set(crate::paths::ACCOUNTS_DIR_ENV, &accounts);
 
         let forbidden = |err: anyhow::Error| {
             let msg = err.to_string();
@@ -1047,12 +1370,53 @@ mod tests {
                 .err()
                 .unwrap(),
         );
+    }
 
-        match previous {
-            // SAFETY: restores the value saved above, under the same single-owner assumption.
-            Some(v) => unsafe { std::env::set_var(crate::paths::ACCOUNTS_DIR_ENV, v) },
-            None => unsafe { std::env::remove_var(crate::paths::ACCOUNTS_DIR_ENV) },
-        }
+    #[test]
+    fn telegram_dir_is_denied_to_guards() {
+        let _lock = crate::paths::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let data_dir = base.join("mini_harness");
+        let telegram = data_dir.join("telegram");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&telegram).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let acl = telegram.join("acl.json");
+        std::fs::write(&acl, "{}").unwrap();
+
+        let _env = EnvGuard::set("XDG_DATA_HOME", &base);
+
+        let forbidden = |err: anyhow::Error| {
+            let msg = err.to_string();
+            assert!(msg.contains("forbidden"), "unexpected error: {msg}");
+        };
+        let guard = WorkspaceGuard::new(ws.clone(), true).unwrap();
+        forbidden(guard.resolve_existing(acl.to_str().unwrap()).unwrap_err());
+        forbidden(guard.resolve_for_write(acl.to_str().unwrap()).unwrap_err());
+        forbidden(
+            guard
+                .resolve_for_write(telegram.join("new.json").to_str().unwrap())
+                .unwrap_err(),
+        );
+        forbidden(
+            guard
+                .ensure_within_scope(&acl, ScopeAccess::Read)
+                .unwrap_err(),
+        );
+        std::fs::write(ws.join("notes.txt"), "ok").unwrap();
+        assert!(guard.resolve_existing("notes.txt").is_ok());
+
+        // Even when the workspace root is `<data>` itself, `<data>/telegram/acl.json` is denied.
+        let data_guard = WorkspaceGuard::new(data_dir, true).unwrap();
+        forbidden(
+            data_guard
+                .resolve_existing("telegram/acl.json")
+                .unwrap_err(),
+        );
+        forbidden(WorkspaceGuard::new(telegram, false).err().unwrap());
     }
 
     #[test]
@@ -1721,6 +2085,79 @@ mod tests {
                 .is_ok()
         );
         assert!(guard.resolve_for_write("skills/x/SKILL.md").is_ok());
+    }
+
+    fn net_grant(session: &str) -> NetGrant {
+        NetGrant {
+            project_id: "p".into(),
+            session_id: session.into(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+            approved_by: "admin".into(),
+            request_id: [1; 16],
+        }
+    }
+
+    #[test]
+    fn net_grant_needs_ask_policy_and_off_revokes_it() {
+        let scope = ScopeSet::new();
+        assert_eq!(scope.net_policy(), NetPolicy::Off);
+        assert_eq!(scope.podman_policy(), PodmanPolicy::Off);
+        assert!(scope.grant_net(net_grant("s")).is_err());
+
+        scope.set_net_policy(NetPolicy::Ask);
+        assert_eq!(scope.net_mode("s"), NetMode::None);
+        scope.grant_net(net_grant("s")).unwrap();
+        assert_eq!(scope.net_mode("s"), NetMode::UserNet);
+        assert_eq!(scope.net_mode("other"), NetMode::None);
+        assert!(scope.net_remaining("s").is_some_and(|d| d.as_secs() <= 60));
+        assert_eq!(scope.current_net().0, NetMode::None, "no bound session");
+        scope.bind_net_session("s");
+        assert_eq!(scope.current_net().0, NetMode::UserNet);
+
+        scope.set_net_policy(NetPolicy::Off);
+        assert_eq!(scope.net_mode("s"), NetMode::None);
+        // The old grant must not come back with the policy.
+        scope.set_net_policy(NetPolicy::Ask);
+        assert_eq!(scope.net_mode("s"), NetMode::None);
+        assert!(scope.net_remaining("s").is_none());
+
+        scope.grant_net(net_grant("s")).unwrap();
+        scope.revoke_net();
+        assert_eq!(scope.net_mode("s"), NetMode::None);
+    }
+
+    #[test]
+    fn child_scope_does_not_inherit_net_grants_and_cannot_widen_policy() {
+        let fx = fixture();
+        let parent = ScopeSet::new();
+        parent.set_net_policy(NetPolicy::Ask);
+        parent.grant_net(net_grant("s")).unwrap();
+        parent.bind_net_session("s");
+        let child = parent.attenuate(&fx.ws);
+        assert_eq!(child.net_policy(), NetPolicy::Ask);
+        assert_eq!(child.net_mode("s"), NetMode::None);
+        assert_eq!(child.current_net().0, NetMode::None);
+
+        // A child's own grant dies with a parent revocation and does not revive.
+        child.grant_net(net_grant("c")).unwrap();
+        assert_eq!(child.net_mode("c"), NetMode::UserNet);
+        assert_eq!(parent.net_mode("c"), NetMode::None);
+        parent.set_net_policy(NetPolicy::Off);
+        parent.set_net_policy(NetPolicy::Ask);
+        assert_eq!(child.net_mode("c"), NetMode::None);
+
+        parent.set_net_policy(NetPolicy::Off);
+        child.set_net_policy(NetPolicy::On);
+        assert_eq!(child.net_policy(), NetPolicy::Off);
+        child.set_podman_policy(PodmanPolicy::On);
+        assert_eq!(child.podman_policy(), PodmanPolicy::Off);
+
+        parent.set_podman_limits(&PodmanLimits {
+            max_pids: 64,
+            ..Default::default()
+        });
+        child.set_podman_limits(&PodmanLimits::default());
+        assert_eq!(child.podman_limits().max_pids, 64);
     }
 
     #[test]

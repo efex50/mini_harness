@@ -17,8 +17,9 @@ use crate::nvim_bridge::SCREEN_RECORDED_ENV;
 pub const APPNAME: &str = "mini-harness";
 
 /// Subdirectories of the runtime, parents first.
-const RUNTIME_DIRS: [&str; 6] = [
+const RUNTIME_DIRS: [&str; 7] = [
     "dashboard",
+    "picker",
     "lua",
     "lua/mini_harness",
     "lua/volt",
@@ -26,15 +27,28 @@ const RUNTIME_DIRS: [&str; 6] = [
     "lua/volt/ui/graphs",
 ];
 
-const RUNTIME_FILES: [(&str, &str); 41] = [
+const RUNTIME_FILES: [(&str, &str); 50] = [
     ("init.lua", include_str!("../nvim/init.lua")),
     ("rpc.lua", include_str!("../nvim/rpc.lua")),
+    ("safe.lua", include_str!("../nvim/safe.lua")),
     ("store.lua", include_str!("../nvim/store.lua")),
     ("panels.lua", include_str!("../nvim/panels.lua")),
     ("diff.lua", include_str!("../nvim/diff.lua")),
     ("chat.lua", include_str!("../nvim/chat.lua")),
+    ("file_link.lua", include_str!("../nvim/file_link.lua")),
     ("prompt.lua", include_str!("../nvim/prompt.lua")),
     ("picker.lua", include_str!("../nvim/picker.lua")),
+    ("picker/init.lua", include_str!("../nvim/picker/init.lua")),
+    ("picker/model.lua", include_str!("../nvim/picker/model.lua")),
+    (
+        "picker/render.lua",
+        include_str!("../nvim/picker/render.lua"),
+    ),
+    ("picker/keys.lua", include_str!("../nvim/picker/keys.lua")),
+    (
+        "picker/preview.lua",
+        include_str!("../nvim/picker/preview.lua"),
+    ),
     ("float_term.lua", include_str!("../nvim/float_term.lua")),
     ("palette.lua", include_str!("../nvim/palette.lua")),
     ("debug.lua", include_str!("../nvim/debug.lua")),
@@ -68,8 +82,16 @@ const RUNTIME_FILES: [(&str, &str); 41] = [
         include_str!("../nvim/dashboard/security.lua"),
     ),
     (
+        "dashboard/menu.lua",
+        include_str!("../nvim/dashboard/menu.lua"),
+    ),
+    (
         "dashboard/settings.lua",
         include_str!("../nvim/dashboard/settings.lua"),
+    ),
+    (
+        "dashboard/settings_model.lua",
+        include_str!("../nvim/dashboard/settings_model.lua"),
     ),
     (
         "lua/mini_harness/health.lua",
@@ -1079,7 +1101,7 @@ mod tests {
                 .map(|p| if p.is_dir() { count_files(&p) } else { 1 })
                 .sum()
         }
-        assert_eq!(RUNTIME_FILES.len(), 41);
+        assert_eq!(RUNTIME_FILES.len(), 50);
         assert_eq!(count_files(&dir), RUNTIME_FILES.len());
         #[cfg(unix)]
         {

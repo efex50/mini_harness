@@ -111,7 +111,13 @@ end
 
 function M.activity_text(tab)
   if not M.is_active(tab) then return nil end
-  return ('%s %s (%.1fs)…'):format(M.spinner_frame(), M.phase(tab), M.elapsed(tab))
+  local info = state.tabs[tab] or {}
+  local label = info.tool_label or M.phase(tab)
+  local text = ('%s %s (%.1fs)…'):format(M.spinner_frame(), label, M.elapsed(tab))
+  if info.plan_summary then
+    text = text .. '  ·  plan: ' .. info.plan_summary
+  end
+  return text
 end
 
 function M.flush_now()
@@ -168,7 +174,7 @@ local reducers = {
     if now_active and not was_active then
       prev.started_at = prev.started_at or uv.hrtime()
     elseif not now_active then
-      prev.started_at, prev.streaming = nil, false
+      prev.started_at, prev.streaming, prev.tool_label, prev.plan_summary = nil, false, nil, nil
     end
     state.tabs[msg.tab] = prev
     mark_dirty(true, true, true, msg.tab)
@@ -188,6 +194,25 @@ local reducers = {
     if streaming and msg.tab ~= get_current_tab() then info.unread = true end
     state.tabs[msg.tab] = info
     mark_dirty(true, true, false, msg.tab)
+  end,
+
+  tab_activity = function(msg)
+    local info = state.tabs[msg.tab] or {}
+    local next_tool = (type(msg.tool) == 'string' and msg.tool ~= '') and msg.tool or nil
+    local next_plan = (type(msg.plan) == 'string' and msg.plan ~= '') and msg.plan or nil
+    if msg.tool == nil and msg.has_tool ~= true then
+      next_tool = info.tool_label
+    end
+    if msg.plan == nil and msg.has_plan ~= true then
+      next_plan = info.plan_summary
+    end
+    if info.tool_label == next_tool and info.plan_summary == next_plan then
+      return
+    end
+    info.tool_label = next_tool
+    info.plan_summary = next_plan
+    state.tabs[msg.tab] = info
+    mark_dirty(false, false, false, msg.tab)
   end,
 
   tab_focus = function(msg)

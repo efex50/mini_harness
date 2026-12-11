@@ -751,7 +751,7 @@ fn pairing_audit_actions_never_log_pair_code_and_step_up_is_required_for_approve
     assert!(step_up_reason(&app, &mk_req("GET", "/api/pairings")).is_none());
 }
 
-fn test_app() -> Arc<AdminAppState> {
+pub(in crate::admin) fn test_app() -> Arc<AdminAppState> {
     let state = Arc::new(crate::fleet::server::FleetState::new(
         crate::fleet::proto::FleetServerConfig::default(),
         None,
@@ -785,7 +785,7 @@ fn test_app() -> Arc<AdminAppState> {
     })
 }
 
-fn test_req(method: &str, path: &str, body: Value) -> HttpRequest {
+pub(in crate::admin) fn test_req(method: &str, path: &str, body: Value) -> HttpRequest {
     HttpRequest {
         method: method.to_string(),
         raw_target: path.to_string(),
@@ -798,6 +798,20 @@ fn test_req(method: &str, path: &str, body: Value) -> HttpRequest {
         } else {
             serde_json::to_vec(&body).unwrap()
         },
+    }
+}
+
+#[test]
+fn project_policy_routes_need_step_up_and_audit_names() {
+    let app = test_app();
+    for field in ["net_policy", "podman_policy"] {
+        let path = format!("/api/projects/proj-a/escape/{field}");
+        let req = test_req("PUT", &path, Value::Null);
+        assert!(step_up_reason(&app, &req).is_some(), "{path}");
+        assert_eq!(
+            admin_audit_action("PUT", &path),
+            (format!("project.{field}.set"), Some("proj-a".to_string()))
+        );
     }
 }
 
@@ -887,6 +901,7 @@ fn main_mode_config_and_schedule_routes_need_step_up_and_audit_names() {
     let mk = |m: &str, p: &str| test_req(m, p, Value::Null);
     assert!(step_up_reason(&app, &mk("PUT", "/api/main/mode")).is_some());
     assert!(step_up_reason(&app, &mk("PATCH", "/api/main/config")).is_some());
+    assert!(step_up_reason(&app, &mk("PATCH", "/api/accounts/strategy")).is_some());
     assert!(step_up_reason(&app, &mk("DELETE", "/api/main/schedules/sch-1")).is_some());
     assert!(step_up_reason(&app, &mk("GET", "/api/main/config")).is_none());
     assert!(step_up_reason(&app, &mk("GET", "/api/main/schedules")).is_none());
@@ -902,6 +917,10 @@ fn main_mode_config_and_schedule_routes_need_step_up_and_audit_names() {
     assert_eq!(
         admin_audit_action("PATCH", "/api/main/config"),
         ("main.config".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("PATCH", "/api/accounts/strategy"),
+        ("accounts.strategy.update".to_string(), None)
     );
     assert_eq!(
         admin_audit_action("DELETE", "/api/main/schedules/sch-1"),

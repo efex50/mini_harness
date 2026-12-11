@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::api::{
     ApprovalDecision, BlockKind, BusyPolicy, Catalog, CatalogItem, CoreInput, Effect, FinishStatus,
-    NoticeLevel, ReplCommand, ReplEvent, SessionEvent, StatusSnapshot, TranscriptBlock,
+    NoticeLevel, QueuedItem, ReplCommand, ReplEvent, SessionEvent, StatusSnapshot, TranscriptBlock,
     TranscriptOp, UiIntent,
 };
 use crate::approval::{ApprovalError, ApprovalQueue, ApprovalView};
@@ -39,10 +39,31 @@ pub struct CoreSnapshot {
     pub queued: Vec<String>,
 }
 
+/// Maximum display characters kept in a `StatusSnapshot` queue preview.
+const QUEUE_PREVIEW_CHARS: usize = 160;
+
 enum Phase {
     Idle,
     Turn,
-    Cancelling { token: u64 },
+    Cancelling { token: u64, preempt: bool },
+}
+
+struct QueueEntry {
+    id: u64,
+    text: String,
+}
+
+fn queue_preview(text: &str) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in single.chars().enumerate() {
+        if i >= QUEUE_PREVIEW_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub struct ReplCore {
@@ -51,7 +72,8 @@ pub struct ReplCore {
     phase: Phase,
     turn: u64,
     /// Submitted lines waiting for idle.
-    queue: VecDeque<String>,
+    queue: VecDeque<QueueEntry>,
+    next_queue_id: u64,
     status: StatusSnapshot,
     catalog: Catalog,
     /// Open picker: id and the command its value completes.
@@ -96,6 +118,7 @@ impl ReplCore {
             phase: Phase::Idle,
             turn: 0,
             queue: VecDeque::new(),
+            next_queue_id: 0,
             status: StatusSnapshot::default(),
             catalog: with_commands(Catalog::default()),
             pick: None,
@@ -128,7 +151,7 @@ impl ReplCore {
             status: self.current_status(),
             catalog: self.catalog.clone(),
             approvals: self.approvals.pending().cloned().collect(),
-            queued: self.queue.iter().cloned().collect(),
+            queued: self.queue.iter().map(|q| q.text.clone()).collect(),
         }
     }
 
@@ -155,6 +178,14 @@ impl ReplCore {
         StatusSnapshot {
             busy: self.busy(),
             queued: self.queue.len(),
+            queued_items: self
+                .queue
+                .iter()
+                .map(|q| QueuedItem {
+                    id: q.id,
+                    text: queue_preview(&q.text),
+                })
+                .collect(),
             ..self.status.clone()
         }
     }
@@ -162,6 +193,9 @@ impl ReplCore {
     fn command(&mut self, command: ReplCommand, fx: &mut Vec<Effect>) {
         match command {
             ReplCommand::Submit(line) => self.submit(&line, fx),
+            ReplCommand::SubmitNow(line) => self.submit_now(&line, fx),
+            ReplCommand::SendQueuedNow(id) => self.send_queued_now(id, fx),
+            ReplCommand::DropQueued(id) => self.drop_queued(id, fx),
             ReplCommand::Cancel => self.cancel(fx),
             ReplCommand::DecideApproval {
                 id,
@@ -223,7 +257,7 @@ impl ReplCore {
                         ),
                     ));
                 } else {
-                    self.queue.push_back(line.to_string());
+                    self.push_queue_back(line.to_string());
                     fx.push(notice(
                         NoticeLevel::Info,
                         format!("Queued ({}/{QUEUE_CAP})", self.queue.len()),
@@ -350,13 +384,113 @@ impl ReplCore {
         }
     }
 
-    fn cancel(&mut self, fx: &mut Vec<Effect>) {
-        if !matches!(self.phase, Phase::Turn) {
+    fn push_queue_back(&mut self, text: String) -> u64 {
+        self.next_queue_id += 1;
+        let id = self.next_queue_id;
+        self.queue.push_back(QueueEntry { id, text });
+        id
+    }
+
+    fn push_queue_front(&mut self, text: String) -> u64 {
+        self.next_queue_id += 1;
+        let id = self.next_queue_id;
+        self.queue.push_front(QueueEntry { id, text });
+        id
+    }
+
+    fn submit_now(&mut self, line: &str, fx: &mut Vec<Effect>) {
+        let line = line.trim();
+        if line.is_empty() {
             return;
         }
+        fx.push(Effect::Emit(ReplEvent::HistoryAppend(line.to_string())));
+        fx.push(Effect::PersistHistory(line.to_string()));
+        let parsed = parse_slash(line);
+        let policy = match &parsed {
+            Some(p) => p.spec.busy,
+            None if line.starts_with('/') || line == "!" => {
+                let name = line.split_whitespace().next().unwrap_or(line);
+                let hint = match name {
+                    "/reason" | "/reasoning" | "/effort" => {
+                        "use `/model [model] [reasoning]`".to_string()
+                    }
+                    _ => "type /help for commands".to_string(),
+                };
+                fx.push(notice(
+                    NoticeLevel::Error,
+                    format!("Unknown command: {name} ({hint})"),
+                ));
+                return;
+            }
+            None => BusyPolicy::QueueUntilIdle,
+        };
+        match policy {
+            BusyPolicy::Immediate => self.run(line, parsed, fx),
+            BusyPolicy::Reject if self.busy() => fx.push(notice(
+                NoticeLevel::Warn,
+                format!("`{line}` cannot run during a turn; wait for it or cancel with Ctrl+C"),
+            )),
+            _ if !self.busy() => self.run(line, parsed, fx),
+            _ => {
+                if self.queue.len() >= QUEUE_CAP {
+                    self.queue.pop_back();
+                    fx.push(notice(
+                        NoticeLevel::Warn,
+                        "Queue was full; dropped the last queued item to send now",
+                    ));
+                }
+                self.push_queue_front(line.to_string());
+                self.preempt_current_turn(fx);
+            }
+        }
+    }
+
+    fn send_queued_now(&mut self, id: u64, fx: &mut Vec<Effect>) {
+        let Some(pos) = self.queue.iter().position(|q| q.id == id) else {
+            fx.push(notice(
+                NoticeLevel::Warn,
+                "Queued item is no longer present",
+            ));
+            return;
+        };
+        let Some(entry) = self.queue.remove(pos) else {
+            return;
+        };
+        if !self.busy() {
+            let parsed = parse_slash(&entry.text);
+            self.run(&entry.text, parsed, fx);
+            return;
+        }
+        self.queue.push_front(entry);
+        self.preempt_current_turn(fx);
+    }
+
+    fn drop_queued(&mut self, id: u64, fx: &mut Vec<Effect>) {
+        let Some(pos) = self.queue.iter().position(|q| q.id == id) else {
+            return;
+        };
+        self.queue.remove(pos);
+        fx.push(notice(NoticeLevel::Info, "Removed queued item"));
+    }
+
+    /// Interrupts an active turn without dropping the queue, or marks an in-flight cancel as a
+    /// preempt so the promoted front item runs once the turn settles.
+    fn preempt_current_turn(&mut self, fx: &mut Vec<Effect>) {
+        match self.phase {
+            Phase::Idle => {}
+            Phase::Turn => self.start_cancel(true, fx),
+            Phase::Cancelling {
+                ref mut preempt, ..
+            } => {
+                *preempt = true;
+            }
+        }
+    }
+
+    fn start_cancel(&mut self, preempt: bool, fx: &mut Vec<Effect>) {
         self.next_token += 1;
         let token = self.next_token;
-        self.phase = Phase::Cancelling { token };
+        self.phase = Phase::Cancelling { token, preempt };
         fx.push(Effect::CancelTurn);
         self.deny_pending(fx);
         emit_ops(
@@ -366,7 +500,7 @@ impl ReplCore {
         );
         self.pick = None;
         fx.push(intent(UiIntent::Dismiss));
-        if !self.queue.is_empty() {
+        if !preempt && !self.queue.is_empty() {
             fx.push(notice(
                 NoticeLevel::Info,
                 format!(
@@ -380,6 +514,28 @@ impl ReplCore {
             token,
             after_ms: CANCEL_DEADLINE_MS,
         });
+    }
+
+    fn cancel(&mut self, fx: &mut Vec<Effect>) {
+        match self.phase {
+            Phase::Turn => self.start_cancel(false, fx),
+            Phase::Cancelling {
+                ref mut preempt, ..
+            } if *preempt => {
+                *preempt = false;
+                if !self.queue.is_empty() {
+                    fx.push(notice(
+                        NoticeLevel::Info,
+                        format!(
+                            "Dropped {} queued item(s); recall them from history",
+                            self.queue.len()
+                        ),
+                    ));
+                    self.queue.clear();
+                }
+            }
+            Phase::Idle | Phase::Cancelling { .. } => {}
+        }
     }
 
     fn session(&mut self, event: SessionEvent, fx: &mut Vec<Effect>) {
@@ -419,7 +575,7 @@ impl ReplCore {
     }
 
     fn timer(&mut self, token: u64, fx: &mut Vec<Effect>) {
-        if matches!(self.phase, Phase::Cancelling { token: t } if t == token) {
+        if matches!(self.phase, Phase::Cancelling { token: t, .. } if t == token) {
             fx.push(notice(
                 NoticeLevel::Warn,
                 "The agent did not confirm the cancel; start a new session with /session new if it \
@@ -431,13 +587,17 @@ impl ReplCore {
 
     /// Runs queued lines until one starts a turn.
     fn become_idle(&mut self, fx: &mut Vec<Effect>) {
+        let should_drain = !matches!(self.phase, Phase::Cancelling { preempt: false, .. });
         self.phase = Phase::Idle;
+        if !should_drain {
+            return;
+        }
         while !self.busy() {
-            let Some(line) = self.queue.pop_front() else {
+            let Some(entry) = self.queue.pop_front() else {
                 break;
             };
-            let parsed = parse_slash(&line);
-            self.run(&line, parsed, fx);
+            let parsed = parse_slash(&entry.text);
+            self.run(&entry.text, parsed, fx);
         }
     }
 }
@@ -685,5 +845,91 @@ mod tests {
             }]
         );
         assert!(core.handle(pick(pick_id)).is_empty());
+    }
+
+    #[test]
+    fn send_queued_now_preempts_without_dropping_remaining_queue() {
+        let mut core = ReplCore::new();
+        submit(&mut core, "t1");
+        session(&mut core, approval(5, "d"));
+        submit(&mut core, "q1");
+        submit(&mut core, "q2");
+        submit(&mut core, "q3");
+        let items = core.snapshot().status.queued_items;
+        assert_eq!(items.len(), 3);
+        let q2_id = items[1].id;
+
+        // Preempting promotes q2 to front, cancels t1, denies approval, keeps q1 & q3.
+        let fx = core.handle(CoreInput::Cmd(ReplCommand::SendQueuedNow(q2_id)));
+        assert!(fx.contains(&Effect::CancelTurn));
+        assert!(fx.contains(&deny(5)));
+        assert_eq!(core.state(), CoreState::Cancelling);
+        assert_eq!(core.snapshot().queued, vec!["q2", "q1", "q3"]);
+
+        // Promoting another item while already cancelling reorders without duplicate cancel.
+        let q3_id = core.snapshot().status.queued_items[2].id;
+        let fx2 = core.handle(CoreInput::Cmd(ReplCommand::SendQueuedNow(q3_id)));
+        assert!(!fx2.contains(&Effect::CancelTurn));
+        assert_eq!(core.snapshot().queued, vec!["q3", "q2", "q1"]);
+
+        // Once turn 1 settles, q3 starts immediately and q2, q1 remain queued.
+        let fx3 = session(&mut core, SessionEvent::Interrupted { turn: 1 });
+        assert_eq!(prompts(&fx3), ["q3"]);
+        assert_eq!(core.state(), CoreState::Streaming);
+        assert_eq!(core.snapshot().queued, vec!["q2", "q1"]);
+    }
+
+    #[test]
+    fn plain_cancel_during_preempt_clears_queue_and_stops_autostart() {
+        let mut core = ReplCore::new();
+        submit(&mut core, "t1");
+        submit(&mut core, "q1");
+        let q1_id = core.snapshot().status.queued_items[0].id;
+        core.handle(CoreInput::Cmd(ReplCommand::SendQueuedNow(q1_id)));
+        assert_eq!(core.state(), CoreState::Cancelling);
+
+        let fx = cancel(&mut core);
+        assert!(!fx.contains(&Effect::CancelTurn));
+        assert!(core.snapshot().queued.is_empty());
+
+        let fx2 = session(&mut core, SessionEvent::Interrupted { turn: 1 });
+        assert!(prompts(&fx2).is_empty());
+        assert_eq!(core.state(), CoreState::Idle);
+    }
+
+    #[test]
+    fn submit_now_and_drop_queued_handle_cap_and_slash_policies() {
+        let mut core = ReplCore::new();
+        submit(&mut core, "t1");
+        // Immediate command runs right away without cancelling t1.
+        let fx = core.handle(CoreInput::Cmd(ReplCommand::SubmitNow(
+            "/debug tail 3".into(),
+        )));
+        assert!(!fx.contains(&Effect::CancelTurn));
+        assert!(fx.contains(&intent(UiIntent::OpenDebug {
+            args: "tail 3".into()
+        })));
+        // Reject command refuses without cancelling t1.
+        let fx = core.handle(CoreInput::Cmd(ReplCommand::SubmitNow(
+            "/session new".into(),
+        )));
+        assert!(!fx.contains(&Effect::CancelTurn));
+        assert!(format!("{fx:?}").contains("cannot run during a turn"));
+
+        // Fill queue to cap, then SubmitNow evicts last item and preempts.
+        for i in 0..QUEUE_CAP {
+            submit(&mut core, &format!("q{i}"));
+        }
+        let fx = core.handle(CoreInput::Cmd(ReplCommand::SubmitNow("urgent".into())));
+        assert!(fx.contains(&Effect::CancelTurn));
+        assert_eq!(core.snapshot().queued.len(), QUEUE_CAP);
+        assert_eq!(core.snapshot().queued[0], "urgent");
+        assert_eq!(core.snapshot().queued.last().unwrap(), "q6");
+
+        // DropQueued works even while cancelling.
+        let drop_id = core.snapshot().status.queued_items[1].id;
+        core.handle(CoreInput::Cmd(ReplCommand::DropQueued(drop_id)));
+        assert_eq!(core.snapshot().queued.len(), QUEUE_CAP - 1);
+        assert!(!core.snapshot().queued.contains(&"q0".to_string()));
     }
 }

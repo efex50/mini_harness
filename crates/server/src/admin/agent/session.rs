@@ -1,3 +1,6 @@
+use harness_agent::accounts::{
+    self, AccountBackend, AccountLease, AccountStore, AccountStrategy, LaunchPlan,
+};
 use harness_core::error::sanitize_for_boundary;
 
 use super::*;
@@ -5,6 +8,159 @@ use super::*;
 const MAX_ERROR_BYTES: usize = 1024;
 const STDERR_TAIL_LINES: usize = 20;
 const STDERR_LINE_MAX_BYTES: usize = 512;
+
+/// Clears `suppress_replay` on every exit path (normal return, error, or cancellation).
+struct ReplaySuppressGuard<'a>(&'a AtomicBool);
+
+impl<'a> ReplaySuppressGuard<'a> {
+    fn activate(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for ReplaySuppressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn plain_launch_plan(program: String, args: Vec<String>) -> LaunchPlan {
+    LaunchPlan {
+        label_program: program.clone(),
+        label_args: args.clone(),
+        program,
+        args,
+        env_set: Vec::new(),
+        env_remove: Vec::new(),
+    }
+}
+
+/// Resolves an isolated account launch plan for `backend`, honoring `settings.account_strategy`.
+async fn prepare_account_launch(
+    backend: BackendPreset,
+    program: String,
+    args: Vec<String>,
+) -> Result<(LaunchPlan, Option<String>, Option<AccountLease>)> {
+    if cfg!(test) {
+        return Ok((plain_launch_plan(program, args), None, None));
+    }
+    let Some(family) = AccountBackend::from_preset(backend) else {
+        return Ok((plain_launch_plan(program, args), None, None));
+    };
+    let Ok(store) = AccountStore::open_default() else {
+        return Ok((plain_launch_plan(program, args), None, None));
+    };
+    let strategy = crate::settings::load_settings().account_strategy;
+    if strategy == AccountStrategy::HighestQuota {
+        let max_age = match family {
+            AccountBackend::Claude => Duration::from_secs(120),
+            AccountBackend::Agy => Duration::from_secs(300),
+        };
+        accounts::refresh_quota_cache(&store, family, max_age).await;
+    }
+    let selection = accounts::select(&store, backend, None, None, strategy, &[])?;
+    let plan = accounts::launch_plan(&store, selection.account.as_ref(), program, args).await?;
+    let account_name = selection.account.map(|a| a.name);
+    Ok((plan, account_name, selection.lease))
+}
+
+/// Records a quota cooldown for `account_name` when `detail` looks like a quota/rate-limit error.
+pub(super) fn note_account_quota_failure(account_name: Option<&str>, detail: &str) {
+    if cfg!(test) || !accounts::is_quota_error(detail) {
+        return;
+    }
+    if let (Some(name), Ok(store)) = (account_name, AccountStore::open_default()) {
+        accounts::note_failure(&store, name, detail);
+    }
+}
+
+/// Attempts `session/load` when `persisted_session_id` is given and `init_res` advertises
+/// `loadSession`, falling back cleanly to `session/new` otherwise. Returns
+/// `(response_value, session_id, resumed)`.
+pub(super) async fn try_load_or_new_session(
+    rpc: &RpcClient,
+    init_res: &Value,
+    label_program: &str,
+    cwd_str: &str,
+    mcp_server: Value,
+    timeout_dur: Duration,
+    persisted_session_id: Option<&str>,
+    suppress_replay: &AtomicBool,
+) -> Result<(Value, String, bool)> {
+    if let Some(saved_id) = persisted_session_id.filter(|s| !s.is_empty())
+        && agent_supports_load_session(init_res)
+    {
+        let _guard = ReplaySuppressGuard::activate(suppress_replay);
+        let load_attempt = tokio::time::timeout(
+            timeout_dur,
+            rpc.request(
+                "session/load",
+                load_session_params_with_meta(
+                    saved_id,
+                    cwd_str,
+                    vec![mcp_server.clone()],
+                    Some(strict_session_meta()),
+                ),
+            ),
+        )
+        .await;
+        match load_attempt {
+            Ok(Ok(load_res)) => {
+                // Allow any in-flight historical replay notifications to drain while suppressed.
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let session_id = load_res
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(saved_id)
+                    .to_string();
+                return Ok((load_res, session_id, true));
+            }
+            Ok(Err(err)) => {
+                eprintln!(
+                    "[admin-agent] session/load failed for `{label_program}` ({err:#}); falling back to session/new"
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[admin-agent] session/load timed out after {}s for `{label_program}`; falling back to session/new",
+                    timeout_dur.as_secs()
+                );
+            }
+        }
+    }
+
+    let sess_res = match tokio::time::timeout(
+        timeout_dur,
+        rpc.request(
+            "session/new",
+            new_session_params_with_meta(cwd_str, vec![mcp_server], Some(strict_session_meta())),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            return Err(anyhow!(
+                "admin ACP session/new failed for `{label_program}`: {err:#}"
+            ));
+        }
+        Err(_) => {
+            return Err(anyhow!(
+                "admin ACP session/new timed out after {}s for `{label_program}`",
+                timeout_dur.as_secs()
+            ));
+        }
+    };
+
+    let session_id = match sess_res.get("sessionId").and_then(Value::as_str) {
+        Some(sid) if !sid.is_empty() => sid.to_string(),
+        _ => bail!("admin ACP session/new response missing sessionId"),
+    };
+    Ok((sess_res, session_id, false))
+}
 
 impl AdminAgent {
     /// Creates a new `AdminAgent` backed by `admin` and `cfg`.
@@ -44,6 +200,7 @@ impl AdminAgent {
             recovery: Mutex::new(RecoveryBreaker::default()),
             session_epoch: AtomicU64::new(0),
             cancel_requested: AtomicBool::new(false),
+            suppress_replay: AtomicBool::new(false),
         })
     }
 
@@ -281,6 +438,9 @@ impl AdminAgent {
             }
             guard.take()
         };
+        if let Some(hub) = self.main_hub() {
+            hub.clear_persisted_acp_session();
+        }
         match old {
             Some(session) => {
                 session.shutdown().await;
@@ -307,6 +467,9 @@ impl AdminAgent {
             let mut guard = self.session.lock().await;
             guard.take()
         };
+        if let Some(hub) = self.main_hub() {
+            hub.clear_persisted_acp_session();
+        }
         if let Some(sess) = old_session {
             sess.shutdown().await;
         }
@@ -339,6 +502,35 @@ impl AdminAgent {
         model: Option<String>,
         reasoning: Option<String>,
     ) {
+        struct TurnFinalizeGuard<'a> {
+            agent: &'a AdminAgent,
+            turn_gen: u64,
+            completed: bool,
+        }
+
+        impl Drop for TurnFinalizeGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed
+                    && self.agent.turn_generation.load(Ordering::SeqCst) == self.turn_gen
+                {
+                    *lock_or_recover(&self.agent.active_turn_abort, "active_turn_abort") = None;
+                    self.agent.turn_started_at_ms.store(0, Ordering::SeqCst);
+                    self.agent.busy.store(false, Ordering::SeqCst);
+                    self.agent.emit(json!({
+                        "kind": "turn_done",
+                        "ok": false,
+                        "error": "turn terminated unexpectedly",
+                    }));
+                }
+            }
+        }
+
+        let mut guard = TurnFinalizeGuard {
+            agent: self,
+            turn_gen,
+            completed: false,
+        };
+
         // Taken up front: every attempt replays them and none can leak into a later turn.
         let attachments = std::mem::take(&mut *lock_or_recover(&self.attachments, "attachments"));
         let input = TurnInput {
@@ -349,6 +541,8 @@ impl AdminAgent {
             attachments: &attachments,
         };
         let result = self.run_with_recovery(turn_gen, input).await;
+
+        guard.completed = true;
 
         if self.turn_generation.load(Ordering::SeqCst) != turn_gen {
             return;
@@ -484,25 +678,34 @@ impl AdminAgent {
             None
         };
         let (program, args) = resolve_backend_command(backend, custom_cmd)?;
+        let (plan, account_name, account_lease) =
+            prepare_account_launch(backend, program, args).await?;
+        let label_program = plan.label_program.clone();
 
         let bridge_secret = random_hex_secure(24)?;
         let (bridge_addr, bridge_task) = self.spawn_admin_mcp_bridge(bridge_secret.clone()).await?;
 
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
+        let mut cmd = Command::new(&plan.program);
+        cmd.args(&plan.args)
             .current_dir(&admin_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env(ADMIN_BRIDGE_SECRET_ENV, &bridge_secret)
             .kill_on_drop(true);
+        for key in &plan.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &plan.env_set {
+            cmd.env(key, value);
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
                 bridge_task.abort();
                 return Err(err)
-                    .with_context(|| format!("failed to spawn admin ACP agent `{program}`"));
+                    .with_context(|| format!("failed to spawn admin ACP agent `{label_program}`"));
             }
         };
 
@@ -540,7 +743,7 @@ impl AdminAgent {
         tasks.push(bridge_task);
         tasks.push(stderr_task);
 
-        let timeout_dur = startup_timeout(&program);
+        let timeout_dur = startup_timeout(&label_program);
         let init_res = match tokio::time::timeout(
             timeout_dur,
             rpc.request("initialize", initialize_params_for(false)),
@@ -550,14 +753,14 @@ impl AdminAgent {
             Ok(Ok(v)) => v,
             Ok(Err(err)) => {
                 cleanup_failed_spawn(&mut child, tasks).await;
-                return Err(anyhow!(
-                    "admin ACP initialize failed for `{program}`: {err:#}"
-                ));
+                let msg = format!("admin ACP initialize failed for `{label_program}`: {err:#}");
+                note_account_quota_failure(account_name.as_deref(), &msg);
+                return Err(anyhow!(msg));
             }
             Err(_) => {
                 cleanup_failed_spawn(&mut child, tasks).await;
                 return Err(anyhow!(
-                    "admin ACP initialize timed out after {}s for `{program}`",
+                    "admin ACP initialize timed out after {}s for `{label_program}`",
                     timeout_dur.as_secs()
                 ));
             }
@@ -596,42 +799,38 @@ impl AdminAgent {
         }
 
         let cwd_str = admin_dir.to_string_lossy().into_owned();
-        let sess_res = match tokio::time::timeout(
+        let backend_label = backend.to_string();
+        let persisted = self.main_hub().and_then(|hub| {
+            hub.load_persisted_acp_session(&backend_label, account_name.as_deref())
+        });
+        let (sess_res, session_id, resumed) = match try_load_or_new_session(
+            &rpc,
+            &init_res,
+            &label_program,
+            &cwd_str,
+            mcp_server,
             timeout_dur,
-            rpc.request(
-                "session/new",
-                new_session_params_with_meta(
-                    &cwd_str,
-                    vec![mcp_server],
-                    Some(strict_session_meta()),
-                ),
-            ),
+            persisted.as_ref().map(|p| p.session_id.as_str()),
+            &self.suppress_replay,
         )
         .await
         {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
+            Ok(res) => res,
+            Err(err) => {
                 cleanup_failed_spawn(&mut child, tasks).await;
-                return Err(anyhow!(
-                    "admin ACP session/new failed for `{program}`: {err:#}"
-                ));
-            }
-            Err(_) => {
-                cleanup_failed_spawn(&mut child, tasks).await;
-                return Err(anyhow!(
-                    "admin ACP session/new timed out after {}s for `{program}`",
-                    timeout_dur.as_secs()
-                ));
+                note_account_quota_failure(account_name.as_deref(), &format!("{err:#}"));
+                return Err(err);
             }
         };
 
-        let session_id = match sess_res.get("sessionId").and_then(Value::as_str) {
-            Some(sid) if !sid.is_empty() => sid.to_string(),
-            _ => {
-                cleanup_failed_spawn(&mut child, tasks).await;
-                bail!("admin ACP session/new response missing sessionId");
-            }
-        };
+        if let Some(hub) = self.main_hub()
+            && (!resumed
+                || persisted
+                    .as_ref()
+                    .is_none_or(|p| p.session_id != session_id))
+        {
+            hub.save_persisted_acp_session(&session_id, &backend_label, account_name.as_deref());
+        }
 
         let mut parsed_models = parse_session_models(&sess_res);
         if backend != BackendPreset::Custom {
@@ -675,12 +874,186 @@ impl AdminAgent {
             rpc,
             session_id,
             backend,
-            first_turn: AtomicBool::new(true),
+            account_name,
+            _account_lease: account_lease,
+            first_turn: AtomicBool::new(!resumed),
             child: Some(child),
             tasks,
             _conn_guard: conn_guard,
             prompt_capabilities,
             stderr_tail,
         })
+    }
+
+    pub(super) async fn session_process_exited(&self) -> bool {
+        let mut guard = self.session.lock().await;
+        guard.as_mut().is_some_and(|s| {
+            s.child
+                .as_mut()
+                .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spawns a mock ACP JSON-RPC responder on an in-memory duplex stream.
+    fn mock_rpc(
+        handler: impl Fn(Value) -> Value + Send + 'static,
+    ) -> (RpcClient, tokio::task::JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_r, client_w) = tokio::io::split(client_io);
+        let (server_r, mut server_w) = tokio::io::split(server_io);
+        let (rpc, _req_rx, _notif_rx) = RpcClient::spawn(client_r, client_w);
+        let task = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let resp = handler(req);
+                let mut out = serde_json::to_string(&resp).expect("serialize response");
+                out.push('\n');
+                if server_w.write_all(out.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (rpc, task)
+    }
+
+    #[tokio::test]
+    async fn try_load_reuses_persisted_session_when_supported() {
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&methods);
+        let (rpc, task) = mock_rpc(move |req| {
+            let id = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or("").to_string();
+            seen.lock().unwrap().push(method.clone());
+            match method.as_str() {
+                "session/load" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "sessionId": req["params"]["sessionId"] },
+                }),
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "unexpected method" },
+                }),
+            }
+        });
+
+        let init_res = json!({ "agentCapabilities": { "loadSession": true } });
+        let suppress = AtomicBool::new(false);
+        let (_, sid, resumed) = try_load_or_new_session(
+            &rpc,
+            &init_res,
+            "agy",
+            "/tmp",
+            json!({}),
+            Duration::from_secs(5),
+            Some("persisted-sid-1"),
+            &suppress,
+        )
+        .await
+        .expect("session/load should succeed");
+
+        assert!(resumed);
+        assert_eq!(sid, "persisted-sid-1");
+        assert!(!suppress.load(Ordering::SeqCst));
+        assert_eq!(*methods.lock().unwrap(), vec!["session/load"]);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn try_load_falls_back_to_session_new_when_unsupported() {
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&methods);
+        let (rpc, task) = mock_rpc(move |req| {
+            let id = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or("").to_string();
+            seen.lock().unwrap().push(method.clone());
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "sessionId": "fresh-sid-1" },
+            })
+        });
+
+        let init_res = json!({ "agentCapabilities": { "loadSession": false } });
+        let suppress = AtomicBool::new(false);
+        let (_, sid, resumed) = try_load_or_new_session(
+            &rpc,
+            &init_res,
+            "agy",
+            "/tmp",
+            json!({}),
+            Duration::from_secs(5),
+            Some("persisted-sid-1"),
+            &suppress,
+        )
+        .await
+        .expect("fallback session/new should succeed");
+
+        assert!(!resumed);
+        assert_eq!(sid, "fresh-sid-1");
+        assert!(!suppress.load(Ordering::SeqCst));
+        assert_eq!(*methods.lock().unwrap(), vec!["session/new"]);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn try_load_falls_back_to_session_new_when_load_errors() {
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&methods);
+        let (rpc, task) = mock_rpc(move |req| {
+            let id = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or("").to_string();
+            seen.lock().unwrap().push(method.clone());
+            match method.as_str() {
+                "session/load" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "session not found" },
+                }),
+                "session/new" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "sessionId": "fresh-sid-2" },
+                }),
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "unexpected method" },
+                }),
+            }
+        });
+
+        let init_res = json!({ "agentCapabilities": { "loadSession": true } });
+        let suppress = AtomicBool::new(false);
+        let (_, sid, resumed) = try_load_or_new_session(
+            &rpc,
+            &init_res,
+            "agy",
+            "/tmp",
+            json!({}),
+            Duration::from_secs(5),
+            Some("stale-sid"),
+            &suppress,
+        )
+        .await
+        .expect("fallback session/new should succeed after load failure");
+
+        assert!(!resumed);
+        assert_eq!(sid, "fresh-sid-2");
+        assert!(!suppress.load(Ordering::SeqCst));
+        assert_eq!(
+            *methods.lock().unwrap(),
+            vec!["session/load", "session/new"]
+        );
+        task.abort();
     }
 }

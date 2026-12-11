@@ -142,8 +142,9 @@ pub(super) fn may_change_tags(
 // ---------------------------------------------------------------- handlers
 
 fn parse<T: serde::de::DeserializeOwned>(req: &HttpRequest) -> Result<T, HttpResponse> {
-    serde_json::from_slice(&req.body)
-        .map_err(|e| HttpResponse::error_json(400, &format!("invalid JSON body: {e}")))
+    serde_json::from_slice(&req.body).map_err(|e| {
+        HttpResponse::error_json(400, &redact_secrets(&format!("invalid JSON body: {e}")))
+    })
 }
 
 fn inventory(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> HttpResponse {
@@ -276,10 +277,34 @@ fn sanitize_accounts(value: &mut Value) {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_SETTINGS_PATH: Option<std::path::PathBuf>;
+    static TEST_ACCOUNTS_DIR: Option<std::path::PathBuf>;
+}
+
+fn settings_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Ok(Some(path)) = TEST_SETTINGS_PATH.try_with(Clone::clone) {
+        return path;
+    }
+    harness_agent::settings::default_settings_path()
+}
+
 /// Account quota/usage, sanitized, via the shared cache. Never fails: an unavailable store, a
 /// failed report or a non-serializable result all degrade to `null`. The report type is not
 /// assumed: it is converted with `serde_json::to_value`.
 async fn accounts_usage(refresh: bool) -> Value {
+    #[cfg(test)]
+    if let Ok(Some(dir)) = TEST_ACCOUNTS_DIR.try_with(Clone::clone) {
+        let store = harness_agent::accounts::AccountStore::open(dir);
+        let report = harness_agent::accounts::usage_report(&store, None)
+            .await
+            .unwrap_or_default();
+        let mut value = serde_json::to_value(report).unwrap_or_default();
+        sanitize_accounts(&mut value);
+        return value;
+    }
     ACCOUNTS_CACHE
         .get(refresh, || async {
             let mut value = match harness_agent::accounts::AccountStore::open_default() {
@@ -313,7 +338,63 @@ async fn accounts(
         query_param(req.query.as_deref(), "refresh").as_deref(),
         Some("1" | "true")
     );
-    HttpResponse::json(200, &json!({ "accounts": accounts_usage(refresh).await }))
+    let settings = harness_agent::settings::load_settings_from(&settings_path());
+    HttpResponse::json(
+        200,
+        &json!({
+            "accounts": accounts_usage(refresh).await,
+            "account_strategy": harness_agent::settings::format_account_strategy(settings.account_strategy),
+            "account_strategies": harness_agent::settings::ACCOUNT_STRATEGIES,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateAccountStrategyBody {
+    strategy: String,
+}
+
+async fn update_account_strategy(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+    actor: &AuditActor,
+) -> HttpResponse {
+    if identity.principal.level != AdminLevel::Admin
+        || allowed_workers(app, identity, AdminLevel::Viewer).is_some()
+    {
+        return HttpResponse::error_json(
+            403,
+            "account strategy is available to unscoped admins only",
+        );
+    }
+    let body = match parse::<UpdateAccountStrategyBody>(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let mut probe = harness_agent::settings::HarnessSettings::default();
+    if let Err(err) =
+        harness_agent::settings::apply_account_strategy_setting(&mut probe, &body.strategy)
+    {
+        return HttpResponse::error_json(400, &redact_secrets(&err.to_string()));
+    }
+    let path = settings_path();
+    let strategy = match harness_agent::settings::save_account_strategy_to(&path, &body.strategy) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[accounts] failed to save settings: {err:#}");
+            return HttpResponse::error_json(500, "failed to save settings");
+        }
+    };
+    let formatted = harness_agent::settings::format_account_strategy(strategy);
+    app.core.audit.ok(
+        "accounts.strategy.updated",
+        actor.clone(),
+        Some(formatted.to_string()),
+        json!({ "strategy": formatted }),
+    );
+    HttpResponse::json(200, &json!({ "account_strategy": formatted }))
 }
 
 async fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> HttpResponse {
@@ -381,6 +462,7 @@ pub(super) async fn dispatch(
     app: &AdminAppState,
     req: &HttpRequest,
     identity: &AdminIdentity,
+    actor: &AuditActor,
 ) -> Option<HttpResponse> {
     let rest = req.path.strip_prefix("/api/")?;
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
@@ -404,6 +486,9 @@ pub(super) async fn dispatch(
         },
         ("GET", ["usage"]) => usage(app, req, identity).await,
         ("GET", ["accounts"]) => accounts(app, req, identity).await,
+        ("PATCH", ["accounts", "strategy"]) => {
+            update_account_strategy(app, req, identity, actor).await
+        }
         ("GET", ["jobs"]) => HttpResponse::json(200, &json!({ "jobs": rmm.jobs.list() })),
         ("POST", ["jobs"]) => match parse::<DeploymentJob>(req) {
             Ok(job) => {
@@ -696,5 +781,211 @@ mod tests {
             failing.get(false, || async { json!([1]) }).await,
             json!([1])
         );
+    }
+
+    fn bearer_identity(level: AdminLevel, name: &str) -> AdminIdentity {
+        use crate::admin::auth::{AdminPrincipal, AuthKind};
+        AdminIdentity {
+            kind: AuthKind::Bearer,
+            principal: AdminPrincipal {
+                level,
+                token_id: format!("tk_{name}"),
+                token_name: name.to_string(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn accounts_get_and_patch_strategy_preserve_keys_emit_audit_and_reject_bad_inputs() {
+        use crate::admin::api::{test_app, test_req};
+        use crate::fleet::audit::AuditQuery;
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let accounts_dir = dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        std::fs::write(
+            &settings_file,
+            r#"{"compact_model":"haiku","show_thoughts":true,"design":{"panels":{}}}"#,
+        )
+        .unwrap();
+
+        let app = test_app();
+        let admin = bearer_identity(AdminLevel::Admin, "root");
+        let actor = AuditActor::new("admin_bearer")
+            .token(&admin.principal.token_id, &admin.principal.token_name)
+            .admin_level(admin.principal.level.as_str());
+
+        TEST_SETTINGS_PATH
+            .scope(
+                Some(settings_file.clone()),
+                TEST_ACCOUNTS_DIR.scope(Some(accounts_dir), async {
+                    let resp = dispatch(
+                        &app,
+                        &test_req("GET", "/api/accounts", Value::Null),
+                        &admin,
+                        &actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(resp.status, 200);
+                    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+                    assert_eq!(body["account_strategy"], "failover");
+                    assert_eq!(
+                        body["account_strategies"],
+                        json!([
+                            "failover",
+                            "least_loaded",
+                            "round_robin",
+                            "highest_quota",
+                            "cache_robin"
+                        ])
+                    );
+
+                    // Reject unknown JSON fields (`#[serde(deny_unknown_fields)]`).
+                    let unknown = dispatch(
+                        &app,
+                        &test_req(
+                            "PATCH",
+                            "/api/accounts/strategy",
+                            json!({ "strategy": "cache_robin", "extra": 1 }),
+                        ),
+                        &admin,
+                        &actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(unknown.status, 400);
+
+                    // Reject invalid strategy and redact secrets from error text.
+                    let bad = dispatch(
+                        &app,
+                        &test_req(
+                            "PATCH",
+                            "/api/accounts/strategy",
+                            json!({ "strategy": "mht_0123456789abcdef" }),
+                        ),
+                        &admin,
+                        &actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(bad.status, 400);
+                    let bad_text = String::from_utf8(bad.body).unwrap();
+                    assert!(!bad_text.contains("mht_0123456789abcdef"), "{bad_text}");
+
+                    // Accept canonical `cache_robin` and `sticky_robin` alias -> `cache_robin`.
+                    for input in ["cache_robin", "sticky_robin"] {
+                        let ok = dispatch(
+                            &app,
+                            &test_req(
+                                "PATCH",
+                                "/api/accounts/strategy",
+                                json!({ "strategy": input }),
+                            ),
+                            &admin,
+                            &actor,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(ok.status, 200, "{input}");
+                        let ok_body: Value = serde_json::from_slice(&ok.body).unwrap();
+                        assert_eq!(ok_body["account_strategy"], "cache_robin");
+                    }
+
+                    let after = dispatch(
+                        &app,
+                        &test_req("GET", "/api/accounts", Value::Null),
+                        &admin,
+                        &actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(after.status, 200);
+                    let after_body: Value = serde_json::from_slice(&after.body).unwrap();
+                    assert_eq!(after_body["account_strategy"], "cache_robin");
+                }),
+            )
+            .await;
+
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        assert_eq!(saved["account_strategy"], "cache_robin");
+        assert_eq!(saved["compact_model"], "haiku");
+        assert_eq!(saved["show_thoughts"], true);
+        assert_eq!(saved["design"], json!({"panels": {}}));
+
+        let audits = app.core.audit.recent(&AuditQuery::default());
+        let updated: Vec<_> = audits
+            .iter()
+            .filter(|r| r.action == "accounts.strategy.updated")
+            .collect();
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0].target.as_deref(), Some("cache_robin"));
+    }
+
+    #[tokio::test]
+    async fn accounts_routes_deny_non_admin_and_scoped_callers() {
+        use crate::admin::api::{test_app, test_req};
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let accounts_dir = dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+
+        let app = test_app();
+        app.core
+            .fleet
+            .rmm
+            .groups
+            .add(GroupBinding {
+                id: "g-scoped".into(),
+                subject: "token:scoped-adm".into(),
+                role: AdminLevel::Admin,
+                scope_tags: vec!["dept:finance".into()],
+            })
+            .unwrap();
+
+        let viewer = bearer_identity(AdminLevel::Viewer, "viewer");
+        let operator = bearer_identity(AdminLevel::Operator, "operator");
+        let scoped_admin = bearer_identity(AdminLevel::Admin, "scoped-adm");
+
+        TEST_SETTINGS_PATH
+            .scope(
+                Some(settings_file.clone()),
+                TEST_ACCOUNTS_DIR.scope(Some(accounts_dir), async {
+                    for caller in [&viewer, &operator, &scoped_admin] {
+                        let actor = AuditActor::new("admin_bearer")
+                            .token(&caller.principal.token_id, &caller.principal.token_name)
+                            .admin_level(caller.principal.level.as_str());
+                        for req in [
+                            test_req("GET", "/api/accounts", Value::Null),
+                            test_req(
+                                "PATCH",
+                                "/api/accounts/strategy",
+                                json!({ "strategy": "cache_robin" }),
+                            ),
+                        ] {
+                            let resp = dispatch(&app, &req, caller, &actor).await.unwrap();
+                            assert_eq!(resp.status, 403, "{} {}", req.method, req.path);
+                        }
+                    }
+
+                    for req in [
+                        test_req("GET", "/api/accounts", Value::Null),
+                        test_req(
+                            "PATCH",
+                            "/api/accounts/strategy",
+                            json!({ "strategy": "cache_robin" }),
+                        ),
+                    ] {
+                        let gated = scope_gate(&app, &req, scoped_admin.clone()).unwrap_err();
+                        assert_eq!(gated.status, 403, "{} {}", req.method, req.path);
+                    }
+                }),
+            )
+            .await;
+
+        assert!(!settings_file.exists());
     }
 }

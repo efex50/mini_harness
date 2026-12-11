@@ -2,7 +2,7 @@
 //! authorization-before-removal protection against button hijacking, external resolution sync,
 //! and 10-second expiry sweeping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +32,33 @@ pub enum PendingAction {
     Account(super::accounts::AccountAction),
     /// `/update`: replace the running binaries (Admin + private chat; re-checked on confirm).
     Update(crate::update::UpdateMode),
+    /// `/dangerously-skip-permissions` / `/yolo` (Admin + private chat; re-checked on confirm).
+    YoloEnable {
+        target: super::yolo_cmd::YoloTarget,
+        ttl_mins: u64,
+    },
+    /// `/channel-token` (private Admin DM; re-checked on confirm, as are the variants below).
+    ChannelToken {
+        cap: super::acl::ChatCap,
+    },
+    /// `/allow-user`.
+    AllowUser {
+        target: super::acl::UserTarget,
+        role: super::acl::UserRole,
+    },
+    /// `/revoke-user`.
+    RevokeUser {
+        target: super::acl::UserTarget,
+    },
+    /// `/revoke-chat`.
+    RevokeChat {
+        chat_id: i64,
+    },
+    /// Confirmation card of a claimed `@username`.
+    BindUser {
+        user_id: i64,
+        username_lc: String,
+    },
 }
 
 /// Result returned by [`crate::telegram::TelegramHub::ask`].
@@ -146,10 +173,53 @@ pub enum ExternalTarget<'a> {
     Provision(&'a str),
 }
 
+impl ExternalTarget<'_> {
+    fn key(self) -> String {
+        match self {
+            ExternalTarget::WorkerApproval(id) => format!("worker:{id}"),
+            ExternalTarget::Enrollment(id) => format!("enroll:{id}"),
+            ExternalTarget::Pairing(id) => format!("pair:{id}"),
+            ExternalTarget::AgentApproval(id) => format!("agent:{id}"),
+            ExternalTarget::Provision(id) => format!("provision:{id}"),
+        }
+    }
+}
+
+/// Returns the external sync key for an approval/enrollment/pairing/provision interaction.
+pub fn external_target_of(kind: &InteractionKind) -> Option<ExternalTarget<'_>> {
+    match kind {
+        InteractionKind::WorkerApproval { approval_id, .. } => {
+            Some(ExternalTarget::WorkerApproval(approval_id))
+        }
+        InteractionKind::Enrollment { worker_id } => Some(ExternalTarget::Enrollment(worker_id)),
+        InteractionKind::Pairing { pair_id, .. } => Some(ExternalTarget::Pairing(pair_id)),
+        InteractionKind::AgentApproval { req_id, .. } => {
+            Some(ExternalTarget::AgentApproval(req_id))
+        }
+        InteractionKind::Provision { id, .. } => Some(ExternalTarget::Provision(id)),
+        _ => None,
+    }
+}
+
+/// Formats a resolved/expired approval card cleanly in place (softening any stale
+/// `"Approval Required"` or `"Approval Needed"` urgency header while preserving the ID/tool/summary audit trail).
+pub fn format_resolved_card_html(base_html: &str, status_line: &str) -> String {
+    let header_cleaned = if base_html.contains("Approval Required") {
+        base_html.replacen("Approval Required", "Approval", 1)
+    } else {
+        base_html.replacen("Approval Needed", "Approval", 1)
+    };
+    format!("{header_cleaned}\n\n{status_line}")
+}
+
+const RECENTLY_RESOLVED_CAP: usize = 256;
+
 /// Thread-safe store of active inline-button nonces.
 #[derive(Default)]
 pub struct InteractionStore {
     entries: Mutex<HashMap<String, PendingInteraction>>,
+    /// Bounded ring of recently resolved external targets to suppress late/raced cards.
+    recently_resolved: Mutex<VecDeque<String>>,
 }
 
 impl InteractionStore {
@@ -293,35 +363,72 @@ impl InteractionStore {
         }
     }
 
+    /// Records `target` as resolved so delayed or racing card sends are suppressed.
+    pub fn mark_resolved(&self, target: ExternalTarget<'_>) {
+        let key = target.key();
+        let mut ring = self
+            .recently_resolved
+            .lock()
+            .expect("interact resolved lock poisoned");
+        if ring.iter().any(|k| k == &key) {
+            return;
+        }
+        if ring.len() >= RECENTLY_RESOLVED_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(key);
+    }
+
+    /// Returns `true` if `target` was recently resolved (via Telegram button or external sync).
+    pub fn was_recently_resolved(&self, target: ExternalTarget<'_>) -> bool {
+        let key = target.key();
+        let ring = self
+            .recently_resolved
+            .lock()
+            .expect("interact resolved lock poisoned");
+        ring.iter().any(|k| k == &key)
+    }
+
+    /// Returns `true` when `chat_id` already has a live (unexpired) card for `target`.
+    pub fn has_active_external(
+        &self,
+        chat_id: i64,
+        target: ExternalTarget<'_>,
+        now: Instant,
+    ) -> bool {
+        let map = self.entries.lock().expect("interact lock poisoned");
+        map.values().any(|entry| {
+            entry.chat_id == chat_id
+                && entry.expires_at > now
+                && external_target_of(&entry.kind) == Some(target)
+        })
+    }
+
+    /// Removes any remaining interactions whose nonces are in `nonces`, returning
+    /// `(chat_id, message_id, base_html)` for cleanup.
+    pub fn remove_by_nonces(&self, nonces: &[String]) -> Vec<(i64, i64, String)> {
+        if nonces.is_empty() {
+            return Vec::new();
+        }
+        let mut map = self.entries.lock().expect("interact lock poisoned");
+        let mut out = Vec::new();
+        for nonce in nonces {
+            if let Some(entry) = map.remove(nonce) {
+                out.push((entry.chat_id, entry.message_id, entry.base_html));
+            }
+        }
+        out
+    }
+
     /// Removes all pending entries matching `target` (e.g. when resolved in the Web UI),
     /// returning `(chat_id, message_id, base_html)` for each message to edit.
     pub fn remove_by_external(&self, target: ExternalTarget<'_>) -> Vec<(i64, i64, String)> {
+        self.mark_resolved(target);
         let mut map = self.entries.lock().expect("interact lock poisoned");
         let matched: Vec<String> = map
             .iter()
             .filter_map(|(nonce, entry)| {
-                let is_match = match (&entry.kind, target) {
-                    (
-                        InteractionKind::WorkerApproval { approval_id, .. },
-                        ExternalTarget::WorkerApproval(id),
-                    ) => approval_id == id,
-                    (InteractionKind::Enrollment { worker_id }, ExternalTarget::Enrollment(id)) => {
-                        worker_id == id
-                    }
-                    (InteractionKind::Pairing { pair_id, .. }, ExternalTarget::Pairing(id)) => {
-                        pair_id == id
-                    }
-                    (
-                        InteractionKind::AgentApproval { req_id, .. },
-                        ExternalTarget::AgentApproval(id),
-                    ) => req_id == id,
-                    (
-                        InteractionKind::Provision { id: pending, .. },
-                        ExternalTarget::Provision(id),
-                    ) => pending == id,
-                    _ => false,
-                };
-                is_match.then(|| nonce.clone())
+                (external_target_of(&entry.kind) == Some(target)).then(|| nonce.clone())
             })
             .collect();
 

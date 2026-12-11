@@ -374,10 +374,19 @@ fn canonical_harness_tool(name: &str) -> Option<&'static str> {
         "shell" => Some("shell"),
         "subagent" => Some("subagent"),
         "fleet" => Some("fleet"),
+        crate::tools::container::CONTAINER_RUN_TOOL => {
+            Some(crate::tools::container::CONTAINER_RUN_TOOL)
+        }
         crate::tools::SCOPE_REQUEST_TOOL => Some(crate::tools::SCOPE_REQUEST_TOOL),
         crate::tools::DESIGN_REVIEW_TOOL => Some(crate::tools::DESIGN_REVIEW_TOOL),
         crate::tools::DESIGN_EDIT_TOOL => Some(crate::tools::DESIGN_EDIT_TOOL),
         crate::tools::SKILL_READ_TOOL => Some(crate::tools::SKILL_READ_TOOL),
+        crate::tools::web::WEB_SEARCH_TOOL => Some(crate::tools::web::WEB_SEARCH_TOOL),
+        crate::tools::web::WEB_FETCH_TOOL => Some(crate::tools::web::WEB_FETCH_TOOL),
+        crate::tools::browser::BROWSER_TOOL => Some(crate::tools::browser::BROWSER_TOOL),
+        crate::tools::tg_reply::TELEGRAM_REPLY_TOOL => {
+            Some(crate::tools::tg_reply::TELEGRAM_REPLY_TOOL)
+        }
         _ => None,
     }
 }
@@ -2280,5 +2289,25 @@ mod tests {
         sanitize_client_session_meta(&mut params2, true);
         assert!(params2.get("_meta").is_none());
         assert_eq!(params2["cwd"], json!("/w"));
+    }
+
+    #[test]
+    fn tg_reply_is_canonical_harness_tool() {
+        assert_eq!(
+            canonical_harness_tool("telegram_reply"),
+            Some("telegram_reply")
+        );
+        assert_eq!(
+            canonical_harness_tool(" TELEGRAM_REPLY "),
+            Some("telegram_reply")
+        );
+        assert_eq!(
+            is_harness_mcp_tool(
+                "mcp__mini-harness__telegram_reply",
+                &json!({ "text": "hello" }),
+                &Value::Null
+            ),
+            Some("telegram_reply")
+        );
     }
 }

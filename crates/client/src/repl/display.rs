@@ -361,6 +361,7 @@ pub(super) async fn print_status(
     println!("  model:          {model}{reasoning_suffix}");
     println!("  cwd:            {}", guard.root().display());
     println!("  mode:           {mode}");
+    println!("  net:            {}", guard.scope().net_policy());
     println!("  built-in tools: {policy}");
     println!(
         "  thoughts:       {}",

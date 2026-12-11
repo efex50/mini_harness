@@ -8,3 +8,8 @@ __pycache__/
 /server.pid
 
 .rustup/
+
+# Tool caches/state written by sandboxed agents when HOME points into the repo
+/.bun/
+/.cache/
+/.local/

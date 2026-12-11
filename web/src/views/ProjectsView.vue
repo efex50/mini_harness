@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { apiCreateProject, apiDeleteProject, apiListProjects, apiUpdateProject } from '@/api/http';
+import {
+  apiCreateProject,
+  apiDeleteProject,
+  apiListProjects,
+  apiUpdateProject,
+  setProjectNetPolicy,
+  setProjectPodmanPolicy,
+} from '@/api/http';
 import { useFleetStore } from '@/stores/fleet';
 import { useSessionStore } from '@/stores/session';
 import { useToastsStore } from '@/stores/toasts';
-import type { Project, ProjectSpec } from '@/types/api';
+import type { NetPolicy, PodmanPolicy, Project, ProjectSpec } from '@/types/api';
 
 const session = useSessionStore();
 const fleet = useFleetStore();
@@ -21,6 +28,9 @@ const editingId = ref<string | null>(null);
 const untilText = ref('');
 const dangerAck = ref(false);
 const deleteArmed = ref('');
+const policyBusy = ref<Record<string, boolean>>({});
+
+const POLICY_OPTIONS: readonly NetPolicy[] = ['off', 'ask', 'on'];
 
 const isAutoAll = computed(() => form.value?.permission.mode === 'auto-all');
 
@@ -51,6 +61,62 @@ function escapeSummary(p: Project): string {
   if (mode !== 'preapproved') return mode;
   const list = grants.map((g) => `${g.access} ${g.path} (${g.ttl_secs}s)`).join(', ');
   return `preapproved: ${list || 'no grants'}`;
+}
+
+function netPolicy(p: Project): NetPolicy {
+  return p.escape.net_policy ?? 'off';
+}
+
+function podmanPolicy(p: Project): PodmanPolicy {
+  return p.escape.podman_policy ?? 'off';
+}
+
+function policyBadgeClass(value: NetPolicy | PodmanPolicy): string {
+  if (value === 'on') return 'badge-emerald';
+  if (value === 'ask') return 'badge-amber';
+  return '';
+}
+
+function isPolicyBusy(id: string, kind: 'net' | 'podman'): boolean {
+  return Boolean(policyBusy.value[`${id}:${kind}`]);
+}
+
+async function onPolicyChange(
+  p: Project,
+  kind: 'net' | 'podman',
+  event: Event
+): Promise<void> {
+  const select = event.target as HTMLSelectElement;
+  const next = select.value as NetPolicy | PodmanPolicy;
+  const current = kind === 'net' ? netPolicy(p) : podmanPolicy(p);
+  if (next === current) return;
+
+  const key = `${p.id}:${kind}`;
+  if (policyBusy.value[key]) {
+    select.value = current;
+    return;
+  }
+
+  policyBusy.value[key] = true;
+  try {
+    const res =
+      kind === 'net'
+        ? await setProjectNetPolicy(p.id, next)
+        : await setProjectPodmanPolicy(p.id, next);
+    const idx = projects.value.findIndex((item) => item.id === p.id);
+    if (idx >= 0) projects.value[idx] = res.project;
+    if (form.value && editingId.value === p.id) {
+      form.value.escape.net_policy = res.project.escape.net_policy;
+      form.value.escape.podman_policy = res.project.escape.podman_policy;
+    }
+    const label = kind === 'net' ? 'net_policy' : 'podman_policy';
+    toasts.pushToast('Policy updated', `${p.id} ${label}: ${res.previous} → ${next}`, 'success');
+  } catch (err) {
+    select.value = current;
+    toasts.pushToast('Policy update failed', message(err, 'Failed to update policy'), 'error');
+  } finally {
+    delete policyBusy.value[key];
+  }
 }
 
 /** Unix seconds to the local-time value of a `datetime-local` input. */
@@ -84,6 +150,10 @@ function openForm(project?: Project): void {
     escape: {
       mode: project?.escape.mode ?? 'ask',
       grants: (project?.escape.grants ?? []).map((g) => ({ ...g })),
+      ...(project?.escape.net_policy !== undefined ? { net_policy: project.escape.net_policy } : {}),
+      ...(project?.escape.podman_policy !== undefined
+        ? { podman_policy: project.escape.podman_policy }
+        : {}),
     },
     workflow_default: project?.workflow_default ?? null,
     status: project?.status ?? 'active',
@@ -351,6 +421,12 @@ onMounted(() => void load());
               <span v-if="p.permission.mode === 'auto-all'" class="nav-badge badge-danger-loud">
                 AUTO-ALL / UNATTENDED
               </span>
+              <span class="nav-badge mono" :class="policyBadgeClass(netPolicy(p))" title="Network escape policy">
+                net: {{ netPolicy(p) }}
+              </span>
+              <span class="nav-badge mono" :class="policyBadgeClass(podmanPolicy(p))" title="Podman escape policy">
+                podman: {{ podmanPolicy(p) }}
+              </span>
             </div>
             <div v-if="session.isAdmin" class="rmm-action-row">
               <button type="button" class="btn btn-secondary btn-xs" @click="openForm(p)">Edit</button>
@@ -379,6 +455,32 @@ onMounted(() => void load());
             </span>
           </div>
           <div class="text-xs">Escape: {{ escapeSummary(p) }}</div>
+          <div v-if="session.isAdmin" class="decision-options text-xs">
+            <label class="decision-options">
+              <span class="text-muted">net_policy</span>
+              <select
+                class="select select-sm mono"
+                :value="netPolicy(p)"
+                :disabled="isPolicyBusy(p.id, 'net')"
+                :aria-label="`Network policy for ${p.id}`"
+                @change="onPolicyChange(p, 'net', $event)"
+              >
+                <option v-for="opt in POLICY_OPTIONS" :key="opt" :value="opt">{{ opt }}</option>
+              </select>
+            </label>
+            <label class="decision-options">
+              <span class="text-muted">podman_policy</span>
+              <select
+                class="select select-sm mono"
+                :value="podmanPolicy(p)"
+                :disabled="isPolicyBusy(p.id, 'podman')"
+                :aria-label="`Podman policy for ${p.id}`"
+                @change="onPolicyChange(p, 'podman', $event)"
+              >
+                <option v-for="opt in POLICY_OPTIONS" :key="opt" :value="opt">{{ opt }}</option>
+              </select>
+            </label>
+          </div>
         </section>
       </div>
     </template>

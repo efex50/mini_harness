@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, bail};
 use harness_core::fleet::redact::redact_secrets;
+use serde::{Deserialize, Serialize};
 use workflow_core::ArtifactKey;
 
 use crate::history::HistoryStore;
@@ -15,6 +16,16 @@ pub const MEMORY_TOTAL_MAX_BYTES: usize = 64 * 1024;
 pub const MEMORY_ENTRY_MAX_BYTES: usize = 4 * 1024;
 const READ_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MEMORY_INDEX: &str = "MEMORY.md";
+const ACP_SESSION_FILE: &str = "acp_session.json";
+
+/// Persisted ACP session metadata for restarting the Main Agent via `session/load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAcpSession {
+    pub session_id: String,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
 
 pub struct MainAgentStore {
     root: PathBuf,
@@ -259,6 +270,47 @@ impl MainAgentStore {
         out
     }
 
+    /// Atomically persists the active ACP session metadata with mode 0600.
+    pub fn save_acp_session(&self, session: &PersistedAcpSession) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(session)?;
+        self.write(ACP_SESSION_FILE, &bytes)
+    }
+
+    /// Reads the persisted ACP session metadata, returning `Ok(None)` when absent.
+    pub fn load_acp_session(&self) -> anyhow::Result<Option<PersistedAcpSession>> {
+        let Some(bytes) = self.read(ACP_SESSION_FILE)? else {
+            return Ok(None);
+        };
+        let session = serde_json::from_slice(&bytes)
+            .with_context(|| format!("corrupt `{ACP_SESSION_FILE}`"))?;
+        Ok(Some(session))
+    }
+
+    /// Returns the persisted ACP session only when it matches `(backend, account)`.
+    pub fn load_matching_acp_session(
+        &self,
+        backend: &str,
+        account: Option<&str>,
+    ) -> Option<PersistedAcpSession> {
+        let session = self.load_acp_session().ok()??;
+        if session.session_id.is_empty()
+            || session.backend != backend
+            || session.account.as_deref() != account
+        {
+            return None;
+        }
+        Some(session)
+    }
+
+    /// Deletes any persisted ACP session metadata file.
+    pub fn clear_acp_session(&self) {
+        let path = self.root.join(ACP_SESSION_FILE);
+        if refuse_symlink(&path).is_err() {
+            return;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
     /// Where a workflow artifact lives, relative to the store root.
     pub fn artifact_path(design_id: &str, key: &ArtifactKey) -> anyhow::Result<String> {
         if !valid_slug(design_id) {
@@ -339,5 +391,52 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("f"), store.root().join("leak")).unwrap();
         assert!(store.write("leak", b"x").is_err());
         assert!(store.read("leak").is_err());
+    }
+
+    #[test]
+    fn acp_session_roundtrip_permissions_and_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MainAgentStore::new(dir.path().join("main_agent"));
+        assert!(store.load_acp_session().unwrap().is_none());
+
+        let saved = PersistedAcpSession {
+            session_id: "sess-abc-123".to_string(),
+            backend: "agy".to_string(),
+            account: Some("work".to_string()),
+        };
+        store.save_acp_session(&saved).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.root().join(ACP_SESSION_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        assert_eq!(store.load_acp_session().unwrap(), Some(saved.clone()));
+        assert_eq!(
+            store.load_matching_acp_session("agy", Some("work")),
+            Some(saved)
+        );
+        // Backend mismatch invalidates reuse.
+        assert!(
+            store
+                .load_matching_acp_session("claude", Some("work"))
+                .is_none()
+        );
+        // Account mismatch invalidates reuse.
+        assert!(
+            store
+                .load_matching_acp_session("agy", Some("personal"))
+                .is_none()
+        );
+        assert!(store.load_matching_acp_session("agy", None).is_none());
+
+        store.clear_acp_session();
+        assert!(store.load_acp_session().unwrap().is_none());
     }
 }

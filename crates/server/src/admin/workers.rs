@@ -71,6 +71,16 @@ pub struct WorkerCancelBody {
     pub exec_id: Option<String>,
 }
 
+/// Normalizes an admin worker prompt timeout: `Some(0)` disables timeout (unlimited),
+/// `None` defaults to 1800s, and positive values are clamped to `10..=7200`.
+pub(crate) fn normalize_prompt_timeout_secs(raw: Option<u64>) -> u64 {
+    match raw {
+        Some(0) => 0,
+        Some(secs) => secs.clamp(10, 7200),
+        None => 1800,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct HubLimits {
     ring_max_events: usize,
@@ -304,7 +314,7 @@ impl AdminWorkerHub {
             backend: backend.clone(),
             model: model.clone(),
             reasoning: reasoning.clone(),
-            timeout_secs: body.timeout_secs.unwrap_or(1800).clamp(10, 7200),
+            timeout_secs: normalize_prompt_timeout_secs(body.timeout_secs),
             queue_secs: 10,
             show_thoughts: body.show_thoughts,
             advisor: None,
@@ -926,5 +936,14 @@ mod tests {
             normalize_fleet_event(json!({"type": "tool", "name": "ls", "is_error": false})),
             json!({"kind": "tool", "name": "ls", "is_error": false})
         );
+    }
+
+    #[test]
+    fn normalize_prompt_timeout_secs_preserves_zero_and_clamps_positive() {
+        assert_eq!(normalize_prompt_timeout_secs(Some(0)), 0);
+        assert_eq!(normalize_prompt_timeout_secs(None), 1800);
+        assert_eq!(normalize_prompt_timeout_secs(Some(1)), 10);
+        assert_eq!(normalize_prompt_timeout_secs(Some(600)), 600);
+        assert_eq!(normalize_prompt_timeout_secs(Some(99_999)), 7200);
     }
 }

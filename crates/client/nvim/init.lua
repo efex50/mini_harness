@@ -72,6 +72,8 @@ for group, link in pairs({
   MhQuotaOk = 'DiagnosticOk',
   MhQuotaWarn = 'DiagnosticWarn',
   MhQuotaCrit = 'DiagnosticError',
+  MhFileLink = 'Underlined',
+  MhFileLinkTarget = 'Visual',
 }) do
   vim.api.nvim_set_hl(0, group, { link = link, default = true })
 end
@@ -87,8 +89,10 @@ local function load(name)
 end
 
 local logger = load('logger')
+local safe = load('safe')
 local rpc = load('rpc')
 local diff = load('diff')
+local file_link = load('file_link')
 local chat = load('chat')
 local prompt = load('prompt')
 local picker = load('picker')
@@ -174,6 +178,7 @@ local function apply_workspace_root(root)
     return
   end
   workspace_root = root
+  file_link.setup({ workspace_root = root })
   chat.setup({ workspace_root = root })
   debug.setup({ workspace_root = root })
   shell.setup({ workspace_root = root })
@@ -248,21 +253,29 @@ function _G.MhTabline()
   local current = current_tab()
   for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
     local number = vim.api.nvim_tabpage_get_number(tab)
-    local info = info_for(tab)
-    local server = info.server or info.profile or info.target or 'local'
-    local model = info.model or 'model'
-    local active = store.is_active(tab)
-    local marker
-    if active then
-      marker = store.spinner_frame() .. ((tab ~= current and info.unread) and '•' or '')
-    elseif tab ~= current and info.unread then
-      marker = '•'
-    elseif tab == current then
-      marker = '●'
+    local file_meta = vim.t[tab].mh_file_link
+    local label
+    if type(file_meta) == 'table' and file_meta.label then
+      local mode_tag = file_meta.readonly and 'RO' or 'EDIT'
+      local marker = tab == current and '●' or '○'
+      label = ('[%d %s·%s %s]'):format(number, esc(file_meta.label), mode_tag, marker)
     else
-      marker = '○'
+      local info = info_for(tab)
+      local server = info.server or info.profile or info.target or 'local'
+      local model = info.model or 'model'
+      local active = store.is_active(tab)
+      local marker
+      if active then
+        marker = store.spinner_frame() .. ((tab ~= current and info.unread) and '•' or '')
+      elseif tab ~= current and info.unread then
+        marker = '•'
+      elseif tab == current then
+        marker = '●'
+      else
+        marker = '○'
+      end
+      label = ('[%d %s·%s %s]'):format(number, esc(server), esc(model), marker)
     end
-    local label = ('[%d %s·%s %s]'):format(number, esc(server), esc(model), marker)
     if tab == current then
       parts[#parts + 1] = '%#TabLineSel# ' .. label .. ' %#TabLine#'
     else
@@ -273,14 +286,29 @@ function _G.MhTabline()
 end
 
 function _G.MhWinbar()
+  local w = tonumber(vim.g.statusline_winid) or 0
+  local wbuf = (w ~= 0 and vim.api.nvim_win_is_valid(w))
+      and vim.api.nvim_win_get_buf(w)
+    or vim.api.nvim_get_current_buf()
+  local ro = vim.b[wbuf].mh_file_link_readonly
+  if ro ~= nil then
+    local path = vim.b[wbuf].mh_file_link_path or vim.api.nvim_buf_get_name(wbuf)
+    local name = path ~= '' and vim.fs.basename(path) or 'file'
+    local tag = ro and '[RO] │ e / :MhEditFile to edit │ q close' or '[EDIT]'
+    return (' %s %s %%='):format(esc(name), tag)
+  end
   local tab = current_tab()
   local info = info_for(tab)
   local pieces = {
     esc(info.target or info.server or info.profile or 'local'),
     esc(info.model or 'model'),
-    esc(info.mode or info.permission_mode or 'auto-read'),
-    status_label(tab),
   }
+  local qsrc = info.quota_source
+  if type(qsrc) == 'string' and qsrc ~= '' then
+    pieces[#pieces + 1] = '⚡' .. esc(qsrc)
+  end
+  pieces[#pieces + 1] = esc(info.mode or info.permission_mode or 'auto-read')
+  pieces[#pieces + 1] = status_label(tab)
   local tokens = info.tokens or info.token_count or info.usage
   if tokens ~= nil and tokens ~= '' then
     pieces[#pieces + 1] = esc(tokens) .. ' tok'
@@ -452,6 +480,7 @@ local function apply_op(op, tab)
     chat.begin_block(id, {
       kind = op.block_kind or op.role or op.item_kind or op.kind,
       title = op.title,
+      prefenced = op.prefenced == true,
       model = op.model,
       time = op.time,
       tokens = op.tokens or op.tok,
@@ -461,6 +490,10 @@ local function apply_op(op, tab)
     if text ~= nil and text ~= '' then
       chat.append(id, text, tab)
     end
+    return true
+  end
+  if kind == 'title' then
+    chat.set_title(id, op.title, tab)
     return true
   end
   if kind == 'set' or kind == 'replace' then
@@ -496,12 +529,14 @@ end
 
 local function apply_blocks(blocks, tab)
   chat.clear(tab)
-  for _, block in ipairs(blocks or {}) do
+  for _, block in ipairs(safe.tbl(blocks)) do
+    block = safe.tbl(block)
     local id = block.id or block.block_id or block.key
     if id then
       chat.begin_block(id, {
         kind = block.kind or block.role,
         title = block.title,
+        prefenced = block.prefenced == true,
         model = block.model,
         time = block.time,
         tokens = block.tokens or block.tok,
@@ -520,9 +555,9 @@ end
 
 local function replace_chat_lines(tab, start_row, end_row, lines)
   local buf = chat.get(tab)
-  vim.bo[buf].modifiable = true
-  pcall(vim.api.nvim_buf_set_lines, buf, start_row or 0, end_row or -1, false, lines or { '' })
-  vim.bo[buf].modifiable = false
+  safe.set_lines(buf, tonumber(start_row) or 0, tonumber(end_row) or -1, lines or { '' })
+  safe.set_bo(buf, 'modifiable', false)
+  chat.refresh_links(tab)
 end
 
 local function op_streaming_state(op, tab)
@@ -554,6 +589,7 @@ local function op_streaming_state(op, tab)
 end
 
 function on_view_patch(params)
+  params = safe.tbl(params)
   local tab = resolve_tab(params.tab)
   if params.panel and params.panel ~= 'chat' then
     on_panel_update(params)
@@ -607,6 +643,7 @@ local function top_level_quota(params)
 end
 
 local function on_view_snapshot(params)
+  params = safe.tbl(params)
   local tab = resolve_tab(params.tab)
   if type(params.blocks) == 'table' then
     apply_blocks(params.blocks, tab)
@@ -656,16 +693,36 @@ local function dispatch_log_stats(stats)
   })
 end
 
+local refresh_queue_popup
+
+local function on_activity_update(params)
+  params = params or {}
+  local tab = resolve_tab(params.tab)
+  store.dispatch({
+    type = 'tab_activity',
+    tab = tab,
+    tool = params.tool,
+    plan = params.plan,
+    has_tool = params.tool ~= nil,
+    has_plan = params.plan ~= nil,
+  })
+end
+
 function on_status_update(params)
   params = params or {}
   if type(params.tabs) == 'table' then
     for id, value in pairs(params.tabs) do
       if type(value) == 'table' then
+        local t = resolve_tab(id)
         store.dispatch({
           type = 'tab_status',
-          tab = resolve_tab(id),
+          tab = t,
           status = value,
         })
+        if value.queued ~= nil or type(value.queued_items) == 'table' then
+          local q = type(value.queued_items) == 'table' and #value.queued_items or tonumber(value.queued) or 0
+          prompt.set_queue_count(t, q)
+        end
       end
     end
   end
@@ -683,6 +740,13 @@ function on_status_update(params)
     tab = tab,
     status = copy,
   })
+  if copy.queued ~= nil or type(copy.queued_items) == 'table' then
+    local q = type(copy.queued_items) == 'table' and #copy.queued_items or tonumber(copy.queued) or 0
+    prompt.set_queue_count(tab, q)
+  end
+  if refresh_queue_popup then
+    refresh_queue_popup(tab)
+  end
 
   local workers = status.workers
   if type(workers) == 'table' then
@@ -708,15 +772,29 @@ end
 
 local open_backend_picker
 
+local function refresh_accounts(backend, cb)
+  rpc.accounts_usage(backend, function(err, result)
+    if err then
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+      return
+    end
+    cb(result)
+  end)
+end
+
 local function on_ui_intent(params)
-  params = params or {}
+  params = safe.tbl(params)
   local tab = resolve_tab(params.tab)
   local id = params.intent_id or params.picker_id or params.pick_id or params.id
     or ('i' .. tostring(tab_id(tab)))
   local items = params.items or params.choices or params.options or {}
   local is_model = (params.command or params.kind) == 'model'
+  local groups = type(params.groups) == 'table' and params.groups or nil
   local function result(payload)
     payload.picker_id = id
+    if is_model and type(id) == 'number' then
+      payload.id = id
+    end
     if params.request_id ~= nil then
       payload.request_id = params.request_id
     end
@@ -736,14 +814,31 @@ local function on_ui_intent(params)
     on_switch_backend = is_model and function()
       open_backend_picker()
     end or nil,
-    on_select = function(item, value)
+    groups = groups,
+    on_refresh_accounts = groups and refresh_accounts or nil,
+    on_select = function(item, value, reasoning, meta)
       active_pickers[id] = nil
+      meta = safe.tbl(meta)
+      if meta.kind == 'account' then
+        result({ kind = 'account', backend = meta.backend, account = meta.account })
+        return
+      end
       local selected = value ~= nil and value or picker_value(item)
-      result({ selected = selected, value = value, item = item })
+      local payload = { selected = selected, value = value, item = item }
+      if is_model then
+        payload.kind = 'model'
+        payload.backend = meta.backend
+        payload.model = meta.model
+        payload.reasoning = reasoning
+        -- The bridge reads a missing account as "auto", so repeat the
+        -- committed choice when the user did not change it.
+        payload.account = meta.account or meta.current_account
+      end
+      result(payload)
     end,
     on_cancel = function()
       active_pickers[id] = nil
-      result({ cancelled = true })
+      result({ cancelled = true, kind = is_model and 'cancel' or nil })
     end,
   })
   active_pickers[id] = handle
@@ -1146,6 +1241,7 @@ local handlers = {
   ['view/patch'] = on_view_patch,
   ['view/snapshot'] = on_view_snapshot,
   ['status/update'] = on_status_update,
+  ['activity/update'] = on_activity_update,
   ['history/snapshot'] = function(params)
     prompt.apply_history(params or {}, resolve_tab((params or {}).tab))
   end,
@@ -1230,6 +1326,18 @@ prompt.setup({
         if not is_slash then
           store.dispatch({ type = 'tab_status', tab = tab, status = { busy = false } })
         end
+        notify(err.message or tostring(err), vim.log.levels.ERROR)
+      end
+    end)
+  end),
+  on_submit_now = logger.wrap('prompt submit_now', function(tab, text)
+    local id = tab_id(tab)
+    local is_slash = vim.trim(text):sub(1, 1) == '/'
+    if not is_slash then
+      store.dispatch({ type = 'tab_optimistic_busy', tab = tab })
+    end
+    rpc.repl_submit_now(id, text, function(err)
+      if err then
         notify(err.message or tostring(err), vim.log.levels.ERROR)
       end
     end)
@@ -1626,6 +1734,9 @@ local function refresh()
   rpc.log_resync(tab, {})
 end
 
+-- Defined further down; the dashboard menu reaches both.
+local open_sessions, open_palette
+
 local function open_dashboard(initial_tab)
   if volt_dashboard.is_open() then
     volt_dashboard.close()
@@ -1648,6 +1759,18 @@ local function open_dashboard(initial_tab)
     end,
     on_mode = function()
       close_then(open_mode_picker)
+    end,
+    on_sessions = function()
+      close_then(open_sessions)
+    end,
+    on_palette = function()
+      close_then(open_palette)
+    end,
+    on_settings_get = function(cb)
+      rpc.settings_get(cb)
+    end,
+    on_settings_update = function(params, cb)
+      rpc.settings_update(params, cb)
     end,
     on_debug = function()
       close_then(function()
@@ -1688,7 +1811,7 @@ local function toggle_terminal()
   float_term.toggle({ cwd = cwd })
 end
 
-local function open_palette()
+function open_palette()
   palette.open({
     catalog = current_catalog(),
     on_execute = logger.wrap('palette execute', submit_slash),
@@ -1829,7 +1952,7 @@ local function show_sessions(sessions)
   end), { buffer = view.handle.list_buf, silent = true, nowait = true, desc = 'resume in new tab' })
 end
 
-local function open_sessions()
+function open_sessions()
   sessions_request = sessions_request + 1
   local serial = sessions_request
   rpc.sessions_list(tab_id(current_tab()), { limit = 100 }, logger.wrap('sessions list', function(err, result)
@@ -1860,6 +1983,7 @@ local HELP_LINES = {
   '  <Space>t  :MhTerm        floating terminal (hide keeps it running)',
   '  <Space>c  :MhPalette     command palette (<C-e> edit in prompt)',
   '  <Space>h  :MhSessions    saved sessions (<CR> resume, <C-t> new tab)',
+  '  <Space>q  :MhQueue       queued prompts (<CR>/s send now, d drop)',
   '  <C-CR> / <M-CR> / <CR>   send prompt (Insert: <C-CR>/<M-CR>/<C-s>, Normal: <CR>)',
   '            :MhQuit / :qa  quit mini-harness UI (/exit, /quit, :MhExit)',
   '',
@@ -1882,7 +2006,8 @@ local HELP_LINES = {
   '',
   '  prompt: <C-CR>/<M-CR>/<C-s> send (Insert) / <CR> (Normal), <Tab> complete, <C-p>/<C-n> history',
   '  diff:   a allow once, s session, e edited, r deny, q close',
-  '  chat:   i/a/o write in prompt, <CR>/za toggle fold, gf open file',
+  '  chat:   i/a/o write in prompt, <CR>/za toggle fold, <CR>/gf/click open link',
+  '  file:   e / :MhEditFile enable edit (with confirm), q close readonly tab',
   '  log:    1..5 level, T target, F follow, <CR> detail, C clear, E export',
   '  cast:   Space pause, arrows seek, <> speed, 0..9 percent, q quit',
   '',
@@ -1892,9 +2017,7 @@ local HELP_LINES = {
 local help_win, help_buf
 
 local function close_help()
-  if help_win and vim.api.nvim_win_is_valid(help_win) then
-    pcall(vim.api.nvim_win_close, help_win, true)
-  end
+  safe.close_win(help_win, true)
   help_win = nil
 end
 
@@ -1930,9 +2053,7 @@ end
 local ui_log_win
 
 local function close_ui_log()
-  if ui_log_win and vim.api.nvim_win_is_valid(ui_log_win) then
-    pcall(vim.api.nvim_win_close, ui_log_win, true)
-  end
+  safe.close_win(ui_log_win, true)
   ui_log_win = nil
 end
 
@@ -1974,7 +2095,7 @@ local function show_ui_log()
     row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
     col = math.max(0, math.floor((vim.o.columns - width) / 2) - 1),
   })
-  vim.api.nvim_win_set_cursor(ui_log_win, { #lines, 0 })
+  safe.set_cursor(ui_log_win, { #lines, 0 })
   for _, lhs in ipairs({ 'q', '<Esc>' }) do
     vim.keymap.set('n', lhs, close_ui_log, { buffer = buf, silent = true, nowait = true })
   end
@@ -2021,7 +2142,171 @@ map('<Space>r', refresh, 'refresh view and logs')
 map('<Space>?', show_help, 'keymap help')
 map('<Space>t', toggle_terminal, 'toggle floating terminal')
 map('<Space>c', open_palette, 'command palette')
+local queue_popup = nil
+
+local function close_queue_popup()
+  local pop = queue_popup
+  queue_popup = nil
+  if not pop then
+    return
+  end
+  if pop.win and vim.api.nvim_win_is_valid(pop.win) then
+    pcall(vim.api.nvim_win_close, pop.win, true)
+  end
+  if pop.buf and vim.api.nvim_buf_is_valid(pop.buf) then
+    pcall(vim.api.nvim_buf_delete, pop.buf, { force = true })
+  end
+end
+
+local function tab_queued_items(tab)
+  local info = info_for(tab)
+  local raw = info and info.queued_items or nil
+  if type(raw) ~= 'table' then
+    return {}
+  end
+  local out = {}
+  for _, item in ipairs(raw) do
+    if type(item) == 'table' and item.id ~= nil then
+      out[#out + 1] = { id = item.id, text = tostring(item.text or '') }
+    end
+  end
+  return out
+end
+
+local function render_queue_popup(pop)
+  if not pop or not pop.buf or not vim.api.nvim_buf_is_valid(pop.buf) then
+    return
+  end
+  local items = tab_queued_items(pop.tab)
+  pop.items = items
+  if #items == 0 then
+    close_queue_popup()
+    return
+  end
+  local lines = {}
+  for i, item in ipairs(items) do
+    lines[#lines + 1] = (' %d. %s'):format(i, item.text)
+  end
+  vim.bo[pop.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(pop.buf, 0, -1, false, lines)
+  vim.bo[pop.buf].modifiable = false
+  if pop.win and vim.api.nvim_win_is_valid(pop.win) then
+    local cur = vim.api.nvim_win_get_cursor(pop.win)[1]
+    if cur > #items then
+      pcall(vim.api.nvim_win_set_cursor, pop.win, { #items, 0 })
+    end
+    local height = math.max(1, math.min(#items, math.max(1, vim.o.lines - 6)))
+    pcall(vim.api.nvim_win_set_config, pop.win, {
+      relative = 'editor',
+      width = pop.width,
+      height = height,
+      row = math.max(1, math.floor((vim.o.lines - height) / 2) - 1),
+      col = math.max(0, math.floor((vim.o.columns - pop.width) / 2)),
+      border = 'rounded',
+      title = (' Queue (%d) '):format(#items),
+      title_pos = 'center',
+      footer = ' <CR>/s Şimdi Gönder · d Sil · q Kapat ',
+      footer_pos = 'center',
+    })
+  end
+end
+
+refresh_queue_popup = function(tab)
+  if queue_popup and queue_popup.tab == tab then
+    render_queue_popup(queue_popup)
+  end
+end
+
+local function open_queue(tab)
+  tab = tab or current_tab()
+  if queue_popup and queue_popup.win and vim.api.nvim_win_is_valid(queue_popup.win) then
+    close_queue_popup()
+    return false
+  end
+  local items = tab_queued_items(tab)
+  if #items == 0 then
+    notify('Queue is empty', vim.log.levels.INFO)
+    return false
+  end
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = 'mh_queue'
+  local width = math.max(44, math.min(84, vim.o.columns - 6))
+  local height = math.max(1, math.min(#items, math.max(1, vim.o.lines - 6)))
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = 'editor',
+    width = width,
+    height = height,
+    row = math.max(1, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+    style = 'minimal',
+    border = 'rounded',
+    title = (' Queue (%d) '):format(#items),
+    title_pos = 'center',
+    footer = ' <CR>/s Şimdi Gönder · d Sil · q Kapat ',
+    footer_pos = 'center',
+  })
+  vim.wo[win][0].cursorline = true
+  vim.wo[win][0].wrap = false
+  queue_popup = { tab = tab, buf = buf, win = win, width = width, items = items }
+  render_queue_popup(queue_popup)
+
+  local function selected_item()
+    if not queue_popup or not vim.api.nvim_win_is_valid(queue_popup.win) then
+      return nil
+    end
+    local row = vim.api.nvim_win_get_cursor(queue_popup.win)[1]
+    return queue_popup.items and queue_popup.items[row] or nil
+  end
+
+  local function send_now()
+    local item = selected_item()
+    if not item then
+      return
+    end
+    local tid = tab_id(tab)
+    close_queue_popup()
+    rpc.repl_queue_send_now(tid, item.id, function(err)
+      if err then
+        notify(err.message or tostring(err), vim.log.levels.ERROR)
+      end
+    end)
+  end
+
+  local function drop_item()
+    local item = selected_item()
+    if not item then
+      return
+    end
+    local tid = tab_id(tab)
+    rpc.repl_queue_drop(tid, item.id, function(err)
+      if err then
+        notify(err.message or tostring(err), vim.log.levels.ERROR)
+      end
+    end)
+  end
+
+  local function dismiss()
+    close_queue_popup()
+    focus_prompt_window()
+  end
+
+  for _, lhs in ipairs({ '<CR>', 's' }) do
+    vim.keymap.set('n', lhs, logger.wrap('queue send_now', send_now), { buffer = buf, silent = true, nowait = true })
+  end
+  for _, lhs in ipairs({ 'd', 'x' }) do
+    vim.keymap.set('n', lhs, logger.wrap('queue drop', drop_item), { buffer = buf, silent = true, nowait = true })
+  end
+  for _, lhs in ipairs({ 'q', '<Esc>', '<Space>q' }) do
+    vim.keymap.set('n', lhs, logger.wrap('queue close', dismiss), { buffer = buf, silent = true, nowait = true })
+  end
+  return true
+end
+
 map('<Space>h', open_sessions, 'saved sessions')
+map('<Space>q', open_queue, 'manage queued prompts')
 map('gt', function()
   vim.cmd('tabnext')
 end, 'next tab')
@@ -2104,12 +2389,16 @@ command('MhDashboard', open_dashboard, 'open the mini-harness dashboard')
 command('MhTerm', toggle_terminal, 'toggle the floating terminal')
 command('MhPalette', open_palette, 'open the command palette')
 command('MhSessions', open_sessions, 'browse saved sessions')
+command('MhQueue', open_queue, 'manage queued prompts (send now or drop)')
 command('MhUiLog', show_ui_log, 'show the Neovim UI log')
 command('MhClose', close_active, 'close the sidebar, menu, help or log')
 command('MhExit', quit_ui, 'quit the mini-harness UI')
 command('MhQuit', quit_ui, 'quit the mini-harness UI')
 -- Re-register so that its errors are logged like every other command.
 command('MhHealth', health.check, 'mini-harness health check')
+command('MhEditFile', function()
+  file_link.enable_edit()
+end, 'switch readonly file-link buffer to edit mode')
 
 -- Start the bridge only outside headless tests. -----------------------------
 
@@ -2169,6 +2458,7 @@ _G.mini_harness = {
   cast = cast,
   shell = shell,
   diff = diff,
+  file_link = file_link,
   rpc = rpc,
   logger = logger,
   health = health,
@@ -2177,6 +2467,7 @@ _G.mini_harness = {
   float_term = float_term,
   palette = palette,
   open_sessions = open_sessions,
+  open_queue = open_queue,
   open_dashboard = open_dashboard,
   layout = ensure_layout,
   layouts = layouts,

@@ -3,6 +3,14 @@ use harness_core::fleet::redact::redact_secrets;
 use super::*;
 
 impl AdminAgent {
+    #[cfg(test)]
+    pub(crate) async fn handle_admin_tool_call_for_test(
+        &self,
+        params: &Value,
+    ) -> Result<Value, (i64, String)> {
+        self.handle_admin_tool_call(params).await
+    }
+
     pub(super) async fn handle_admin_tool_call(
         &self,
         params: &Value,
@@ -65,7 +73,7 @@ impl AdminAgent {
             return Ok(json!({ "output": msg, "isError": true }));
         }
         if orchestration
-            && let Some(hub) = self.admin.fleet.main_hub()
+            && let Some(hub) = self.main_hub().or_else(|| self.admin.fleet.main_hub())
             && let Err(err) = hub.prevalidate_tool_call(name, &args)
         {
             let msg = redact_secrets(&format!("{err:#}"));
@@ -86,10 +94,9 @@ impl AdminAgent {
             let level_satisfied = self
                 .prompting_level()
                 .is_some_and(|level| level >= required_level);
-            let auto_mode = if orchestration && level_satisfied {
-                self.admin
-                    .fleet
-                    .main_hub()
+            let auto_mode = if main && name != "admin_tokens" && level_satisfied {
+                self.main_hub()
+                    .or_else(|| self.admin.fleet.main_hub())
                     .filter(|hub| hub.should_auto_approve_tool(name, &args))
                     .map(|hub| hub.approval_mode())
             } else {
@@ -198,7 +205,13 @@ impl AdminAgent {
                 }));
 
                 if !allowed {
-                    let msg = "Action denied by operator (or timed out).".to_string();
+                    let msg = if timed_out {
+                        "Approval timed out waiting for a human operator."
+                    } else if cancelled {
+                        "Approval cancelled (agent turn cancelled or session reset)."
+                    } else {
+                        "Action denied by operator."
+                    };
                     self.emit(json!({
                         "kind": "tool",
                         "name": name,
@@ -421,11 +434,11 @@ impl AdminAgent {
                 let backend = optional_nonempty_str(args, "backend");
                 let model = optional_nonempty_str(args, "model");
                 let reasoning = optional_nonempty_str(args, "reasoning");
-                let timeout_secs = args
-                    .get("timeout_ms")
-                    .and_then(Value::as_u64)
-                    .map(|ms| ms.div_ceil(1000).max(1))
-                    .unwrap_or(1800);
+                let timeout_secs = match args.get("timeout_ms").and_then(Value::as_u64) {
+                    Some(0) => 0,
+                    Some(ms) => ms.div_ceil(1000).max(1),
+                    None => 1800,
+                };
                 call_fleet_prompt(
                     &target,
                     selector,

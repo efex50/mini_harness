@@ -1,0 +1,18 @@
+FROM mcr.microsoft.com/playwright:v1.52.0-noble
+
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    HOME=/tmp \
+    NODE_ENV=production
+
+RUN mkdir -p /driver \
+    && npm install --prefix /driver --no-save --no-audit --no-fund --ignore-scripts playwright@1.52.0 \
+    && npm cache clean --force \
+    && chmod -R a+rX /driver
+
+COPY driver.mjs /driver/main.mjs
+RUN chmod 0555 /driver/main.mjs
+
+USER 1000:1000
+WORKDIR /tmp
+
+CMD ["node", "/driver/main.mjs"]

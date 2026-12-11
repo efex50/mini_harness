@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
-import { fetchAccounts } from '@/api/http';
-import type { AccountUsage, QuotaBucket } from '@/types/api';
+import { fetchAccounts, updateAccountStrategy } from '@/api/http';
+import type { AccountStrategy, AccountUsage, QuotaBucket } from '@/types/api';
 
 const POLL_INTERVAL_MS = 60_000;
 const WARN_THRESHOLD_PCT = 20;
@@ -28,25 +28,67 @@ function numericBuckets(account: AccountUsage): QuotaBucket[] {
 
 export const useAccountsStore = defineStore('accounts', () => {
   const accounts = ref<AccountUsage[]>([]);
+  const strategy = ref<AccountStrategy>('failover');
+  const availableStrategies = ref<AccountStrategy[]>([
+    'failover',
+    'least_loaded',
+    'round_robin',
+    'highest_quota',
+    'cache_robin',
+  ]);
+  const savingStrategy = ref(false);
   const loading = ref(false);
   const error = ref<string | null>(null);
+  const strategyError = ref<string | null>(null);
   const lastFetched = ref<number | null>(null);
 
   let timer: number | null = null;
   let listening = false;
+  let strategyGen = 0;
 
   async function refresh(force = false): Promise<void> {
     if (loading.value) return;
     loading.value = true;
+    const gen = strategyGen;
     try {
       const resp = await fetchAccounts(force);
-      accounts.value = resp.accounts ?? [];
+      accounts.value = Array.isArray(resp.accounts) ? resp.accounts : [];
+      if (resp.account_strategy && !savingStrategy.value && gen === strategyGen) {
+        strategy.value = resp.account_strategy;
+      }
+      if (Array.isArray(resp.account_strategies) && resp.account_strategies.length > 0) {
+        availableStrategies.value = resp.account_strategies;
+      }
       error.value = null;
       lastFetched.value = Date.now();
     } catch (err) {
       error.value = err instanceof Error ? err.message : 'Failed to load accounts';
     } finally {
       loading.value = false;
+    }
+  }
+
+  async function setStrategy(next: AccountStrategy): Promise<boolean> {
+    if (savingStrategy.value) return false;
+    const previous = strategy.value;
+    savingStrategy.value = true;
+    strategyError.value = null;
+    strategyGen += 1;
+    strategy.value = next;
+    try {
+      const resp = await updateAccountStrategy(next);
+      if (!resp?.account_strategy) {
+        throw new Error('Unexpected response from /api/accounts/strategy');
+      }
+      strategy.value = resp.account_strategy;
+      return true;
+    } catch (err) {
+      strategy.value = previous;
+      strategyError.value =
+        err instanceof Error ? err.message : 'Failed to update account strategy';
+      return false;
+    } finally {
+      savingStrategy.value = false;
     }
   }
 
@@ -128,10 +170,15 @@ export const useAccountsStore = defineStore('accounts', () => {
 
   return {
     accounts,
+    strategy,
+    availableStrategies,
+    savingStrategy,
     loading,
     error,
+    strategyError,
     lastFetched,
     refresh,
+    setStrategy,
     startPolling,
     stopPolling,
     worstRemaining,

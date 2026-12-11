@@ -42,17 +42,18 @@ use crate::fleet::proto::{
     FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS, FILE_UPLOAD_MAX_BYTES,
     FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams, FileReadParams,
     FileStatParams, FileWriteParams, FirstLine, LogLine, PAIR_AUTH_TRANSCRIPT_ID,
-    PAIR_CODE_TTL_SECS, PAIR_READ_TIMEOUT_SECS, PairPending, PermissionRequestParams,
-    ShellCloseParams, ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_PAIR,
-    WORKER_AUTH_ROTATE, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerConfigureParams,
-    WorkerConfigureResult, WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess,
-    b64_decode, b64_encode, backoff_delay, constant_time_eq, digest_hex, random_hex,
-    read_line_capped, validate_upload_id, validate_worker_id,
+    PAIR_CODE_TTL_SECS, PAIR_READ_TIMEOUT_SECS, PROBE_SUBDIR, PairPending, PermissionRequestParams,
+    ProbeOutcome, ProbeSubdirParams, ProbeSubdirResult, ShellCloseParams, ToolCallParams,
+    WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_PAIR, WORKER_AUTH_ROTATE,
+    WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerConfigureParams, WorkerConfigureResult,
+    WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_decode, b64_encode,
+    backoff_delay, constant_time_eq, digest_hex, random_hex, read_line_capped, validate_upload_id,
+    validate_worker_id,
 };
 #[cfg(feature = "acp")]
 use crate::fleet::proto::{
     FleetTicket, RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES,
-    SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, validate_session_id,
+    SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, TgSendParams, validate_session_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::proto::{
@@ -110,6 +111,7 @@ pub struct WorkerConfig {
     pub allow_prompt: bool,
     pub max_tasks: usize,
     pub max_inflight: usize,
+    /// Maximum prompt task duration in seconds (0 = unlimited; caps per-task timeout when > 0).
     pub max_task_secs: u64,
     pub approval_timeout_secs: u64,
     /// Idle TTL after which a resumed session is replaced by a checkpoint (0 disables).
@@ -231,6 +233,8 @@ mod managed;
 mod pty_shell;
 mod sessions;
 mod state;
+#[cfg(feature = "acp")]
+mod tg_relay;
 
 pub use connection::run_worker;
 pub use managed::{
@@ -307,6 +311,14 @@ struct WorkerRuntime {
     desktop: Arc<DesktopHost>,
     /// Persisted running-task journal for F24 interrupted-task reports.
     running_tasks: RunningTaskStore,
+    #[cfg(feature = "acp")]
+    tg_tx: mpsc::UnboundedSender<TgSendParams>,
+    #[cfg(feature = "acp")]
+    tg_rx: Mutex<Option<mpsc::UnboundedReceiver<TgSendParams>>>,
+    #[cfg(feature = "acp")]
+    tg_pending: tg_relay::TgPendingMap,
+    #[cfg(feature = "acp")]
+    tg_next_req_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct ActiveUpload {
@@ -485,6 +497,12 @@ impl WorkerRuntime {
                     .ok()
             });
         let protected = scope::protected_paths(&cfg);
+        #[cfg(feature = "acp")]
+        let (tg_tx, tg_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "acp")]
+        let tg_pending: tg_relay::TgPendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        #[cfg(feature = "acp")]
+        let tg_next_req_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let runtime = Arc::new(Self {
             cfg,
             guard,
@@ -515,6 +533,14 @@ impl WorkerRuntime {
             tunnels: TunnelTable::default(),
             desktop,
             running_tasks,
+            #[cfg(feature = "acp")]
+            tg_tx,
+            #[cfg(feature = "acp")]
+            tg_rx: Mutex::new(Some(tg_rx)),
+            #[cfg(feature = "acp")]
+            tg_pending,
+            #[cfg(feature = "acp")]
+            tg_next_req_id,
         });
         if sweep {
             let weak = Arc::downgrade(&runtime);
@@ -569,6 +595,9 @@ impl WorkerRuntime {
             }
             "scope/grant" => {
                 self.handle_scope_grant(req).await;
+            }
+            PROBE_SUBDIR => {
+                self.handle_probe_subdir(req).await;
             }
             "worker/inventory_collect" => {
                 self.handle_inventory_collect(req).await;
@@ -738,6 +767,8 @@ impl WorkerRuntime {
 
     async fn cancel_all_and_drain(&self, grace: Duration) {
         self.draining.store(true, Ordering::SeqCst);
+        #[cfg(feature = "acp")]
+        tg_relay::clear_tg_pending(&self.tg_pending);
         self.drop_all_leases("disconnect_or_drain").await;
         self.tunnels.cancel_all("worker disconnect or drain");
         let mut senders: Vec<watch::Sender<bool>> = {

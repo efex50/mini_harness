@@ -1,0 +1,191 @@
+//! Server-side handlers for worker `fleet/tg_send` and `worker/probe_subdir` RPCs.
+//!
+//! Security contract:
+//! - Worker identity ALWAYS comes from the authenticated connection (`worker.info.id`), never
+//!   from the JSON-RPC payload.
+//! - Audit records for `tg.mm_send` record only metadata (`project_id`, `chat_id`, `turn_id`,
+//!   `bytes`, `sha256_prefix`) — NEVER raw text or `OriginRef`.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use anyhow::bail;
+use harness_core::fleet::proto::{
+    PROBE_SUBDIR, ProbeOutcome, ProbeSubdirParams, ProbeSubdirResult, TG_RELAY_MAX_CHARS,
+    TgSendError, TgSendOutcome, TgSendParams, TgSendResult, digest_hex,
+};
+use harness_core::fleet::redact::redact_secrets;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use crate::fleet::audit::AuditActor;
+use crate::fleet::server::{FleetState, WorkerHandle};
+use crate::telegram::relay::RelayRequest;
+
+const RELAY_REPLY_TIMEOUT: Duration = Duration::from_secs(9);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn encode_tg_send_result(req_id: u64, outcome: TgSendOutcome) -> Value {
+    serde_json::to_value(TgSendResult { req_id, outcome }).unwrap_or(Value::Null)
+}
+
+impl FleetState {
+    /// Handles an inbound worker `fleet/tg_send` JSON-RPC request using the authenticated
+    /// connection's `worker.info.id`.
+    pub(super) async fn handle_tg_send(&self, worker: &WorkerHandle, params: Value) -> Value {
+        let fallback_req_id = params.get("req_id").and_then(Value::as_u64).unwrap_or(0);
+        let Ok(parsed) = serde_json::from_value::<TgSendParams>(params) else {
+            return encode_tg_send_result(
+                fallback_req_id,
+                TgSendOutcome::Denied {
+                    reason: TgSendError::Forbidden,
+                },
+            );
+        };
+
+        let target = match self
+            .origins
+            .authorize(&parsed.origin, &worker.info.id, Instant::now())
+        {
+            Ok(target) => target,
+            Err(reason) => {
+                return encode_tg_send_result(parsed.req_id, TgSendOutcome::Denied { reason });
+            }
+        };
+
+        let redacted = redact_secrets(&parsed.text);
+        if redacted.chars().count() > TG_RELAY_MAX_CHARS {
+            return encode_tg_send_result(
+                parsed.req_id,
+                TgSendOutcome::Denied {
+                    reason: TgSendError::TooLarge,
+                },
+            );
+        }
+
+        let Some(tx) = self.tg_relay_tx() else {
+            return encode_tg_send_result(
+                parsed.req_id,
+                TgSendOutcome::Denied {
+                    reason: TgSendError::Unavailable,
+                },
+            );
+        };
+
+        let bytes = redacted.len();
+        let sha256_prefix: String = digest_hex(&ring::digest::digest(
+            &ring::digest::SHA256,
+            redacted.as_bytes(),
+        ))
+        .chars()
+        .take(16)
+        .collect();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let req = RelayRequest {
+            target: target.clone(),
+            text: redacted,
+            reply_tx,
+        };
+        if tx.try_send(req).is_err() {
+            return encode_tg_send_result(
+                parsed.req_id,
+                TgSendOutcome::Denied {
+                    reason: TgSendError::Unavailable,
+                },
+            );
+        }
+
+        let outcome = match tokio::time::timeout(RELAY_REPLY_TIMEOUT, reply_rx).await {
+            Ok(Ok(outcome)) => outcome,
+            _ => TgSendOutcome::Denied {
+                reason: TgSendError::Unavailable,
+            },
+        };
+
+        let actor = AuditActor::new("worker")
+            .token(worker.token_id.clone(), worker.token_name.clone())
+            .peer_str(worker.info.peer.clone());
+        let detail = json!({
+            "project_id": target.project_id,
+            "chat_id": target.chat_id,
+            "turn_id": target.turn_id,
+            "bytes": bytes,
+            "sha256_prefix": sha256_prefix,
+        });
+        match &outcome {
+            TgSendOutcome::Sent => {
+                self.audit
+                    .ok("tg.mm_send", actor, Some(target.project_id), detail);
+            }
+            TgSendOutcome::Denied { reason } => {
+                self.audit.denied(
+                    "tg.mm_send",
+                    actor,
+                    Some(target.project_id),
+                    detail,
+                    &format!("{reason:?}"),
+                );
+            }
+        }
+
+        encode_tg_send_result(parsed.req_id, outcome)
+    }
+
+    /// Probes `subdir` relative to `worker_id`'s root via `worker/probe_subdir`.
+    pub async fn probe_subdir(
+        &self,
+        worker_id: &str,
+        subdir: &str,
+    ) -> anyhow::Result<ProbeOutcome> {
+        self.probe_subdir_opts(worker_id, subdir, false).await
+    }
+
+    /// Ensures `subdir` exists under `worker_id`'s root via `worker/probe_subdir` (`create = true`).
+    pub async fn ensure_subdir(
+        &self,
+        worker_id: &str,
+        subdir: &str,
+    ) -> anyhow::Result<ProbeOutcome> {
+        self.probe_subdir_opts(worker_id, subdir, true).await
+    }
+
+    /// Probes `subdir` relative to `worker_id`'s root via `worker/probe_subdir`, creating it
+    /// automatically if missing when `create` is `true`.
+    pub async fn probe_subdir_opts(
+        &self,
+        worker_id: &str,
+        subdir: &str,
+        create: bool,
+    ) -> anyhow::Result<ProbeOutcome> {
+        let Some(worker) = self.worker(worker_id) else {
+            bail!("worker `{worker_id}` is not online");
+        };
+        if !worker.caps().probe_subdir {
+            bail!("worker `{worker_id}` does not support directory probing");
+        }
+        let req_id = self.probe_seq.fetch_add(1, Ordering::Relaxed);
+        let payload = serde_json::to_value(ProbeSubdirParams {
+            req_id,
+            subdir: subdir.to_string(),
+            create,
+        })?;
+        let val =
+            match tokio::time::timeout(PROBE_TIMEOUT, worker.rpc.request(PROBE_SUBDIR, payload))
+                .await
+            {
+                Ok(Ok(val)) => val,
+                Ok(Err(err)) => bail!("probe_subdir failed on `{worker_id}`: {err}"),
+                Err(_) => bail!("probe_subdir timed out on `{worker_id}`"),
+            };
+        let res: ProbeSubdirResult = serde_json::from_value(val)?;
+        if res.req_id != req_id {
+            bail!(
+                "probe_subdir req_id mismatch (expected {req_id}, got {})",
+                res.req_id
+            );
+        }
+        Ok(res.outcome)
+    }
+}

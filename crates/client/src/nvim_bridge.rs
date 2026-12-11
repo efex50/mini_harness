@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use clap::Parser;
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::net_policy::NetPolicy;
 use harness_diag::{CaptureHandle, Diag, LogStore};
 use repl_core::{
     ApprovalDecision, ApprovalView, BlockId, BlockKind, Catalog, CatalogItem, ConfinedPath,
@@ -84,6 +85,8 @@ pub const ERR_STALE_APPROVAL: i64 = -32001;
 pub const ERR_DENIED: i64 = -32002;
 /// The decision does not match the diff that is pending; the request stays open.
 pub const ERR_STALE_HASH: i64 = -32003;
+/// `settings/update` was based on an older `settings.json`.
+pub const ERR_STALE_REV: i64 = -32004;
 pub const DEFAULT_TAB: &str = "t1";
 
 const MAX_TABS: usize = 16;
@@ -99,7 +102,10 @@ const DEFAULT_SESSION_LIMIT: usize = 50;
 const MAX_SESSION_LIMIT: usize = 200;
 /// Background quota polling cadence (admin connected only). The server caches for 60 s too.
 const QUOTA_POLL_INTERVAL: Duration = Duration::from_secs(120);
-const TAB_METHODS: [&str; 51] = [
+const TAB_METHODS: [&str; 56] = [
+    "settings/get",
+    "settings/update",
+    "accounts/usage",
     "sessions/list",
     "sessions/preview",
     "sessions/resume",
@@ -107,6 +113,8 @@ const TAB_METHODS: [&str; 51] = [
     "tab/close",
     "tab/focus",
     "repl/submit",
+    "repl/queue_send_now",
+    "repl/queue_drop",
     "repl/cancel",
     "repl/complete",
     "approval/decide",
@@ -341,6 +349,11 @@ pub enum Event {
         id: String,
         result: Result<crate::admin_http::ProvisionClaimResult, String>,
     },
+    /// A finished `accounts/usage` refresh; `request` is the JSON-RPC id to answer.
+    AccountsUsage {
+        request: Option<Value>,
+        accounts: Vec<accounts::PickerAccount>,
+    },
     /// Background work belonging to one tab.
     Tab {
         tab: String,
@@ -455,6 +468,8 @@ pub struct BridgeConfig {
     pub history_dir: Option<PathBuf>,
     /// Overrides the default `settings.json` edited by `/role`.
     pub settings_path: Option<PathBuf>,
+    /// Overrides the account registry read by the picker; `None` uses the default.
+    pub accounts_dir: Option<PathBuf>,
     /// Lets `/debug level` change what `logs` captures.
     pub capture: Option<CaptureHandle>,
     /// Makes the first tab a Path 1 `main` tab attached to this server.
@@ -476,6 +491,7 @@ impl Default for BridgeConfig {
             data_dir: std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mini_harness")),
             history_dir: None,
             settings_path: None,
+            accounts_dir: None,
             capture: None,
             main: None,
             screen_recorded: false,
@@ -565,6 +581,8 @@ struct TabState {
     approvals: BTreeMap<u64, TabApproval>,
     next_approval: u64,
     pick: Option<u64>,
+    /// Account picked per account family (`claude`, `agy`); absent means auto. Not persisted.
+    account_override: HashMap<String, accounts::AccountChoice>,
     history: Vec<String>,
     /// The command word as typed; the core folds `/resume` and `/sessions` into `/session`.
     slash_alias: Option<String>,
@@ -579,6 +597,10 @@ struct TabState {
     recorder: Option<TabRecorder>,
     /// Set for the Path 1 `main` tab, which has no local ACP session.
     main: Option<orchestrator::MainTab>,
+    /// Live activity state collapsed from ACP tool/plan events for Neovim's activity indicator.
+    activity_tool: Option<String>,
+    activity_plan: Option<String>,
+    last_activity_emit: Option<Instant>,
 }
 
 struct TabRecorder {
@@ -707,11 +729,13 @@ pub struct UiActor {
     shell_rx: mpsc::Receiver<ShellMessage>,
 }
 
+mod accounts;
 mod actor;
 mod admin;
 mod helpers;
 mod media;
 mod runtime;
+mod settings;
 mod slash;
 mod state;
 mod tab_methods;

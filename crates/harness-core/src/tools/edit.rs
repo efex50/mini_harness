@@ -39,6 +39,15 @@ pub fn write_atomic(guard: &WorkspaceGuard, path: &str, content: &str) -> anyhow
     write_resolved(guard, guard.resolve_for_write(path)?, content)
 }
 
+/// Like [`write_atomic`], for skill paths after explicit human approval.
+pub fn write_atomic_skill(
+    guard: &WorkspaceGuard,
+    path: &str,
+    content: &str,
+) -> anyhow::Result<PathBuf> {
+    write_resolved(guard, guard.resolve_for_skill_write(path)?, content)
+}
+
 /// Write step of [`run_edit`], whose `resolve_for_write` already authorized `target` (and spent
 /// any scope-grant use): only verifies that no symlink has been swapped into the path since.
 fn rewrite_atomic(
@@ -133,7 +142,24 @@ fn line_unit(count: usize) -> &'static str {
 }
 
 pub fn run_edit(guard: &WorkspaceGuard, args: EditArgs) -> anyhow::Result<String> {
-    let target = guard.resolve_for_write(&args.path)?;
+    run_edit_inner(guard, args, false)
+}
+
+/// Like [`run_edit`], for skill paths after explicit human approval.
+pub fn run_edit_skill(guard: &WorkspaceGuard, args: EditArgs) -> anyhow::Result<String> {
+    run_edit_inner(guard, args, true)
+}
+
+fn run_edit_inner(
+    guard: &WorkspaceGuard,
+    args: EditArgs,
+    allow_skill_write: bool,
+) -> anyhow::Result<String> {
+    let target = if allow_skill_write {
+        guard.resolve_for_skill_write(&args.path)?
+    } else {
+        guard.resolve_for_write(&args.path)?
+    };
     let rel = guard.display_rel(&target);
     ensure_not_protected_git_path(guard, &rel)?;
     let expected_hash = args.expected_hash.as_deref();

@@ -42,7 +42,7 @@ use crate::session::{
 use crate::settings::{
     DEFAULT_COMPACT_TIMEOUT_SECS, HarnessSettings, default_settings_path,
     format_advisor_model_setting, format_compact_model_setting, load_repl_history, load_settings,
-    parse_model_spec, save_repl_history, save_settings,
+    parse_model_spec, save_repl_history,
 };
 use crate::tls::TlsClientOptions;
 use crate::tools::WorkspaceGuard;

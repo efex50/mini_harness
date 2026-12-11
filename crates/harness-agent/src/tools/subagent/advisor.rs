@@ -183,15 +183,18 @@ pub(super) async fn open_advisor_session(
     let session = if let Some(target) = remote {
         let mut advisor_target = target.clone();
         advisor_target.advisor = None;
-        Box::pin(AcpSession::connect_remote_target(
-            &advisor_target,
-            Some(adv_backend),
-            &adv_cfg,
-            sub_guard,
-            ev_tx,
-            false,
-            current_depth + 1,
-        ))
+        crate::tools::tg_reply::with_tg_reply(
+            None,
+            Box::pin(AcpSession::connect_remote_target(
+                &advisor_target,
+                Some(adv_backend),
+                &adv_cfg,
+                sub_guard,
+                ev_tx,
+                false,
+                current_depth + 1,
+            )),
+        )
         .await
         .with_context(|| {
             format!(
@@ -201,9 +204,14 @@ pub(super) async fn open_advisor_session(
         })?
     } else {
         let extra_env = [(DEPTH_ENV.to_string(), (current_depth + 1).to_string())];
-        AcpSession::connect_local_with_env(&adv_cfg, sub_guard, ev_tx, false, &extra_env)
-            .await
-            .with_context(|| format!("failed to launch `{adv_backend}` advisor"))?
+        crate::tools::tg_reply::with_tg_reply(
+            None,
+            Box::pin(AcpSession::connect_local_with_env(
+                &adv_cfg, sub_guard, ev_tx, false, &extra_env,
+            )),
+        )
+        .await
+        .with_context(|| format!("failed to launch `{adv_backend}` advisor"))?
     };
 
     let active_model = session

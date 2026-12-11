@@ -3,6 +3,14 @@ use harness_core::fleet::redact::redact_secrets;
 use super::*;
 
 impl AdminAgent {
+    /// Returns `true` when `req_id` is still awaiting an operator approval decision.
+    pub fn is_approval_pending(&self, req_id: &str) -> bool {
+        self.pending_approvals
+            .lock()
+            .expect("pending_approvals lock poisoned")
+            .contains_key(req_id)
+    }
+
     /// Resolves a pending operator approval gate by `req_id`. Returns `false` if unknown/expired.
     ///
     /// The approver's level must satisfy the entry's `required_level` (token mutations need
@@ -45,6 +53,42 @@ impl AdminAgent {
         } else {
             ApproveOutcome::Unknown
         }
+    }
+
+    /// Resolves any pending approvals whose `required_level` is satisfied by the active prompting
+    /// principal and that `allows(tool, args)` permits, notifying waiters as `"policy"`.
+    pub(crate) fn resolve_pending_approvals_by_policy(
+        &self,
+        source_tag: &str,
+        allows: impl Fn(&str, &Value) -> bool,
+    ) -> usize {
+        let prompting = self.prompting_level();
+        let matched: Vec<PendingApprovalEntry> = {
+            let mut pending = self
+                .pending_approvals
+                .lock()
+                .expect("pending_approvals lock poisoned");
+            let keys: Vec<String> = pending
+                .iter()
+                .filter(|(_, entry)| {
+                    prompting.is_some_and(|lvl| lvl >= entry.view.required_level)
+                        && allows(&entry.view.tool, &entry.view.args)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| pending.remove(&k))
+                .collect()
+        };
+        let count = matched.len();
+        for entry in matched {
+            let _ = entry.reply.send(ApprovalDecision {
+                allowed: true,
+                by: "policy".to_string(),
+                source: source_tag.to_string(),
+            });
+        }
+        count
     }
 
     pub(super) fn reject_all_pending_approvals(&self, emit_events: bool) {
@@ -101,6 +145,14 @@ impl AdminAgent {
             .expect("active_principal lock poisoned")
             .as_ref()
             .map(|p| p.level)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_principal_for_test(&self, principal: AdminPrincipal) {
+        *self
+            .active_principal
+            .lock()
+            .expect("active_principal lock poisoned") = Some(principal);
     }
 
     /// Pre-flight checks for `admin_tokens` mutations: the prompting principal must be admin

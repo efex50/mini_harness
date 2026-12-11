@@ -25,13 +25,18 @@ use crate::history::{HistoryEntry, HistoryStore};
 use crate::primer::Primer;
 use crate::rpc::RpcClient;
 use crate::skills::{SkillIndex, SkillTier};
+use crate::tools::browser::BROWSER_TOOL;
+use crate::tools::container::CONTAINER_RUN_TOOL;
 use crate::tools::subagent_broker;
 use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
+use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
 use crate::tools::{
     DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, HARNESS_MCP_SERVER_NAME, MCP_EXTRA_TOOLS_ENV,
-    RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, WorkspaceGuard, parse_extra_tools,
+    RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, WorkspaceGuard,
+    parse_extra_tools,
 };
 use crate::usage::{self, UsageKind};
+use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 
 pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools.\n\n";
 
@@ -53,6 +58,21 @@ pub fn strict_tools_directive(allowed_tools: Option<&[String]>) -> std::borrow::
             ))
         }
     }
+}
+
+/// Constant progress-update directive for interactive strict-mode sessions (keeps prefix cacheable).
+pub const INTERACTIVE_PROGRESS_DIRECTIVE: &str = "[Progress updates] When running multi-step work, write one short sentence before your first tool call and after each major step (at least every ~5 tool calls) stating what is done and what comes next. Do not wait until the end to report.\n\n";
+
+/// Returns the interactive progress directive only when all gates hold: interactive user session,
+/// strict harness tools (`!allow_agent_tools`), not in plan mode, and not a forked base session.
+pub fn progress_directive(
+    interactive: bool,
+    allow_agent_tools: bool,
+    now_plan: bool,
+    is_fork: bool,
+) -> Option<&'static str> {
+    (interactive && !allow_agent_tools && !now_plan && !is_fork)
+        .then_some(INTERACTIVE_PROGRESS_DIRECTIVE)
 }
 
 /// Prepended to every user turn while in plan mode (kept constant for prompt caching).
@@ -110,6 +130,7 @@ pub struct AcpSession {
     permission_mode: Arc<RwLock<PermissionMode>>,
     models: Arc<RwLock<SessionModels>>,
     allow_agent_tools: bool,
+    interactive: bool,
     allowed_tools: Option<Vec<String>>,
     extra_tools: Vec<&'static str>,
     first_turn: AtomicBool,
@@ -184,7 +205,8 @@ impl AcpSession {
         advisor: Option<crate::fleet::proto::AdvisorPolicy>,
     ) -> Result<Self> {
         let (program, args) = config.resolve_agent_command()?;
-        let (account_config, plan, account_lease) = account_launch(config, program, args).await?;
+        let (account_config, plan, account_lease) =
+            account_launch(config, program, args, &events).await?;
         let config = &account_config;
         let account = config.account.clone();
         let process = match AcpProcess::spawn(
@@ -260,7 +282,7 @@ impl AcpSession {
             .cloned()
             .collect();
         let (account_config, plan, mut account_lease) =
-            account_launch(config, program, args).await?;
+            account_launch(config, program, args, &events).await?;
         let config = &account_config;
         let account = config.account.clone();
         let key = pool_key_for(
@@ -306,10 +328,15 @@ impl AcpSession {
             let process = Arc::clone(lease.proc());
             let base = match primer {
                 Some(p) if config.resume_session.is_none() && process.can_fork() => {
-                    // The base is shared by forks of any role: it carries no skills.
-                    crate::skills::with_skill_index(
+                    // The base is shared by forks of any role: it carries no skills or tg_reply.
+                    crate::tools::tg_reply::with_tg_reply(
                         None,
-                        Self::ensure_fork_base(&process, config, &guard, extra_env, p),
+                        crate::skills::with_skill_index(
+                            None,
+                            Box::pin(Self::ensure_fork_base(
+                                &process, config, &guard, extra_env, p,
+                            )),
+                        ),
                     )
                     .await
                 }
@@ -366,15 +393,18 @@ impl AcpSession {
         base_config.persist_history = false;
         let (events, _drop_events) = mpsc::unbounded_channel();
         let warmed = async {
-            let base = Self::open_on(
-                process,
-                &base_config,
-                guard.clone(),
-                events,
-                false,
-                extra_env,
+            let base = crate::tools::tg_reply::with_tg_reply(
                 None,
-                None,
+                Box::pin(Self::open_on(
+                    process,
+                    &base_config,
+                    guard.clone(),
+                    events,
+                    false,
+                    extra_env,
+                    None,
+                    None,
+                )),
             )
             .await?;
             base.mark_subagent();
@@ -447,12 +477,17 @@ impl AcpSession {
             .unwrap_or(0);
         let canonical_tools = effective_allowed_tools(config);
         let context = subagent_broker::current_escalation_context();
+        let tg_reply = crate::tools::tg_reply::current_tg_reply();
         let mut extra_tools = session_extra_tools(config, extra_env, context.is_some());
+        offer_container_run(config, &mut extra_tools, &guard);
+        offer_web_tools(config, extra_env, &mut extra_tools, &guard);
+        offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
         let skills = offer_skill_read(
             config,
             &mut extra_tools,
             crate::skills::current_skill_index(),
         );
+        let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
@@ -467,9 +502,11 @@ impl AcpSession {
             )
             .with_allowed_tools(canonical_tools.clone())
             .with_extra_tools(&extra_tools)
+            .with_tg_reply(effective_tg_reply)
             .with_escalation_context(context)
             .with_advisor_policy(advisor)
-            .with_usage_stats(Arc::clone(&usage)),
+            .with_usage_stats(Arc::clone(&usage))
+            .with_account(config.account.clone()),
         );
         if let Some(index) = skills {
             handler.set_skill_index(index);
@@ -652,6 +689,42 @@ impl AcpSession {
                     tracing::warn!(target: "mh::acp", "account store unavailable: {err:#}");
                 }
             }
+            if !cfg!(test)
+                && accounts::AccountBackend::from_preset(config.backend)
+                    == Some(accounts::AccountBackend::Agy)
+            {
+                let purpose = crate::agy_store::current_session_purpose().unwrap_or_else(|| {
+                    if subagent_depth > 0 {
+                        crate::agy_store::SessionPurpose::Subagent
+                    } else if interactive {
+                        crate::agy_store::SessionPurpose::Ui(String::new())
+                    } else {
+                        crate::agy_store::SessionPurpose::Oneshot
+                    }
+                });
+                let now = crate::agy_store::now_secs();
+                match crate::agy_store::AgyLedger::open_default() {
+                    Ok(ledger) => {
+                        let res = if opened.resumed_mode == Some("native session/load") {
+                            ledger.touch(&opened.session_id, now).map(|_| ())
+                        } else {
+                            let entry = crate::agy_store::LedgerEntry::new(
+                                &opened.session_id,
+                                name,
+                                &purpose,
+                                now,
+                            );
+                            ledger.record(&entry)
+                        };
+                        if let Err(err) = res {
+                            tracing::warn!(target: "mh::acp", "agy ledger record failed: {err:#}");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(target: "mh::acp", "agy ledger unavailable: {err:#}");
+                    }
+                }
+            }
         }
         let mut session = Self {
             rpc,
@@ -664,6 +737,7 @@ impl AcpSession {
             permission_mode,
             models,
             allow_agent_tools: config.allow_agent_tools,
+            interactive,
             allowed_tools: canonical_tools,
             extra_tools,
             // A fork inherits the base conversation, including the directive and primer.
@@ -827,13 +901,16 @@ impl AcpSession {
 
         let canonical_tools = effective_allowed_tools(config);
         let context = subagent_broker::current_escalation_context();
+        let tg_reply = crate::tools::tg_reply::current_tg_reply();
         let mut extra_tools = session_extra_tools(config, &[], context.is_some());
+        offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
         if !config.disable_mcp
             && crate::skills::current_skill_index().is_some_and(|idx| !idx.is_empty())
             && !extra_tools.contains(&crate::tools::SKILL_READ_TOOL)
         {
             extra_tools.push(crate::tools::SKILL_READ_TOOL);
         }
+        let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let client_cwd = guard.root().to_string_lossy().into_owned();
         let mut hello = json!({
             "type": "hello",
@@ -903,6 +980,7 @@ impl AcpSession {
             )
             .with_allowed_tools(canonical_tools.clone())
             .with_extra_tools(&extra_tools)
+            .with_tg_reply(effective_tg_reply)
             .with_escalation_context(context)
             .with_remote_target(Some(target.clone()))
             .with_advisor_policy(target.advisor.clone())
@@ -966,6 +1044,7 @@ impl AcpSession {
             permission_mode,
             models,
             allow_agent_tools: config.allow_agent_tools,
+            interactive,
             allowed_tools: canonical_tools,
             extra_tools,
             first_turn: AtomicBool::new(true),
@@ -1130,6 +1209,11 @@ impl AcpSession {
         self.extra_tools.contains(&SKILL_READ_TOOL)
     }
 
+    /// True when this session exposes `telegram_reply`.
+    pub fn has_tg_reply(&self) -> bool {
+        self.extra_tools.contains(&TELEGRAM_REPLY_TOOL) && self.handler.has_tg_reply()
+    }
+
     /// Provenance: ids of the skills loaded by this session.
     pub fn skills_read(&self) -> Vec<String> {
         self.handler.skills_read()
@@ -1163,6 +1247,11 @@ impl AcpSession {
     /// Accounts this session's usage as subagent usage.
     pub fn mark_subagent(&self) {
         self.subagent_usage.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops this session's browser container, if one is running.
+    pub async fn close_browser(&self) {
+        self.handler.close_browser().await;
     }
 
     /// Frees the process slot while the session waits for a possible resume.
@@ -1420,6 +1509,14 @@ impl AcpSession {
                     "[Remote workspace notice] You are connected via mini_harness remote bridge. Your ACP process runs on a central server in a neutral empty placeholder directory, while all mini-harness tools (ls, read, edit, shell, search, subagent) execute directly on the client machine's real workspace: `{client_ws}`. Treat `{client_ws}` as the persistent shared workspace across turns and subagents, and ignore the server placeholder directory.\n\n"
                 ));
             }
+            if let Some(directive) = progress_directive(
+                self.interactive,
+                self.allow_agent_tools,
+                now_plan,
+                self.forked,
+            ) {
+                prompt_text.push_str(directive);
+            }
         }
         prompt_text.push_str(plan_prompt_prefix(was_plan, now_plan));
         if let Some(replay) = self.pending_replay_context.lock().await.take()
@@ -1507,6 +1604,28 @@ impl AcpSession {
             }
         }
 
+        // An agy quota warning arrives as a normal, successful turn: record the cooldown so the
+        // next launch (a fresh process too) avoids this account, and surface it as an error.
+        if accounts::AccountBackend::from_preset(self.backend)
+            == Some(accounts::AccountBackend::Agy)
+            && let Some(warning) = accounts::in_band_quota_warning_text(&assistant_text)
+        {
+            if let (Some(name), Ok(store)) = (self.account.as_deref(), AccountStore::open_default())
+            {
+                accounts::note_failure(&store, name, warning);
+            }
+            let _ = self.events.send(HarnessEvent::Status(match &self.account {
+                Some(name) => format!(
+                    "Account `{name}` hit an in-band quota limit; cooldown recorded: {warning}"
+                ),
+                None => format!("Agent hit an in-band quota limit: {warning}"),
+            }));
+            return Err(anyhow::Error::new(accounts::InBandQuotaError {
+                account: self.account.clone(),
+                warning: warning.to_string(),
+            }));
+        }
+
         Ok(res
             .get("stopReason")
             .and_then(Value::as_str)
@@ -1586,6 +1705,7 @@ impl AcpSession {
 
     /// Ends the session. A private process is killed; a pooled one stays warm.
     pub async fn shutdown(&mut self) {
+        self.close_browser().await;
         self.shutdown_advisor().await;
         self.detach();
         for task in self.tasks.drain(..) {
@@ -1653,10 +1773,92 @@ fn session_extra_tools(
         .iter()
         .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
     tools.retain(|t| {
-        *t != SCOPE_REQUEST_TOOL
-            || (can_act && !is_design && config.permission != PermissionMode::Plan)
+        // Only `offer_container_run` may add it: asking for it by name is not enough.
+        *t != CONTAINER_RUN_TOOL
+            // Only `offer_tg_reply` may add it, when a TgReplySink is attached.
+            && *t != TELEGRAM_REPLY_TOOL
+            // Only `offer_web_tools` may add these, after checking the project policy.
+            && !matches!(*t, WEB_SEARCH_TOOL | WEB_FETCH_TOOL | BROWSER_TOOL)
+            && (*t != SCOPE_REQUEST_TOOL
+                || (can_act && !is_design && config.permission != PermissionMode::Plan))
     });
     tools
+}
+
+/// Adds `telegram_reply` only when a [`crate::tools::TgReplySink`] is attached to this session.
+/// Withheld when MCP is disabled, the toolset is empty, or the session is design-only.
+fn offer_tg_reply(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_tg_reply: bool) {
+    tools.retain(|t| *t != TELEGRAM_REPLY_TOOL);
+    let no_mcp =
+        config.disable_mcp || matches!(effective_allowed_tools(config).as_deref(), Some([]));
+    let is_design = tools
+        .iter()
+        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
+    if has_tg_reply && !no_mcp && !is_design {
+        tools.push(TELEGRAM_REPLY_TOOL);
+    }
+}
+
+/// Adds `container_run` to local sessions that may execute commands, when the project enables
+/// containers. Remote sessions are not offered it.
+fn offer_container_run(
+    config: &HarnessConfig,
+    tools: &mut Vec<&'static str>,
+    guard: &WorkspaceGuard,
+) {
+    let can_execute = !config.disable_mcp
+        && effective_allowed_tools(config).is_none_or(|list| list.iter().any(|t| t == "shell"));
+    let is_design = tools
+        .iter()
+        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
+    if can_execute
+        && !is_design
+        && config.permission != PermissionMode::Plan
+        && guard.scope().podman_policy() != PodmanPolicy::Off
+    {
+        tools.push(CONTAINER_RUN_TOOL);
+    }
+}
+
+/// Adds the web tools the project policy leaves room for, to local sessions that may execute
+/// commands or whose harness asked for them in `extra_env` (the `research` role). `browser`
+/// brings `scope_request` with it, which is the only way to get its grant.
+fn offer_web_tools(
+    config: &HarnessConfig,
+    extra_env: &[(String, String)],
+    tools: &mut Vec<&'static str>,
+    guard: &WorkspaceGuard,
+) {
+    let allowed = effective_allowed_tools(config);
+    let is_design = tools
+        .iter()
+        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
+    if matches!(allowed.as_deref(), Some([]))
+        || is_design
+        || guard.scope().net_policy() == NetPolicy::Off
+    {
+        return;
+    }
+    let requested = extra_env
+        .iter()
+        .find(|(k, _)| k == MCP_EXTRA_TOOLS_ENV)
+        .map(|(_, v)| parse_extra_tools(v))
+        .unwrap_or_default();
+    let can_execute = allowed.is_none_or(|list| list.iter().any(|t| t == "shell"));
+    for name in [WEB_SEARCH_TOOL, WEB_FETCH_TOOL] {
+        if can_execute || requested.contains(&name) {
+            tools.push(name);
+        }
+    }
+    if (can_execute || requested.contains(&BROWSER_TOOL))
+        && config.permission != PermissionMode::Plan
+        && guard.scope().podman_policy() != PodmanPolicy::Off
+    {
+        if !tools.contains(&SCOPE_REQUEST_TOOL) {
+            tools.insert(0, SCOPE_REQUEST_TOOL);
+        }
+        tools.push(BROWSER_TOOL);
+    }
 }
 
 /// Adds `skill_read` when there is something to read, and returns what it may serve. The tool
@@ -1690,8 +1892,18 @@ async fn account_launch(
     config: &HarnessConfig,
     program: String,
     args: Vec<String>,
+    events: &mpsc::UnboundedSender<HarnessEvent>,
 ) -> Result<(HarnessConfig, LaunchPlan, Option<AccountLease>)> {
-    let store = match AccountStore::open_default() {
+    // Unit tests must never see the host's real account store: with accounts present, every
+    // spawn would be wrapped in `bwrap --unshare-pid` and host routing state would leak in.
+    let host_store = if cfg!(test) {
+        Err(anyhow::anyhow!(
+            "host account store is disabled in unit tests"
+        ))
+    } else {
+        AccountStore::open_default()
+    };
+    let store = match host_store {
         Ok(store) => store,
         Err(_) if config.account.is_none() => {
             let plan = LaunchPlan {
@@ -1712,8 +1924,10 @@ async fn account_launch(
             .resolve_session_id(id)
             .unwrap_or_else(|_| id.to_string())
     });
-    if strategy == accounts::AccountStrategy::HighestQuota
-        && config.account.is_none()
+    if matches!(
+        strategy,
+        accounts::AccountStrategy::HighestQuota | accounts::AccountStrategy::CacheRobin
+    ) && config.account.is_none()
         && !resume
             .as_deref()
             .is_some_and(|id| accounts::session_is_bound(&store, id))
@@ -1725,14 +1939,29 @@ async fn account_launch(
         };
         accounts::refresh_quota_cache(&store, family, max_age).await;
     }
-    let selection = accounts::select(
+    let hint = accounts::AffinityHint {
+        cwd: Some(config.cwd.clone()),
+        model: config.model.clone(),
+        parent_account: accounts::current_parent_account(),
+    };
+    let selection = accounts::select_with_hint(
         &store,
         config.backend,
         config.account.as_deref(),
         resume.as_deref(),
         strategy,
         &[],
+        Some(&hint),
     )?;
+    if let Some(id) = resume.as_deref()
+        && let Some(old) = accounts::bound_account(&store, id)
+        && let Some(new) = selection.account.as_ref().map(|a| a.name.as_str())
+        && new != old
+    {
+        let _ = events.send(HarnessEvent::Status(format!(
+            "session was bound to account `{old}`, which is cooling down or out of quota; continuing on `{new}` with history replay"
+        )));
+    }
     let plan = accounts::launch_plan(&store, selection.account.as_ref(), program, args).await?;
     let mut config = config.clone();
     config.account = selection
@@ -2283,6 +2512,18 @@ mod plan_tests {
             k_ro,
             pool_key_for(&ro_unordered, dir.path(), "agy", &[], &[])
         );
+    }
+
+    #[test]
+    fn progress_directive_only_applies_to_interactive_strict_execution_sessions() {
+        assert_eq!(
+            progress_directive(true, false, false, false),
+            Some(INTERACTIVE_PROGRESS_DIRECTIVE)
+        );
+        assert_eq!(progress_directive(false, false, false, false), None);
+        assert_eq!(progress_directive(true, true, false, false), None);
+        assert_eq!(progress_directive(true, false, true, false), None);
+        assert_eq!(progress_directive(true, false, false, true), None);
     }
 }
 

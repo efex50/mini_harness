@@ -7,19 +7,23 @@ use tempfile::TempDir;
 
 use super::AccountBackend::{Agy, Claude};
 use super::isolation::build_plan;
-use super::router::AccountStrategy::{Failover, HighestQuota, LeastLoaded, RoundRobin};
-use super::router::{FamilyHealth, bind_session, family_health, select};
+use super::router::AccountStrategy::{CacheRobin, Failover, HighestQuota, LeastLoaded, RoundRobin};
+use super::router::{
+    AffinityHint, CacheRobinTuning, FamilyHealth, affinity_key, affinity_live_count, bind_session,
+    current_parent_account, family_health, fnv1a64, model_class, select, select_at,
+    select_with_hint, select_with_tuning, with_parent_account,
+};
 use super::usage::{
     AccountUsage, QuotaBucket, QuotaSnapshot, UsageWindow, account_needs_refresh,
-    claude_usage_outcome, format_account_usage_text, format_quota_bar, format_reset_in,
-    is_quota_error, load_quota_snapshots, note_failure, parse_agy_usage_tsv,
+    claude_usage_outcome, exhausted_accounts, format_account_usage_text, format_quota_bar,
+    format_reset_in, is_quota_error, load_quota_snapshots, note_failure, parse_agy_usage_tsv,
     parse_claude_oauth_usage_json, parse_deepseek_balance_json, parse_reset_time, quota_score,
     quota_view, record_at, refresh_idle_accounts, refresh_quota_cache, seed_quota,
     store_quota_snapshot, usage_report, windows_at, with_cached_fallback,
 };
 use super::{
-    Account, AccountBackend, AccountStore, DEFAULT_PRIORITY, now_secs, validate_name,
-    validate_priority,
+    Account, AccountBackend, AccountStore, DEFAULT_PRIORITY, InBandQuotaError, QUOTA_EXIT_CODE,
+    bound_account, in_band_quota_warning_text, now_secs, validate_name, validate_priority,
 };
 use crate::acp::TokenUsage;
 use crate::config::BackendPreset;
@@ -286,7 +290,22 @@ fn bound_sessions_stay_on_their_account() {
         &[],
     )
     .expect("resume");
-    assert_eq!(resumed.account.map(|a| a.name), Some("b".to_string()));
+    // BUG-006: an unpinned resume leaves a cooling account when a usable one exists (the ACP
+    // layer replays the history onto it); the binding itself is kept.
+    assert_eq!(resumed.account.map(|a| a.name), Some("a".to_string()));
+    assert_eq!(bound_account(&store, "s1").as_deref(), Some("b"));
+    // Without a usable alternative the bound account is kept.
+    note_failure(&store, "a", "rate limit, retry-after: 600");
+    let stuck = select(
+        &store,
+        BackendPreset::Claude,
+        None,
+        Some("s1"),
+        Failover,
+        &[],
+    )
+    .expect("resume without alternative");
+    assert_eq!(stuck.account.map(|a| a.name), Some("b".to_string()));
     assert!(
         select(
             &store,
@@ -506,6 +525,9 @@ fn quota_errors_are_recognised() {
         "RESOURCE_EXHAUSTED",
         "quota exceeded",
         "Your credit balance is too low",
+        "⚠ Third-party quota reached for claude-opus-4-6",
+        "Quota Reached",
+        "third-party quota",
     ] {
         assert!(is_quota_error(text), "{text}");
     }
@@ -1269,4 +1291,809 @@ fn quota_file_is_private_secret_free_and_masked() {
             .windows(2)
             .any(|w| w[0] == "--tmpfs" && w[1] == root)
     );
+}
+
+// ---- CacheRobin ----
+
+fn hint_for(cwd: &std::path::Path, model: Option<&str>, parent: Option<&str>) -> AffinityHint {
+    AffinityHint {
+        cwd: Some(cwd.to_path_buf()),
+        model: model.map(str::to_string),
+        parent_account: parent.map(str::to_string),
+    }
+}
+
+fn pick_cr_at(
+    store: &AccountStore,
+    backend: BackendPreset,
+    hint: Option<&AffinityHint>,
+    now: u64,
+    tuning: CacheRobinTuning,
+    exclude: &[String],
+) -> super::router::Selection {
+    select_at(
+        store, backend, None, None, CacheRobin, exclude, hint, now, tuning,
+    )
+    .expect("cache_robin select")
+}
+
+#[test]
+fn cache_robin_fnv1a_model_class_and_key_helpers() {
+    assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+
+    assert_eq!(model_class(None), "default");
+    assert_eq!(model_class(Some("  ")), "default");
+    assert_eq!(model_class(Some("default")), "default");
+    assert_eq!(model_class(Some("claude-opus-4-6")), "opus");
+    assert_eq!(model_class(Some("OPUS")), "opus");
+    assert_eq!(model_class(Some("claude-sonnet-4-6")), "sonnet");
+    assert_eq!(model_class(Some("claude-haiku-4-5-20251001")), "haiku");
+    assert_eq!(model_class(Some("gemini-4-neon")), "neon");
+    assert_eq!(model_class(Some("gemini-4-hydrogen")), "hydrogen");
+    assert_eq!(model_class(Some("gemini-3.8-flash")), "flash");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).expect("mkdir");
+    let h1 = hint_for(&proj, Some("claude-sonnet-4-6"), None);
+    let h2 = hint_for(&proj.join("."), Some("sonnet"), None);
+    assert_eq!(
+        affinity_key(Claude, Some(&h1)),
+        affinity_key(Claude, Some(&h2))
+    );
+    assert!(affinity_key(Claude, Some(&h1)).starts_with("claude:sonnet:"));
+}
+
+#[test]
+fn cache_robin_warm_stickiness_within_ttl_and_active_lease() {
+    let (dir, store) = temp_store();
+    for name in ["a", "b", "c"] {
+        enabled(&store, name, Claude);
+    }
+    let proj = dir.path().join("proj-a");
+    let stale_proj = dir.path().join("proj-stale");
+    let h = hint_for(&proj, Some("sonnet"), None);
+    let h_stale = hint_for(&stale_proj, Some("sonnet"), None);
+    let key = affinity_key(Claude, Some(&h));
+    let stale_key = affinity_key(Claude, Some(&h_stale));
+    let tuning = CacheRobinTuning::default();
+
+    let t0 = NOW;
+    let first = pick_cr_at(&store, BackendPreset::Claude, Some(&h), t0, tuning, &[]);
+    let bound = first.account.as_ref().expect("account").name.clone();
+    assert_eq!(bound, "a");
+    drop(first);
+
+    // Warm hit within TTL (t0 + 250 <= t0 + 300) slides window to t0 + 250.
+    let second = pick_cr_at(
+        &store,
+        BackendPreset::Claude,
+        Some(&h),
+        t0 + 250,
+        tuning,
+        &[],
+    );
+    assert_eq!(second.account.as_ref().unwrap().name, bound);
+    drop(second);
+
+    // Still sticky at t0 + 500 because sliding window moved to t0 + 250 (diff 250 <= 300).
+    let third = pick_cr_at(
+        &store,
+        BackendPreset::Claude,
+        Some(&h),
+        t0 + 500,
+        tuning,
+        &[],
+    );
+    assert_eq!(third.account.as_ref().unwrap().name, bound);
+    // Keep `third` alive! While active lease is held, `key` must survive past TTL (t0 + 1000).
+    assert_eq!(affinity_live_count(&store, &key), 1);
+
+    // Add a separate stale key without live leases, then trigger at t0 + 1000.
+    let s_cold = pick_cr_at(
+        &store,
+        BackendPreset::Claude,
+        Some(&h_stale),
+        t0 + 500,
+        tuning,
+        &[],
+    );
+    drop(s_cold);
+    assert_eq!(affinity_live_count(&store, &stale_key), 0);
+
+    // At t0 + 1000: `key` has live lease (`third`), so it remains sticky; `stale_key` is expired
+    // with no live leases, so GC prunes it on the write.
+    let still_warm = pick_cr_at(
+        &store,
+        BackendPreset::Claude,
+        Some(&h),
+        t0 + 1000,
+        tuning,
+        &[],
+    );
+    assert_eq!(still_warm.account.as_ref().unwrap().name, bound);
+    drop(still_warm);
+    drop(third);
+    assert_eq!(affinity_live_count(&store, &key), 0);
+
+    let state: super::State = store.load(super::STATE_FILE).expect("load state");
+    assert!(state.affinity.contains_key(&key));
+    assert!(!state.affinity.contains_key(&stale_key));
+
+    // Once all leases are dropped and TTL elapses (t0 + 1400 > t0 + 1000 + 300), `key` expires
+    // and rotates fairly to the next RR account.
+    let after_ttl = pick_cr_at(
+        &store,
+        BackendPreset::Claude,
+        Some(&h),
+        t0 + 1400,
+        tuning,
+        &[],
+    );
+    assert_ne!(after_ttl.account.as_ref().unwrap().name, bound);
+}
+
+#[test]
+fn cache_robin_fair_round_robin_across_cold_keys_and_skips_low_quota() {
+    let (dir, store) = temp_store();
+    for name in ["a", "b", "c"] {
+        enabled(&store, name, Claude);
+    }
+    // `b` is below 10%, so cold allocations skip `b` when `a` and `c` are healthy/unknown.
+    seed_fresh(&store, "a", 85.0);
+    seed_fresh(&store, "b", 5.0);
+    seed_fresh(&store, "c", 70.0);
+
+    let tuning = CacheRobinTuning::default();
+    let picks: Vec<String> = ["p1", "p2", "p3", "p4"]
+        .into_iter()
+        .map(|name| {
+            let h = hint_for(&dir.path().join(name), Some("opus"), None);
+            pick_cr_at(
+                &store,
+                BackendPreset::Claude,
+                Some(&h),
+                now_secs(),
+                tuning,
+                &[],
+            )
+            .account
+            .unwrap()
+            .name
+        })
+        .collect();
+    assert_eq!(picks, ["a", "c", "a", "c"]);
+
+    // Distinct model classes on the same cwd also create distinct cold affinity keys.
+    let same_cwd = dir.path().join("shared");
+    let h_sonnet = hint_for(&same_cwd, Some("sonnet"), None);
+    let h_haiku = hint_for(&same_cwd, Some("haiku"), None);
+    let s1 = pick_cr_at(
+        &store,
+        BackendPreset::Claude,
+        Some(&h_sonnet),
+        now_secs(),
+        tuning,
+        &[],
+    )
+    .account
+    .unwrap()
+    .name;
+    let s2 = pick_cr_at(
+        &store,
+        BackendPreset::Claude,
+        Some(&h_haiku),
+        now_secs(),
+        tuning,
+        &[],
+    )
+    .account
+    .unwrap()
+    .name;
+    assert_ne!(s1, s2);
+}
+
+#[test]
+fn cache_robin_rendezvous_spillover_preserves_affinity() {
+    let (dir, store) = temp_store();
+    for name in ["a", "b", "c"] {
+        enabled(&store, name, Claude);
+    }
+    let h = hint_for(&dir.path().join("busy-proj"), Some("sonnet"), None);
+    let key = affinity_key(Claude, Some(&h));
+    let tuning = CacheRobinTuning::default(); // min_cap = 4, overload_factor = 1.25
+
+    // First 4 concurrent leases hit the primary bound account `a`.
+    let mut primary_leases = Vec::new();
+    for _ in 0..4 {
+        let sel = select_with_tuning(
+            &store,
+            BackendPreset::Claude,
+            None,
+            None,
+            CacheRobin,
+            &[],
+            Some(&h),
+            tuning,
+        )
+        .expect("primary lease");
+        assert_eq!(sel.account.as_ref().unwrap().name, "a");
+        primary_leases.push(sel);
+    }
+
+    // Load on `a` is 4 >= cap (4); next 3 overflow leases must deterministically pick the SAME
+    // Rendezvous secondary (`!= a`) while keeping `state.affinity[key].account == "a"`.
+    let mut overflow_leases = Vec::new();
+    for _ in 0..3 {
+        let sel = select_with_tuning(
+            &store,
+            BackendPreset::Claude,
+            None,
+            None,
+            CacheRobin,
+            &[],
+            Some(&h),
+            tuning,
+        )
+        .expect("spillover lease");
+        let name = sel.account.as_ref().unwrap().name.clone();
+        assert_ne!(name, "a");
+        overflow_leases.push((name, sel));
+    }
+    let secondary = overflow_leases[0].0.clone();
+    assert!(overflow_leases.iter().all(|(n, _)| *n == secondary));
+
+    let state: super::State = store.load(super::STATE_FILE).expect("state");
+    assert_eq!(state.affinity.get(&key).unwrap().account, "a");
+
+    // Once primary leases finish, traffic returns immediately to warm primary `a`.
+    drop(primary_leases);
+    drop(overflow_leases);
+    let recovered = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h),
+    )
+    .expect("recovered");
+    assert_eq!(recovered.account.unwrap().name, "a");
+}
+
+#[test]
+fn cache_robin_permanent_migration_on_cooldown_and_low_quota() {
+    let (dir, store) = temp_store();
+    for name in ["a", "b", "c"] {
+        enabled(&store, name, Claude);
+    }
+    let h = hint_for(&dir.path().join("proj-migrate"), Some("opus"), None);
+    let key = affinity_key(Claude, Some(&h));
+
+    let first = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h),
+    )
+    .expect("first")
+    .account
+    .unwrap()
+    .name;
+    assert_eq!(first, "a");
+
+    // 429 / cooldown permanently migrates `state.affinity[key]` to a healthy replacement.
+    note_failure(&store, "a", "HTTP 429 Too Many Requests, retry-after: 600");
+    let after_429 = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h),
+    )
+    .expect("after 429")
+    .account
+    .unwrap()
+    .name;
+    assert_ne!(after_429, "a");
+    let state: super::State = store.load(super::STATE_FILE).expect("state");
+    assert_eq!(state.affinity.get(&key).unwrap().account, after_429);
+
+    // Fresh low quota (< 10%) on current primary while another eligible account is >= 10% (or
+    // unknown) permanently migrates `state.affinity[key]`.
+    seed_fresh(&store, &after_429, 4.0);
+    let third = ["b", "c"]
+        .into_iter()
+        .find(|n| *n != after_429)
+        .expect("other");
+    seed_fresh(&store, third, 80.0);
+
+    let after_low_quota = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h),
+    )
+    .expect("after low quota")
+    .account
+    .unwrap()
+    .name;
+    assert_eq!(after_low_quota, third);
+    let state: super::State = store.load(super::STATE_FILE).expect("state");
+    assert_eq!(state.affinity.get(&key).unwrap().account, third);
+
+    // If ALL remaining eligible accounts drop < 10%, keep binding on `third` (do not thrash).
+    seed_fresh(&store, third, 2.0);
+    let stay = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h),
+    )
+    .expect("stay when all low")
+    .account
+    .unwrap()
+    .name;
+    assert_eq!(stay, third);
+}
+
+#[test]
+fn cache_robin_thundering_herd_concurrent_cold_leases() {
+    let (dir, store) = temp_store();
+    for name in ["a", "b", "c"] {
+        enabled(&store, name, Claude);
+    }
+    let h = hint_for(&dir.path().join("herd"), Some("sonnet"), None);
+    let key = affinity_key(Claude, Some(&h));
+    let n_threads = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(n_threads));
+
+    let mut handles = Vec::new();
+    for _ in 0..n_threads {
+        let store = store.clone();
+        let h = h.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            select_with_hint(
+                &store,
+                BackendPreset::Claude,
+                None,
+                None,
+                CacheRobin,
+                &[],
+                Some(&h),
+            )
+            .expect("concurrent select")
+        }));
+    }
+
+    let selections: Vec<_> = handles
+        .into_iter()
+        .map(|jh| jh.join().expect("thread join"))
+        .collect();
+    assert_eq!(affinity_live_count(&store, &key), n_threads);
+
+    let state: super::State = store.load(super::STATE_FILE).expect("state");
+    let primary = state.affinity.get(&key).expect("bound").account.clone();
+    // Cold allocation happened only once despite 8 racing threads.
+    assert_eq!(state.round_robin.get("claude").copied(), Some(1));
+
+    let names: Vec<String> = selections
+        .iter()
+        .map(|s| s.account.as_ref().unwrap().name.clone())
+        .collect();
+    let primary_count = names.iter().filter(|n| **n == primary).count();
+    let overflow: Vec<&String> = names.iter().filter(|n| **n != primary).collect();
+    assert_eq!(primary_count, 4);
+    assert_eq!(overflow.len(), 4);
+    assert!(overflow.iter().all(|n| *n == overflow[0]));
+
+    drop(selections);
+    assert_eq!(affinity_live_count(&store, &key), 0);
+}
+
+#[test]
+fn cache_robin_single_account_stays_bound_under_overload() {
+    let (dir, store) = temp_store();
+    enabled(&store, "solo", Claude);
+    let h = hint_for(&dir.path().join("solo-proj"), Some("haiku"), None);
+
+    let mut held = Vec::new();
+    for _ in 0..6 {
+        let sel = select_with_hint(
+            &store,
+            BackendPreset::Claude,
+            None,
+            None,
+            CacheRobin,
+            &[],
+            Some(&h),
+        )
+        .expect("single account select");
+        assert_eq!(sel.account.as_ref().unwrap().name, "solo");
+        held.push(sel);
+    }
+}
+
+#[test]
+fn cache_robin_legacy_state_compat_and_sticky_robin_alias() {
+    let (dir, store) = temp_store();
+    enabled(&store, "a", Claude);
+    enabled(&store, "b", Claude);
+    let legacy = r#"{"sessions":[["s1","a"]],"round_robin":{"claude":1},"cooldowns":{}}"#;
+    let state_path = store.root().join(super::STATE_FILE);
+    fs::write(&state_path, legacy).expect("write legacy state");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    let h = hint_for(&dir.path().join("legacy-proj"), Some("sonnet"), None);
+    let picked = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h),
+    )
+    .expect("select on legacy state");
+    assert_eq!(picked.account.unwrap().name, "b");
+
+    let loaded: super::State = store.load(super::STATE_FILE).expect("reload");
+    assert_eq!(loaded.sessions, vec![("s1".to_string(), "a".to_string())]);
+    assert_eq!(loaded.affinity.len(), 1);
+
+    let parsed: super::AccountStrategy = serde_json::from_str(r#""sticky_robin""#).expect("alias");
+    assert_eq!(parsed, CacheRobin);
+    assert_eq!(
+        "sticky_robin"
+            .parse::<super::AccountStrategy>()
+            .expect("FromStr"),
+        CacheRobin
+    );
+    assert_eq!(
+        serde_json::to_string(&CacheRobin).expect("serialize"),
+        r#""cache_robin""#
+    );
+    assert_eq!(CacheRobin.to_string(), "cache_robin");
+}
+
+#[tokio::test]
+async fn cache_robin_parent_account_inheritance() {
+    let (dir, store) = temp_store();
+    enabled(&store, "a", Claude);
+    enabled(&store, "b", Claude);
+    enabled(&store, "g1", Agy);
+    let proj = dir.path().join("parent-proj");
+
+    // Pre-bind `proj` to `a`, then ask with `parent_account = Some("b")` -> `b` wins directly.
+    let h_plain = hint_for(&proj, Some("sonnet"), None);
+    let first = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h_plain),
+    )
+    .expect("bind");
+    assert_eq!(first.account.unwrap().name, "a");
+
+    let h_child = hint_for(&proj, Some("sonnet"), Some("b"));
+    let child = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h_child),
+    )
+    .expect("inherit");
+    assert_eq!(child.account.unwrap().name, "b");
+
+    // Cross-family parent account (`g1` is Agy) is ignored for Claude and falls back to `a`.
+    let h_cross = hint_for(&proj, Some("sonnet"), Some("g1"));
+    let cross = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h_cross),
+    )
+    .expect("cross family");
+    assert_eq!(cross.account.unwrap().name, "a");
+
+    // Cooling or excluded parent account is ignored and falls back to normal CacheRobin (`a`).
+    let excluded = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &["b".to_string()],
+        Some(&h_child),
+    )
+    .expect("excluded parent");
+    assert_eq!(excluded.account.unwrap().name, "a");
+
+    note_failure(&store, "b", "rate limit, retry-after: 600");
+    let cooled = select_with_hint(
+        &store,
+        BackendPreset::Claude,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h_child),
+    )
+    .expect("cooled parent");
+    assert_eq!(cooled.account.unwrap().name, "a");
+
+    // Verify async task-local propagation helper.
+    let scoped =
+        with_parent_account(Some("b".to_string()), async { current_parent_account() }).await;
+    assert_eq!(scoped.as_deref(), Some("b"));
+}
+
+// ---- BUG-006: in-band quota warnings, exhausted snapshots, resume rebinding ----
+
+const INDIVIDUAL_QUOTA: &str = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h9m7s.";
+
+/// Three agy accounts: `murat-agy` and `mustafa-gemini` at priority 100, `efe-gemini` at 200.
+fn agy_trio(store: &AccountStore) {
+    enabled(store, "murat-agy", Agy);
+    enabled(store, "mustafa-gemini", Agy);
+    enabled(store, "efe-gemini", Agy);
+    store
+        .set_priority("murat-agy", 100)
+        .expect("murat priority");
+    store
+        .set_priority("mustafa-gemini", 100)
+        .expect("mustafa priority");
+    store.set_priority("efe-gemini", 200).expect("efe priority");
+}
+
+fn agy_pick(store: &AccountStore, strategy: super::router::AccountStrategy) -> String {
+    select(store, BackendPreset::Agy, None, None, strategy, &[])
+        .expect("select")
+        .account
+        .expect("account")
+        .name
+}
+
+#[test]
+fn parse_reset_time_understands_agy_resets_in() {
+    let cases = [
+        (INDIVIDUAL_QUOTA, Some(NOW + 2 * 3600 + 9 * 60 + 7)),
+        ("resets in 45m", Some(NOW + 45 * 60)),
+        ("Resets in 1h 30m", Some(NOW + 5400)),
+        ("try again in 2h9m7s", Some(NOW + 7747)),
+        ("Quota resets in 2 hours and 3 minutes", Some(NOW + 7380)),
+        ("resets in 1d", Some(NOW + DAY)),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(parse_reset_time(text, NOW), expected, "{text}");
+    }
+}
+
+#[test]
+fn individual_quota_reached_is_a_quota_error() {
+    assert!(is_quota_error(INDIVIDUAL_QUOTA));
+    assert!(is_quota_error("Individual quota reached"));
+}
+
+#[test]
+fn in_band_quota_warning_text_cases() {
+    assert_eq!(
+        in_band_quota_warning_text(INDIVIDUAL_QUOTA),
+        Some(INDIVIDUAL_QUOTA)
+    );
+    // Warning on its own line after prose: only the warning line is returned.
+    let answer = format!("I'll inspect the files first.\n\n{INDIVIDUAL_QUOTA}\n");
+    assert_eq!(in_band_quota_warning_text(&answer), Some(INDIVIDUAL_QUOTA));
+    // A warning-shaped line that is not a quota error.
+    assert_eq!(
+        in_band_quota_warning_text("⚠ Warning: unused variable x"),
+        None
+    );
+    // A marker mid-line does not start a warning.
+    assert_eq!(
+        in_band_quota_warning_text("see the ⚠ quota reached note"),
+        None
+    );
+    // Over IN_BAND_WARNING_MAX_BYTES (512) is rejected.
+    let long = format!("⚠ quota reached {}", "x".repeat(600));
+    assert_eq!(in_band_quota_warning_text(&long), None);
+}
+
+#[test]
+fn in_band_quota_error_display_is_a_quota_error() {
+    let with_account = InBandQuotaError {
+        account: Some("murat-agy".to_string()),
+        warning: INDIVIDUAL_QUOTA.to_string(),
+    };
+    let text = with_account.to_string();
+    assert!(text.contains(INDIVIDUAL_QUOTA), "{text}");
+    assert!(is_quota_error(&text), "{text}");
+
+    let without_account = InBandQuotaError {
+        account: None,
+        warning: INDIVIDUAL_QUOTA.to_string(),
+    };
+    let text = without_account.to_string();
+    assert!(is_quota_error(&text), "{text}");
+    let _: &dyn std::error::Error = &without_account;
+
+    assert_eq!(QUOTA_EXIT_CODE, 75);
+}
+
+#[test]
+fn in_band_cooldown_persists_and_failover_skips_it_in_a_fresh_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("accounts");
+    let store = AccountStore::open(root.clone());
+    agy_trio(&store);
+    assert_eq!(agy_pick(&store, Failover), "murat-agy");
+
+    note_failure(&store, "murat-agy", INDIVIDUAL_QUOTA);
+    // A new store over the same root simulates a fresh process.
+    let fresh = AccountStore::open(root);
+    assert_eq!(agy_pick(&fresh, Failover), "mustafa-gemini");
+
+    let now = now_secs();
+    let until = fresh
+        .summaries()
+        .expect("summaries")
+        .into_iter()
+        .find(|s| s.name == "murat-agy")
+        .and_then(|s| s.cooldown_until)
+        .expect("cooldown");
+    assert!(
+        until >= now + 7747 - 5 && until <= now + 7747 + 5,
+        "cooldown_until {until} is not ~7747s after now {now}"
+    );
+}
+
+#[test]
+fn failover_skips_exhausted_quota_snapshot() {
+    let (_dir, store) = temp_store();
+    agy_trio(&store);
+    let now = now_secs();
+    let exhausted_gemini = || vec![qb("Gemini 5h", Some(0.0)), qb("Claude/GPT 5h", Some(100.0))];
+    store_quota_snapshot(
+        &store,
+        &[("murat-agy".to_string(), exhausted_gemini())],
+        now,
+    )
+    .expect("snapshot");
+
+    let hinted = AffinityHint {
+        cwd: None,
+        model: Some("gemini-4-hydrogen".to_string()),
+        parent_account: None,
+    };
+    let with_hint = select_with_hint(
+        &store,
+        BackendPreset::Agy,
+        None,
+        None,
+        Failover,
+        &[],
+        Some(&hinted),
+    )
+    .expect("hinted select")
+    .account
+    .expect("account")
+    .name;
+    assert_eq!(with_hint, "mustafa-gemini");
+    assert_eq!(agy_pick(&store, Failover), "mustafa-gemini");
+    assert!(exhausted_accounts(&store, now, None).contains("murat-agy"));
+
+    // Every account exhausted: selection still succeeds, in priority then name order.
+    store_quota_snapshot(
+        &store,
+        &[
+            ("mustafa-gemini".to_string(), exhausted_gemini()),
+            ("efe-gemini".to_string(), exhausted_gemini()),
+        ],
+        now,
+    )
+    .expect("snapshot");
+    assert_eq!(exhausted_accounts(&store, now, None).len(), 3);
+    assert_eq!(agy_pick(&store, Failover), "murat-agy");
+}
+
+#[test]
+fn resume_rebinds_off_a_cooling_account() {
+    let (_dir, store) = temp_store();
+    agy_trio(&store);
+    bind_session(&store, "s1", "murat-agy").expect("bind");
+    note_failure(&store, "murat-agy", INDIVIDUAL_QUOTA);
+
+    let resumed = select(&store, BackendPreset::Agy, None, Some("s1"), Failover, &[])
+        .expect("resume")
+        .account
+        .expect("account")
+        .name;
+    assert_eq!(resumed, "mustafa-gemini");
+    // The binding itself is kept; only this launch went elsewhere.
+    assert_eq!(bound_account(&store, "s1").as_deref(), Some("murat-agy"));
+
+    // A pinned account still behaves as before.
+    let pinned = select(
+        &store,
+        BackendPreset::Agy,
+        Some("murat-agy"),
+        Some("s1"),
+        Failover,
+        &[],
+    )
+    .expect("pinned resume")
+    .account
+    .expect("account")
+    .name;
+    assert_eq!(pinned, "murat-agy");
+
+    // With no usable alternative, resume falls back to the bound account.
+    note_failure(&store, "mustafa-gemini", INDIVIDUAL_QUOTA);
+    note_failure(&store, "efe-gemini", INDIVIDUAL_QUOTA);
+    let stuck = select(&store, BackendPreset::Agy, None, Some("s1"), Failover, &[])
+        .expect("resume without alternative")
+        .account
+        .expect("account")
+        .name;
+    assert_eq!(stuck, "murat-agy");
+}
+
+#[test]
+fn highest_quota_and_cache_robin_never_pick_a_cooling_account() {
+    let (_dir, store) = temp_store();
+    agy_trio(&store);
+    let now = now_secs();
+    store_quota_snapshot(
+        &store,
+        &[
+            ("murat-agy".to_string(), vec![qb("Gemini 5h", Some(100.0))]),
+            (
+                "mustafa-gemini".to_string(),
+                vec![qb("Gemini 5h", Some(40.0))],
+            ),
+        ],
+        now,
+    )
+    .expect("snapshot");
+    assert_eq!(agy_pick(&store, HighestQuota), "murat-agy");
+
+    note_failure(&store, "murat-agy", INDIVIDUAL_QUOTA);
+    for strategy in [HighestQuota, CacheRobin] {
+        for _ in 0..5 {
+            assert_ne!(
+                agy_pick(&store, strategy),
+                "murat-agy",
+                "{}",
+                strategy.as_str()
+            );
+        }
+    }
 }

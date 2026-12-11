@@ -1,9 +1,14 @@
 pub mod admin;
+pub mod bugs;
+pub mod db;
 pub mod fleet;
+pub mod knowledge;
 #[cfg(test)]
 mod listener_tests;
 pub mod main_agent;
 pub mod profile;
+pub mod project_gate;
+pub mod project_naming;
 pub mod projects;
 pub mod provision;
 pub mod remote;

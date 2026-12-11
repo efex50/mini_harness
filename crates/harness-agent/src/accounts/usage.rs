@@ -38,6 +38,8 @@ const QUOTA_MARKERS: &[&str] = &[
     "resource exhausted",
     "credit balance is too low",
     "429 too many",
+    "third-party quota",
+    "quota reached",
 ];
 
 /// Words after which a standalone 429 is an HTTP status, not a line or file number.
@@ -150,6 +152,82 @@ fn has_status_429(text: &str) -> bool {
     })
 }
 
+/// Longest in-band warning (bytes) that is still treated as a standalone quota notice rather
+/// than ordinary prose that happens to mention a quota.
+pub const IN_BAND_WARNING_MAX_BYTES: usize = 512;
+
+/// Process exit code of a one-shot run that ended with only an in-band quota warning
+/// (`EX_TEMPFAIL`), so orchestrators can tell it apart from success and from hard failures.
+pub const QUOTA_EXIT_CODE: i32 = 75;
+
+/// An agent turn that completed "successfully" but whose answer is an in-band quota warning
+/// (e.g. `⚠ Individual quota reached. ... Resets in 2h9m7s.`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InBandQuotaError {
+    /// Account the turn ran on, when a named account was used.
+    pub account: Option<String>,
+    /// The warning line as printed by the agent.
+    pub warning: String,
+}
+
+impl std::fmt::Display for InBandQuotaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.account {
+            Some(name) => write!(f, "account `{name}` hit its quota: {}", self.warning),
+            None => write!(f, "quota reached: {}", self.warning),
+        }
+    }
+}
+
+impl std::error::Error for InBandQuotaError {}
+
+/// The trailing in-band quota warning of an agent answer, if any.
+///
+/// The last `⚠` must start a line, and everything from it to the end of the answer must be short
+/// ([`IN_BAND_WARNING_MAX_BYTES`]) and look like a quota error. Text before the warning is
+/// allowed. Backend-agnostic: callers decide which backends to apply it to.
+pub fn in_band_quota_warning_text(answer: &str) -> Option<&str> {
+    let idx = answer.rfind('⚠')?;
+    let line_start = answer[..idx].rfind('\n').map_or(0, |i| i + 1);
+    if !answer[line_start..idx].trim().is_empty() {
+        return None;
+    }
+    let segment = answer[idx..].trim();
+    (segment.len() <= IN_BAND_WARNING_MAX_BYTES && is_quota_error(segment)).then_some(segment)
+}
+
+/// Remaining-quota percentage below which an account counts as exhausted.
+pub(super) const EXHAUSTED_PCT: f64 = 1.0;
+
+/// Accounts whose fresh cached quota snapshot says they are out of quota.
+///
+/// Reads `quota.json` only (no store lock, no network). Without a model hint the lower of the
+/// default group and the Gemini group counts, because agy defaults to the Claude/GPT group and
+/// would otherwise miss an exhausted Gemini group.
+pub(super) fn exhausted_accounts(
+    store: &AccountStore,
+    now: u64,
+    model_hint: Option<&str>,
+) -> BTreeSet<String> {
+    load_quota_snapshots(store)
+        .into_iter()
+        .filter(|(_, snap)| now.saturating_sub(snap.fetched_at) <= QUOTA_MAX_AGE_SECS)
+        .filter_map(|(name, snap)| {
+            let score = match model_hint {
+                Some(m) => quota_score(&snap.buckets, Some(m)),
+                None => [
+                    quota_score(&snap.buckets, None),
+                    quota_score(&snap.buckets, Some("gemini")),
+                ]
+                .into_iter()
+                .flatten()
+                .reduce(f64::min),
+            }?;
+            (score < EXHAUSTED_PCT).then_some(name)
+        })
+        .collect()
+}
+
 /// Absolute unix time at which a rate-limited account may be used again, when the message says.
 pub fn parse_reset_time(detail: &str, now: u64) -> Option<u64> {
     let text = detail.to_ascii_lowercase();
@@ -163,9 +241,12 @@ pub fn parse_reset_time(detail: &str, now: u64) -> Option<u64> {
     if let Some(secs) = retry_after {
         return Some(now.saturating_add(secs));
     }
-    let relative = after_marker(&text, "try again in")
+    let relative = ["try again in", "resets in", "reset in"]
         .into_iter()
-        .find_map(|(n, rest)| n.checked_mul(unit_secs(rest)?));
+        .find_map(|marker| {
+            text.match_indices(marker)
+                .find_map(|(i, _)| compound_duration_secs(&text[i + marker.len()..]))
+        });
     if let Some(secs) = relative {
         return Some(now.saturating_add(secs));
     }
@@ -188,12 +269,47 @@ fn after_marker<'a>(text: &'a str, marker: &str) -> Vec<(u64, &'a str)> {
 fn unit_secs(rest: &str) -> Option<u64> {
     let rest = rest.trim_start_matches(' ');
     let word_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
-    match &rest[..word_len] {
+    unit_word_secs(&rest[..word_len])
+}
+
+fn unit_word_secs(word: &str) -> Option<u64> {
+    match word {
         "s" | "sec" | "secs" | "second" | "seconds" => Some(1),
         "m" | "min" | "mins" | "minute" | "minutes" => Some(60),
         "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600),
+        "d" | "day" | "days" => Some(86_400),
         _ => None,
     }
+}
+
+/// Total seconds of one or more `<number><unit>` groups such as `2h9m7s`, `2h 9m 7s`,
+/// `1 hour 30 minutes` or `2 hours and 3 minutes`. Groups may be separated by spaces, commas or
+/// `and`. Parsing stops at the first group that does not parse; `None` when no group parsed.
+fn compound_duration_secs(rest: &str) -> Option<u64> {
+    let mut rest = rest.trim_start_matches(|c: char| c == ' ' || c == ':');
+    let mut total = 0u64;
+    let mut groups = 0usize;
+    loop {
+        let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            break;
+        }
+        let Ok(n) = rest[..digit_len].parse::<u64>() else {
+            break;
+        };
+        let after = rest[digit_len..].trim_start_matches(' ');
+        let word_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let Some(unit) = unit_word_secs(&after[..word_len]) else {
+            break;
+        };
+        total = total.saturating_add(n.saturating_mul(unit));
+        groups += 1;
+        rest = after[word_len..].trim_start_matches(|c: char| c == ' ' || c == ',');
+        if let Some(tail) = rest.strip_prefix("and ") {
+            rest = tail.trim_start_matches(' ');
+        }
+    }
+    (groups > 0).then_some(total)
 }
 
 /// First ISO-8601 timestamp with an explicit offset that lies after `now`.
@@ -468,10 +584,20 @@ pub(super) fn load_quota_snapshots(store: &AccountStore) -> QuotaMap {
 
 /// Quota score per account name from snapshots no older than [`QUOTA_MAX_AGE_SECS`].
 pub(super) fn fresh_quota_scores(store: &AccountStore, now: u64) -> BTreeMap<String, f64> {
+    fresh_quota_scores_for_model(store, now, None)
+}
+
+/// Quota score per account name for an optional model hint from snapshots no older than
+/// [`QUOTA_MAX_AGE_SECS`].
+pub(super) fn fresh_quota_scores_for_model(
+    store: &AccountStore,
+    now: u64,
+    model_hint: Option<&str>,
+) -> BTreeMap<String, f64> {
     load_quota_snapshots(store)
         .into_iter()
         .filter(|(_, snap)| now.saturating_sub(snap.fetched_at) <= QUOTA_MAX_AGE_SECS)
-        .filter_map(|(name, snap)| Some((name, quota_score(&snap.buckets, None)?)))
+        .filter_map(|(name, snap)| Some((name, quota_score(&snap.buckets, model_hint)?)))
         .collect()
 }
 
@@ -629,62 +755,85 @@ pub async fn usage_report(
     let now = now_secs();
     let state: State = store.load(STATE_FILE)?;
     let snapshots = load_quota_snapshots(store);
-    let mut report = Vec::with_capacity(accounts.len());
-    let mut fetched: Vec<(String, Vec<QuotaBucket>)> = Vec::new();
-    for account in accounts {
+    let total = accounts.len();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, account) in accounts.into_iter().enumerate() {
         let [last_5h, day, week] = windows_at(store, &account.name, now)?;
-        // `live` holds only freshly fetched buckets: cached ones must not be re-stamped.
-        let (native, quotas, quota_note, live) = match account.backend {
-            AccountBackend::Claude => {
-                let outcome = fetch_claude_oauth_usage_outcome(store, &account).await;
-                let live = match &outcome {
-                    FetchOutcome::Fresh(buckets) => buckets.clone(),
-                    _ => Vec::new(),
-                };
-                let outcome = with_cached_fallback(outcome, snapshots.get(&account.name), now);
-                let (quotas, note) = quota_view(outcome);
-                (None, quotas, note, live)
-            }
-            AccountBackend::Agy => match agy_usage(store, &account).await {
-                Ok(output) => {
-                    let quotas = parse_agy_usage_tsv(&output);
-                    (Some(output), quotas.clone(), None, quotas)
-                }
-                Err(err) => (
-                    Some(format!("unavailable: {err:#}")),
-                    Vec::new(),
-                    None,
-                    Vec::new(),
-                ),
-            },
-        };
         let cooldown_until = state
             .cooldowns
             .get(&account.name)
             .copied()
             .filter(|&until| until > now);
-        fetched.push((account.name.clone(), live));
-        report.push(AccountUsage {
-            priority: account.priority,
-            name: account.name,
-            backend: account.backend,
-            enabled: account.enabled,
-            tags: account.tags,
-            last_5h,
-            day,
-            week,
-            cooldown_until,
-            native,
-            quotas,
-            provider_label: None,
-            quota_note,
+        let cached = snapshots.get(&account.name).cloned();
+        let store = store.clone();
+        set.spawn(async move {
+            // `live` holds only freshly fetched buckets: cached ones must not be re-stamped.
+            let (native, quotas, quota_note, live) = match account.backend {
+                AccountBackend::Claude => {
+                    let outcome = fetch_claude_oauth_usage_outcome(&store, &account).await;
+                    let live = match &outcome {
+                        FetchOutcome::Fresh(buckets) => buckets.clone(),
+                        _ => Vec::new(),
+                    };
+                    let outcome = with_cached_fallback(outcome, cached.as_ref(), now);
+                    let (quotas, note) = quota_view(outcome);
+                    (None, quotas, note, live)
+                }
+                AccountBackend::Agy => match agy_usage(&store, &account).await {
+                    Ok(output) => {
+                        let quotas = parse_agy_usage_tsv(&output);
+                        (Some(output), quotas.clone(), None, quotas)
+                    }
+                    Err(err) => (
+                        Some(format!("unavailable: {err:#}")),
+                        Vec::new(),
+                        None,
+                        Vec::new(),
+                    ),
+                },
+            };
+            let name = account.name.clone();
+            let usage = AccountUsage {
+                priority: account.priority,
+                name: account.name,
+                backend: account.backend,
+                enabled: account.enabled,
+                tags: account.tags,
+                last_5h,
+                day,
+                week,
+                cooldown_until,
+                native,
+                quotas,
+                provider_label: None,
+                quota_note,
+            };
+            (idx, name, live, usage)
         });
     }
+    let deepseek_handle = if name.is_none() {
+        Some(tokio::spawn(fetch_opencode_deepseek_usage()))
+    } else {
+        None
+    };
+    let mut ordered: Vec<Option<AccountUsage>> = vec![None; total];
+    let mut fetched: Vec<(String, Vec<QuotaBucket>)> = Vec::with_capacity(total);
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, acc_name, live, usage)) = joined {
+            fetched.push((acc_name, live));
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = Some(usage);
+            }
+        }
+    }
+    let mut report: Vec<AccountUsage> = ordered.into_iter().flatten().collect();
     if store_quota_snapshot(store, &fetched, now_secs()).is_err() {
         tracing::warn!("quota cache write failed");
     }
-    if name.is_none() {
-        report.extend(fetch_opencode_deepseek_usage().await);
+    if let Some(handle) = deepseek_handle
+        && let Ok(Some(ds)) = handle.await
+    {
+        report.push(ds);
     }
     Ok(report)
 }
@@ -962,13 +1111,47 @@ fn transport_failure(err: &anyhow::Error) -> FetchFailure {
     }
 }
 
+/// Builds the `User-Agent` header matching the locally installed `claude` CLI
+/// (`claude-cli/<version> (external, cli)`), cached once per process.
+fn claude_cli_user_agent() -> &'static str {
+    static UA: OnceLock<String> = OnceLock::new();
+    UA.get_or_init(|| {
+        let ver = if cfg!(test) {
+            None
+        } else {
+            std::process::Command::new("claude")
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.split_whitespace().next().map(str::to_string))
+                .filter(|v| {
+                    !v.is_empty()
+                        && v.len() <= 32
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+                })
+        };
+        format!(
+            "claude-cli/{} (external, cli)",
+            ver.as_deref().unwrap_or("2.1.339")
+        )
+    })
+}
+
 /// Raw status and body of one GET to the Claude OAuth usage endpoint; `Err` when the request
 /// never completed. The token is sent as a header and never logged or returned.
 async fn request_claude_oauth_usage(token: &str) -> Result<(u16, Vec<u8>), FetchFailure> {
     let headers = [
         ("Authorization".to_string(), format!("Bearer {token}")),
         ("anthropic-beta".to_string(), "oauth-2025-04-20".to_string()),
-        ("User-Agent".to_string(), "claude-code/2.1.0".to_string()),
+        (
+            "User-Agent".to_string(),
+            claude_cli_user_agent().to_string(),
+        ),
+        ("x-app".to_string(), "cli".to_string()),
+        ("Accept".to_string(), "application/json".to_string()),
     ];
     let url =
         harness_core::httpc::Url::parse(CLAUDE_USAGE_URL).map_err(|_| FetchFailure::Network)?;

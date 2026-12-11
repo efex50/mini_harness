@@ -130,24 +130,28 @@ pub(super) async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::R
         .insert(job_id.clone(), Arc::clone(&job));
 
     let job_for_task = Arc::clone(&job);
-    let handle = tokio::spawn(async move {
-        if let Some(gate) = follower_gate {
-            gate.wait(subagent_pool::STAGGER_TIMEOUT).await;
-        }
-        let result = execute_prepared_run(prepared, Some(Arc::clone(&job_for_task))).await;
-        {
-            let mut status = job_for_task.status.write().await;
-            if matches!(*status, JobStatus::Running) {
-                *status = match result {
-                    Ok(output) => JobStatus::Completed(output),
-                    Err(err) => JobStatus::Failed(format!("{err:#}")),
-                };
-                *lock_or_recover(&job_for_task.finished, "subagent-job-finished") =
-                    Some(Instant::now());
+    let parent_account = prepared.parent_account.clone();
+    let handle = tokio::spawn(crate::accounts::with_parent_account(
+        parent_account,
+        async move {
+            if let Some(gate) = follower_gate {
+                gate.wait(subagent_pool::STAGGER_TIMEOUT).await;
             }
-        }
-        job_for_task.notify.notify_waiters();
-    });
+            let result = execute_prepared_run(prepared, Some(Arc::clone(&job_for_task))).await;
+            {
+                let mut status = job_for_task.status.write().await;
+                if matches!(*status, JobStatus::Running) {
+                    *status = match result {
+                        Ok(output) => JobStatus::Completed(output),
+                        Err(err) => JobStatus::Failed(format!("{err:#}")),
+                    };
+                    *lock_or_recover(&job_for_task.finished, "subagent-job-finished") =
+                        Some(Instant::now());
+                }
+            }
+            job_for_task.notify.notify_waiters();
+        },
+    ));
 
     *lock_or_recover(&job.abort_handle, "subagent-job-abort") = Some(handle.abort_handle());
 
@@ -220,10 +224,19 @@ pub(super) async fn subagent_wait(
         .ok_or_else(|| anyhow::anyhow!("action \"wait\" requires job_id"))?;
     let job = get_background_job(id).await?;
 
-    let wait_ms = timeout_ms
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(MIN_TIMEOUT_MS, effective_max_timeout_ms());
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    let deadline = match timeout_ms {
+        Some(0) => None,
+        other => {
+            let max_ms = effective_max_timeout_ms();
+            let raw = other.unwrap_or(DEFAULT_TIMEOUT_MS);
+            let wait_ms = if max_ms == 0 {
+                raw.max(MIN_TIMEOUT_MS)
+            } else {
+                raw.clamp(MIN_TIMEOUT_MS, max_ms.max(MIN_TIMEOUT_MS))
+            };
+            Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms))
+        }
+    };
 
     loop {
         match job.status.read().await.clone() {
@@ -237,13 +250,16 @@ pub(super) async fn subagent_wait(
             JobStatus::Running => {}
         }
 
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Ok(format_single_job_status(&job).await);
-        }
-
-        let remaining = deadline - now;
-        let slice = remaining.min(Duration::from_millis(250));
+        let slice = match deadline {
+            Some(dl) => {
+                let now = tokio::time::Instant::now();
+                if now >= dl {
+                    return Ok(format_single_job_status(&job).await);
+                }
+                (dl - now).min(Duration::from_millis(250))
+            }
+            None => Duration::from_millis(250),
+        };
         tokio::select! {
             _ = job.notify.notified() => {}
             _ = tokio::time::sleep(slice) => {}
@@ -359,6 +375,16 @@ pub(super) fn pending_escalation_lines(job: &BackgroundSubagentJob) -> Vec<Strin
         .into_iter()
         .filter_map(|p| {
             let req = p.request;
+            if let EscalationKind::Browser {
+                ttl_secs,
+                max_actions,
+            } = &req.kind
+            {
+                return Some(format!(
+                    "pending escalation request_id={} browser access ttl={ttl_secs}s max_actions={max_actions} untrusted_reason={:?} (answer with subagent action=\"grant\" or \"deny\")",
+                    req.request_id, req.reason
+                ));
+            }
             let EscalationKind::Scope {
                 path_canon, access, ..
             } = &req.kind

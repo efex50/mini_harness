@@ -1,4 +1,5 @@
 use super::*;
+use crate::tools::{browser, web};
 
 pub fn current_depth_from_env() -> usize {
     parse_env_usize(DEPTH_ENV)
@@ -103,11 +104,15 @@ pub async fn run_subagent_with_allowed(
                     args.advisor_model.as_deref(),
                     args.advisor_max_calls,
                 )?;
+                if selection.role == roles::ROLE_RESEARCH {
+                    bail!("role `research` is not available on remote workers");
+                }
                 let target = super::super::fleet::resolve_fleet_target(None, remote.as_ref());
-                let timeout_secs = args
-                    .timeout_ms
-                    .map(|ms| ms.div_ceil(1000).max(1))
-                    .unwrap_or(1800);
+                let timeout_secs = match args.timeout_ms {
+                    Some(0) => 0,
+                    Some(ms) => ms.div_ceil(1000).max(1),
+                    None => 1800,
+                };
                 return crate::fleet::ctl::call_fleet_prompt(
                     &target,
                     worker_id,
@@ -265,9 +270,15 @@ pub(super) async fn execute_admitted(
             canonical_tools.as_deref(),
             // Keeps a parked guard from being reused under a different parent.
             &format!(
-                "{}:{}",
+                "{}:{}{}",
                 prepared.parent_guard.root().display(),
-                prepared.parent_guard.allow_outside()
+                prepared.parent_guard.allow_outside(),
+                // A research session has other opt-in tools than a read-only custom one.
+                if prepared.selection.role == roles::ROLE_RESEARCH {
+                    ":research"
+                } else {
+                    ""
+                }
             ),
             session_id,
         )
@@ -303,15 +314,18 @@ pub(super) async fn execute_admitted(
             && prepared.config.custom_cmd.is_none()
         {
             target.advisor = prepared.advisor.clone();
-            Box::pin(AcpSession::connect_remote_target(
-                &target,
-                Some(prepared.config.backend),
-                &prepared.config,
-                prepared.sub_guard.clone(),
-                sub_events_tx,
-                false,
-                prepared.next_depth,
-            ))
+            crate::tools::tg_reply::with_tg_reply(
+                prepared.tg_reply.clone(),
+                Box::pin(AcpSession::connect_remote_target(
+                    &target,
+                    Some(prepared.config.backend),
+                    &prepared.config,
+                    prepared.sub_guard.clone(),
+                    sub_events_tx,
+                    false,
+                    prepared.next_depth,
+                )),
+            )
             .await
             .with_context(|| {
                 format!(
@@ -326,24 +340,37 @@ pub(super) async fn execute_admitted(
                 Some(task_id),
                 prepared.next_depth,
             ));
+            let mut requested_tools = Vec::new();
             if prepared.context.is_some() || bg_job.is_some() {
-                extra_env.push((
-                    MCP_EXTRA_TOOLS_ENV.to_string(),
-                    SCOPE_REQUEST_TOOL.to_string(),
-                ));
+                requested_tools.push(SCOPE_REQUEST_TOOL);
+            }
+            // Still subject to the project policy when the session opens.
+            if prepared.selection.role == roles::ROLE_RESEARCH {
+                requested_tools.extend([
+                    web::WEB_SEARCH_TOOL,
+                    web::WEB_FETCH_TOOL,
+                    browser::BROWSER_TOOL,
+                ]);
+            }
+            if !requested_tools.is_empty() {
+                extra_env.push((MCP_EXTRA_TOOLS_ENV.to_string(), requested_tools.join(",")));
             }
             // C11/C12: reuse a warm process when one has a free session slot.
-            subagent_broker::with_escalation_context(
-                prepared.context.clone(),
-                crate::skills::with_skill_index(
-                    prepared.skills.clone(),
-                    AcpSession::connect_pooled(
-                        &prepared.config,
-                        prepared.sub_guard.clone(),
-                        sub_events_tx,
-                        &extra_env,
-                        prepared.advisor.clone(),
-                        prepared.primer.as_ref(),
+            // Security invariant: prepared.tg_reply is always None so children never inherit it.
+            crate::tools::tg_reply::with_tg_reply(
+                prepared.tg_reply.clone(),
+                subagent_broker::with_escalation_context(
+                    prepared.context.clone(),
+                    crate::skills::with_skill_index(
+                        prepared.skills.clone(),
+                        Box::pin(AcpSession::connect_pooled(
+                            &prepared.config,
+                            prepared.sub_guard.clone(),
+                            sub_events_tx,
+                            &extra_env,
+                            prepared.advisor.clone(),
+                            prepared.primer.as_ref(),
+                        )),
                     ),
                 ),
             )
@@ -620,6 +647,9 @@ pub(super) async fn execute_admitted(
             match events {
                 Some(events) if poolable && !session_id.is_empty() => {
                     session.shutdown_advisor().await;
+                    // A parked worker keeps neither a container nor a browser grant.
+                    session.close_browser().await;
+                    session.guard().scope().revoke_browser();
                     session.park();
                     subagent_pool::session_pool()
                         .put(

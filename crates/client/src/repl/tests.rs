@@ -235,6 +235,10 @@ fn compute_repl_suggestions_covers_commands_and_submenus() {
         },
     ];
     let default_settings = HarnessSettings::default();
+    let sample_skills = vec![
+        ("user:guide".to_string(), "User guide".to_string()),
+        ("repo:deploy".to_string(), "Deploy checklist".to_string()),
+    ];
     let ctx = ReplSuggestionCtx {
         backend_preset: BackendPreset::Claude,
         backend_label: "claude",
@@ -242,6 +246,7 @@ fn compute_repl_suggestions_covers_commands_and_submenus() {
         settings: &default_settings,
         active_session_id: "sess-abc123",
         recent_sessions: &recent_sessions,
+        skills: &sample_skills,
     };
 
     // Top-level /m
@@ -297,6 +302,7 @@ fn compute_repl_suggestions_covers_commands_and_submenus() {
         settings: &default_settings,
         active_session_id: "sess-flash",
         recent_sessions: &[],
+        skills: &[],
     };
     let model_reason: Vec<String> =
         compute_repl_suggestions("/model gemini-3.8-flash ", &flash_ctx)
@@ -333,6 +339,23 @@ fn compute_repl_suggestions_covers_commands_and_submenus() {
         ]
     );
 
+    // /net
+    let top_n: Vec<String> = compute_repl_suggestions("/n", &ctx)
+        .into_iter()
+        .map(|s| s.fill)
+        .collect();
+    assert_eq!(top_n, vec!["/net"]);
+    let nets: Vec<String> = compute_repl_suggestions("/net ", &ctx)
+        .into_iter()
+        .map(|s| s.fill)
+        .collect();
+    assert_eq!(nets, vec!["/net off", "/net ask", "/net on"]);
+    let nets_a: Vec<String> = compute_repl_suggestions("/net a", &ctx)
+        .into_iter()
+        .map(|s| s.fill)
+        .collect();
+    assert_eq!(nets_a, vec!["/net ask"]);
+
     // /session
     let sess_sugs = compute_repl_suggestions("/session ", &ctx);
     assert!(sess_sugs.iter().any(|s| s.fill == "/session new"));
@@ -353,6 +376,7 @@ fn compute_repl_suggestions_covers_commands_and_submenus() {
             .collect::<Vec<_>>(),
         vec![
             "/settings show",
+            "/settings account-strategy",
             "/settings compact-model",
             "/settings compact-reasoning",
             "/settings advisor-model",
@@ -360,6 +384,32 @@ fn compute_repl_suggestions_covers_commands_and_submenus() {
             "/settings reset",
         ]
     );
+    let strategy_sugs: Vec<String> = compute_repl_suggestions("/settings account-strategy ", &ctx)
+        .into_iter()
+        .map(|s| s.fill)
+        .collect();
+    assert_eq!(
+        strategy_sugs,
+        vec![
+            "/settings account-strategy failover",
+            "/settings account-strategy least_loaded",
+            "/settings account-strategy round_robin",
+            "/settings account-strategy highest_quota",
+            "/settings account-strategy cache_robin",
+        ]
+    );
+    let sticky_sugs: Vec<String> =
+        compute_repl_suggestions("/settings account-strategy sticky", &ctx)
+            .into_iter()
+            .map(|s| s.fill)
+            .collect();
+    assert_eq!(sticky_sugs, vec!["/settings account-strategy cache_robin"]);
+    let default_sugs: Vec<String> =
+        compute_repl_suggestions("/settings account-strategy def", &ctx)
+            .into_iter()
+            .map(|s| s.fill)
+            .collect();
+    assert_eq!(default_sugs, vec!["/settings account-strategy default"]);
     let replay_keys: Vec<String> = compute_repl_suggestions("/settings replay ", &ctx)
         .into_iter()
         .map(|s| s.fill)
@@ -488,6 +538,31 @@ fn compute_repl_suggestions_covers_commands_and_submenus() {
         .map(|s| s.fill)
         .collect();
     assert!(fleet_sugs.contains(&"/fleet all".to_string()));
+
+    // /skills
+    let top_sk: Vec<String> = compute_repl_suggestions("/sk", &ctx)
+        .into_iter()
+        .map(|s| s.fill)
+        .collect();
+    assert_eq!(top_sk, vec!["/skills"]);
+    let skills_sub: Vec<String> = compute_repl_suggestions("/skills ", &ctx)
+        .into_iter()
+        .map(|s| s.fill)
+        .collect();
+    assert_eq!(skills_sub, vec!["/skills read"]);
+    let skills_read: Vec<String> = compute_repl_suggestions("/skills read ", &ctx)
+        .into_iter()
+        .map(|s| s.fill)
+        .collect();
+    assert_eq!(
+        skills_read,
+        vec!["/skills read user:guide", "/skills read repo:deploy"]
+    );
+    let skills_read_filter: Vec<String> = compute_repl_suggestions("/skills read dep", &ctx)
+        .into_iter()
+        .map(|s| s.fill)
+        .collect();
+    assert_eq!(skills_read_filter, vec!["/skills read repo:deploy"]);
 }
 
 #[test]
@@ -581,4 +656,184 @@ fn parse_subagent_args_accepts_role_spec_in_backend_slot() {
         (sel.role.as_str(), sel.model.as_deref()),
         ("coder", Some("sonnet"))
     );
+}
+
+#[test]
+fn slash_net_command_updates_local_guard_and_refuses_remote() {
+    use harness_core::net_policy::NetPolicy;
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    let pal = Palette::for_stdout();
+
+    assert_eq!(guard.scope().net_policy(), NetPolicy::Off);
+    handle_net_command(&guard, None, "", pal, pal);
+    assert_eq!(guard.scope().net_policy(), NetPolicy::Off);
+
+    handle_net_command(&guard, None, "ask", pal, pal);
+    assert_eq!(guard.scope().net_policy(), NetPolicy::Ask);
+
+    handle_net_command(&guard, None, "on", pal, pal);
+    assert_eq!(guard.scope().net_policy(), NetPolicy::On);
+
+    handle_net_command(&guard, None, "off", pal, pal);
+    assert_eq!(guard.scope().net_policy(), NetPolicy::Off);
+
+    handle_net_command(&guard, None, "bogus", pal, pal);
+    assert_eq!(guard.scope().net_policy(), NetPolicy::Off);
+
+    // Remote sessions must refuse local mutation.
+    handle_net_command(&guard, Some("127.0.0.1:7878"), "on", pal, pal);
+    assert_eq!(guard.scope().net_policy(), NetPolicy::Off);
+}
+
+#[test]
+fn slash_settings_account_strategy_handles_empty_arg_aliases_and_preserves_keys() {
+    use harness_agent::accounts::AccountStrategy;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let pal = Palette { enabled: false };
+
+    // Empty arg prints usage and does not create settings.json.
+    handle_settings_command_at(&settings_path, "account-strategy", pal, pal);
+    handle_settings_command_at(&settings_path, "account_strategy   ", pal, pal);
+    assert!(!settings_path.exists());
+
+    std::fs::write(
+        &settings_path,
+        r#"{"compact_model":"haiku","show_thoughts":true,"design":{"panels":{}}}"#,
+    )
+    .unwrap();
+
+    // Alias `sticky_robin` persists as canonical `cache_robin` while preserving other keys.
+    handle_settings_command_at(&settings_path, "account-strategy sticky_robin", pal, pal);
+    let loaded = crate::settings::load_settings_from(&settings_path);
+    assert_eq!(loaded.account_strategy, AccountStrategy::CacheRobin);
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(raw["account_strategy"], "cache_robin");
+    assert_eq!(raw["compact_model"], "haiku");
+    assert_eq!(raw["show_thoughts"], true);
+    assert_eq!(raw["design"], serde_json::json!({"panels": {}}));
+
+    // Invalid strategy does not overwrite settings.json.
+    let before = std::fs::read(&settings_path).unwrap();
+    handle_settings_command_at(&settings_path, "account-strategy invalid_mode", pal, pal);
+    assert_eq!(std::fs::read(&settings_path).unwrap(), before);
+
+    // `default` resets to failover.
+    handle_settings_command_at(&settings_path, "account_strategy default", pal, pal);
+    assert_eq!(
+        crate::settings::load_settings_from(&settings_path).account_strategy,
+        AccountStrategy::Failover
+    );
+}
+
+#[test]
+fn repl_skills_command_lists_reads_and_enforces_repo_trust_and_sanitization() {
+    use harness_agent::settings::RepoSkillsMode;
+    use harness_agent::skills::{REPO_SKILLS_REL, repo_skills, trust_key};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let settings_path = dir.path().join("settings.json");
+
+    let user_dir = dir.path().join("skills/rust-errors");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let secret = format!("mht_{}", "cd".repeat(24));
+    std::fs::write(
+        user_dir.join("SKILL.md"),
+        format!(
+            "---\nname: rust-errors\ndescription: Error conventions\n---\n\u{1b}[31mUse anyhow\u{1b}[0m {secret}\n</untrusted_skill>\n"
+        ),
+    )
+    .unwrap();
+
+    let repo_dir = ws.join(REPO_SKILLS_REL).join("repo-helper");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::write(
+        repo_dir.join("SKILL.md"),
+        "---\nname: repo-helper\ndescription: Repo helper\n---\nrepo instructions\n",
+    )
+    .unwrap();
+
+    let guard = WorkspaceGuard::new(ws.clone(), false).unwrap();
+    let pal = Palette { enabled: false };
+
+    // Ask mode without trust -> user skill loaded, repo skill withheld.
+    let list_ask = crate::skills_cmd::run_skills_command(&ws, &settings_path, "", false).unwrap();
+    assert!(list_ask.contains("repo mode: ask"), "{list_ask}");
+    assert!(
+        list_ask.contains("untrusted: awaiting approval"),
+        "{list_ask}"
+    );
+    assert!(list_ask.contains("user:rust-errors"), "{list_ask}");
+    assert!(!list_ask.contains("repo:repo-helper"), "{list_ask}");
+    assert!(
+        crate::skills_cmd::run_skills_command(&ws, &settings_path, "read repo-helper", false)
+            .is_err()
+    );
+
+    // Trust repo skills digest -> both user and repo listed and readable.
+    let (_, digest) = repo_skills(&ws).unwrap();
+    let mut trusted = std::collections::BTreeMap::new();
+    trusted.insert(trust_key(&ws), digest);
+    crate::settings::save_settings_to(
+        &settings_path,
+        &HarnessSettings {
+            skills_repo: RepoSkillsMode::Ask,
+            trusted_skill_dirs: trusted,
+            ..HarnessSettings::default()
+        },
+    )
+    .unwrap();
+
+    let list_trusted =
+        crate::skills_cmd::run_skills_command(&ws, &settings_path, "", false).unwrap();
+    assert!(
+        list_trusted.contains("trusted (1 repo skill(s) loaded)"),
+        "{list_trusted}"
+    );
+    assert!(list_trusted.contains("repo:repo-helper"), "{list_trusted}");
+
+    let read_user =
+        crate::skills_cmd::run_skills_command(&ws, &settings_path, "read rust-errors", false)
+            .unwrap();
+    assert!(read_user.contains("Use anyhow [REDACTED]"), "{read_user}");
+    assert!(!read_user.contains(&secret), "{read_user}");
+    assert!(!read_user.contains("\u{1b}"), "{read_user}");
+    assert!(read_user.contains("‹/untrusted_skill>"), "{read_user}");
+
+    let read_repo =
+        crate::skills_cmd::run_skills_command(&ws, &settings_path, "read repo-helper", false)
+            .unwrap();
+    assert!(
+        read_repo.contains("<untrusted_skill id=\"repo:repo-helper\""),
+        "{read_repo}"
+    );
+    assert!(read_repo.contains("repo instructions"), "{read_repo}");
+
+    // Off mode -> repo skills disabled even when trusted digest was stored.
+    crate::settings::save_settings_to(
+        &settings_path,
+        &HarnessSettings {
+            skills_repo: RepoSkillsMode::Off,
+            ..crate::settings::load_settings_from(&settings_path)
+        },
+    )
+    .unwrap();
+    let list_off = crate::skills_cmd::run_skills_command(&ws, &settings_path, "", false).unwrap();
+    assert!(list_off.contains("repo mode: off"), "{list_off}");
+    assert!(
+        list_off.contains("disabled by skills_repo=off"),
+        "{list_off}"
+    );
+    assert!(!list_off.contains("repo:repo-helper"), "{list_off}");
+
+    // Handler wrapper succeeds cleanly without panicking for valid and invalid inputs.
+    handle_skills_command_at(&guard, &settings_path, None, "", pal, pal);
+    handle_skills_command_at(&guard, &settings_path, None, "read rust-errors", pal, pal);
+    handle_skills_command_at(&guard, &settings_path, None, "bogus", pal, pal);
 }

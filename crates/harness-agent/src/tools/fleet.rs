@@ -217,10 +217,11 @@ pub async fn run_fleet_tool_mcp(
         "prompt" => {
             let selector = require_nonempty(args.selector.as_deref(), "selector", "prompt")?;
             let prompt = require_nonempty(args.prompt.as_deref(), "prompt", "prompt")?;
-            let timeout_secs = args
-                .timeout_ms
-                .map(|ms| ms.div_ceil(1000).max(1))
-                .unwrap_or(1800);
+            let timeout_secs = match args.timeout_ms {
+                Some(0) => 0,
+                Some(ms) => ms.div_ceil(1000).max(1),
+                None => 1800,
+            };
             let (selection, advisor) = super::subagent::resolve_remote_prompt(
                 args.role.as_deref(),
                 args.backend.as_deref(),

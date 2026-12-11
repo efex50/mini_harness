@@ -514,9 +514,25 @@ fn timeout_resolution_defaults_and_caps() {
         None,
         "background: unbounded"
     );
+    assert_eq!(
+        resolve_timeout(Some(0), false, max),
+        None,
+        "timeout_ms=0 disables timeout even in foreground"
+    );
+    assert_eq!(
+        resolve_timeout(Some(0), true, max),
+        None,
+        "timeout_ms=0 disables timeout in background"
+    );
     assert_eq!(resolve_timeout(Some(10), false, max), Some(1_000));
     assert_eq!(resolve_timeout(Some(1_800_000), true, max), Some(1_800_000));
     assert_eq!(resolve_timeout(Some(9_999_999), false, max), Some(max));
+    assert_eq!(
+        resolve_timeout(Some(9_999_999), false, 0),
+        Some(9_999_999),
+        "max_ms=0 disables upper bound"
+    );
+    assert_eq!(resolve_timeout(None, false, 0), Some(120_000));
     assert_eq!(resolve_timeout(None, false, 60_000), Some(60_000));
 }
 
@@ -525,6 +541,8 @@ fn max_timeout_env_overrides_settings_default() {
     // Single test touching this env var.
     unsafe { std::env::set_var(MAX_TIMEOUT_ENV, "7200000") };
     assert_eq!(effective_max_timeout_ms(), 7_200_000);
+    unsafe { std::env::set_var(MAX_TIMEOUT_ENV, "0") };
+    assert_eq!(effective_max_timeout_ms(), 0);
     unsafe { std::env::set_var(MAX_TIMEOUT_ENV, "garbage") };
     assert!(effective_max_timeout_ms() >= MIN_TIMEOUT_MS);
     unsafe { std::env::remove_var(MAX_TIMEOUT_ENV) };
@@ -556,6 +574,76 @@ fn advisor_prompt_prefix_is_constant_and_dynamic_parts_trail() {
     assert!(!ADVISOR_PROMPT_PREFIX.contains('{'));
     assert!(pa.ends_with("up to 2 advise call(s); advisor: claude/opus."));
     assert!(pb.ends_with("up to 5 advise call(s); advisor: agy/gemini-4-neon."));
+}
+
+#[test]
+fn research_role_is_read_only_without_builtin_tools() {
+    use harness_core::net_policy::NetPolicy;
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    guard.scope().set_net_policy(NetPolicy::Ask);
+    let args = SubagentArgs {
+        role: Some("research/claude".into()),
+        prompt: "find it".into(),
+        allow_agent_tools: Some(true),
+        ..Default::default()
+    };
+    let p = prepare_run(&guard, &args, 0, None).unwrap();
+    assert_eq!(p.selection.role, "research");
+    assert_eq!(
+        p.config.allowed_tools,
+        Some(vec!["ls".into(), "read".into(), "search".into()])
+    );
+    assert!(!p.config.allow_agent_tools);
+    assert!(p.prompt.starts_with(roles::RESEARCH_DIRECTIVE));
+
+    let err = prepare_run(&guard, &args, 0, Some(RemoteSubagentTarget::default()))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("not available"), "{err}");
+}
+
+#[tokio::test]
+async fn research_role_fast_fails_when_net_policy_is_off() {
+    use harness_core::net_policy::NetPolicy;
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    assert_eq!(guard.scope().net_policy(), NetPolicy::Off);
+
+    let args = SubagentArgs {
+        role: Some("research/claude".into()),
+        prompt: "look up rust 1.85 release notes".into(),
+        ..Default::default()
+    };
+
+    let err = prepare_run(&guard, &args, 0, None).err().unwrap();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("research subagent requires network policy ask or on (currently off)"),
+        "unexpected error: {msg}"
+    );
+    assert!(msg.contains("--net ask|on"), "unexpected error: {msg}");
+    assert!(msg.contains("/net ask|on"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("/projects net <id> ask|on"),
+        "unexpected error: {msg}"
+    );
+
+    let async_err = run_subagent(&guard, args.clone()).await.unwrap_err();
+    assert!(
+        async_err
+            .to_string()
+            .contains("research subagent requires network policy ask or on (currently off)"),
+        "unexpected async error: {async_err}"
+    );
+
+    guard.scope().set_net_policy(NetPolicy::Ask);
+    assert!(prepare_run(&guard, &args, 0, None).is_ok());
+
+    guard.scope().set_net_policy(NetPolicy::On);
+    assert!(prepare_run(&guard, &args, 0, None).is_ok());
 }
 
 #[test]
@@ -886,4 +974,207 @@ async fn progress_emitter_coalesces_clamps_utf8_and_drops_when_full() {
     let first = full_rx.try_recv().unwrap();
     assert_eq!(first.text.as_deref(), Some("msg-0"));
     assert!(full_rx.try_recv().is_err());
+}
+
+struct SubagentTestTgSink;
+
+impl crate::tools::TgReplySink for SubagentTestTgSink {
+    fn send(&self, _text: String) -> crate::tools::TgReplyFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn tg_reply_stripped_in_subagent_prepare_and_child_runs_even_when_parent_has_sink() {
+    use crate::tools::{TELEGRAM_REPLY_TOOL, TgReplySink, tg_reply};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("echo_prompt.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid, params = req.get("method"), req.get("id"), req.get("params") or {}
+    if rid is None:
+        continue
+    def ok(result):
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\n")
+        sys.stdout.flush()
+    if method == "initialize":
+        ok({"protocolVersion": 1})
+    elif method == "session/new":
+        ok({"sessionId": "child-tg-check"})
+    elif method == "session/prompt":
+        prompt_text = params["prompt"][0]["text"]
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "child-tg-check",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CHILD_OK:" + prompt_text}},
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        ok({"stopReason": "end_turn"})
+    else:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "nope"}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    let sink: Arc<dyn TgReplySink> = Arc::new(SubagentTestTgSink);
+    let cmd = format!("python3 -I {}", script.display());
+
+    tg_reply::with_tg_reply(Some(Arc::clone(&sink)), async {
+        let args = SubagentArgs {
+            cmd: Some(cmd.clone()),
+            prompt: "do work".to_string(),
+            ..Default::default()
+        };
+        let prepared = prepare_run(&guard, &args, 0, None).unwrap();
+        assert!(prepared.tg_reply.is_none());
+        assert!(
+            !prepared
+                .config
+                .allowed_tools
+                .as_ref()
+                .is_some_and(|t| t.iter().any(|name| name == TELEGRAM_REPLY_TOOL))
+        );
+
+        // Even when executed inside a parent with `tg_reply = Some(...)`, the child run
+        // executes with `tg_reply = None` and never exposes `telegram_reply`.
+        let mut prepared_exec = prepare_run(&guard, &args, 0, None).unwrap();
+        prepared_exec.forward = None;
+        let out = Box::pin(execute_prepared_run(prepared_exec, None))
+            .await
+            .unwrap();
+        assert!(out.contains("CHILD_OK:"), "{out}");
+        assert!(out.contains("[System Constraint]"), "{out}");
+        assert!(!out.contains(TELEGRAM_REPLY_TOOL), "{out}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tg_reply_stripped_when_callback_handler_invokes_subagent() {
+    use crate::tools::{TELEGRAM_REPLY_TOOL, TgReplySink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("echo_prompt.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid, params = req.get("method"), req.get("id"), req.get("params") or {}
+    if rid is None:
+        continue
+    def ok(result):
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\n")
+        sys.stdout.flush()
+    if method == "initialize":
+        ok({"protocolVersion": 1})
+    elif method == "session/new":
+        ok({"sessionId": "child-tg-check"})
+    elif method == "session/prompt":
+        prompt_text = params["prompt"][0]["text"]
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "child-tg-check",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CHILD_OK:" + prompt_text}},
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        ok({"stopReason": "end_turn"})
+    else:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "nope"}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    let sink: Arc<dyn TgReplySink> = Arc::new(SubagentTestTgSink);
+    let cmd = format!("python3 -I {}", script.display());
+
+    // Verify CallbackHandler strips `tg_reply` before invoking `subagent` tool calls.
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let handler = crate::acp::callbacks::CallbackHandler::new(
+        guard.clone(),
+        Arc::new(RwLock::new(PermissionMode::AutoAll)),
+        Arc::new(RwLock::new(crate::acp::types::SessionModels::default())),
+        false,
+        ev_tx,
+        false,
+        Arc::new(Mutex::new(String::new())),
+        None,
+        0,
+    )
+    .with_tg_reply(Some(Arc::clone(&sink)));
+    assert!(handler.has_tg_reply());
+
+    let res = Box::pin(handler.handle_harness_tool_call(&serde_json::json!({
+        "name": "subagent",
+        "arguments": {
+            "cmd": cmd,
+            "prompt": "child task"
+        }
+    })))
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false, "{res}");
+    let out = res["output"].as_str().unwrap();
+    assert!(out.contains("CHILD_OK:"), "{out}");
+    assert!(!out.contains(TELEGRAM_REPLY_TOOL), "{out}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tg_reply_stripped_across_subagent_broker_forwarded_runs() {
+    use crate::tools::subagent_broker::{BrokerClient, BrokerServer, Runner, broker};
+    use crate::tools::{TgReplySink, tg_reply};
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    let saw_tg_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_tg_reply);
+
+    let runner: Runner = Arc::new(move |_run| {
+        let saw = Arc::clone(&saw_flag);
+        Box::pin(async move {
+            if tg_reply::current_tg_reply().is_some() {
+                saw.store(true, Ordering::SeqCst);
+            }
+            (
+                Ok("broker-ok".to_string()),
+                crate::acp::TokenUsage::default(),
+            )
+        })
+    });
+    let server = BrokerServer::start(broker(), runner, &dir.path().join("b")).unwrap();
+    server.allow_root(guard.root(), false);
+
+    let client = BrokerClient {
+        sock: server.path().to_path_buf(),
+        token: server.token().to_string(),
+        parent_task: None,
+        depth: 0,
+    };
+    let args = SubagentArgs {
+        prompt: "hi".to_string(),
+        ..Default::default()
+    };
+    let sink: Arc<dyn TgReplySink> = Arc::new(SubagentTestTgSink);
+    let (out, _) = tg_reply::with_tg_reply(Some(sink), async {
+        client
+            .run_with_allowed(&args, guard.root(), false, 0, None)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(out, "broker-ok");
+    assert!(!saw_tg_reply.load(Ordering::SeqCst));
 }

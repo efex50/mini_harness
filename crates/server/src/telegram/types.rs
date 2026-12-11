@@ -109,6 +109,18 @@ pub struct Update {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct MessageEntity {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub offset: i64,
+    pub length: i64,
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Message {
     pub message_id: i64,
     #[serde(default)]
@@ -124,6 +136,14 @@ pub struct Message {
     pub text: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
+    #[serde(default)]
+    pub entities: Vec<MessageEntity>,
+    #[serde(default)]
+    pub caption_entities: Vec<MessageEntity>,
+    #[serde(default)]
+    pub forum_topic_created: Option<Value>,
+    #[serde(default)]
+    pub is_topic_message: Option<bool>,
     #[serde(default)]
     pub reply_to_message: Option<Box<Message>>,
     #[serde(default)]
@@ -283,6 +303,8 @@ pub struct User {
     #[serde(default)]
     pub first_name: String,
     #[serde(default)]
+    pub last_name: Option<String>,
+    #[serde(default)]
     pub username: Option<String>,
 }
 
@@ -326,6 +348,11 @@ impl InlineKeyboardButton {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LinkPreviewOptions {
+    pub is_disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SendMessageRequest {
     pub chat_id: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -336,6 +363,8 @@ pub struct SendMessageRequest {
     pub reply_to_message_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_markup: Option<InlineKeyboardMarkup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_preview_options: Option<LinkPreviewOptions>,
 }
 
 #[derive(Debug, Clone, Serialize)]

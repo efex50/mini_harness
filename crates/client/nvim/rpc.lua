@@ -265,6 +265,20 @@ function M.repl_submit(tab, text, cb)
   return M.request_tab('repl/submit', tab, { text = text or '' }, cb)
 end
 
+function M.repl_submit_now(tab, text, cb)
+  return M.request_tab('repl/submit', tab, { text = text or '', now = true }, cb)
+end
+
+function M.repl_queue_send_now(tab, id, cb)
+  local params = type(id) == 'table' and id or { id = id }
+  return M.request_tab('repl/queue_send_now', tab, params, cb)
+end
+
+function M.repl_queue_drop(tab, id, cb)
+  local params = type(id) == 'table' and id or { id = id }
+  return M.request_tab('repl/queue_drop', tab, params, cb)
+end
+
 function M.repl_cancel(tab, params, cb)
   return M.request_tab('repl/cancel', tab, params, cb)
 end
@@ -425,6 +439,20 @@ function M.design_reply(params, cb)
   return M.request('design/reply', params, cb)
 end
 
+-- Settings and account quota are bridge-global, so they carry no tab.
+function M.settings_get(cb)
+  return M.request('settings/get', {}, cb)
+end
+
+--- `params` is `{ key = ..., value = ..., rev = ... }`.
+function M.settings_update(params, cb)
+  return M.request('settings/update', params, cb)
+end
+
+function M.accounts_usage(backend, cb)
+  return M.request('accounts/usage', { backend = backend }, cb)
+end
+
 --- Backward-compatible single-session action helper.
 function M.ui_action(name, args, cb)
   if next(args or {}) == nil then
@@ -515,6 +543,8 @@ M.methods = {
   ['tab/close'] = M.tab_close,
   ['tab/focus'] = M.tab_focus,
   ['repl/submit'] = M.repl_submit,
+  ['repl/queue_send_now'] = M.repl_queue_send_now,
+  ['repl/queue_drop'] = M.repl_queue_drop,
   ['repl/cancel'] = M.repl_cancel,
   ['repl/complete'] = M.repl_complete,
   ['approval/decide'] = M.approval_decide,

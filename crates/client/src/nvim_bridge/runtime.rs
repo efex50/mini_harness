@@ -183,6 +183,9 @@ pub struct BridgeArgs {
     /// Refuse switching to auto-all from the UI
     #[arg(long)]
     pub deny_auto_all: bool,
+    /// Network policy for local sessions (off | ask | on; local UI defaults to ask)
+    #[arg(long)]
+    pub net: Option<String>,
     /// Run a line-oriented command shell on a fleet worker instead of the bridge
     #[arg(long, value_name = "WORKER_ID")]
     pub shell: Option<String>,
@@ -253,6 +256,10 @@ impl BridgeArgs {
         if let Some(backend) = self.backend.as_deref() {
             parse_backend_name(backend)?;
         }
+        if let Some(net) = self.net.as_deref() {
+            net.parse::<NetPolicy>()
+                .with_context(|| format!("invalid --net `{net}`; use off, ask or on"))?;
+        }
         if let Some(url) = self.admin_url.as_deref() {
             let dummy = crate::admin_http::AdminSecret::new("validation_placeholder")?;
             AdminHttpClient::new(url, dummy, self.admin_tls_options())?;
@@ -305,6 +312,15 @@ impl BridgeArgs {
                 preset.unwrap_or(BackendPreset::Agy)
             };
             let remote = remote_addr.is_some();
+            if !remote {
+                let net_policy = match self.net.as_deref() {
+                    Some(raw) => raw
+                        .parse::<NetPolicy>()
+                        .with_context(|| format!("invalid --net `{raw}`; use off, ask or on"))?,
+                    None => NetPolicy::Ask,
+                };
+                guard.scope().set_net_policy(net_policy);
+            }
             let config = HarnessConfig {
                 backend,
                 custom_cmd: self.cmd,

@@ -27,6 +27,16 @@ impl Escalator for FleetEscalator {
                 EscalationKind::Tool { title, summary, .. } => {
                     decide_tool(&rt, task_id, permission, &title, &summary).await
                 }
+                EscalationKind::Browser {
+                    ttl_secs,
+                    max_actions,
+                } => {
+                    let summary = format!(
+                        "isolated browser access for {ttl_secs}s, up to {max_actions} actions\nreason (written by the agent):\n{}",
+                        req.reason
+                    );
+                    decide_tool(&rt, task_id, permission, "browser access", &summary).await
+                }
                 EscalationKind::Scope {
                     path_canon,
                     access,

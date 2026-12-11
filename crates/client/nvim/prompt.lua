@@ -4,18 +4,40 @@
 -- the bridge only receives the submitted text.
 local M = {}
 
+local safe = package.loaded['mh.safe']
+if not safe then
+  safe = dofile(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)) .. '/safe.lua')
+  package.loaded['mh.safe'] = safe
+end
+
 local states = {}
-local config = { submit_on_enter = false, on_submit = nil }
+local config = { submit_on_enter = false, on_submit = nil, on_submit_now = nil }
 local catalog = { commands = {}, args = {} }
 local WINBAR = '❯ Prompt · <C-CR>/<M-CR> send · <CR> newline · <Tab> complete'
+
+local function state_by_buf(buf)
+  for _, st in pairs(states) do
+    if st.buf == buf then
+      return st
+    end
+  end
+end
+
+local function winbar_for(buf)
+  local st = buf and state_by_buf(buf) or nil
+  local q = st and tonumber(st.queue_count) or 0
+  if q > 0 then
+    return ('❯ Prompt · Queue: %d (<Space>q) · <C-CR> queue · <M-S-CR> send now'):format(q)
+  end
+  return WINBAR
+end
 
 --- Give a prompt window its own winbar. The window-local value wins over the
 --- global chat winbar, so later redraws cannot overwrite it; `[0]` keeps it
 --- from leaking to other buffers shown in the same window.
 function M.decorate(win)
-  pcall(function()
-    vim.wo[win][0].winbar = WINBAR
-  end)
+  local buf = safe.win_ok(win) and vim.api.nvim_win_get_buf(win) or nil
+  safe.set_wo(win, 'winbar', winbar_for(buf))
 end
 
 local function notify(msg, level)
@@ -31,14 +53,6 @@ local function split_lines(text)
     lines[#lines + 1] = line
   end
   return lines
-end
-
-local function state_by_buf(buf)
-  for _, st in pairs(states) do
-    if st.buf == buf then
-      return st
-    end
-  end
 end
 
 local function get_state(tab, create)
@@ -57,14 +71,15 @@ local function get_state(tab, create)
     history = {},
     hist_index = nil,
     draft = nil,
+    queue_count = 0,
   }
-  vim.bo[buf].buftype = 'nofile'
-  vim.bo[buf].bufhidden = 'hide'
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].modifiable = true
-  vim.bo[buf].modeline = false
-  vim.bo[buf].filetype = 'mh_prompt'
-  vim.bo[buf].completefunc = 'v:lua.MhComplete'
+  safe.set_bo(buf, 'buftype', 'nofile')
+  safe.set_bo(buf, 'bufhidden', 'hide')
+  safe.set_bo(buf, 'swapfile', false)
+  safe.set_bo(buf, 'modifiable', true)
+  safe.set_bo(buf, 'modeline', false)
+  safe.set_bo(buf, 'filetype', 'mh_prompt')
+  safe.set_bo(buf, 'completefunc', 'v:lua.MhComplete')
   pcall(vim.api.nvim_buf_set_name, buf, ('mh://t%d/prompt'):format(tab))
 
   vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
@@ -91,25 +106,24 @@ local function get_state(tab, create)
     desc = 'mini-harness prompt winbar',
   })
 
-  local function feed(keys)
-    local ok, termcodes = pcall(vim.api.nvim_replace_termcodes, keys, true, false, true)
-    if ok then
-      vim.api.nvim_feedkeys(termcodes, 'n', false)
-    end
-  end
-
   local function insert_newline()
-    feed('<CR>')
+    safe.feedkeys('<CR>', 'n')
   end
 
   local function submit()
     M.submit(buf)
   end
 
+  local function submit_now()
+    M.submit_now(buf)
+  end
+
   vim.keymap.set('i', '<C-CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
   vim.keymap.set('i', '<M-CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
   vim.keymap.set('i', '<C-s>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
   vim.keymap.set('n', '<CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
+  vim.keymap.set({ 'i', 'n' }, '<M-S-CR>', submit_now, { buffer = buf, silent = true, desc = 'send prompt now (interrupt)' })
+  vim.keymap.set({ 'i', 'n' }, '<C-S-CR>', submit_now, { buffer = buf, silent = true, desc = 'send prompt now (interrupt)' })
   vim.keymap.set('i', '<CR>', function()
     if config.submit_on_enter then
       submit()
@@ -142,11 +156,29 @@ function M.setup(opts)
   if opts.on_submit ~= nil then
     config.on_submit = opts.on_submit
   end
+  if opts.on_submit_now ~= nil then
+    config.on_submit_now = opts.on_submit_now
+  end
   if opts.submit_on_enter ~= nil then
     config.submit_on_enter = opts.submit_on_enter
   end
   if opts.catalog then
     M.apply_catalog(opts.catalog)
+  end
+end
+
+function M.set_queue_count(tab, count)
+  local st = get_state(tab, false)
+  if not st then
+    return
+  end
+  local n = math.max(0, tonumber(count) or 0)
+  if st.queue_count == n then
+    return
+  end
+  st.queue_count = n
+  for _, win in ipairs(vim.fn.win_findbuf(st.buf)) do
+    M.decorate(win)
   end
 end
 
@@ -160,6 +192,9 @@ end
 
 function M.text(buf)
   buf = buf or vim.api.nvim_get_current_buf()
+  if not safe.buf_ok(buf) then
+    return ''
+  end
   return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n')
 end
 
@@ -170,13 +205,13 @@ function M.set_text(buf, text)
     st = get_state(vim.api.nvim_get_current_tabpage(), true)
     buf = st.buf
   end
-  vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, split_lines(text or ''))
+  safe.set_bo(buf, 'modifiable', true)
+  safe.set_lines(buf, 0, -1, split_lines(safe.str(text)))
   local win = vim.fn.bufwinid(buf)
   if win ~= -1 then
     local count = vim.api.nvim_buf_line_count(buf)
     local line = vim.api.nvim_buf_get_lines(buf, count - 1, count, false)[1] or ''
-    pcall(vim.api.nvim_win_set_cursor, win, { count, #line })
+    safe.set_cursor(win, { count, #line })
   end
   return buf
 end
@@ -189,12 +224,13 @@ end
 
 function M.resize(buf)
   buf = buf or vim.api.nvim_get_current_buf()
+  if not safe.buf_ok(buf) then
+    return nil
+  end
   local height = math.max(3, math.min(12, vim.api.nvim_buf_line_count(buf)))
   for _, win in ipairs(vim.fn.win_findbuf(buf)) do
     pcall(vim.api.nvim_win_set_height, win, height)
-    pcall(function()
-      vim.wo[win].winfixheight = true
-    end)
+    safe.set_wo(win, 'winfixheight', true)
   end
   return height
 end
@@ -218,6 +254,25 @@ function M.submit(buf)
     local ok, err = pcall(config.on_submit, st.tab, text)
     if not ok then
       notify('prompt submit failed: ' .. tostring(err), vim.log.levels.ERROR)
+    end
+  end
+  M.reset_history(st.buf)
+  M.set_text(st.buf, '')
+  return true, text
+end
+
+function M.submit_now(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  local st = state_by_buf(buf) or get_state(vim.api.nvim_get_current_tabpage(), true)
+  local text = M.text(st.buf)
+  if vim.trim(text) == '' then
+    return false
+  end
+  local handler = config.on_submit_now or config.on_submit
+  if handler then
+    local ok, err = pcall(handler, st.tab, text)
+    if not ok then
+      notify('prompt submit_now failed: ' .. tostring(err), vim.log.levels.ERROR)
     end
   end
   M.reset_history(st.buf)
@@ -431,17 +486,16 @@ end
 
 function M.tab_complete(buf)
   buf = buf or vim.api.nvim_get_current_buf()
-  local line = vim.api.nvim_buf_get_lines(buf, vim.api.nvim_win_get_cursor(0)[1] - 1, vim.api.nvim_win_get_cursor(0)[1], false)[1] or ''
-  local col = vim.api.nvim_win_get_cursor(0)[2]
-  local before = line:sub(1, col)
-  local ok, termcodes = pcall(vim.api.nvim_replace_termcodes, '<C-x><C-u>', true, false, true)
-  if ok and (before:match('^/%S*$') or before:match('^/%S+%s+')) then
-    vim.api.nvim_feedkeys(termcodes, 'n', false)
+  if not safe.buf_ok(buf) then
+    return
+  end
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local line = vim.api.nvim_buf_get_lines(buf, cursor[1] - 1, cursor[1], false)[1] or ''
+  local before = line:sub(1, cursor[2])
+  if before:match('^/%S*$') or before:match('^/%S+%s+') then
+    safe.feedkeys('<C-x><C-u>', 'n')
   else
-    local tab = pcall(vim.api.nvim_replace_termcodes, '<Tab>', true, false, true)
-    if tab then
-      vim.api.nvim_feedkeys(tab, 'n', false)
-    end
+    safe.feedkeys('<Tab>', 'n')
   end
 end
 
@@ -459,9 +513,7 @@ function M.close(tab)
     return
   end
   states[tab] = nil
-  if st.buf and vim.api.nvim_buf_is_valid(st.buf) then
-    pcall(vim.api.nvim_buf_delete, st.buf, { force = true })
-  end
+  safe.del_buf(st.buf)
 end
 
 _G.MhComplete = M.completefunc

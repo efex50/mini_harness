@@ -1,5 +1,9 @@
 -- Tab 3: Main & Schedules, Tab 4: Projects & Modes.
-local util = dofile((debug.getinfo(1, 'S').source:sub(2):gsub('[^/]+$', '')) .. 'util.lua')
+local dashboard_dir = vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p'))
+local safe = package.loaded['mh.safe'] or dofile(vim.fs.dirname(dashboard_dir) .. '/safe.lua')
+package.loaded['mh.safe'] = safe
+
+local util = safe.load('dashboard/util')
 
 local M = {}
 
@@ -9,12 +13,12 @@ local MAIN_MODES = { 'ask', 'auto-safe', 'auto-all' }
 
 local function get_config(snap)
   local data = util.panel(snap, 'main_config')
-  return type(data.config) == 'table' and data.config or {}, data
+  return safe.tbl(data.config), data
 end
 
 local function get_schedules(snap)
   local data = util.panel(snap, 'schedules')
-  return type(data.schedules) == 'table' and data.schedules or {}, data
+  return util.records(data.schedules), data
 end
 
 local function fmt_interval(secs)

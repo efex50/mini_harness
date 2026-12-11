@@ -1,5 +1,48 @@
 use super::*;
 
+/// Human-readable label of the account & quota pool consumed by the current prompt
+/// (e.g. `"efe-gemini · Gemini"`, `"efe-gemini · Claude/GPT"`, `"efe · Claude"`, `"DeepSeek"`).
+pub(super) fn quota_source_label(
+    backend: Option<&str>,
+    model: Option<&str>,
+    account_active: Option<&str>,
+    account_override: Option<&str>,
+) -> Option<String> {
+    let backend_l = backend.unwrap_or_default().to_ascii_lowercase();
+    let model_l = model.unwrap_or_default().to_ascii_lowercase();
+    let pool = match backend_l.as_str() {
+        "agy" => {
+            if model_l.contains("claude")
+                || model_l.contains("opus")
+                || model_l.contains("sonnet")
+                || model_l.contains("haiku")
+                || model_l.contains("gpt")
+            {
+                "Claude/GPT"
+            } else {
+                "Gemini"
+            }
+        }
+        "claude" | "claude-adapter" => "Claude",
+        "opencode" => {
+            if model_l.contains("deepseek") {
+                "DeepSeek"
+            } else {
+                "OpenCode"
+            }
+        }
+        "gemini" => "Gemini",
+        _ => return account_active.or(account_override).map(str::to_string),
+    };
+    let who = account_active
+        .filter(|s| !s.is_empty())
+        .or_else(|| account_override.filter(|s| !s.is_empty()));
+    Some(match who {
+        Some(acc) => format!("{acc}·{pool}"),
+        None => pool.to_string(),
+    })
+}
+
 impl TabState {
     pub(super) fn new(spec: Option<SessionSpec>, profile: Option<String>) -> Self {
         let config = spec.as_ref().map(|s| &s.config);
@@ -27,6 +70,7 @@ impl TabState {
             approvals: BTreeMap::new(),
             next_approval: 0,
             pick: None,
+            account_override: HashMap::new(),
             history: Vec::new(),
             slash_alias: None,
             session_pick: None,
@@ -36,6 +80,9 @@ impl TabState {
             compacting: false,
             recorder: None,
             main: None,
+            activity_tool: None,
+            activity_plan: None,
+            last_activity_emit: None,
             spec,
         };
         // Nobody is listening yet; the effects are re-derived from the core on demand.
@@ -58,6 +105,7 @@ impl TabState {
             session_id: (!self.info.session_id.is_empty()).then(|| self.info.session_id.clone()),
             busy: self.status.busy,
             queued: self.status.queued,
+            queued_items: self.status.queued_items.clone(),
         }
     }
 
@@ -109,15 +157,33 @@ impl TabState {
 
     pub(super) fn status_json_with_settings(&self, settings: &HarnessSettings) -> Value {
         let s = &self.status;
+        // `null` for backends without accounts.
+        let account = accounts::account_family(&self.info.backend).map(|family| {
+            self.account_override
+                .get(family.label())
+                .map_or("auto", accounts::AccountChoice::label)
+        });
+        let account_active = self.session.as_ref().and_then(|s| s.account());
+        let quota_source = quota_source_label(
+            Some(s.backend.as_str()),
+            s.model.as_deref(),
+            account_active,
+            account,
+        );
         json!({
+            "account": account,
+            "account_active": account_active,
+            "quota_source": quota_source,
             "backend": s.backend,
             "model": s.model,
             "reasoning": s.reasoning,
             "mode": s.mode.map(|m| m.to_string()),
+            "net_policy": self.spec.as_ref().map(|spec| spec.guard.scope().net_policy().as_str()),
             "session_id": s.session_id,
             "busy": s.busy,
             "connecting": self.connecting,
             "queued": s.queued,
+            "queued_items": s.queued_items,
             "server": self.server(),
             "profile": self.profile,
             "show_thoughts": self.show_thoughts,
@@ -158,6 +224,18 @@ impl AppState {
             crate::tools::shell::set_rtk_enabled(true);
         }
         let spec = cfg.session.as_ref().map(|s| &s.config);
+        let first_session = cfg.session.clone().map(|mut spec| {
+            let is_remote = spec.remote_addr.is_some();
+            if let Ok(guard) = fresh_tab_guard(
+                spec.guard.root(),
+                spec.config.allow_outside_workspace,
+                Some(&spec),
+                is_remote,
+            ) {
+                spec.guard = guard;
+            }
+            spec
+        });
         let mut first = match &cfg.main {
             Some(_) => {
                 let mut tab = TabState::new(None, None);
@@ -166,7 +244,7 @@ impl AppState {
                 tab.main = Some(orchestrator::MainTab::default());
                 tab
             }
-            None => TabState::new(cfg.session.clone(), None),
+            None => TabState::new(first_session, None),
         };
         if !first.show_thoughts
             && let Some(thoughts) = settings_thoughts

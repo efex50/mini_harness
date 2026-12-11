@@ -6,7 +6,9 @@ use harness_core::fleet::redact::redact_secrets;
 use harness_core::tools::canonicalize_harness_tools;
 
 /// Roles a skill may be addressed to.
-pub const SKILL_ROLES: &[&str] = &["root", "manager", "coder", "designer", "fast", "custom"];
+pub const SKILL_ROLES: &[&str] = &[
+    "root", "manager", "coder", "designer", "fast", "research", "custom",
+];
 /// Upper bound of a skill body.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 /// The closing `---` must end within this many bytes.

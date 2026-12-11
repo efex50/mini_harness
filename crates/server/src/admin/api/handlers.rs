@@ -445,6 +445,8 @@ pub(super) fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&
             ["telegram"] => Some("telegram configuration change"),
             ["telegram", "commands"] => Some("telegram command menu change"),
             ["projects", _] => Some("project change"),
+            ["projects", _, "escape", "net_policy"] => Some("project network policy change"),
+            ["projects", _, "escape", "podman_policy"] => Some("project podman policy change"),
             ["main", "skills", _] | ["projects", _, "skills", _] => Some("skill change"),
             _ => None,
         };
@@ -454,6 +456,7 @@ pub(super) fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&
         return match segs.as_slice() {
             ["workers", _, "config"] => Some("worker configuration"),
             ["main", "config"] => Some("main agent configuration change"),
+            ["accounts", "strategy"] => Some("account selection strategy change"),
             _ => None,
         };
     }

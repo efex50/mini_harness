@@ -247,7 +247,7 @@ pub struct RoleModel {
 }
 
 /// Subagent roles understood by the `subagent` tool.
-pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "custom"];
+pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "research", "custom"];
 /// Backends that role tables are keyed by.
 pub const ROLE_BACKENDS: &[&str] = &["agy", "claude", "opencode"];
 pub const DEFAULT_SUBAGENT_SESSION_TTL_SECS: u64 = 300;
@@ -278,7 +278,7 @@ pub const REPLAY_CHARS_PER_TOKEN: usize = 4;
 /// Built-in role defaults. `backend` must be `agy`, `claude`, or `opencode`.
 pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
     let (model, reasoning) = match (role, backend) {
-        ("coder", "agy") => ("gemini-4-hydrogen", "high"),
+        ("coder", "agy") => ("gemini-4-hydrogen", "xhigh"),
         ("coder", "claude") => ("sonnet", "high"),
         ("coder", "opencode") => ("opencode/big-pickle", "high"),
         ("designer", "agy") => ("gemini-4-neon", "high"),
@@ -287,6 +287,10 @@ pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
         ("fast", "agy") => ("gemini-4-hydrogen", "low"),
         ("fast", "claude") => ("haiku", "medium"),
         ("fast", "opencode") => ("opencode/deepseek-v4.1-flash-free", "medium"),
+        // Vision capable: research reads browser screenshots.
+        ("research", "agy") => ("gemini-4-hydrogen", "medium"),
+        ("research", "claude") => ("sonnet", "medium"),
+        ("research", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "medium"),
         _ => return None,
     };
     Some(RoleModel {
@@ -424,8 +428,7 @@ fn parse_toggle(raw: &str) -> Result<bool> {
 
 /// Applies `/role <role> <backend> <model> [reasoning]` (also `reset`/`default` as model).
 pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str =
-        "Usage: /role <coder|designer|fast> <agy|claude|opencode> <model|default> [reasoning]";
+    const USAGE: &str = "Usage: /role <coder|designer|fast|research> <agy|claude|opencode> <model|default> [reasoning]";
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.len() < 3 || parts.len() > 4 {
         anyhow::bail!(USAGE);
@@ -745,6 +748,69 @@ pub fn save_settings(settings: &HarnessSettings) -> Result<PathBuf> {
     let path = default_settings_path();
     save_settings_to(&path, settings)?;
     Ok(path)
+}
+
+pub use crate::accounts::ACCOUNT_STRATEGIES;
+
+/// Parses an [`AccountStrategy`] name (including `sticky_robin` alias).
+pub fn parse_account_strategy(raw: &str) -> Result<crate::accounts::AccountStrategy> {
+    raw.parse()
+}
+
+/// Formats an [`AccountStrategy`] as its canonical snake_case setting value.
+pub fn format_account_strategy(strategy: crate::accounts::AccountStrategy) -> &'static str {
+    strategy.as_str()
+}
+
+/// Applies an account-strategy update to `settings`, returning a summary line.
+pub fn apply_account_strategy_setting(settings: &mut HarnessSettings, raw: &str) -> Result<String> {
+    let parsed = match raw.trim().to_ascii_lowercase().as_str() {
+        "default" | "reset" | "clear" => crate::accounts::AccountStrategy::default(),
+        _ => parse_account_strategy(raw)?,
+    };
+    settings.account_strategy = parsed;
+    Ok(format!("account_strategy = {parsed}"))
+}
+
+/// Updates `account_strategy` inside the JSON settings file at `path`, preserving both known
+/// `HarnessSettings` fields and any extra keys (such as `show_thoughts` or `design`).
+pub fn save_account_strategy_to(
+    path: &Path,
+    raw: &str,
+) -> Result<crate::accounts::AccountStrategy> {
+    let mut probe = HarnessSettings::default();
+    apply_account_strategy_setting(&mut probe, raw)?;
+    let strategy = probe.account_strategy;
+
+    let mut map = match std::fs::read_to_string(path) {
+        Ok(existing) => {
+            if existing.trim().is_empty() {
+                serde_json::Map::new()
+            } else {
+                match serde_json::from_str::<serde_json::Value>(&existing)
+                    .context("existing settings.json is not valid JSON")?
+                {
+                    serde_json::Value::Object(map) => map,
+                    _ => anyhow::bail!("existing settings.json is not a JSON object"),
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read settings file {}", path.display()));
+        }
+    };
+
+    map.insert(
+        "account_strategy".to_string(),
+        serde_json::to_value(strategy).context("failed to serialize account_strategy")?,
+    );
+    let mut json = serde_json::to_string_pretty(&serde_json::Value::Object(map))
+        .context("failed to serialize harness settings")?;
+    json.push('\n');
+    write_string_atomically(path, &json)?;
+    Ok(strategy)
 }
 
 /// Parses a model specification into `(backend, model)`.
@@ -1096,12 +1162,21 @@ fn write_string_atomically(path: &Path, content: &str) -> Result<()> {
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
     let write_tmp = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&tmp_path)
             .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        if let Some(perms) = existing_perms {
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        }
         file.write_all(content.as_bytes())
             .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
         file.flush()
@@ -1441,7 +1516,7 @@ mod tests {
         let msg = apply_role_command(&mut s, "fast gemini gemini-x").unwrap();
         assert_eq!(msg, "fast/agy = gemini-x reasoning=low");
         let lines = format_roles_setting(&s);
-        assert_eq!(lines.len(), 9);
+        assert_eq!(lines.len(), 12);
         assert!(
             lines
                 .iter()
@@ -1725,5 +1800,73 @@ mod tests {
         let path = dir.path().join("replay_settings.json");
         save_settings_to(&path, &full).unwrap();
         assert_eq!(load_settings_from(&path), full);
+    }
+
+    #[test]
+    fn account_strategy_parse_format_and_sticky_robin_alias() {
+        use crate::accounts::AccountStrategy;
+
+        for (raw, expected) in [
+            ("failover", AccountStrategy::Failover),
+            ("least_loaded", AccountStrategy::LeastLoaded),
+            ("least-loaded", AccountStrategy::LeastLoaded),
+            ("round_robin", AccountStrategy::RoundRobin),
+            ("highest_quota", AccountStrategy::HighestQuota),
+            ("cache_robin", AccountStrategy::CacheRobin),
+            ("cache-robin", AccountStrategy::CacheRobin),
+            ("sticky_robin", AccountStrategy::CacheRobin),
+            ("sticky-robin", AccountStrategy::CacheRobin),
+        ] {
+            assert_eq!(parse_account_strategy(raw).unwrap(), expected, "{raw}");
+        }
+        assert!(parse_account_strategy("bogus").is_err());
+
+        let mut s = HarnessSettings::default();
+        assert_eq!(format_account_strategy(s.account_strategy), "failover");
+        apply_account_strategy_setting(&mut s, "sticky_robin").unwrap();
+        assert_eq!(s.account_strategy, AccountStrategy::CacheRobin);
+        assert_eq!(format_account_strategy(s.account_strategy), "cache_robin");
+        assert_eq!(s.account_strategy.to_string(), "cache_robin");
+
+        let from_alias: HarnessSettings =
+            serde_json::from_str(r#"{"account_strategy": "sticky_robin"}"#).unwrap();
+        assert_eq!(from_alias.account_strategy, AccountStrategy::CacheRobin);
+        let serialized = serde_json::to_string(&from_alias).unwrap();
+        assert!(serialized.contains(r#""account_strategy":"cache_robin""#));
+    }
+
+    #[test]
+    fn save_account_strategy_to_preserves_other_keys_and_rejects_corrupt() {
+        use crate::accounts::AccountStrategy;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"compact_model":"haiku","show_thoughts":true,"design":{"panels":{}},"future_key":42}"#,
+        )
+        .unwrap();
+
+        let saved = save_account_strategy_to(&path, "sticky_robin").unwrap();
+        assert_eq!(saved, AccountStrategy::CacheRobin);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["account_strategy"], "cache_robin");
+        assert_eq!(raw["compact_model"], "haiku");
+        assert_eq!(raw["show_thoughts"], true);
+        assert_eq!(raw["design"], serde_json::json!({"panels": {}}));
+        assert_eq!(raw["future_key"], 42);
+
+        // Invalid strategy leaves the existing file untouched.
+        let before = std::fs::read(&path).unwrap();
+        assert!(save_account_strategy_to(&path, "bogus").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Corrupted settings.json is never silently clobbered.
+        let bad_path = dir.path().join("bad.json");
+        std::fs::write(&bad_path, "{corrupt").unwrap();
+        assert!(save_account_strategy_to(&bad_path, "cache_robin").is_err());
+        assert_eq!(std::fs::read_to_string(&bad_path).unwrap(), "{corrupt");
     }
 }

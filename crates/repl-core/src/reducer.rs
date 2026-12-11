@@ -121,6 +121,9 @@ impl TranscriptReducer {
             SessionEvent::ToolStart { call_id, title, .. } => {
                 self.start_tool(turn, call_id, title, &mut ops);
             }
+            SessionEvent::ToolTitle { call_id, title, .. } => {
+                self.update_tool_title(turn, call_id, title, &mut ops);
+            }
             SessionEvent::ToolDelta { call_id, text, .. } => {
                 let clean = strip_controls(text);
                 if !clean.is_empty()
@@ -250,6 +253,34 @@ impl TranscriptReducer {
             truncated: false,
         });
         Some(self.tools.len() - 1)
+    }
+
+    fn update_tool_title(
+        &mut self,
+        turn: u64,
+        call_id: &str,
+        title: &str,
+        ops: &mut Vec<TranscriptOp>,
+    ) {
+        let Some(tool) = self
+            .tools
+            .iter()
+            .find(|t| t.turn == turn && t.call_id == call_id)
+        else {
+            return;
+        };
+        let cleaned = clean_title(title);
+        if cleaned.trim().is_empty() {
+            return;
+        }
+        let id = tool.id;
+        if let Some(block) = self.block_mut(id) {
+            if block.title.as_deref() == Some(cleaned.as_str()) {
+                return;
+            }
+            block.title = Some(cleaned.clone());
+        }
+        ops.push(TranscriptOp::UpdateTitle { id, title: cleaned });
     }
 
     fn finish_tool(&mut self, index: usize, status: FinishStatus, ops: &mut Vec<TranscriptOp>) {
@@ -391,7 +422,9 @@ mod tests {
                     assert!(seen.insert(block.id), "duplicate append");
                     open.insert(block.id);
                 }
-                TranscriptOp::Delta { id, .. } => assert!(open.contains(id), "delta outside block"),
+                TranscriptOp::Delta { id, .. } | TranscriptOp::UpdateTitle { id, .. } => {
+                    assert!(open.contains(id), "delta/title outside block")
+                }
                 TranscriptOp::Finish { id, .. } => assert!(open.remove(id), "finish without open"),
                 TranscriptOp::Clear => assert!(open.is_empty(), "clear with open blocks"),
             }
@@ -511,6 +544,36 @@ mod tests {
             tool_end(1, "a", true),
         ]);
         assert_eq!(reducer.blocks()[0].text, "`````\n[31m````x\n\tok\n`````\n");
+    }
+
+    #[test]
+    fn tool_title_updates_open_block_and_ignores_closed() {
+        let (reducer, ops) = run(&[
+            tool_start(1, "a"),
+            SessionEvent::ToolTitle {
+                turn: 1,
+                call_id: "a".into(),
+                title: "MCP Tool edit".into(),
+            },
+            SessionEvent::ToolTitle {
+                turn: 1,
+                call_id: "a".into(),
+                title: "MCP Tool edit".into(),
+            },
+            tool_end(1, "a", true),
+            SessionEvent::ToolTitle {
+                turn: 1,
+                call_id: "a".into(),
+                title: "late title".into(),
+            },
+        ]);
+        assert_paired(&ops);
+        assert_eq!(reducer.blocks()[0].title.as_deref(), Some("MCP Tool edit"));
+        let title_ops: Vec<_> = ops
+            .iter()
+            .filter(|op| matches!(op, TranscriptOp::UpdateTitle { .. }))
+            .collect();
+        assert_eq!(title_ops.len(), 1);
     }
 
     #[test]

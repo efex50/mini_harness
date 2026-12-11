@@ -1,30 +1,79 @@
 //! Account selection: pinned accounts, sticky session bindings and rotation strategies.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use super::usage::{fresh_quota_scores, windows_at};
-use super::{Account, AccountBackend, AccountStore, STATE_FILE, State, now_secs};
+use super::usage::{
+    exhausted_accounts, fresh_quota_scores, fresh_quota_scores_for_model, windows_at,
+};
+use super::{Account, AccountBackend, AccountStore, AffinityEntry, STATE_FILE, State, now_secs};
 use crate::config::BackendPreset;
 
 const MAX_SESSIONS: usize = 2000;
 
 /// Live lease counts keyed by store root and account name.
 type InFlight = BTreeMap<(PathBuf, String), usize>;
+/// In-process active lease counts keyed by store root and affinity key.
+pub type AffinityLiveMap = BTreeMap<(PathBuf, String), usize>;
 
 static IN_FLIGHT: Mutex<InFlight> = Mutex::new(BTreeMap::new());
+/// In-process active lease counts per `(store_root, affinity_key)` for [`AccountStrategy::CacheRobin`].
+pub static AFFINITY_LIVE: Mutex<AffinityLiveMap> = Mutex::new(BTreeMap::new());
+
+tokio::task_local! {
+    /// Account name of the parent ACP session spawning a child run (`CacheRobin` inheritance).
+    static CURRENT_PARENT_ACCOUNT: Option<String>;
+}
+
+/// Runs `fut` with `account` visible as the parent account for [`AccountStrategy::CacheRobin`].
+pub async fn with_parent_account<F: std::future::Future>(
+    account: Option<String>,
+    fut: F,
+) -> F::Output {
+    CURRENT_PARENT_ACCOUNT.scope(account, fut).await
+}
+
+/// Parent account from the active task scope, falling back to `MH_ACCOUNT` in the environment.
+pub fn current_parent_account() -> Option<String> {
+    if let Some(acc) = CURRENT_PARENT_ACCOUNT.try_with(Clone::clone).ok().flatten() {
+        let trimmed = acc.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    std::env::var("MH_ACCOUNT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 fn in_flight() -> MutexGuard<'static, InFlight> {
     IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn affinity_live() -> MutexGuard<'static, AffinityLiveMap> {
+    AFFINITY_LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Number of active in-process leases currently held for `affinity_key` in `store`.
+pub fn affinity_live_count(store: &AccountStore, affinity_key: &str) -> usize {
+    let key = (store.root().to_path_buf(), affinity_key.to_string());
+    affinity_live().get(&key).copied().unwrap_or(0)
+}
+
 fn flight_key(store: &AccountStore, name: &str) -> (PathBuf, String) {
     (store.root().to_path_buf(), name.to_string())
+}
+
+fn flight_count(map: &InFlight, store: &AccountStore, name: &str) -> usize {
+    map.get(&flight_key(store, name)).copied().unwrap_or(0)
 }
 
 /// How an account is chosen when several are eligible.
@@ -41,6 +90,171 @@ pub enum AccountStrategy {
     /// Most remaining provider quota first (cached snapshot; 5-point buckets), then fewest
     /// in-flight launches, then priority.
     HighestQuota,
+    /// Sticky project+model affinity with sliding TTL, fair cold allocation via round-robin,
+    /// deterministic Rendezvous spillover under overload, and permanent migration on failure/low quota.
+    #[serde(alias = "sticky_robin")]
+    CacheRobin,
+}
+
+impl AccountStrategy {
+    /// Canonical snake_case identifier of this strategy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Failover => "failover",
+            Self::LeastLoaded => "least_loaded",
+            Self::RoundRobin => "round_robin",
+            Self::HighestQuota => "highest_quota",
+            Self::CacheRobin => "cache_robin",
+        }
+    }
+}
+
+/// Canonical list of all supported account selection strategies.
+pub const ACCOUNT_STRATEGIES: &[&str] = &[
+    "failover",
+    "least_loaded",
+    "round_robin",
+    "highest_quota",
+    "cache_robin",
+];
+
+impl fmt::Display for AccountStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AccountStrategy {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "failover" => Ok(Self::Failover),
+            "least_loaded" | "least-loaded" => Ok(Self::LeastLoaded),
+            "round_robin" | "round-robin" => Ok(Self::RoundRobin),
+            "highest_quota" | "highest-quota" => Ok(Self::HighestQuota),
+            "cache_robin" | "cache-robin" | "sticky_robin" | "sticky-robin" => Ok(Self::CacheRobin),
+            other => bail!(
+                "unknown account strategy `{other}` (expected failover, least_loaded, round_robin, highest_quota, or cache_robin)"
+            ),
+        }
+    }
+}
+
+/// Optional routing context passed to [`select_with_hint`] for [`AccountStrategy::CacheRobin`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AffinityHint {
+    pub cwd: Option<PathBuf>,
+    pub model: Option<String>,
+    pub parent_account: Option<String>,
+}
+
+/// Tuning parameters for [`AccountStrategy::CacheRobin`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CacheRobinTuning {
+    /// Sliding window (seconds) during which an idle affinity binding stays sticky.
+    pub ttl_secs: u64,
+    /// Minimum per-account in-flight capacity before spillover triggers.
+    pub min_cap: usize,
+    /// Multiplier applied to `(L + 1) / n` when computing dynamic overload capacity.
+    pub overload_factor: f64,
+    /// Remaining quota percentage below which an account is treated as low-quota.
+    pub low_quota_pct: f64,
+}
+
+impl Default for CacheRobinTuning {
+    fn default() -> Self {
+        Self {
+            ttl_secs: 300,
+            min_cap: 4,
+            overload_factor: 1.25,
+            low_quota_pct: LOW_WATERMARK,
+        }
+    }
+}
+
+/// 64-bit FNV-1a hash used for deterministic project affinity keys.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Coarse model family label used in [`AccountStrategy::CacheRobin`] affinity keys.
+pub fn model_class(model: Option<&str>) -> &'static str {
+    let Some(raw) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "default";
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower == "default" {
+        return "default";
+    }
+    if lower.contains("opus") {
+        "opus"
+    } else if lower.contains("sonnet") {
+        "sonnet"
+    } else if lower.contains("haiku") {
+        "haiku"
+    } else if lower.contains("neon") {
+        "neon"
+    } else if lower.contains("hydrogen") {
+        "hydrogen"
+    } else if lower.contains("flash") {
+        "flash"
+    } else if lower.contains("carbon") {
+        "carbon"
+    } else if lower.contains("argon") {
+        "argon"
+    } else if lower.contains("gpt") {
+        "gpt"
+    } else {
+        "default"
+    }
+}
+
+/// Canonical affinity key `"{family}:{model_class}:{fnv1a64(canonical_or_raw_cwd)}"`.
+pub fn affinity_key(family: AccountBackend, hint: Option<&AffinityHint>) -> String {
+    let model = hint.and_then(|h| h.model.as_deref());
+    let cwd_bytes: Vec<u8> = match hint.and_then(|h| h.cwd.as_deref()) {
+        Some(path) => {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            resolved.into_os_string().into_encoded_bytes()
+        }
+        None => Vec::new(),
+    };
+    format!(
+        "{}:{}:{:016x}",
+        family.label(),
+        model_class(model),
+        fnv1a64(&cwd_bytes)
+    )
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+fn rendezvous_score(affinity_key: &str, account_name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in affinity_key.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for &b in account_name.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    mix64(hash)
 }
 
 /// Quota share below which an account is only used when nothing better is known.
@@ -52,16 +266,28 @@ const QUOTA_QUANTUM: f64 = 5.0;
 #[derive(Debug)]
 pub struct AccountLease {
     key: (PathBuf, String),
+    affinity_key: Option<(PathBuf, String)>,
 }
 
 impl Drop for AccountLease {
     fn drop(&mut self) {
-        let mut map = in_flight();
-        let remaining = map.get(&self.key).copied().unwrap_or(0);
-        if remaining > 1 {
-            map.insert(self.key.clone(), remaining - 1);
-        } else {
-            map.remove(&self.key);
+        {
+            let mut map = in_flight();
+            let remaining = map.get(&self.key).copied().unwrap_or(0);
+            if remaining > 1 {
+                map.insert(self.key.clone(), remaining - 1);
+            } else {
+                map.remove(&self.key);
+            }
+        }
+        if let Some(akey) = &self.affinity_key {
+            let mut live = affinity_live();
+            let remaining = live.get(akey).copied().unwrap_or(0);
+            if remaining > 1 {
+                live.insert(akey.clone(), remaining - 1);
+            } else {
+                live.remove(akey);
+            }
         }
     }
 }
@@ -140,6 +366,77 @@ pub fn select(
     strategy: AccountStrategy,
     exclude: &[String],
 ) -> anyhow::Result<Selection> {
+    select_with_hint(
+        store,
+        backend,
+        pinned,
+        resume_session,
+        strategy,
+        exclude,
+        None,
+    )
+}
+
+/// Like [`select`], passing optional project/model/parent affinity context for
+/// [`AccountStrategy::CacheRobin`].
+pub fn select_with_hint(
+    store: &AccountStore,
+    backend: BackendPreset,
+    pinned: Option<&str>,
+    resume_session: Option<&str>,
+    strategy: AccountStrategy,
+    exclude: &[String],
+    hint: Option<&AffinityHint>,
+) -> anyhow::Result<Selection> {
+    select_at(
+        store,
+        backend,
+        pinned,
+        resume_session,
+        strategy,
+        exclude,
+        hint,
+        now_secs(),
+        CacheRobinTuning::default(),
+    )
+}
+
+/// Like [`select_with_hint`], using explicit [`CacheRobinTuning`] parameters.
+pub fn select_with_tuning(
+    store: &AccountStore,
+    backend: BackendPreset,
+    pinned: Option<&str>,
+    resume_session: Option<&str>,
+    strategy: AccountStrategy,
+    exclude: &[String],
+    hint: Option<&AffinityHint>,
+    tuning: CacheRobinTuning,
+) -> anyhow::Result<Selection> {
+    select_at(
+        store,
+        backend,
+        pinned,
+        resume_session,
+        strategy,
+        exclude,
+        hint,
+        now_secs(),
+        tuning,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_at(
+    store: &AccountStore,
+    backend: BackendPreset,
+    pinned: Option<&str>,
+    resume_session: Option<&str>,
+    strategy: AccountStrategy,
+    exclude: &[String],
+    hint: Option<&AffinityHint>,
+    now: u64,
+    tuning: CacheRobinTuning,
+) -> anyhow::Result<Selection> {
     let Some(family) = AccountBackend::from_preset(backend) else {
         if let Some(name) = pinned {
             bail!("account `{name}` cannot be used with backend `{backend}`");
@@ -151,6 +448,9 @@ pub fn select(
     };
     let accounts = store.list()?;
     let state: State = store.load(STATE_FILE)?;
+    // Pure file read of the cached quota snapshot; done before any lock is taken.
+    let exhausted = exhausted_accounts(store, now, hint.and_then(|h| h.model.as_deref()));
+    let mut rebind_exclude: Option<Vec<String>> = None;
 
     if let Some(session) = resume_session {
         let bound = state
@@ -175,9 +475,35 @@ pub fn select(
             if pinned.is_some_and(|p| p != name) {
                 bail!("session is bound to account `{name}`, not the requested account");
             }
-            return Ok(take_lease(&mut in_flight(), store, account.clone()));
+            // An unpinned resume leaves a cooling or exhausted account when a healthy account
+            // of the same family exists; the ACP layer replays the history onto it.
+            if pinned.is_none() {
+                let cooling = state.cooldowns.get(&name).is_some_and(|&t| t > now);
+                if cooling || exhausted.contains(&name) {
+                    let family_all: Vec<&Account> =
+                        accounts.iter().filter(|a| a.backend == family).collect();
+                    let mut excluded = exclude.to_vec();
+                    excluded.push(name.clone());
+                    if let Ok(alternatives) =
+                        usable_candidates(family, &family_all, &state, now, &excluded, &exhausted)
+                        && !exhausted.contains(&alternatives[0].name)
+                    {
+                        rebind_exclude = Some(excluded);
+                    }
+                }
+            }
+            if rebind_exclude.is_none() {
+                return Ok(take_lease(
+                    &mut in_flight(),
+                    None,
+                    store,
+                    account.clone(),
+                    None,
+                ));
+            }
         }
     }
+    let exclude: &[String] = rebind_exclude.as_deref().unwrap_or(exclude);
 
     if let Some(name) = pinned {
         let account = accounts
@@ -190,7 +516,13 @@ pub fn select(
         if !account.enabled {
             bail!("account `{name}` is disabled");
         }
-        return Ok(take_lease(&mut in_flight(), store, account.clone()));
+        return Ok(take_lease(
+            &mut in_flight(),
+            None,
+            store,
+            account.clone(),
+            None,
+        ));
     }
 
     let family_accounts: Vec<&Account> = accounts.iter().filter(|a| a.backend == family).collect();
@@ -201,38 +533,31 @@ pub fn select(
         });
     }
 
-    let now = now_secs();
-    let mut candidates: Vec<&Account> = family_accounts
-        .iter()
-        .copied()
-        .filter(|a| is_account_usable(a, &state, now, exclude))
-        .collect();
-    // Every strategy follows the human-set order: priority first, then name.
-    candidates.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
-    if candidates.is_empty() {
-        let earliest = family_accounts
-            .iter()
-            .filter(|a| a.enabled && !exclude.contains(&a.name))
-            .filter_map(|a| state.cooldowns.get(&a.name).copied())
-            .filter(|&t| t > now)
-            .min();
-        if let Some(reset) = earliest {
-            bail!(
-                "all {} accounts are unavailable; earliest cooldown reset at unix {reset} (in {}s)",
-                family.label(),
-                reset - now
-            );
-        }
-        bail!("no enabled {} account is available", family.label());
-    }
+    let candidates = usable_candidates(family, &family_accounts, &state, now, exclude, &exhausted)?;
 
     // Read before taking the in-flight lock so the two locks are never nested.
-    let quota_scores = if strategy == AccountStrategy::HighestQuota {
-        fresh_quota_scores(store, now)
-    } else {
-        BTreeMap::new()
+    let quota_scores = match strategy {
+        AccountStrategy::HighestQuota => fresh_quota_scores(store, now),
+        AccountStrategy::CacheRobin => {
+            fresh_quota_scores_for_model(store, now, hint.and_then(|h| h.model.as_deref()))
+        }
+        _ => BTreeMap::new(),
     };
     let mut map = in_flight();
+    if strategy == AccountStrategy::CacheRobin {
+        return select_cache_robin(
+            store,
+            family,
+            &family_accounts,
+            exclude,
+            hint,
+            now,
+            tuning,
+            &quota_scores,
+            &exhausted,
+            &mut map,
+        );
+    }
     let chosen = match strategy {
         AccountStrategy::Failover => candidates[0],
         AccountStrategy::HighestQuota => {
@@ -244,7 +569,7 @@ pub fn select(
                     Some(_) => 2,
                 };
                 let bucket = score.map_or(0, |s| (s / QUOTA_QUANTUM).floor() as i64);
-                let load = map.get(&flight_key(store, &a.name)).copied().unwrap_or(0);
+                let load = flight_count(&map, store, &a.name);
                 (tier, Reverse(bucket), load, a.priority, a.name.clone())
             };
             candidates
@@ -257,10 +582,7 @@ pub fn select(
             let mut best: Option<((usize, u64), &Account)> = None;
             for &account in &candidates {
                 let [window, ..] = windows_at(store, &account.name, now)?;
-                let load = map
-                    .get(&flight_key(store, &account.name))
-                    .copied()
-                    .unwrap_or(0);
+                let load = flight_count(&map, store, &account.name);
                 let key = (load, window.input + window.output);
                 if best.is_none_or(|(best_key, _)| key < best_key) {
                     best = Some((key, account));
@@ -280,17 +602,323 @@ pub fn select(
             store.save(STATE_FILE, &fresh)?;
             candidates[(index % candidates.len() as u64) as usize]
         }
+        AccountStrategy::CacheRobin => unreachable!("handled above"),
     };
-    Ok(take_lease(&mut map, store, chosen.clone()))
+    Ok(take_lease(&mut map, None, store, chosen.clone(), None))
+}
+
+fn usable_candidates<'a>(
+    family: AccountBackend,
+    family_accounts: &[&'a Account],
+    state: &State,
+    now: u64,
+    exclude: &[String],
+    exhausted: &BTreeSet<String>,
+) -> anyhow::Result<Vec<&'a Account>> {
+    let mut candidates: Vec<&Account> = family_accounts
+        .iter()
+        .copied()
+        .filter(|a| is_account_usable(a, state, now, exclude))
+        .collect();
+    // Every strategy follows the human-set order: priority first, then name.
+    candidates.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
+    // Skip accounts known to be out of quota while at least one healthy account remains.
+    if candidates.iter().any(|a| !exhausted.contains(&a.name)) {
+        candidates.retain(|a| !exhausted.contains(&a.name));
+    }
+    if candidates.is_empty() {
+        let earliest = family_accounts
+            .iter()
+            .filter(|a| a.enabled && !exclude.contains(&a.name))
+            .filter_map(|a| state.cooldowns.get(&a.name).copied())
+            .filter(|&t| t > now)
+            .min();
+        if let Some(reset) = earliest {
+            bail!(
+                "all {} accounts are unavailable; earliest cooldown reset at unix {reset} (in {}s)",
+                family.label(),
+                reset - now
+            );
+        }
+        bail!("no enabled {} account is available", family.label());
+    }
+    Ok(candidates)
+}
+
+fn is_healthy_quota(
+    account_name: &str,
+    quota_scores: &BTreeMap<String, f64>,
+    low_quota_pct: f64,
+) -> bool {
+    quota_scores
+        .get(account_name)
+        .is_none_or(|&pct| pct >= low_quota_pct)
+}
+
+fn compute_cap(total_in_flight: usize, eligible_count: usize, tuning: CacheRobinTuning) -> usize {
+    let n = eligible_count.max(1) as f64;
+    let l = total_in_flight as f64;
+    let factor = if tuning.overload_factor.is_finite() && tuning.overload_factor > 0.0 {
+        tuning.overload_factor
+    } else {
+        1.25
+    };
+    let scaled = (factor * (l + 1.0) / n).ceil();
+    let scaled_usize = if scaled.is_finite() && scaled > 0.0 {
+        scaled as usize
+    } else {
+        1
+    };
+    tuning.min_cap.max(scaled_usize).max(1)
+}
+
+fn pick_rendezvous<'a>(pool: &[&'a Account], affinity_key: &str) -> Option<&'a Account> {
+    pool.iter().copied().max_by_key(|a| {
+        (
+            rendezvous_score(affinity_key, &a.name),
+            Reverse(a.priority),
+            Reverse(a.name.clone()),
+        )
+    })
+}
+
+fn spillover_if_overloaded<'a>(
+    primary: &'a Account,
+    candidates: &[&'a Account],
+    healthy_candidates: &[&'a Account],
+    map: &InFlight,
+    store: &AccountStore,
+    affinity_key: &str,
+    cap: usize,
+) -> &'a Account {
+    if flight_count(map, store, &primary.name) < cap {
+        return primary;
+    }
+    let healthy_below: Vec<&Account> = healthy_candidates
+        .iter()
+        .copied()
+        .filter(|a| a.name != primary.name && flight_count(map, store, &a.name) < cap)
+        .collect();
+    if let Some(best) = pick_rendezvous(&healthy_below, affinity_key) {
+        return best;
+    }
+    let any_below: Vec<&Account> = candidates
+        .iter()
+        .copied()
+        .filter(|a| a.name != primary.name && flight_count(map, store, &a.name) < cap)
+        .collect();
+    pick_rendezvous(&any_below, affinity_key).unwrap_or(primary)
+}
+
+fn gc_affinity(
+    affinity: &mut BTreeMap<String, AffinityEntry>,
+    store: &AccountStore,
+    live: &AffinityLiveMap,
+    now: u64,
+    ttl_secs: u64,
+) -> bool {
+    let before = affinity.len();
+    let root = store.root().to_path_buf();
+    affinity.retain(|k, entry| {
+        let within_ttl = now.saturating_sub(entry.last_used_at) <= ttl_secs;
+        let has_live = live.get(&(root.clone(), k.clone())).copied().unwrap_or(0) > 0;
+        within_ttl || has_live
+    });
+    affinity.len() != before
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_cache_robin(
+    store: &AccountStore,
+    family: AccountBackend,
+    family_accounts: &[&Account],
+    exclude: &[String],
+    hint: Option<&AffinityHint>,
+    now: u64,
+    tuning: CacheRobinTuning,
+    quota_scores: &BTreeMap<String, f64>,
+    exhausted: &BTreeSet<String>,
+    map: &mut InFlight,
+) -> anyhow::Result<Selection> {
+    // Strict lock order: IN_FLIGHT -> AFFINITY_LIVE -> store.lock().
+    let mut live = affinity_live();
+    let _guard = store.lock()?;
+    let mut fresh: State = store.load(STATE_FILE)?;
+    let candidates = usable_candidates(family, family_accounts, &fresh, now, exclude, exhausted)?;
+    let key = affinity_key(family, hint);
+
+    // Subagent / child inheritance: an eligible parent account in the same family wins directly.
+    if let Some(parent_name) = hint
+        .and_then(|h| h.parent_account.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(&parent_acct) = candidates.iter().find(|a| a.name == parent_name)
+    {
+        let live_key = fresh
+            .affinity
+            .get(&key)
+            .is_some_and(|e| e.account == parent_acct.name)
+            .then_some(key.as_str());
+        return Ok(take_lease(
+            map,
+            Some(&mut *live),
+            store,
+            parent_acct.clone(),
+            live_key,
+        ));
+    }
+
+    let gc_changed = gc_affinity(&mut fresh.affinity, store, &live, now, tuning.ttl_secs);
+    let healthy_candidates: Vec<&Account> = candidates
+        .iter()
+        .copied()
+        .filter(|a| is_healthy_quota(&a.name, quota_scores, tuning.low_quota_pct))
+        .collect();
+    let healthy_pool: &[&Account] = if healthy_candidates.is_empty() {
+        &candidates
+    } else {
+        &healthy_candidates
+    };
+
+    let total_in_flight: usize = candidates
+        .iter()
+        .map(|a| flight_count(map, store, &a.name))
+        .sum();
+    let cap = compute_cap(total_in_flight, candidates.len(), tuning);
+
+    match fresh.affinity.get(&key).cloned() {
+        None => {
+            // Cold/new (or expired with no live leases): allocate fairly via RR_next.
+            let counter = fresh
+                .round_robin
+                .entry(family.label().to_string())
+                .or_insert(0);
+            let index = *counter;
+            *counter = counter.wrapping_add(1);
+            let primary = healthy_pool[(index % healthy_pool.len() as u64) as usize];
+            fresh.affinity.insert(
+                key.clone(),
+                AffinityEntry {
+                    account: primary.name.clone(),
+                    last_used_at: now,
+                },
+            );
+            store.save(STATE_FILE, &fresh)?;
+            let chosen = spillover_if_overloaded(
+                primary,
+                &candidates,
+                &healthy_candidates,
+                map,
+                store,
+                &key,
+                cap,
+            );
+            Ok(take_lease(
+                map,
+                Some(&mut *live),
+                store,
+                chosen.clone(),
+                Some(&key),
+            ))
+        }
+        Some(entry) => {
+            let primary_opt = candidates.iter().copied().find(|a| a.name == entry.account);
+            let low_quota_migration = primary_opt
+                .is_some_and(|a| !is_healthy_quota(&a.name, quota_scores, tuning.low_quota_pct))
+                && !healthy_candidates.is_empty();
+
+            let primary = match primary_opt {
+                Some(p) if !low_quota_migration => p,
+                _ => {
+                    // Permanent migration: primary is cooling/excluded/disabled/removed or low-quota.
+                    let replacement = pick_rendezvous(healthy_pool, &key).unwrap_or(candidates[0]);
+                    fresh.affinity.insert(
+                        key.clone(),
+                        AffinityEntry {
+                            account: replacement.name.clone(),
+                            last_used_at: now,
+                        },
+                    );
+                    store.save(STATE_FILE, &fresh)?;
+                    let chosen = spillover_if_overloaded(
+                        replacement,
+                        &candidates,
+                        &healthy_candidates,
+                        map,
+                        store,
+                        &key,
+                        cap,
+                    );
+                    return Ok(take_lease(
+                        map,
+                        Some(&mut *live),
+                        store,
+                        chosen.clone(),
+                        Some(&key),
+                    ));
+                }
+            };
+            let chosen = spillover_if_overloaded(
+                primary,
+                &candidates,
+                &healthy_candidates,
+                map,
+                store,
+                &key,
+                cap,
+            );
+            if chosen.name != primary.name {
+                // Temporary overload spillover: keep `state.affinity[key]` intact.
+                return Ok(take_lease(
+                    map,
+                    Some(&mut *live),
+                    store,
+                    chosen.clone(),
+                    Some(&key),
+                ));
+            }
+
+            if now > entry.last_used_at || gc_changed {
+                if let Some(bound) = fresh.affinity.get_mut(&key) {
+                    bound.last_used_at = bound.last_used_at.max(now);
+                }
+                store.save(STATE_FILE, &fresh)?;
+            }
+            Ok(take_lease(
+                map,
+                Some(&mut *live),
+                store,
+                primary.clone(),
+                Some(&key),
+            ))
+        }
+    }
 }
 
 /// Records that `account` is now in use by this process.
-fn take_lease(map: &mut InFlight, store: &AccountStore, account: Account) -> Selection {
+fn take_lease(
+    map: &mut InFlight,
+    live: Option<&mut AffinityLiveMap>,
+    store: &AccountStore,
+    account: Account,
+    affinity_key: Option<&str>,
+) -> Selection {
     let key = flight_key(store, &account.name);
     *map.entry(key.clone()).or_insert(0) += 1;
+    let affinity_entry = match (live, affinity_key) {
+        (Some(live_map), Some(akey)) => {
+            let full = (store.root().to_path_buf(), akey.to_string());
+            *live_map.entry(full.clone()).or_insert(0) += 1;
+            Some(full)
+        }
+        _ => None,
+    };
     Selection {
         account: Some(account),
-        lease: Some(AccountLease { key }),
+        lease: Some(AccountLease {
+            key,
+            affinity_key: affinity_entry,
+        }),
     }
 }
 
@@ -302,6 +930,16 @@ pub fn session_is_bound(store: &AccountStore, session_id: &str) -> bool {
             .iter()
             .any(|(id, _)| id.as_str() == session_id)
     })
+}
+
+/// Name of the account `session_id` is bound to, if any.
+pub fn bound_account(store: &AccountStore, session_id: &str) -> Option<String> {
+    let state = store.load::<State>(STATE_FILE).ok()?;
+    state
+        .sessions
+        .iter()
+        .find(|(id, _)| id.as_str() == session_id)
+        .map(|(_, name)| name.clone())
 }
 
 /// Binds a session to an account so that resuming it uses the same account.

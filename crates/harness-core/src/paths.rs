@@ -1,10 +1,23 @@
-//! Location of the harness account store (credentials) and checks for paths inside it.
+//! Location of harness data directories (accounts, telegram state) and checks for paths inside them.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Overrides the accounts directory when set to a non-empty value.
 pub const ACCOUNTS_DIR_ENV: &str = "MINI_HARNESS_ACCOUNTS_DIR";
+
+/// Serializes unit tests in this crate that temporarily mutate process-wide environment variables.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Base harness data directory, or `None` when no location can be determined.
+///
+/// Resolution order: `$XDG_DATA_HOME/mini_harness` when `XDG_DATA_HOME` is an absolute path, then
+/// `$HOME/.local/share/mini_harness` when `HOME` is non-empty. Empty values (and relative
+/// `XDG_DATA_HOME`) are ignored. Never falls back to a temporary directory.
+pub fn data_dir() -> Option<PathBuf> {
+    resolve_data_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
 
 /// Directory holding account credentials, or `None` when no location can be determined.
 ///
@@ -20,14 +33,39 @@ pub fn accounts_dir() -> Option<PathBuf> {
     )
 }
 
+/// Directory holding Telegram state (including `acl.json`), or `None` when no data directory
+/// can be determined.
+pub fn telegram_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("telegram"))
+}
+
 /// True when `path` is the accounts directory or lies inside it. Both the configured and the
 /// canonicalized accounts directory are compared, so a symlinked `$HOME` still matches.
 pub fn is_account_path(path: &Path) -> bool {
-    let Some(accounts) = accounts_dir() else {
+    is_within_dir_or_canonical(path, accounts_dir())
+}
+
+/// True when `path` is the telegram state directory or lies inside it. Both the configured and
+/// the canonicalized telegram directory are compared, so a symlinked `$HOME` still matches.
+pub fn is_telegram_path(path: &Path) -> bool {
+    is_within_dir_or_canonical(path, telegram_dir())
+}
+
+fn is_within_dir_or_canonical(path: &Path, dir: Option<PathBuf>) -> bool {
+    let Some(dir) = dir else {
         return false;
     };
-    is_within(path, &accounts)
-        || canonicalize_lenient(&accounts).is_some_and(|canonical| is_within(path, &canonical))
+    is_within(path, &dir)
+        || canonicalize_lenient(&dir).is_some_and(|canonical| is_within(path, &canonical))
+}
+
+fn resolve_data_dir(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let non_empty = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(xdg) = non_empty(xdg_data_home).filter(|p| p.is_absolute()) {
+        return Some(xdg.join("mini_harness"));
+    }
+    let home = non_empty(home)?;
+    Some(home.join(".local/share/mini_harness"))
 }
 
 fn resolve(
@@ -35,15 +73,10 @@ fn resolve(
     xdg_data_home: Option<OsString>,
     home: Option<OsString>,
 ) -> Option<PathBuf> {
-    let non_empty = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(dir) = non_empty(override_dir) {
+    if let Some(dir) = override_dir.filter(|v| !v.is_empty()).map(PathBuf::from) {
         return Some(dir);
     }
-    if let Some(xdg) = non_empty(xdg_data_home).filter(|p| p.is_absolute()) {
-        return Some(xdg.join("mini_harness").join("accounts"));
-    }
-    let home = non_empty(home)?;
-    Some(home.join(".local/share/mini_harness/accounts"))
+    resolve_data_dir(xdg_data_home, home).map(|d| d.join("accounts"))
 }
 
 /// Component-wise containment, so `accounts-other` is not inside `accounts`.
@@ -91,6 +124,15 @@ mod tests {
         assert_eq!(resolve(None, None, os("")), None);
         assert_eq!(resolve(None, None, None), None);
         assert_eq!(resolve(os(""), os(""), None), None);
+        assert_eq!(
+            resolve_data_dir(os("/x"), os("/h")),
+            Some(PathBuf::from("/x/mini_harness"))
+        );
+        assert_eq!(
+            resolve_data_dir(os("rel"), os("/h")),
+            Some(PathBuf::from("/h/.local/share/mini_harness"))
+        );
+        assert_eq!(resolve_data_dir(None, None), None);
     }
 
     #[test]

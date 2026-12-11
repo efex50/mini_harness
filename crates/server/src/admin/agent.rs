@@ -16,8 +16,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::acp::types::{
-    ModelInfo, PermissionOption, SessionModels, SessionUpdateEvent, initialize_params_for,
-    mcp_server_stdio, new_session_params_with_meta, parse_session_models, parse_session_update,
+    ModelInfo, PermissionOption, SessionModels, SessionUpdateEvent, agent_supports_load_session,
+    initialize_params_for, load_session_params_with_meta, mcp_server_stdio,
+    new_session_params_with_meta, parse_session_models, parse_session_update,
     set_config_option_params, set_model_params, strict_session_meta,
 };
 use crate::admin::auth::AdminPrincipal;

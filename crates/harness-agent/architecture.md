@@ -189,6 +189,13 @@ tools/fleet.rs exposes the list/exec/tool/prompt subset as the fleet MCP tool. s
 - Limits per task: `MAX_PENDING_ESCALATIONS` (2) awaiting a decision at once and `MAX_TOTAL_ESCALATIONS` (10) over its lifetime.
 - Granted paths become time-boxed `ScopeSet` entries in harness-core (see harness-core section 5, Scope grants). `ESCALATE_ENV` tells a child process that a decider exists behind `broker/escalate`.
 
+### 4.8 Account routing and quota failover
+
+- In-band agy quota: an `agy` turn can end "successfully" with only a warning such as `⚠ Individual quota reached. ... Resets in 2h9m7s.` `AcpSession::send_prompt` checks the assistant text with `accounts::in_band_quota_warning_text` (last `⚠` must start a line, short, quota-like), calls `accounts::note_failure` and returns an `accounts::InBandQuotaError`. The cooldown is persisted in `state.json`, so it survives processes, and its end is parsed from the warning (`parse_reset_time` understands compound durations such as `2h9m7s` after `try again in` / `resets in`). `oneshot::classify` maps the error to `FailureKind::Quota`, so the fallback loop rotates to the next account.
+- Exhausted accounts: every strategy (failover, least_loaded, round_robin, highest_quota, cache_robin) skips accounts whose fresh (≤ 30 min) `quota.json` snapshot is below 1% while a healthy account of the family exists (`exhausted_accounts`; file read only, no store lock). With no model hint the lower of the default and Gemini groups counts. If all are exhausted the previous behaviour is kept.
+- Resume rebinding: an unpinned `-r <session>` bound to a cooling or exhausted account moves to another healthy account of the same family; `session/load` fails on the other account's home, so the ACP layer falls back to `session/new` plus jsonl history replay, and a status event names both accounts. With no healthy alternative, or with a pinned account, the binding is kept.
+- One-shot exit code: the CLI `-p` path exits with `accounts::QUOTA_EXIT_CODE` (75, `EX_TEMPFAIL`) when the run ended with an `InBandQuotaError`.
+
 ## 5. Key Types & Data Flow
 
 | Type | Role |

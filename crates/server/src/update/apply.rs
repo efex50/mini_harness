@@ -440,7 +440,15 @@ async fn run_cmd(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    run_cmd_inner(program, args, cwd, envs, timeout, false).await
+    run_cmd_inner(
+        program,
+        args,
+        cwd,
+        envs,
+        (!timeout.is_zero()).then_some(timeout),
+        false,
+    )
+    .await
 }
 
 /// Like [`run_cmd`] but starts from an empty environment plus [`BUILD_ENV_KEYS`] (cargo, bun).
@@ -449,7 +457,7 @@ async fn run_build_cmd(
     args: &[&str],
     cwd: Option<&Path>,
     envs: &[(&str, &str)],
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> anyhow::Result<String> {
     run_cmd_inner(program, args, cwd, envs, timeout, true).await
 }
@@ -459,7 +467,7 @@ async fn run_cmd_inner(
     args: &[&str],
     cwd: Option<&Path>,
     envs: &[(&str, &str)],
-    timeout: Duration,
+    timeout: Option<Duration>,
     minimal_env: bool,
 ) -> anyhow::Result<String> {
     let mut cmd = tokio::process::Command::new(program);
@@ -483,10 +491,16 @@ async fn run_cmd_inner(
         cmd.env(k, v);
     }
     let label = format!("{program} {}", args.first().copied().unwrap_or(""));
-    let out = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| anyhow!("`{label}` timed out after {}s", timeout.as_secs()))?
-        .with_context(|| format!("failed to run `{label}`"))?;
+    let out = match timeout {
+        Some(limit) => tokio::time::timeout(limit, cmd.output())
+            .await
+            .map_err(|_| anyhow!("`{label}` timed out after {}s", limit.as_secs()))?
+            .with_context(|| format!("failed to run `{label}`"))?,
+        None => cmd
+            .output()
+            .await
+            .with_context(|| format!("failed to run `{label}`"))?,
+    };
     if !out.status.success() {
         let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stdout));
@@ -631,19 +645,20 @@ async fn build_source(
     std::fs::create_dir_all(&target_dir)?;
     let target_str = target_dir.to_string_lossy().into_owned();
 
+    let build_timeout =
+        (cfg.build_timeout_secs > 0).then(|| Duration::from_secs(cfg.build_timeout_secs));
     let web = wt.join("web");
     if build_web && web.is_dir() {
         let bun = resolve_tool(cfg.bun_bin.as_deref(), "bun", ".bun/bin");
-        let timeout = Duration::from_secs(cfg.build_timeout_secs);
         run_build_cmd(
             &bun,
             &["install", "--frozen-lockfile"],
             Some(&web),
             &[],
-            timeout,
+            build_timeout,
         )
         .await?;
-        run_build_cmd(&bun, &["run", "build"], Some(&web), &[], timeout).await?;
+        run_build_cmd(&bun, &["run", "build"], Some(&web), &[], build_timeout).await?;
     }
     let cargo = resolve_tool(cfg.cargo_bin.as_deref(), "cargo", ".cargo/bin");
     run_build_cmd(
@@ -662,7 +677,7 @@ async fn build_source(
             ("CARGO_TERM_COLOR", "never"),
             ("CARGO_TARGET_DIR", &target_str),
         ],
-        Duration::from_secs(cfg.build_timeout_secs),
+        build_timeout,
     )
     .await?;
 
@@ -889,4 +904,30 @@ async fn all_active(services: &[String]) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_build_cmd_supports_none_unlimited_and_positive_timeout() {
+        // timeout = None (from build_timeout_secs = 0) runs without deadline.
+        let out = run_build_cmd("sh", &["-c", "echo ok"], None, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(out.trim(), "ok");
+
+        // Positive timeout enforces deadline.
+        let err = run_build_cmd(
+            "sh",
+            &["-c", "sleep 5"],
+            None,
+            &[],
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+    }
 }

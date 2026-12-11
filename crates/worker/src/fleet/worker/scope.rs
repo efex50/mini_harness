@@ -63,6 +63,101 @@ pub(super) fn task_permission(
     }
 }
 
+/// Whether a task may access paths outside its workspace: a project (subdir) task stays
+/// confined unless BOTH the project policy (`requested`) and the worker's local
+/// `--allow-outside-workspace` flag (`worker_flag`) opt in.
+#[cfg(feature = "acp")]
+pub(super) fn task_allow_outside(has_subdir: bool, requested: bool, worker_flag: bool) -> bool {
+    if has_subdir {
+        requested && worker_flag
+    } else {
+        worker_flag
+    }
+}
+
+/// Checks whether `subdir` is a valid relative path inside `root` without escaping via `..` or symlinks.
+/// When `create` is true and the directory does not yet exist, creates it strictly inside `root`.
+pub(super) fn probe_subdir_sync(root: &Path, subdir: &str, create: bool) -> ProbeOutcome {
+    if subdir.trim().is_empty() || subdir.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return ProbeOutcome::OutsideRoot;
+    }
+    let rel = Path::new(subdir);
+    if !rel.is_relative()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return ProbeOutcome::OutsideRoot;
+    }
+    let canonical_root = match std::fs::canonicalize(root) {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ProbeOutcome::NotFound,
+        Err(err) => {
+            return ProbeOutcome::Error {
+                msg: err.to_string(),
+            };
+        }
+    };
+    let joined = root.join(rel);
+    let canonical_joined = match std::fs::canonicalize(&joined) {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return ProbeOutcome::NotFound;
+            }
+            // Walk up to the nearest existing ancestor and ensure it stays inside `canonical_root`
+            // so a symlinked parent can never redirect `create_dir_all` outside the worker root.
+            let mut ancestor = joined.as_path();
+            while !ancestor.exists() {
+                let Some(parent) = ancestor.parent() else {
+                    return ProbeOutcome::OutsideRoot;
+                };
+                ancestor = parent;
+            }
+            let canonical_ancestor = match std::fs::canonicalize(ancestor) {
+                Ok(p) => p,
+                Err(err) => {
+                    return ProbeOutcome::Error {
+                        msg: err.to_string(),
+                    };
+                }
+            };
+            if !canonical_ancestor.starts_with(&canonical_root) {
+                return ProbeOutcome::OutsideRoot;
+            }
+            if let Err(err) = std::fs::create_dir_all(&joined) {
+                return ProbeOutcome::Error {
+                    msg: err.to_string(),
+                };
+            }
+            match std::fs::canonicalize(&joined) {
+                Ok(p) => p,
+                Err(err) => {
+                    return ProbeOutcome::Error {
+                        msg: err.to_string(),
+                    };
+                }
+            }
+        }
+        Err(err) => {
+            return ProbeOutcome::Error {
+                msg: err.to_string(),
+            };
+        }
+    };
+    if !canonical_joined.starts_with(&canonical_root) {
+        return ProbeOutcome::OutsideRoot;
+    }
+    ProbeOutcome::Ok {
+        is_dir: canonical_joined.is_dir(),
+    }
+}
+
 /// Resolves a project directory strictly inside the worker root.
 #[cfg(feature = "acp")]
 pub(super) fn resolve_subdir(guard: &WorkspaceGuard, rel: &str) -> anyhow::Result<PathBuf> {
@@ -269,6 +364,48 @@ impl WorkerRuntime {
         result
     }
 
+    /// Server -> worker `worker/probe_subdir`.
+    pub(super) async fn handle_probe_subdir(&self, req: IncomingRequest) {
+        let params: ProbeSubdirParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let root = self.guard.root().to_path_buf();
+        let req_id = params.req_id;
+        let subdir = params.subdir;
+        let create = params.create;
+        let outcome =
+            match tokio::task::spawn_blocking(move || probe_subdir_sync(&root, &subdir, create))
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => ProbeOutcome::Error {
+                    msg: format!("probe_subdir task failed: {err}"),
+                },
+            };
+        let result = ProbeSubdirResult { req_id, outcome };
+        match serde_json::to_value(result) {
+            Ok(val) => {
+                let _ = req.responder.ok(val).await;
+            }
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(
+                        ERR_INVALID_PARAMS,
+                        format!("failed to serialize probe_subdir result: {err}"),
+                    )
+                    .await;
+            }
+        }
+    }
+
     /// Server -> worker `scope/grant`.
     pub(super) async fn handle_scope_grant(&self, req: IncomingRequest) {
         let result = match serde_json::from_value::<ScopeGrantRpcParams>(req.params) {
@@ -396,6 +533,7 @@ impl WorkerRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "acp")]
     use super::*;
 
     #[cfg(feature = "acp")]
@@ -430,5 +568,19 @@ mod tests {
         for bad in ["", "..", "proj/..", "/tmp", "file", "missing", "out"] {
             assert!(resolve_subdir(&guard, bad).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(feature = "acp")]
+    #[test]
+    fn task_allow_outside_requires_both_flags_for_subdir() {
+        assert!(!task_allow_outside(true, false, false));
+        assert!(!task_allow_outside(true, true, false));
+        assert!(!task_allow_outside(true, false, true));
+        assert!(task_allow_outside(true, true, true));
+
+        assert!(!task_allow_outside(false, false, false));
+        assert!(!task_allow_outside(false, true, false));
+        assert!(task_allow_outside(false, false, true));
+        assert!(task_allow_outside(false, true, true));
     }
 }

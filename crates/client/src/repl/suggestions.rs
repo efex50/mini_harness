@@ -14,6 +14,7 @@ pub(super) struct ReplSuggestionCtx<'a> {
     pub(super) settings: &'a HarnessSettings,
     pub(super) active_session_id: &'a str,
     pub(super) recent_sessions: &'a [SessionSummary],
+    pub(super) skills: &'a [(String, String)],
 }
 
 pub(super) async fn compute_repl_suggestions_for_session(
@@ -40,6 +41,19 @@ pub(super) async fn compute_repl_suggestions_for_session(
     } else {
         HarnessSettings::default()
     };
+    let skills: Vec<(String, String)> = if trimmed
+        .strip_prefix("/skills")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
+        crate::skills_cmd::load_workspace_skills(session.guard().root(), &default_settings_path())
+            .index
+            .entries()
+            .iter()
+            .map(|e| (e.id.clone(), e.meta.description.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let models = session.models().read().await.clone();
     let ctx = ReplSuggestionCtx {
         backend_preset: session.backend_preset(),
@@ -48,6 +62,7 @@ pub(super) async fn compute_repl_suggestions_for_session(
         settings: &settings,
         active_session_id: session.session_id(),
         recent_sessions: &recent_sessions,
+        skills: &skills,
     };
     compute_repl_suggestions(buf, &ctx)
 }
@@ -140,6 +155,7 @@ pub(super) fn compute_repl_suggestions(
                 "Switch permission mode (auto-read|plan|ask|auto-all)",
                 true,
             ),
+            ("/net", "Show or switch network policy (off|ask|on)", true),
             ("/session", "List, start, or resume sessions", true),
             ("/compact", "Compact conversation into a new session", false),
             ("/settings", "Show or update harness settings", true),
@@ -158,6 +174,11 @@ pub(super) fn compute_repl_suggestions(
             (
                 "/primer",
                 "Project primer: /primer [refresh|show|off|on]",
+                true,
+            ),
+            (
+                "/skills",
+                "List loaded skills or read one (/skills [read <name>])",
                 true,
             ),
             ("/workers", "List connected fleet workers", true),
@@ -331,6 +352,32 @@ pub(super) fn compute_repl_suggestions(
             if prefix.is_empty() || m.starts_with(&prefix) || m.contains(&prefix) {
                 out.push(ReplSuggestion {
                     fill: format!("/mode {m}"),
+                    desc: desc.to_string(),
+                    takes_arg: false,
+                });
+            }
+        }
+        return out;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("/net")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let prefix = rest.trim_start().to_ascii_lowercase();
+        for (p, desc) in [
+            (
+                "off",
+                "Deny network access (web tools & network egress disabled)",
+            ),
+            (
+                "ask",
+                "Allow web_search/web_fetch; ask human for egress/browser",
+            ),
+            ("on", "Allow network access without asking"),
+        ] {
+            if prefix.is_empty() || p.starts_with(&prefix) || p.contains(&prefix) {
+                out.push(ReplSuggestion {
+                    fill: format!("/net {p}"),
                     desc: desc.to_string(),
                     takes_arg: false,
                 });
@@ -534,9 +581,54 @@ pub(super) fn compute_repl_suggestions(
                 return out;
             }
 
+            if let Some(arg) = after_cmd
+                .strip_prefix("account-strategy")
+                .or_else(|| after_cmd.strip_prefix("account_strategy"))
+                .filter(|s| s.starts_with(char::is_whitespace))
+            {
+                let prefix = arg.trim_start().to_ascii_lowercase();
+                for (opt, desc) in [
+                    ("failover", "Use primary account until unavailable"),
+                    ("least_loaded", "Pick account with fewest active sessions"),
+                    ("round_robin", "Rotate across enabled accounts"),
+                    ("highest_quota", "Pick account with most remaining quota"),
+                    (
+                        "cache_robin",
+                        "Sticky per-workspace/session, rotate on miss",
+                    ),
+                ] {
+                    let alias_match = opt == "cache_robin"
+                        && ("sticky_robin".starts_with(&prefix)
+                            || "sticky-robin".starts_with(&prefix));
+                    let kebab_match = opt.replace('_', "-").starts_with(&prefix);
+                    if prefix.is_empty() || opt.starts_with(&prefix) || kebab_match || alias_match {
+                        let fill = format!("{cmd} account-strategy {opt}");
+                        if seen.insert(fill.clone()) {
+                            out.push(ReplSuggestion {
+                                fill,
+                                desc: desc.to_string(),
+                                takes_arg: false,
+                            });
+                        }
+                    }
+                }
+                if !prefix.is_empty() && "default".starts_with(&prefix) {
+                    let fill = format!("{cmd} account-strategy default");
+                    if seen.insert(fill.clone()) {
+                        out.push(ReplSuggestion {
+                            fill,
+                            desc: "Reset to default (failover)".to_string(),
+                            takes_arg: false,
+                        });
+                    }
+                }
+                return out;
+            }
+
             let prefix = after_cmd.to_ascii_lowercase();
             for (sub, desc, takes_arg) in [
                 ("show", "Show current settings & file path", false),
+                ("account-strategy", "Set account selection strategy", true),
                 (
                     "compact-model",
                     "Set compaction model (<backend/model|model|default>)",
@@ -654,6 +746,43 @@ pub(super) fn compute_repl_suggestions(
             }
             return out;
         }
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("/skills")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let after = rest.trim_start();
+        if let Some(tail) = after
+            .strip_prefix("read")
+            .filter(|s| s.starts_with(char::is_whitespace))
+        {
+            let query = tail.trim_start().to_ascii_lowercase();
+            for (id, desc) in ctx.skills {
+                if query.is_empty()
+                    || id.to_ascii_lowercase().contains(&query)
+                    || desc.to_ascii_lowercase().contains(&query)
+                {
+                    let fill = format!("/skills read {id}");
+                    if seen.insert(fill.clone()) {
+                        out.push(ReplSuggestion {
+                            fill,
+                            desc: desc.clone(),
+                            takes_arg: false,
+                        });
+                    }
+                }
+            }
+            return out;
+        }
+        let prefix = after.to_ascii_lowercase();
+        if prefix.is_empty() || "read".starts_with(&prefix) {
+            out.push(ReplSuggestion {
+                fill: "/skills read".to_string(),
+                desc: "Display a skill's SKILL.md body".to_string(),
+                takes_arg: true,
+            });
+        }
+        return out;
     }
 
     out

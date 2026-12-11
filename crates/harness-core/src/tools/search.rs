@@ -317,8 +317,8 @@ fn collect_files(
             continue;
         }
         let path = entry.path();
-        // Never collect or descend into the account store (symlinks are skipped above).
-        if crate::paths::is_account_path(&path) {
+        // Never collect or descend into the account store or telegram state (symlinks are skipped above).
+        if crate::paths::is_account_path(&path) || crate::paths::is_telegram_path(&path) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();

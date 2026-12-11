@@ -7,6 +7,7 @@ pub mod inventory_detail;
 pub mod kvkk;
 pub mod lease;
 pub mod mcp_ident;
+pub mod net_policy;
 pub mod paths;
 pub mod permission;
 pub mod policy;

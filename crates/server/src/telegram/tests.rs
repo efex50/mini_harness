@@ -30,8 +30,10 @@ use crate::telegram::notify::{
     AlertCoalescer, CoalesceKey, chat_allows_approval_buttons, format_fleet_event_html,
 };
 use crate::telegram::ratelimit::OutboundRateLimiter;
+use crate::telegram::relay::format_relay_html;
 use crate::telegram::render::{
-    MAX_CHUNK_CHARS, RenderedOutput, escape_html, render_text, split_html_preserving_pre,
+    MAX_CHUNK_CHARS, RenderedOutput, escape_html, markdown_to_telegram_html, render_progress_html,
+    render_text, split_html_preserving_pre,
 };
 use crate::telegram::state::{PollerLock, UpdateStateStore};
 use crate::telegram::types::{BotCommand, CallbackQuery, Chat, Message, Update, User};
@@ -88,6 +90,7 @@ fn make_user(id: i64, is_bot: bool) -> User {
         id,
         is_bot,
         first_name: format!("u{id}"),
+        last_name: None,
         username: Some(format!("user{id}")),
     }
 }
@@ -107,6 +110,10 @@ fn make_message(chat_id: i64, chat_kind: &str, from: Option<User>, text: &str) -
         date: Some(1_700_000_000),
         text: Some(text.to_string()),
         caption: None,
+        entities: Vec::new(),
+        caption_entities: Vec::new(),
+        forum_topic_created: None,
+        is_topic_message: None,
         reply_to_message: None,
         forward_origin: None,
         forward_from: None,
@@ -1024,8 +1031,17 @@ async fn start_recording_mock() -> (String, RecordedCalls) {
             let Some((method, body)) = read_bot_request(&mut stream).await else {
                 continue;
             };
+            let reply_result = if method == "sendMessage" {
+                let chat_id = body.get("chat_id").and_then(Value::as_i64).unwrap_or(1);
+                json!({
+                    "message_id": 1,
+                    "chat": { "id": chat_id, "type": if chat_id > 0 { "private" } else { "supergroup" } }
+                })
+            } else {
+                json!(true)
+            };
             recorded.lock().unwrap().push((method, body));
-            let payload = json!({ "ok": true, "result": true }).to_string();
+            let payload = json!({ "ok": true, "result": reply_result }).to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                 payload.len()
@@ -1124,4 +1140,2437 @@ async fn force_sync_commands_clears_then_sets_every_scope_and_menu_button() {
     assert_eq!(count("setChatMenuButton"), 1 + 3);
 
     hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn sync_commands_menu_publishes_menu_and_clears_per_chat_overrides() {
+    let (base, calls) = start_recording_mock().await;
+    let token = BotToken::new("123456789:AAMockStartupSyncToken012345").unwrap();
+    let client = TelegramClient::new(token, Some(base)).unwrap();
+    let mut cfg = sample_config();
+    // Duplicate a chat_id to ensure distinct_chat_ids deduplicates scopes.
+    let dup = cfg.chats[0].clone();
+    cfg.chats.push(dup);
+
+    super::sync_commands_menu(&client, &cfg).await;
+
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1 + 3);
+    assert_eq!(recorded[0].0, "setMyCommands");
+    assert_eq!(
+        recorded[0].1,
+        json!({ "commands": super::commands::menu_commands() })
+    );
+    for (idx, call) in recorded[1..].iter().enumerate() {
+        assert_eq!(call.0, "deleteMyCommands", "entry {idx}");
+        assert_eq!(
+            call.1["scope"]["type"],
+            json!("chat"),
+            "entry {idx}: {}",
+            call.1
+        );
+        assert!(call.1.get("language_code").is_none());
+    }
+}
+
+#[tokio::test]
+async fn wave3_relay_redacts_escapes_no_markup_and_rejects_forged_or_wrong_worker_refs() {
+    use harness_core::fleet::proto::{
+        OriginRef, TG_SEND, TgSendError, TgSendOutcome, TgSendParams, TgSendResult, WorkerCaps,
+        WorkerHello,
+    };
+
+    let (base, calls) = start_recording_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let core = state.admin_core();
+    let mut cfg = sample_config();
+    cfg.enabled = false;
+    cfg.api_base = base;
+    let web_agent = AdminAgent::new(core.clone(), AdminAgentConfig::default());
+    let hub = TelegramHub::spawn(
+        cfg,
+        core.clone(),
+        AdminAgentConfig::default(),
+        Some(Arc::clone(&web_agent)),
+    )
+    .unwrap();
+    // D4 invariant still holds with relay consumer running.
+    assert_eq!(web_agent.admin_events_receiver_count(), 0);
+
+    // Connect two in-memory workers (`w-1` and `w-2`) over duplex streams.
+    let spawn_worker = |id: &str| {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let (cr, cw) = tokio::io::split(client_io);
+        let st = Arc::clone(&state);
+        let hello = WorkerHello {
+            msg_type: "worker_hello".into(),
+            proto: harness_core::fleet::proto::FLEET_PROTO_VERSION,
+            token: None,
+            id: id.into(),
+            nonce: format!("nonce-{id}"),
+            version: "0.1.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: "host".into(),
+            cwd: "/srv/work".into(),
+            tags: vec![],
+            permission: "ask".into(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps {
+                prompt: true,
+                subdir: true,
+                tg_relay: true,
+                probe_subdir: true,
+                ..WorkerCaps::default()
+            },
+            auth_mode: None,
+            pubkey: None,
+            new_pubkey: None,
+            worker_name: None,
+        };
+        let srv_task = tokio::spawn(async move {
+            let _ = crate::fleet::server::handle_worker(
+                sr,
+                sw,
+                "127.0.0.1:40000".parse().unwrap(),
+                st,
+                hello,
+            )
+            .await;
+        });
+        (cr, cw, srv_task)
+    };
+
+    let (cr1, cw1, srv1) = spawn_worker("w-1");
+    let (cr2, cw2, srv2) = spawn_worker("w-2");
+
+    // Read Welcome line on both workers before creating RpcClient.
+    let mut br1 = tokio::io::BufReader::new(cr1);
+    let mut br2 = tokio::io::BufReader::new(cr2);
+    let mut line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut br1, &mut line)
+        .await
+        .unwrap();
+    line.clear();
+    tokio::io::AsyncBufReadExt::read_line(&mut br2, &mut line)
+        .await
+        .unwrap();
+
+    let (rpc1, _req1, _n1) = crate::rpc::RpcClient::spawn(br1, cw1);
+    let (rpc2, _req2, _n2) = crate::rpc::RpcClient::spawn(br2, cw2);
+
+    // Mint an OriginRef bound to w-1 / proj-a / chat 1111.
+    let origin = state
+        .origins
+        .mint(1111, None, "proj-a".into(), "w-1".into(), "turn-1".into())
+        .unwrap();
+
+    // 1. Forged ref -> Forbidden.
+    let forged = OriginRef::generate().unwrap();
+    let res: TgSendResult = serde_json::from_value(
+        rpc1.request(
+            TG_SEND,
+            serde_json::to_value(TgSendParams {
+                req_id: 1,
+                origin: forged,
+                text: "forged".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        res.outcome,
+        TgSendOutcome::Denied {
+            reason: TgSendError::Forbidden
+        }
+    );
+
+    // 2. Valid ref sent from wrong worker (w-2) -> Forbidden.
+    let res: TgSendResult = serde_json::from_value(
+        rpc2.request(
+            TG_SEND,
+            serde_json::to_value(TgSendParams {
+                req_id: 2,
+                origin: origin.clone(),
+                text: "stolen".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        res.outcome,
+        TgSendOutcome::Denied {
+            reason: TgSendError::Forbidden
+        }
+    );
+
+    // 3. Valid ref sent from w-1 with secret + HTML tags -> Sent, redacted, escaped, no reply_markup, preview off.
+    let secret = format!("mht_{}", "ab".repeat(32));
+    let res: TgSendResult = serde_json::from_value(
+        rpc1.request(
+            TG_SEND,
+            serde_json::to_value(TgSendParams {
+                req_id: 3,
+                origin: origin.clone(),
+                text: format!("<b>hello</b> {secret}"),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res.outcome, TgSendOutcome::Sent);
+
+    let sent = calls.lock().unwrap().clone();
+    let msg_call = sent
+        .iter()
+        .find(|(m, _)| m == "sendMessage")
+        .expect("sendMessage recorded");
+    let body = &msg_call.1;
+    assert_eq!(body["chat_id"], json!(1111));
+    assert_eq!(body["link_preview_options"], json!({ "is_disabled": true }));
+    assert!(body.get("disable_web_page_preview").is_none());
+    assert!(body.get("reply_markup").is_none());
+    let text = body["text"].as_str().unwrap();
+    assert!(text.starts_with("📁 <b>proj-a</b>\n"));
+    assert!(text.contains("&lt;b&gt;hello&lt;/b&gt;"));
+    assert!(!text.contains(&secret));
+
+    // Audit record must exist and never contain raw text or the OriginRef.
+    let audits = state.audit.recent(&AuditQuery {
+        action_prefix: Some("tg.mm_send".into()),
+        limit: 10,
+        ..Default::default()
+    });
+    assert_eq!(audits.len(), 1);
+    let audit_str = serde_json::to_string(&audits[0]).unwrap();
+    assert!(!audit_str.contains("hello"));
+    assert!(!audit_str.contains(origin.as_str()));
+
+    srv1.abort();
+    srv2.abort();
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave3_projects_use_isolation_thread_override_and_group_operator_denied() {
+    use crate::projects::ProjectSpec;
+    use crate::telegram::auth::TgPrincipal;
+    use crate::telegram::targets::ChatTarget;
+
+    let (base, _calls) = start_recording_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    state
+        .projects
+        .create(
+            ProjectSpec {
+                id: "mini_harness".into(),
+                name: "mini_harness".into(),
+                worker_id: "w-1".into(),
+                subdir: "mini_harness".into(),
+                ..ProjectSpec::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let core = state.admin_core();
+    let mut cfg = sample_config();
+    cfg.enabled = false;
+    cfg.api_base = base;
+    let hub = TelegramHub::spawn(cfg, core, AdminAgentConfig::default(), None).unwrap();
+
+    let dm_op = TgPrincipal {
+        user_id: 1111,
+        user_name: "alice".into(),
+        chat_id: 1111,
+        thread_id: None,
+        level: AdminLevel::Operator,
+        toolset: harness_core::tools::Toolset::All,
+        static_admin: false,
+    };
+    let group_op = TgPrincipal {
+        user_id: 2222,
+        user_name: "bob".into(),
+        chat_id: -10012345,
+        thread_id: None,
+        level: AdminLevel::Operator,
+        toolset: harness_core::tools::Toolset::All,
+        static_admin: false,
+    };
+    let group_admin = TgPrincipal {
+        user_id: 1111,
+        user_name: "alice".into(),
+        chat_id: -10012345,
+        thread_id: None,
+        level: AdminLevel::Admin,
+        toolset: harness_core::tools::Toolset::All,
+        static_admin: true,
+    };
+    let group_thread_admin = TgPrincipal {
+        thread_id: Some(42),
+        ..group_admin.clone()
+    };
+
+    // DM Operator switches DM target -> group remains on Main.
+    super::projects_cmd::handle_projects(&hub, &dm_op, 1, "use mini_harness").await;
+    assert_eq!(
+        hub.targets.resolve(1111, None),
+        ChatTarget::Project {
+            project_id: "mini_harness".into()
+        }
+    );
+    assert_eq!(hub.targets.resolve(-10012345, None), ChatTarget::Main);
+
+    // Group Operator is denied `/projects use`.
+    super::projects_cmd::handle_projects(&hub, &group_op, 2, "use mini_harness").await;
+    assert_eq!(hub.targets.resolve(-10012345, None), ChatTarget::Main);
+    let denied = state.audit.recent(&AuditQuery {
+        action_prefix: Some("tg.denied".into()),
+        limit: 10,
+        ..Default::default()
+    });
+    assert!(!denied.is_empty());
+
+    // Group Admin binds chat-wide target, then overrides thread 42 back to Main.
+    super::projects_cmd::handle_projects(&hub, &group_admin, 3, "use mini_harness").await;
+    assert_eq!(
+        hub.targets.resolve(-10012345, None),
+        ChatTarget::Project {
+            project_id: "mini_harness".into()
+        }
+    );
+    assert_eq!(
+        hub.targets.resolve(-10012345, Some(42)),
+        ChatTarget::Project {
+            project_id: "mini_harness".into()
+        }
+    );
+    super::projects_cmd::handle_projects(&hub, &group_thread_admin, 4, "main").await;
+    assert_eq!(hub.targets.resolve(-10012345, Some(42)), ChatTarget::Main);
+    assert_eq!(
+        hub.targets.resolve(-10012345, Some(99)),
+        ChatTarget::Project {
+            project_id: "mini_harness".into()
+        }
+    );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave3_projects_add_collision_and_remove_purges_targets_and_origins() {
+    use crate::projects::ProjectStatus;
+    use crate::telegram::auth::TgPrincipal;
+    use crate::telegram::targets::ChatTarget;
+
+    let (base, calls) = start_recording_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let core = state.admin_core();
+    let mut cfg = sample_config();
+    cfg.enabled = false;
+    cfg.api_base = base;
+    let hub = TelegramHub::spawn(cfg, core, AdminAgentConfig::default(), None).unwrap();
+
+    let admin_dm = TgPrincipal {
+        user_id: 1111,
+        user_name: "alice".into(),
+        chat_id: 1111,
+        thread_id: None,
+        level: AdminLevel::Admin,
+        toolset: harness_core::tools::Toolset::All,
+        static_admin: true,
+    };
+
+    // Confirm first add succeeds.
+    let ok = super::projects_cmd::execute_project_add(
+        &hub,
+        &admin_dm,
+        "mini_harness".into(),
+        "mini_harness".into(),
+        "w-1".into(),
+        "projeler/mini_harness".into(),
+    )
+    .unwrap();
+    assert!(ok.contains("✅"), "{ok}");
+
+    // Second add with same id (TOCTOU collision) is rejected with suggestion.
+    let dup = super::projects_cmd::execute_project_add(
+        &hub,
+        &admin_dm,
+        "mini_harness".into(),
+        "mini_harness".into(),
+        "w-1".into(),
+        "projeler/mini_harness".into(),
+    )
+    .unwrap();
+    assert!(dup.contains("mini_harness-w-1"), "{dup}");
+
+    // Bind DM to project and mint an OriginRef.
+    hub.targets
+        .set(
+            1111,
+            None,
+            ChatTarget::Project {
+                project_id: "mini_harness".into(),
+            },
+            1111,
+        )
+        .unwrap();
+    let origin = state
+        .origins
+        .mint(
+            1111,
+            None,
+            "mini_harness".into(),
+            "w-1".into(),
+            "t-1".into(),
+        )
+        .unwrap();
+
+    // Remove (archive) purges targets, notifies bound chat, and revokes origin.
+    let res = super::projects_cmd::execute_project_remove(&hub, &admin_dm, "mini_harness")
+        .await
+        .unwrap();
+    assert!(res.contains("✅"), "{res}");
+    assert_eq!(
+        state.projects.get("mini_harness").unwrap().status,
+        ProjectStatus::Archived
+    );
+    assert_eq!(hub.targets.resolve(1111, None), ChatTarget::Main);
+    assert_eq!(
+        state.origins.authorize(&origin, "w-1", Instant::now()),
+        Err(harness_core::fleet::proto::TgSendError::Forbidden)
+    );
+    assert!(calls.lock().unwrap().iter().any(|(m, v)| {
+        m == "sendMessage"
+            && v["chat_id"] == json!(1111)
+            && v["text"].as_str().is_some_and(|t| t.contains("MainAgent"))
+    }));
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_admin_dm_projects_add_remove_and_project_policy_skip_step_up() {
+    use harness_core::fleet::proto::{
+        PROBE_SUBDIR, ProbeOutcome, ProbeSubdirParams, ProbeSubdirResult, WorkerCaps, WorkerHello,
+    };
+    use harness_core::net_policy::{GitPolicy, NetPolicy, PodmanPolicy};
+
+    use crate::projects::ProjectStatus;
+    use crate::telegram::auth::TgPrincipal;
+    use crate::telegram::targets::ChatTarget;
+
+    let (base, calls) = start_recording_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let core = state.admin_core();
+    let mut cfg = sample_config();
+    cfg.enabled = false;
+    cfg.api_base = base;
+    let hub = TelegramHub::spawn(cfg, core, AdminAgentConfig::default(), None).unwrap();
+
+    // Connect an in-memory worker (`w-1`) with `probe_subdir: true` and capture ProbeSubdirParams.
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let (cr, cw) = tokio::io::split(client_io);
+    let st = Arc::clone(&state);
+    let hello = WorkerHello {
+        msg_type: "worker_hello".into(),
+        proto: harness_core::fleet::proto::FLEET_PROTO_VERSION,
+        token: None,
+        id: "w-1".into(),
+        nonce: "nonce-w-1".into(),
+        version: "0.1.0".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        hostname: "host".into(),
+        cwd: "/srv/work".into(),
+        tags: vec![],
+        permission: "ask".into(),
+        allow_outside_workspace: false,
+        caps: WorkerCaps {
+            prompt: true,
+            subdir: true,
+            probe_subdir: true,
+            ..WorkerCaps::default()
+        },
+        auth_mode: None,
+        pubkey: None,
+        new_pubkey: None,
+        worker_name: None,
+    };
+    let srv_task = tokio::spawn(async move {
+        let _ = crate::fleet::server::handle_worker(
+            sr,
+            sw,
+            "127.0.0.1:40001".parse().unwrap(),
+            st,
+            hello,
+        )
+        .await;
+    });
+
+    let mut br = tokio::io::BufReader::new(cr);
+    let mut line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut br, &mut line)
+        .await
+        .unwrap();
+    let (_rpc, mut req_rx, _notif_rx) = crate::rpc::RpcClient::spawn(br, cw);
+
+    let probed_params: Arc<Mutex<Vec<ProbeSubdirParams>>> = Arc::new(Mutex::new(Vec::new()));
+    let probed_params_bg = Arc::clone(&probed_params);
+    let worker_task = tokio::spawn(async move {
+        while let Some(req) = req_rx.recv().await {
+            if req.method == PROBE_SUBDIR {
+                let p: ProbeSubdirParams = serde_json::from_value(req.params).unwrap();
+                let outcome = match p.subdir.as_str() {
+                    "projeler/new_app" => ProbeOutcome::Ok { is_dir: true },
+                    "existing_file" => ProbeOutcome::Ok { is_dir: false },
+                    _ => ProbeOutcome::OutsideRoot,
+                };
+                let req_id = p.req_id;
+                probed_params_bg.lock().unwrap().push(p);
+                let _ = req
+                    .responder
+                    .ok(serde_json::to_value(ProbeSubdirResult { req_id, outcome }).unwrap())
+                    .await;
+            }
+        }
+    });
+
+    let admin_dm = TgPrincipal {
+        user_id: 1111,
+        user_name: "alice".into(),
+        chat_id: 1111,
+        thread_id: None,
+        level: AdminLevel::Admin,
+        toolset: harness_core::tools::Toolset::All,
+        static_admin: true,
+    };
+    let group_admin = TgPrincipal {
+        chat_id: -10012345,
+        ..admin_dm.clone()
+    };
+    let dm_operator = TgPrincipal {
+        user_id: 2222,
+        user_name: "bob".into(),
+        chat_id: 2222,
+        thread_id: None,
+        level: AdminLevel::Operator,
+        toolset: harness_core::tools::Toolset::All,
+        static_admin: false,
+    };
+
+    // Group Admin & DM Operator are silently denied for add/policy/remove (audit recorded).
+    super::projects_cmd::handle_projects(&hub, &group_admin, 1, "add w-1 projeler/new_app").await;
+    super::projects_cmd::handle_projects(&hub, &dm_operator, 2, "add w-1 projeler/new_app").await;
+    assert!(state.projects.get("new_app").is_none());
+    assert!(probed_params.lock().unwrap().is_empty());
+
+    // Admin DM `/projects add` sends ProbeSubdirParams { create: true } and creates immediately.
+    super::projects_cmd::handle_projects(&hub, &admin_dm, 3, "add w-1 projeler/new_app").await;
+    assert!(
+        hub.interactions.is_empty(),
+        "step-up confirmation must not be queued"
+    );
+    let p = state.projects.get("new_app").expect("project created");
+    assert_eq!(p.worker_id, "w-1");
+    assert_eq!(p.subdir, "projeler/new_app");
+    {
+        let recorded = probed_params.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].subdir, "projeler/new_app");
+        assert!(recorded[0].create, "ensure_subdir must set create = true");
+    }
+    assert!(calls.lock().unwrap().iter().any(|(m, v)| {
+        m == "sendMessage"
+            && v["chat_id"] == json!(1111)
+            && v["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("✅ Proje oluşturuldu: <code>new_app</code>"))
+    }));
+
+    // Existing non-dir path fails cleanly without creating a project.
+    super::projects_cmd::handle_projects(&hub, &admin_dm, 4, "add w-1 existing_file").await;
+    assert!(state.projects.get("existing_file").is_none());
+    assert!(calls.lock().unwrap().iter().any(|(m, v)| {
+        m == "sendMessage"
+            && v["chat_id"] == json!(1111)
+            && v["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("dizin değil"))
+    }));
+
+    // Group Admin & DM Operator cannot change `/project net|podman|git`.
+    super::project_cmd::handle_project(&hub, &group_admin, 5, "net new_app on").await;
+    super::project_cmd::handle_project(&hub, &dm_operator, 6, "podman new_app on").await;
+    super::project_cmd::handle_project(&hub, &dm_operator, 6, "git new_app on").await;
+    assert_eq!(
+        state.projects.get("new_app").unwrap().escape.net_policy,
+        NetPolicy::Off
+    );
+    assert_eq!(
+        state.projects.get("new_app").unwrap().escape.podman_policy,
+        PodmanPolicy::Off
+    );
+    assert_eq!(
+        state.projects.get("new_app").unwrap().escape.git_policy,
+        GitPolicy::Off
+    );
+
+    // Admin DM `/project net|git` and `/projects podman|git` apply directly without step-up.
+    super::project_cmd::handle_project(&hub, &admin_dm, 7, "net new_app on").await;
+    super::projects_cmd::handle_projects(&hub, &admin_dm, 8, "podman new_app ask").await;
+    super::projects_cmd::handle_projects(&hub, &admin_dm, 8, "git new_app on").await;
+    assert!(hub.interactions.is_empty());
+    let updated = state.projects.get("new_app").unwrap();
+    assert_eq!(updated.escape.net_policy, NetPolicy::On);
+    assert_eq!(updated.escape.podman_policy, PodmanPolicy::Ask);
+    assert_eq!(updated.escape.git_policy, GitPolicy::On);
+    assert!(calls.lock().unwrap().iter().any(|(m, v)| {
+        m == "sendMessage"
+            && v["chat_id"] == json!(1111)
+            && v["text"].as_str().is_some_and(|t| {
+                t.contains("✅ <code>new_app</code> net politikası: <code>on</code>")
+            })
+    }));
+    assert!(calls.lock().unwrap().iter().any(|(m, v)| {
+        m == "sendMessage"
+            && v["chat_id"] == json!(1111)
+            && v["text"].as_str().is_some_and(|t| {
+                t.contains("✅ <code>new_app</code> podman politikası: <code>ask</code>")
+            })
+    }));
+    assert!(calls.lock().unwrap().iter().any(|(m, v)| {
+        m == "sendMessage"
+            && v["chat_id"] == json!(1111)
+            && v["text"].as_str().is_some_and(|t| {
+                t.contains("✅ <code>new_app</code> git politikası: <code>on</code>")
+            })
+    }));
+
+    // Admin DM `/projects info <id>` displays net, podman, and git policies.
+    super::projects_cmd::handle_projects(&hub, &admin_dm, 8, "info new_app").await;
+    assert!(calls.lock().unwrap().iter().any(|(m, v)| {
+        m == "sendMessage"
+            && v["chat_id"] == json!(1111)
+            && v["text"].as_str().is_some_and(|t| {
+                t.contains("net=<code>on</code>")
+                    && t.contains("podman=<code>ask</code>")
+                    && t.contains("git=<code>on</code>")
+            })
+    }));
+
+    // Bind chat target + origin, then test direct `/projects remove`.
+    hub.targets
+        .set(
+            1111,
+            None,
+            ChatTarget::Project {
+                project_id: "new_app".into(),
+            },
+            1111,
+        )
+        .unwrap();
+    let origin = state
+        .origins
+        .mint(1111, None, "new_app".into(), "w-1".into(), "t-9".into())
+        .unwrap();
+
+    // Non-DM / non-admin cannot remove.
+    super::projects_cmd::handle_projects(&hub, &group_admin, 9, "remove new_app").await;
+    assert_eq!(
+        state.projects.get("new_app").unwrap().status,
+        ProjectStatus::Active
+    );
+
+    // Admin DM `/projects remove` executes directly without step-up.
+    super::projects_cmd::handle_projects(&hub, &admin_dm, 10, "remove new_app").await;
+    assert!(hub.interactions.is_empty());
+    assert_eq!(
+        state.projects.get("new_app").unwrap().status,
+        ProjectStatus::Archived
+    );
+    assert_eq!(hub.targets.resolve(1111, None), ChatTarget::Main);
+    assert_eq!(
+        state.origins.authorize(&origin, "w-1", Instant::now()),
+        Err(harness_core::fleet::proto::TgSendError::Forbidden)
+    );
+
+    // Audit trail contains add, policy, remove, and denied records.
+    for action in [
+        "tg.project.add",
+        "tg.project.policy",
+        "tg.project.remove",
+        "tg.denied",
+    ] {
+        let recs = state.audit.recent(&AuditQuery {
+            action_prefix: Some(action.into()),
+            limit: 10,
+            ..Default::default()
+        });
+        assert!(!recs.is_empty(), "expected audit action `{action}`");
+    }
+
+    worker_task.abort();
+    srv_task.abort();
+    hub.shutdown().await;
+}
+
+#[test]
+fn static_admin_flag_follows_static_user_and_non_notify_cap() {
+    use crate::fleet::store_util::now_unix;
+    use crate::telegram::acl::{ChatCap, TelegramAcl, UserRole, UserTarget};
+    use crate::telegram::auth::resolve_principal_with_acl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = sample_config();
+    cfg.validate_and_normalize().unwrap();
+    let acl = TelegramAcl::load(Some(dir.path()));
+    let audit = AuditLog::memory();
+    let limiter = InboundRateLimiter::new(50, Duration::from_secs(60));
+    let bot_id = Some(999_999);
+
+    // Register dynamic Operator group (-100500), Notify group (-100501), and Admin group (-100502).
+    acl.register_chat(&cfg, -100500, "ops", ChatCap::Operator, 1111, now_unix())
+        .unwrap();
+    acl.register_chat(&cfg, -100501, "alerts", ChatCap::Notify, 1111, now_unix())
+        .unwrap();
+    acl.register_chat(&cfg, -100502, "root", ChatCap::Admin, 1111, now_unix())
+        .unwrap();
+
+    // Add dynamic Admin (id=5001) and dynamic Operator (id=5002).
+    acl.allow_user(
+        &cfg,
+        &UserTarget::Id(5001),
+        UserRole::Admin,
+        1111,
+        now_unix(),
+    )
+    .unwrap();
+    acl.allow_user(
+        &cfg,
+        &UserTarget::Id(5002),
+        UserRole::Operator,
+        1111,
+        now_unix(),
+    )
+    .unwrap();
+
+    let upd = |chat_id: i64, user_id: i64| Update {
+        update_id: 1,
+        message: Some(make_message(
+            chat_id,
+            if chat_id > 0 { "private" } else { "supergroup" },
+            Some(make_user(user_id, false)),
+            "/status",
+        )),
+        edited_message: None,
+        channel_post: None,
+        edited_channel_post: None,
+        callback_query: None,
+    };
+
+    // Static admin in Operator group: level = Operator, static_admin = true.
+    let p_static_op = resolve_principal_with_acl(
+        &upd(-100500, 1111),
+        bot_id,
+        &cfg,
+        Some(&acl),
+        &audit,
+        &limiter,
+    )
+    .expect("static admin in operator group");
+    assert_eq!(p_static_op.level, AdminLevel::Operator);
+    assert!(p_static_op.static_admin);
+
+    // Static admin in Admin group and DM: level = Admin, static_admin = true.
+    let p_static_dm =
+        resolve_principal_with_acl(&upd(1111, 1111), bot_id, &cfg, Some(&acl), &audit, &limiter)
+            .expect("static admin in DM");
+    assert_eq!(p_static_dm.level, AdminLevel::Admin);
+    assert!(p_static_dm.static_admin);
+
+    // Static admin in Notify group: rejected (None).
+    assert!(
+        resolve_principal_with_acl(
+            &upd(-100501, 1111),
+            bot_id,
+            &cfg,
+            Some(&acl),
+            &audit,
+            &limiter
+        )
+        .is_none()
+    );
+
+    // Dynamic Admin (even in Admin group or DM!) ALWAYS gets static_admin = false.
+    let p_dyn_admin_grp = resolve_principal_with_acl(
+        &upd(-100502, 5001),
+        bot_id,
+        &cfg,
+        Some(&acl),
+        &audit,
+        &limiter,
+    )
+    .expect("dynamic admin in admin group");
+    assert_eq!(p_dyn_admin_grp.level, AdminLevel::Admin);
+    assert!(!p_dyn_admin_grp.static_admin);
+
+    let p_dyn_admin_dm =
+        resolve_principal_with_acl(&upd(5001, 5001), bot_id, &cfg, Some(&acl), &audit, &limiter)
+            .expect("dynamic admin in DM");
+    assert_eq!(p_dyn_admin_dm.level, AdminLevel::Admin);
+    assert!(!p_dyn_admin_dm.static_admin);
+
+    // Dynamic Operator in Operator group gets level = Operator, static_admin = false.
+    let p_dyn_op = resolve_principal_with_acl(
+        &upd(-100500, 5002),
+        bot_id,
+        &cfg,
+        Some(&acl),
+        &audit,
+        &limiter,
+    )
+    .expect("dynamic operator in operator group");
+    assert_eq!(p_dyn_op.level, AdminLevel::Operator);
+    assert!(!p_dyn_op.static_admin);
+}
+
+#[test]
+fn group_admin_commands_allow_reply_mention_users_accounts_usage_and_keep_dm_only_denied() {
+    // Debug-build dispatch futures are large (`handle_message` alone is ~870 KiB of stack);
+    // run on an 8 MiB thread like `bugs_command_acl_dispatch_and_autofix_handoff`.
+    std::thread::Builder::new()
+        .name("group-admin-cmd-test".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(group_admin_commands_allow_reply_mention_users_accounts_usage_and_keep_dm_only_denied_impl());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn group_admin_commands_allow_reply_mention_users_accounts_usage_and_keep_dm_only_denied_impl()
+ {
+    use crate::fleet::store_util::now_unix;
+    use crate::projects::ProjectSpec;
+    use crate::telegram::acl::{ChatCap, UserRole};
+    use crate::telegram::targets::ChatTarget;
+
+    let (base, calls) = start_recording_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    state
+        .projects
+        .create(
+            ProjectSpec {
+                id: "proj-g".into(),
+                name: "proj-g".into(),
+                worker_id: "w-1".into(),
+                subdir: "proj-g".into(),
+                ..ProjectSpec::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let core = state.admin_core();
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
+    cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
+    cfg.api_base = base;
+    cfg.data_dir = Some(dir.path().to_path_buf());
+    let hub = TelegramHub::spawn(cfg, core, AdminAgentConfig::default(), None).unwrap();
+    hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
+
+    let group_id = -100_888;
+    hub.acl
+        .register_chat(
+            &hub.config(),
+            group_id,
+            "ops",
+            ChatCap::Operator,
+            1111,
+            now_unix(),
+        )
+        .unwrap();
+
+    // 1. Static Admin runs /allow_user via reply in an Operator group.
+    let reply_allow: Update = serde_json::from_value(json!({
+        "update_id": 100,
+        "message": {
+            "message_id": 10,
+            "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/allow_user",
+            "reply_to_message": {
+                "message_id": 9,
+                "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+                "from": { "id": 7001, "is_bot": false, "first_name": "ReplyUser", "last_name": "One" }
+            }
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(reply_allow).await;
+    assert_eq!(
+        hub.acl.user_role(&hub.config(), 7001),
+        Some(UserRole::Operator)
+    );
+
+    // 2. Static Admin runs /allow_user via text_mention (with emoji UTF-16 offset) in the group.
+    let mention_allow: Update = serde_json::from_value(json!({
+        "update_id": 101,
+        "message": {
+            "message_id": 11,
+            "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/allow_user 🎉 Mentioned viewer",
+            "entities": [
+                { "type": "bot_command", "offset": 0, "length": 11 },
+                {
+                    "type": "text_mention",
+                    "offset": 12,
+                    "length": 12,
+                    "user": { "id": 7002, "is_bot": false, "first_name": "🎉 Mentioned" }
+                }
+            ]
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(mention_allow).await;
+    assert_eq!(
+        hub.acl.user_role(&hub.config(), 7002),
+        Some(UserRole::Viewer)
+    );
+
+    // 3. Static Admin runs /users in the group and sees tg://user?id= links.
+    let users_upd: Update = serde_json::from_value(json!({
+        "update_id": 102,
+        "message": {
+            "message_id": 12,
+            "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/users"
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(users_upd).await;
+    assert!(calls.lock().unwrap().iter().any(|(m, b)| {
+        m == "sendMessage"
+            && b["chat_id"] == json!(group_id)
+            && b["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("tg://user?id=7001") && t.contains("tg://user?id=7002"))
+    }));
+
+    // 4. Static Admin runs `/accounts usage __missing_test__` and `/projects use proj-g` in the group.
+    let denied_before = state
+        .audit
+        .recent(&AuditQuery {
+            action_prefix: Some("tg.denied".into()),
+            limit: 100,
+            ..Default::default()
+        })
+        .len();
+    let calls_before = calls.lock().unwrap().len();
+    let usage_upd: Update = serde_json::from_value(json!({
+        "update_id": 103,
+        "message": {
+            "message_id": 13,
+            "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/accounts usage __missing_test__"
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(usage_upd).await;
+    assert!(
+        calls.lock().unwrap().len() > calls_before,
+        "/accounts usage should send a response in group"
+    );
+    let proj_use_upd: Update = serde_json::from_value(json!({
+        "update_id": 104,
+        "message": {
+            "message_id": 14,
+            "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/projects use proj-g"
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(proj_use_upd).await;
+    assert_eq!(
+        hub.targets.resolve(group_id, None),
+        ChatTarget::Project {
+            project_id: "proj-g".into()
+        }
+    );
+    let denied_after_allowed = state
+        .audit
+        .recent(&AuditQuery {
+            action_prefix: Some("tg.denied".into()),
+            limit: 100,
+            ..Default::default()
+        })
+        .len();
+    assert_eq!(denied_after_allowed, denied_before);
+
+    // 5. DM-only commands (/yolo, /channel_token, /accounts add, /accounts check, /projects add) stay DENIED in groups!
+    let calls_before_denied = calls.lock().unwrap().len();
+    for (idx, cmd) in [
+        "/yolo main",
+        "/channel_token",
+        "/accounts add work claude",
+        "/accounts check",
+        "/projects add w-1 proj-x",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let upd: Update = serde_json::from_value(json!({
+            "update_id": 110 + idx as i64,
+            "message": {
+                "message_id": 20 + idx as i64,
+                "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+                "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+                "text": cmd
+            }
+        }))
+        .unwrap();
+        hub.process_inbound_update(upd).await;
+    }
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        calls_before_denied,
+        "denied group commands must stay silent"
+    );
+    let denied_after = state
+        .audit
+        .recent(&AuditQuery {
+            action_prefix: Some("tg.denied".into()),
+            limit: 100,
+            ..Default::default()
+        })
+        .len();
+    assert!(denied_after >= denied_before + 5);
+
+    // 6. Newly onboarded dynamic Operator (7001) cannot run group ACL or accounts commands.
+    for (idx, cmd) in ["/allow_user 7005", "/users", "/accounts usage"]
+        .iter()
+        .enumerate()
+    {
+        let upd: Update = serde_json::from_value(json!({
+            "update_id": 120 + idx as i64,
+            "message": {
+                "message_id": 30 + idx as i64,
+                "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+                "from": { "id": 7001, "is_bot": false, "first_name": "ReplyUser" },
+                "text": cmd
+            }
+        }))
+        .unwrap();
+        hub.process_inbound_update(upd).await;
+    }
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        calls_before_denied,
+        "dynamic user must remain silently denied"
+    );
+    assert_eq!(hub.acl.user_role(&hub.config(), 7005), None);
+
+    hub.shutdown().await;
+}
+
+#[test]
+fn bugs_command_acl_dispatch_and_autofix_handoff() {
+    std::thread::Builder::new()
+        .name("bugs-cmd-test".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(bugs_command_acl_dispatch_and_autofix_handoff_impl());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn bugs_command_acl_dispatch_and_autofix_handoff_impl() {
+    use crate::fleet::store_util::now_unix;
+    use crate::main_agent::{MainAgentHub, MainAgentOptions};
+    use crate::projects::ProjectSpec;
+    use crate::telegram::acl::{ChatCap, UserRole, UserTarget};
+
+    let (base, calls) = start_recording_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let core = state.admin_core();
+
+    let agent_cfg = AdminAgentConfig {
+        default_backend: BackendPreset::Custom,
+        custom_cmd: Some("false".to_string()),
+        fleet_addr: "127.0.0.1:1".to_string(),
+        fleet_tls: None,
+        ..Default::default()
+    };
+    let main = MainAgentHub::new(
+        core.clone(),
+        agent_cfg.clone(),
+        MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+
+    let reported_raw = main
+        .call_tool(
+            "bug_report",
+            &json!({
+                "action": "report",
+                "title": "Render panic on emoji",
+                "kind": "bug",
+                "severity": "high",
+                "component": "telegram/render",
+                "repro": "send emoji with mht_secret1234567890",
+                "error_excerpt": "byte index out of bounds"
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let bug_id = serde_json::from_str::<Value>(&reported_raw).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
+    cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
+    cfg.api_base = base;
+    cfg.data_dir = Some(dir.path().to_path_buf());
+    let hub = TelegramHub::spawn(cfg, core.clone(), agent_cfg, None).unwrap();
+    hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
+
+    let group_id = -100_777;
+    hub.acl
+        .register_chat(
+            &hub.config(),
+            group_id,
+            "ops",
+            ChatCap::Operator,
+            1111,
+            now_unix(),
+        )
+        .unwrap();
+    hub.acl
+        .allow_user(
+            &hub.config(),
+            &UserTarget::Id(7010),
+            UserRole::Operator,
+            1111,
+            now_unix(),
+        )
+        .unwrap();
+
+    // 1. Dynamic Operator in DM can run `/bugs list` and `/bugs show`, but `/bugs fix` is silently denied.
+    let before = calls.lock().unwrap().len();
+    for (idx, text) in ["/bugs list".to_string(), format!("/bugs show {bug_id}")]
+        .into_iter()
+        .enumerate()
+    {
+        let upd: Update = serde_json::from_value(json!({
+            "update_id": 200 + idx as i64,
+            "message": {
+                "message_id": 200 + idx as i64,
+                "chat": { "id": 7010, "type": "private" },
+                "from": { "id": 7010, "is_bot": false, "first_name": "Op" },
+                "text": text
+            }
+        }))
+        .unwrap();
+        hub.process_inbound_update(upd).await;
+    }
+    let after_op_reads = calls.lock().unwrap().len();
+    assert!(after_op_reads >= before + 2);
+    assert!(calls.lock().unwrap()[before..].iter().any(|(m, b)| {
+        m == "sendMessage"
+            && b["chat_id"] == json!(7010)
+            && b["text"]
+                .as_str()
+                .is_some_and(|t| t.contains(&bug_id) && !t.contains("mht_secret"))
+    }));
+
+    let fix_as_op: Update = serde_json::from_value(json!({
+        "update_id": 205,
+        "message": {
+            "message_id": 205,
+            "chat": { "id": 7010, "type": "private" },
+            "from": { "id": 7010, "is_bot": false, "first_name": "Op" },
+            "text": format!("/bugs fix {bug_id}")
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(fix_as_op).await;
+    assert_eq!(calls.lock().unwrap().len(), after_op_reads);
+
+    // 2. Static Admin in Operator group can `/bugs list`, while `/bugs fix` in group stays silently denied.
+    let group_list: Update = serde_json::from_value(json!({
+        "update_id": 206,
+        "message": {
+            "message_id": 206,
+            "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/bugs list"
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(group_list).await;
+    let after_group_list = calls.lock().unwrap().len();
+    assert!(after_group_list > after_op_reads);
+
+    let group_fix: Update = serde_json::from_value(json!({
+        "update_id": 207,
+        "message": {
+            "message_id": 207,
+            "chat": { "id": group_id, "type": "supergroup", "title": "ops" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": format!("/bugs fix {bug_id}")
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(group_fix).await;
+    assert_eq!(calls.lock().unwrap().len(), after_group_list);
+
+    // 3. Admin DM `/bugs fix` when `mini-harness` project is not registered replies clearly & reverts status.
+    let dm_fix_unreg: Update = serde_json::from_value(json!({
+        "update_id": 208,
+        "message": {
+            "message_id": 208,
+            "chat": { "id": 1111, "type": "private" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": format!("/bugs fix {bug_id}")
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(dm_fix_unreg).await;
+    assert!(
+        calls.lock().unwrap()[after_group_list..]
+            .iter()
+            .any(|(m, b)| {
+                m == "sendMessage"
+                    && b["chat_id"] == json!(1111)
+                    && b["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("mini-harness") && t.contains("not registered"))
+            })
+    );
+    assert!(!main.bug_autofix().is_busy());
+    assert_eq!(
+        main.bugs().unwrap().get(&bug_id).unwrap().unwrap().status,
+        crate::bugs::BugStatus::Open
+    );
+
+    // 4. Register `mini-harness` project and run `/bugs fix` -> starts handoff on `mini-harness`.
+    state
+        .projects
+        .create(
+            ProjectSpec {
+                id: "mini-harness".into(),
+                name: "mini-harness".into(),
+                worker_id: "w-offline".into(),
+                subdir: "mini-harness".into(),
+                ..ProjectSpec::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let before_handoff_fix = calls.lock().unwrap().len();
+    let dm_fix_ok: Update = serde_json::from_value(json!({
+        "update_id": 209,
+        "message": {
+            "message_id": 209,
+            "chat": { "id": 1111, "type": "private" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": format!("/bugs fix {bug_id}")
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(dm_fix_ok).await;
+    assert!(
+        calls.lock().unwrap()[before_handoff_fix..]
+            .iter()
+            .any(|(m, b)| {
+                m == "sendMessage"
+                    && b["chat_id"] == json!(1111)
+                    && b["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Fix handoff") && t.contains("mini-harness"))
+            })
+    );
+    let handoffs = main.list_handoffs();
+    assert_eq!(handoffs.len(), 1);
+    assert_eq!(handoffs[0].project_id.as_deref(), Some("mini-harness"));
+    assert_eq!(handoffs[0].workflow, "direct");
+    assert_eq!(handoffs[0].reply_chat_id, Some(1111));
+    assert!(handoffs[0].title.contains(&bug_id));
+    assert_eq!(
+        main.bugs()
+            .unwrap()
+            .get(&bug_id)
+            .unwrap()
+            .unwrap()
+            .fix_handoff_id
+            .as_deref(),
+        Some(handoffs[0].id.as_str())
+    );
+
+    // Wait briefly for offline-worker handoff failure watcher to clear `busy`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while main.bug_autofix().is_busy() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("autofix slot must release after handoff ends");
+
+    // 5. Admin DM `/bugs auto on|off` and `/bugs close`.
+    for (idx, text) in [
+        "/bugs auto on".to_string(),
+        "/bugs auto off".to_string(),
+        format!("/bugs close {bug_id} duplicate"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let upd: Update = serde_json::from_value(json!({
+            "update_id": 210 + idx as i64,
+            "message": {
+                "message_id": 210 + idx as i64,
+                "chat": { "id": 1111, "type": "private" },
+                "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+                "text": text
+            }
+        }))
+        .unwrap();
+        hub.process_inbound_update(upd).await;
+    }
+    assert!(!main.bugs_config().read().unwrap().auto_fix);
+    assert_eq!(
+        main.bugs().unwrap().get(&bug_id).unwrap().unwrap().status,
+        crate::bugs::BugStatus::Wontfix
+    );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn deliver_turn_output_relocates_reply_below_approval_and_deletes_placeholder() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    // Mock Bot API that returns incrementing message IDs so we can assert exact message order.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls: RecordedCalls = Arc::default();
+    let recorded = Arc::clone(&calls);
+    let next_id = Arc::new(AtomicI64::new(100));
+    let next_id_bg = Arc::clone(&next_id);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Some((method, body)) = read_bot_request(&mut stream).await else {
+                continue;
+            };
+            let reply_result = if method == "sendMessage" {
+                let id = next_id_bg.fetch_add(1, Ordering::SeqCst);
+                let chat_id = body.get("chat_id").and_then(Value::as_i64).unwrap_or(1);
+                json!({
+                    "message_id": id,
+                    "chat": { "id": chat_id, "type": "private" }
+                })
+            } else {
+                json!(true)
+            };
+            recorded.lock().unwrap().push((method, body));
+            let payload = json!({ "ok": true, "result": reply_result }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
+    cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
+    cfg.api_base = base;
+    cfg.data_dir = Some(dir.path().to_path_buf());
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+    let principal = crate::telegram::auth::TgPrincipal {
+        user_id: 1111,
+        user_name: "Alice".into(),
+        level: AdminLevel::Admin,
+        toolset: harness_core::tools::Toolset::Admin,
+        chat_id: 1111,
+        thread_id: None,
+        static_admin: true,
+    };
+
+    // 1. Simple turn without intermediate approval: edits placeholder in place (no deleteMessage).
+    let turn_simple = crate::telegram::dispatch::post_placeholder(
+        &hub,
+        &principal,
+        50,
+        InteractionKind::MainCancel,
+    )
+    .await
+    .unwrap();
+    let simple_out = render_text("Simple final report", hub.token_str(), false, "reply.txt");
+    crate::telegram::dispatch::deliver_turn_output(
+        &hub,
+        &principal,
+        50,
+        Some(&turn_simple),
+        simple_out,
+    )
+    .await;
+    {
+        let log = calls.lock().unwrap();
+        assert!(
+            log.iter()
+                .any(|(m, b)| m == "editMessageText"
+                    && b["message_id"] == json!(turn_simple.message_id)),
+            "simple turn must edit placeholder in place: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|(m, _)| m == "deleteMessage"),
+            "simple turn must not delete placeholder: {log:?}"
+        );
+    }
+
+    // 2. Turn with an approval message sent after the placeholder: deletes placeholder and posts
+    //    the final reply as a NEW message at the bottom AFTER the approval card.
+    let before = calls.lock().unwrap().len();
+    let turn_with_approval = crate::telegram::dispatch::post_placeholder(
+        &hub,
+        &principal,
+        51,
+        InteractionKind::MainCancel,
+    )
+    .await
+    .unwrap();
+    let approval_sent = hub
+        .send_html(
+            1111,
+            None,
+            Some(51),
+            "🤖 <b>Agent Approval Needed</b>\n<b>ID:</b> <code>apr_9</code>".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(approval_sent.message_id > turn_with_approval.message_id);
+
+    let report_out = render_text(
+        "Final report after approval",
+        hub.token_str(),
+        false,
+        "reply.txt",
+    );
+    crate::telegram::dispatch::deliver_turn_output(
+        &hub,
+        &principal,
+        51,
+        Some(&turn_with_approval),
+        report_out,
+    )
+    .await;
+
+    let slice = calls.lock().unwrap()[before..].to_vec();
+    let delete_pos = slice
+        .iter()
+        .position(|(m, b)| {
+            m == "deleteMessage" && b["message_id"] == json!(turn_with_approval.message_id)
+        })
+        .expect("stale placeholder must be deleted when approval was posted after it");
+    let final_send_pos = slice
+        .iter()
+        .position(|(m, b)| {
+            m == "sendMessage"
+                && b["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Final report after approval"))
+        })
+        .expect("final reply must be sent as a fresh bottom message");
+    assert!(
+        final_send_pos > delete_pos,
+        "final reply must arrive after deleting the old placeholder"
+    );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_and_duplicate_worker_approval_events_are_suppressed() {
+    let (base, calls) = start_recording_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
+    cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
+    cfg.api_base = base;
+    cfg.data_dir = Some(dir.path().to_path_buf());
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+
+    // 1. Stale WorkerApprovalRequested (not present in FleetState pending approvals) is suppressed.
+    let stale_ev = FleetEvent::WorkerApprovalRequested {
+        approval_id: "ap-already-resolved".into(),
+        worker_id: "w-1".into(),
+        task_id: Some("t-1".into()),
+        owner: "admin".into(),
+        title: "shell".into(),
+        created_ms: 1,
+    };
+    hub.handle_fleet_event(stale_ev).await;
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "stale approval must not emit any Telegram message"
+    );
+
+    // 2. InteractionStore dedup, recently_resolved, remove_by_nonces, and header softening.
+    let store = InteractionStore::new();
+    let now = Instant::now();
+    let ext = ExternalTarget::AgentApproval("apr_77");
+    assert!(!store.has_active_external(1111, ext, now));
+    assert!(!store.was_recently_resolved(ext));
+    store.insert(PendingInteraction {
+        nonce: "tg_nonce_a".into(),
+        kind: InteractionKind::AgentApproval {
+            agent: crate::admin::agent::AdminAgent::new(
+                state.admin_core(),
+                AdminAgentConfig::default(),
+            ),
+            req_id: "apr_77".into(),
+            summary: "fleet exec".into(),
+        },
+        chat_id: 1111,
+        message_id: 42,
+        allowed_users: vec![1111],
+        min_level: AdminLevel::Admin,
+        expires_at: now + Duration::from_secs(60),
+        base_html: "🤖 <b>Agent Approval Needed</b>\n<b>ID:</b> <code>apr_77</code>".into(),
+    });
+    assert!(store.has_active_external(1111, ext, now));
+    assert!(!store.has_active_external(2222, ext, now));
+    let swept = store.remove_by_nonces(&["tg_nonce_a".into()]);
+    assert_eq!(swept.len(), 1);
+    assert!(!store.has_active_external(1111, ext, now));
+
+    store.mark_resolved(ext);
+    assert!(store.was_recently_resolved(ext));
+
+    let formatted = crate::telegram::interact::format_resolved_card_html(
+        "🤖 <b>Agent Approval Needed</b>\n<b>ID:</b> <code>apr_77</code>",
+        "✅ Approved by Alice (telegram)",
+    );
+    assert!(!formatted.contains("Approval Needed"));
+    assert!(formatted.contains("🤖 <b>Agent Approval</b>"));
+    assert!(formatted.contains("✅ Approved by Alice (telegram)"));
+
+    hub.shutdown().await;
+}
+
+fn assert_balanced_tags(html: &str) {
+    for tag in ["b", "i", "s", "u", "code", "pre", "a", "blockquote"] {
+        let open_exact = format!("<{tag}>");
+        let open_attr = format!("<{tag} ");
+        let close = format!("</{tag}>");
+        let opens = html.matches(&open_exact).count() + html.matches(&open_attr).count();
+        let closes = html.matches(&close).count();
+        assert_eq!(opens, closes, "unbalanced <{tag}> in:\n{html}");
+    }
+}
+
+#[test]
+fn markdown_inline_and_block_rules_comprehensive() {
+    // Bold, italic, strikethrough, and nested combinations.
+    assert_eq!(markdown_to_telegram_html("**kalın**"), "<b>kalın</b>");
+    assert_eq!(markdown_to_telegram_html("__çift alt__"), "<b>çift alt</b>");
+    assert_eq!(markdown_to_telegram_html("*italik*"), "<i>italik</i>");
+    assert_eq!(markdown_to_telegram_html("_alt çizgi_"), "<i>alt çizgi</i>");
+    assert_eq!(markdown_to_telegram_html("~~çizili~~"), "<s>çizili</s>");
+    assert_eq!(
+        markdown_to_telegram_html("**kalın ve *italik* ile ~~çizili~~**"),
+        "<b>kalın ve <i>italik</i> ile <s>çizili</s></b>"
+    );
+    assert_eq!(
+        markdown_to_telegram_html("*italik içinde **kalın***"),
+        "<i>italik içinde <b>kalın</b></i>"
+    );
+    assert_eq!(
+        markdown_to_telegram_html("**kalın *italik***"),
+        "<b>kalın <i>italik</i></b>"
+    );
+    assert_eq!(
+        markdown_to_telegram_html("***ikisi***"),
+        "<b><i>ikisi</i></b>"
+    );
+
+    // Underscores inside identifiers must not be converted.
+    assert_eq!(
+        markdown_to_telegram_html("snake_case_identifier foo_bar_baz mini_harness a__b__c"),
+        "snake_case_identifier foo_bar_baz mini_harness a__b__c"
+    );
+
+    // Inline code must not process markdown and must escape HTML.
+    assert_eq!(
+        markdown_to_telegram_html("`**bold** <tag> & _x_`"),
+        "<code>**bold** &lt;tag&gt; &amp; _x_</code>"
+    );
+
+    // Code fences: valid language, no language, invalid language, and HTML injection inside fence.
+    let rust_fence = "```rust\nfn main() { let a = \"**x**\"; }\n```";
+    assert_eq!(
+        markdown_to_telegram_html(rust_fence),
+        "<pre><code class=\"language-rust\">fn main() { let a = \"**x**\"; }</code></pre>"
+    );
+
+    let plain_fence = "```\nhello <world>\n```";
+    assert_eq!(
+        markdown_to_telegram_html(plain_fence),
+        "<pre><code>hello &lt;world&gt;</code></pre>"
+    );
+
+    let bad_lang_quote = "```rust\" onclick=\"x\nlet a = 1;\n```";
+    assert_eq!(
+        markdown_to_telegram_html(bad_lang_quote),
+        "<pre><code>let a = 1;</code></pre>"
+    );
+
+    let bad_lang_hash = "```c#\nvar x = 1;\n```";
+    assert_eq!(
+        markdown_to_telegram_html(bad_lang_hash),
+        "<pre><code>var x = 1;</code></pre>"
+    );
+
+    let xss_fence = "```\n</pre></code><script>alert(1)</script>\n```";
+    assert_eq!(
+        markdown_to_telegram_html(xss_fence),
+        "<pre><code>&lt;/pre&gt;&lt;/code&gt;&lt;script&gt;alert(1)&lt;/script&gt;</code></pre>"
+    );
+
+    // Headings #..###### vs #tag without space.
+    for level in 1..=6 {
+        let prefix = "#".repeat(level);
+        assert_eq!(
+            markdown_to_telegram_html(&format!("{prefix} Başlık {level}")),
+            format!("<b>Başlık {level}</b>")
+        );
+    }
+    assert_eq!(markdown_to_telegram_html("#tag"), "#tag");
+
+    // Lists (-, *, +) with indentation and horizontal rules (---, ***).
+    // Lists, blockquotes, fences and tables are always separated from neighbouring
+    // blocks by exactly one blank line; consecutive rules stay on adjacent lines.
+    let list_md = "- bir\n  * iki\n+ üç\n---\n***";
+    assert_eq!(
+        markdown_to_telegram_html(list_md),
+        "• bir\n  • iki\n• üç\n\n──────\n──────"
+    );
+
+    // Blockquote: consecutive `> ` lines merge into one <blockquote>, while `>5` is not a quote.
+    let quote_md = "> satır 1\n> satır 2\n>5";
+    assert_eq!(
+        markdown_to_telegram_html(quote_md),
+        "<blockquote>satır 1\nsatır 2</blockquote>\n\n&gt;5"
+    );
+}
+
+#[test]
+fn markdown_links_and_xss_rejection() {
+    assert_eq!(
+        markdown_to_telegram_html(
+            "[site](http://example.com) and [sec](https://example.com/a?x=1&y=\"2\"<3>)"
+        ),
+        "<a href=\"http://example.com\">site</a> and <a href=\"https://example.com/a?x=1&amp;y=&quot;2&quot;&lt;3&gt;\">sec</a>"
+    );
+
+    // Wikipedia-style balanced parentheses in URL.
+    assert_eq!(
+        markdown_to_telegram_html("[Rust](https://en.wikipedia.org/wiki/Rust_(lang))"),
+        "<a href=\"https://en.wikipedia.org/wiki/Rust_(lang)\">Rust</a>"
+    );
+
+    // Dangerous / non-http(s) schemes must be rejected (no <a tag).
+    for bad in [
+        "[x](javascript:alert(1))",
+        "[x](JAVASCRIPT:alert(1))",
+        "[x](data:text/html,<script>x</script>)",
+        "[x](file:///etc/passwd)",
+        "[x](vbscript:msgbox(1))",
+        "[x](tg://user?id=1)",
+        "[x](./secret.txt)",
+    ] {
+        let out = markdown_to_telegram_html(bad);
+        assert!(!out.contains("<a"), "unexpected <a in {bad} -> {out}");
+    }
+
+    // Formatting inside link text is preserved without nested links.
+    assert_eq!(
+        markdown_to_telegram_html("[**kalın** ve `kod`](https://example.com)"),
+        "<a href=\"https://example.com\"><b>kalın</b> ve <code>kod</code></a>"
+    );
+}
+
+#[test]
+fn markdown_unbalanced_and_partial_streaming_safe() {
+    for partial in [
+        "**yarım kalın",
+        "__yarım",
+        "*yarım",
+        "_yarım",
+        "~~yarım",
+        "`yarım kod",
+        "[yarım](https://example.com",
+    ] {
+        let out = markdown_to_telegram_html(partial);
+        assert_balanced_tags(&out);
+    }
+
+    let unclosed_fence = "```python\nprint(\"<hi>\")";
+    let fence_out = markdown_to_telegram_html(unclosed_fence);
+    assert!(fence_out.starts_with("<pre><code class=\"language-python\">"));
+    assert!(fence_out.contains("&lt;hi&gt;"));
+    assert!(fence_out.ends_with("</code></pre>"));
+    assert_balanced_tags(&fence_out);
+
+    // Streaming progress preview: formats markdown, handles partial, truncates before conversion,
+    // stays <= MAX_CHUNK_CHARS and keeps tags balanced.
+    let long_stream = format!("**Başlık**\n\n{}", "a ".repeat(MAX_CHUNK_CHARS));
+    let preview = render_progress_html(&long_stream, None);
+    assert!(preview.chars().count() <= MAX_CHUNK_CHARS);
+    assert_balanced_tags(&preview);
+    assert!(preview.contains("<b>Başlık</b>"));
+
+    let partial_preview = render_progress_html("```rust\nfn x() { let y = \"**z", None);
+    assert!(partial_preview.chars().count() <= MAX_CHUNK_CHARS);
+    assert_balanced_tags(&partial_preview);
+}
+
+#[test]
+fn split_html_balances_all_tags_and_preserves_attributes() {
+    let limit = 48;
+    for (tag, open) in [
+        ("b", "<b>"),
+        ("i", "<i>"),
+        ("s", "<s>"),
+        ("u", "<u>"),
+        ("code", "<code>"),
+        ("pre", "<pre>"),
+        ("blockquote", "<blockquote>"),
+    ] {
+        let html = format!("{open}{}</{tag}>", "kelime ".repeat(20));
+        let chunks = split_html_preserving_pre(&html, limit);
+        assert!(chunks.len() > 1, "expected multiple chunks for <{tag}>");
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= limit);
+            assert_balanced_tags(chunk);
+        }
+        assert!(chunks[1].starts_with(open));
+    }
+
+    // <a href="..."> preserves attributes across split.
+    let link_html = format!(
+        "<a href=\"https://example.com/a?x=1&amp;y=2\">{}</a>",
+        "uzun metin ".repeat(15)
+    );
+    let link_chunks = split_html_preserving_pre(&link_html, 80);
+    assert!(link_chunks.len() > 1);
+    for chunk in &link_chunks {
+        assert!(chunk.chars().count() <= 80);
+        assert_balanced_tags(chunk);
+    }
+    assert!(link_chunks[1].starts_with("<a href=\"https://example.com/a?x=1&amp;y=2\">"));
+
+    // <pre><code class="language-rust">...</code></pre> preserves attributes across split.
+    let code_html = format!(
+        "<pre><code class=\"language-rust\">{}</code></pre>",
+        "let x = 1 &amp; 2;\n".repeat(12)
+    );
+    let code_chunks = split_html_preserving_pre(&code_html, 90);
+    assert!(code_chunks.len() > 1);
+    for chunk in &code_chunks {
+        assert!(chunk.chars().count() <= 90);
+        assert_balanced_tags(chunk);
+        assert!(!chunk.ends_with("&amp"));
+        assert!(!chunk.ends_with("&lt"));
+        assert!(!chunk.ends_with("&gt"));
+        assert!(!chunk.ends_with("&quot"));
+    }
+    assert!(code_chunks[1].starts_with("<pre><code class=\"language-rust\">"));
+}
+
+#[test]
+fn render_text_redacts_before_markdown_and_keeps_document_fallback() {
+    let bot_tok = "987654321:AASuperSecretBotTokenXYZ987654321000";
+    let mht_tok = "mht_secretvalue1234567890";
+    let md_with_secrets = format!(
+        "**{mht_tok}** [link](https://api.telegram.org/bot{bot_tok}/sendMessage) `{mht_tok}`\n```\n{mht_tok}\n```"
+    );
+
+    let RenderedOutput::Chunks(chunks) =
+        render_text(&md_with_secrets, Some(bot_tok), false, "out.txt")
+    else {
+        panic!("expected chunks");
+    };
+    let joined = chunks.join("");
+    assert!(!joined.contains(bot_tok));
+    assert!(!joined.contains(mht_tok));
+    assert!(joined.contains("<b>"), "missing <b> in `{joined}`");
+    assert!(joined.contains("<code>"));
+    assert!(joined.contains("<pre>"));
+
+    // preformatted = true skips markdown conversion.
+    let RenderedOutput::Chunks(pre_chunks) = render_text("**kalın**", None, true, "pre.txt")
+    else {
+        panic!("expected chunks");
+    };
+    assert_eq!(pre_chunks[0], "<pre>**kalın**</pre>");
+
+    // > 5 chunks falls back to Document with raw redacted text (no HTML tags added).
+    let long_md = format!("**{mht_tok}**\n{}", "uzun satır metni ".repeat(2000));
+    let RenderedOutput::Document { bytes, .. } =
+        render_text(&long_md, Some(bot_tok), false, "long.txt")
+    else {
+        panic!("expected document fallback");
+    };
+    let doc_text = String::from_utf8(bytes).unwrap();
+    assert!(!doc_text.contains(mht_tok));
+    assert!(!doc_text.contains("<b>"));
+    assert!(doc_text.contains("**"));
+
+    // format_relay_html redacts secrets, keeps project header, converts markdown, and escapes raw HTML.
+    let relay = format_relay_html(
+        "proj-alpha",
+        &format!("**ok** {mht_tok} <script>alert(1)</script>"),
+        Some(bot_tok),
+    );
+    assert!(relay.starts_with("📁 <b>proj-alpha</b>\n"));
+    assert!(!relay.contains(mht_tok));
+    assert!(relay.contains("<b>ok</b>"));
+    assert!(relay.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+}
+
+#[tokio::test]
+async fn project_cmd_list_settings_usage_and_auth() {
+    use harness_core::permission::PermissionMode;
+
+    use crate::projects::ProjectSpec;
+    use crate::telegram::auth::TgPrincipal;
+
+    let (base, calls) = start_recording_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let core = state.admin_core();
+    let mut cfg = sample_config();
+    cfg.enabled = false;
+    cfg.api_base = base;
+    let hub = TelegramHub::spawn(cfg, core, AdminAgentConfig::default(), None).unwrap();
+
+    state
+        .projects
+        .create(
+            ProjectSpec {
+                id: "mini-harness".into(),
+                name: "Mini Harness".into(),
+                worker_id: "w-1".into(),
+                subdir: "mini_harness".into(),
+                ..ProjectSpec::default()
+            },
+            "admin",
+        )
+        .unwrap();
+    state
+        .projects
+        .create(
+            ProjectSpec {
+                id: "web-app".into(),
+                name: "Web App".into(),
+                worker_id: "w-2".into(),
+                subdir: "web_app".into(),
+                ..ProjectSpec::default()
+            },
+            "admin",
+        )
+        .unwrap();
+
+    let admin_dm = TgPrincipal {
+        user_id: 1111,
+        user_name: "alice".into(),
+        chat_id: 1111,
+        thread_id: None,
+        level: AdminLevel::Admin,
+        toolset: harness_core::tools::Toolset::All,
+        static_admin: true,
+    };
+    let group_admin = TgPrincipal {
+        chat_id: -10012345,
+        ..admin_dm.clone()
+    };
+    let dm_operator = TgPrincipal {
+        user_id: 2222,
+        user_name: "bob".into(),
+        chat_id: 2222,
+        thread_id: None,
+        level: AdminLevel::Operator,
+        toolset: harness_core::tools::Toolset::All,
+        static_admin: false,
+    };
+
+    // 1. `/project` (empty) and `/project list` from Admin DM.
+    for args in ["", "list"] {
+        calls.lock().unwrap().clear();
+        super::project_cmd::handle_project(&hub, &admin_dm, 1, args).await;
+        let sent: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, v)| m == "sendMessage" && v["chat_id"] == json!(1111))
+            .filter_map(|(_, v)| v["text"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(sent.len(), 1, "expected 1 list reply for args={args:?}");
+        let html = &sent[0];
+        assert_balanced_tags(html);
+        for needle in [
+            "mini-harness",
+            "Mini Harness",
+            "web-app",
+            "Web App",
+            "active",
+            "w-1",
+            "w-2",
+            "mini_harness",
+            "web_app",
+            "mode=",
+            "outside=<code>off</code>",
+            "net=<code>off</code>",
+            "podman=<code>off</code>",
+            "git=<code>off</code>",
+        ] {
+            assert!(html.contains(needle), "missing `{needle}` in `{html}`");
+        }
+    }
+
+    // 2. Unauthorized callers receive no reply, leave settings unchanged, and log `tg.denied`.
+    calls.lock().unwrap().clear();
+    for caller in [&group_admin, &dm_operator] {
+        super::project_cmd::handle_project(&hub, caller, 2, "list").await;
+        super::project_cmd::handle_project(
+            &hub,
+            caller,
+            3,
+            "allow-outside-workspace mini-harness on",
+        )
+        .await;
+        super::project_cmd::handle_project(&hub, caller, 4, "allow-all mini-harness on").await;
+    }
+    assert!(
+        !calls.lock().unwrap().iter().any(|(m, v)| {
+            m == "sendMessage" && (v["chat_id"] == json!(-10012345) || v["chat_id"] == json!(2222))
+        }),
+        "unauthorized callers must not receive replies"
+    );
+    let unchanged = state.projects.get("mini-harness").unwrap();
+    assert!(!unchanged.escape.allow_outside_workspace);
+    assert_eq!(unchanged.permission.mode, PermissionMode::Ask);
+    let denied_entries = state.audit.recent(&AuditQuery {
+        action_prefix: Some("tg.denied".into()),
+        limit: 20,
+        ..Default::default()
+    });
+    assert!(
+        denied_entries.len() >= 6,
+        "expected >= 6 tg.denied audit entries, got {}",
+        denied_entries.len()
+    );
+
+    // 3. `/project allow-outside-workspace mini-harness on` then `off` from Admin DM.
+    super::project_cmd::handle_project(
+        &hub,
+        &admin_dm,
+        5,
+        "allow-outside-workspace mini-harness on",
+    )
+    .await;
+    let p_on = state.projects.get("mini-harness").unwrap();
+    assert!(p_on.escape.allow_outside_workspace);
+    assert!(
+        state
+            .projects
+            .effective_allow_outside_workspace("mini-harness")
+    );
+
+    super::project_cmd::handle_project(
+        &hub,
+        &admin_dm,
+        6,
+        "allow-outside-workspace mini-harness off",
+    )
+    .await;
+    let p_off = state.projects.get("mini-harness").unwrap();
+    assert!(!p_off.escape.allow_outside_workspace);
+    assert!(
+        !state
+            .projects
+            .effective_allow_outside_workspace("mini-harness")
+    );
+    let policy_entries = state.audit.recent(&AuditQuery {
+        action_prefix: Some("tg.project.policy".into()),
+        limit: 20,
+        ..Default::default()
+    });
+    assert!(
+        policy_entries.len() >= 2,
+        "expected >= 2 tg.project.policy audit entries, got {}",
+        policy_entries.len()
+    );
+
+    // 4. `/project allow-all mini-harness on 60` then `off` from Admin DM.
+    calls.lock().unwrap().clear();
+    super::project_cmd::handle_project(&hub, &admin_dm, 7, "allow-all mini-harness on 60").await;
+    let p_auto = state.projects.get("mini-harness").unwrap();
+    assert_eq!(p_auto.permission.mode, PermissionMode::AutoAll);
+    assert!(p_auto.permission.unattended_until.is_some());
+    assert!(calls.lock().unwrap().iter().any(|(m, v)| {
+        m == "sendMessage"
+            && v["chat_id"] == json!(1111)
+            && v["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("provision") && t.contains("accounts"))
+    }));
+
+    super::project_cmd::handle_project(&hub, &admin_dm, 8, "allow-all mini-harness off").await;
+    let p_ask = state.projects.get("mini-harness").unwrap();
+    assert_eq!(p_ask.permission.mode, PermissionMode::Ask);
+    assert!(p_ask.permission.unattended_until.is_none());
+
+    // 5. `/projects allow-all` and `/projects allow-outside-workspace` route cleanly via `projects_cmd`.
+    super::projects_cmd::handle_projects(&hub, &admin_dm, 9, "allow-all mini-harness on").await;
+    super::projects_cmd::handle_projects(
+        &hub,
+        &admin_dm,
+        10,
+        "allow-outside-workspace mini-harness on",
+    )
+    .await;
+    let p_routed = state.projects.get("mini-harness").unwrap();
+    assert_eq!(p_routed.permission.mode, PermissionMode::AutoAll);
+    assert!(p_routed.escape.allow_outside_workspace);
+
+    // 6. Invalid args and unknown project return helpful HTML with copy-pasteable commands.
+    for bad in [
+        "allow-all mini-harness maybe",
+        "unknown-setting x y",
+        "net nonexistent on",
+    ] {
+        calls.lock().unwrap().clear();
+        super::project_cmd::handle_project(&hub, &admin_dm, 11, bad).await;
+        let sent: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, v)| m == "sendMessage" && v["chat_id"] == json!(1111))
+            .filter_map(|(_, v)| v["text"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(sent.len(), 1, "expected 1 error reply for `{bad}`");
+        let html = &sent[0];
+        assert_balanced_tags(html);
+        assert_ne!(html.trim(), "❌ Invalid arguments.");
+        if bad == "net nonexistent on" {
+            assert!(
+                html.contains("mini-harness"),
+                "missing mini-harness in `{html}`"
+            );
+            assert!(html.contains("web-app"), "missing web-app in `{html}`");
+        } else {
+            assert!(
+                html.contains("<code>/project "),
+                "missing copy-pasteable command in `{html}`"
+            );
+        }
+    }
+
+    hub.shutdown().await;
+}
+
+#[test]
+fn approval_cards_layout_redaction_resolution_and_notify_button_invariant() {
+    use harness_core::tools::ScopeAccess;
+
+    use crate::fleet::server::ScopeApproval;
+    use crate::telegram::interact::format_resolved_card_html;
+    use crate::telegram::notify::{
+        WorkerApprovalCardContext, format_agent_approval_card_html,
+        format_worker_approval_card_html,
+    };
+
+    let secret = "mht_secret_token_value_12345";
+
+    // a) Shell tool approval card.
+    let shell_ctx = WorkerApprovalCardContext {
+        project_id: Some("mini-harness".to_string()),
+        kind: Some("shell".to_string()),
+        summary: Some(format!("cargo test --token {secret}")),
+        scope: None,
+        recommendation: None,
+    };
+    let shell_html = format_worker_approval_card_html(
+        "apr-1",
+        "w-1",
+        Some("t-1"),
+        "alice",
+        "shell: cargo test",
+        Some(&shell_ctx),
+        None,
+    );
+    assert_balanced_tags(&shell_html);
+    for needle in [
+        "Approval Required",
+        "Project:",
+        "mini-harness",
+        "Worker:",
+        "Tool:",
+        "shell",
+        "Why:",
+        "Details:",
+        "<pre>",
+    ] {
+        assert!(
+            shell_html.contains(needle),
+            "missing `{needle}` in `{shell_html}`"
+        );
+    }
+    assert!(
+        !shell_html.contains(secret),
+        "secret leaked in `{shell_html}`"
+    );
+
+    // b) Scope escape L2 approval card.
+    let scope_ctx = WorkerApprovalCardContext {
+        project_id: Some("mini-harness".to_string()),
+        kind: Some("scope".to_string()),
+        summary: None,
+        scope: Some(ScopeApproval {
+            path_canon: "/srv/work/shared".to_string(),
+            access: ScopeAccess::Write,
+            level: "L2",
+            ttl_secs: 300,
+            reason: "need proto <tag>".to_string(),
+            binding_hash: "deadbeef".to_string(),
+            project_id: Some("mini-harness".to_string()),
+        }),
+        recommendation: None,
+    };
+    let scope_html = format_worker_approval_card_html(
+        "apr-2",
+        "w-1",
+        None,
+        "alice",
+        "scope escape",
+        Some(&scope_ctx),
+        None,
+    );
+    assert_balanced_tags(&scope_html);
+    for needle in [
+        "Scope Escape (L2)",
+        "write",
+        "/srv/work/shared",
+        "L2: inside worker root",
+        "&lt;tag&gt;",
+        "Reason (untrusted):",
+        "Binding:",
+    ] {
+        assert!(
+            scope_html.contains(needle),
+            "missing `{needle}` in `{scope_html}`"
+        );
+    }
+
+    // c) Agent approval card.
+    let agent_html = format_agent_approval_card_html(
+        "req-1",
+        "admin-agent",
+        "shell",
+        &format!("run {secret}"),
+        None,
+        None,
+    );
+    assert_balanced_tags(&agent_html);
+    for needle in ["Approval Required — Agent", "Agent:", "Tool:", "Why:"] {
+        assert!(
+            agent_html.contains(needle),
+            "missing `{needle}` in `{agent_html}`"
+        );
+    }
+    assert!(
+        !agent_html.contains(secret),
+        "secret leaked in `{agent_html}`"
+    );
+
+    // d) FleetEvent approval cards.
+    for ev in [
+        FleetEvent::ProvisionRequested {
+            id: "prov-1".to_string(),
+            name: "worker-a".to_string(),
+            kind: crate::provision::ProvisionKind::Worker {
+                profile: crate::provision::Profile::Restricted,
+                tags: vec!["prod".to_string()],
+            },
+            origin: "main_agent".to_string(),
+            note: "setup".to_string(),
+            params_hash: "abcdef0123456789".to_string(),
+            expires_at: 9_999_999_999,
+        },
+        FleetEvent::EnrollmentPending {
+            worker_id: "w-2".to_string(),
+            hostname: "host-2".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            peer: "10.0.0.2:5000".to_string(),
+            tags: vec![],
+            ts_ms: 1,
+        },
+        FleetEvent::PairingPending {
+            pair_id: "pair-1".to_string(),
+            pair_code: "ABCD-EFGH".to_string(),
+            fingerprint: "fp-3".to_string(),
+            worker_name: Some("worker-3".to_string()),
+            hostname: "host-3".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            peer: "10.0.0.3:5000".to_string(),
+            tags: vec![],
+            expires_at: 9_999_999_999,
+            ts_ms: 1,
+        },
+    ] {
+        let html = format_fleet_event_html(&ev, None, 0);
+        assert_balanced_tags(&html);
+        assert!(
+            html.contains("Approval Required"),
+            "missing header in `{html}`"
+        );
+        assert!(html.contains("Why:"), "missing Why: in `{html}`");
+    }
+
+    // e) Resolved card softening.
+    let resolved = format_resolved_card_html(
+        "🛡️ <b>Approval Required</b>\n<i>ID: <code>apr-1</code></i>",
+        "✅ Approved by alice",
+    );
+    assert!(!resolved.contains("Approval Required"));
+    assert!(resolved.contains("🛡️ <b>Approval</b>"));
+    assert!(resolved.ends_with("\n\n✅ Approved by alice"));
+
+    // f) Notify chat never gets approval buttons even if `approvals = true`.
+    let notify_rule = TelegramChatRule {
+        id: -10099999,
+        thread_id: None,
+        role: ChatRole::Notify,
+        users: vec![],
+        events: vec![],
+        approvals: true,
+    };
+    let admin_rule = TelegramChatRule {
+        id: 1111,
+        thread_id: None,
+        role: ChatRole::Admin,
+        users: vec![],
+        events: vec![],
+        approvals: true,
+    };
+    assert!(!chat_allows_approval_buttons(&notify_rule));
+    assert!(chat_allows_approval_buttons(&admin_rule));
+}
+
+#[test]
+fn parse_entities_error_detection_drives_plain_text_fallback() {
+    // Positives: HTTP 400 or error_code 400 with "can't parse entities" (case-insensitive).
+    let positives = [
+        TelegramError::Api {
+            status: 400,
+            error_code: Some(400),
+            description: "Bad Request: can't parse entities: Unsupported start tag".to_string(),
+        },
+        TelegramError::Api {
+            status: 200,
+            error_code: Some(400),
+            description: "Can't Parse Entities".to_string(),
+        },
+    ];
+    for err in &positives {
+        assert!(
+            err.is_parse_entities_error(),
+            "expected parse error: {err:?}"
+        );
+    }
+
+    // Negatives: wrong status/code, unrelated description, or non-Api variants.
+    let negatives = [
+        TelegramError::Api {
+            status: 400,
+            error_code: Some(400),
+            description: "Bad Request: message is not modified".to_string(),
+        },
+        TelegramError::Api {
+            status: 403,
+            error_code: Some(403),
+            description: "can't parse entities".to_string(),
+        },
+        TelegramError::RateLimited {
+            retry_after_secs: 3,
+            description: "Too Many Requests: retry after 3".to_string(),
+        },
+        TelegramError::Conflict {
+            description: "Conflict: terminated by other getUpdates request".to_string(),
+        },
+        TelegramError::Transport("connection reset by peer".to_string()),
+        TelegramError::InvalidInput("can't parse entities".to_string()),
+    ];
+    for err in &negatives {
+        assert!(
+            !err.is_parse_entities_error(),
+            "unexpected parse error: {err:?}"
+        );
+    }
+}
+
+/// Bot API stand-in: rejects the FIRST `sendMessage` with a 400 "can't parse entities"
+/// response and answers everything else with success. Records every `(method, body)`.
+async fn start_parse_entities_mock() -> (String, RecordedCalls) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls: RecordedCalls = Arc::default();
+    let recorded = Arc::clone(&calls);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Some((method, body)) = read_bot_request(&mut stream).await else {
+                continue;
+            };
+            let (reject, chat_id) = {
+                let mut log = recorded.lock().unwrap();
+                let reject =
+                    method == "sendMessage" && !log.iter().any(|(m, _)| m == "sendMessage");
+                let chat_id = body.get("chat_id").and_then(Value::as_i64).unwrap_or(1);
+                log.push((method.clone(), body));
+                (reject, chat_id)
+            };
+            let response = if reject {
+                let payload = json!({
+                    "ok": false,
+                    "error_code": 400,
+                    "description": "Bad Request: can't parse entities: Unsupported start tag \"q\" at byte offset 0"
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else {
+                let reply_result = if method == "sendMessage" {
+                    json!({
+                        "message_id": 1,
+                        "chat": { "id": chat_id, "type": if chat_id > 0 { "private" } else { "supergroup" } }
+                    })
+                } else {
+                    json!(true)
+                };
+                let payload = json!({ "ok": true, "result": reply_result }).to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (base, calls)
+}
+
+#[tokio::test]
+async fn send_html_falls_back_to_plain_text_on_parse_entities_error() {
+    let (base, calls) = start_parse_entities_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let core = state.admin_core();
+    let mut cfg = sample_config();
+    cfg.enabled = false; // no background getMe/poller traffic
+    cfg.api_base = base;
+    let hub = TelegramHub::spawn(cfg, core, AdminAgentConfig::default(), None).unwrap();
+
+    let result = hub
+        .send_html(
+            1111,
+            None,
+            None,
+            "<b>Merhaba</b> <q>dünya</q> &amp; ok".to_string(),
+            None,
+        )
+        .await;
+    assert!(
+        result.is_ok(),
+        "fallback should succeed: {:?}",
+        result.as_ref().err()
+    );
+
+    let recorded = calls.lock().unwrap().clone();
+    let sends: Vec<&Value> = recorded
+        .iter()
+        .filter(|(m, _)| m == "sendMessage")
+        .map(|(_, b)| b)
+        .collect();
+    assert!(
+        sends.len() >= 2,
+        "expected HTML attempt + plain retry, got {}",
+        sends.len()
+    );
+
+    let last_text = sends.last().unwrap()["text"]
+        .as_str()
+        .expect("sendMessage body must carry text");
+    assert!(last_text.contains("Merhaba"), "{last_text}");
+    assert!(last_text.contains("dünya"), "{last_text}");
+    assert!(
+        !last_text.contains('<') && !last_text.contains('>'),
+        "plain-text fallback must not contain angle brackets: {last_text}"
+    );
 }

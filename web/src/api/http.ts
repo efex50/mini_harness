@@ -19,8 +19,12 @@ import type {
   MainHistoryResponse,
   MainMemoryResponse,
   MainStatusResponse,
+  NetPolicy,
+  PodmanPolicy,
   Project,
   ProjectDeleteResponse,
+  ProjectNetPolicyResponse,
+  ProjectPodmanPolicyResponse,
   ProjectSpec,
   ProjectsResponse,
   ProvisionListResponse,
@@ -72,6 +76,8 @@ import type {
   WorkerShellTicketRequest,
   WorkerShellTicketResponse,
   WorkerUnfreezeResponse,
+  AccountStrategy,
+  AccountStrategyResponse,
   AccountsResponse,
   MainConfig,
   MainConfigPatch,
@@ -782,6 +788,26 @@ export function apiDeleteProject(id: string): Promise<ProjectDeleteResponse> {
   return apiDelete<ProjectDeleteResponse>(`/api/projects/${encodeURIComponent(id)}`);
 }
 
+export function setProjectNetPolicy(
+  id: string,
+  net_policy: NetPolicy
+): Promise<ProjectNetPolicyResponse> {
+  return apiPut<ProjectNetPolicyResponse>(
+    `/api/projects/${encodeURIComponent(id)}/escape/net_policy`,
+    { net_policy }
+  );
+}
+
+export function setProjectPodmanPolicy(
+  id: string,
+  podman_policy: PodmanPolicy
+): Promise<ProjectPodmanPolicyResponse> {
+  return apiPut<ProjectPodmanPolicyResponse>(
+    `/api/projects/${encodeURIComponent(id)}/escape/podman_policy`,
+    { podman_policy }
+  );
+}
+
 // ---------------------------------------------------------------- Provisioning
 
 export function apiListProvisions(): Promise<ProvisionListResponse> {
@@ -810,6 +836,12 @@ export function apiClaimProvision(id: string): Promise<ClaimedProvision> {
 /** `refresh=true` asks the server to bypass its 60 s cache (server allows ~15 s between refreshes). */
 export function fetchAccounts(refresh = false): Promise<AccountsResponse> {
   return apiGet<AccountsResponse>(refresh ? '/api/accounts?refresh=1' : '/api/accounts');
+}
+
+export function updateAccountStrategy(
+  strategy: AccountStrategy
+): Promise<AccountStrategyResponse> {
+  return apiPatch<AccountStrategyResponse>('/api/accounts/strategy', { strategy });
 }
 
 // ---------------------------------------------------------------- Pairing
@@ -875,12 +907,12 @@ export function patchServerSettings(patch: ServerSettingsPatch): Promise<ServerS
 
 // ---------------------------------------------------------------- Skills
 
-export function fetchMainSkills(): Promise<SkillsResponse> {
+export function listMainSkills(): Promise<SkillsResponse> {
   return apiGet<SkillsResponse>('/api/main/skills');
 }
 
-export function putMainSkill(name: string, content: string): Promise<SkillEntry> {
-  const payload: SkillPutRequest = { content };
+export function putMainSkill(name: string, body: string | SkillPutRequest): Promise<SkillEntry> {
+  const payload: SkillPutRequest = typeof body === 'string' ? { content: body } : body;
   return apiPut<SkillEntry>(`/api/main/skills/${encodeURIComponent(name)}`, payload);
 }
 
@@ -888,16 +920,16 @@ export function deleteMainSkill(name: string): Promise<SkillDeleteResponse> {
   return apiDelete<SkillDeleteResponse>(`/api/main/skills/${encodeURIComponent(name)}`);
 }
 
-export function fetchProjectSkills(projectId: string): Promise<SkillsResponse> {
+export function listProjectSkills(projectId: string): Promise<SkillsResponse> {
   return apiGet<SkillsResponse>(`/api/projects/${encodeURIComponent(projectId)}/skills`);
 }
 
 export function putProjectSkill(
   projectId: string,
   name: string,
-  content: string
+  body: string | SkillPutRequest
 ): Promise<SkillEntry> {
-  const payload: SkillPutRequest = { content };
+  const payload: SkillPutRequest = typeof body === 'string' ? { content: body } : body;
   return apiPut<SkillEntry>(
     `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(name)}`,
     payload
@@ -909,3 +941,6 @@ export function deleteProjectSkill(projectId: string, name: string): Promise<Ski
     `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(name)}`
   );
 }
+
+export const fetchMainSkills = listMainSkills;
+export const fetchProjectSkills = listProjectSkills;

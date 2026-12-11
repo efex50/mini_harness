@@ -141,6 +141,8 @@ pub(super) struct TaskGrants {
 impl Drop for TaskGrants {
     fn drop(&mut self) {
         self.guard.scope().end_task(&self.task);
+        // A browser grant belongs to one run: a resumed worker has to ask again.
+        self.guard.scope().revoke_browser();
     }
 }
 

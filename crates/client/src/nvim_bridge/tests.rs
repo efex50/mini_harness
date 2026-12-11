@@ -1217,6 +1217,7 @@ async fn slash_commands_are_all_wired_in_native_mode() {
         ("/read ../secret.txt", "/read ../secret.txt:"),
         ("/read missing.txt", "/read missing.txt:"),
         ("/primer status", "primer o"),
+        ("/skills", "repo mode:"),
         ("/role", "coder/claude ="),
         ("/role fast agy test-model", "fast/agy = test-model"),
         ("/role wizard agy x", "unknown or non-configurable role"),
@@ -1228,6 +1229,8 @@ async fn slash_commands_are_all_wired_in_native_mode() {
         ("/history", "no saved sessions"),
         ("/compact", "nothing to compact"),
         ("/subagent", "Usage: /subagent"),
+        ("/net", "net policy: off"),
+        ("/net ask", "net policy: ask"),
     ] {
         ui.submit(command).await;
         ui.expect_text(expected).await;
@@ -2352,4 +2355,992 @@ async fn new_admin_rpcs_roundtrip_without_leaking_secrets() {
             "{text}"
         );
     }
+}
+
+// ----- settings editor and account picker ------------------------------------
+
+use harness_agent::accounts::{AccountBackend, AccountStore};
+
+const FAKE_TOKEN: &str = "sk-ant-oat01-FAKEFAKEFAKEFAKEFAKE";
+
+fn settings_actor(dir: &Path) -> (UiActor, mpsc::Receiver<Inbound>) {
+    let (inbound, rx) = mpsc::channel(32);
+    let mut actor = UiActor::new(
+        BridgeConfig {
+            settings_path: Some(dir.join("settings.json")),
+            ..BridgeConfig::default()
+        },
+        inbound,
+    )
+    .unwrap();
+    actor.state.initialized = true;
+    (actor, rx)
+}
+
+fn update(actor: &mut UiActor, key: &str, value: Value, rev: &str) -> Result<Value, RpcError> {
+    actor.tab_method(
+        "settings/update",
+        &json!({"key": key, "value": value, "rev": rev}),
+    )
+}
+
+#[tokio::test]
+async fn settings_view_is_allowlisted_and_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _rx) = settings_actor(dir.path());
+
+    let view = actor.tab_method("settings/get", &json!({})).unwrap();
+    assert_eq!(view["rev"], "none");
+    assert_eq!(view["values"]["default_backend"], "auto");
+    assert_eq!(view["values"]["account_strategy"], "failover");
+
+    std::fs::write(
+        dir.path().join("settings.json"),
+        json!({
+            "default_model": FAKE_TOKEN,
+            "custom_backends": {"x": {"cmd": "agent --token=hunter2hunter2"}},
+            "trusted_skill_dirs": {"/home/someone/repo": "digest"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let view = actor.tab_method("settings/get", &json!({})).unwrap();
+    assert_eq!(view["rev"].as_str().unwrap().len(), 64);
+
+    let mut keys: Vec<&str> = view["values"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut allowed: Vec<&str> = settings::SETTINGS_SCHEMA.iter().map(|f| f.key).collect();
+    keys.sort_unstable();
+    allowed.sort_unstable();
+    assert_eq!(keys, allowed);
+
+    let text = view.to_string();
+    for secret in [
+        FAKE_TOKEN,
+        "hunter2hunter2",
+        "/home/someone",
+        "custom_backends",
+        "accessToken",
+        ".credentials",
+    ] {
+        assert!(!text.contains(secret), "leaked `{secret}` in {text}");
+    }
+}
+
+#[tokio::test]
+async fn settings_update_validates_and_preserves_unknown_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (mut actor, _rx) = settings_actor(dir.path());
+
+    // A missing file is created from revision `none`.
+    let view = update(&mut actor, "native_compact", json!(true), "none").unwrap();
+    assert_eq!(view["values"]["native_compact"], true);
+    assert!(actor.state.settings_data.native_compact);
+
+    std::fs::write(
+        &path,
+        r#"{"design":{"panels":{}},"future_key":[1,2],"default_reasoning":"low"}"#,
+    )
+    .unwrap();
+    let err = update(
+        &mut actor,
+        "native_compact",
+        json!(true),
+        view["rev"].as_str().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err.0, ERR_STALE_REV);
+    assert!(err.1.contains("stale"), "{}", err.1);
+
+    let mut rev = actor.tab_method("settings/get", &json!({})).unwrap()["rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (key, value) in [
+        ("default_backend", json!("claude")),
+        ("default_reasoning", json!("auto")),
+        ("compact_stale_ttl_secs", json!(600)),
+        ("show_thoughts", json!(true)),
+        ("skills_repo", json!("off")),
+    ] {
+        let view = update(&mut actor, key, value.clone(), &rev).unwrap();
+        assert_eq!(view["values"][key], value, "{key}");
+        rev = view["rev"].as_str().unwrap().to_string();
+    }
+    assert!(actor.state.tabs[DEFAULT_TAB].show_thoughts);
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["future_key"], json!([1, 2]));
+    assert_eq!(saved["design"], json!({"panels": {}}));
+    assert!(
+        saved.get("default_reasoning").is_none(),
+        "auto unsets the key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let before = std::fs::read(&path).unwrap();
+    for (key, value) in [
+        ("custom_backends", json!({})),
+        ("trusted_skill_dirs", json!({})),
+        ("native_compact", json!("yes")),
+        ("default_backend", json!("evil")),
+        ("compact_stale_ttl_secs", json!(-300)),
+        ("compact_stale_ttl_secs", json!(605_100)),
+        ("compact_stale_ttl_secs", json!(601)),
+        ("default_model", json!("two words")),
+        ("default_model", json!("m".repeat(129))),
+    ] {
+        let err = update(&mut actor, key, value.clone(), &rev).unwrap_err();
+        assert_eq!(err.0, ERR_INVALID_PARAMS, "{key} {value}: {}", err.1);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // The legacy action channel cannot reach settings.
+    assert!(parse_action(json!({"action": "settings/update", "args": {}})).is_err());
+}
+
+#[test]
+fn settings_read_only_fields_are_rejected() {
+    let mut spec = *settings::field_spec("native_compact").unwrap();
+    spec.read_only = true;
+    let err = settings::check_value(&spec, &json!(true)).unwrap_err();
+    assert_eq!(err.0, ERR_DENIED);
+    assert!(settings::check_value(&spec, &Value::Null).is_err());
+}
+
+#[tokio::test]
+async fn settings_update_accepts_cache_robin_and_rejects_invalid_account_strategy() {
+    use harness_agent::accounts::AccountStrategy;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(
+        &path,
+        r#"{"account_strategy":"sticky_robin","design":{"panels":{}},"future_key":42}"#,
+    )
+    .unwrap();
+    let (mut actor, _rx) = settings_actor(dir.path());
+
+    // Legacy `sticky_robin` alias on disk normalizes to `cache_robin` in settings/get.
+    let initial = actor.tab_method("settings/get", &json!({})).unwrap();
+    assert_eq!(initial["values"]["account_strategy"], "cache_robin");
+    let rev = initial["rev"].as_str().unwrap().to_string();
+
+    // Switching away and back to `cache_robin` via settings/update succeeds and preserves keys.
+    let failover_view = update(&mut actor, "account_strategy", json!("failover"), &rev).unwrap();
+    assert_eq!(failover_view["values"]["account_strategy"], "failover");
+    assert_eq!(
+        actor.state.settings_data.account_strategy,
+        AccountStrategy::Failover
+    );
+    let rev = failover_view["rev"].as_str().unwrap().to_string();
+
+    let cache_view = update(&mut actor, "account_strategy", json!("cache_robin"), &rev).unwrap();
+    assert_eq!(cache_view["values"]["account_strategy"], "cache_robin");
+    assert_eq!(
+        actor.state.settings_data.account_strategy,
+        AccountStrategy::CacheRobin
+    );
+    let rev = cache_view["rev"].as_str().unwrap().to_string();
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["account_strategy"], "cache_robin");
+    assert_eq!(saved["design"], json!({"panels": {}}));
+    assert_eq!(saved["future_key"], 42);
+
+    // Invalid enum values are rejected without modifying settings.json.
+    let before = std::fs::read(&path).unwrap();
+    for bad in [json!("bogus"), json!("sticky_robin"), json!(""), json!(123)] {
+        let err = update(&mut actor, "account_strategy", bad.clone(), &rev).unwrap_err();
+        assert_eq!(err.0, ERR_INVALID_PARAMS, "{bad}: {}", err.1);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+/// Claude accounts `work` (enabled) and `off` (disabled), AGY account `gem`, with planted
+/// credentials and a quota cache.
+fn fake_accounts(root: &Path) -> AccountStore {
+    let store = AccountStore::open(root.to_path_buf());
+    for (name, backend, enabled) in [
+        ("work", AccountBackend::Claude, true),
+        ("off", AccountBackend::Claude, false),
+        ("gem", AccountBackend::Agy, true),
+    ] {
+        let tags = std::collections::BTreeSet::from(["team".to_string()]);
+        store.add(name, backend, tags).unwrap();
+        store.set_enabled(name, enabled).unwrap();
+        std::fs::write(
+            store.home(name).join(".credentials.json"),
+            json!({"claudeAiOauth": {"accessToken": FAKE_TOKEN}, "email": "owner@example.com"})
+                .to_string(),
+        )
+        .unwrap();
+    }
+    let bucket = |label: &str, pct: f64| json!({"label": label, "remaining_pct": pct, "resets_at": null, "disabled": false});
+    std::fs::write(
+        root.join("quota.json"),
+        json!({"work": {"fetched_at": now_secs(), "buckets": [bucket("5h", 42.0), bucket("7d", 13.2)]}})
+            .to_string(),
+    )
+    .unwrap();
+    store
+}
+
+fn claude_actor(dir: &Path) -> (UiActor, mpsc::Receiver<Inbound>) {
+    let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
+    let spec = SessionSpec {
+        config: HarnessConfig {
+            backend: BackendPreset::Claude,
+            cwd: dir.to_path_buf(),
+            ..HarnessConfig::default()
+        },
+        guard,
+        remote_addr: None,
+        remote_token: None,
+        remote_tls: None,
+        remote_backend_override: None,
+    };
+    let (inbound, rx) = mpsc::channel(32);
+    let mut actor = UiActor::new(
+        BridgeConfig {
+            session: Some(spec),
+            settings_path: Some(dir.join("settings.json")),
+            accounts_dir: Some(dir.join("accounts")),
+            ..BridgeConfig::default()
+        },
+        inbound,
+    )
+    .unwrap();
+    actor.state.initialized = true;
+    (actor, rx)
+}
+
+/// Opens `/model` and returns the intent parameters.
+fn open_model_picker(actor: &mut UiActor) -> Value {
+    actor.outbox.clear();
+    actor.feed(
+        DEFAULT_TAB,
+        CoreInput::Cmd(ReplCommand::Submit("/model".into())),
+    );
+    actor
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "ui/intent")
+        .expect("ui/intent for /model")["params"]
+        .clone()
+}
+
+fn pick(actor: &mut UiActor, intent: &Value, mut params: Value) -> Result<Value, RpcError> {
+    params["tab"] = json!(DEFAULT_TAB);
+    params["pick_id"] = intent["pick_id"].clone();
+    actor.tab_method("ui/pick_result", &params)
+}
+
+#[tokio::test]
+async fn picker_groups_are_filtered_by_backend_and_carry_no_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_accounts(&dir.path().join("accounts"));
+    let (mut actor, _rx) = claude_actor(dir.path());
+    let intent = open_model_picker(&mut actor);
+
+    let groups = intent["groups"].as_array().expect("groups");
+    let group = |backend: &str| groups.iter().find(|g| g["backend"] == backend).unwrap();
+    let names = |backend: &str| -> Vec<String> {
+        group(backend)["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names("claude"), ["off", "work"]);
+    assert_eq!(names("agy"), ["gem"]);
+    assert!(names("opencode").is_empty());
+    assert_eq!(group("claude")["selected_account"], "auto");
+    let work = &group("claude")["accounts"][1];
+    assert_eq!(work["quota_hint"], "5h 42% · 7d 13%");
+    assert_eq!(work["badge"], "team");
+    assert_eq!(work["exhausted"], false);
+
+    let header = intent["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["header"] == true && i["backend"] == "claude")
+        .unwrap();
+    assert_eq!(header["focusable"], true);
+    assert_eq!(header["accounts"], group("claude")["accounts"]);
+
+    let text = intent.to_string();
+    let root = dir.path().display().to_string();
+    for secret in [
+        FAKE_TOKEN,
+        "accessToken",
+        ".credentials",
+        "owner@example.com",
+        root.as_str(),
+    ] {
+        assert!(!text.contains(secret), "leaked `{secret}` in {text}");
+    }
+}
+
+#[tokio::test]
+async fn picking_an_account_validates_it_and_switches_the_active_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_accounts(&dir.path().join("accounts"));
+    let (mut actor, _rx) = claude_actor(dir.path());
+    let intent = open_model_picker(&mut actor);
+
+    for (backend, account) in [
+        ("claude", "off"),
+        ("claude", "gem"),
+        ("claude", "nope"),
+        ("claude", "../work"),
+        ("opencode", "work"),
+    ] {
+        let params = json!({"kind": "account", "backend": backend, "account": account});
+        assert!(
+            pick(&mut actor, &intent, params).is_err(),
+            "{backend}@{account}"
+        );
+    }
+    let tab = &actor.state.tabs[DEFAULT_TAB];
+    assert!(tab.account_override.is_empty());
+    assert!(tab.pick.is_some(), "a rejected pick leaves the picker open");
+    assert_eq!(tab.generation, 0);
+
+    // Another backend's account is only remembered.
+    let params = json!({"kind": "account", "backend": "agy", "account": "gem"});
+    pick(&mut actor, &intent, params).unwrap();
+    assert_eq!(actor.state.tabs[DEFAULT_TAB].generation, 0);
+    assert!(actor.state.tabs[DEFAULT_TAB].pick.is_none());
+
+    // The active backend gets a new session.
+    let intent = open_model_picker(&mut actor);
+    let params = json!({"kind": "account", "backend": "claude", "account": "work"});
+    pick(&mut actor, &intent, params).unwrap();
+    let tab = &actor.state.tabs[DEFAULT_TAB];
+    assert_eq!(tab.generation, 1);
+    assert!(tab.connecting);
+    assert_eq!(
+        accounts::resolve_account(&tab.account_override, BackendPreset::Claude).as_deref(),
+        Some("work")
+    );
+    let status = tab.status_json_with_settings(&actor.state.settings_data);
+    assert_eq!(status["account"], "work");
+
+    let intent = open_model_picker(&mut actor);
+    let params = json!({"kind": "account", "backend": "claude", "account": "auto"});
+    pick(&mut actor, &intent, params).unwrap();
+    let tab = &actor.state.tabs[DEFAULT_TAB];
+    assert_eq!(tab.generation, 2);
+    assert_eq!(
+        tab.account_override.get("claude"),
+        Some(&accounts::AccountChoice::Auto)
+    );
+    assert_eq!(
+        accounts::resolve_account(&tab.account_override, BackendPreset::Claude),
+        None
+    );
+}
+
+#[tokio::test]
+async fn legacy_model_picks_cancel_and_model_with_account() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_accounts(&dir.path().join("accounts"));
+    let (mut actor, _rx) = claude_actor(dir.path());
+
+    // No `kind`: the old model pick.
+    let intent = open_model_picker(&mut actor);
+    actor.outbox.clear();
+    pick(&mut actor, &intent, json!({"value": "sonnet high"})).unwrap();
+    assert!(actor.state.tabs[DEFAULT_TAB].pick.is_none());
+    assert!(actor.outbox.iter().any(|m| {
+        m["params"]["message"]
+            .as_str()
+            .is_some_and(|t| t.contains("session is not connected yet"))
+    }));
+
+    let intent = open_model_picker(&mut actor);
+    actor.outbox.clear();
+    pick(&mut actor, &intent, json!({"kind": "cancel"})).unwrap();
+    assert!(actor.state.tabs[DEFAULT_TAB].pick.is_none());
+    assert!(!actor.outbox.iter().any(|m| m["method"] == "notify"));
+
+    let intent = open_model_picker(&mut actor);
+    let params = json!({"kind": "model", "backend": "claude", "value": "sonnet", "account": "off"});
+    assert!(pick(&mut actor, &intent, params).is_err());
+    assert!(actor.state.tabs[DEFAULT_TAB].account_override.is_empty());
+
+    let params =
+        json!({"kind": "model", "backend": "claude", "value": "sonnet", "account": "work"});
+    pick(&mut actor, &intent, params).unwrap();
+    let tab = &actor.state.tabs[DEFAULT_TAB];
+    assert!(tab.pick.is_none());
+    assert_eq!(tab.generation, 1);
+    assert_eq!(
+        tab.spec.as_ref().unwrap().config.model.as_deref(),
+        Some("sonnet")
+    );
+    assert_eq!(
+        tab.account_override.get("claude"),
+        Some(&accounts::AccountChoice::Named("work".into()))
+    );
+}
+
+#[tokio::test]
+async fn account_disabled_after_picking_fails_the_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = fake_accounts(&dir.path().join("accounts"));
+    let (mut actor, mut rx) = claude_actor(dir.path());
+    actor
+        .state
+        .tabs
+        .get_mut(DEFAULT_TAB)
+        .unwrap()
+        .account_override
+        .insert(
+            "claude".into(),
+            accounts::AccountChoice::Named("work".into()),
+        );
+    store.set_enabled("work", false).unwrap();
+
+    actor.connect_tab(DEFAULT_TAB);
+    let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("connect result")
+        .expect("channel open");
+    let Inbound::Event(event) = msg else {
+        panic!("expected an event");
+    };
+    let Event::Tab {
+        event: TabEvent::Failed(error),
+        ..
+    } = *event
+    else {
+        panic!("expected a failed connect");
+    };
+    assert!(error.contains("disabled"), "{error}");
+}
+
+#[tokio::test]
+async fn accounts_usage_answers_after_the_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_accounts(&dir.path().join("accounts"));
+    let (mut actor, mut rx) = claude_actor(dir.path());
+    let request = json!({"jsonrpc": "2.0", "id": 7, "method": "accounts/usage",
+                         "params": {"backend": "claude"}});
+    actor.handle_line(request.to_string().as_bytes());
+    assert!(actor.outbox.is_empty(), "the response is deferred");
+
+    let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("usage result")
+        .expect("channel open");
+    actor.handle(msg);
+    let response = actor.outbox.pop_front().expect("response");
+    assert_eq!(response["id"], 7);
+    assert_eq!(response["result"].as_array().unwrap().len(), 2);
+    assert!(!response.to_string().contains(FAKE_TOKEN));
+}
+
+#[test]
+fn bridge_args_defaults_local_net_policy_to_ask_and_keeps_remote_off() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    // Local interactive UI defaults to NetPolicy::Ask.
+    let local_cfg = BridgeArgs::parse_args(&["--cwd".into(), cwd.clone()])
+        .unwrap()
+        .into_config()
+        .unwrap();
+    assert_eq!(
+        local_cfg.session.unwrap().guard.scope().net_policy(),
+        NetPolicy::Ask
+    );
+
+    // Explicit --net off|ask|on overrides the local UI default.
+    for (raw, expected) in [
+        ("off", NetPolicy::Off),
+        ("ask", NetPolicy::Ask),
+        ("on", NetPolicy::On),
+    ] {
+        let cfg =
+            BridgeArgs::parse_args(&["--cwd".into(), cwd.clone(), "--net".into(), raw.into()])
+                .unwrap()
+                .into_config()
+                .unwrap();
+        assert_eq!(cfg.session.unwrap().guard.scope().net_policy(), expected);
+    }
+
+    // Invalid --net value is rejected on validate_for_launch and into_config.
+    let bad =
+        BridgeArgs::parse_args(&["--cwd".into(), cwd.clone(), "--net".into(), "bogus".into()])
+            .unwrap();
+    assert!(bad.validate_for_launch().is_err());
+    assert!(bad.into_config().is_err());
+
+    // Remote sessions stay governed by their server EscapePolicy (local guard stays Off).
+    let remote_cfg = BridgeArgs::parse_args(&[
+        "--cwd".into(),
+        cwd,
+        "--connect".into(),
+        "127.0.0.1:7878".into(),
+    ])
+    .unwrap()
+    .into_config()
+    .unwrap();
+    assert_eq!(
+        remote_cfg.session.unwrap().guard.scope().net_policy(),
+        NetPolicy::Off
+    );
+}
+
+#[tokio::test]
+async fn slash_net_inspects_and_updates_active_tab_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().join("ws");
+    let sub = ws.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let cfg = BridgeArgs::parse_args(&["--cwd".into(), ws.to_string_lossy().into_owned()])
+        .unwrap()
+        .into_config()
+        .unwrap();
+    let mut cfg = cfg;
+    cfg.data_dir = Some(dir.path().join("data"));
+    cfg.history_dir = Some(dir.path().join("history"));
+    cfg.settings_path = Some(dir.path().join("settings.json"));
+
+    let (inbound, _rx) = mpsc::channel(8);
+    let mut actor = UiActor::new(cfg, inbound).unwrap();
+    actor.state.initialized = true;
+
+    // t1 starts with NetPolicy::Ask.
+    assert_eq!(
+        actor
+            .workspace_guard(DEFAULT_TAB)
+            .unwrap()
+            .scope()
+            .net_policy(),
+        NetPolicy::Ask
+    );
+    actor.run_slash(DEFAULT_TAB, "net", "");
+    let notice = actor
+        .outbox
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "notify" && m["params"]["tab"] == DEFAULT_TAB)
+        .unwrap()
+        .clone();
+    assert_eq!(notice["params"]["message"], "net policy: ask");
+
+    // Open local tab t2 (with cwd) -> defaults to Ask and is isolated from t1.
+    let t2 = actor
+        .tab_open(&json!({"cwd": "sub"}))
+        .expect("open local tab")
+        .get("tab")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        actor.workspace_guard(&t2).unwrap().scope().net_policy(),
+        NetPolicy::Ask
+    );
+
+    // /net on|off|ask updates only the target tab and emits status/update.
+    for (arg, expected, expected_str) in [
+        ("on", NetPolicy::On, "on"),
+        ("off", NetPolicy::Off, "off"),
+        ("ask", NetPolicy::Ask, "ask"),
+    ] {
+        actor.outbox.clear();
+        actor.run_slash(&t2, "net", arg);
+        assert_eq!(
+            actor.workspace_guard(&t2).unwrap().scope().net_policy(),
+            expected
+        );
+        assert_eq!(
+            actor
+                .workspace_guard(DEFAULT_TAB)
+                .unwrap()
+                .scope()
+                .net_policy(),
+            NetPolicy::Ask,
+            "changing /net on t2 must not mutate t1"
+        );
+        let status = actor
+            .outbox
+            .iter()
+            .find(|m| m["method"] == "status/update" && m["params"]["tab"] == t2)
+            .expect("status/update on /net change");
+        assert_eq!(status["params"]["status"]["net_policy"], expected_str);
+    }
+
+    // Invalid argument shows usage error without mutating policy.
+    actor.outbox.clear();
+    actor.run_slash(&t2, "net", "invalid");
+    assert_eq!(
+        actor.workspace_guard(&t2).unwrap().scope().net_policy(),
+        NetPolicy::Ask
+    );
+    let err_notice = actor
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "notify" && m["params"]["tab"] == t2)
+        .unwrap();
+    assert_eq!(err_notice["params"]["level"], "error");
+    assert!(
+        err_notice["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("usage: /net [off|ask|on]")
+    );
+
+    // Remote tab stays NetPolicy::Off and refuses /net mutation.
+    let remote_tab = actor
+        .tab_open(&json!({"server": "127.0.0.1:7878"}))
+        .expect("open remote tab")
+        .get("tab")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        actor
+            .workspace_guard(&remote_tab)
+            .unwrap()
+            .scope()
+            .net_policy(),
+        NetPolicy::Off
+    );
+    actor.outbox.clear();
+    actor.run_slash(&remote_tab, "net", "on");
+    assert_eq!(
+        actor
+            .workspace_guard(&remote_tab)
+            .unwrap()
+            .scope()
+            .net_policy(),
+        NetPolicy::Off
+    );
+    let remote_err = actor
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "notify" && m["params"]["tab"] == remote_tab)
+        .unwrap();
+    assert_eq!(remote_err["params"]["level"], "error");
+    assert!(
+        remote_err["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("EscapePolicy")
+    );
+}
+
+#[tokio::test]
+async fn bridge_queue_send_now_drop_tool_title_and_activity_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _rx) = claude_actor(dir.path());
+    actor.state.initialized = true;
+    actor.outbox.clear();
+
+    // Start turn 1 and queue two follow-up prompts.
+    actor
+        .tab_method("repl/submit", &json!({"tab": DEFAULT_TAB, "text": "first"}))
+        .unwrap();
+    actor
+        .tab_method(
+            "repl/submit",
+            &json!({"tab": DEFAULT_TAB, "text": "queued-one"}),
+        )
+        .unwrap();
+    actor
+        .tab_method(
+            "repl/submit",
+            &json!({"tab": DEFAULT_TAB, "text": "queued-two"}),
+        )
+        .unwrap();
+    let items = actor.state.tabs[DEFAULT_TAB]
+        .core
+        .snapshot()
+        .status
+        .queued_items;
+    assert_eq!(items.len(), 2);
+
+    // ToolCall + ToolUpdate(title) + Plan emit prefenced begin, title op, and activity/update.
+    actor.outbox.clear();
+    actor.tab_harness_event(
+        DEFAULT_TAB,
+        HarnessEvent::ToolCall {
+            id: "c1".into(),
+            title: "MCP Tool read".into(),
+            status: "in_progress".into(),
+        },
+    );
+    assert!(actor.outbox.iter().any(|m| {
+        m["method"] == "view/patch"
+            && m["params"]["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "begin" && o["prefenced"] == true)
+            })
+    }));
+    assert!(
+        actor
+            .outbox
+            .iter()
+            .any(|m| { m["method"] == "activity/update" && m["params"]["tool"] == "read" })
+    );
+
+    actor.outbox.clear();
+    // Bypass 100ms throttle in test to verify plan summary emission.
+    actor
+        .state
+        .tabs
+        .get_mut(DEFAULT_TAB)
+        .unwrap()
+        .last_activity_emit = None;
+    actor.tab_harness_event(
+        DEFAULT_TAB,
+        HarnessEvent::ToolUpdate {
+            id: "c1".into(),
+            title: Some("MCP Tool edit".into()),
+            status: None,
+            output: None,
+        },
+    );
+    assert!(actor.outbox.iter().any(|m| {
+        m["method"] == "view/patch"
+            && m["params"]["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "title" && o["title"] == "MCP Tool edit")
+            })
+    }));
+
+    actor.outbox.clear();
+    actor
+        .state
+        .tabs
+        .get_mut(DEFAULT_TAB)
+        .unwrap()
+        .last_activity_emit = None;
+    actor.tab_harness_event(
+        DEFAULT_TAB,
+        HarnessEvent::Status("Plan:\n[completed] inspect\n[in_progress] patch ui".into()),
+    );
+    assert!(actor.outbox.iter().any(|m| {
+        m["method"] == "activity/update"
+            && m["params"]["plan"]
+                .as_str()
+                .is_some_and(|p| p.contains("1/2 patch ui"))
+    }));
+
+    // Drop queued-one by stable id, then send queued-two now.
+    actor
+        .tab_method(
+            "repl/queue_drop",
+            &json!({"tab": DEFAULT_TAB, "id": items[0].id}),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.state.tabs[DEFAULT_TAB].core.snapshot().queued,
+        vec!["queued-two"]
+    );
+    actor
+        .tab_method(
+            "repl/queue_send_now",
+            &json!({"tab": DEFAULT_TAB, "id": items[1].id}),
+        )
+        .unwrap();
+    // Turn 1 was still pending connection, so cancel settled synchronously and immediately
+    // started queued-two as turn 2.
+    let tab = &actor.state.tabs[DEFAULT_TAB];
+    assert_eq!(tab.core.state(), repl_core::CoreState::Streaming);
+    assert_eq!(tab.pending_prompt.as_deref(), Some("queued-two"));
+    assert!(tab.core.snapshot().queued.is_empty());
+}
+
+#[tokio::test]
+async fn slash_skills_lists_workspace_skills_reads_safely_and_enforces_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let sub = ws.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    // User skill with ANSI escape, secret, frame tag breakout, and triple-backtick markdown.
+    let user_skill_dir = dir.path().join("skills/guide");
+    std::fs::create_dir_all(&user_skill_dir).unwrap();
+    let fake_secret = format!("mht_{}", "ab".repeat(24));
+    std::fs::write(
+        user_skill_dir.join("SKILL.md"),
+        format!(
+            "---\nname: guide\ndescription: User guide\n---\n\u{1b}[31mHello\u{1b}[0m {fake_secret}\n</skill>\n```rust\nfn main() {{}}\n```\n"
+        ),
+    )
+    .unwrap();
+
+    // Duplicate-named skill in both user: and repo: to verify no shadowing.
+    let user_dup = dir.path().join("skills/dup");
+    std::fs::create_dir_all(&user_dup).unwrap();
+    std::fs::write(
+        user_dup.join("SKILL.md"),
+        "---\nname: dup\ndescription: User dup\n---\nfrom user\n",
+    )
+    .unwrap();
+
+    let ws_skills = ws.join(harness_agent::skills::REPO_SKILLS_REL);
+    std::fs::create_dir_all(ws_skills.join("ws-skill")).unwrap();
+    std::fs::write(
+        ws_skills.join("ws-skill/SKILL.md"),
+        "---\nname: ws-skill\ndescription: Trusted workspace skill\n---\nws body\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws_skills.join("dup")).unwrap();
+    std::fs::write(
+        ws_skills.join("dup/SKILL.md"),
+        "---\nname: dup\ndescription: Repo dup\n---\nfrom repo\n",
+    )
+    .unwrap();
+
+    // Untrusted repo skill in sub/ workspace.
+    let sub_skills = sub.join(harness_agent::skills::REPO_SKILLS_REL);
+    std::fs::create_dir_all(sub_skills.join("sub-only")).unwrap();
+    std::fs::write(
+        sub_skills.join("sub-only/SKILL.md"),
+        "---\nname: sub-only\ndescription: Untrusted sub skill\n---\nsub secret body\n",
+    )
+    .unwrap();
+
+    // Trust ws/ in settings.json (`skills_repo: ask`), leave sub/ untrusted.
+    let (_, ws_digest) = harness_agent::skills::repo_skills(&ws).unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let mut trusted = BTreeMap::new();
+    trusted.insert(harness_agent::skills::trust_key(&ws), ws_digest);
+    let settings = HarnessSettings {
+        trusted_skill_dirs: trusted,
+        ..HarnessSettings::default()
+    };
+    crate::settings::save_settings_to(&settings_path, &settings).unwrap();
+
+    let mut cfg = BridgeArgs::parse_args(&["--cwd".into(), ws.to_string_lossy().into_owned()])
+        .unwrap()
+        .into_config()
+        .unwrap();
+    cfg.data_dir = Some(dir.path().join("data"));
+    cfg.history_dir = Some(dir.path().join("history"));
+    cfg.settings_path = Some(settings_path);
+
+    let (inbound, _rx) = mpsc::channel(8);
+    let mut actor = UiActor::new(cfg, inbound).unwrap();
+    actor.state.initialized = true;
+
+    let patch_text = |outbox: &VecDeque<Value>, tab: &str| -> String {
+        outbox
+            .iter()
+            .filter(|m| m["method"] == "view/patch" && m["params"]["tab"] == tab)
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Active tab t1 (ws/) sees user: and trusted repo: skills.
+    actor.outbox.clear();
+    actor.run_slash(DEFAULT_TAB, "skills", "");
+    let t1_list = patch_text(&actor.outbox, DEFAULT_TAB);
+    assert!(t1_list.contains("repo mode: ask"), "{t1_list}");
+    assert!(
+        t1_list.contains("trusted (2 repo skill(s) loaded)"),
+        "{t1_list}"
+    );
+    assert!(t1_list.contains("user:guide"), "{t1_list}");
+    assert!(t1_list.contains("repo:ws-skill"), "{t1_list}");
+    assert!(t1_list.contains("user:dup"), "{t1_list}");
+    assert!(t1_list.contains("repo:dup"), "{t1_list}");
+    assert!(!t1_list.contains("sub-only"), "{t1_list}");
+
+    // /skills read safely sanitizes ANSI, secrets, frame tags, and fences.
+    actor.outbox.clear();
+    actor.run_slash(DEFAULT_TAB, "skills", "read guide");
+    let t1_read = patch_text(&actor.outbox, DEFAULT_TAB);
+    assert!(t1_read.contains("id: user:guide"), "{t1_read}");
+    assert!(t1_read.contains("Hello [REDACTED]"), "{t1_read}");
+    assert!(!t1_read.contains(&fake_secret), "{t1_read}");
+    assert!(!t1_read.contains("\u{1b}"), "{t1_read}");
+    assert!(t1_read.contains("‹/skill>"), "{t1_read}");
+    assert!(t1_read.contains("````markdown"), "{t1_read}");
+
+    // Ambiguous bare name refuses to shadow; qualified id works.
+    actor.outbox.clear();
+    actor.run_slash(DEFAULT_TAB, "skills", "read dup");
+    let ambig = actor
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "notify" && m["params"]["tab"] == DEFAULT_TAB)
+        .unwrap();
+    assert_eq!(ambig["params"]["level"], "error");
+    assert!(
+        ambig["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous"),
+        "{ambig}"
+    );
+
+    actor.outbox.clear();
+    actor.run_slash(DEFAULT_TAB, "skills", "read repo:dup");
+    let repo_dup_read = patch_text(&actor.outbox, DEFAULT_TAB);
+    assert!(repo_dup_read.contains("<untrusted_skill id=\\\"repo:dup\\\""));
+    assert!(repo_dup_read.contains("from repo"), "{repo_dup_read}");
+
+    // Tab t2 (sub/) is untrusted: lists user: only and refuses /skills read sub-only.
+    let t2 = actor
+        .tab_open(&json!({"cwd": "sub"}))
+        .expect("open sub tab")
+        .get("tab")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    actor.outbox.clear();
+    actor.run_slash(&t2, "skills", "");
+    let t2_list = patch_text(&actor.outbox, &t2);
+    assert!(t2_list.contains("user:guide"), "{t2_list}");
+    assert!(
+        t2_list.contains("untrusted: awaiting approval"),
+        "{t2_list}"
+    );
+    assert!(!t2_list.contains("Untrusted sub skill"), "{t2_list}");
+
+    actor.outbox.clear();
+    actor.run_slash(&t2, "skills", "read sub-only");
+    let t2_err = actor
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "notify" && m["params"]["tab"] == t2)
+        .unwrap();
+    assert_eq!(t2_err["params"]["level"], "error");
+    assert!(
+        t2_err["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not loaded"),
+        "{t2_err}"
+    );
+
+    // Path traversal or invalid subcommand produces error notice.
+    actor.outbox.clear();
+    actor.run_slash(DEFAULT_TAB, "skills", "read ../secret");
+    let bad_err = actor
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "notify" && m["params"]["tab"] == DEFAULT_TAB)
+        .unwrap();
+    assert_eq!(bad_err["params"]["level"], "error");
 }

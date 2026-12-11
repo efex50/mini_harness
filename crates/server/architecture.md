@@ -100,7 +100,7 @@ Every file under `crates/server/src/`:
 | `admin/vnc.rs` | Single-use tunnel/VNC tickets and binary WebSocket relay; optional RFB screen recording. |
 | `admin/rdp.rs` | Optional RDP through a loopback `guacd`; Guacamole instruction framing, handshake, one-shot splice listener. |
 | `admin/recording.rs` | Shell recording store: `.cast` files, index, retention/size caps and async writer task. Format types, `CastWriter` and `Utf8ChunkDecoder` come from `harness_core::cast` (the decoder is re-exported). |
-| `admin/tools.rs` | JSON schemas for `admin_tokens`, `admin_connections`, `fleet`; read-only classification; stdio MCP bridge entry point. |
+| `admin/tools.rs` | JSON schemas for `admin_tokens`, `admin_connections`, `fleet`; `is_admin_mcp_tool` allowlist derived from `ADMIN_TOOL_NAMES` + `MAIN_TOOL_NAMES`; read-only classification; stdio MCP bridge entry point. |
 | `admin/main_api.rs` | HTTP handlers for provisioning, projects and Main Agent routes (e.g. `handoffs`). |
 | `admin/ratelimit.rs` | Per-token millitoken-bucket rate limiter for authenticated admin API requests. |
 | `admin/totp.rs` | Step-up TOTP 2FA (RFC 6238) with replay protection and single-use recovery codes. |
@@ -112,8 +112,11 @@ Every file under `crates/server/src/`:
 | `main_agent/schedule.rs` | One-shot and recurring Main Agent prompts. |
 | `main_agent/skills.rs` | Operator-managed `main:` and `project:` skills. |
 | `main_agent/store.rs` | Owner-only, symlink-refusing storage under `<data>/main_agent/`. |
+| `knowledge/` | FTS5 project knowledge base (`mod.rs`, `store.rs`, `sanitize.rs`, `chunk.rs`, `bootstrap.rs`): SQLite schema migration, `<data source="knowledge">` framing, `[[slug]]`/structured `wiki_links`, server-derived attribution. |
 | `telegram/mod.rs` | Telegram bot runtime and module tree. |
+| `telegram/commands.rs` | Single source of truth for slash commands and `setMyCommands` menu. |
 | `telegram/dispatch.rs` | Command parsing and handling (`status`, `workers`, `tasks`, `task`, `approvals`, `token(s)`, `cancel`, `mode`, `run`, `exec`, `ask`). |
+| `telegram/project_cmd.rs`, `telegram/projects_cmd.rs`, `telegram/project_route.rs` | `/project` listing & policy toggles (`net`/`podman`/`git`/`timeout`/`allow-outside-workspace`/`allow-all`), `/projects` management & chat-target routing. |
 | `telegram/media.rs` | Inbound media: bounded download, private storage, conversion to prompt text or ACP content blocks. |
 | `telegram/auth.rs` | Principal resolution; runs before any dispatch. |
 | `telegram/client.rs`, `poller.rs`, `ratelimit.rs`, `render.rs`, `session.rs`, `state.rs`, `types.rs`, `notify.rs`, `interact.rs`, `config.rs` | Bot API client, polling, rate limits, HTML rendering, sessions, persisted state, types, notifications, interactive replies and configuration. |
@@ -281,19 +284,21 @@ Browser ──/api/* (cookie+CSRF or bearer)──▶ AdminAuth
 
 `MainAgentHub` (`main_agent/mod.rs`) runs one persistent Main Agent built from `AdminAgent` with `AdminToolPolicy::main()`. It reads only its own redacted `events_tx` stream and never subscribes to the web assistant's `admin_events_tx`.
 
-- **`MainApprovalMode`**: `ask` (default), `auto-safe`, `auto-all`; set from Telegram `/mode main <mode>`.
+- **`MainApprovalMode`**: `ask` (default), `auto-safe`, `auto-all`; set from Telegram `/mode main <mode>`. `set_approval_mode` applies live immediately, auto-resolving matching in-flight pending approvals (subject to G11 level checks) and emitting `mode_changed`; `provision`, `update_request`, and `admin_tokens` are never skipped by `auto-all`.
 - **Handoffs** (`workflow.rs`): the executor for the Sans-IO `workflow_core::WorkflowRegistry`. Handoffs persist under `handoffs/`, design-loop state under `designs/<id>/`, and a project may have only one active handoff.
 - **Completion trigger** (event-driven, no polling): when a handoff reaches `done` or `failed`, the hub publishes `handoff_done` and `report_completion` starts a Main Agent turn that reports the result once the agent is idle. Adopted designs are reported through `PromptMain` instead.
-- **Tools** (`tools.rs`): MCP tools whose origins, permissions, escape policies and design targets are never taken from model arguments.
+- **Tools & Session Resilience** (`tools.rs`, `admin/agent.rs`): MCP tools whose origins, permissions, escape policies and design targets are never taken from model arguments. Internal orchestration/knowledge tools (`knowledge`, `main_memory`, `diagnostics`, `skill_read`, `bug_report`, `schedule`, `handoff`, `project` except `archive`, `telegram` reads/`notify`) run autonomously with audit trails. Non-admin ACP permission blocks are audited as `admin_agent.acp_blocked` without secrets; clean non-broken RPC/policy errors preserve the live ACP session, and `run_turn` uses an RAII finalization guard so failed turns cannot stall `busy`.
+- **Knowledge Base** (`knowledge/`): FTS5 project knowledge base with autonomous access for Main Agent and project Middle Managers (`manager_knowledge_call` / handoff ingest), server-derived attribution (`added_by`, `author_role`, `updated_by`, `updated_role`, timestamps), structured `wiki_links` + inline `[[slug]]` references with backlinks and cycle-safe traversal, idempotent SQLite schema migration, `<data source="knowledge">` framing, and metadata-only audit logs.
 - **Schedules** (`schedule.rs`): one-shot and recurring Main Agent prompts in `schedules.json`.
 - **Skills** (`skills.rs`): `main:` skills (`<data>/main_agent/skills/`, Main Agent only, never sent to a worker) and `project:` skills (`<data>/projects/<id>/skills/`, pushed only with that project's tasks).
 - **Store** (`store.rs`): owner-only, symlink-refusing storage for history, memory, the handoff ledger and design artifacts.
 
 ### 4.9 Projects, provisioning and Telegram
 
-- **Projects** (`projects.rs`): `ProjectRegistry` in `projects.json`. Humans alone write `permission` and `escape` (admin API with fresh step-up, and Telegram `/mode` for `permission`); no model-facing path can change them.
+- **Projects** (`projects.rs`): `ProjectRegistry` in `projects.json`. Humans alone write `permission` and `escape` (admin API with fresh step-up, and Telegram `/mode` or `/project` for `permission`/`escape`); no model-facing path can change them. `EscapePolicy.allow_outside_workspace` is human-only via `ProjectRegistry::set_allow_outside_workspace` (never accepted from `ProjectSpec` `create`/`update`), forwarded via `RunTaskParams.allow_outside_workspace`, and still bounded by the worker's `--allow-outside-workspace` flag and `<data>/accounts` hard-deny; it allows L2 auto-grant in `triage_scope` while L3 still requires human approval and `check_scope_path` denylist still applies.
 - **Provisioning** (`provision.rs`): `ProvisionBroker` in `provision.json`. An agent may only request; a human approves; the activation secret is minted at claim time and returned only to the claiming HTTP caller. No record, event or audit line holds a secret.
-- **Telegram** (`telegram/`): commands are parsed and handled in `dispatch.rs`, and only after `auth::resolve_principal` succeeds. `/mode` changes approval modes: `/mode main <ask|auto-safe|auto-all>` and `/mode <project_id> <ask|auto-read|plan|auto-all> [ttl]` (TTL capped at 30 days).
+- **Telegram** (`telegram/`): commands are parsed and handled in `dispatch.rs`, and only after `auth::resolve_principal` succeeds. `/mode` changes approval modes: `/mode main <ask|auto-safe|auto-all>` and `/mode <project_id> <ask|auto-read|plan|auto-all> [ttl]` (TTL capped at 30 days). `/project` (`list`, `help`, `net`, `podman`, `git`, `timeout`, `allow-outside-workspace`, `allow-all [ttl_mins]`) is Admin + private DM only and audited under `tg.project.policy`; `allow-all` sets `permission.mode = AutoAll` and never bypasses `provision`, `<data>/accounts` hard-deny, or secret redaction.
+- **Telegram approval cards** (`notify.rs::format_worker_approval_card_html`, enriched in `TelegramHub::notify` via `FleetState::get_approval` / `task_project_id`): show project/worker/tool/command, reason approval is needed, and untrusted notes, redacting secrets before HTML escaping; `Notify` chats never receive inline approval buttons.
 - **Inbound media** (`media.rs`): bounded download into a private `telegram_media/` directory (swept), sniffed, then converted to `<data>` text blocks or ACP content blocks. Media the Main Agent cannot read goes to the optional `[media_reader] vision` backend from `serve.toml`.
 - **Toolset**: `ToolGroup::Telegram` (`harness-core`) is opt-in only, requested by an explicit `@telegram` spec and never part of a preset.
 

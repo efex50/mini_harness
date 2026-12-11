@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use crate::telegram::config::DEFAULT_API_BASE;
 use crate::telegram::types::{
     AnswerCallbackQueryRequest, ApiResponse, BotCommand, BotMe, EditMessageTextRequest, FileInfo,
-    InlineKeyboardMarkup, Message, SendChatActionRequest, SendMessageRequest, Update,
+    InlineKeyboardMarkup, LinkPreviewOptions, Message, SendChatActionRequest, SendMessageRequest,
+    Update,
 };
 
 pub const POLL_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
@@ -97,6 +98,26 @@ pub enum TelegramError {
     Transport(String),
     /// Invalid caller input (e.g. oversized document or bad base URL).
     InvalidInput(String),
+}
+
+impl TelegramError {
+    /// Returns `true` when Telegram rejected a message due to HTML entity parsing failure
+    /// (`HTTP 400` / `error_code == 400` with `"can't parse entities"`).
+    pub fn is_parse_entities_error(&self) -> bool {
+        match self {
+            TelegramError::Api {
+                status,
+                error_code,
+                description,
+            } => {
+                (*status == 400 || *error_code == Some(400))
+                    && description
+                        .to_ascii_lowercase()
+                        .contains("can't parse entities")
+            }
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for TelegramError {
@@ -346,6 +367,28 @@ impl TelegramClient {
             parse_mode: "HTML",
             reply_to_message_id: reply_to,
             reply_markup,
+            link_preview_options: None,
+        };
+        self.post_json("sendMessage", &req, SEND_TIMEOUT, SEND_RESPONSE_MAX_BYTES)
+            .await
+    }
+
+    /// Sends an HTML message with no inline keyboard and link previews explicitly disabled.
+    pub async fn send_message_no_preview(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        html_text: String,
+    ) -> Result<Message, TelegramError> {
+        let req = SendMessageRequest {
+            chat_id,
+            message_thread_id: thread_id,
+            text: html_text,
+            parse_mode: "HTML",
+            reply_to_message_id: reply_to,
+            reply_markup: None,
+            link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
         };
         self.post_json("sendMessage", &req, SEND_TIMEOUT, SEND_RESPONSE_MAX_BYTES)
             .await

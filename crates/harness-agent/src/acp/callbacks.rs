@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -18,15 +20,20 @@ use crate::fleet::proto::AdvisorPolicy;
 use crate::history::HistoryStore;
 use crate::rpc::{IncomingNotification, IncomingRequest};
 use crate::skills::{SkillIndex, SkillSession};
+use crate::tools::browser::{BROWSER_TOOL, BrowserSlot};
+use crate::tools::container::{CONTAINER_RUN_TOOL, run_container_tool, workspace_project_id};
 use crate::tools::design::DesignCapture;
-use crate::tools::edit::write_atomic;
+use crate::tools::edit::{EditArgs, run_edit_skill, write_atomic, write_atomic_skill};
 use crate::tools::read::read_raw_slice;
-use crate::tools::scope::{ScopeRequestArgs, run_scope_request};
+use crate::tools::scope::run_scope_request_for;
 use crate::tools::shell::TerminalManager;
 use crate::tools::subagent_broker::{self, EscalationBinding, EscalationContext};
+use crate::tools::tg_reply::{run_tg_reply, with_tg_reply};
+use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL, run_web_tool};
 use crate::tools::{
     AdvisorRuntime, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, RemoteSubagentTarget, SCOPE_REQUEST_TOOL,
-    SKILL_READ_TOOL, ToolResult, WorkspaceGuard, execute_tool_with_allowed,
+    SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, TgReplySink, ToolResult, WorkspaceGuard,
+    execute_tool_with_allowed,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,9 +117,12 @@ pub struct CallbackHandler {
     extra_tools: HashSet<&'static str>,
     skills: StdMutex<SkillSession>,
     context: Option<EscalationContext>,
+    /// This session's isolated browser; empty until the first `browser` call.
+    browser: BrowserSlot,
     /// Escalation route of the running subagent task; `None` for top-level sessions.
     escalation: StdMutex<Option<EscalationBinding>>,
     design: StdMutex<Option<Arc<DesignCapture>>>,
+    tg_reply: Option<Arc<dyn TgReplySink>>,
     turn_assistant_buf: Arc<Mutex<String>>,
     history_recorder: Option<(HistoryStore, Arc<RwLock<String>>)>,
     subagent_depth: usize,
@@ -120,6 +130,8 @@ pub struct CallbackHandler {
     advisor_runtime: Option<Arc<AdvisorRuntime>>,
     suppress_replay: Arc<AtomicBool>,
     usage: Option<Arc<std::sync::Mutex<UsageStats>>>,
+    /// Account name this session is running under, propagated to child subagent calls.
+    account: Option<String>,
     /// Broker task of the session (0 = top level).
     broker_task: std::sync::atomic::AtomicU64,
 }
@@ -152,8 +164,10 @@ impl CallbackHandler {
             extra_tools: HashSet::new(),
             skills: StdMutex::new(SkillSession::default()),
             context: None,
+            browser: BrowserSlot::new(),
             escalation: StdMutex::new(None),
             design: StdMutex::new(None),
+            tg_reply: None,
             turn_assistant_buf,
             history_recorder,
             subagent_depth,
@@ -161,8 +175,14 @@ impl CallbackHandler {
             advisor_runtime: None,
             suppress_replay: Arc::new(AtomicBool::new(false)),
             usage: None,
+            account: None,
             broker_task: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn with_account(mut self, account: Option<String>) -> Self {
+        self.account = account;
+        self
     }
 
     pub fn with_usage_stats(mut self, usage: Arc<std::sync::Mutex<UsageStats>>) -> Self {
@@ -197,6 +217,21 @@ impl CallbackHandler {
         self
     }
 
+    /// Attaches an explicit Telegram reply sink to this session handler (`None` disables it).
+    pub fn with_tg_reply(mut self, sink: Option<Arc<dyn TgReplySink>>) -> Self {
+        if sink.is_some() {
+            self.extra_tools.insert(TELEGRAM_REPLY_TOOL);
+        } else {
+            self.extra_tools.remove(TELEGRAM_REPLY_TOOL);
+        }
+        self.tg_reply = sink;
+        self
+    }
+
+    pub fn has_tg_reply(&self) -> bool {
+        self.tg_reply.is_some()
+    }
+
     /// Skills `skill_read` serves; only reachable when the tool is among the extra tools.
     pub fn set_skill_index(&self, index: Arc<SkillIndex>) {
         self.skills
@@ -221,6 +256,11 @@ impl CallbackHandler {
 
     pub fn guard(&self) -> &WorkspaceGuard {
         &self.guard
+    }
+
+    /// Stops this session's browser container, if one is running.
+    pub async fn close_browser(&self) {
+        self.browser.close().await;
     }
 
     /// Routes this session's escalations as a subagent task. Permission prompts are emitted
@@ -266,6 +306,9 @@ impl CallbackHandler {
     }
 
     fn is_tool_allowed(&self, name: &str) -> bool {
+        if name == TELEGRAM_REPLY_TOOL {
+            return self.tg_reply.is_some() && self.extra_tools.contains(name);
+        }
         if EXTRA_TOOL_NAMES.contains(&name) {
             return self.extra_tools.contains(name);
         }
@@ -523,7 +566,9 @@ impl CallbackHandler {
             && EXTRA_TOOL_NAMES.contains(&name)
         {
             return Ok(
-                if mode == PermissionMode::Plan && name == SCOPE_REQUEST_TOOL {
+                if mode == PermissionMode::Plan
+                    && matches!(name, SCOPE_REQUEST_TOOL | CONTAINER_RUN_TOOL | BROWSER_TOOL)
+                {
                     reject_permission_response(&options)
                 } else {
                     allow_permission_response(&options)
@@ -544,27 +589,41 @@ impl CallbackHandler {
         }
 
         let tool_key = matched_harness.unwrap_or(title).to_string();
-        if self.always_allowed.lock().await.contains(&tool_key) {
+        let skill_edit_rel = extract_skill_edit_target(
+            title,
+            kind.as_deref(),
+            matched_harness,
+            raw_input,
+            tool_call,
+            self.guard.root(),
+        );
+        let is_skill_edit = skill_edit_rel.is_some();
+
+        if !is_skill_edit && self.always_allowed.lock().await.contains(&tool_key) {
             return Ok(allow_permission_response(&options));
         }
 
-        let auto_allow = match mode {
-            PermissionMode::Plan => unreachable!("plan handled above"),
-            PermissionMode::AutoAll => true,
-            PermissionMode::AutoRead => match matched_harness {
-                Some("ls" | "read" | "search") => true,
-                Some("subagent") => {
-                    is_subagent_advise_call(raw_input)
-                        || matches!(
-                            raw_input.get("permission").and_then(Value::as_str),
-                            None | Some("auto-read" | "plan")
-                        )
-                }
-                Some("fleet") => is_fleet_call_read_only(raw_input),
-                Some(_) => false,
-                None => kind.as_deref() == Some("read"),
-            },
-            PermissionMode::Ask => false,
+        let auto_allow = if is_skill_edit {
+            false
+        } else {
+            match mode {
+                PermissionMode::Plan => unreachable!("plan handled above"),
+                PermissionMode::AutoAll => true,
+                PermissionMode::AutoRead => match matched_harness {
+                    Some("ls" | "read" | "search") => true,
+                    Some("subagent") => {
+                        is_subagent_advise_call(raw_input)
+                            || matches!(
+                                raw_input.get("permission").and_then(Value::as_str),
+                                None | Some("auto-read" | "plan")
+                            )
+                    }
+                    Some("fleet") => is_fleet_call_read_only(raw_input),
+                    Some(_) => false,
+                    None => kind.as_deref() == Some("read"),
+                },
+                PermissionMode::Ask => false,
+            }
         };
 
         if auto_allow {
@@ -576,10 +635,19 @@ impl CallbackHandler {
         }
 
         let (tx, rx) = oneshot::channel();
+        let prompt_title = match &skill_edit_rel {
+            Some(rel) => format!("Edit skill file: {rel}"),
+            None => title.to_string(),
+        };
+        let prompt_kind = if is_skill_edit && kind.is_none() {
+            Some("edit".to_string())
+        } else {
+            kind
+        };
         let summary = summarize_json(raw_input);
         let prompt = PendingPermission {
-            title: title.to_string(),
-            kind,
+            title: prompt_title,
+            kind: prompt_kind,
             summary,
             options: options.clone(),
             input: tool_call.clone(),
@@ -595,8 +663,10 @@ impl CallbackHandler {
 
         match rx.await {
             Ok(PermissionDecision::AllowAlways(opt_id)) => {
-                self.always_allowed.lock().await.insert(tool_key);
-                if self.preapproval_applies(mode)
+                if !is_skill_edit {
+                    self.always_allowed.lock().await.insert(tool_key);
+                }
+                if (is_skill_edit || self.preapproval_applies(mode))
                     && let Some(name) = matched_harness
                 {
                     self.remember_preapproval(name, raw_input);
@@ -604,7 +674,7 @@ impl CallbackHandler {
                 Ok(selected_response(&opt_id))
             }
             Ok(PermissionDecision::SelectOption(opt_id)) => {
-                if self.preapproval_applies(mode)
+                if (is_skill_edit || self.preapproval_applies(mode))
                     && !opt_id.starts_with("reject")
                     && let Some(name) = matched_harness
                 {
@@ -625,6 +695,29 @@ impl CallbackHandler {
         input: &Value,
         is_read_only: bool,
     ) -> Result<(), (i64, String)> {
+        self.authorize_local_action_gated(
+            tool_key,
+            title,
+            kind,
+            summary,
+            input,
+            is_read_only,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize_local_action_gated(
+        &self,
+        tool_key: &str,
+        title: &str,
+        kind: Option<&str>,
+        summary: String,
+        input: &Value,
+        is_read_only: bool,
+        force_ask: bool,
+    ) -> Result<(), (i64, String)> {
         let mode = *self.permission_mode.read().await;
         if mode == PermissionMode::Plan {
             return if is_read_only {
@@ -633,14 +726,18 @@ impl CallbackHandler {
                 Err((-32000, PLAN_MODE_DENIAL.to_string()))
             };
         }
-        if self.always_allowed.lock().await.contains(tool_key) {
+        if !force_ask && self.always_allowed.lock().await.contains(tool_key) {
             return Ok(());
         }
 
-        let auto_allow = match mode {
-            PermissionMode::AutoAll => true,
-            PermissionMode::AutoRead => is_read_only,
-            PermissionMode::Plan | PermissionMode::Ask => false,
+        let auto_allow = if force_ask {
+            false
+        } else {
+            match mode {
+                PermissionMode::AutoAll => true,
+                PermissionMode::AutoRead => is_read_only,
+                PermissionMode::Plan | PermissionMode::Ask => false,
+            }
         };
         if auto_allow {
             return Ok(());
@@ -648,7 +745,9 @@ impl CallbackHandler {
 
         // D7: an ACP `session/request_permission` approval for the same harness tool and
         // arguments is a one-shot pre-approval; consume it instead of prompting again.
-        if self.preapproval_applies(mode) && self.consume_preapproval(tool_key, input) {
+        if (force_ask || self.preapproval_applies(mode))
+            && self.consume_preapproval(tool_key, input)
+        {
             return Ok(());
         }
 
@@ -659,7 +758,11 @@ impl CallbackHandler {
             ));
         }
 
-        let options = synthetic_permission_options();
+        let options = if force_ask {
+            skill_permission_options()
+        } else {
+            synthetic_permission_options()
+        };
         let (tx, rx) = oneshot::channel();
         let prompt = PendingPermission {
             title: title.to_string(),
@@ -679,17 +782,21 @@ impl CallbackHandler {
 
         match rx.await {
             Ok(PermissionDecision::AllowAlways(_)) => {
-                self.always_allowed
-                    .lock()
-                    .await
-                    .insert(tool_key.to_string());
+                if !force_ask {
+                    self.always_allowed
+                        .lock()
+                        .await
+                        .insert(tool_key.to_string());
+                }
                 Ok(())
             }
             Ok(PermissionDecision::SelectOption(opt_id)) if opt_id == "allow_always" => {
-                self.always_allowed
-                    .lock()
-                    .await
-                    .insert(tool_key.to_string());
+                if !force_ask {
+                    self.always_allowed
+                        .lock()
+                        .await
+                        .insert(tool_key.to_string());
+                }
                 Ok(())
             }
             Ok(PermissionDecision::SelectOption(opt_id)) if !opt_id.starts_with("reject") => Ok(()),
@@ -726,17 +833,34 @@ impl CallbackHandler {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'content' parameter".to_string()))?;
 
-        self.authorize_local_action(
+        let is_skill = is_skill_file_path(Path::new(path), self.guard.root());
+        let title = if is_skill {
+            format!(
+                "Edit skill file: {}",
+                skill_file_display_rel(Path::new(path), self.guard.root())
+            )
+        } else {
+            format!("fs/write_text_file: {path}")
+        };
+
+        self.authorize_local_action_gated(
             "edit",
-            &format!("fs/write_text_file: {path}"),
+            &title,
             Some("edit"),
             format!("Write {} bytes to {path}", content.len()),
             params,
             false,
+            is_skill,
         )
         .await?;
 
-        write_atomic(&self.guard, path, content).map_err(|e| (-32000, e.to_string()))?;
+        if is_skill {
+            let written = write_atomic_skill(&self.guard, path, content)
+                .map_err(|e| (-32000, e.to_string()))?;
+            self.refresh_skill_index_for_path(&written);
+        } else {
+            write_atomic(&self.guard, path, content).map_err(|e| (-32000, e.to_string()))?;
+        }
         Ok(json!({}))
     }
 
@@ -904,15 +1028,31 @@ impl CallbackHandler {
                 _ => false,
             }
         };
+        let skill_rel = if name == "edit" {
+            arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|p| is_skill_file_path(Path::new(p), self.guard.root()))
+                .map(|p| skill_file_display_rel(Path::new(p), self.guard.root()))
+        } else {
+            None
+        };
+        let is_skill_edit = skill_rel.is_some();
+        let perm_title = match &skill_rel {
+            Some(rel) => format!("Edit skill file: {rel}"),
+            None => format!("mini-harness/{name}"),
+        };
+
         let summary = summarize_json(&arguments);
         if let Err((_, denial)) = self
-            .authorize_local_action(
+            .authorize_local_action_gated(
                 &name,
-                &format!("mini-harness/{name}"),
+                &perm_title,
                 Some(if is_read_only { "read" } else { "edit" }),
                 summary.clone(),
                 &arguments,
                 is_read_only,
+                is_skill_edit,
             )
             .await
         {
@@ -927,24 +1067,45 @@ impl CallbackHandler {
             }));
         }
 
-        let task = Some(self.broker_task.load(Ordering::SeqCst)).filter(|t| *t != 0);
-        let parent_allowed_tools = self.allowed_tools_vec();
-        let res = subagent_broker::with_escalation_context(
-            self.child_context(),
-            subagent_broker::CURRENT_TASK.scope(
-                task,
-                Box::pin(execute_tool_with_allowed(
-                    &self.guard,
-                    &name,
-                    arguments.clone(),
-                    self.subagent_depth,
-                    self.remote_target.clone(),
-                    self.advisor_runtime.clone(),
-                    parent_allowed_tools,
-                )),
-            ),
-        )
-        .await;
+        let res = if is_skill_edit {
+            let edited_path = arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let res = execute_approved_skill_edit(&self.guard, arguments.clone());
+            if !res.is_error
+                && let Some(raw_path) = edited_path
+                && let Ok(resolved) = self.guard.resolve_existing(&raw_path)
+            {
+                self.refresh_skill_index_for_path(&resolved);
+            }
+            res
+        } else {
+            let task = Some(self.broker_task.load(Ordering::SeqCst)).filter(|t| *t != 0);
+            let parent_allowed_tools = self.allowed_tools_vec();
+            crate::accounts::with_parent_account(
+                self.account.clone(),
+                subagent_broker::with_escalation_context(
+                    self.child_context(),
+                    subagent_broker::CURRENT_TASK.scope(
+                        task,
+                        with_tg_reply(
+                            None,
+                            Box::pin(execute_tool_with_allowed(
+                                &self.guard,
+                                &name,
+                                arguments.clone(),
+                                self.subagent_depth,
+                                self.remote_target.clone(),
+                                self.advisor_runtime.clone(),
+                                parent_allowed_tools,
+                            )),
+                        ),
+                    ),
+                ),
+            )
+            .await
+        };
         let exec_summary = if summary.is_empty() {
             truncate_chars(&res.output, 120)
         } else {
@@ -984,6 +1145,22 @@ impl CallbackHandler {
 }
 
 impl CallbackHandler {
+    /// Updates the session's `SkillIndex` entry when an approved edit modifies a repo skill.
+    fn refresh_skill_index_for_path(&self, path: &Path) {
+        if let Err(err) = self
+            .skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh_repo_entry(path)
+        {
+            tracing::warn!(
+                target: "mh::skills",
+                "failed to refresh skill index for {}: {err:#}",
+                path.display()
+            );
+        }
+    }
+
     /// `skill_read`. The emitted summary carries only the id, so skill text never reaches
     /// progress streams or event logs.
     fn handle_skill_read(&self, name: String, arguments: &Value) -> Value {
@@ -1007,24 +1184,126 @@ impl CallbackHandler {
         json!({ "output": output, "isError": is_error })
     }
 
-    /// `scope_request`, `design_review`, `design_edit` and `skill_read`.
-    async fn handle_extra_tool(&self, name: String, arguments: Value, plan_mode: bool) -> Value {
-        if name == SKILL_READ_TOOL {
-            return self.handle_skill_read(name, &arguments);
-        }
-        let res = if name == SCOPE_REQUEST_TOOL {
+    /// `web_search`, `web_fetch` and `browser`. The emitted summary never carries page content,
+    /// typed text or images.
+    async fn handle_web_tool(&self, name: String, arguments: Value, plan_mode: bool) -> Value {
+        let mut images = Vec::new();
+        let subject = ["query", "url", "action"]
+            .iter()
+            .find_map(|k| arguments.get(*k).and_then(Value::as_str))
+            .map(|s| truncate_chars(&harness_core::fleet::redact::redact_secrets(s), 120))
+            .unwrap_or_default();
+        let res = if name == BROWSER_TOOL {
             if plan_mode {
                 ToolResult::err(PLAN_MODE_DENIAL)
             } else {
-                match serde_json::from_value::<ScopeRequestArgs>(arguments) {
-                    Ok(args) => {
-                        let broker = subagent_broker::broker();
-                        match run_scope_request(&broker, &self.escalation_binding(), args).await {
-                            Ok(out) => ToolResult::ok(out),
-                            Err(err) => ToolResult::err(format!("{err:#}")),
-                        }
+                // The grant is the approval: no second prompt.
+                match Box::pin(self.browser.run(self.guard.scope(), &arguments)).await {
+                    Ok(out) => {
+                        images = out.images;
+                        ToolResult::ok(out.text)
                     }
-                    Err(e) => ToolResult::err(format!("invalid arguments for {name}: {e}")),
+                    Err(err) => ToolResult::err(format!("{err:#}")),
+                }
+            }
+        } else {
+            // Read-only, so only `ask` mode prompts.
+            let authorized = self
+                .authorize_local_action(
+                    &name,
+                    &format!("mini-harness/{name}"),
+                    Some("read"),
+                    summarize_json(&arguments),
+                    &arguments,
+                    true,
+                )
+                .await;
+            match authorized {
+                Err((_, denial)) => ToolResult::err(denial),
+                Ok(()) => match run_web_tool(&name, self.guard.scope(), &arguments).await {
+                    Ok(out) => ToolResult::ok(out),
+                    Err(err) => ToolResult::err(format!("{err:#}")),
+                },
+            }
+        };
+        self.emit(HarnessEvent::HarnessToolExecuted {
+            name,
+            summary: subject,
+            is_error: res.is_error,
+        });
+        let mut payload = json!({ "output": res.output, "isError": res.is_error });
+        if !images.is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            let blocks: Vec<Value> = images
+                .iter()
+                .map(|(mime, bytes)| {
+                    json!({
+                        "mimeType": mime,
+                        "data": harness_core::fleet::proto::b64_encode(bytes),
+                    })
+                })
+                .collect();
+            obj.insert("images".to_string(), Value::Array(blocks));
+        }
+        payload
+    }
+
+    /// `telegram_reply`. The emitted summary never carries message content.
+    async fn handle_tg_reply(&self, name: String, arguments: &Value) -> Value {
+        let res = match &self.tg_reply {
+            Some(sink) => run_tg_reply(sink.as_ref(), arguments).await,
+            None => ToolResult::err("telegram_reply is not enabled for this session"),
+        };
+        let summary = if res.is_error {
+            truncate_chars(&res.output, 120)
+        } else {
+            "sent".to_string()
+        };
+        self.emit(HarnessEvent::HarnessToolExecuted {
+            name,
+            summary,
+            is_error: res.is_error,
+        });
+        json!({ "output": res.output, "isError": res.is_error })
+    }
+
+    /// The opt-in tools: `scope_request`, `container_run`, the web tools, the design tools,
+    /// `skill_read`, and `telegram_reply`.
+    async fn handle_extra_tool(&self, name: String, arguments: Value, plan_mode: bool) -> Value {
+        if name == TELEGRAM_REPLY_TOOL {
+            return self.handle_tg_reply(name, &arguments).await;
+        }
+        if name == SKILL_READ_TOOL {
+            return self.handle_skill_read(name, &arguments);
+        }
+        if matches!(
+            name.as_str(),
+            WEB_SEARCH_TOOL | WEB_FETCH_TOOL | BROWSER_TOOL
+        ) {
+            return self.handle_web_tool(name, arguments, plan_mode).await;
+        }
+        let res = if name == SCOPE_REQUEST_TOOL || name == CONTAINER_RUN_TOOL {
+            if plan_mode {
+                ToolResult::err(PLAN_MODE_DENIAL)
+            } else {
+                let broker = subagent_broker::broker();
+                let binding = self.escalation_binding();
+                let result = if name == SCOPE_REQUEST_TOOL {
+                    run_scope_request_for(&broker, &binding, self.browser.holder(), arguments).await
+                } else {
+                    let project_id = workspace_project_id(self.guard.root());
+                    Box::pin(run_container_tool(
+                        &self.guard,
+                        &arguments,
+                        &project_id,
+                        (&broker, &binding),
+                    ))
+                    .await
+                };
+                match result {
+                    Ok(out) => ToolResult::ok(out),
+                    Err(err) => ToolResult::err(format!("{err:#}")),
                 }
             }
         } else {
@@ -1197,6 +1476,230 @@ fn synthetic_permission_options() -> Vec<PermissionOption> {
             kind: "reject_once".to_string(),
         },
     ]
+}
+
+fn skill_permission_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption {
+            option_id: "allow_once".to_string(),
+            name: "Allow once".to_string(),
+            kind: "allow_once".to_string(),
+        },
+        PermissionOption {
+            option_id: "reject_once".to_string(),
+            name: "Reject".to_string(),
+            kind: "reject_once".to_string(),
+        },
+    ]
+}
+
+/// Returns `true` when `path` targets a skill directory or `SKILL.md` under `.mini_harness/`.
+pub fn is_skill_file_path(path: &Path, workspace_root: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_root = lexical_normalize_path(workspace_root);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        norm_root.join(path)
+    };
+    let norm_path = lexical_normalize_path(&candidate);
+    let rel = norm_path.strip_prefix(&norm_root).unwrap_or(&norm_path);
+    has_skill_path_components(rel)
+}
+
+fn skill_file_display_rel(path: &Path, workspace_root: &Path) -> String {
+    let norm_root = lexical_normalize_path(workspace_root);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        norm_root.join(path)
+    };
+    let norm_path = lexical_normalize_path(&candidate);
+    let rel = norm_path.strip_prefix(&norm_root).unwrap_or(&norm_path);
+    let display = rel.display().to_string();
+    if display.is_empty() {
+        path.display().to_string()
+    } else {
+        display
+    }
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => stack.push(comp),
+            },
+            Component::RootDir | Component::Prefix(_) => {
+                stack.clear();
+                stack.push(comp);
+            }
+            Component::Normal(_) => stack.push(comp),
+        }
+    }
+    stack.iter().collect()
+}
+
+fn has_skill_path_components(path: &Path) -> bool {
+    let names: Vec<&OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if names
+        .windows(2)
+        .any(|w| w[0] == ".mini_harness" && w[1] == "skills")
+        || names
+            .windows(3)
+            .any(|w| w[0] == ".mini_harness" && w[1] == "manager" && w[2] == "skills")
+    {
+        return true;
+    }
+    names.iter().any(|n| *n == OsStr::new(".mini_harness"))
+        && path.file_name() == Some(OsStr::new("SKILL.md"))
+}
+
+fn title_looks_file_mutating(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "edit"
+                    | "write"
+                    | "patch"
+                    | "multiedit"
+                    | "notebookedit"
+                    | "replace"
+                    | "create"
+                    | "delete"
+                    | "rm"
+            )
+        })
+}
+
+fn collect_candidate_paths(raw_input: &Value, tool_call: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    const PATH_KEYS: &[&str] = &[
+        "path",
+        "file_path",
+        "filePath",
+        "target_file",
+        "TargetFile",
+        "file",
+        "notebook_path",
+        "destination",
+        "to",
+    ];
+    if let Some(obj) = raw_input.as_object() {
+        for key in PATH_KEYS {
+            if let Some(val) = obj.get(*key).and_then(Value::as_str)
+                && !val.trim().is_empty()
+            {
+                out.push(val.to_string());
+            }
+        }
+        for arr_key in ["paths", "files", "edits"] {
+            if let Some(items) = obj.get(arr_key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        out.push(s.to_string());
+                    } else if let Some(item_obj) = item.as_object() {
+                        for key in PATH_KEYS {
+                            if let Some(val) = item_obj.get(*key).and_then(Value::as_str)
+                                && !val.trim().is_empty()
+                            {
+                                out.push(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for patch_key in ["patch", "diff"] {
+            if let Some(patch_text) = obj.get(patch_key).and_then(Value::as_str) {
+                for line in patch_text.lines() {
+                    let candidate = line
+                        .strip_prefix("+++ ")
+                        .or_else(|| line.strip_prefix("--- "))
+                        .map(|p| {
+                            p.strip_prefix("b/")
+                                .or_else(|| p.strip_prefix("a/"))
+                                .unwrap_or(p)
+                        })
+                        .or_else(|| line.strip_prefix("*** Update File: "))
+                        .or_else(|| line.strip_prefix("*** Add File: "))
+                        .or_else(|| line.strip_prefix("*** Delete File: "));
+                    if let Some(p) = candidate
+                        && !p.trim().is_empty()
+                        && p != "/dev/null"
+                    {
+                        out.push(p.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(locs) = tool_call.get("locations").and_then(Value::as_array) {
+        for loc in locs {
+            if let Some(s) = loc.as_str() {
+                out.push(s.to_string());
+            } else if let Some(p) = loc.get("path").and_then(Value::as_str)
+                && !p.trim().is_empty()
+            {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn extract_skill_edit_target(
+    title: &str,
+    kind: Option<&str>,
+    matched_harness: Option<&str>,
+    raw_input: &Value,
+    tool_call: &Value,
+    workspace_root: &Path,
+) -> Option<String> {
+    let is_mutating = match matched_harness {
+        Some("edit") => true,
+        Some(_) => false,
+        None => {
+            !matches!(kind, Some("read" | "search"))
+                && (matches!(kind, Some("edit" | "write" | "patch" | "delete"))
+                    || title_looks_file_mutating(title))
+        }
+    };
+    if !is_mutating {
+        return None;
+    }
+    collect_candidate_paths(raw_input, tool_call)
+        .into_iter()
+        .find(|p| is_skill_file_path(Path::new(p), workspace_root))
+        .map(|p| skill_file_display_rel(Path::new(&p), workspace_root))
+}
+
+fn execute_approved_skill_edit(guard: &WorkspaceGuard, arguments: Value) -> ToolResult {
+    let parsed: EditArgs = match serde_json::from_value(arguments) {
+        Ok(v) => v,
+        Err(e) => return ToolResult::err(format!("invalid arguments for edit: {e}")),
+    };
+    match run_edit_skill(guard, parsed) {
+        Ok(output) => ToolResult::ok(output),
+        Err(err) => ToolResult::err(format!("{err:#}")),
+    }
 }
 
 fn selected_response(option_id: &str) -> Value {
@@ -2273,5 +2776,369 @@ mod tests {
             err.1
         );
         assert!(!dir.path().join("b.txt").exists());
+    }
+
+    struct CallbackTestSink(std::sync::Mutex<Vec<String>>);
+
+    impl TgReplySink for CallbackTestSink {
+        fn send(&self, text: String) -> crate::tools::TgReplyFuture<'_> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(text);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tg_reply_disabled_when_none_and_enabled_when_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handler, mut rx) = test_handler_with_tools(dir.path(), false);
+        assert!(!handler.has_tg_reply());
+        assert!(!handler.is_tool_allowed(TELEGRAM_REPLY_TOOL));
+
+        // Even if extra_tools mentions telegram_reply, a missing sink keeps it disabled.
+        let forged = test_handler_with_tools(dir.path(), false)
+            .0
+            .with_extra_tools(&[TELEGRAM_REPLY_TOOL]);
+        assert!(!forged.is_tool_allowed(TELEGRAM_REPLY_TOOL));
+        let err = forged
+            .handle_harness_tool_call(&json!({
+                "name": "telegram_reply",
+                "arguments": { "text": "nope" }
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, -32602);
+
+        let perm_denied = handler
+            .handle_request_permission(&permission_request(
+                "mcp__mini-harness__telegram_reply",
+                "execute",
+                json!({ "text": "nope" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(perm_denied["outcome"]["optionId"], "reject_once");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            HarnessEvent::BlockedBuiltinTool { .. }
+        ));
+
+        let sink = Arc::new(CallbackTestSink(std::sync::Mutex::new(Vec::new())));
+        let (enabled, mut enabled_rx) = test_handler_with_tools(dir.path(), false);
+        let enabled = enabled.with_tg_reply(Some(Arc::clone(&sink) as Arc<dyn TgReplySink>));
+        assert!(enabled.has_tg_reply());
+        assert!(enabled.is_tool_allowed(TELEGRAM_REPLY_TOOL));
+
+        let perm_ok = enabled
+            .handle_request_permission(&permission_request(
+                "mcp__mini-harness__telegram_reply",
+                "execute",
+                json!({ "text": "secret body" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(perm_ok["outcome"]["optionId"], "allow_once");
+
+        let res = enabled
+            .handle_harness_tool_call(&json!({
+                "name": "telegram_reply",
+                "arguments": { "text": "secret body" }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res["isError"], false, "{res}");
+        assert_eq!(res["output"], "sent");
+        assert_eq!(*sink.0.lock().unwrap(), vec!["secret body"]);
+
+        assert!(matches!(
+            enabled_rx.try_recv().unwrap(),
+            HarnessEvent::HarnessToolExecuted {
+                ref name,
+                ref summary,
+                is_error: false
+            } if name == TELEGRAM_REPLY_TOOL && summary == "sent"
+        ));
+    }
+
+    #[test]
+    fn skill_file_path_detection() {
+        let ws = Path::new("/tmp/workspace");
+        assert!(is_skill_file_path(
+            Path::new(".mini_harness/skills/foo/SKILL.md"),
+            ws
+        ));
+        assert!(is_skill_file_path(
+            Path::new(".mini_harness/manager/skills/bar/SKILL.md"),
+            ws
+        ));
+        assert!(is_skill_file_path(
+            Path::new("/tmp/workspace/.mini_harness/skills/foo/SKILL.md"),
+            ws
+        ));
+        assert!(is_skill_file_path(
+            Path::new("./sub/../.mini_harness/skills/foo/notes.txt"),
+            ws
+        ));
+        assert!(is_skill_file_path(
+            Path::new(".mini_harness/custom/SKILL.md"),
+            ws
+        ));
+
+        assert!(!is_skill_file_path(Path::new("src/main.rs"), ws));
+        assert!(!is_skill_file_path(Path::new("skills/foo/SKILL.md"), ws));
+        assert!(!is_skill_file_path(
+            Path::new(".mini_harness/designs/d.md"),
+            ws
+        ));
+        assert!(!is_skill_file_path(Path::new(""), ws));
+    }
+
+    fn interactive_handler_in_mode(
+        dir: &Path,
+        mode: PermissionMode,
+        allow_agent_tools: bool,
+    ) -> (Arc<CallbackHandler>, mpsc::UnboundedReceiver<HarnessEvent>) {
+        let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(mode)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            allow_agent_tools,
+            tx,
+            true,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        );
+        (Arc::new(handler), rx)
+    }
+
+    #[tokio::test]
+    async fn edit_skill_file_under_auto_all_requires_approval_and_refreshes_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(".mini_harness/skills/foo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_path,
+            "---\nname: foo\ndescription: test skill\n---\noriginal body\n",
+        )
+        .unwrap();
+
+        let (entries, _) = crate::skills::repo_skills(dir.path()).unwrap();
+        let (handler, mut rx) =
+            interactive_handler_in_mode(dir.path(), PermissionMode::AutoAll, false);
+        handler.set_skill_index(Arc::new(SkillIndex::new(entries)));
+
+        // Even if "edit" was previously always-allowed, skill edits must still prompt.
+        handler
+            .always_allowed
+            .lock()
+            .await
+            .insert("edit".to_string());
+
+        // 1. Denied in AutoAll mode: must prompt and reject without modifying disk.
+        let h_deny = Arc::clone(&handler);
+        let deny_task = tokio::spawn(async move {
+            h_deny
+                .handle_harness_tool_call(&json!({
+                    "name": "edit",
+                    "arguments": {
+                        "path": ".mini_harness/skills/foo/SKILL.md",
+                        "old_text": "original body",
+                        "new_text": "denied body"
+                    }
+                }))
+                .await
+                .unwrap()
+        });
+        let pending = recv_permission(&mut rx).await;
+        assert_eq!(
+            pending.title,
+            "Edit skill file: .mini_harness/skills/foo/SKILL.md"
+        );
+        assert!(
+            pending
+                .options
+                .iter()
+                .all(|o| o.option_id != "allow_always"),
+            "skill prompts should not offer allow_always"
+        );
+        pending.reply.send(PermissionDecision::Reject).unwrap();
+        let denied_res = deny_task.await.unwrap();
+        assert_eq!(denied_res["isError"], true);
+        assert!(
+            std::fs::read_to_string(&skill_path)
+                .unwrap()
+                .contains("original body")
+        );
+
+        // 2. Approved in AutoAll mode: prompts, writes on approval, and refreshes SkillIndex.
+        let h_allow = Arc::clone(&handler);
+        let allow_task = tokio::spawn(async move {
+            h_allow
+                .handle_harness_tool_call(&json!({
+                    "name": "edit",
+                    "arguments": {
+                        "path": ".mini_harness/skills/foo/SKILL.md",
+                        "old_text": "original body",
+                        "new_text": "approved body"
+                    }
+                }))
+                .await
+                .unwrap()
+        });
+        let pending = recv_permission(&mut rx).await;
+        assert_eq!(
+            pending.title,
+            "Edit skill file: .mini_harness/skills/foo/SKILL.md"
+        );
+        pending
+            .reply
+            .send(PermissionDecision::SelectOption("allow_once".into()))
+            .unwrap();
+        let ok_res = allow_task.await.unwrap();
+        assert_eq!(ok_res["isError"], false, "{ok_res}");
+        assert!(
+            std::fs::read_to_string(&skill_path)
+                .unwrap()
+                .contains("approved body")
+        );
+
+        // Subsequent skill_read sees the updated body without failing changed_since_index.
+        let read_res =
+            handler.handle_skill_read(SKILL_READ_TOOL.to_string(), &json!({ "id": "repo:foo" }));
+        assert_eq!(read_res["isError"], false, "{read_res}");
+        let read_json: Value = serde_json::from_str(read_res["output"].as_str().unwrap()).unwrap();
+        assert_eq!(read_json["changed_since_index"], false);
+        assert!(
+            read_json["body"]
+                .as_str()
+                .unwrap()
+                .contains("approved body")
+        );
+
+        // 3. Ordinary file edit under AutoAll is still auto-approved without prompting.
+        std::fs::write(dir.path().join("src_file.txt"), "before\n").unwrap();
+        let normal_res = handler
+            .handle_harness_tool_call(&json!({
+                "name": "edit",
+                "arguments": {
+                    "path": "src_file.txt",
+                    "old_text": "before",
+                    "new_text": "after"
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(normal_res["isError"], false, "{normal_res}");
+        assert_no_permission_prompt(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn manager_skill_and_acp_permission_gates_require_approval_in_auto_all_and_auto_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr_skill_dir = dir.path().join(".mini_harness/manager/skills/bar");
+        std::fs::create_dir_all(&mgr_skill_dir).unwrap();
+        let mgr_skill_path = mgr_skill_dir.join("SKILL.md");
+        std::fs::write(
+            &mgr_skill_path,
+            "---\nname: bar\ndescription: manager skill\n---\nold\n",
+        )
+        .unwrap();
+
+        for mode in [PermissionMode::AutoAll, PermissionMode::AutoRead] {
+            let (handler, mut rx) = interactive_handler_in_mode(dir.path(), mode, true);
+
+            // Built-in Write/Edit permission request targeting manager skill must prompt even in AutoAll.
+            let h_perm = Arc::clone(&handler);
+            let perm_req = permission_request(
+                "Edit",
+                "edit",
+                json!({ "file_path": ".mini_harness/manager/skills/bar/SKILL.md" }),
+            );
+            let perm_task =
+                tokio::spawn(
+                    async move { h_perm.handle_request_permission(&perm_req).await.unwrap() },
+                );
+            let pending = recv_permission(&mut rx).await;
+            assert_eq!(
+                pending.title,
+                "Edit skill file: .mini_harness/manager/skills/bar/SKILL.md"
+            );
+            pending.reply.send(PermissionDecision::Reject).unwrap();
+            let resp = perm_task.await.unwrap();
+            assert_eq!(resp["outcome"]["optionId"], "reject_once");
+
+            // ACP mini-harness/edit pre-approval flows through handle_harness_tool_call without double-prompting.
+            let h_mcp = Arc::clone(&handler);
+            let args = json!({
+                "path": ".mini_harness/manager/skills/bar/SKILL.md",
+                "old_text": "old",
+                "new_text": "new"
+            });
+            let mcp_req = permission_request("mini-harness/edit", "edit", args.clone());
+            let mcp_task =
+                tokio::spawn(
+                    async move { h_mcp.handle_request_permission(&mcp_req).await.unwrap() },
+                );
+            let pending = recv_permission(&mut rx).await;
+            assert_eq!(
+                pending.title,
+                "Edit skill file: .mini_harness/manager/skills/bar/SKILL.md"
+            );
+            pending
+                .reply
+                .send(PermissionDecision::SelectOption("allow_once".into()))
+                .unwrap();
+            let mcp_resp = mcp_task.await.unwrap();
+            assert_eq!(mcp_resp["outcome"]["optionId"], "allow_once");
+
+            let exec_res = handler
+                .handle_harness_tool_call(&json!({ "name": "edit", "arguments": args }))
+                .await
+                .unwrap();
+            assert_eq!(exec_res["isError"], false, "{exec_res}");
+            assert_no_permission_prompt(&mut rx);
+            assert!(
+                std::fs::read_to_string(&mgr_skill_path)
+                    .unwrap()
+                    .contains("new")
+            );
+
+            // Reset for next mode iteration.
+            std::fs::write(
+                &mgr_skill_path,
+                "---\nname: bar\ndescription: manager skill\n---\nold\n",
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_mode_rejects_skill_edit_without_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, mut rx) = plan_handler(dir.path());
+        let res = h
+            .handle_harness_tool_call(&json!({
+                "name": "edit",
+                "arguments": {
+                    "path": ".mini_harness/skills/foo/SKILL.md",
+                    "new_text": "nope",
+                    "create_if_missing": true
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res["isError"], true);
+        assert_eq!(res["output"], PLAN_MODE_DENIAL);
+        no_prompt(&mut rx);
+        assert!(
+            !dir.path()
+                .join(".mini_harness/skills/foo/SKILL.md")
+                .exists()
+        );
     }
 }

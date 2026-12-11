@@ -28,7 +28,32 @@ impl TokenStore {
                 records.insert(rec.id.clone(), rec);
             }
         }
+        Self::init_with_records(path, None, records, cli_legacy, cli_worker, cli_ctl)
+    }
 
+    /// Initializes a token store backed by `db`.
+    pub fn new_with_db(
+        path: Option<PathBuf>,
+        cli_legacy: Option<String>,
+        cli_worker: Option<String>,
+        cli_ctl: Option<String>,
+        db: Arc<crate::db::ServerDb>,
+    ) -> anyhow::Result<Self> {
+        let mut records = HashMap::new();
+        for rec in db.load_tokens()? {
+            records.insert(rec.id.clone(), rec);
+        }
+        Self::init_with_records(path, Some(db), records, cli_legacy, cli_worker, cli_ctl)
+    }
+
+    fn init_with_records(
+        path: Option<PathBuf>,
+        db: Option<Arc<crate::db::ServerDb>>,
+        records: HashMap<String, TokenRecord>,
+        cli_legacy: Option<String>,
+        cli_worker: Option<String>,
+        cli_ctl: Option<String>,
+    ) -> anyhow::Result<Self> {
         // G8: refuse empty CLI secrets up front (an empty secret would authenticate anyone
         // presenting an empty token string) and warn about weak ones.
         for (name, val) in [
@@ -63,6 +88,7 @@ impl TokenStore {
         Ok(Self {
             inner: Mutex::new(TokenStoreInner {
                 path,
+                db,
                 records,
                 cli_legacy: make_cli("cli:legacy", "CLI --token", Role::Client, cli_legacy),
                 cli_worker: make_cli("cli:worker", "CLI --worker-token", Role::Worker, cli_worker),

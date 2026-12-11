@@ -376,6 +376,7 @@ impl WorkerRuntime {
             | "worker/lease_grant"
             | "worker/lease_revoke"
             | "worker/task_ended"
+            | "worker/probe_subdir"
             // Checked against --max-project-escape and [paths].deny by its handler.
             | "scope/grant" => Ok(()),
             "tunnel/open" => Err(denied(

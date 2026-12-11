@@ -117,7 +117,7 @@ export const NAV_TREE: NavGroup[] = [
       { route: '/tokens', label: 'Tokens', icon: I.tokens },
       { route: '/security', label: 'Security (2FA)', icon: I.shield },
       { route: '/audit', label: 'Audit', icon: I.audit },
-      { route: '/skills', label: 'Skills', icon: I.skills, minLevel: 'operator' },
+      { route: '/skills', label: 'Skills', icon: I.skills, minLevel: 'admin' },
     ],
   },
   {

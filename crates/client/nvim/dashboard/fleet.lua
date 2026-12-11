@@ -1,5 +1,9 @@
 -- Tab 2: Fleet & Pairing (workers + pending device pairings).
-local util = dofile((debug.getinfo(1, 'S').source:sub(2):gsub('[^/]+$', '')) .. 'util.lua')
+local dashboard_dir = vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p'))
+local safe = package.loaded['mh.safe'] or dofile(vim.fs.dirname(dashboard_dir) .. '/safe.lua')
+package.loaded['mh.safe'] = safe
+
+local util = safe.load('dashboard/util')
 
 local M = {}
 
@@ -49,7 +53,7 @@ end
 
 local function get_pairings(snap)
   local data = util.panel(snap, 'pairings')
-  return type(data.pairings) == 'table' and data.pairings or {}, data
+  return util.records(data.pairings), data
 end
 
 local function find_pairing(snap, id)

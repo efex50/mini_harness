@@ -324,6 +324,29 @@ impl SkillIndex {
         self.entries.is_empty()
     }
 
+    /// Re-reads, re-parses, and re-hashes the indexed `repo:` skill entry matching `path` after
+    /// an approved `edit` call. Unapproved/external disk modifications do not call this, so
+    /// [`SkillIndex::read_skill`] continues to refuse tampered repo skills via `changed_since_index`.
+    pub fn refresh_repo_entry(&mut self, path: &Path) -> Result<bool> {
+        for entry in &mut self.entries {
+            if entry.tier != SkillTier::Repo {
+                continue;
+            }
+            let SkillSource::Disk { base, rel } = &entry.source else {
+                continue;
+            };
+            if !paths_refer_to_same_file(&base.join(rel), path) {
+                continue;
+            }
+            let bytes = read_skill_file(base, rel)?;
+            let parsed = parse_skill(&bytes, &entry.meta.name)?;
+            entry.meta = parsed.meta;
+            entry.sha256 = sha256_hex(&bytes);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Loads one body, charging it against `budget` (the bytes this session may still read).
     pub fn read_skill(&self, id: &str, budget: &mut usize) -> Result<SkillRead> {
         let entry = self
@@ -377,6 +400,16 @@ impl SkillIndex {
             truncated: parsed.truncated,
             body,
         })
+    }
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
     }
 }
 
@@ -448,6 +481,40 @@ mod tests {
         assert!(msg.contains("changed on disk since indexing"), "{msg}");
         assert!(!msg.contains("injected body"), "{msg}");
         assert_eq!(budget, after_first, "refused read must not charge budget");
+    }
+
+    #[test]
+    fn refresh_repo_entry_rehashes_approved_edit_and_keeps_tamper_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(REPO_SKILLS_REL);
+        write_skill(&root, "audited", "", "initial body");
+        write_skill(&root, "other", "", "other body");
+
+        let (entries, _) = repo_skills(dir.path()).unwrap();
+        let mut index = SkillIndex::new(entries);
+
+        // Approved edit updates the file and refreshes only the targeted entry.
+        write_skill(&root, "audited", "", "approved body");
+        assert!(
+            index
+                .refresh_repo_entry(&root.join("audited").join(SKILL_FILE))
+                .unwrap()
+        );
+        assert!(
+            !index
+                .refresh_repo_entry(&dir.path().join("src/main.rs"))
+                .unwrap()
+        );
+
+        let mut budget = SESSION_READ_BUDGET;
+        let read = index.read_skill("repo:audited", &mut budget).unwrap();
+        assert!(!read.changed_since_index);
+        assert!(read.body.contains("approved body"));
+
+        // External tampering on disk without refresh must still be refused.
+        write_skill(&root, "other", "", "tampered body");
+        let err = index.read_skill("repo:other", &mut budget).unwrap_err();
+        assert!(format!("{err:#}").contains("changed on disk since indexing"));
     }
 
     #[cfg(unix)]

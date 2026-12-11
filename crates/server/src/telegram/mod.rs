@@ -3,23 +3,35 @@
 //! and interactive approval / `ask_human` resolution.
 
 mod accounts;
+pub mod acl;
+mod acl_cmd;
+pub(crate) mod acl_target;
 pub mod auth;
+pub(crate) mod bugs_cmd;
 pub mod client;
+pub(crate) mod commands;
 pub mod config;
 pub mod dispatch;
 pub mod interact;
 pub mod media;
 pub mod notify;
 pub mod poller;
+pub mod project_cmd;
+pub mod project_route;
+pub mod projects_cmd;
 pub mod ratelimit;
+pub mod relay;
 pub mod render;
 pub mod session;
 pub mod state;
+pub mod targets;
 #[cfg(test)]
 mod tests;
 pub mod types;
 mod update_cmd;
+pub mod yolo_cmd;
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,21 +49,23 @@ use crate::fleet::events::FleetEvent;
 use crate::fleet::proto::constant_time_eq;
 use crate::fleet::store_util::now_unix;
 use crate::fleet::tokens::AdminLevel;
-use crate::telegram::auth::{InboundRateLimiter, resolve_principal};
+use crate::telegram::acl::TelegramAcl;
+use crate::telegram::auth::{InboundRateLimiter, resolve_principal_with_acl};
 use crate::telegram::client::{BotToken, TelegramClient, TelegramError};
 use crate::telegram::config::{
     ChatRole, TelegramChatRule, TelegramConfig, TelegramMode, TelegramRuntimeSettings,
     TelegramUserRule, TokenSource, validate_and_normalize_chats, validate_approval_ttl,
     validate_max_sessions, validate_users,
 };
-use crate::telegram::dispatch::handle_authorized_update;
+use crate::telegram::dispatch::{handle_authorized_update, is_addressed_to_bot};
 use crate::telegram::interact::{
     AskError, ExternalTarget, HumanAnswer, InteractionKind, InteractionStore, PendingInteraction,
-    SWEEP_INTERVAL,
+    SWEEP_INTERVAL, format_resolved_card_html,
 };
 use crate::telegram::notify::{
-    AlertCoalescer, approval_allowed_users, chat_allows_approval_buttons, chat_subscribes_to,
-    coalesce_key_for, fleet_event_name, format_fleet_event_html,
+    AlertCoalescer, WorkerApprovalCardContext, approval_allowed_users,
+    chat_allows_approval_buttons, chat_subscribes_to, coalesce_key_for, fleet_event_name,
+    format_fleet_event_html, format_worker_approval_card_html,
 };
 use crate::telegram::poller::run_poller;
 use crate::telegram::ratelimit::OutboundRateLimiter;
@@ -64,15 +78,30 @@ const UPDATE_CHANNEL_CAP: usize = 128;
 /// Largest free-form text accepted by [`TelegramHub::notify_text`].
 pub const MAX_NOTIFY_TEXT_BYTES: usize = 16 * 1024;
 
-/// Minimal menu synced at startup.
-fn default_commands() -> Vec<BotCommand> {
-    vec![
-        BotCommand::new("status", "Fleet and agent status"),
-        BotCommand::new("approvals", "Pending approvals"),
-        BotCommand::new("cancel", "Cancel the running turn"),
-        BotCommand::new("mode", "Main agent ve proje izin modlarini gor/degistir"),
-        BotCommand::new("accounts", "Manage accounts, quota and usage"),
-    ]
+fn distinct_chat_ids(cfg: &TelegramConfig) -> Vec<i64> {
+    let mut chat_ids = Vec::new();
+    for chat in &cfg.chats {
+        if !chat_ids.contains(&chat.id) {
+            chat_ids.push(chat.id);
+        }
+    }
+    chat_ids
+}
+
+/// Best-effort startup menu sync: publishes `commands::menu_commands()` and clears stale
+/// per-chat overrides on configured chats so they never shadow the updated menu.
+async fn sync_commands_menu(cli: &TelegramClient, cfg: &TelegramConfig) {
+    if let Err(err) = cli.set_my_commands(&commands::menu_commands()).await {
+        eprintln!("[telegram] could not sync the command menu: {err}");
+    }
+    for chat_id in distinct_chat_ids(cfg) {
+        let scope = json!({ "type": "chat", "chat_id": chat_id });
+        if let Err(err) = cli.delete_my_commands_in_scope(Some(scope), None).await {
+            eprintln!(
+                "[telegram] could not clear per-chat command menu override for chat {chat_id}: {err}"
+            );
+        }
+    }
 }
 
 /// Target selector for [`TelegramHub::notify`] and [`TelegramHub::ask`].
@@ -153,6 +182,15 @@ pub struct TelegramHub {
     client: Option<TelegramClient>,
     rate_limiter: OutboundRateLimiter,
     inbound_limiter: InboundRateLimiter,
+    /// Dynamic chats/users and channel tokens, on top of the static configuration.
+    pub(crate) acl: TelegramAcl,
+    /// Per-chat / per-thread routing target (`Main` vs `Project`).
+    pub(crate) targets: Arc<targets::ChatTargetStore>,
+    /// Active direct Middle Manager task_ids keyed by `(chat_id, thread_id)` for `/cancel`.
+    project_tasks: Mutex<HashMap<(i64, Option<i64>), String>>,
+    /// Monotonic outbound message counter per `(chat_id, thread_id)` so active turns know when
+    /// an approval card, `ask_human`, or relay message landed after their working placeholder.
+    chat_send_seq: Mutex<HashMap<(i64, Option<i64>), u64>>,
     pub(crate) interactions: Arc<InteractionStore>,
     pub(crate) sessions: Arc<SessionPool>,
     /// In-flight `/accounts add` login processes awaiting a pasted code.
@@ -165,6 +203,7 @@ pub struct TelegramHub {
     webhook_dedup: Mutex<state::UpdateDedupRing>,
     metrics: Arc<Metrics>,
     shutdown_tx: watch::Sender<bool>,
+    yolo_main_gen: AtomicU64,
     _poller_lock: Mutex<Option<PollerLock>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -212,12 +251,65 @@ impl TelegramHub {
         let sessions = Arc::new(SessionPool::new(core.clone(), agent_cfg, cfg.max_sessions));
         let coalescer = AlertCoalescer::new(Duration::from_secs(cfg.coalesce_window_secs));
 
+        let acl = TelegramAcl::load(cfg.data_dir.as_deref());
+        if let Some(reason) = acl.load_error() {
+            eprintln!("[telegram] ignoring the dynamic ACL: {reason}");
+            core.audit.error(
+                "tg.acl_load_failed",
+                AuditActor::new("telegram"),
+                None,
+                json!({}),
+                reason,
+            );
+        }
+
+        let targets_path = cfg
+            .data_dir
+            .as_deref()
+            .map(|d| d.join(acl::ACL_DIR).join("chat_targets.json"));
+        let targets = Arc::new(targets::ChatTargetStore::open(targets_path)?);
+        let pruned = targets.prune_with(|chat_id, _thread_id, target| {
+            let chat_ok = if chat_id > 0 {
+                cfg.find_user(chat_id).is_some() || acl.dynamic_user(&cfg, chat_id).is_some()
+            } else {
+                let is_notify = cfg
+                    .chats
+                    .iter()
+                    .any(|c| c.id == chat_id && c.role == ChatRole::Notify)
+                    || acl.dynamic_chat_cap(&cfg, chat_id) == Some(acl::ChatCap::Notify);
+                acl.is_registered_chat(&cfg, chat_id) && !is_notify
+            };
+            if !chat_ok {
+                return false;
+            }
+            match target {
+                targets::ChatTarget::Main => true,
+                targets::ChatTarget::Project { project_id } => core
+                    .fleet
+                    .projects
+                    .get(project_id)
+                    .is_some_and(|p| p.status == crate::projects::ProjectStatus::Active),
+            }
+        });
+        for (key, target_id) in pruned {
+            core.audit.ok(
+                "tg.target.pruned",
+                AuditActor::new("telegram"),
+                Some(key),
+                json!({ "target": target_id }),
+            );
+        }
+
         let hub = Arc::new(Self {
             core: core.clone(),
             config: RwLock::new(cfg.clone()),
             client: client.clone(),
             rate_limiter: OutboundRateLimiter::new(),
             inbound_limiter: InboundRateLimiter::default(),
+            acl,
+            targets,
+            project_tasks: Mutex::new(HashMap::new()),
+            chat_send_seq: Mutex::new(HashMap::new()),
             interactions: Arc::new(InteractionStore::new()),
             sessions,
             pending_logins: Arc::new(accounts::PendingLogins::default()),
@@ -229,6 +321,7 @@ impl TelegramHub {
             webhook_dedup: Mutex::new(state::UpdateDedupRing::new(state::DEDUP_RING_CAPACITY)),
             metrics: Arc::new(Metrics::default()),
             shutdown_tx,
+            yolo_main_gen: AtomicU64::new(0),
             _poller_lock: Mutex::new(poller_lock),
             tasks: Mutex::new(Vec::new()),
         });
@@ -241,13 +334,20 @@ impl TelegramHub {
         {
             let hub_me = Arc::clone(&hub);
             spawned.push(tokio::spawn(async move {
-                if let Ok(me) = cli.get_me().await {
-                    hub_me.set_bot_identity(me.id, me.username);
-                    // Best-effort: a failing `setMyCommands` never affects the bridge.
-                    if let Err(err) = cli.set_my_commands(&default_commands()).await {
-                        eprintln!("[telegram] could not sync the command menu: {err}");
+                // Group mentions and replies stay closed until the identity is known.
+                let mut delay = Duration::from_secs(5);
+                let me = loop {
+                    match cli.get_me().await {
+                        Ok(me) => break me,
+                        Err(_) => {
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(Duration::from_secs(300));
+                        }
                     }
-                }
+                };
+                hub_me.set_bot_identity(me.id, me.username);
+                // Best-effort: a failing `setMyCommands` never affects the bridge.
+                sync_commands_menu(&cli, &hub_me.config()).await;
             }));
         }
 
@@ -327,7 +427,18 @@ impl TelegramHub {
             }));
         }
 
-        // 6. Long-poller task in Poll mode when enabled.
+        // 6. Dedicated bounded MM -> Telegram relay consumer (cap 64; NEVER `admin_events_tx`).
+        {
+            let (relay_tx, relay_rx) = mpsc::channel(relay::RELAY_CHANNEL_CAP);
+            let _ = core.fleet.set_tg_relay(relay_tx);
+            let hub_relay = Arc::clone(&hub);
+            let sd_relay = shutdown_rx.clone();
+            spawned.push(tokio::spawn(async move {
+                relay::run_relay_consumer(hub_relay, relay_rx, sd_relay).await;
+            }));
+        }
+
+        // 7. Long-poller task in Poll mode when enabled.
         if cfg.enabled
             && cfg.mode == TelegramMode::Poll
             && let (Some(cli), Some(st)) = (client, state_store)
@@ -466,14 +577,35 @@ impl TelegramHub {
 
     pub fn allowed_users_for_chat(&self, chat_id: i64, thread_id: Option<i64>) -> Vec<i64> {
         let cfg = self.config.read().expect("config lock poisoned");
-        match cfg.find_chat(chat_id, thread_id) {
+        let mut users = match cfg.find_chat(chat_id, thread_id) {
             Some(chat) => approval_allowed_users(chat, &cfg),
+            // Configured for other topics only.
+            None if TelegramAcl::is_static_chat(&cfg, chat_id) => return Vec::new(),
             None => Vec::new(),
+        };
+        // Buttons still enforce `min_level` against the tapping user's effective level.
+        for id in self.acl.extra_button_users(&cfg, chat_id) {
+            if !users.contains(&id) {
+                users.push(id);
+            }
         }
+        users
     }
 
     pub fn is_enabled(&self) -> bool {
         self.config.read().expect("config lock poisoned").enabled
+    }
+
+    pub(crate) fn bump_yolo_main_gen(&self) -> u64 {
+        self.yolo_main_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn yolo_main_gen(&self) -> u64 {
+        self.yolo_main_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub async fn shutdown(&self) {
@@ -499,17 +631,38 @@ impl TelegramHub {
         if !cfg_snapshot.enabled {
             return;
         }
-        let Some(principal) = resolve_principal(
+        if let Some(msg) = update.message.as_ref() {
+            if msg.chat.id < 0 {
+                let bot_username = self.bot_username();
+                // `/auth` is the only thing an unregistered group can say.
+                if let Some(token) = acl_cmd::parse_auth_command(msg, bot_username.as_deref()) {
+                    acl_cmd::handle_auth(self, &cfg_snapshot, update.update_id, msg, token).await;
+                    return;
+                }
+                if !self.acl.is_registered_chat(&cfg_snapshot, msg.chat.id) {
+                    self.metrics.updates_denied.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                // Talk between people is none of the bot's business: no reply, no audit.
+                if !is_addressed_to_bot(msg, self.bot_id(), bot_username.as_deref()) {
+                    return;
+                }
+            } else if acl_cmd::try_claim_binding(self, &cfg_snapshot, msg).await {
+                return;
+            }
+        }
+        let Some(principal) = resolve_principal_with_acl(
             &update,
             self.bot_id(),
             &cfg_snapshot,
+            Some(&self.acl),
             &self.core.audit,
             &self.inbound_limiter,
         ) else {
             self.metrics.updates_denied.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        handle_authorized_update(self, update, principal).await;
+        Box::pin(handle_authorized_update(self, update, principal)).await;
     }
 
     /// Handles `POST /telegram/webhook/<id>` with constant-time path and secret checks.
@@ -643,11 +796,77 @@ impl TelegramHub {
         self.notify(Target::AllSubscribed, &ev).await;
     }
 
+    fn fleet_event_external_target(ev: &FleetEvent) -> Option<ExternalTarget<'_>> {
+        match ev {
+            FleetEvent::WorkerApprovalRequested { approval_id, .. } => {
+                Some(ExternalTarget::WorkerApproval(approval_id))
+            }
+            FleetEvent::EnrollmentPending { worker_id, .. } => {
+                Some(ExternalTarget::Enrollment(worker_id))
+            }
+            FleetEvent::PairingPending { pair_id, .. } => Some(ExternalTarget::Pairing(pair_id)),
+            FleetEvent::ProvisionRequested { id, .. } => Some(ExternalTarget::Provision(id)),
+            _ => None,
+        }
+    }
+
+    fn is_fleet_event_still_pending(&self, ev: &FleetEvent) -> bool {
+        match ev {
+            FleetEvent::WorkerApprovalRequested { approval_id, .. } => self
+                .core
+                .fleet
+                .list_approvals()
+                .iter()
+                .any(|a| a.approval_id == *approval_id),
+            FleetEvent::ProvisionRequested { id, .. } => self
+                .core
+                .fleet
+                .provision
+                .get(id)
+                .is_some_and(|p| p.status == crate::provision::ProvisionStatus::PendingHuman),
+            FleetEvent::EnrollmentPending { worker_id, .. } => self
+                .core
+                .list_workers()
+                .iter()
+                .any(|w| w.id == *worker_id && w.status == "pending"),
+            FleetEvent::PairingPending { pair_id, .. } => {
+                self.core.list_pairings().iter().any(|p| p.id == *pair_id)
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) async fn cleanup_raced_approval_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        base_html: &str,
+    ) {
+        if !matches!(self.delete_message(chat_id, message_id).await, Ok(true)) {
+            let _ = self
+                .edit_html(
+                    chat_id,
+                    message_id,
+                    format_resolved_card_html(base_html, "ℹ️ Already resolved"),
+                    Some(InlineKeyboardMarkup::empty()),
+                )
+                .await;
+        }
+    }
+
     /// Sends an event notification to `target` respecting coalescing, chat event filters, and
     /// strict Admin-only approval button rules.
     pub async fn notify(&self, target: Target, ev: &FleetEvent) {
         let cfg = self.config.read().expect("config lock poisoned").clone();
         if !cfg.enabled || self.client.is_none() {
+            return;
+        }
+
+        let ext_target = Self::fleet_event_external_target(ev);
+        if let Some(ext) = ext_target
+            && (self.interactions.was_recently_resolved(ext)
+                || !self.is_fleet_event_still_pending(ev))
+        {
             return;
         }
 
@@ -666,8 +885,45 @@ impl TelegramHub {
         };
 
         let event_name = fleet_event_name(ev);
-        let html = format_fleet_event_html(ev, self.token_str(), prior_suppressed);
+        let html = match ev {
+            FleetEvent::WorkerApprovalRequested {
+                approval_id,
+                worker_id,
+                task_id,
+                owner,
+                title,
+                ..
+            } => {
+                let ctx = self.core.fleet.get_approval(approval_id).map(|ap| {
+                    let project_id = ap
+                        .scope
+                        .as_ref()
+                        .and_then(|s| s.project_id.clone())
+                        .or_else(|| self.core.fleet.task_project_id(&ap.task_id));
+                    WorkerApprovalCardContext {
+                        project_id,
+                        kind: ap.kind,
+                        summary: (!ap.summary.is_empty()).then_some(ap.summary),
+                        scope: ap.scope,
+                        recommendation: ap.recommendation,
+                    }
+                });
+                format_worker_approval_card_html(
+                    approval_id,
+                    worker_id,
+                    task_id.as_deref(),
+                    owner,
+                    title,
+                    ctx.as_ref(),
+                    self.token_str(),
+                )
+            }
+            _ => format_fleet_event_html(ev, self.token_str(), prior_suppressed),
+        };
         let mut chats = select_target_chats(&cfg, &target, Some(event_name));
+        if target == Target::AllSubscribed {
+            chats.extend(self.acl.notify_chats(&cfg));
+        }
         let mut ttl = Duration::from_secs(cfg.approval_ttl_secs);
         if let FleetEvent::ProvisionRequested { expires_at, .. } = ev {
             // A pending request needs a human: approval chats get it whatever their filter,
@@ -684,6 +940,12 @@ impl TelegramHub {
         }
 
         for chat in chats {
+            if let Some(ext) = ext_target
+                && (self.interactions.was_recently_resolved(ext)
+                    || !self.is_fleet_event_still_pending(ev))
+            {
+                break;
+            }
             let attach_buttons = chat_allows_approval_buttons(&chat)
                 && matches!(
                     ev,
@@ -693,6 +955,13 @@ impl TelegramHub {
                         | FleetEvent::ProvisionRequested { .. }
                 );
             if attach_buttons {
+                if let Some(ext) = ext_target
+                    && self
+                        .interactions
+                        .has_active_external(chat.id, ext, Instant::now())
+                {
+                    continue;
+                }
                 let allowed_users = approval_allowed_users(&chat, &cfg);
                 if allowed_users.is_empty() {
                     let _ = self
@@ -706,6 +975,14 @@ impl TelegramHub {
                     .send_html(chat.id, chat.thread_id, None, html.clone(), Some(kb))
                     .await
                 {
+                    if let Some(ext) = ext_target
+                        && (self.interactions.was_recently_resolved(ext)
+                            || !self.is_fleet_event_still_pending(ev))
+                    {
+                        self.cleanup_raced_approval_message(chat.id, sent.message_id, &html)
+                            .await;
+                        continue;
+                    }
                     let kind = match ev {
                         FleetEvent::WorkerApprovalRequested {
                             approval_id,
@@ -803,10 +1080,7 @@ impl TelegramHub {
         let option_strings: Vec<String> = options.iter().map(|s| (*s).to_string()).collect();
         let nonce = InteractionStore::generate_nonce();
         let kb = InteractionStore::options_keyboard(&nonce, &option_strings);
-        let html = format!(
-            "❓ <b>Human Input Requested</b>\n{}",
-            self.safe_html(question)
-        );
+        let html = render::format_ask_html(question, self.token_str());
 
         let sent = self
             .send_html(chat.id, chat.thread_id, None, html.clone(), Some(kb))
@@ -913,7 +1187,7 @@ impl TelegramHub {
         &self,
         commands: Option<Vec<BotCommand>>,
     ) -> Result<Value, String> {
-        let commands = commands.unwrap_or_else(default_commands);
+        let commands = commands.unwrap_or_else(commands::menu_commands);
         BotCommand::validate_list(&commands)?;
         if commands.is_empty() {
             return Err(
@@ -923,12 +1197,7 @@ impl TelegramHub {
         let Some(client) = &self.client else {
             return Err("telegram client not configured".to_string());
         };
-        let mut chat_ids: Vec<i64> = Vec::new();
-        for chat in self.config().chats {
-            if !chat_ids.contains(&chat.id) {
-                chat_ids.push(chat.id);
-            }
-        }
+        let chat_ids = distinct_chat_ids(&self.config());
 
         let fixed: Vec<(String, Value)> = [
             "default",
@@ -1029,7 +1298,7 @@ impl TelegramHub {
         if targets.is_empty() {
             return Err("no authorized Telegram chat matched".to_string());
         }
-        let text = harness_core::fleet::redact::redact_secrets(text);
+        let text = render::redact_for_telegram(text, self.token_str());
         let mut sent_to = Vec::new();
         for chat in targets {
             self.send_rendered(
@@ -1073,7 +1342,10 @@ impl TelegramHub {
                 .edit_html(
                     chat_id,
                     message_id,
-                    format!("{base_html}\n\n{verb} by {by_html} ({src_html})"),
+                    format_resolved_card_html(
+                        &base_html,
+                        &format!("{verb} by {by_html} ({src_html})"),
+                    ),
                     Some(InlineKeyboardMarkup::empty()),
                 )
                 .await;
@@ -1088,7 +1360,7 @@ impl TelegramHub {
                 .edit_html(
                     chat_id,
                     message_id,
-                    format!("{base_html}\n\n⌛ Expired"),
+                    format_resolved_card_html(&base_html, "⌛ Expired"),
                     Some(InlineKeyboardMarkup::empty()),
                 )
                 .await;
@@ -1183,19 +1455,141 @@ impl TelegramHub {
         })
     }
 
-    pub(crate) async fn send_html(
+    pub(crate) fn register_project_task(&self, key: (i64, Option<i64>), task_id: String) {
+        harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks")
+            .insert(key, task_id);
+    }
+
+    pub(crate) fn unregister_project_task(&self, key: (i64, Option<i64>)) {
+        harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks").remove(&key);
+    }
+
+    pub(crate) fn cancel_project_task(&self, key: (i64, Option<i64>)) -> bool {
+        let task_id = harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks")
+            .get(&key)
+            .cloned();
+        let Some(task_id) = task_id else {
+            return false;
+        };
+        self.core
+            .fleet
+            .cancel_task(
+                &task_id,
+                crate::fleet::server::CancelAuthority::AdminFull,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or(false)
+    }
+
+    fn bump_send_seq(&self, chat_id: i64, thread_id: Option<i64>) -> u64 {
+        let mut seqs = self
+            .chat_send_seq
+            .lock()
+            .expect("chat_send_seq lock poisoned");
+        if seqs.len() >= 4096 && !seqs.contains_key(&(chat_id, thread_id)) {
+            seqs.clear();
+        }
+        let entry = seqs.entry((chat_id, thread_id)).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    pub(crate) fn current_send_seq(&self, chat_id: i64, thread_id: Option<i64>) -> u64 {
+        self.chat_send_seq
+            .lock()
+            .expect("chat_send_seq lock poisoned")
+            .get(&(chat_id, thread_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn has_newer_message_after(
         &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        seq: u64,
+    ) -> bool {
+        self.current_send_seq(chat_id, thread_id) > seq
+    }
+
+    pub(crate) async fn delete_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<bool, TelegramError> {
+        let Some(client) = &self.client else {
+            return Err(TelegramError::InvalidInput(
+                "telegram client not configured".to_string(),
+            ));
+        };
+        self.rate_limiter.acquire(chat_id).await;
+        match client.delete_message(chat_id, message_id).await {
+            Ok(deleted) => Ok(deleted),
+            Err(TelegramError::RateLimited {
+                retry_after_secs,
+                description,
+            }) => {
+                self.metrics.rate_limits_429.fetch_add(1, Ordering::Relaxed);
+                self.rate_limiter
+                    .pause_chat(chat_id, Duration::from_secs(retry_after_secs));
+                Err(TelegramError::RateLimited {
+                    retry_after_secs,
+                    description,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn record_rate_limit(&self, chat_id: i64, retry_after_secs: u64) {
+        self.metrics.rate_limits_429.fetch_add(1, Ordering::Relaxed);
+        self.rate_limiter
+            .pause_chat(chat_id, Duration::from_secs(retry_after_secs));
+    }
+
+    async fn send_no_preview_once(
+        &self,
+        client: &TelegramClient,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        html: String,
+    ) -> Result<Message, TelegramError> {
+        self.rate_limiter.acquire(chat_id).await;
+        match client
+            .send_message_no_preview(chat_id, thread_id, reply_to, html)
+            .await
+        {
+            Ok(msg) => {
+                self.metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
+                self.bump_send_seq(chat_id, thread_id);
+                Ok(msg)
+            }
+            Err(TelegramError::RateLimited {
+                retry_after_secs,
+                description,
+            }) => {
+                self.record_rate_limit(chat_id, retry_after_secs);
+                Err(TelegramError::RateLimited {
+                    retry_after_secs,
+                    description,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send_with_retry(
+        &self,
+        client: &TelegramClient,
         chat_id: i64,
         thread_id: Option<i64>,
         reply_to: Option<i64>,
         html: String,
         reply_markup: Option<InlineKeyboardMarkup>,
     ) -> Result<Message, TelegramError> {
-        let Some(client) = &self.client else {
-            return Err(TelegramError::InvalidInput(
-                "telegram client not configured".to_string(),
-            ));
-        };
         for attempt in 0..2 {
             self.rate_limiter.acquire(chat_id).await;
             match client
@@ -1210,14 +1604,13 @@ impl TelegramHub {
             {
                 Ok(msg) => {
                     self.metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
+                    self.bump_send_seq(chat_id, thread_id);
                     return Ok(msg);
                 }
                 Err(TelegramError::RateLimited {
                     retry_after_secs, ..
                 }) if attempt == 0 => {
-                    self.metrics.rate_limits_429.fetch_add(1, Ordering::Relaxed);
-                    self.rate_limiter
-                        .pause_chat(chat_id, Duration::from_secs(retry_after_secs));
+                    self.record_rate_limit(chat_id, retry_after_secs);
                 }
                 Err(err) => return Err(err),
             }
@@ -1226,6 +1619,124 @@ impl TelegramHub {
             retry_after_secs: 5,
             description: "rate limited after retry".to_string(),
         })
+    }
+
+    async fn edit_once(
+        &self,
+        client: &TelegramClient,
+        chat_id: i64,
+        message_id: i64,
+        html: String,
+        reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<Value, TelegramError> {
+        self.rate_limiter.acquire(chat_id).await;
+        match client
+            .edit_message_text(chat_id, message_id, html, reply_markup)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(TelegramError::RateLimited {
+                retry_after_secs,
+                description,
+            }) => {
+                self.record_rate_limit(chat_id, retry_after_secs);
+                Err(TelegramError::RateLimited {
+                    retry_after_secs,
+                    description,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) async fn send_html_no_preview(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        html: String,
+    ) -> Result<Message, TelegramError> {
+        let Some(client) = &self.client else {
+            return Err(TelegramError::InvalidInput(
+                "telegram client not configured".to_string(),
+            ));
+        };
+        match self
+            .send_no_preview_once(client, chat_id, thread_id, reply_to, html.clone())
+            .await
+        {
+            Ok(msg) => Ok(msg),
+            Err(ref err) if err.is_parse_entities_error() => {
+                eprintln!(
+                    "[telegram] HTML parse rejected in send_html_no_preview, retrying as escaped plain text: {}",
+                    render::redact_for_telegram(&err.to_string(), self.token_str())
+                );
+                let chunks = render::fallback_plain_html_chunks(&html, render::MAX_CHUNK_CHARS);
+                let mut last_msg = None;
+                for chunk in chunks {
+                    let msg = self
+                        .send_no_preview_once(client, chat_id, thread_id, reply_to, chunk)
+                        .await?;
+                    last_msg = Some(msg);
+                }
+                last_msg.ok_or_else(|| {
+                    TelegramError::InvalidInput("empty fallback message".to_string())
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) async fn send_html(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        html: String,
+        reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<Message, TelegramError> {
+        let Some(client) = &self.client else {
+            return Err(TelegramError::InvalidInput(
+                "telegram client not configured".to_string(),
+            ));
+        };
+        match self
+            .send_with_retry(
+                client,
+                chat_id,
+                thread_id,
+                reply_to,
+                html.clone(),
+                reply_markup.clone(),
+            )
+            .await
+        {
+            Ok(msg) => Ok(msg),
+            Err(ref err) if err.is_parse_entities_error() => {
+                eprintln!(
+                    "[telegram] HTML parse rejected in send_html, retrying as escaped plain text: {}",
+                    render::redact_for_telegram(&err.to_string(), self.token_str())
+                );
+                let chunks = render::fallback_plain_html_chunks(&html, render::MAX_CHUNK_CHARS);
+                let total = chunks.len();
+                let mut last_msg = None;
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let markup = if idx + 1 == total {
+                        reply_markup.clone()
+                    } else {
+                        None
+                    };
+                    let msg = self
+                        .send_with_retry(client, chat_id, thread_id, reply_to, chunk, markup)
+                        .await?;
+                    last_msg = Some(msg);
+                }
+                last_msg.ok_or_else(|| {
+                    TelegramError::InvalidInput("empty fallback message".to_string())
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn edit_html(
@@ -1240,23 +1751,28 @@ impl TelegramHub {
                 "telegram client not configured".to_string(),
             ));
         };
-        self.rate_limiter.acquire(chat_id).await;
-        match client
-            .edit_message_text(chat_id, message_id, html, reply_markup)
+        match self
+            .edit_once(
+                client,
+                chat_id,
+                message_id,
+                html.clone(),
+                reply_markup.clone(),
+            )
             .await
         {
             Ok(v) => Ok(v),
-            Err(TelegramError::RateLimited {
-                retry_after_secs,
-                description,
-            }) => {
-                self.metrics.rate_limits_429.fetch_add(1, Ordering::Relaxed);
-                self.rate_limiter
-                    .pause_chat(chat_id, Duration::from_secs(retry_after_secs));
-                Err(TelegramError::RateLimited {
-                    retry_after_secs,
-                    description,
-                })
+            Err(ref err) if err.is_parse_entities_error() => {
+                eprintln!(
+                    "[telegram] HTML parse rejected in edit_html, retrying as escaped plain text: {}",
+                    render::redact_for_telegram(&err.to_string(), self.token_str())
+                );
+                let fallback = render::fallback_plain_html_chunks(&html, render::MAX_CHUNK_CHARS)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                self.edit_once(client, chat_id, message_id, fallback, reply_markup)
+                    .await
             }
             Err(err) => Err(err),
         }
@@ -1306,6 +1822,7 @@ impl TelegramHub {
             .send_document(chat_id, thread_id, reply_to, caption_html, filename, bytes)
             .await?;
         self.metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
+        self.bump_send_seq(chat_id, thread_id);
         Ok(msg)
     }
 

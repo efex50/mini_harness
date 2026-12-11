@@ -7,6 +7,7 @@ use harness_agent::settings::{
     HarnessSettings, apply_compact_setting, apply_subagent_setting, load_settings, save_settings,
 };
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -188,6 +189,18 @@ fn skills(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetPolicyBody {
+    net_policy: NetPolicy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PodmanPolicyBody {
+    podman_policy: PodmanPolicy,
+}
+
 /// Create/update/delete reach here only after the Admin level and step-up gates.
 fn projects(
     app: &AdminAppState,
@@ -222,13 +235,48 @@ fn projects(
             Err(resp) => resp,
         },
         ("PUT", [id]) => match parse::<ProjectSpec>(req) {
-            Ok(spec) => reply(200, registry.update(id, spec)),
+            Ok(spec) => {
+                let res = registry.update(id, spec);
+                if let Ok(ref project) = res
+                    && project.status != crate::projects::ProjectStatus::Active
+                {
+                    app.core.fleet.origins.revoke_project(id);
+                    if let Some(tg) = app.core.fleet.telegram_hub() {
+                        let _ = tg.targets.purge_project(id);
+                    }
+                }
+                reply(200, res)
+            }
             Err(resp) => resp,
         },
-        ("DELETE", [id]) => reply(
-            200,
-            registry.delete(id).map(|()| json!({ "deleted": true })),
-        ),
+        ("PUT", [id, "escape", "net_policy"]) => match parse::<NetPolicyBody>(req) {
+            Ok(body) => reply(
+                200,
+                registry
+                    .set_net_policy(id, body.net_policy)
+                    .map(|(project, previous)| json!({ "project": project, "previous": previous })),
+            ),
+            Err(resp) => resp,
+        },
+        ("PUT", [id, "escape", "podman_policy"]) => match parse::<PodmanPolicyBody>(req) {
+            Ok(body) => reply(
+                200,
+                registry
+                    .set_podman_policy(id, body.podman_policy)
+                    .map(|(project, previous)| json!({ "project": project, "previous": previous })),
+            ),
+            Err(resp) => resp,
+        },
+        ("DELETE", [id]) => {
+            let res = registry.delete(id);
+            if res.is_ok() {
+                app.core.fleet.origins.revoke_project(id);
+                if let Some(tg) = app.core.fleet.telegram_hub() {
+                    let _ = tg.targets.purge_project(id);
+                }
+            }
+            reply(200, res.map(|()| json!({ "deleted": true })))
+        }
         _ => not_found(),
     }
 }

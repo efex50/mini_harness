@@ -5,6 +5,12 @@
 -- interactive inspection keys described in the plan.
 local M = {}
 
+local safe = package.loaded['mh.safe']
+if not safe then
+  safe = dofile(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)) .. '/safe.lua')
+  package.loaded['mh.safe'] = safe
+end
+
 local ns = vim.api.nvim_create_namespace('mh_log')
 local states = {}
 local config = { workspace_root = nil, on_resync = nil, request = nil, on_close = nil }
@@ -172,12 +178,12 @@ local function get_state(tab, create)
     stats = {},
     workspace_root = config.workspace_root,
   }
-  vim.bo[buf].buftype = 'nofile'
-  vim.bo[buf].bufhidden = 'hide'
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].undolevels = -1
-  vim.bo[buf].modeline = false
-  vim.bo[buf].filetype = 'mh_log'
+  safe.set_bo(buf, 'buftype', 'nofile')
+  safe.set_bo(buf, 'bufhidden', 'hide')
+  safe.set_bo(buf, 'swapfile', false)
+  safe.set_bo(buf, 'undolevels', -1)
+  safe.set_bo(buf, 'modeline', false)
+  safe.set_bo(buf, 'filetype', 'mh_log')
   pcall(vim.api.nvim_buf_set_name, buf, ('mh://t%d/log'):format(tab))
 
   local function map(lhs, fn, desc)
@@ -287,14 +293,16 @@ end
 
 local function append_raw(st, line, rec, level, target)
   local buf = st.buf
-  vim.bo[buf].modifiable = true
+  if not safe.buf_ok(buf) then
+    return
+  end
   if st.empty then
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { line })
+    safe.set_lines(buf, 0, -1, { line })
     st.empty = false
   else
-    vim.api.nvim_buf_set_lines(buf, -1, -1, false, { line })
+    safe.set_lines(buf, -1, -1, { line })
   end
-  vim.bo[buf].modifiable = false
+  safe.set_bo(buf, 'modifiable', false)
   local row = vim.api.nvim_buf_line_count(buf) - 1
   highlight_line(st, row, level, target)
   st.line_records[row + 1] = rec
@@ -308,12 +316,13 @@ end
 --- Trim to 20,000 lines (and the matching record prefix).
 function M.trim(st)
   local buf = st.buf
+  if not safe.buf_ok(buf) then
+    return 0
+  end
   local count = vim.api.nvim_buf_line_count(buf)
   local excess = count - MAX_LINES
   if excess > 0 then
-    vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_lines(buf, 0, excess, false, {})
-    vim.bo[buf].modifiable = false
+    safe.set_lines(buf, 0, excess, {})
     local shifted = {}
     for line, rec in pairs(st.line_records) do
       if line > excess then
@@ -349,9 +358,11 @@ function M.render(st)
   else
     st.empty = false
   end
-  vim.bo[st.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
-  vim.bo[st.buf].modifiable = false
+  if not safe.buf_ok(st.buf) then
+    return 0
+  end
+  safe.set_lines(st.buf, 0, -1, lines)
+  safe.set_bo(st.buf, 'modifiable', false)
   vim.api.nvim_buf_clear_namespace(st.buf, ns, 0, -1)
   st.line_records = {}
   for i, rec in ipairs(recs) do
@@ -392,14 +403,15 @@ function M.toggle_follow(st)
 end
 
 local function set_win_winbar(win, text)
-  pcall(function()
-    local base = vim.w[win].mh_sidebar_winbar
-    if base and base ~= '' then
-      vim.wo[win].winbar = (text ~= '' and (base .. ' ' .. text)) or base
-    else
-      vim.wo[win].winbar = text
-    end
-  end)
+  if not safe.win_ok(win) then
+    return
+  end
+  local base = vim.w[win].mh_sidebar_winbar
+  if base and base ~= '' then
+    safe.set_wo(win, 'winbar', (text ~= '' and (base .. ' ' .. text)) or base)
+  else
+    safe.set_wo(win, 'winbar', text)
+  end
 end
 
 local function set_winbar(st, text)
@@ -409,7 +421,7 @@ local function set_winbar(st, text)
 end
 
 function M.follow_new(st, appended)
-  if appended == nil or appended <= 0 then
+  if appended == nil or appended <= 0 or not safe.buf_ok(st.buf) then
     return
   end
   local last = vim.api.nvim_buf_line_count(st.buf)
@@ -421,7 +433,7 @@ function M.follow_new(st, appended)
     local ok, cur = pcall(vim.api.nvim_win_get_cursor, win)
     local at_bottom = ok and cur[1] >= last - appended
     if st.follow and at_bottom then
-      pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
+      safe.set_cursor(win, { last, 0 })
     else
       st.pending = st.pending + appended
       set_win_winbar(win, ('▼ %d new'):format(st.pending))
@@ -430,7 +442,7 @@ function M.follow_new(st, appended)
 end
 
 function M.clear_badge(st)
-  if st.pending == 0 then
+  if st.pending == 0 or not safe.buf_ok(st.buf) then
     return
   end
   local last = vim.api.nvim_buf_line_count(st.buf)
@@ -444,9 +456,12 @@ function M.clear_badge(st)
 end
 
 function M.follow_bottom(st)
+  if not safe.buf_ok(st.buf) then
+    return
+  end
   local last = vim.api.nvim_buf_line_count(st.buf)
   for _, win in ipairs(vim.fn.win_findbuf(st.buf)) do
-    pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
+    safe.set_cursor(win, { last, 0 })
   end
   st.pending = 0
   set_winbar(st, '')
@@ -549,18 +564,18 @@ function M.detail(st)
     notify('no log record on this line', vim.log.levels.INFO)
     return
   end
-  local safe = redact(rec)
-  local ok, text = pcall(vim.json.encode, safe)
+  local masked = redact(rec)
+  local ok, text = pcall(vim.json.encode, masked)
   if not ok then
-    text = vim.inspect(safe)
+    text = vim.inspect(masked)
   end
   text = scrub_text(text)
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = 'nofile'
-  vim.bo[buf].bufhidden = 'wipe'
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].modifiable = false
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, split_lines(text))
+  safe.set_bo(buf, 'buftype', 'nofile')
+  safe.set_bo(buf, 'bufhidden', 'wipe')
+  safe.set_bo(buf, 'swapfile', false)
+  safe.set_bo(buf, 'modifiable', false)
+  safe.set_lines(buf, 0, -1, split_lines(text))
   local width = math.max(20, math.min(vim.o.columns - 4, 90))
   local height = math.max(3, math.min(vim.o.lines - 4, 20))
   local win = vim.api.nvim_open_win(buf, true, {
@@ -573,10 +588,10 @@ function M.detail(st)
     col = math.max(1, math.floor((vim.o.columns - width) / 2) - 1),
   })
   vim.keymap.set('n', 'q', function()
-    pcall(vim.api.nvim_win_close, win, true)
+    safe.close_win(win, true)
   end, { buffer = buf, silent = true, desc = 'close detail' })
   vim.keymap.set('n', '<Esc>', function()
-    pcall(vim.api.nvim_win_close, win, true)
+    safe.close_win(win, true)
   end, { buffer = buf, silent = true, desc = 'close detail' })
   return win
 end
@@ -609,7 +624,7 @@ function M.gf(st)
   end
   vim.cmd.edit({ args = { real } })
   if line then
-    pcall(vim.api.nvim_win_set_cursor, 0, { tonumber(line), 0 })
+    safe.set_cursor(vim.api.nvim_get_current_win(), { tonumber(line), 0 })
   end
   return true
 end
@@ -619,15 +634,17 @@ function M.clear(st)
   st.line_records = {}
   st.empty = true
   st.pending = 0
-  vim.bo[st.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, { '' })
-  vim.bo[st.buf].modifiable = false
+  if not safe.buf_ok(st.buf) then
+    return
+  end
+  safe.set_lines(st.buf, 0, -1, { '' })
+  safe.set_bo(st.buf, 'modifiable', false)
   vim.api.nvim_buf_clear_namespace(st.buf, ns, 0, -1)
   set_winbar(st, '')
 end
 
 function M.export(st, path)
-  if not path or path == '' then
+  if not path or path == '' or not safe.buf_ok(st.buf) then
     return false
   end
   local stat = uv().fs_lstat(path)
@@ -662,9 +679,12 @@ function M.close(st)
       return
     end
   end
+  if not safe.buf_ok(st.buf) then
+    return
+  end
   for _, win in ipairs(vim.fn.win_findbuf(st.buf)) do
     if #vim.api.nvim_tabpage_list_wins(0) > 1 then
-      pcall(vim.api.nvim_win_close, win, false)
+      safe.close_win(win, false)
     else
       pcall(vim.api.nvim_win_set_buf, win, vim.api.nvim_create_buf(false, true))
     end

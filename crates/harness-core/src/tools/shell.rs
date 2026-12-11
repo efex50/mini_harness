@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,8 +11,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
+use super::shell_chain::{self, ChainOp, ChainSegment, ChainStep};
 use super::{ScopeAccess, WorkspaceGuard};
 use crate::fleet::redact::redact_secrets;
+use crate::net_policy::{GitPolicy, NetMode, PodmanPolicy};
 use crate::sync::lock_or_recover;
 
 const MIN_SHELL_OUTPUT_CAP: usize = 1_024;
@@ -170,15 +172,32 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
         bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
     }
 
-    let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+    let (net_mode, net_left) = guard.scope().current_net();
+    let timeout_ms = cap_to_net_ttl(
+        args.timeout_ms.unwrap_or(30_000).clamp(100, 300_000),
+        net_left,
+    );
     let max_output = args
         .max_output
         .unwrap_or_else(|| super::tool_output_limits().shell_max_bytes)
         .clamp(MIN_SHELL_OUTPUT_CAP, MAX_SHELL_OUTPUT_CAP);
+
+    // Only a chain with a host step leaves the single-sandbox path below.
+    if let Some(chain) = plan_host_chain(guard, &args.command) {
+        let limits = ChainLimits {
+            timeout_ms,
+            max_output,
+            sandbox: args.sandbox,
+            net: net_mode,
+        };
+        return run_chain(guard, cwd, chain, limits).await;
+    }
+
     let started = Instant::now();
     let command = effective_shell_command(&args.command);
 
-    let (mut cmd, sandbox_desc) = build_shell_command(guard, &cwd, &command, args.sandbox).await?;
+    let (mut cmd, sandbox_desc) =
+        build_shell_command(guard, &cwd, &command, args.sandbox, net_mode).await?;
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -244,6 +263,274 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
             bail!("{}", redact_secrets(&msg));
         }
     }
+}
+
+type PlannedChain = Vec<(ChainSegment, ChainStep)>;
+
+/// `Some` only when a human-set policy routes at least one segment of `command` to the host.
+fn plan_host_chain(guard: &WorkspaceGuard, command: &str) -> Option<PlannedChain> {
+    let git = guard.scope().git_policy() == GitPolicy::On;
+    let podman = guard.scope().podman_policy() == PodmanPolicy::On;
+    if !git && !podman {
+        return None;
+    }
+    let (segments, steps): (Vec<_>, Vec<_>) = shell_chain::parse_chain(command)?
+        .into_iter()
+        .map(|segment| {
+            let step = shell_chain::classify_segment(&segment.raw, git, podman);
+            (segment, step)
+        })
+        .unzip();
+    shell_chain::has_host_step(&steps).then(|| segments.into_iter().zip(steps).collect())
+}
+
+#[derive(Clone, Copy)]
+struct ChainLimits {
+    timeout_ms: u64,
+    max_output: usize,
+    sandbox: Option<bool>,
+    net: NetMode,
+}
+
+type SharedBuffer = Arc<StdMutex<HeadTailBuffer>>;
+
+fn push_line(buffer: &SharedBuffer, line: &str) {
+    lock_or_recover(buffer, "shell.chain").push(format!("{line}\n").as_bytes());
+}
+
+/// Runs one process into the chain's shared buffers. `None` means the deadline passed.
+async fn run_chain_process(
+    mut cmd: Command,
+    cwd: &Path,
+    deadline: Instant,
+    stdout_buf: &SharedBuffer,
+    stderr_buf: &SharedBuffer,
+) -> anyhow::Result<Option<ExitStatus>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| shell_spawn_error(cwd, &err))?;
+    let stdout = child.stdout.take().context("missing piped stdout")?;
+    let stderr = child.stderr.take().context("missing piped stderr")?;
+    let mut out_task = tokio::spawn(drain_head_tail_stream(stdout, Arc::clone(stdout_buf)));
+    let mut err_task = tokio::spawn(drain_head_tail_stream(stderr, Arc::clone(stderr_buf)));
+
+    let left = deadline.saturating_duration_since(Instant::now());
+    let status = match tokio::time::timeout(left, child.wait()).await {
+        Ok(res) => Some(res.context("failed waiting for shell command")?),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
+    };
+    // A lingering grandchild (such as an ssh control master) must not hold the chain open.
+    if tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = tokio::join!(&mut out_task, &mut err_task);
+    })
+    .await
+    .is_err()
+    {
+        out_task.abort();
+        err_task.abort();
+    }
+    Ok(status)
+}
+
+fn host_command(prog: &str, cwd: &Path) -> Command {
+    let mut cmd = Command::new(prog);
+    cmd.current_dir(cwd).kill_on_drop(true).stdin(Stdio::null());
+    shell_chain::harden_host_env(&mut cmd);
+    cmd
+}
+
+/// Stdout of a read-only git query, or `None` when git reports failure.
+async fn git_query(
+    cwd: &Path,
+    args: &[&str],
+    deadline: Instant,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    let output = tokio::time::timeout(left, host_command("git", cwd).args(args).output())
+        .await
+        .context("timed out while inspecting the repository")?
+        .context("failed to run git")?;
+    Ok(output.status.success().then_some(output.stdout))
+}
+
+/// A linked worktree's gitdir points back at its checkout; a forged `.git` file cannot make an
+/// unrelated repository do that.
+fn is_linked_worktree_of(git_dir: &Path, cwd: &Path) -> bool {
+    let Ok(back) = std::fs::read_to_string(git_dir.join("gitdir")) else {
+        return false;
+    };
+    std::fs::canonicalize(back.trim())
+        .ok()
+        .and_then(|dot_git| dot_git.parent().map(|top| cwd.starts_with(top)))
+        .unwrap_or(false)
+}
+
+/// Host git obeys repository config, which sandboxed code may have written. Refuses repositories
+/// outside the guard's scope or with local keys that are not known to be inert.
+async fn vet_repository(
+    guard: &WorkspaceGuard,
+    cwd: &Path,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    let Some(raw) = git_query(cwd, &["rev-parse", "--absolute-git-dir"], deadline).await? else {
+        return Ok(()); // not a repository: nothing to obey
+    };
+    let git_dir = std::fs::canonicalize(String::from_utf8_lossy(&raw).trim())
+        .context("cannot resolve the git directory")?;
+    if guard
+        .resolve_existing_with(&git_dir.to_string_lossy(), false)
+        .is_err()
+        && !is_linked_worktree_of(&git_dir, cwd)
+    {
+        bail!("host git refused: the repository is outside the workspace scope");
+    }
+    let list = [
+        "config",
+        "--includes",
+        "--show-scope",
+        "--name-only",
+        "--list",
+        "-z",
+    ];
+    let Some(raw) = git_query(cwd, &list, deadline).await? else {
+        bail!("host git refused: cannot read the repository config");
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let mut fields = text.split('\0');
+    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+        if matches!(scope, "local" | "worktree") && !shell_chain::is_inert_config_key(key) {
+            bail!("host git refused: repository config key `{key}` is not allowed");
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_host_step(
+    guard: &WorkspaceGuard,
+    cwd: &Path,
+    prog: &str,
+    args: &[String],
+    net: NetMode,
+    deadline: Instant,
+) -> anyhow::Result<Command> {
+    let args = if prog == "podman" {
+        shell_chain::confine_podman_args(args, &guard.scope().podman_limits(), net)?
+    } else {
+        vet_repository(guard, cwd, deadline).await?;
+        args.to_vec()
+    };
+    let mut cmd = host_command(prog, cwd);
+    cmd.args(args);
+    Ok(cmd)
+}
+
+fn change_dir(guard: &WorkspaceGuard, cwd: &Path, target: &str) -> anyhow::Result<PathBuf> {
+    if target.is_empty() || target.starts_with(['~', '-']) {
+        bail!("cd: unsupported target: {target:?}");
+    }
+    let joined = cwd.join(target);
+    let resolved = guard.resolve_existing_with(&joined.to_string_lossy(), false)?;
+    if !resolved.is_dir() {
+        bail!("cd: not a directory: {target}");
+    }
+    Ok(resolved)
+}
+
+/// Runs a chain with host steps, keeping `;`, `&&`, `||` and `cd` semantics. Host steps are
+/// spawned directly (never through a shell); everything else stays in the sandbox.
+async fn run_chain(
+    guard: &WorkspaceGuard,
+    mut cwd: PathBuf,
+    chain: PlannedChain,
+    limits: ChainLimits,
+) -> anyhow::Result<String> {
+    const SANDBOX_DESC: &str = "mixed (host git/podman steps)";
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(limits.timeout_ms);
+    let stdout_buf = Arc::new(StdMutex::new(HeadTailBuffer::new(limits.max_output)));
+    let stderr_buf = Arc::new(StdMutex::new(HeadTailBuffer::new(limits.max_output)));
+    let mut last_exit = 0;
+    let mut timed_out = false;
+
+    for (segment, step) in chain {
+        let skip = match segment.op {
+            ChainOp::And => last_exit != 0,
+            ChainOp::Or => last_exit == 0,
+            ChainOp::Start | ChainOp::Seq => false,
+        };
+        if skip {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        let prepared = match step {
+            ChainStep::Cd(target) => match change_dir(guard, &cwd, &target) {
+                Ok(next) => {
+                    cwd = next;
+                    last_exit = 0;
+                    continue;
+                }
+                Err(err) => Err(err),
+            },
+            ChainStep::HostExec { prog, args } => {
+                prepare_host_step(guard, &cwd, &prog, &args, limits.net, deadline).await
+            }
+            ChainStep::Sandbox(raw) => {
+                let command = effective_shell_command(&raw);
+                build_shell_command(guard, &cwd, &command, limits.sandbox, limits.net)
+                    .await
+                    .map(|(cmd, _)| cmd)
+            }
+        };
+        let cmd = match prepared {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                push_line(&stderr_buf, &format!("{err:#}"));
+                last_exit = 1;
+                continue;
+            }
+        };
+        match run_chain_process(cmd, &cwd, deadline, &stdout_buf, &stderr_buf).await {
+            Ok(Some(status)) => last_exit = status.code().unwrap_or(128),
+            Ok(None) => {
+                timed_out = true;
+                break;
+            }
+            Err(err) => {
+                push_line(&stderr_buf, &format!("{err:#}"));
+                last_exit = 127;
+            }
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis();
+    let (stdout_str, stdout_truncated) = lock_or_recover(&stdout_buf, "shell.stdout").render();
+    let (stderr_str, stderr_truncated) = lock_or_recover(&stderr_buf, "shell.stderr").render();
+    let mut out = if timed_out {
+        format!(
+            "command timed out after {} ms ({elapsed_ms} ms) | sandbox={SANDBOX_DESC}",
+            limits.timeout_ms
+        )
+    } else {
+        format!("exit: code {last_exit} | duration: {elapsed_ms} ms | sandbox={SANDBOX_DESC}")
+    };
+    let truncated_cap = (stdout_truncated || stderr_truncated).then_some(limits.max_output);
+    append_stream_sections(&mut out, &stdout_str, &stderr_str, truncated_cap);
+    let out = redact_secrets(&out);
+    if timed_out {
+        bail!("{out}");
+    }
+    Ok(out)
 }
 
 fn shell_spawn_error(cwd: &Path, err: &std::io::Error) -> anyhow::Error {
@@ -319,12 +606,17 @@ pub async fn run_shell_streaming(
     if !cwd.is_dir() {
         bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
     }
-    let timeout_ms = args.timeout_ms.unwrap_or(30_000).clamp(100, 3_600_000);
+    let (net_mode, net_left) = guard.scope().current_net();
+    let timeout_ms = cap_to_net_ttl(
+        args.timeout_ms.unwrap_or(30_000).clamp(100, 3_600_000),
+        net_left,
+    );
     let chunk_bytes = chunk_bytes.clamp(512, 1024 * 1024);
     let started = Instant::now();
     let command = effective_shell_command(&args.command);
 
-    let (mut cmd, sandbox_desc) = build_shell_command(guard, &cwd, &command, args.sandbox).await?;
+    let (mut cmd, sandbox_desc) =
+        build_shell_command(guard, &cwd, &command, args.sandbox, net_mode).await?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -597,7 +889,7 @@ fn empty_ro_mount_source() -> Option<PathBuf> {
     }
 }
 
-fn ancestors_are_dirs_or_absent(root: &Path, rel: &Path) -> bool {
+pub(super) fn ancestors_are_dirs_or_absent(root: &Path, rel: &Path) -> bool {
     let mut cur = root.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);
@@ -704,8 +996,218 @@ async fn build_shell_command(
     cwd: &Path,
     command: &str,
     sandbox: Option<bool>,
+    net: NetMode,
 ) -> anyhow::Result<(Command, &'static str)> {
-    build_sandboxed_command(guard, cwd, ShellProgram::Command(command), sandbox).await
+    build_sandboxed_command(guard, cwd, ShellProgram::Command(command), sandbox, net).await
+}
+
+/// A command running on a time-boxed net grant must not outlive it.
+fn cap_to_net_ttl(timeout_ms: u64, left: Option<Duration>) -> u64 {
+    left.map_or(timeout_ms, |left| {
+        timeout_ms.min(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
+    })
+}
+
+/// `pasta` gives the sandbox its own user-mode network. All port forwarding is disabled in both
+/// directions and the gateway is not mapped, so host loopback stays unreachable.
+const PASTA_ARGS: &[&str] = &[
+    "--config-net",
+    "--no-map-gw",
+    "-t",
+    "none",
+    "-u",
+    "none",
+    "-T",
+    "none",
+    "-U",
+    "none",
+    "--quiet",
+    "--",
+];
+
+fn find_in_path(path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path_var?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Locates `pasta`, failing closed: there is no fallback to the host network namespace.
+/// `slirp4netns` attaches to an existing namespace instead of wrapping a command, which this
+/// launcher does not implement, so it is reported rather than used.
+fn resolve_pasta(path_var: Option<&OsStr>) -> anyhow::Result<PathBuf> {
+    if let Some(pasta) = find_in_path(path_var, "pasta") {
+        return Ok(pasta);
+    }
+    if find_in_path(path_var, "slirp4netns").is_some() {
+        bail!(
+            "network unavailable: only slirp4netns was found and it is not supported yet; install passt (pasta)"
+        );
+    }
+    bail!("network unavailable: pasta (package `passt`) is not installed");
+}
+
+/// Program and leading arguments that precede the bwrap filesystem arguments.
+fn sandbox_launcher(
+    net: NetMode,
+    unshare_net: bool,
+    path_var: Option<&OsStr>,
+) -> anyhow::Result<(OsString, Vec<OsString>)> {
+    match net {
+        NetMode::None => {
+            let prefix = unshare_net.then(|| OsString::from("--unshare-net"));
+            Ok((OsString::from("bwrap"), prefix.into_iter().collect()))
+        }
+        NetMode::UserNet => {
+            let pasta = resolve_pasta(path_var)?;
+            let mut prefix: Vec<OsString> = PASTA_ARGS.iter().map(OsString::from).collect();
+            // pasta's namespace may run us as uid 0, where bwrap would otherwise keep
+            // capabilities and the sandbox could remount its read-only binds.
+            prefix.extend(["bwrap", "--cap-drop", "ALL"].map(OsString::from));
+            Ok((pasta.into_os_string(), prefix))
+        }
+    }
+}
+
+/// Filesystem view of the sandbox. Takes no network input on purpose: both network modes must
+/// see exactly the same files.
+fn build_bwrap_fs_args(
+    root: &Path,
+    scope_binds: &[(PathBuf, ScopeAccess)],
+    masked_dirs: &[PathBuf],
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "--unshare-pid",
+        "--die-with-parent",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind-try",
+        "/bin",
+        "/bin",
+        "--ro-bind-try",
+        "/sbin",
+        "/sbin",
+        "--ro-bind-try",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind-try",
+        "/etc/ssl",
+        "/etc/ssl",
+        "--ro-bind-try",
+        "/etc/ca-certificates",
+        "/etc/ca-certificates",
+        "--ro-bind-try",
+        "/etc/resolv.conf",
+        "/etc/resolv.conf",
+        "--ro-bind-try",
+        "/etc/hosts",
+        "/etc/hosts",
+        "--ro-bind-try",
+        "/etc/alternatives",
+        "/etc/alternatives",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--bind",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    args.push(root.as_os_str().to_owned());
+    args.push(root.as_os_str().to_owned());
+    for rel in [".git/hooks", ".git/config"] {
+        let protected = root.join(rel);
+        if protected.exists() {
+            args.push(OsString::from("--ro-bind"));
+            args.push(protected.as_os_str().to_owned());
+            args.push(protected.into_os_string());
+        }
+    }
+    args.extend(protected_skill_bind_args(root));
+    args.extend(worktree_git_bind_args(root));
+    args.extend(rust_toolchain_bind_args());
+    // After every other bind, so nothing re-exposes a protected path read-write.
+    args.extend(scope_bind_args(scope_binds));
+    for dir in masked_dirs {
+        args.push(OsString::from("--tmpfs"));
+        args.push(dir.as_os_str().to_owned());
+    }
+    args
+}
+
+fn masked_data_dirs(root: &Path) -> Vec<PathBuf> {
+    masked_data_dirs_from(
+        root,
+        [crate::paths::accounts_dir(), crate::paths::telegram_dir()],
+    )
+}
+
+fn masked_data_dirs_from(
+    root: &Path,
+    candidates: impl IntoIterator<Item = Option<PathBuf>>,
+) -> Vec<PathBuf> {
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .filter(|d| d.is_dir() && d.starts_with(root))
+        .collect()
+}
+
+/// Per-user runtime directories holding harness sockets (such as the browser egress proxy):
+/// under `$XDG_RUNTIME_DIR` and under the conventional `/run/user/<uid>`.
+#[cfg(unix)]
+fn runtime_socket_dirs(xdg_runtime_dir: Option<OsString>) -> Vec<PathBuf> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let mut dirs: Vec<PathBuf> = xdg_runtime_dir
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .into_iter()
+        .chain([PathBuf::from(format!("/run/user/{uid}"))])
+        .map(|base| base.join("mini_harness"))
+        .collect();
+    dirs.dedup();
+    dirs
+}
+
+#[cfg(not(unix))]
+fn runtime_socket_dirs(_xdg_runtime_dir: Option<OsString>) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The `candidates` that the workspace or a scope bind would expose, ready to be covered by a
+/// tmpfs. An exposed directory that does not exist yet is created, so that sockets placed there
+/// while the shell is running stay hidden too.
+fn masked_runtime_dirs_from(
+    root: &Path,
+    scope_binds: &[(PathBuf, ScopeAccess)],
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    candidates
+        .into_iter()
+        .filter_map(|dir| {
+            let base = std::fs::canonicalize(dir.parent()?).ok()?;
+            let dir = base.join(dir.file_name()?);
+            let exposed = dir.starts_with(root)
+                || scope_binds
+                    .iter()
+                    .any(|(bind, _)| dir.starts_with(bind) || bind.starts_with(&dir));
+            if !exposed {
+                return None;
+            }
+            // Failure (usually: it already exists) is settled by the check below.
+            let _ = std::fs::create_dir(&dir);
+            std::fs::canonicalize(&dir).ok().filter(|d| d.is_dir())
+        })
+        .collect()
 }
 
 /// What [`build_sandboxed_command`] runs inside the (optional) sandbox.
@@ -728,7 +1230,8 @@ pub async fn build_interactive_shell_command(
     if !guard.allow_outside() && !bwrap_caps().await.available {
         return None;
     }
-    build_sandboxed_command(guard, &cwd, ShellProgram::Interactive, None)
+    // PTY sessions stay offline: nothing yet closes them when a net grant expires.
+    build_sandboxed_command(guard, &cwd, ShellProgram::Interactive, None, NetMode::None)
         .await
         .ok()
 }
@@ -758,6 +1261,7 @@ async fn build_sandboxed_command(
     cwd: &Path,
     program: ShellProgram<'_>,
     sandbox: Option<bool>,
+    net: NetMode,
 ) -> anyhow::Result<(Command, &'static str)> {
     let confine = !guard.allow_outside() || sandbox == Some(true);
     let caps = if confine {
@@ -766,78 +1270,38 @@ async fn build_sandboxed_command(
         BwrapCaps::default()
     };
     require_bwrap_for_grants(confine, caps.available, guard.has_active_grants())?;
+    if confine && net == NetMode::UserNet && !caps.available {
+        bail!("network unavailable: a confined shell with network requires bubblewrap (bwrap)");
+    }
 
     if confine && caps.available {
-        let mut c = Command::new("bwrap");
-        if caps.unshare_net {
-            c.arg("--unshare-net");
-        }
-        c.args([
-            "--unshare-pid",
-            "--die-with-parent",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind-try",
-            "/bin",
-            "/bin",
-            "--ro-bind-try",
-            "/sbin",
-            "/sbin",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--ro-bind-try",
-            "/etc/ssl",
-            "/etc/ssl",
-            "--ro-bind-try",
-            "/etc/ca-certificates",
-            "/etc/ca-certificates",
-            "--ro-bind-try",
-            "/etc/resolv.conf",
-            "/etc/resolv.conf",
-            "--ro-bind-try",
-            "/etc/hosts",
-            "/etc/hosts",
-            "--ro-bind-try",
-            "/etc/alternatives",
-            "/etc/alternatives",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-            "/tmp",
-            "--bind",
-        ])
-        .arg(guard.root())
-        .arg(guard.root());
-        for rel in [".git/hooks", ".git/config"] {
-            let protected = guard.root().join(rel);
-            if protected.exists() {
-                c.arg("--ro-bind").arg(&protected).arg(&protected);
-            }
-        }
-        c.args(protected_skill_bind_args(guard.root()));
-        c.args(worktree_git_bind_args(guard.root()));
-        c.args(rust_toolchain_bind_args());
-        // After every other bind, so nothing re-exposes a protected path read-write.
-        c.args(scope_bind_args(
-            &guard.scope().take_shell_binds(guard.root()),
+        let path_var = std::env::var_os("PATH");
+        // Resolved before the scope binds so a missing helper does not burn grant uses.
+        let (launcher, prefix) = sandbox_launcher(net, caps.unshare_net, path_var.as_deref())?;
+        let mut c = Command::new(launcher);
+        c.args(prefix);
+        // Mask protected data directories (accounts, telegram) that exist inside the workspace
+        // root, and the runtime socket directories the sandbox would otherwise expose.
+        let scope_binds = guard.scope().take_shell_binds(guard.root());
+        let mut masked = masked_data_dirs(guard.root());
+        masked.extend(masked_runtime_dirs_from(
+            guard.root(),
+            &scope_binds,
+            runtime_socket_dirs(std::env::var_os("XDG_RUNTIME_DIR")),
         ));
-        // Mask the credential store, but only when it exists inside the workspace root.
-        let masked = crate::paths::accounts_dir()
-            .and_then(|d| std::fs::canonicalize(d).ok())
-            .filter(|d| d.is_dir() && d.starts_with(guard.root()));
-        if let Some(accounts) = masked {
-            c.arg("--tmpfs").arg(accounts);
-        }
+        c.args(build_bwrap_fs_args(guard.root(), &scope_binds, &masked));
         c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
         match program {
             ShellProgram::Command(command) => {
+                if net == NetMode::UserNet {
+                    // With a way out, host credentials in the environment could be sent away.
+                    c.env_clear().env(
+                        "PATH",
+                        path_var
+                            .as_deref()
+                            .unwrap_or_else(|| OsStr::new("/usr/bin:/bin")),
+                    );
+                }
                 c.args(["sh", "-c"])
                     .arg(command)
                     .env("HOME", guard.root())
@@ -849,7 +1313,9 @@ async fn build_sandboxed_command(
                 apply_interactive_env(&mut c, guard.root());
             }
         }
-        let label = if caps.unshare_net {
+        let label = if net == NetMode::UserNet {
+            "bwrap (net=user)"
+        } else if caps.unshare_net {
             "bwrap (net=off)"
         } else {
             "bwrap (net=shared)"
@@ -2118,7 +2584,7 @@ mod tests {
             .unwrap();
         assert!(guard.has_active_grants());
         let caps = bwrap_caps().await;
-        let result = build_shell_command(&guard, guard.root(), "true", None).await;
+        let result = build_shell_command(&guard, guard.root(), "true", None, NetMode::None).await;
         if caps.available {
             let (_, sandbox) = result.expect("bwrap sandbox");
             assert!(sandbox.contains("bwrap"), "{sandbox}");
@@ -2126,6 +2592,161 @@ mod tests {
             let err = result.err().expect("must fail closed without bwrap");
             assert!(format!("{err:#}").contains("bwrap"), "{err:#}");
         }
+    }
+
+    #[test]
+    fn network_modes_share_identical_filesystem_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join("accounts")).unwrap();
+        std::fs::create_dir_all(ws.join("telegram")).unwrap();
+        std::fs::write(ws.join("telegram/acl.json"), "{}").unwrap();
+        let bin = ws.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("pasta"), "").unwrap();
+        let path_var = bin.as_os_str();
+        let masked = [ws.join("accounts"), ws.join("telegram")];
+
+        let full = |net| {
+            let (program, mut args) = sandbox_launcher(net, true, Some(path_var)).unwrap();
+            let prefix_len = args.len();
+            args.extend(build_bwrap_fs_args(&ws, &[], &masked));
+            (program, prefix_len, args)
+        };
+        let (off_program, off_len, off) = full(NetMode::None);
+        let (net_program, net_len, net) = full(NetMode::UserNet);
+
+        assert_eq!(off_program, OsString::from("bwrap"));
+        assert_eq!(&off[..off_len], [OsString::from("--unshare-net")]);
+        assert_eq!(net_program, bin.join("pasta").into_os_string());
+        assert_eq!(off[off_len..], net[net_len..], "filesystem view must match");
+        assert!(!net.contains(&OsString::from("--unshare-net")));
+        for flag in ["--no-map-gw", "--config-net", "--cap-drop"] {
+            assert!(net[..net_len].contains(&OsString::from(flag)), "{flag}");
+        }
+        for dir_name in ["accounts", "telegram"] {
+            let target = ws.join(dir_name);
+            assert!(
+                off.windows(2)
+                    .any(|w| w[0] == *"--tmpfs" && w[1] == target.as_os_str()),
+                "NetMode::None missing --tmpfs for {dir_name}"
+            );
+            assert!(
+                net.windows(2)
+                    .any(|w| w[0] == *"--tmpfs" && w[1] == target.as_os_str()),
+                "NetMode::UserNet missing --tmpfs for {dir_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_socket_dirs_are_masked_only_when_exposed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical");
+        let runtime = base.join("run");
+        let workspace = base.join("ws");
+        std::fs::create_dir(&runtime).expect("runtime");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let socket_dir = runtime.join("mini_harness");
+
+        let hidden = masked_runtime_dirs_from(&workspace, &[], [socket_dir.clone()]);
+        assert!(hidden.is_empty(), "{hidden:?}");
+        assert!(!socket_dir.exists());
+
+        let by_root = masked_runtime_dirs_from(&base, &[], [socket_dir.clone()]);
+        assert_eq!(by_root, std::slice::from_ref(&socket_dir));
+        assert!(socket_dir.is_dir());
+
+        for bind in [runtime.clone(), socket_dir.join("browser")] {
+            let binds = [(bind, ScopeAccess::Read)];
+            let masked = masked_runtime_dirs_from(&workspace, &binds, [socket_dir.clone()]);
+            assert_eq!(masked, std::slice::from_ref(&socket_dir));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_socket_dirs_cover_xdg_and_the_run_user_fallback() {
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let fallback = PathBuf::from(format!("/run/user/{uid}/mini_harness"));
+        assert_eq!(
+            runtime_socket_dirs(Some(OsString::from("/x/runtime"))),
+            [PathBuf::from("/x/runtime/mini_harness"), fallback.clone()]
+        );
+        assert_eq!(runtime_socket_dirs(None), std::slice::from_ref(&fallback));
+        assert_eq!(
+            runtime_socket_dirs(Some(OsString::from("relative"))),
+            [fallback]
+        );
+    }
+
+    #[test]
+    fn masked_data_dirs_includes_telegram_and_accounts_from_xdg() {
+        let _lock = crate::paths::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let data_dir = base.join("mini_harness");
+        let accounts = data_dir.join("accounts");
+        let telegram = data_dir.join("telegram");
+        std::fs::create_dir_all(&accounts).unwrap();
+        std::fs::create_dir_all(&telegram).unwrap();
+        std::fs::write(telegram.join("acl.json"), "{}").unwrap();
+
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        let prev_accounts = std::env::var_os(crate::paths::ACCOUNTS_DIR_ENV);
+        // SAFETY: serialized under `TEST_ENV_LOCK` and restored below.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &base);
+            std::env::remove_var(crate::paths::ACCOUNTS_DIR_ENV);
+        }
+
+        let masked = masked_data_dirs(&data_dir);
+
+        // SAFETY: restores saved env values under `TEST_ENV_LOCK`.
+        unsafe {
+            match prev_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+            match prev_accounts {
+                Some(v) => std::env::set_var(crate::paths::ACCOUNTS_DIR_ENV, v),
+                None => std::env::remove_var(crate::paths::ACCOUNTS_DIR_ENV),
+            }
+        }
+
+        assert!(masked.contains(&accounts), "missing accounts: {masked:?}");
+        assert!(masked.contains(&telegram), "missing telegram: {masked:?}");
+        let fs_args = build_bwrap_fs_args(&data_dir, &[], &masked);
+        assert!(
+            fs_args
+                .windows(2)
+                .any(|w| w[0] == *"--tmpfs" && w[1] == telegram.as_os_str()),
+            "expected --tmpfs for telegram in {fs_args:?}"
+        );
+    }
+
+    #[test]
+    fn user_net_fails_closed_without_pasta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_var = dir.path().as_os_str();
+        for var in [None, Some(path_var)] {
+            let err = sandbox_launcher(NetMode::UserNet, true, var).unwrap_err();
+            assert!(err.to_string().contains("network unavailable"), "{err}");
+        }
+        std::fs::write(dir.path().join("slirp4netns"), "").unwrap();
+        let err = sandbox_launcher(NetMode::UserNet, true, Some(path_var)).unwrap_err();
+        assert!(err.to_string().contains("slirp4netns"), "{err}");
+    }
+
+    #[test]
+    fn command_timeout_is_capped_by_the_net_grant() {
+        assert_eq!(cap_to_net_ttl(30_000, None), 30_000);
+        assert_eq!(cap_to_net_ttl(30_000, Some(Duration::from_secs(2))), 2_000);
+        assert_eq!(cap_to_net_ttl(500, Some(Duration::from_secs(2))), 500);
     }
 
     #[tokio::test]

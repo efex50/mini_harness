@@ -105,6 +105,13 @@ pub struct AccountSummary {
     pub priority: i32,
 }
 
+/// Bound cache-affinity entry kept in `state.json` for `cache_robin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AffinityEntry {
+    pub account: String,
+    pub last_used_at: u64,
+}
+
 /// Mutable runtime state kept in `state.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -115,6 +122,9 @@ pub(super) struct State {
     pub(super) round_robin: BTreeMap<String, u64>,
     /// Account name to unix time at which it may be used again.
     pub(super) cooldowns: BTreeMap<String, u64>,
+    /// Affinity key to sticky account binding and last-used unix timestamp.
+    #[serde(default)]
+    pub(super) affinity: BTreeMap<String, AffinityEntry>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -138,8 +148,20 @@ pub struct AccountStore {
     root: PathBuf,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Per-task accounts directory override used by unit tests to stay hermetic.
+    pub(crate) static TEST_ACCOUNTS_DIR: Option<PathBuf>;
+}
+
 impl AccountStore {
     pub fn open_default() -> anyhow::Result<Self> {
+        #[cfg(test)]
+        if let Ok(Some(dir)) = TEST_ACCOUNTS_DIR.try_with(Clone::clone) {
+            let root =
+                std::path::absolute(dir).context("cannot resolve the test accounts directory")?;
+            return Ok(Self::open(root));
+        }
         let root = harness_core::paths::accounts_dir()
             .context("cannot locate the accounts directory (HOME is unset)")?;
         let root = std::path::absolute(root).context("cannot resolve the accounts directory")?;
@@ -254,6 +276,7 @@ impl AccountStore {
         remove_home(&self.home(name))?;
         let mut state: State = self.load(STATE_FILE)?;
         state.cooldowns.remove(name);
+        state.affinity.retain(|_, entry| entry.account != name);
         self.save(STATE_FILE, &state)?;
         usage::forget_usage(self, name)
     }

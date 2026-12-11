@@ -1,7 +1,12 @@
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::rpc::RpcClient;
+use crate::tools::tg_reply::{
+    TELEGRAM_REPLY_TOOL, TgReplySink, run_tg_reply, schema as tg_reply_schema,
+};
 use crate::tools::{
     MCP_EXTRA_TOOLS_ENV, ToolResult, WorkspaceGuard, execute_tool, extra_tool_schema,
     parse_extra_tools, tool_schemas,
@@ -9,10 +14,29 @@ use crate::tools::{
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Configuration for a local MCP server session (never serialized, defaults to no `tg_reply`).
+#[derive(Clone, Default)]
+pub struct McpConfig {
+    pub tools: Option<Vec<String>>,
+    pub tg_reply: Option<Arc<dyn TgReplySink>>,
+}
+
 enum McpMode<'a> {
     /// `restrict`: only tools present in the served schema list may be called.
-    Local(&'a WorkspaceGuard, bool),
+    Local(&'a WorkspaceGuard, bool, Option<&'a Arc<dyn TgReplySink>>),
     Proxy(&'a RpcClient),
+}
+
+/// Computes the served MCP schemas and restriction flag from `config`.
+fn resolve_local_schemas(config: &McpConfig) -> anyhow::Result<(Vec<Value>, bool)> {
+    let (mut schemas, restrict) = match &config.tools {
+        Some(names) => (select_tool_schemas(names)?, true),
+        None => (tool_schemas(), false),
+    };
+    if config.tg_reply.is_some() {
+        schemas.push(tg_reply_schema());
+    }
+    Ok((schemas, restrict))
 }
 
 /// Handles a single incoming MCP JSON-RPC 2.0 request against a local `WorkspaceGuard`.
@@ -21,7 +45,24 @@ enum McpMode<'a> {
 /// `"notifications/initialized"`).
 pub async fn handle_mcp_request(guard: &WorkspaceGuard, msg: &Value) -> Option<Value> {
     let schemas = tool_schemas();
-    handle_mcp_request_with_schemas(guard, &schemas, false, msg).await
+    handle_mcp_request_with_schemas(guard, &schemas, false, None, msg).await
+}
+
+/// Handles a single incoming MCP JSON-RPC 2.0 request using `config` (exposing
+/// `telegram_reply` if and only if `config.tg_reply.is_some()`).
+pub async fn handle_mcp_request_with_config(
+    guard: &WorkspaceGuard,
+    config: &McpConfig,
+    msg: &Value,
+) -> Option<Value> {
+    let (schemas, restrict) = match resolve_local_schemas(config) {
+        Ok(v) => v,
+        Err(err) => {
+            let id = msg.get("id").filter(|v| !v.is_null())?;
+            return Some(rpc_error(id, -32602, &format!("{err:#}")));
+        }
+    };
+    handle_mcp_request_with_schemas(guard, &schemas, restrict, config.tg_reply.as_ref(), msg).await
 }
 
 /// Validates a `--tools` allowlist against the built-in tools and returns the matching schemas
@@ -65,6 +106,7 @@ async fn handle_mcp_request_with_schemas(
     guard: &WorkspaceGuard,
     schemas: &[Value],
     restrict: bool,
+    tg_reply: Option<&Arc<dyn TgReplySink>>,
     msg: &Value,
 ) -> Option<Value> {
     let (id, method, params) = extract_request_parts(msg)?;
@@ -77,16 +119,26 @@ async fn handle_mcp_request_with_schemas(
             Ok(parsed) => parsed,
             Err(err_resp) => return Some(err_resp),
         };
-        if restrict
-            && !schemas
-                .iter()
-                .any(|t| t.get("name").and_then(Value::as_str) == Some(name))
-        {
+        let in_schemas = schemas
+            .iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some(name));
+        if restrict && !in_schemas {
             return Some(rpc_error(
                 id,
                 -32602,
                 &format!("Tool `{name}` is not enabled on this MCP server"),
             ));
+        }
+        if name == TELEGRAM_REPLY_TOOL {
+            let Some(sink) = tg_reply.filter(|_| in_schemas) else {
+                return Some(rpc_error(
+                    id,
+                    -32602,
+                    &format!("Tool `{name}` is not enabled on this MCP server"),
+                ));
+            };
+            let result = run_tg_reply(sink.as_ref(), &args).await;
+            return Some(call_tool_response(id, result.output, result.is_error));
         }
         let result: ToolResult = execute_tool(guard, name, args).await;
         return Some(call_tool_response(id, result.output, result.is_error));
@@ -105,11 +157,27 @@ pub async fn run_mcp_stdio_server(
     guard: WorkspaceGuard,
     tools: Option<Vec<String>>,
 ) -> anyhow::Result<()> {
-    let (schemas, restrict) = match tools {
-        Some(names) => (select_tool_schemas(&names)?, true),
-        None => (tool_schemas(), false),
-    };
-    run_stdio_loop(McpMode::Local(&guard, restrict), &schemas).await
+    run_mcp_stdio_server_with_config(
+        guard,
+        McpConfig {
+            tools,
+            tg_reply: None,
+        },
+    )
+    .await
+}
+
+/// Runs the built-in MCP NDJSON stdio server with an explicit [`McpConfig`].
+pub async fn run_mcp_stdio_server_with_config(
+    guard: WorkspaceGuard,
+    config: McpConfig,
+) -> anyhow::Result<()> {
+    let (schemas, restrict) = resolve_local_schemas(&config)?;
+    run_stdio_loop(
+        McpMode::Local(&guard, restrict, config.tg_reply.as_ref()),
+        &schemas,
+    )
+    .await
 }
 
 /// Runs an MCP NDJSON stdio proxy forwarding `tools/call` to a remote harness bridge.
@@ -207,8 +275,8 @@ where
             }
         };
         let response = match mode {
-            McpMode::Local(guard, restrict) => {
-                handle_mcp_request_with_schemas(guard, schemas, restrict, &msg).await
+            McpMode::Local(guard, restrict, tg_reply) => {
+                handle_mcp_request_with_schemas(guard, schemas, restrict, tg_reply, &msg).await
             }
             McpMode::Proxy(rpc) => handle_proxy_request(rpc, schemas, &msg).await,
         };
@@ -248,6 +316,7 @@ async fn handle_proxy_request(
                 &format!("Tool `{name}` is not enabled on this MCP server"),
             ));
         }
+        let mut images = Vec::new();
         let (output, is_error) = match bridge_rpc
             .request(
                 "harness/tool_call",
@@ -266,14 +335,38 @@ async fn handle_proxy_request(
                     .or_else(|| val.get("is_error"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                images = image_blocks(&val);
                 (output, is_error)
             }
             Err(err) => (format!("Remote tool call failed: {err}"), true),
         };
-        return Some(call_tool_response(id, output, is_error));
+        let mut response = call_tool_response(id, output, is_error);
+        if let Some(content) = response
+            .pointer_mut("/result/content")
+            .and_then(Value::as_array_mut)
+        {
+            content.append(&mut images);
+        }
+        return Some(response);
     }
 
     Some(rpc_error(id, -32601, "Method not found"))
+}
+
+/// MCP image content blocks for the `images` of a bridge reply.
+fn image_blocks(reply: &Value) -> Vec<Value> {
+    reply
+        .get("images")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|image| {
+            let mime = image.get("mimeType").and_then(Value::as_str)?;
+            let data = image.get("data").and_then(Value::as_str)?;
+            mime.starts_with("image/")
+                .then(|| json!({ "type": "image", "data": data, "mimeType": mime }))
+        })
+        .collect()
 }
 
 fn extract_request_parts(msg: &Value) -> Option<(&Value, &str, &Value)> {
@@ -599,6 +692,20 @@ mod tests {
     }
 
     #[test]
+    fn bridge_images_become_mcp_image_blocks() {
+        let reply = json!({ "images": [
+            { "mimeType": "image/png", "data": "AAAA" },
+            { "mimeType": "text/html", "data": "AAAA" },
+            { "data": "AAAA" },
+        ]});
+        assert_eq!(
+            image_blocks(&reply),
+            [json!({ "type": "image", "data": "AAAA", "mimeType": "image/png" })]
+        );
+        assert!(image_blocks(&json!({ "output": "x" })).is_empty());
+    }
+
+    #[test]
     fn select_tool_schemas_validates_names() {
         let ok = select_tool_schemas(&["read".into(), " ls ".into(), "read".into()]).unwrap();
         let names: Vec<&str> = ok.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -620,7 +727,7 @@ mod tests {
         let schemas = select_tool_schemas(&["read".into()]).unwrap();
 
         let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
-        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, &list)
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, &list)
             .await
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
@@ -631,7 +738,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": { "name": "shell", "arguments": { "command": "echo hi" } }
         });
-        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, &blocked)
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, &blocked)
             .await
             .unwrap();
         assert_eq!(resp["error"]["code"], -32602);
@@ -641,7 +748,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": { "name": "read", "arguments": { "path": "a.txt" } }
         });
-        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, &allowed)
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, &allowed)
             .await
             .unwrap();
         assert_eq!(resp["result"]["isError"], false, "{resp}");
@@ -672,5 +779,74 @@ mod tests {
         let msg = resp["error"]["message"].as_str().unwrap();
         assert!(msg.contains("Tool `shell` is not enabled"), "{msg}");
         assert!(resp.get("result").is_none());
+    }
+
+    struct TestTgSink(std::sync::Mutex<Vec<String>>);
+
+    impl TgReplySink for TestTgSink {
+        fn send(&self, text: String) -> crate::tools::TgReplyFuture<'_> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(text);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tg_reply_absent_when_none_and_present_when_some_in_mcp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "telegram_reply", "arguments": { "text": "hello" } }
+        });
+
+        // Default / tg_reply = None: absent from tools/list, direct call errors.
+        let default_cfg = McpConfig::default();
+        assert!(default_cfg.tg_reply.is_none());
+        let resp = handle_mcp_request_with_config(&guard, &default_cfg, &list)
+            .await
+            .unwrap();
+        let names: Vec<&str> = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&TELEGRAM_REPLY_TOOL));
+
+        let err_resp = handle_mcp_request_with_config(&guard, &default_cfg, &call)
+            .await
+            .unwrap();
+        assert_eq!(err_resp["error"]["code"], -32602);
+        assert!(err_resp.get("result").is_none());
+
+        // tg_reply = Some(...): present in tools/list and callable.
+        let sink = Arc::new(TestTgSink(std::sync::Mutex::new(Vec::new())));
+        let enabled_cfg = McpConfig {
+            tools: Some(vec!["read".into()]),
+            tg_reply: Some(Arc::clone(&sink) as Arc<dyn TgReplySink>),
+        };
+        let resp = handle_mcp_request_with_config(&guard, &enabled_cfg, &list)
+            .await
+            .unwrap();
+        let names: Vec<&str> = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "telegram_reply"]);
+
+        let ok_resp = handle_mcp_request_with_config(&guard, &enabled_cfg, &call)
+            .await
+            .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false, "{ok_resp}");
+        assert_eq!(ok_resp["result"]["content"][0]["text"], "sent");
+        assert_eq!(*sink.0.lock().unwrap(), vec!["hello"]);
     }
 }

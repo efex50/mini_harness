@@ -1,6 +1,9 @@
 #[cfg(any(feature = "client", feature = "server"))]
 mod account_cli;
 mod agent_help;
+mod sessions_cli;
+#[cfg(feature = "server")]
+mod skills_cli;
 #[cfg(feature = "server")]
 mod update_cli;
 
@@ -18,6 +21,8 @@ use anyhow::Context;
 use anyhow::bail;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+#[cfg(feature = "client")]
+use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 #[cfg(feature = "client")]
 use mini_harness::acp::AcpSession;
 #[cfg(feature = "client")]
@@ -65,6 +70,8 @@ use mini_harness::tools::Toolset;
 use mini_harness::tools::edit::{EditArgs, run_edit};
 use mini_harness::tools::ls::{LsArgs, run_ls};
 use mini_harness::tools::read::{ReadArgs, run_read};
+#[cfg(feature = "client")]
+use mini_harness::tools::roles::{self, BackendHealth, ModelSource, SubagentRole};
 use mini_harness::tools::search::{SearchArgs, run_search};
 use mini_harness::tools::shell::{ShellArgs, run_shell};
 use mini_harness::tools::subagent::{SubagentArgs, run_subagent};
@@ -132,6 +139,25 @@ impl From<CliPermission> for PermissionMode {
             CliPermission::Plan => PermissionMode::Plan,
             CliPermission::Ask => PermissionMode::Ask,
             CliPermission::AutoAll => PermissionMode::AutoAll,
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliNetPolicy {
+    Off,
+    Ask,
+    On,
+}
+
+#[cfg(feature = "client")]
+impl From<CliNetPolicy> for NetPolicy {
+    fn from(value: CliNetPolicy) -> Self {
+        match value {
+            CliNetPolicy::Off => NetPolicy::Off,
+            CliNetPolicy::Ask => NetPolicy::Ask,
+            CliNetPolicy::On => NetPolicy::On,
         }
     }
 }
@@ -211,15 +237,21 @@ type OutputFilterArg = OutputFilter;
     name = "mini_harness",
     version,
     about = "Minimal ACP CLI harness",
-    after_help = "Agent Guide:\n  Run 'mini_harness -h agent' (or 'mini_harness help agent' / '--help-agent') for an AI-agent guide covering one-shot automation, subagents, toolsets, sandbox, and fleet.\n\nExamples:\n  mini_harness --backend agy\n  mini_harness --backend claude --model sonnet --reasoning high --repl\n  mini_harness advise -p \"Review this architecture\"\n  cat design.md | mini_harness advise --model agy/claude-opus-5-5 --fallback claude/opus\n  mini_harness advise --read-only \"Audit crates/server/src/admin/auth.rs\"\n  mini_harness tls-keygen --out-dir ./certs --san 127.0.0.1 --san myhost\n  mini_harness serve --listen 0.0.0.0:7878 --token secret --worker-token wsec --ctl-token csec --tls-cert ./certs/server.crt --tls-key ./certs/server.key\n  mini_harness connect 127.0.0.1:7878 --token secret --tls-ca ./certs/server.crt --reasoning medium\n  mini_harness worker 127.0.0.1:7878 --token wsec --tls-ca ./certs/server.crt --tag gpu --cwd /path/to/repo\n  mini_harness fleet -s 127.0.0.1:7878 --token csec --tls-ca ./certs/server.crt list\n  mini_harness fleet -s 127.0.0.1:7878 exec all -- uname -a\n  mini_harness fleet -s 127.0.0.1:7878 prompt tag:gpu --reasoning high -p \"check gpu status\"\n  mini_harness settings compact-model claude/haiku\n  mini_harness history && mini_harness -c"
+    after_help = "Agent Guide:\n  Run 'mini_harness -h agent' (or 'mini_harness help agent' / '--help-agent') for an AI-agent guide covering one-shot automation, subagents, toolsets, sandbox, and fleet.\n\nExamples:\n  mini_harness --backend agy\n  mini_harness --role coder -p \"Implement the feature\"\n  mini_harness --backend claude --model sonnet --reasoning high --repl\n  mini_harness advise -p \"Review this architecture\"\n  mini_harness advise --role designer \"Review this architecture\"\n  cat design.md | mini_harness advise --model agy/claude-opus-5-5 --fallback claude/opus\n  mini_harness advise --read-only \"Audit crates/server/src/admin/auth.rs\"\n  mini_harness tls-keygen --out-dir ./certs --san 127.0.0.1 --san myhost\n  mini_harness serve --listen 0.0.0.0:7878 --token secret --worker-token wsec --ctl-token csec --tls-cert ./certs/server.crt --tls-key ./certs/server.key\n  mini_harness connect 127.0.0.1:7878 --token secret --tls-ca ./certs/server.crt --reasoning medium\n  mini_harness worker 127.0.0.1:7878 --token wsec --tls-ca ./certs/server.crt --tag gpu --cwd /path/to/repo\n  mini_harness fleet -s 127.0.0.1:7878 --token csec --tls-ca ./certs/server.crt list\n  mini_harness fleet -s 127.0.0.1:7878 exec all -- uname -a\n  mini_harness fleet -s 127.0.0.1:7878 prompt tag:gpu --reasoning high -p \"check gpu status\"\n  mini_harness settings compact-model claude/haiku\n  mini_harness history && mini_harness -c"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
+    /// Role preset (`fast`, `coder`, `designer`, `research`) resolving backend, model, and reasoning
     #[cfg(feature = "client")]
-    #[arg(long, value_enum, default_value_t = CliBackend::Agy)]
-    backend: CliBackend,
+    #[arg(long, value_name = "ROLE", value_parser = SubagentRole::parse)]
+    role: Option<SubagentRole>,
+
+    /// Backend preset (defaults to agy, or resolved from --role when --role is given)
+    #[cfg(feature = "client")]
+    #[arg(long, value_enum)]
+    backend: Option<CliBackend>,
 
     #[cfg(feature = "client")]
     #[arg(long)]
@@ -262,6 +294,16 @@ struct Cli {
     #[cfg(feature = "client")]
     #[arg(long, default_value_t = false)]
     allow_outside_workspace: bool,
+
+    /// Network policy for local sessions (`off`, `ask`, `on`)
+    #[cfg(feature = "client")]
+    #[arg(long, value_enum)]
+    net: Option<CliNetPolicy>,
+
+    /// Bypass all permission and sandbox prompts (human-only; interactive/one-shot & `ui` only)
+    #[cfg(feature = "client")]
+    #[arg(long, default_value_t = false)]
+    dangerously_skip_permissions: bool,
 
     #[cfg(feature = "client")]
     #[arg(long, default_value_t = false)]
@@ -323,6 +365,10 @@ enum Commands {
     #[cfg(feature = "client")]
     #[command(disable_help_flag = true)]
     Ui {
+        /// Bypass all permission and sandbox prompts (human-only)
+        #[arg(long, default_value_t = false)]
+        dangerously_skip_permissions: bool,
+
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -335,12 +381,12 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Start remote ACP bridge server
+    /// Start remote ACP bridge server (or manage server skills via `serve skills`)
     #[cfg(feature = "server")]
     #[command(
-        after_help = "Examples:\n  mini_harness serve init --profile lan --tls\n  mini_harness serve\n  mini_harness serve --listen 0.0.0.0:7878 --backend agy --token secret\n  mini_harness serve --profile dev --admin-listen 127.0.0.1:7879"
+        after_help = "Examples:\n  mini_harness serve init --profile lan --tls\n  mini_harness serve\n  mini_harness serve --listen 0.0.0.0:7878 --backend agy --token secret\n  mini_harness serve --profile dev --admin-listen 127.0.0.1:7879\n  mini_harness serve skills list"
     )]
-    Serve(Box<ServeArgs>),
+    Serve(ServeCli),
 
     /// Connect to a remote mini_harness server
     #[cfg(feature = "client")]
@@ -582,6 +628,12 @@ enum Commands {
         action: account_cli::AccountCommand,
     },
 
+    /// Manage tracked agy sessions (list, show, export, pin, prune)
+    Sessions {
+        #[command(subcommand)]
+        action: sessions_cli::SessionsCommand,
+    },
+
     /// Self-update the installed binaries (human-only; refused inside subagents)
     #[cfg(feature = "server")]
     Update(update_cli::UpdateArgs),
@@ -597,12 +649,69 @@ enum Commands {
     Tool(ToolCli),
 }
 
+#[cfg(feature = "server")]
+#[derive(Debug)]
+enum ServeCli {
+    Server(Box<ServeArgs>),
+    Skills(Box<skills_cli::SkillsArgs>),
+}
+
+#[cfg(feature = "server")]
+impl clap::FromArgMatches for ServeCli {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        if let Some(("skills", sub)) = matches.subcommand() {
+            let mut skills =
+                <skills_cli::SkillsArgs as clap::FromArgMatches>::from_arg_matches(sub)?;
+            if skills.config.is_none()
+                && let Ok(Some(cfg)) = matches.try_get_one::<PathBuf>("config")
+            {
+                skills.config = Some(cfg.clone());
+            }
+            if skills.token_store.is_none()
+                && let Ok(Some(ts)) = matches.try_get_one::<PathBuf>("token_store")
+            {
+                skills.token_store = Some(ts.clone());
+            }
+            return Ok(Self::Skills(Box::new(skills)));
+        }
+        Ok(Self::Server(Box::new(
+            <ServeArgs as clap::FromArgMatches>::from_arg_matches(matches)?,
+        )))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "server")]
+impl clap::Args for ServeCli {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        let skills_cmd = <skills_cli::SkillsArgs as clap::Args>::augment_args(
+            clap::Command::new("skills").about("Manage Main Agent and project skills"),
+        );
+        <ServeArgs as clap::Args>::augment_args(cmd).subcommand(skills_cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        let skills_cmd = <skills_cli::SkillsArgs as clap::Args>::augment_args_for_update(
+            clap::Command::new("skills").about("Manage Main Agent and project skills"),
+        );
+        <ServeArgs as clap::Args>::augment_args_for_update(cmd).subcommand(skills_cmd)
+    }
+}
+
 #[cfg(feature = "client")]
 #[derive(Args, Debug)]
 #[command(
-    after_help = "Modes:\n  Tool-less (default): No MCP or built-in tools; answers directly from prompt and stdin.\n  --read-only:         Mounts read-only harness tools (ls, read, search) in plan mode.\n\nInput & Fallback:\n  Reads piped stdin as a single prompt (appended to -p or positional words when both are provided).\n  Use --fallback <backend>/<model>,... to try backup targets if the primary fails, times out, or returns empty.\n\nExamples:\n  mini_harness advise -p \"Review this architecture\"\n  cat design.md | mini_harness advise --model agy/claude-opus-5-5 --fallback claude/opus\n  mini_harness advise --read-only \"Audit crates/server/src/admin/auth.rs\""
+    after_help = "Modes:\n  Tool-less (default): No MCP or built-in tools; answers directly from prompt and stdin.\n  --read-only:         Mounts read-only harness tools (ls, read, search) in plan mode.\n\nInput & Fallback:\n  Reads piped stdin as a single prompt (appended to -p or positional words when both are provided).\n  Use --role <fast|coder|designer|research> to resolve backend/model/reasoning and healthy fallback targets.\n  Use --fallback <backend>/<model>,... to try backup targets if the primary fails, times out, or returns empty.\n\nExamples:\n  mini_harness advise -p \"Review this architecture\"\n  mini_harness advise --role designer \"Review this architecture\"\n  cat design.md | mini_harness advise --model agy/claude-opus-5-5 --fallback claude/opus\n  mini_harness advise --read-only \"Audit crates/server/src/admin/auth.rs\""
 )]
 struct AdviseArgs {
+    /// Role preset (`fast`, `coder`, `designer`, `research`) resolving backend, model, reasoning, and healthy fallbacks
+    #[arg(long, value_name = "ROLE", value_parser = SubagentRole::parse)]
+    role: Option<SubagentRole>,
+
     /// Backend preset (agy, gemini, claude, claude-adapter, opencode, custom)
     #[arg(short = 'b', long, value_parser = parse_backend_name)]
     backend: Option<BackendPreset>,
@@ -611,9 +720,9 @@ struct AdviseArgs {
     #[arg(short = 'm', long)]
     model: Option<String>,
 
-    /// Reasoning effort level
-    #[arg(long, default_value = "high")]
-    reasoning: String,
+    /// Reasoning effort level (defaults to the --role reasoning, or 'high' when --role is omitted)
+    #[arg(long)]
+    reasoning: Option<String>,
 
     /// Comma-separated fallback targets (<backend>/<model> or <backend>)
     #[arg(long, value_delimiter = ',')]
@@ -757,6 +866,7 @@ enum FleetSubcommand {
         model: Option<String>,
         #[arg(long, alias = "effort")]
         reasoning: Option<String>,
+        /// Task timeout duration (e.g. 30m, 1800s; 0 disables timeout)
         #[arg(long, default_value = "30m")]
         timeout: String,
         #[arg(long, default_value = "30s")]
@@ -925,6 +1035,16 @@ async fn main() -> anyhow::Result<()> {
     let result = real_main().await;
     // Subagent ACP processes parked in the idle pool must not outlive the harness.
     mini_harness::tools::subagent_pool::shutdown_session_pool().await;
+    // A turn that ended with only an in-band quota warning is not a success: exit with a
+    // distinct code so orchestrators can detect it and retry later or elsewhere.
+    if let Err(err) = &result
+        && err
+            .downcast_ref::<mini_harness::accounts::InBandQuotaError>()
+            .is_some()
+    {
+        eprintln!("Error: {err:#}");
+        std::process::exit(mini_harness::accounts::QUOTA_EXIT_CODE);
+    }
     result
 }
 
@@ -934,6 +1054,11 @@ async fn real_main() -> anyhow::Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    #[cfg(feature = "client")]
+    {
+        ensure_not_subagent_for_skip_permissions(cli.dangerously_skip_permissions)?;
+        validate_root_skip_permissions(cli.dangerously_skip_permissions, cli.command.as_ref())?;
+    }
     #[cfg(feature = "client")]
     mini_harness::diag::init_global();
     #[cfg(feature = "client")]
@@ -946,7 +1071,7 @@ async fn real_main() -> anyhow::Result<()> {
 
     match cli.command {
         #[cfg(feature = "server")]
-        Some(Commands::Serve(args)) => {
+        Some(Commands::Serve(ServeCli::Server(args))) => {
             serve_cli::run(
                 *args,
                 serve_has_flags(std::env::args_os()),
@@ -954,6 +1079,8 @@ async fn real_main() -> anyhow::Result<()> {
             )
             .await
         }
+        #[cfg(feature = "server")]
+        Some(Commands::Serve(ServeCli::Skills(args))) => skills_cli::run(*args),
         #[cfg(feature = "client")]
         Some(Commands::Connect {
             server_pos,
@@ -1138,7 +1265,22 @@ async fn real_main() -> anyhow::Result<()> {
             Ok(())
         }
         #[cfg(feature = "client")]
-        Some(Commands::Ui { args }) => mini_harness::nvim_launcher::run_ui(&args),
+        Some(Commands::Ui {
+            dangerously_skip_permissions,
+            args,
+        }) => {
+            let (skip_permissions, effective_args) = prepare_ui_args(
+                args,
+                cli.dangerously_skip_permissions,
+                dangerously_skip_permissions,
+                std::env::args_os(),
+            );
+            ensure_not_subagent_for_skip_permissions(skip_permissions)?;
+            if skip_permissions {
+                eprintln!("{DANGEROUSLY_SKIP_PERMISSIONS_WARN}");
+            }
+            mini_harness::nvim_launcher::run_ui(&effective_args)
+        }
         #[cfg(feature = "client")]
         Some(Commands::NvimBridge { args }) => {
             mini_harness::nvim_bridge::run_from_args(&args).await
@@ -1148,6 +1290,7 @@ async fn real_main() -> anyhow::Result<()> {
         Some(Commands::Settings { action }) => run_settings_command(action),
         #[cfg(any(feature = "client", feature = "server"))]
         Some(Commands::Account { action }) => account_cli::run(action).await,
+        Some(Commands::Sessions { action }) => sessions_cli::run(action),
         #[cfg(feature = "server")]
         Some(Commands::Update(args)) => update_cli::run(args).await,
         #[cfg(feature = "server")]
@@ -1156,19 +1299,36 @@ async fn real_main() -> anyhow::Result<()> {
         None => {
             #[cfg(feature = "client")]
             {
-                let guard = WorkspaceGuard::new(cli.cwd, cli.allow_outside_workspace)?;
+                let effective_permission = if cli.dangerously_skip_permissions {
+                    CliPermission::AutoAll
+                } else {
+                    cli.permission
+                };
+                let effective_allow_outside =
+                    cli.allow_outside_workspace || cli.dangerously_skip_permissions;
+                let guard = WorkspaceGuard::new(cli.cwd, effective_allow_outside)?;
+                let net_policy =
+                    resolve_local_net_policy(cli.net, cli.dangerously_skip_permissions);
+                guard.scope().set_net_policy(net_policy);
+                if cli.dangerously_skip_permissions {
+                    guard.scope().set_podman_policy(PodmanPolicy::On);
+                    eprintln!("{DANGEROUSLY_SKIP_PERMISSIONS_WARN}");
+                }
                 let resume_session =
                     resolve_resume_arg(cli.resume, cli.continue_last, guard.root())?;
-                let effective_backend = if cli.cmd.is_some() {
-                    BackendPreset::Custom
-                } else {
-                    cli.backend.into()
-                };
-                let backend_label = if let Some(cmd) = &cli.cmd {
-                    format!("custom:{cmd}")
-                } else {
-                    cli.backend.label().to_string()
-                };
+                let settings = load_settings();
+                let resolved = resolve_root_target_with(
+                    cli.role,
+                    cli.backend,
+                    cli.cmd.as_deref(),
+                    cli.model.as_deref(),
+                    cli.reasoning.as_deref(),
+                    &settings,
+                    roles::local_backend_health,
+                )?;
+                if let Some(note) = &resolved.note {
+                    eprintln!("[role] {note}");
+                }
                 let use_repl = should_use_repl(cli.repl);
                 let interactive = cli.prompt.is_none()
                     && (use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
@@ -1180,21 +1340,21 @@ async fn real_main() -> anyhow::Result<()> {
                 let allowed_tools =
                     resolve_allowed_tools(cli.toolset, cli.tools.as_deref(), default_toolset)?;
                 let config = HarnessConfig {
-                    backend: effective_backend,
+                    backend: resolved.backend,
                     custom_cmd: cli.cmd,
                     cwd: guard.root().to_path_buf(),
-                    model: cli.model,
-                    reasoning: cli.reasoning,
-                    permission: cli.permission.into(),
+                    model: resolved.model,
+                    reasoning: resolved.reasoning,
+                    permission: effective_permission.into(),
                     allow_agent_tools: cli.allow_agent_tools,
-                    allow_outside_workspace: cli.allow_outside_workspace,
+                    allow_outside_workspace: effective_allow_outside,
                     show_thoughts: cli.show_thoughts,
                     disable_mcp: cli.no_mcp,
                     resume_session,
                     persist_history: !cli.no_history,
                     allowed_tools: Some(allowed_tools),
                     account: None,
-                    role_fallback: None,
+                    role_fallback: resolved.role_fallback,
                 };
                 let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                 let switcher = SessionSwitcher {
@@ -1217,7 +1377,7 @@ async fn real_main() -> anyhow::Result<()> {
                     guard,
                     events_rx,
                     cli.prompt,
-                    backend_label,
+                    resolved.backend_label,
                     None,
                     cli.show_thoughts,
                     use_repl,
@@ -1233,6 +1393,120 @@ async fn real_main() -> anyhow::Result<()> {
             }
         }
     }
+}
+
+#[cfg(feature = "client")]
+const DANGEROUSLY_SKIP_PERMISSIONS_WARN: &str = "[warn] --dangerously-skip-permissions active: permission=auto-all, allow_outside=true, net=on, podman=on (accounts hard-deny & secret redaction remain enforced)";
+
+#[cfg(feature = "client")]
+fn resolve_local_net_policy(net: Option<CliNetPolicy>, skip_permissions: bool) -> NetPolicy {
+    if skip_permissions {
+        NetPolicy::On
+    } else {
+        net.map_or(NetPolicy::Off, Into::into)
+    }
+}
+
+#[cfg(feature = "client")]
+fn check_skip_permissions_depth(skip: bool, depth_env: Option<&str>) -> anyhow::Result<()> {
+    if skip
+        && depth_env
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|d| d > 0)
+    {
+        bail!("--dangerously-skip-permissions cannot be enabled by a subagent");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+fn ensure_not_subagent_for_skip_permissions(skip: bool) -> anyhow::Result<()> {
+    let depth_env = std::env::var("MINI_HARNESS_SUBAGENT_DEPTH").ok();
+    check_skip_permissions_depth(skip, depth_env.as_deref())
+}
+
+#[cfg(feature = "client")]
+fn validate_root_skip_permissions(
+    cli_skip: bool,
+    command: Option<&Commands>,
+) -> anyhow::Result<()> {
+    if cli_skip && !matches!(command, None | Some(Commands::Ui { .. })) {
+        bail!(
+            "--dangerously-skip-permissions is only valid for interactive/one-shot agent sessions and `ui`"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+fn prepare_ui_args(
+    args: Vec<String>,
+    root_skip: bool,
+    ui_skip: bool,
+    raw_os_args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> (bool, Vec<String>) {
+    let mut has_sep = false;
+    let (raw_before, after): (Vec<String>, Vec<String>) =
+        if let Some(split) = args.iter().position(|a| a == "--") {
+            has_sep = true;
+            (args[..split].to_vec(), args[split + 1..].to_vec())
+        } else if ui_skip {
+            // If `ui --dangerously-skip-permissions -- <nvim args>` was invoked, clap consumed
+            // `--dangerously-skip-permissions` and `--` before collecting `args`, and
+            // `nvim_launcher::restore_separator` only inspects the token right after `ui`.
+            let mut raw = raw_os_args.into_iter().skip_while(|a| a != "ui").skip(1);
+            for tok in &mut raw {
+                if tok == "--dangerously-skip-permissions" {
+                    continue;
+                }
+                if tok == "--" {
+                    has_sep = true;
+                }
+                break;
+            }
+            if has_sep {
+                (Vec::new(), args)
+            } else {
+                (args, Vec::new())
+            }
+        } else {
+            (args, Vec::new())
+        };
+
+    let mut in_args_skip = false;
+    let mut bridge_args = Vec::with_capacity(raw_before.len());
+    for arg in raw_before {
+        if arg == "--dangerously-skip-permissions" {
+            in_args_skip = true;
+        } else {
+            bridge_args.push(arg);
+        }
+    }
+
+    let skip = root_skip || ui_skip || in_args_skip;
+    if skip {
+        let mut filtered = Vec::with_capacity(bridge_args.len() + 3);
+        let mut iter = bridge_args.into_iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--permission" {
+                let _ = iter.next();
+            } else if arg.starts_with("--permission=") || arg == "--allow-outside-workspace" {
+                continue;
+            } else {
+                filtered.push(arg);
+            }
+        }
+        filtered.push("--permission".to_string());
+        filtered.push("auto-all".to_string());
+        filtered.push("--allow-outside-workspace".to_string());
+        bridge_args = filtered;
+    }
+
+    if has_sep {
+        bridge_args.push("--".to_string());
+        bridge_args.extend(after);
+    }
+    (skip, bridge_args)
 }
 
 fn expand_mcp_tools(tools: Option<Vec<String>>) -> anyhow::Result<Option<Vec<String>>> {
@@ -2114,9 +2388,234 @@ fn run_settings_command(action: Option<SettingsSubcommand>) -> anyhow::Result<()
 
 #[cfg(feature = "client")]
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedCliTarget {
+    backend: BackendPreset,
+    backend_label: String,
+    model: Option<String>,
+    reasoning: Option<String>,
+    role_fallback: Option<String>,
+    note: Option<String>,
+}
+
+#[cfg(feature = "client")]
+fn resolve_root_target_with<F>(
+    role: Option<SubagentRole>,
+    backend: Option<CliBackend>,
+    cmd: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    settings: &HarnessSettings,
+    health: F,
+) -> anyhow::Result<ResolvedCliTarget>
+where
+    F: Fn(&str) -> BackendHealth,
+{
+    let Some(role) = role else {
+        let chosen = backend.unwrap_or(CliBackend::Agy);
+        let effective_backend = if cmd.is_some() {
+            BackendPreset::Custom
+        } else {
+            chosen.into()
+        };
+        let backend_label = if let Some(custom_cmd) = cmd {
+            format!("custom:{custom_cmd}")
+        } else {
+            chosen.label().to_string()
+        };
+        return Ok(ResolvedCliTarget {
+            backend: effective_backend,
+            backend_label,
+            model: model.map(str::to_string),
+            reasoning: reasoning.map(str::to_string),
+            role_fallback: None,
+            note: None,
+        });
+    };
+
+    let selection = roles::resolve_role_with(
+        Some(role.as_str()),
+        backend.map(CliBackend::label),
+        model,
+        reasoning,
+        cmd.is_some(),
+        settings,
+        health,
+    )?;
+    let effective_backend = match (backend, selection.note.is_none()) {
+        (Some(explicit), true) => explicit.into(),
+        _ => parse_backend_name(selection.backend.as_deref().unwrap_or("agy"))?,
+    };
+    let backend_label = effective_backend.to_string();
+    let role_fallback =
+        (selection.model_source != ModelSource::Explicit).then(|| selection.role.clone());
+    Ok(ResolvedCliTarget {
+        backend: effective_backend,
+        backend_label,
+        model: selection.model,
+        reasoning: selection.reasoning,
+        role_fallback,
+        note: selection.note,
+    })
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AdviseTarget {
     backend: BackendPreset,
     model: Option<String>,
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedAdviseTarget {
+    target: AdviseTarget,
+    reasoning: Option<String>,
+    role_fallback: Option<String>,
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedAdvisePlan {
+    targets: Vec<ResolvedAdviseTarget>,
+    note: Option<String>,
+}
+
+#[cfg(feature = "client")]
+fn parse_explicit_advise_model(
+    cli_backend: Option<BackendPreset>,
+    cli_model: Option<&str>,
+) -> anyhow::Result<(Option<BackendPreset>, Option<String>)> {
+    let Some(raw) = cli_model else {
+        return Ok((cli_backend, None));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("model specification cannot be empty");
+    }
+    if let Some((lhs, _)) = trimmed.split_once('/') {
+        if cli_backend == Some(BackendPreset::OpenCode) && parse_backend_name(lhs).is_err() {
+            return Ok((cli_backend, Some(trimmed.to_string())));
+        }
+        let parsed = parse_advise_target(cli_backend, Some(trimmed), BackendPreset::Agy)?;
+        return Ok((Some(parsed.backend), parsed.model));
+    }
+    Ok((cli_backend, Some(trimmed.to_string())))
+}
+
+#[cfg(feature = "client")]
+#[allow(clippy::too_many_arguments)]
+fn resolve_advise_plan_with<F>(
+    role: Option<SubagentRole>,
+    cli_backend: Option<BackendPreset>,
+    cli_model: Option<&str>,
+    cli_reasoning: Option<&str>,
+    cli_fallback: &[String],
+    has_custom_cmd: bool,
+    settings: &HarnessSettings,
+    health: F,
+) -> anyhow::Result<ResolvedAdvisePlan>
+where
+    F: Fn(&str) -> BackendHealth + Copy,
+{
+    let explicit_reasoning = cli_reasoning
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let Some(role) = role else {
+        let primary =
+            resolve_primary_advise_target(cli_backend, cli_model, has_custom_cmd, settings)?;
+        let reasoning = match cli_reasoning {
+            Some(_) => explicit_reasoning,
+            None => Some("high".to_string()),
+        };
+        let mut targets = Vec::with_capacity(1 + cli_fallback.len());
+        targets.push(ResolvedAdviseTarget {
+            target: primary.clone(),
+            reasoning: reasoning.clone(),
+            role_fallback: None,
+        });
+        for raw in cli_fallback {
+            targets.push(ResolvedAdviseTarget {
+                target: parse_fallback_target(raw, primary.backend)?,
+                reasoning: reasoning.clone(),
+                role_fallback: None,
+            });
+        }
+        return Ok(ResolvedAdvisePlan {
+            targets,
+            note: None,
+        });
+    };
+
+    let (explicit_backend, explicit_model) = parse_explicit_advise_model(cli_backend, cli_model)?;
+    let explicit_backend_str = explicit_backend.map(|b| b.to_string());
+    let selection = roles::resolve_role_with(
+        Some(role.as_str()),
+        explicit_backend_str.as_deref(),
+        explicit_model.as_deref(),
+        explicit_reasoning.as_deref(),
+        has_custom_cmd,
+        settings,
+        health,
+    )?;
+
+    let primary_backend = match (explicit_backend, selection.note.is_none()) {
+        (Some(explicit), true) => explicit,
+        _ => parse_backend_name(selection.backend.as_deref().unwrap_or("agy"))?,
+    };
+    let primary_target = AdviseTarget {
+        backend: primary_backend,
+        model: selection.model.clone(),
+    };
+    let primary_reasoning = selection
+        .reasoning
+        .clone()
+        .or_else(|| explicit_reasoning.clone());
+    let primary_role_fallback =
+        (selection.model_source != ModelSource::Explicit).then(|| selection.role.clone());
+
+    let mut targets = vec![ResolvedAdviseTarget {
+        target: primary_target.clone(),
+        reasoning: primary_reasoning.clone(),
+        role_fallback: primary_role_fallback,
+    }];
+
+    if !cli_fallback.is_empty() {
+        for raw in cli_fallback {
+            targets.push(ResolvedAdviseTarget {
+                target: parse_fallback_target(raw, primary_target.backend)?,
+                reasoning: primary_reasoning.clone(),
+                role_fallback: None,
+            });
+        }
+    } else if explicit_backend.is_none() {
+        let primary_id = selection.backend.as_deref().unwrap_or("agy");
+        for cand in roles::role_candidate_backends(role.as_str(), settings)? {
+            if cand == primary_id || !matches!(health(cand), BackendHealth::Ready) {
+                continue;
+            }
+            let Ok(cand_backend) = parse_backend_name(cand) else {
+                continue;
+            };
+            let Some(role_model) = settings.role_model(role.as_str(), cand) else {
+                continue;
+            };
+            targets.push(ResolvedAdviseTarget {
+                target: AdviseTarget {
+                    backend: cand_backend,
+                    model: Some(role_model.model),
+                },
+                reasoning: explicit_reasoning.clone().or(role_model.reasoning),
+                role_fallback: Some(selection.role.clone()),
+            });
+        }
+    }
+
+    Ok(ResolvedAdvisePlan {
+        targets,
+        note: selection.note,
+    })
 }
 
 #[cfg(feature = "client")]
@@ -2457,27 +2956,29 @@ async fn run_advise_command(args: AdviseArgs) -> anyhow::Result<()> {
     )?;
 
     let settings = load_settings();
-    let primary = resolve_primary_advise_target(
+    let plan = resolve_advise_plan_with(
+        args.role,
         args.backend,
         args.model.as_deref(),
+        args.reasoning.as_deref(),
+        &args.fallback,
         args.cmd.is_some(),
         &settings,
+        roles::local_backend_health,
     )?;
-    let mut targets = Vec::with_capacity(1 + args.fallback.len());
-    targets.push(primary.clone());
-    for raw in &args.fallback {
-        targets.push(parse_fallback_target(raw, primary.backend)?);
+    if let Some(note) = &plan.note {
+        eprintln!("[advise] {note}");
     }
 
-    let reasoning = Some(args.reasoning.trim().to_string()).filter(|s| !s.is_empty());
     let (disable_mcp, allowed_tools) = if args.read_only {
         (false, Some(Toolset::ReadOnly.harness_tools()))
     } else {
         (true, Some(Vec::new()))
     };
 
-    for (idx, target) in targets.iter().enumerate() {
-        let has_more = idx + 1 < targets.len();
+    for (idx, resolved) in plan.targets.iter().enumerate() {
+        let target = &resolved.target;
+        let has_more = idx + 1 < plan.targets.len();
         let custom_cmd = if idx == 0 || target.backend == BackendPreset::Custom {
             args.cmd.clone()
         } else {
@@ -2493,12 +2994,12 @@ async fn run_advise_command(args: AdviseArgs) -> anyhow::Result<()> {
             show_thoughts: args.show_thoughts,
             disable_mcp,
             model: target.model.clone(),
-            reasoning: reasoning.clone(),
+            reasoning: resolved.reasoning.clone(),
             resume_session: None,
             persist_history: false,
             allowed_tools: allowed_tools.clone(),
             account: None,
-            role_fallback: None,
+            role_fallback: resolved.role_fallback.clone(),
         };
 
         match run_advise_attempt(
@@ -2617,8 +3118,23 @@ mod tests {
         assert_eq!(args.prompt_words, vec!["Review", "this"]);
         assert!(!args.read_only);
         assert_eq!(args.output_filter, OutputFilterArg::Final);
-        assert_eq!(args.reasoning, "high");
+        assert_eq!(args.role, None);
+        assert_eq!(args.reasoning, None);
         assert_eq!(args.timeout_secs, 300);
+
+        let plan = resolve_advise_plan_with(
+            args.role,
+            args.backend,
+            args.model.as_deref(),
+            args.reasoning.as_deref(),
+            &args.fallback,
+            args.cmd.is_some(),
+            &HarnessSettings::default(),
+            |_| BackendHealth::Ready,
+        )
+        .unwrap();
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.targets[0].reasoning.as_deref(), Some("high"));
 
         let cli = Cli::try_parse_from([
             "mini_harness",
@@ -2658,5 +3174,656 @@ mod tests {
         );
         assert!(resolve_advise_prompt(None, &[], None).is_err());
         assert!(resolve_advise_prompt(None, &[], Some("   \n")).is_err());
+    }
+
+    #[test]
+    fn dangerously_skip_permissions_parses_on_root_and_ui() {
+        let default_cli = Cli::try_parse_from(["mini_harness"]).unwrap();
+        assert!(!default_cli.dangerously_skip_permissions);
+
+        let root_cli =
+            Cli::try_parse_from(["mini_harness", "--dangerously-skip-permissions", "-p", "hi"])
+                .unwrap();
+        assert!(root_cli.dangerously_skip_permissions);
+        assert!(
+            validate_root_skip_permissions(
+                root_cli.dangerously_skip_permissions,
+                root_cli.command.as_ref()
+            )
+            .is_ok()
+        );
+
+        let ui_cli =
+            Cli::try_parse_from(["mini_harness", "ui", "--dangerously-skip-permissions"]).unwrap();
+        let Some(Commands::Ui {
+            dangerously_skip_permissions,
+            args,
+        }) = ui_cli.command
+        else {
+            panic!("expected Ui subcommand");
+        };
+        assert!(dangerously_skip_permissions);
+        assert!(args.is_empty());
+
+        let (skip, effective) = prepare_ui_args(
+            args,
+            ui_cli.dangerously_skip_permissions,
+            dangerously_skip_permissions,
+            ["mini_harness", "ui", "--dangerously-skip-permissions"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        assert!(skip);
+        assert_eq!(
+            effective,
+            vec!["--permission", "auto-all", "--allow-outside-workspace"]
+        );
+
+        let ui_trailing = Cli::try_parse_from([
+            "mini_harness",
+            "ui",
+            "--backend",
+            "claude",
+            "--permission",
+            "plan",
+            "--dangerously-skip-permissions",
+            "--",
+            "--headless",
+        ])
+        .unwrap();
+        let Some(Commands::Ui {
+            dangerously_skip_permissions: ui_flag,
+            args: trailing_args,
+        }) = ui_trailing.command
+        else {
+            panic!("expected Ui subcommand");
+        };
+        let (skip, effective) = prepare_ui_args(
+            trailing_args,
+            ui_trailing.dangerously_skip_permissions,
+            ui_flag,
+            [
+                "mini_harness",
+                "ui",
+                "--backend",
+                "claude",
+                "--permission",
+                "plan",
+                "--dangerously-skip-permissions",
+                "--",
+                "--headless",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        );
+        assert!(skip);
+        assert_eq!(
+            effective,
+            vec![
+                "--backend",
+                "claude",
+                "--permission",
+                "auto-all",
+                "--allow-outside-workspace",
+                "--",
+                "--headless"
+            ]
+        );
+
+        let ui_sep = Cli::try_parse_from([
+            "mini_harness",
+            "ui",
+            "--dangerously-skip-permissions",
+            "--",
+            "--headless",
+        ])
+        .unwrap();
+        let Some(Commands::Ui {
+            dangerously_skip_permissions: ui_flag,
+            args: sep_args,
+        }) = ui_sep.command
+        else {
+            panic!("expected Ui subcommand");
+        };
+        let (skip, effective) = prepare_ui_args(
+            sep_args,
+            ui_sep.dangerously_skip_permissions,
+            ui_flag,
+            [
+                "mini_harness",
+                "ui",
+                "--dangerously-skip-permissions",
+                "--",
+                "--headless",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        );
+        assert!(skip);
+        assert_eq!(
+            effective,
+            vec![
+                "--permission",
+                "auto-all",
+                "--allow-outside-workspace",
+                "--",
+                "--headless"
+            ]
+        );
+    }
+
+    #[test]
+    fn dangerously_skip_permissions_rejects_subagents_and_other_subcommands() {
+        assert!(check_skip_permissions_depth(true, Some("1")).is_err());
+        assert!(check_skip_permissions_depth(true, Some("3")).is_err());
+        assert!(check_skip_permissions_depth(true, Some("0")).is_ok());
+        assert!(check_skip_permissions_depth(true, None).is_ok());
+        assert!(check_skip_permissions_depth(false, Some("1")).is_ok());
+
+        for argv in [
+            vec!["mini_harness", "--dangerously-skip-permissions", "history"],
+            vec![
+                "mini_harness",
+                "--dangerously-skip-permissions",
+                "connect",
+                "127.0.0.1:7878",
+            ],
+            vec![
+                "mini_harness",
+                "--dangerously-skip-permissions",
+                "account",
+                "list",
+            ],
+            vec!["mini_harness", "--dangerously-skip-permissions", "settings"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert!(
+                validate_root_skip_permissions(
+                    cli.dangerously_skip_permissions,
+                    cli.command.as_ref()
+                )
+                .is_err(),
+                "expected rejection for {argv:?}"
+            );
+        }
+
+        let ui_root =
+            Cli::try_parse_from(["mini_harness", "--dangerously-skip-permissions", "ui"]).unwrap();
+        assert!(
+            validate_root_skip_permissions(
+                ui_root.dangerously_skip_permissions,
+                ui_root.command.as_ref()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn root_and_advise_cli_parse_roles() {
+        for (raw, expected) in [
+            ("fast", SubagentRole::Fast),
+            ("coder", SubagentRole::Coder),
+            ("designer", SubagentRole::Designer),
+            ("research", SubagentRole::Research),
+            ("middle_manager", SubagentRole::Coder),
+            ("Middle-Manager", SubagentRole::Coder),
+        ] {
+            let cli = Cli::try_parse_from(["mini_harness", "--role", raw, "-p", "hi"]).unwrap();
+            assert_eq!(cli.role, Some(expected), "root --role {raw}");
+            assert!(cli.backend.is_none(), "backend should stay unset for {raw}");
+        }
+
+        let advise_cli =
+            Cli::try_parse_from(["mini_harness", "advise", "--role", "coder", "Check", "diff"])
+                .unwrap();
+        let Some(Commands::Advise(args)) = advise_cli.command else {
+            panic!("expected Advise subcommand");
+        };
+        assert_eq!(args.role, Some(SubagentRole::Coder));
+        assert_eq!(args.prompt_words, vec!["Check", "diff"]);
+
+        assert!(Cli::try_parse_from(["mini_harness", "--role", "wizard"]).is_err());
+        assert!(Cli::try_parse_from(["mini_harness", "advise", "--role", "wizard", "hi"]).is_err());
+    }
+
+    #[test]
+    fn root_role_resolution_picks_targets_and_respects_explicit_overrides() {
+        let mut settings = HarnessSettings {
+            subagent_default_backend: Some("auto".into()),
+            ..Default::default()
+        };
+        mini_harness::settings::apply_role_command(&mut settings, "coder claude sonnet max")
+            .unwrap();
+
+        let all_ready = |_: &str| BackendHealth::Ready;
+        let coder = resolve_root_target_with(
+            Some(SubagentRole::Coder),
+            None,
+            None,
+            None,
+            None,
+            &settings,
+            all_ready,
+        )
+        .unwrap();
+        assert_eq!(coder.backend, BackendPreset::Claude);
+        assert_eq!(coder.model.as_deref(), Some("sonnet"));
+        assert_eq!(coder.reasoning.as_deref(), Some("max"));
+        assert_eq!(coder.role_fallback.as_deref(), Some("coder"));
+        assert_eq!(coder.note, None);
+
+        // Explicit --model and --reasoning override role defaults and disable catalog fallback.
+        let overridden = resolve_root_target_with(
+            Some(SubagentRole::Coder),
+            None,
+            None,
+            Some("opus"),
+            Some("low"),
+            &settings,
+            all_ready,
+        )
+        .unwrap();
+        assert_eq!(overridden.backend, BackendPreset::Claude);
+        assert_eq!(overridden.model.as_deref(), Some("opus"));
+        assert_eq!(overridden.reasoning.as_deref(), Some("low"));
+        assert_eq!(overridden.role_fallback, None);
+
+        // Explicit --backend overrides auto-picked backend.
+        let explicit_backend = resolve_root_target_with(
+            Some(SubagentRole::Fast),
+            Some(CliBackend::Claude),
+            None,
+            None,
+            None,
+            &settings,
+            all_ready,
+        )
+        .unwrap();
+        assert_eq!(explicit_backend.backend, BackendPreset::Claude);
+        assert_eq!(explicit_backend.model.as_deref(), Some("haiku"));
+        assert_eq!(explicit_backend.reasoning.as_deref(), Some("medium"));
+        assert_eq!(explicit_backend.role_fallback.as_deref(), Some("fast"));
+
+        // Reroutes when preferred backend is degraded.
+        let rerouted = resolve_root_target_with(
+            Some(SubagentRole::Coder),
+            None,
+            None,
+            None,
+            None,
+            &settings,
+            |b| match b {
+                "claude" => BackendHealth::Degraded("cooling down".into()),
+                _ => BackendHealth::Ready,
+            },
+        )
+        .unwrap();
+        assert_eq!(rerouted.backend, BackendPreset::Agy);
+        assert_eq!(rerouted.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert!(
+            rerouted
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("rerouted to `agy`")
+        );
+    }
+
+    #[test]
+    fn advise_role_resolution_populates_healthy_fallbacks_and_respects_overrides() {
+        let settings = HarnessSettings {
+            subagent_default_backend: Some("auto".into()),
+            ..Default::default()
+        };
+        let health = |b: &str| match b {
+            "claude" | "opencode" => BackendHealth::Ready,
+            _ => BackendHealth::Degraded("agy cooling down".into()),
+        };
+
+        // Coder auto order: claude, agy, opencode. agy is degraded -> primary=claude, fallback=opencode.
+        let plan = resolve_advise_plan_with(
+            Some(SubagentRole::Coder),
+            None,
+            None,
+            None,
+            &[],
+            false,
+            &settings,
+            health,
+        )
+        .unwrap();
+        assert_eq!(plan.targets.len(), 2);
+        assert_eq!(plan.targets[0].target.backend, BackendPreset::Claude);
+        assert_eq!(plan.targets[0].target.model.as_deref(), Some("sonnet"));
+        assert_eq!(plan.targets[0].reasoning.as_deref(), Some("high"));
+        assert_eq!(plan.targets[0].role_fallback.as_deref(), Some("coder"));
+        assert_eq!(plan.targets[1].target.backend, BackendPreset::OpenCode);
+        assert_eq!(
+            plan.targets[1].target.model.as_deref(),
+            Some("opencode/big-pickle")
+        );
+        assert_eq!(plan.targets[1].role_fallback.as_deref(), Some("coder"));
+
+        // Explicit --model claude/opus + --reasoning medium overrides role defaults and forces backend.
+        let forced = resolve_advise_plan_with(
+            Some(SubagentRole::Designer),
+            None,
+            Some("claude/opus"),
+            Some("medium"),
+            &[],
+            false,
+            &settings,
+            |_| BackendHealth::Ready,
+        )
+        .unwrap();
+        assert_eq!(forced.targets.len(), 1);
+        assert_eq!(forced.targets[0].target.backend, BackendPreset::Claude);
+        assert_eq!(forced.targets[0].target.model.as_deref(), Some("opus"));
+        assert_eq!(forced.targets[0].reasoning.as_deref(), Some("medium"));
+        assert_eq!(forced.targets[0].role_fallback, None);
+
+        // Explicit bare --model overrides primary model while still keeping healthy fallbacks.
+        let bare_override = resolve_advise_plan_with(
+            Some(SubagentRole::Designer),
+            None,
+            Some("sonnet"),
+            None,
+            &[],
+            false,
+            &settings,
+            |_| BackendHealth::Ready,
+        )
+        .unwrap();
+        assert_eq!(
+            bare_override.targets[0].target.backend,
+            BackendPreset::Claude
+        );
+        assert_eq!(
+            bare_override.targets[0].target.model.as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(bare_override.targets[0].role_fallback, None);
+        assert!(bare_override.targets.len() >= 2);
+        assert_eq!(bare_override.targets[1].target.backend, BackendPreset::Agy);
+        assert_eq!(
+            bare_override.targets[1].target.model.as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        // Explicit --fallback overrides automatic healthy fallbacks.
+        let explicit_fb = resolve_advise_plan_with(
+            Some(SubagentRole::Fast),
+            None,
+            None,
+            None,
+            &["opencode".to_string()],
+            false,
+            &settings,
+            |_| BackendHealth::Ready,
+        )
+        .unwrap();
+        assert_eq!(explicit_fb.targets.len(), 2);
+        assert_eq!(explicit_fb.targets[0].target.backend, BackendPreset::Agy);
+        assert_eq!(explicit_fb.targets[0].reasoning.as_deref(), Some("low"));
+        assert_eq!(
+            explicit_fb.targets[1].target.backend,
+            BackendPreset::OpenCode
+        );
+        assert_eq!(explicit_fb.targets[1].target.model, None);
+    }
+
+    #[test]
+    fn cli_net_policy_parses_and_dangerously_skip_permissions_overrides() {
+        let default_cli = Cli::try_parse_from(["mini_harness"]).unwrap();
+        assert_eq!(default_cli.net, None);
+        assert_eq!(
+            resolve_local_net_policy(default_cli.net, default_cli.dangerously_skip_permissions),
+            NetPolicy::Off
+        );
+
+        for (raw, expected_cli, expected_policy) in [
+            ("off", CliNetPolicy::Off, NetPolicy::Off),
+            ("ask", CliNetPolicy::Ask, NetPolicy::Ask),
+            ("on", CliNetPolicy::On, NetPolicy::On),
+        ] {
+            let cli = Cli::try_parse_from(["mini_harness", "--net", raw, "-p", "hi"]).unwrap();
+            assert_eq!(cli.net, Some(expected_cli));
+            assert_eq!(
+                resolve_local_net_policy(cli.net, cli.dangerously_skip_permissions),
+                expected_policy
+            );
+        }
+
+        let overridden = Cli::try_parse_from([
+            "mini_harness",
+            "--net",
+            "off",
+            "--dangerously-skip-permissions",
+            "-p",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(overridden.net, Some(CliNetPolicy::Off));
+        assert_eq!(
+            resolve_local_net_policy(overridden.net, overridden.dangerously_skip_permissions),
+            NetPolicy::On
+        );
+
+        assert!(Cli::try_parse_from(["mini_harness", "--net", "invalid"]).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod serve_skills_tests {
+    use super::*;
+    use clap::CommandFactory;
+    use skills_cli::SkillsCommand;
+
+    #[test]
+    fn clap_command_tree_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn serve_and_serve_skills_cli_parse() {
+        let bare = Cli::try_parse_from(["mini_harness", "serve"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Some(Commands::Serve(ServeCli::Server(_)))
+        ));
+
+        let init =
+            Cli::try_parse_from(["mini_harness", "serve", "init", "--profile", "dev"]).unwrap();
+        match init.command {
+            Some(Commands::Serve(ServeCli::Server(args))) => {
+                assert!(matches!(
+                    args.command,
+                    Some(serve_cli::ServeCommand::Init(_))
+                ));
+            }
+            other => panic!("expected ServeCli::Server(Init), got {other:?}"),
+        }
+
+        let list = Cli::try_parse_from([
+            "mini_harness",
+            "serve",
+            "skills",
+            "list",
+            "--project",
+            "alpha",
+            "--json",
+            "--token-store",
+            "/tmp/tokens.json",
+        ])
+        .unwrap();
+        match list.command {
+            Some(Commands::Serve(ServeCli::Skills(args))) => {
+                assert_eq!(args.token_store, Some(PathBuf::from("/tmp/tokens.json")));
+                assert_eq!(
+                    args.action,
+                    SkillsCommand::List {
+                        project: Some("alpha".into()),
+                        json: true,
+                    }
+                );
+            }
+            other => panic!("expected ServeCli::Skills(List), got {other:?}"),
+        }
+
+        let show = Cli::try_parse_from([
+            "mini_harness",
+            "serve",
+            "--config",
+            "/tmp/serve.toml",
+            "skills",
+            "show",
+            "guide",
+            "--project",
+            "beta",
+        ])
+        .unwrap();
+        match show.command {
+            Some(Commands::Serve(ServeCli::Skills(args))) => {
+                assert_eq!(args.config, Some(PathBuf::from("/tmp/serve.toml")));
+                assert_eq!(
+                    args.action,
+                    SkillsCommand::Show {
+                        name: "guide".into(),
+                        project: Some("beta".into()),
+                        json: false,
+                    }
+                );
+            }
+            other => panic!("expected ServeCli::Skills(Show), got {other:?}"),
+        }
+
+        let set_file = Cli::try_parse_from([
+            "mini_harness",
+            "serve",
+            "skills",
+            "set",
+            "guide",
+            "--file",
+            "./SKILL.md",
+        ])
+        .unwrap();
+        match set_file.command {
+            Some(Commands::Serve(ServeCli::Skills(args))) => match args.action {
+                SkillsCommand::Set {
+                    name,
+                    input,
+                    project,
+                } => {
+                    assert_eq!(name, "guide");
+                    assert_eq!(input.file, Some(PathBuf::from("./SKILL.md")));
+                    assert!(!input.stdin);
+                    assert_eq!(project, None);
+                }
+                other => panic!("expected Set, got {other:?}"),
+            },
+            other => panic!("expected ServeCli::Skills(Set), got {other:?}"),
+        }
+
+        let set_stdin = Cli::try_parse_from([
+            "mini_harness",
+            "serve",
+            "skills",
+            "set",
+            "guide",
+            "--stdin",
+            "--project",
+            "p1",
+        ])
+        .unwrap();
+        match set_stdin.command {
+            Some(Commands::Serve(ServeCli::Skills(args))) => match args.action {
+                SkillsCommand::Set {
+                    name,
+                    input,
+                    project,
+                } => {
+                    assert_eq!(name, "guide");
+                    assert_eq!(input.file, None);
+                    assert!(input.stdin);
+                    assert_eq!(project.as_deref(), Some("p1"));
+                }
+                other => panic!("expected Set, got {other:?}"),
+            },
+            other => panic!("expected ServeCli::Skills(Set), got {other:?}"),
+        }
+
+        // Set requires exactly one of --file or --stdin.
+        assert!(Cli::try_parse_from(["mini_harness", "serve", "skills", "set", "guide"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "mini_harness",
+                "serve",
+                "skills",
+                "set",
+                "guide",
+                "--file",
+                "a.md",
+                "--stdin",
+            ])
+            .is_err()
+        );
+
+        let delete = Cli::try_parse_from([
+            "mini_harness",
+            "serve",
+            "skills",
+            "delete",
+            "guide",
+            "--project",
+            "p1",
+        ])
+        .unwrap();
+        match delete.command {
+            Some(Commands::Serve(ServeCli::Skills(args))) => {
+                assert_eq!(
+                    args.action,
+                    SkillsCommand::Delete {
+                        name: "guide".into(),
+                        project: Some("p1".into()),
+                    }
+                );
+            }
+            other => panic!("expected ServeCli::Skills(Delete), got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sessions_tests {
+    use super::*;
+    use clap::CommandFactory;
+    use sessions_cli::SessionsCommand;
+
+    #[test]
+    fn sessions_subcommand_is_wired_into_root_cli() {
+        Cli::command().debug_assert();
+
+        let parsed = Cli::try_parse_from([
+            "mini_harness",
+            "sessions",
+            "prune",
+            "--legacy",
+            "--account",
+            "efe-gemini",
+            "--dry-run",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Commands::Sessions { action }) => assert_eq!(
+                action,
+                SessionsCommand::Prune {
+                    dry_run: true,
+                    yes: false,
+                    legacy: true,
+                    account: Some("efe-gemini".to_string()),
+                }
+            ),
+            other => panic!("expected Commands::Sessions, got {other:?}"),
+        }
     }
 }
