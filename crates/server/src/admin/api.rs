@@ -542,6 +542,9 @@ pub async fn serve_admin_with_listener(
     let recordings = RecordingStore::open(recordings_dir, cfg.shell_record_input);
     if let Some(hub) = core.telegram_hub() {
         hub.attach_web_agent(Arc::clone(&agent));
+        if let Some(main) = core.fleet.main_hub() {
+            hub.attach_main_agent(main);
+        }
     }
     let rate_limiter = TokenRateLimiter::from_rpm(cfg.rate_limit_rpm);
     let app = Arc::new(AdminAppState {

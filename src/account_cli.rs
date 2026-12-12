@@ -330,7 +330,36 @@ async fn usage_cmd(name: Option<&str>, json_out: bool) -> Result<()> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     print!("{}", accounts::format_account_usage_text(&rows, now_unix));
+    print_cache_robin_weights(&store, &rows, now_unix);
     Ok(())
+}
+
+/// Prints the weighted `cache_robin` routing table per account family when that strategy is
+/// active. Display only: reads the registry, state and cached quota, never credentials; errors
+/// are ignored.
+fn print_cache_robin_weights(store: &AccountStore, rows: &[accounts::AccountUsage], now_unix: u64) {
+    let settings = mini_harness::settings::load_settings();
+    if settings.account_strategy != accounts::AccountStrategy::CacheRobin {
+        return;
+    }
+    let tuning = accounts::CacheRobinTuning::from_settings(&settings.cache_robin);
+    let mut families: Vec<AccountBackend> = Vec::new();
+    for row in rows {
+        if !families.contains(&row.backend) {
+            families.push(row.backend);
+        }
+    }
+    for family in families {
+        if let Ok(weights) = accounts::explain_cache_robin(store, family, None, now_unix, tuning)
+            && !weights.is_empty()
+        {
+            println!();
+            print!(
+                "{}",
+                accounts::format_cache_robin_weights(family, &weights, &tuning)
+            );
+        }
+    }
 }
 
 /// Launch specification for an unrestricted interactive account CLI (`claude` or `agy`).

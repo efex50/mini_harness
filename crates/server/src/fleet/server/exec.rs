@@ -72,11 +72,14 @@ impl FleetState {
                     if let Some(cwd) = &req.cwd {
                         params["cwd"] = json!(cwd);
                     }
-                    let res = tokio::time::timeout(
-                        call_timeout,
-                        worker.rpc.request("fleet/exec_stream", params),
-                    )
-                    .await;
+                    let res = state
+                        .await_with_approval_grace(
+                            &worker.info.id,
+                            worker.conn_id,
+                            call_timeout,
+                            worker.rpc.request("fleet/exec_stream", params),
+                        )
+                        .await;
                     match res {
                         Ok(Ok(val)) => {
                             result.status = val
@@ -136,14 +139,17 @@ impl FleetState {
                     if let Some(cwd) = &req.cwd {
                         args["cwd"] = json!(cwd);
                     }
-                    let res = tokio::time::timeout(
-                        call_timeout,
-                        worker.rpc.request(
-                            "harness/tool_call",
-                            json!({ "name": "shell", "arguments": args }),
-                        ),
-                    )
-                    .await;
+                    let res = state
+                        .await_with_approval_grace(
+                            &worker.info.id,
+                            worker.conn_id,
+                            call_timeout,
+                            worker.rpc.request(
+                                "harness/tool_call",
+                                json!({ "name": "shell", "arguments": args }),
+                            ),
+                        )
+                        .await;
                     match res {
                         Ok(Ok(val)) => {
                             let output = val

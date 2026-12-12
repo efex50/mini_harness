@@ -5,10 +5,12 @@ mod router;
 #[cfg(test)]
 mod tests;
 mod usage;
+mod weight;
 
 pub use isolation::*;
 pub use router::*;
 pub use usage::*;
+pub use weight::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};

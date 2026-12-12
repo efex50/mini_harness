@@ -722,11 +722,11 @@ fn slash_settings_account_strategy_handles_empty_arg_aliases_and_preserves_keys(
     handle_settings_command_at(&settings_path, "account-strategy invalid_mode", pal, pal);
     assert_eq!(std::fs::read(&settings_path).unwrap(), before);
 
-    // `default` resets to failover.
+    // `default` resets to the default strategy (cache_robin).
     handle_settings_command_at(&settings_path, "account_strategy default", pal, pal);
     assert_eq!(
         crate::settings::load_settings_from(&settings_path).account_strategy,
-        AccountStrategy::Failover
+        AccountStrategy::CacheRobin
     );
 }
 

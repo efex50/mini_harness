@@ -3625,3 +3625,157 @@ async fn prompt_request_and_task_handle_timeout_zero_is_unlimited_and_positive_t
     let _ = mock_worker.await;
     worker_task.abort();
 }
+
+/// Inserts a pending approval raised by `(worker_id, worker_conn_id)` that expires at
+/// `expires_ms`. The reply sender stays in the map, as it does for a live request.
+fn insert_grace_test_approval(
+    state: &FleetState,
+    approval_id: &str,
+    worker_id: &str,
+    worker_conn_id: u64,
+    expires_ms: u64,
+) {
+    let (reply, _reply_rx) = oneshot::channel();
+    state.approvals.lock().unwrap().insert(
+        approval_id.to_string(),
+        ApprovalEntry {
+            approval_id: approval_id.to_string(),
+            task_id: "task-grace".to_string(),
+            worker_id: worker_id.to_string(),
+            worker_conn_id,
+            owner: TaskOwner::Ctl(1),
+            title: "grace test".to_string(),
+            kind: None,
+            summary: "grace test".to_string(),
+            created_ms: now_ms(),
+            expires_ms,
+            reply,
+            scope: None,
+            recommendation: None,
+        },
+    );
+}
+
+#[test]
+fn pending_approval_remaining_matches_worker_connection() {
+    let state = FleetState::new(FleetServerConfig::default(), None);
+    assert_eq!(state.pending_approval_remaining("w1", 7), None);
+
+    insert_grace_test_approval(&state, "ap-1", "w1", 7, now_ms() + 60_000);
+    let rem = state
+        .pending_approval_remaining("w1", 7)
+        .expect("pending approval on w1/conn 7");
+    assert!(
+        rem > Duration::from_secs(50) && rem <= Duration::from_secs(60),
+        "remaining should be ~60s, got {rem:?}"
+    );
+    // The maximum over all matching entries wins: a shorter one must not shrink it.
+    insert_grace_test_approval(&state, "ap-2", "w1", 7, now_ms() + 10_000);
+    let rem = state.pending_approval_remaining("w1", 7).unwrap();
+    assert!(
+        rem > Duration::from_secs(50),
+        "max must be kept, got {rem:?}"
+    );
+
+    // Other connection of the same worker, and other worker with the same conn id: no match.
+    assert_eq!(state.pending_approval_remaining("w1", 8), None);
+    assert_eq!(state.pending_approval_remaining("w2", 7), None);
+
+    // An already-expired (not yet removed) entry never extends a wait.
+    insert_grace_test_approval(&state, "ap-3", "w3", 1, now_ms().saturating_sub(1_000));
+    assert_eq!(state.pending_approval_remaining("w3", 1), None);
+}
+
+#[tokio::test]
+async fn approval_grace_ignores_stale_expired_entry() {
+    // A stale entry whose waiter is gone must not keep a call alive forever.
+    let state = FleetState::new(FleetServerConfig::default(), None);
+    insert_grace_test_approval(&state, "ap-stale", "w1", 1, now_ms().saturating_sub(1_000));
+    let started = std::time::Instant::now();
+    let res = state
+        .await_with_approval_grace(
+            "w1",
+            1,
+            Duration::from_millis(100),
+            std::future::pending::<()>(),
+        )
+        .await;
+    assert!(res.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn approval_grace_does_not_time_out_while_human_decides() {
+    let state = FleetState::new(FleetServerConfig::default(), None);
+    let call_timeout = Duration::from_millis(100);
+    // The approval outlives the call timeout by a wide margin.
+    insert_grace_test_approval(&state, "ap-human", "w1", 1, now_ms() + 5_000);
+
+    // The human decides after the call timeout has already fired: the entry is removed on
+    // resolution and the underlying call then completes.
+    let fut = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        state.approvals.lock().unwrap().remove("ap-human");
+        42u32
+    };
+    let out = state
+        .await_with_approval_grace("w1", 1, call_timeout, fut)
+        .await;
+    assert_eq!(
+        out.expect("a pending approval must extend the call deadline"),
+        42
+    );
+    assert_eq!(state.pending_approval_remaining("w1", 1), None);
+}
+
+#[tokio::test]
+async fn approval_grace_times_out_without_pending_approval() {
+    let state = FleetState::new(FleetServerConfig::default(), None);
+    let started = std::time::Instant::now();
+    let out = state
+        .await_with_approval_grace(
+            "w1",
+            1,
+            Duration::from_millis(100),
+            std::future::pending::<()>(),
+        )
+        .await;
+    assert!(out.is_err(), "no pending approval: the call must time out");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // An approval on a different connection of the same worker must not extend this call.
+    insert_grace_test_approval(&state, "ap-other-conn", "w1", 2, now_ms() + 5_000);
+    let out = state
+        .await_with_approval_grace(
+            "w1",
+            1,
+            Duration::from_millis(100),
+            std::future::pending::<()>(),
+        )
+        .await;
+    assert!(out.is_err(), "approval on conn 2 must not extend conn 1");
+}
+
+#[tokio::test]
+async fn approval_grace_is_bounded_by_approval_expiry() {
+    let state = FleetState::new(FleetServerConfig::default(), None);
+    let call_timeout = Duration::from_millis(100);
+    // The approval expires in ~300ms. The expiry path (mirrored here) removes the entry at
+    // expiry; the worker never answers the call itself.
+    insert_grace_test_approval(&state, "ap-expiring", "w1", 1, now_ms() + 300);
+    let fut = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        state.approvals.lock().unwrap().remove("ap-expiring");
+        std::future::pending::<()>().await;
+    };
+    let started = std::time::Instant::now();
+    let out = state
+        .await_with_approval_grace("w1", 1, call_timeout, fut)
+        .await;
+    assert!(out.is_err(), "grace must end once the approval has expired");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "grace must be bounded by expiry, took {:?}",
+        started.elapsed()
+    );
+}

@@ -14,12 +14,18 @@ use super::router::{
     select_with_hint, select_with_tuning, with_parent_account,
 };
 use super::usage::{
-    AccountUsage, QuotaBucket, QuotaSnapshot, UsageWindow, account_needs_refresh,
+    AccountUsage, QuotaBucket, QuotaSnapshot, QuotaWindows, UsageWindow, account_needs_refresh,
     claude_usage_outcome, exhausted_accounts, format_account_usage_text, format_quota_bar,
-    format_reset_in, is_quota_error, load_quota_snapshots, note_failure, parse_agy_usage_tsv,
-    parse_claude_oauth_usage_json, parse_deepseek_balance_json, parse_reset_time, quota_score,
-    quota_view, record_at, refresh_idle_accounts, refresh_quota_cache, seed_quota,
-    store_quota_snapshot, usage_report, windows_at, with_cached_fallback,
+    format_reset_in, fresh_quota_windows_for_model, is_quota_error, load_quota_snapshots,
+    note_failure, parse_agy_usage_tsv, parse_claude_oauth_usage_json, parse_deepseek_balance_json,
+    parse_reset_time, quota_score, quota_view, quota_windows, record_at, refresh_idle_accounts,
+    refresh_quota_cache, seed_quota, store_quota_snapshot, usage_report, windows_at,
+    with_cached_fallback,
+};
+use super::weight::{
+    CacheRobinSettings, QUOTA_FACTOR_FLOOR, account_weight, explain_cache_robin,
+    format_cache_robin_weights, is_reserve, priority_factor, quota_factor, urgency_boost,
+    weighted_cap, weighted_rendezvous_score,
 };
 use super::{
     Account, AccountBackend, AccountStore, DEFAULT_PRIORITY, InBandQuotaError, QUOTA_EXIT_CODE,
@@ -1361,8 +1367,8 @@ fn cache_robin_warm_stickiness_within_ttl_and_active_lease() {
 
     let t0 = NOW;
     let first = pick_cr_at(&store, BackendPreset::Claude, Some(&h), t0, tuning, &[]);
+    // Cold allocation is weighted rendezvous, so do not assume which account it picks.
     let bound = first.account.as_ref().expect("account").name.clone();
-    assert_eq!(bound, "a");
     drop(first);
 
     // Warm hit within TTL (t0 + 250 <= t0 + 300) slides window to t0 + 250.
@@ -1422,7 +1428,7 @@ fn cache_robin_warm_stickiness_within_ttl_and_active_lease() {
     assert!(!state.affinity.contains_key(&stale_key));
 
     // Once all leases are dropped and TTL elapses (t0 + 1400 > t0 + 1000 + 300), `key` expires
-    // and rotates fairly to the next RR account.
+    // and is re-allocated by weighted rendezvous: deterministic per key, so the same account again.
     let after_ttl = pick_cr_at(
         &store,
         BackendPreset::Claude,
@@ -1431,11 +1437,13 @@ fn cache_robin_warm_stickiness_within_ttl_and_active_lease() {
         tuning,
         &[],
     );
-    assert_ne!(after_ttl.account.as_ref().unwrap().name, bound);
+    // Weighted rendezvous has no RR rotation: the same key maps to the same account again.
+    assert_eq!(after_ttl.account.as_ref().unwrap().name, bound);
 }
 
 #[test]
-fn cache_robin_fair_round_robin_across_cold_keys_and_skips_low_quota() {
+fn cache_robin_legacy_unweighted_round_robin_across_cold_keys_and_skips_low_quota() {
+    // Legacy regression: with weighting off, cold keys follow the round-robin counter.
     let (dir, store) = temp_store();
     for name in ["a", "b", "c"] {
         enabled(&store, name, Claude);
@@ -1445,7 +1453,11 @@ fn cache_robin_fair_round_robin_across_cold_keys_and_skips_low_quota() {
     seed_fresh(&store, "b", 5.0);
     seed_fresh(&store, "c", 70.0);
 
-    let tuning = CacheRobinTuning::default();
+    // Weighting off: legacy round-robin cold allocation.
+    let tuning = CacheRobinTuning {
+        weighted: false,
+        ..CacheRobinTuning::default()
+    };
     let picks: Vec<String> = ["p1", "p2", "p3", "p4"]
         .into_iter()
         .map(|name| {
@@ -1495,6 +1507,36 @@ fn cache_robin_fair_round_robin_across_cold_keys_and_skips_low_quota() {
 }
 
 #[test]
+fn cache_robin_weighted_cold_keys_skip_low_quota_and_split_model_classes() {
+    let (dir, store) = temp_store();
+    for name in ["a", "b", "c"] {
+        enabled(&store, name, Claude);
+    }
+    let now = now_secs();
+    seed_quota(&store, "a", now, claude_buckets(85.0, 100.0));
+    seed_quota(&store, "b", now, claude_buckets(5.0, 100.0));
+    seed_quota(&store, "c", now, claude_buckets(70.0, 100.0));
+
+    let tuning = CacheRobinTuning::default();
+    for name in ["p1", "p2", "p3", "p4"] {
+        let h = hint_for(&dir.path().join(name), Some("opus"), None);
+        let picked = pick_cr_at(&store, BackendPreset::Claude, Some(&h), now, tuning, &[]);
+        // b (5%) is below low_quota_pct, so it is outside the active pool while a and c are healthy.
+        assert_ne!(picked.account.as_ref().unwrap().name, "b");
+    }
+
+    // Different model classes on the same cwd get distinct affinity keys. Only the keys are
+    // asserted: the accounts may coincide under rendezvous.
+    let same_cwd = dir.path().join("shared");
+    let h_sonnet = hint_for(&same_cwd, Some("sonnet"), None);
+    let h_haiku = hint_for(&same_cwd, Some("haiku"), None);
+    assert_ne!(
+        affinity_key(Claude, Some(&h_sonnet)),
+        affinity_key(Claude, Some(&h_haiku))
+    );
+}
+
+#[test]
 fn cache_robin_rendezvous_spillover_preserves_affinity() {
     let (dir, store) = temp_store();
     for name in ["a", "b", "c"] {
@@ -1504,9 +1546,10 @@ fn cache_robin_rendezvous_spillover_preserves_affinity() {
     let key = affinity_key(Claude, Some(&h));
     let tuning = CacheRobinTuning::default(); // min_cap = 4, overload_factor = 1.25
 
-    // First 4 concurrent leases hit the primary bound account `a`.
+    // First 4 concurrent leases hit the primary bound account (whichever cold rendezvous chose).
     let mut primary_leases = Vec::new();
-    for _ in 0..4 {
+    let mut primary = String::new();
+    for i in 0..4 {
         let sel = select_with_tuning(
             &store,
             BackendPreset::Claude,
@@ -1518,12 +1561,16 @@ fn cache_robin_rendezvous_spillover_preserves_affinity() {
             tuning,
         )
         .expect("primary lease");
-        assert_eq!(sel.account.as_ref().unwrap().name, "a");
+        let name = sel.account.as_ref().unwrap().name.clone();
+        if i == 0 {
+            primary = name.clone();
+        }
+        assert_eq!(name, primary);
         primary_leases.push(sel);
     }
 
-    // Load on `a` is 4 >= cap (4); next 3 overflow leases must deterministically pick the SAME
-    // Rendezvous secondary (`!= a`) while keeping `state.affinity[key].account == "a"`.
+    // Load on the primary is 4 >= cap (4); next 3 overflow leases must deterministically pick the SAME
+    // Rendezvous secondary (`!= primary`) while keeping `state.affinity[key].account == primary`.
     let mut overflow_leases = Vec::new();
     for _ in 0..3 {
         let sel = select_with_tuning(
@@ -1538,14 +1585,14 @@ fn cache_robin_rendezvous_spillover_preserves_affinity() {
         )
         .expect("spillover lease");
         let name = sel.account.as_ref().unwrap().name.clone();
-        assert_ne!(name, "a");
+        assert_ne!(name, primary);
         overflow_leases.push((name, sel));
     }
     let secondary = overflow_leases[0].0.clone();
     assert!(overflow_leases.iter().all(|(n, _)| *n == secondary));
 
     let state: super::State = store.load(super::STATE_FILE).expect("state");
-    assert_eq!(state.affinity.get(&key).unwrap().account, "a");
+    assert_eq!(state.affinity.get(&key).unwrap().account, primary);
 
     // Once primary leases finish, traffic returns immediately to warm primary `a`.
     drop(primary_leases);
@@ -1560,7 +1607,7 @@ fn cache_robin_rendezvous_spillover_preserves_affinity() {
         Some(&h),
     )
     .expect("recovered");
-    assert_eq!(recovered.account.unwrap().name, "a");
+    assert_eq!(recovered.account.unwrap().name, primary);
 }
 
 #[test]
@@ -1585,10 +1632,15 @@ fn cache_robin_permanent_migration_on_cooldown_and_low_quota() {
     .account
     .unwrap()
     .name;
-    assert_eq!(first, "a");
+    // Cold allocation is weighted rendezvous: do not assume which account binds first.
+    assert!(["a", "b", "c"].contains(&first.as_str()));
 
     // 429 / cooldown permanently migrates `state.affinity[key]` to a healthy replacement.
-    note_failure(&store, "a", "HTTP 429 Too Many Requests, retry-after: 600");
+    note_failure(
+        &store,
+        &first,
+        "HTTP 429 Too Many Requests, retry-after: 600",
+    );
     let after_429 = select_with_hint(
         &store,
         BackendPreset::Claude,
@@ -1602,17 +1654,17 @@ fn cache_robin_permanent_migration_on_cooldown_and_low_quota() {
     .account
     .unwrap()
     .name;
-    assert_ne!(after_429, "a");
+    assert_ne!(after_429, first);
     let state: super::State = store.load(super::STATE_FILE).expect("state");
     assert_eq!(state.affinity.get(&key).unwrap().account, after_429);
 
     // Fresh low quota (< 10%) on current primary while another eligible account is >= 10% (or
     // unknown) permanently migrates `state.affinity[key]`.
     seed_fresh(&store, &after_429, 4.0);
-    let third = ["b", "c"]
+    let third = ["a", "b", "c"]
         .into_iter()
-        .find(|n| *n != after_429)
-        .expect("other");
+        .find(|n| *n != first && *n != after_429)
+        .expect("third");
     seed_fresh(&store, third, 80.0);
 
     let after_low_quota = select_with_hint(
@@ -1690,7 +1742,9 @@ fn cache_robin_thundering_herd_concurrent_cold_leases() {
     let state: super::State = store.load(super::STATE_FILE).expect("state");
     let primary = state.affinity.get(&key).expect("bound").account.clone();
     // Cold allocation happened only once despite 8 racing threads.
-    assert_eq!(state.round_robin.get("claude").copied(), Some(1));
+    // Weighted cold allocation does not advance the legacy round-robin counter.
+    assert_eq!(state.affinity.len(), 1);
+    assert!(state.round_robin.get("claude").is_none());
 
     let names: Vec<String> = selections
         .iter()
@@ -1744,7 +1798,12 @@ fn cache_robin_legacy_state_compat_and_sticky_robin_alias() {
     }
 
     let h = hint_for(&dir.path().join("legacy-proj"), Some("sonnet"), None);
-    let picked = select_with_hint(
+    // Weighting off: the legacy round-robin counter (1 -> "b") must still drive cold allocation.
+    let legacy_tuning = CacheRobinTuning {
+        weighted: false,
+        ..CacheRobinTuning::default()
+    };
+    let picked = select_with_tuning(
         &store,
         BackendPreset::Claude,
         None,
@@ -1752,6 +1811,7 @@ fn cache_robin_legacy_state_compat_and_sticky_robin_alias() {
         CacheRobin,
         &[],
         Some(&h),
+        legacy_tuning,
     )
     .expect("select on legacy state");
     assert_eq!(picked.account.unwrap().name, "b");
@@ -1783,7 +1843,7 @@ async fn cache_robin_parent_account_inheritance() {
     enabled(&store, "g1", Agy);
     let proj = dir.path().join("parent-proj");
 
-    // Pre-bind `proj` to `a`, then ask with `parent_account = Some("b")` -> `b` wins directly.
+    // Pre-bind `proj` to whichever account cold allocation picks; `other` is the remaining one.
     let h_plain = hint_for(&proj, Some("sonnet"), None);
     let first = select_with_hint(
         &store,
@@ -1795,9 +1855,14 @@ async fn cache_robin_parent_account_inheritance() {
         Some(&h_plain),
     )
     .expect("bind");
-    assert_eq!(first.account.unwrap().name, "a");
+    let bound = first.account.as_ref().expect("bound").name.clone();
+    let other = ["a", "b"]
+        .into_iter()
+        .find(|n| *n != bound)
+        .expect("other")
+        .to_string();
 
-    let h_child = hint_for(&proj, Some("sonnet"), Some("b"));
+    let h_child = hint_for(&proj, Some("sonnet"), Some(other.as_str()));
     let child = select_with_hint(
         &store,
         BackendPreset::Claude,
@@ -1808,9 +1873,9 @@ async fn cache_robin_parent_account_inheritance() {
         Some(&h_child),
     )
     .expect("inherit");
-    assert_eq!(child.account.unwrap().name, "b");
+    assert_eq!(child.account.unwrap().name, other);
 
-    // Cross-family parent account (`g1` is Agy) is ignored for Claude and falls back to `a`.
+    // Cross-family parent account (`g1` is Agy) is ignored for Claude and falls back to `bound`.
     let h_cross = hint_for(&proj, Some("sonnet"), Some("g1"));
     let cross = select_with_hint(
         &store,
@@ -1822,22 +1887,22 @@ async fn cache_robin_parent_account_inheritance() {
         Some(&h_cross),
     )
     .expect("cross family");
-    assert_eq!(cross.account.unwrap().name, "a");
+    assert_eq!(cross.account.unwrap().name, bound);
 
-    // Cooling or excluded parent account is ignored and falls back to normal CacheRobin (`a`).
+    // Cooling or excluded parent account is ignored and falls back to normal CacheRobin (`bound`).
     let excluded = select_with_hint(
         &store,
         BackendPreset::Claude,
         None,
         None,
         CacheRobin,
-        &["b".to_string()],
+        &[other.clone()],
         Some(&h_child),
     )
     .expect("excluded parent");
-    assert_eq!(excluded.account.unwrap().name, "a");
+    assert_eq!(excluded.account.unwrap().name, bound);
 
-    note_failure(&store, "b", "rate limit, retry-after: 600");
+    note_failure(&store, &other, "rate limit, retry-after: 600");
     let cooled = select_with_hint(
         &store,
         BackendPreset::Claude,
@@ -1848,7 +1913,7 @@ async fn cache_robin_parent_account_inheritance() {
         Some(&h_child),
     )
     .expect("cooled parent");
-    assert_eq!(cooled.account.unwrap().name, "a");
+    assert_eq!(cooled.account.unwrap().name, bound);
 
     // Verify async task-local propagation helper.
     let scoped =
@@ -2096,4 +2161,536 @@ fn highest_quota_and_cache_robin_never_pick_a_cooling_account() {
             );
         }
     }
+}
+
+// ---- Weighted CacheRobin ----
+
+/// Asserts two floats are equal within `1e-9`.
+fn assert_close(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() < 1e-9,
+        "expected {expected}, got {actual}"
+    );
+}
+
+/// Asserts every field of a [`CacheRobinSettings`] value.
+fn assert_settings_fields(
+    s: &CacheRobinSettings,
+    weighted: bool,
+    alpha_pct: u32,
+    hours: u32,
+    reserve: i32,
+) {
+    assert_eq!(
+        (
+            s.weighted,
+            s.urgency_alpha_pct,
+            s.urgency_reference_hours,
+            s.reserve_priority
+        ),
+        (weighted, alpha_pct, hours, reserve)
+    );
+}
+
+/// Formats a unix timestamp as UTC `YYYY-MM-DDTHH:MM:SSZ` (civil-from-days by Howard Hinnant).
+fn iso_utc(unix: u64) -> String {
+    let days = (unix / DAY) as i64;
+    let secs = unix % DAY;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60
+    )
+}
+
+/// A bucket whose reset is `reset_unix` (ISO-8601 UTC).
+fn qb_reset(label: &str, pct: f64, reset_unix: u64) -> QuotaBucket {
+    QuotaBucket {
+        label: label.to_string(),
+        remaining_pct: Some(pct),
+        resets_at: Some(iso_utc(reset_unix)),
+        disabled: false,
+        detail: None,
+    }
+}
+
+/// Smallest known window, mirroring `quota_score`.
+fn min_of_windows(w: QuotaWindows) -> Option<f64> {
+    [w.q5h, w.q7d].into_iter().flatten().reduce(f64::min)
+}
+
+/// One cache_robin pick; the lease is released before returning.
+fn cr_pick_name(
+    store: &AccountStore,
+    hint: &AffinityHint,
+    now: u64,
+    tuning: CacheRobinTuning,
+) -> String {
+    pick_cr_at(store, BackendPreset::Claude, Some(hint), now, tuning, &[])
+        .account
+        .expect("account")
+        .name
+}
+
+/// Index of the winning account for each key `k{i}` under weighted rendezvous.
+fn rendezvous_winners(accounts: &[(&str, f64)], keys: usize) -> Vec<usize> {
+    (0..keys)
+        .map(|i| {
+            let key = format!("k{i}");
+            let mut best = (0, f64::NEG_INFINITY);
+            for (idx, (name, weight)) in accounts.iter().enumerate() {
+                let score = weighted_rendezvous_score(&key, name, *weight);
+                if score > best.1 {
+                    best = (idx, score);
+                }
+            }
+            best.0
+        })
+        .collect()
+}
+
+/// Fraction of keys won by the account at `idx`.
+fn share_of(winners: &[usize], idx: usize) -> f64 {
+    winners.iter().filter(|w| **w == idx).count() as f64 / winners.len() as f64
+}
+
+#[test]
+fn weighted_priority_factor_and_quota_factor_basics() {
+    assert_close(priority_factor(100), 1.0);
+    assert_close(priority_factor(50), 2.0);
+    assert_close(priority_factor(200), 0.5);
+    assert_close(priority_factor(0), 100.0);
+    assert_close(priority_factor(-5), 100.0);
+
+    assert_close(quota_factor(None), 1.0);
+    assert_close(quota_factor(Some(&QuotaWindows::default())), 1.0);
+    let both = QuotaWindows {
+        q5h: Some(80.0),
+        q7d: Some(30.0),
+        reset_7d_at: None,
+    };
+    // The smaller window (7d = 30) wins.
+    assert_close(quota_factor(Some(&both)), 0.30);
+    let five_only = QuotaWindows {
+        q5h: Some(40.0),
+        ..QuotaWindows::default()
+    };
+    assert_close(quota_factor(Some(&five_only)), 0.4);
+    let zero_week = QuotaWindows {
+        q7d: Some(0.0),
+        ..QuotaWindows::default()
+    };
+    assert_close(quota_factor(Some(&zero_week)), QUOTA_FACTOR_FLOOR);
+    // NaN is not specified exactly; only require a finite, positive factor.
+    let nan = QuotaWindows {
+        q5h: Some(f64::NAN),
+        ..QuotaWindows::default()
+    };
+    let f = quota_factor(Some(&nan));
+    assert!(f.is_finite() && f > 0.0, "{f}");
+}
+
+#[test]
+fn weighted_quota_windows_split_and_match_quota_score() {
+    let claude = vec![
+        qb("5h", Some(80.0)),
+        qb("7d", Some(30.0)),
+        qb("Opus 7d", Some(10.0)),
+    ];
+    let agy = vec![
+        qb("Gemini 5h", Some(90.0)),
+        qb("Gemini 7d", Some(60.0)),
+        qb("Claude/GPT 5h", Some(10.0)),
+        qb("Claude/GPT 7d", Some(40.0)),
+    ];
+    let cases: [(&[QuotaBucket], Option<&str>); 6] = [
+        (&claude, None),
+        (&claude, Some("opus")),
+        (&claude, Some("sonnet")),
+        (&agy, Some("gemini-4-hydrogen")),
+        (&agy, None),
+        (&agy, Some("claude-sonnet")),
+    ];
+    for (buckets, hint) in cases {
+        let windows = quota_windows(buckets, hint);
+        assert_eq!(
+            min_of_windows(windows),
+            quota_score(buckets, hint),
+            "hint {hint:?}"
+        );
+    }
+
+    assert_eq!(quota_windows(&claude, None).q5h, Some(80.0));
+    assert_eq!(quota_windows(&claude, None).q7d, Some(30.0));
+    assert_eq!(quota_windows(&claude, Some("opus")).q7d, Some(10.0));
+
+    // Reset parsing: the binding 7d bucket is the one with the lowest remaining percentage.
+    let t = NOW + 2 * DAY;
+    let resets = vec![
+        qb_reset("7d", 60.0, t + 3_600),
+        qb_reset("Sonnet 7d", 30.0, t),
+    ];
+    let generic_only = quota_windows(&resets, None)
+        .reset_7d_at
+        .expect("generic reset");
+    let binding = quota_windows(&resets, Some("sonnet"))
+        .reset_7d_at
+        .expect("binding reset");
+    assert_eq!(generic_only - binding, 3_600);
+    assert_eq!(binding, t);
+}
+
+#[test]
+fn weighted_urgency_boost_neutral_and_capped() {
+    let t = CacheRobinTuning::default();
+    let at = |pct: f64, hours: u64| QuotaWindows {
+        q5h: Some(100.0),
+        q7d: Some(pct),
+        reset_7d_at: Some(NOW + hours * 3_600),
+    };
+
+    // Neutral cases.
+    assert_close(urgency_boost(None, NOW, &t), 1.0);
+    let no_week = QuotaWindows {
+        q5h: Some(50.0),
+        q7d: None,
+        reset_7d_at: Some(NOW + DAY),
+    };
+    assert_close(urgency_boost(Some(&no_week), NOW, &t), 1.0);
+    let no_reset = QuotaWindows {
+        q5h: Some(50.0),
+        q7d: Some(50.0),
+        reset_7d_at: None,
+    };
+    assert_close(urgency_boost(Some(&no_reset), NOW, &t), 1.0);
+    let past = QuotaWindows {
+        q5h: Some(50.0),
+        q7d: Some(50.0),
+        reset_7d_at: Some(NOW - 60),
+    };
+    assert_close(urgency_boost(Some(&past), NOW, &t), 1.0);
+    // 100% left with exactly 168h to reset: required burn equals the reference burn.
+    assert_close(urgency_boost(Some(&at(100.0, 168)), NOW, &t), 1.0);
+
+    // 60% left with 12h to reset: the ratio is far above 1, so the boost is capped at 1 + alpha * 2.
+    assert_close(urgency_boost(Some(&at(60.0, 12)), NOW, &t), 2.0);
+
+    // 50% left with 48h to reset: ratio = (50 / 48) / (100 / 168), boost = 1 + 0.5 * (ratio - 1).
+    let ratio: f64 = (50.0 / 48.0) / (100.0 / 168.0);
+    let expected = 1.0 + 0.5 * (ratio - 1.0).clamp(0.0, 2.0);
+    assert_close(urgency_boost(Some(&at(50.0, 48)), NOW, &t), expected);
+
+    // Alpha 0 disables the boost entirely.
+    let no_alpha = CacheRobinTuning {
+        urgency_alpha: 0.0,
+        ..t
+    };
+    assert_close(urgency_boost(Some(&at(60.0, 12)), NOW, &no_alpha), 1.0);
+}
+
+#[test]
+fn weighted_rendezvous_is_proportional_to_weight() {
+    let t = CacheRobinTuning::default();
+    let w_hi = account_weight(50, None, NOW, &t).weight;
+    let w_lo = account_weight(100, None, NOW, &t).weight;
+    assert_close(w_hi, 2.0);
+    assert_close(w_lo, 1.0);
+
+    let winners = rendezvous_winners(&[("hi", w_hi), ("lo", w_lo)], 6_000);
+    let share = share_of(&winners, 0);
+    assert!((share - 2.0 / 3.0).abs() < 0.03, "share {share}");
+
+    let equal = rendezvous_winners(&[("x", 1.0), ("y", 1.0), ("z", 1.0)], 6_000);
+    for idx in 0..3 {
+        let s = share_of(&equal, idx);
+        assert!((s - 1.0 / 3.0).abs() < 0.03, "account {idx} share {s}");
+    }
+}
+
+#[test]
+fn weighted_rendezvous_is_deterministic_per_key() {
+    for i in 0..500 {
+        let key = format!("k{i}");
+        let s1 = weighted_rendezvous_score(&key, "x", 1.5);
+        let s2 = weighted_rendezvous_score(&key, "x", 1.5);
+        assert_eq!(s1, s2);
+
+        // Index of the winner (0 = x, 1 = y) for the given weights.
+        let winner = |wx: f64, wy: f64| -> usize {
+            let sx = weighted_rendezvous_score(&key, "x", wx);
+            let sy = weighted_rendezvous_score(&key, "y", wy);
+            usize::from(sy > sx)
+        };
+        let base = winner(2.0, 1.0);
+        // Lowering the weight of the NON-winning account must not change the winner.
+        let lowered = if base == 0 {
+            winner(2.0, 0.25)
+        } else {
+            winner(0.25, 1.0)
+        };
+        assert_eq!(lowered, base, "key {key}");
+    }
+}
+
+#[test]
+fn weighted_urgency_boost_changes_the_winner() {
+    let base = CacheRobinTuning::default();
+    let no_boost = CacheRobinTuning {
+        urgency_alpha: 0.0,
+        ..base
+    };
+    // Same priority and quota; x resets in 160h, y in 12h (urgent, so boosted).
+    let x = QuotaWindows {
+        q5h: Some(100.0),
+        q7d: Some(60.0),
+        reset_7d_at: Some(NOW + 160 * 3_600),
+    };
+    let y = QuotaWindows {
+        q5h: Some(100.0),
+        q7d: Some(60.0),
+        reset_7d_at: Some(NOW + 12 * 3_600),
+    };
+    let weight = |win: &QuotaWindows, tuning: &CacheRobinTuning| {
+        account_weight(100, Some(win), NOW, tuning).weight
+    };
+    let keys = 3_000;
+    let flat = rendezvous_winners(
+        &[("x", weight(&x, &no_boost)), ("y", weight(&y, &no_boost))],
+        keys,
+    );
+    let boosted = rendezvous_winners(&[("x", weight(&x, &base)), ("y", weight(&y, &base))], keys);
+
+    let x_to_y = flat
+        .iter()
+        .zip(&boosted)
+        .filter(|(f, b)| **f == 0 && **b == 1)
+        .count();
+    let y_to_x = flat
+        .iter()
+        .zip(&boosted)
+        .filter(|(f, b)| **f == 1 && **b == 0)
+        .count();
+    assert!(x_to_y > 0, "some keys must move from x to y");
+    // Only y's weight changes, and only upward, so no key may move away from y.
+    assert_eq!(y_to_x, 0);
+    assert!((share_of(&flat, 1) - 0.5).abs() < 0.04);
+    assert!((share_of(&boosted, 1) - 2.0 / 3.0).abs() < 0.04);
+}
+
+#[test]
+fn weighted_cold_allocation_end_to_end_follows_priority() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "hi", Claude);
+    enabled(&store, "lo", Claude);
+    store.set_priority("hi", 50).expect("priority hi");
+    let tuning = CacheRobinTuning::default();
+
+    // Fixed, non-existent cwds keep the affinity keys (and thus the share) deterministic across
+    // runs; a random tempdir prefix would make this statistical check flaky.
+    let cwd = |i: usize| PathBuf::from(format!("/nonexistent-mh-weighted-test/p{i}"));
+    let mut hi_count = 0usize;
+    for i in 0..300 {
+        let h = hint_for(&cwd(i), Some("sonnet"), None);
+        if cr_pick_name(&store, &h, now_secs(), tuning) == "hi" {
+            hi_count += 1;
+        }
+    }
+    let share = hi_count as f64 / 300.0;
+    assert!((share - 2.0 / 3.0).abs() < 0.07, "hi share {share}");
+
+    // A repeated cwd stays on its binding.
+    let h0 = hint_for(&cwd(0), Some("sonnet"), None);
+    let first = cr_pick_name(&store, &h0, now_secs(), tuning);
+    let again = cr_pick_name(&store, &h0, now_secs(), tuning);
+    assert_eq!(first, again);
+
+    let state: super::State = store.load(super::STATE_FILE).expect("state");
+    assert!(state.round_robin.get("claude").is_none());
+}
+
+#[test]
+fn weighted_stale_or_missing_quota_is_neutral() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "a", Claude);
+    enabled(&store, "b", Claude);
+    let now = now_secs();
+    // Fetched 31 minutes ago: older than the 30 minute freshness window.
+    seed_quota(&store, "a", now - 31 * 60, claude_buckets(5.0, 5.0));
+    assert!(!fresh_quota_windows_for_model(&store, now, None).contains_key("a"));
+
+    let rows = explain_cache_robin(&store, Claude, None, now, CacheRobinTuning::default())
+        .expect("explain");
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_close(row.breakdown.quota_factor, 1.0);
+        assert_close(row.breakdown.urgency_boost, 1.0);
+        assert_close(row.breakdown.weight, priority_factor(row.priority));
+        assert!(row.in_pool, "{}", row.name);
+    }
+    let total: f64 = rows.iter().map(|r| r.share_pct).sum();
+    assert!((total - 100.0).abs() < 1e-6, "total share {total}");
+}
+
+#[test]
+fn weighted_reserve_used_only_when_no_non_reserve_is_healthy() {
+    let (dir, store) = temp_store();
+    for name in ["a", "b", "r"] {
+        enabled(&store, name, Claude);
+    }
+    store.set_priority("r", 200).expect("reserve priority");
+    let tuning = CacheRobinTuning::default();
+    let now = now_secs();
+
+    // Healthy non-reserve accounts exist: cold cwds never land on the reserve.
+    for i in 0..40 {
+        let h = hint_for(&dir.path().join(format!("c{i}")), Some("sonnet"), None);
+        assert_ne!(cr_pick_name(&store, &h, now, tuning), "r", "cwd c{i}");
+    }
+
+    // Both non-reserve accounts are unhealthy (5% in the 5h window): the reserve is the only pool.
+    seed_quota(&store, "a", now, claude_buckets(5.0, 100.0));
+    seed_quota(&store, "b", now, claude_buckets(5.0, 100.0));
+    let fallback: Vec<String> = (0..20)
+        .map(|i| {
+            let h = hint_for(&dir.path().join(format!("f{i}")), Some("sonnet"), None);
+            cr_pick_name(&store, &h, now, tuning)
+        })
+        .collect();
+    assert!(fallback.iter().all(|n| n == "r"), "{fallback:?}");
+
+    // Reserve release: `a` recovers, so the reserve-bound cwd `f0` migrates off `r` to `a`.
+    seed_quota(&store, "a", now, claude_buckets(90.0, 100.0));
+    let h_f0 = hint_for(&dir.path().join("f0"), Some("sonnet"), None);
+    assert_eq!(cr_pick_name(&store, &h_f0, now, tuning), "a");
+
+    // With weighting off the reserve rule is inactive: legacy round-robin reaches `r`.
+    let (legacy_dir, legacy_store) = temp_store();
+    for name in ["a", "b", "r"] {
+        enabled(&legacy_store, name, Claude);
+    }
+    legacy_store
+        .set_priority("r", 200)
+        .expect("reserve priority");
+    let legacy = CacheRobinTuning {
+        weighted: false,
+        ..CacheRobinTuning::default()
+    };
+    let legacy_picks: Vec<String> = (0..30)
+        .map(|i| {
+            let h = hint_for(
+                &legacy_dir.path().join(format!("l{i}")),
+                Some("sonnet"),
+                None,
+            );
+            cr_pick_name(&legacy_store, &h, now, legacy)
+        })
+        .collect();
+    assert!(legacy_picks.iter().any(|n| n == "r"), "{legacy_picks:?}");
+}
+
+#[test]
+fn weighted_cap_scales_with_weight_share() {
+    let t = CacheRobinTuning::default(); // min_cap = 4, overload_factor = 1.25
+    // Equal weights (1 of 3) reproduce the legacy formula: ceil(1.25 * 21 / 3) = 9.
+    assert_eq!(weighted_cap(20, 1.0, 3.0, &t), 9);
+    // Double share: ceil(1.25 * 21 * 2 / 3) = 18.
+    assert_eq!(weighted_cap(20, 2.0, 3.0, &t), 18);
+    // A tiny share never drops below min_cap.
+    assert_eq!(weighted_cap(20, 0.01, 3.0, &t), t.min_cap);
+    // With min_cap 0 and zero weight the cap is still at least 1.
+    let no_floor = CacheRobinTuning { min_cap: 0, ..t };
+    assert!(weighted_cap(0, 0.0, 3.0, &no_floor) >= 1);
+}
+
+#[test]
+fn cache_robin_settings_serde_defaults_and_legacy_settings_load() {
+    let d = CacheRobinSettings::default();
+    assert_settings_fields(&d, true, 50, 168, 200);
+    assert!(d.is_default());
+
+    let parsed: CacheRobinSettings = serde_json::from_str("{}").expect("empty object");
+    assert_settings_fields(&parsed, true, 50, 168, 200);
+
+    let partial: CacheRobinSettings =
+        serde_json::from_str(r#"{"urgency_alpha_pct": 80}"#).expect("partial");
+    assert_settings_fields(&partial, true, 80, 168, 200);
+
+    // A legacy settings file without a cache_robin section loads with the defaults.
+    let settings: crate::settings::HarnessSettings =
+        serde_json::from_str(r#"{"account_strategy":"cache_robin"}"#).expect("legacy settings");
+    assert_settings_fields(&settings.cache_robin, true, 50, 168, 200);
+    // A default section is not written back out.
+    let json =
+        serde_json::to_value(crate::settings::HarnessSettings::default()).expect("serialize");
+    assert!(json.get("cache_robin").is_none(), "{json}");
+
+    assert_eq!(
+        CacheRobinTuning::from_settings(&d),
+        CacheRobinTuning::default()
+    );
+    let custom = CacheRobinSettings {
+        weighted: false,
+        urgency_alpha_pct: 80,
+        urgency_reference_hours: 24,
+        reserve_priority: 300,
+    };
+    let t = CacheRobinTuning::from_settings(&custom);
+    assert!(!t.weighted);
+    assert_close(t.urgency_alpha, 0.8);
+    assert_close(t.reference_burn_pct_per_hour, 100.0 / 24.0);
+    assert_eq!(t.reserve_priority, 300);
+
+    let default_tuning = CacheRobinTuning::default();
+    assert!(is_reserve(200, &default_tuning));
+    assert!(!is_reserve(199, &default_tuning));
+    let off = CacheRobinTuning {
+        weighted: false,
+        ..default_tuning
+    };
+    assert!(!is_reserve(500, &off));
+}
+
+#[test]
+fn weighted_explain_and_format_mentions_weights() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "a", Claude);
+    enabled(&store, "b", Claude);
+    store.set_priority("b", 50).expect("priority b");
+    let now = now_secs();
+    // `a` has fresh quota with a 7d window resetting soon; `b` has no snapshot.
+    seed_quota(
+        &store,
+        "a",
+        now,
+        vec![qb("5h", Some(80.0)), qb_reset("7d", 50.0, now + 10 * 3_600)],
+    );
+
+    let tuning = CacheRobinTuning::default();
+    let rows = explain_cache_robin(&store, Claude, None, now, tuning).expect("explain");
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    // Sorted by (priority, name): b (50) before a (100).
+    assert_eq!(names, ["b", "a"]);
+    let text = format_cache_robin_weights(Claude, &rows, &tuning);
+    for name in ["a", "b"] {
+        assert!(text.contains(name), "{text}");
+    }
+    assert!(text.contains("cache_robin"), "{text}");
+
+    let off = CacheRobinTuning {
+        weighted: false,
+        ..tuning
+    };
+    let off_rows = explain_cache_robin(&store, Claude, None, now, off).expect("explain off");
+    let off_text = format_cache_robin_weights(Claude, &off_rows, &off);
+    assert!(off_text.contains("weighting off"), "{off_text}");
 }

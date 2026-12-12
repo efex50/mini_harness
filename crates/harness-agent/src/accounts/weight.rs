@@ -1,0 +1,570 @@
+//! Weighted `cache_robin` routing: per-account weights, weighted rendezvous hashing and the
+//! "why this share" explanation shown by `account usage`.
+//!
+//! Everything here is pure math over the registry, `state.json` and the cached `quota.json`
+//! snapshot: no network, no credentials, no mutation.
+//!
+//! # Weight
+//!
+//! ```text
+//! weight = priority_factor * quota_factor * urgency_boost
+//!
+//! priority_factor = 100 / max(priority, 1)
+//! quota_factor    = max(min(known(q5h, q7d)) / 100, QUOTA_FACTOR_FLOOR)   (unknown => 1.0)
+//! urgency_boost   = 1 + alpha * clamp(ratio - 1, 0, 2)
+//!   hours         = (reset_7d_at - now) / 3600
+//!   required_burn = q7d / max(hours, 1.0)                  (percent of quota per hour)
+//!   ratio         = required_burn / reference_burn         (reference = 100% / reference hours)
+//! ```
+//!
+//! The urgency boost uses the *excess* over an even weekly pace: an account that is on or behind
+//! pace is neutral (`1.0`), so remaining capacity is not counted twice (`quota_factor` already
+//! rewards it). The maximum boost is `1 + 2 * alpha`.
+//!
+//! # Placement
+//!
+//! * Weighted rendezvous: `h = rendezvous_score(key, name)`, `u = ((h >> 11) + 0.5) / 2^53`,
+//!   `score = -weight / ln(u)`; the highest score wins and `P(win) = w_i / sum(w)`.
+//! * Capacity: `cap = max(min_cap, ceil(f * (L + 1) * w_i / sum(w)), 1)` where `L` is the total
+//!   in-flight load. With equal weights this is the classic `f * (L + 1) / n`.
+//! * Reserves: accounts whose priority is `>= reserve_priority` only receive new bindings when no
+//!   healthy non-reserve account exists.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::router::{CacheRobinTuning, is_healthy_quota, rendezvous_score, usable_candidates};
+use super::usage::{
+    QuotaWindows, exhausted_accounts, fresh_quota_scores_for_model, fresh_quota_windows_for_model,
+};
+use super::{Account, AccountBackend, AccountStore, STATE_FILE, State};
+
+/// Smallest quota factor; keeps a nearly empty account selectable as a last resort.
+pub const QUOTA_FACTOR_FLOOR: f64 = 0.02;
+
+/// Persisted tunables (`settings.json` `cache_robin` object). Integers only because
+/// `HarnessSettings` derives `Eq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheRobinSettings {
+    /// `false` = exact legacy cache_robin (round-robin cold allocation, unweighted rendezvous,
+    /// no reserves).
+    pub weighted: bool,
+    /// Urgency strength in percent (`50` => alpha `0.5`); clamped to `0..=400` when converted.
+    pub urgency_alpha_pct: u32,
+    /// Hours of the reference burn rate (`168` => even weekly pace); at least `1`.
+    pub urgency_reference_hours: u32,
+    /// Accounts with `priority >=` this value are reserves.
+    pub reserve_priority: i32,
+}
+
+impl Default for CacheRobinSettings {
+    fn default() -> Self {
+        Self {
+            weighted: true,
+            urgency_alpha_pct: 50,
+            urgency_reference_hours: 168,
+            reserve_priority: 200,
+        }
+    }
+}
+
+impl CacheRobinSettings {
+    /// Whether every tunable still has its default value (such settings are not persisted).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `100 / max(priority, 1)`: priority 100 is neutral, lower numbers weigh more.
+pub fn priority_factor(priority: i32) -> f64 {
+    100.0 / f64::from(priority.max(1))
+}
+
+/// Remaining-quota factor: the smaller known window / 100, at least [`QUOTA_FACTOR_FLOOR`].
+/// Unknown quota (or no windows) is neutral `1.0`.
+pub fn quota_factor(windows: Option<&QuotaWindows>) -> f64 {
+    let Some(windows) = windows else {
+        return 1.0;
+    };
+    let known = [windows.q5h, windows.q7d]
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_finite())
+        .reduce(f64::min);
+    match known {
+        Some(min) => (min / 100.0).max(QUOTA_FACTOR_FLOOR),
+        None => 1.0,
+    }
+}
+
+/// Boost for accounts whose 7d quota must burn faster than an even pace to be used before its
+/// reset. Neutral `1.0` without a 7d reading, a future reset, or with alpha `0`.
+pub fn urgency_boost(windows: Option<&QuotaWindows>, now: u64, tuning: &CacheRobinTuning) -> f64 {
+    let alpha = tuning.urgency_alpha;
+    let reference = tuning.reference_burn_pct_per_hour;
+    if !alpha.is_finite() || alpha <= 0.0 || !reference.is_finite() || reference <= 0.0 {
+        return 1.0;
+    }
+    let Some(windows) = windows else {
+        return 1.0;
+    };
+    let (Some(q7d), Some(reset)) = (windows.q7d, windows.reset_7d_at) else {
+        return 1.0;
+    };
+    if !q7d.is_finite() || reset <= now {
+        return 1.0;
+    }
+    let hours = (reset - now) as f64 / 3600.0;
+    let required_burn = q7d / hours.max(1.0);
+    let ratio = required_burn / reference;
+    if !ratio.is_finite() {
+        return 1.0;
+    }
+    1.0 + alpha * (ratio - 1.0).clamp(0.0, 2.0)
+}
+
+/// The three factors of an account weight and their product.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WeightBreakdown {
+    pub priority_factor: f64,
+    pub quota_factor: f64,
+    pub urgency_boost: f64,
+    pub weight: f64,
+}
+
+impl WeightBreakdown {
+    const NEUTRAL: Self = Self {
+        priority_factor: 1.0,
+        quota_factor: 1.0,
+        urgency_boost: 1.0,
+        weight: 1.0,
+    };
+}
+
+/// Routing weight of one account; always finite and `> 0`. All factors are `1.0` when
+/// `tuning.weighted` is off.
+pub fn account_weight(
+    priority: i32,
+    windows: Option<&QuotaWindows>,
+    now: u64,
+    tuning: &CacheRobinTuning,
+) -> WeightBreakdown {
+    if !tuning.weighted {
+        return WeightBreakdown::NEUTRAL;
+    }
+    let priority_factor = priority_factor(priority);
+    let quota_factor = quota_factor(windows);
+    let urgency_boost = urgency_boost(windows, now, tuning);
+    let product = priority_factor * quota_factor * urgency_boost;
+    let weight = if product.is_finite() && product > 0.0 {
+        product
+    } else {
+        1.0
+    };
+    WeightBreakdown {
+        priority_factor,
+        quota_factor,
+        urgency_boost,
+        weight,
+    }
+}
+
+/// Reserve accounts only take new bindings when no healthy non-reserve account exists.
+pub fn is_reserve(priority: i32, tuning: &CacheRobinTuning) -> bool {
+    tuning.weighted && priority >= tuning.reserve_priority
+}
+
+/// Per-account in-flight capacity: `max(min_cap, ceil(f * (L + 1) * weight / total_weight), 1)`.
+pub fn weighted_cap(
+    total_in_flight: usize,
+    weight: f64,
+    total_weight: f64,
+    tuning: &CacheRobinTuning,
+) -> usize {
+    let factor = if tuning.overload_factor.is_finite() && tuning.overload_factor > 0.0 {
+        tuning.overload_factor
+    } else {
+        1.25
+    };
+    let l = total_in_flight as f64;
+    let scaled = if total_weight.is_finite() && total_weight > 0.0 && weight.is_finite() {
+        (factor * (l + 1.0) * weight / total_weight).ceil()
+    } else {
+        (factor * (l + 1.0)).ceil()
+    };
+    let scaled_usize = if scaled.is_finite() && scaled > 0.0 {
+        scaled as usize
+    } else {
+        1
+    };
+    tuning.min_cap.max(scaled_usize).max(1)
+}
+
+/// Weighted rendezvous score; the highest score wins and `P(win) = weight / sum(weights)`.
+pub fn weighted_rendezvous_score(affinity_key: &str, account_name: &str, weight: f64) -> f64 {
+    let hash = rendezvous_score(affinity_key, account_name);
+    // Uniform in the open interval (0, 1).
+    let u = ((hash >> 11) as f64 + 0.5) / 9_007_199_254_740_992.0;
+    let weight = if weight.is_finite() && weight > 0.0 {
+        weight
+    } else {
+        f64::MIN_POSITIVE
+    };
+    -weight / u.ln()
+}
+
+/// Account pools derived from the eligible candidates; shared by the router and
+/// [`explain_cache_robin`] so they cannot drift.
+pub(super) struct PoolView<'a> {
+    /// Candidates whose combined quota is not low (unknown counts as healthy).
+    pub(super) healthy: Vec<&'a Account>,
+    /// `healthy` minus reserves.
+    pub(super) healthy_nonreserve: Vec<&'a Account>,
+    /// Where new bindings go: healthy non-reserves, else healthy, else all candidates.
+    pub(super) active_pool: Vec<&'a Account>,
+    /// Temporary spillover fallback: candidates minus reserves when a healthy non-reserve exists.
+    pub(super) spill_fallback: Vec<&'a Account>,
+}
+
+pub(super) fn build_pool_view<'a>(
+    candidates: &[&'a Account],
+    quota_scores: &BTreeMap<String, f64>,
+    tuning: &CacheRobinTuning,
+) -> PoolView<'a> {
+    let healthy: Vec<&'a Account> = candidates
+        .iter()
+        .copied()
+        .filter(|a| is_healthy_quota(&a.name, quota_scores, tuning.low_quota_pct))
+        .collect();
+    let healthy_nonreserve: Vec<&'a Account> = healthy
+        .iter()
+        .copied()
+        .filter(|a| !is_reserve(a.priority, tuning))
+        .collect();
+    let active_pool: Vec<&'a Account> = if !healthy_nonreserve.is_empty() {
+        healthy_nonreserve.clone()
+    } else if !healthy.is_empty() {
+        healthy.clone()
+    } else {
+        candidates.to_vec()
+    };
+    let spill_fallback: Vec<&'a Account> = if healthy_nonreserve.is_empty() {
+        candidates.to_vec()
+    } else {
+        candidates
+            .iter()
+            .copied()
+            .filter(|a| !is_reserve(a.priority, tuning))
+            .collect()
+    };
+    PoolView {
+        healthy,
+        healthy_nonreserve,
+        active_pool,
+        spill_fallback,
+    }
+}
+
+/// One line of the routing explanation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AccountWeightRow {
+    pub name: String,
+    pub priority: i32,
+    /// Enabled, not cooling and not exhausted while others are healthy (a routing candidate).
+    pub eligible: bool,
+    pub healthy: bool,
+    pub reserve: bool,
+    /// Member of the pool that receives new bindings.
+    pub in_pool: bool,
+    pub q5h: Option<f64>,
+    pub q7d: Option<f64>,
+    pub hours_to_7d_reset: Option<f64>,
+    pub breakdown: WeightBreakdown,
+    /// `weight / sum(weight over in-pool rows) * 100`; `0.0` when not in the pool.
+    pub share_pct: f64,
+    /// Short reason, e.g. `pool`, `reserve (idle)`, `cooling`, `low quota`.
+    pub note: String,
+}
+
+/// Explains how `family` accounts share new bindings under weighted `cache_robin`.
+///
+/// Reads only the registry, `state.json` and the cached `quota.json` (no network, no
+/// credentials). Rows are sorted by `(priority, name)`. When no account is eligible every row has
+/// `in_pool == false`; that is not an error.
+pub fn explain_cache_robin(
+    store: &AccountStore,
+    family: AccountBackend,
+    model_hint: Option<&str>,
+    now: u64,
+    tuning: CacheRobinTuning,
+) -> anyhow::Result<Vec<AccountWeightRow>> {
+    let accounts = store.list()?;
+    let state: State = store.load(STATE_FILE)?;
+    let exhausted = exhausted_accounts(store, now, model_hint);
+    let quota_scores = fresh_quota_scores_for_model(store, now, model_hint);
+    let windows = fresh_quota_windows_for_model(store, now, model_hint);
+
+    let mut family_accounts: Vec<&Account> =
+        accounts.iter().filter(|a| a.backend == family).collect();
+    family_accounts.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
+    let candidates: Vec<&Account> =
+        usable_candidates(family, &family_accounts, &state, now, &[], &exhausted)
+            .unwrap_or_default();
+    let view = build_pool_view(&candidates, &quota_scores, &tuning);
+
+    let mut rows: Vec<AccountWeightRow> = family_accounts
+        .iter()
+        .map(|account| {
+            let name = account.name.as_str();
+            let is_in = |list: &Vec<&Account>| list.iter().any(|a| a.name == name);
+            let eligible = is_in(&candidates);
+            let healthy = eligible && is_in(&view.healthy);
+            let in_pool = eligible && is_in(&view.active_pool);
+            let reserve = is_reserve(account.priority, &tuning);
+            let account_windows = windows.get(name);
+            let breakdown = account_weight(account.priority, account_windows, now, &tuning);
+            let hours_to_7d_reset = account_windows
+                .and_then(|w| w.reset_7d_at)
+                .filter(|&reset| reset > now)
+                .map(|reset| (reset - now) as f64 / 3600.0);
+            let cooling = state.cooldowns.get(name).is_some_and(|&t| t > now);
+            let note = if !account.enabled {
+                "disabled".to_string()
+            } else if cooling {
+                "cooling".to_string()
+            } else if !eligible {
+                if exhausted.contains(name) {
+                    "exhausted".to_string()
+                } else {
+                    "unavailable".to_string()
+                }
+            } else if !healthy && !in_pool {
+                "low quota".to_string()
+            } else if !healthy {
+                "low quota (fallback)".to_string()
+            } else if reserve && !in_pool {
+                "reserve (idle)".to_string()
+            } else if reserve {
+                "reserve (active: no other healthy account)".to_string()
+            } else if breakdown.urgency_boost > 1.0 + 1e-9 {
+                format!("7d resets soon: boost x{:.2}", breakdown.urgency_boost)
+            } else if account_windows.is_none() {
+                "quota unknown (neutral)".to_string()
+            } else {
+                "pool".to_string()
+            };
+            AccountWeightRow {
+                name: account.name.clone(),
+                priority: account.priority,
+                eligible,
+                healthy,
+                reserve,
+                in_pool,
+                q5h: account_windows.and_then(|w| w.q5h),
+                q7d: account_windows.and_then(|w| w.q7d),
+                hours_to_7d_reset,
+                breakdown,
+                share_pct: 0.0,
+                note,
+            }
+        })
+        .collect();
+
+    let pool_total: f64 = rows
+        .iter()
+        .filter(|r| r.in_pool)
+        .map(|r| r.breakdown.weight)
+        .sum();
+    if pool_total.is_finite() && pool_total > 0.0 {
+        for row in rows.iter_mut().filter(|r| r.in_pool) {
+            row.share_pct = row.breakdown.weight / pool_total * 100.0;
+        }
+    }
+    Ok(rows)
+}
+
+fn fmt_pct(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".to_string(), |v| format!("{v:.0}%"))
+}
+
+fn fmt_reset(hours: Option<f64>) -> String {
+    let Some(hours) = hours else {
+        return "-".to_string();
+    };
+    if hours < 1.0 {
+        return "<1h".to_string();
+    }
+    let total = hours.round() as u64;
+    if total < 24 {
+        format!("{total}h")
+    } else {
+        format!("{}d {}h", total / 24, total % 24)
+    }
+}
+
+/// Compact aligned text table of `rows` for `account usage`.
+pub fn format_cache_robin_weights(
+    family: AccountBackend,
+    rows: &[AccountWeightRow],
+    tuning: &CacheRobinTuning,
+) -> String {
+    let mut out = format!("Routing weights (cache_robin, {}):\n", family.label());
+    if !tuning.weighted {
+        out.push_str("  weighting off: legacy round-robin\n");
+    }
+    let name_w = rows
+        .iter()
+        .map(|r| r.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    out.push_str(&format!(
+        "  {:<name_w$}  {:>5}  {:>4}  {:>4}  {:>8}  {:>6}  {:>6}  {:>8}  {:>7}  {:>6}  note\n",
+        "name", "prio", "5h", "7d", "7d reset", "prio×", "quota×", "urgency×", "weight", "share",
+    ));
+    for row in rows {
+        let share = if row.in_pool {
+            format!("{:.1}%", row.share_pct)
+        } else {
+            "-".to_string()
+        };
+        out.push_str(&format!(
+            "  {:<name_w$}  {:>5}  {:>4}  {:>4}  {:>8}  {:>6.2}  {:>6.2}  {:>8.2}  {:>7.3}  {:>6}  {}\n",
+            row.name,
+            row.priority,
+            fmt_pct(row.q5h),
+            fmt_pct(row.q7d),
+            fmt_reset(row.hours_to_7d_reset),
+            row.breakdown.priority_factor,
+            row.breakdown.quota_factor,
+            row.breakdown.urgency_boost,
+            row.breakdown.weight,
+            share,
+            row.note,
+        ));
+    }
+    let reference_hours = if tuning.reference_burn_pct_per_hour.is_finite()
+        && tuning.reference_burn_pct_per_hour > 0.0
+    {
+        100.0 / tuning.reference_burn_pct_per_hour
+    } else {
+        0.0
+    };
+    out.push_str(&format!(
+        "  alpha {:.2}, reference {:.0}h, reserve priority >= {}\n",
+        tuning.urgency_alpha, reference_hours, tuning.reserve_priority
+    ));
+    out
+}
+
+#[cfg(test)]
+mod weight_math_tests {
+    use super::*;
+
+    fn tuning() -> CacheRobinTuning {
+        CacheRobinTuning::default()
+    }
+
+    #[test]
+    fn settings_default_is_default() {
+        assert!(CacheRobinSettings::default().is_default());
+        let changed = CacheRobinSettings {
+            weighted: false,
+            ..CacheRobinSettings::default()
+        };
+        assert!(!changed.is_default());
+    }
+
+    #[test]
+    fn priority_and_quota_factors() {
+        assert_eq!(priority_factor(100), 1.0);
+        assert_eq!(priority_factor(50), 2.0);
+        assert_eq!(priority_factor(0), 100.0);
+        assert_eq!(quota_factor(None), 1.0);
+        assert_eq!(quota_factor(Some(&QuotaWindows::default())), 1.0);
+        let w = QuotaWindows {
+            q5h: Some(80.0),
+            q7d: Some(40.0),
+            reset_7d_at: None,
+        };
+        assert!((quota_factor(Some(&w)) - 0.4).abs() < 1e-12);
+        let empty = QuotaWindows {
+            q5h: Some(0.0),
+            q7d: None,
+            reset_7d_at: None,
+        };
+        assert_eq!(quota_factor(Some(&empty)), QUOTA_FACTOR_FLOOR);
+    }
+
+    #[test]
+    fn urgency_is_neutral_without_data_and_capped() {
+        let t = tuning();
+        assert_eq!(urgency_boost(None, 0, &t), 1.0);
+        let no_reset = QuotaWindows {
+            q5h: None,
+            q7d: Some(80.0),
+            reset_7d_at: None,
+        };
+        assert_eq!(urgency_boost(Some(&no_reset), 0, &t), 1.0);
+        let past = QuotaWindows {
+            q5h: None,
+            q7d: Some(80.0),
+            reset_7d_at: Some(10),
+        };
+        assert_eq!(urgency_boost(Some(&past), 10, &t), 1.0);
+        let soon = QuotaWindows {
+            q5h: None,
+            q7d: Some(80.0),
+            reset_7d_at: Some(24 * 3600),
+        };
+        let boost = urgency_boost(Some(&soon), 0, &t);
+        assert!(
+            (boost - (1.0 + 2.0 * t.urgency_alpha)).abs() < 1e-9,
+            "{boost}"
+        );
+        let relaxed = QuotaWindows {
+            q5h: None,
+            q7d: Some(10.0),
+            reset_7d_at: Some(168 * 3600),
+        };
+        assert_eq!(urgency_boost(Some(&relaxed), 0, &t), 1.0);
+    }
+
+    #[test]
+    fn weighted_off_is_neutral() {
+        let t = CacheRobinTuning {
+            weighted: false,
+            ..tuning()
+        };
+        let b = account_weight(10, None, 0, &t);
+        assert_eq!(b.weight, 1.0);
+        assert!(!is_reserve(9999, &t));
+    }
+
+    #[test]
+    fn cap_with_equal_weights_matches_even_split() {
+        let t = tuning();
+        // f * (L + 1) / n = 1.25 * 17 / 2 = 10.625 -> 11
+        assert_eq!(weighted_cap(16, 1.0, 2.0, &t), 11);
+        // min_cap floors small shares.
+        assert_eq!(weighted_cap(0, 0.1, 100.0, &t), t.min_cap);
+    }
+
+    #[test]
+    fn rendezvous_follows_weights() {
+        let mut heavy = 0usize;
+        let total = 2000usize;
+        for i in 0..total {
+            let key = format!("claude:default:{i:016x}");
+            let a = weighted_rendezvous_score(&key, "alpha", 3.0);
+            let b = weighted_rendezvous_score(&key, "beta", 1.0);
+            if a > b {
+                heavy += 1;
+            }
+        }
+        let share = heavy as f64 / total as f64;
+        assert!((0.68..0.82).contains(&share), "{share}");
+    }
+}

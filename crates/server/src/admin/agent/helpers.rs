@@ -57,6 +57,69 @@ pub(super) fn normalized_action(args: &Value) -> Result<String> {
     }
 }
 
+/// Pure argument validation for the non-orchestration admin tools, run BEFORE any approval is
+/// created so a malformed call (e.g. `fleet {"action":"exec"}`) never reaches a human.
+///
+/// Mirrors exactly what `exec_fleet` / `exec_admin_connections` / `exec_admin_tokens` require
+/// (the executors keep their own checks as defence in depth). Anything not covered here
+/// (`telegram`, `ask_human`, unknown names, `admin_tokens rotate`) is left to the existing guards.
+pub(super) fn validate_admin_tool_args(name: &str, args: &Value) -> Result<()> {
+    match name {
+        "fleet" => {
+            let action = normalized_action(args)?;
+            match action.as_str() {
+                "list" => {}
+                "exec" => {
+                    require_nonempty_str(args, "selector", "fleet exec")?;
+                    require_nonempty_str(args, "command", "fleet exec")?;
+                }
+                "tool" => {
+                    require_nonempty_str(args, "selector", "fleet tool")?;
+                    require_nonempty_str(args, "tool_name", "fleet tool")?;
+                }
+                "prompt" => {
+                    require_nonempty_str(args, "selector", "fleet prompt")?;
+                    require_nonempty_str(args, "prompt", "fleet prompt")?;
+                }
+                other => bail!(
+                    "unknown fleet action `{other}`; expected 'list', 'exec', 'tool', or 'prompt'"
+                ),
+            }
+        }
+        "admin_connections" => {
+            let action = normalized_action(args)?;
+            match action.as_str() {
+                "list" => {}
+                "disconnect" => {
+                    args.get("conn_id").and_then(Value::as_u64).ok_or_else(|| {
+                        anyhow!("admin_connections disconnect requires integer 'conn_id'")
+                    })?;
+                }
+                other => bail!(
+                    "unknown admin_connections action `{other}`; expected 'list' or 'disconnect'"
+                ),
+            }
+        }
+        "admin_tokens" => {
+            let action = normalized_action(args)?;
+            match action.as_str() {
+                "create" => {
+                    require_nonempty_str(args, "name", "admin_tokens create")?;
+                    require_nonempty_str(args, "role", "admin_tokens create")?;
+                }
+                "freeze" | "unfreeze" | "revoke" => {
+                    require_nonempty_str(args, "id", &format!("admin_tokens {action}"))?;
+                }
+                // `list` needs nothing; `rotate` and unknown actions are rejected by the
+                // existing guard / executor (not narrowed here).
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(super) fn optional_nonempty_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)

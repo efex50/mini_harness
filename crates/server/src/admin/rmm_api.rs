@@ -830,7 +830,8 @@ mod tests {
                     .unwrap();
                     assert_eq!(resp.status, 200);
                     let body: Value = serde_json::from_slice(&resp.body).unwrap();
-                    assert_eq!(body["account_strategy"], "failover");
+                    // `cache_robin` is the default strategy.
+                    assert_eq!(body["account_strategy"], "cache_robin");
                     assert_eq!(
                         body["account_strategies"],
                         json!([

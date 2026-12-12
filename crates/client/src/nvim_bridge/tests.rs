@@ -2392,7 +2392,7 @@ async fn settings_view_is_allowlisted_and_redacted() {
     let view = actor.tab_method("settings/get", &json!({})).unwrap();
     assert_eq!(view["rev"], "none");
     assert_eq!(view["values"]["default_backend"], "auto");
-    assert_eq!(view["values"]["account_strategy"], "failover");
+    assert_eq!(view["values"]["account_strategy"], "cache_robin");
 
     std::fs::write(
         dir.path().join("settings.json"),

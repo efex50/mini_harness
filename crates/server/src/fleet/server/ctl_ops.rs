@@ -635,6 +635,7 @@ pub(super) async fn handle_ctl_tool_fanout(
         let req_id_clone = req_id_json.clone();
         let tool_name_clone = tool_name.clone();
         let args_clone = arguments.clone();
+        let state_clone = Arc::clone(&state);
 
         join_set.spawn(async move {
             let _fan_permit = fan_permit;
@@ -665,17 +666,22 @@ pub(super) async fn handle_ctl_tool_fanout(
             };
 
             let call_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
-            let rpc_res = tokio::time::timeout(
-                call_timeout,
-                worker.rpc.request(
-                    "harness/tool_call",
-                    json!({
-                        "name": tool_name_clone,
-                        "arguments": args_clone,
-                    }),
-                ),
-            )
-            .await;
+            // A pending human approval on this worker connection extends the deadline
+            // (see `await_with_approval_grace`) so the wait never races `timeout_ms + 5s`.
+            let rpc_res = state_clone
+                .await_with_approval_grace(
+                    &worker.info.id,
+                    worker.conn_id,
+                    call_timeout,
+                    worker.rpc.request(
+                        "harness/tool_call",
+                        json!({
+                            "name": tool_name_clone,
+                            "arguments": args_clone,
+                        }),
+                    ),
+                )
+                .await;
 
             let (status, output, is_error, exit_code) = match rpc_res {
                 Ok(Ok(val)) => {

@@ -6,6 +6,7 @@ mod accounts;
 pub mod acl;
 mod acl_cmd;
 pub(crate) mod acl_target;
+pub(crate) mod agent_approvals;
 pub mod auth;
 pub(crate) mod bugs_cmd;
 pub mod client;
@@ -31,9 +32,9 @@ pub mod types;
 mod update_cmd;
 pub mod yolo_cmd;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -197,6 +198,13 @@ pub struct TelegramHub {
     pub(crate) pending_logins: Arc<accounts::PendingLogins>,
     coalescer: AlertCoalescer,
     web_agent: RwLock<Option<Arc<AdminAgent>>>,
+    /// Set once the always-on Main Agent approval forwarder is attached (idempotence).
+    main_attached: AtomicBool,
+    /// Origin `(thread_id, reply_to)` of the latest Telegram-started Main turn per chat, so the
+    /// forwarder posts approval cards into the same topic (see `agent_approvals`).
+    main_turn_origin: Mutex<HashMap<i64, (Option<i64>, Option<i64>)>>,
+    /// `(chat_id, req_id)` Main Agent approval cards currently being posted (dedup claim).
+    agent_card_inflight: Mutex<HashSet<(i64, String)>>,
     bot_id: AtomicI64,
     bot_username: RwLock<Option<String>>,
     update_tx: mpsc::Sender<Update>,
@@ -315,6 +323,9 @@ impl TelegramHub {
             pending_logins: Arc::new(accounts::PendingLogins::default()),
             coalescer,
             web_agent: RwLock::new(web_agent.clone()),
+            main_attached: AtomicBool::new(false),
+            main_turn_origin: Mutex::new(HashMap::new()),
+            agent_card_inflight: Mutex::new(HashSet::new()),
             bot_id: AtomicI64::new(0),
             bot_username: RwLock::new(None),
             update_tx: update_tx.clone(),
@@ -388,6 +399,18 @@ impl TelegramHub {
                         }
                         res = fleet_rx.recv() => {
                             match res {
+                                // Approval-bearing events run in their own task so their
+                                // buttons never queue behind alert fan-out sends.
+                                Ok(ev) if matches!(
+                                    ev,
+                                    FleetEvent::WorkerApprovalRequested { .. }
+                                        | FleetEvent::ProvisionRequested { .. }
+                                        | FleetEvent::PairingPending { .. }
+                                        | FleetEvent::EnrollmentPending { .. }
+                                ) => {
+                                    let h = Arc::clone(&hub_ev);
+                                    tokio::spawn(async move { h.handle_fleet_event(ev).await });
+                                }
                                 Ok(ev) => hub_ev.handle_fleet_event(ev).await,
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -466,6 +489,13 @@ impl TelegramHub {
         }
 
         *hub.tasks.lock().expect("tasks lock poisoned") = spawned;
+
+        // 8. Always-on Main Agent approval forwarder (redacted `events_tx` only; idempotent, so
+        //    the admin API attaching it again later is harmless). Attached after the task list
+        //    is stored so `shutdown()` aborts it too.
+        if let Some(main) = core.fleet.main_hub() {
+            hub.attach_main_agent(main);
+        }
         Ok(hub)
     }
 
@@ -1773,6 +1803,69 @@ impl TelegramHub {
                     .unwrap_or_default();
                 self.edit_once(client, chat_id, message_id, fallback, reply_markup)
                     .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Like [`Self::edit_html`] for progress edits that must never starve other sends: when no
+    /// outbound rate-limit token is available right now it returns `Ok(None)` without waiting
+    /// or touching the network. A 429 is still recorded like in `edit_once`.
+    pub(crate) async fn edit_html_if_ready(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        html: String,
+        reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<Option<Value>, TelegramError> {
+        let Some(client) = &self.client else {
+            return Err(TelegramError::InvalidInput(
+                "telegram client not configured".to_string(),
+            ));
+        };
+        if !self.rate_limiter.try_acquire_now(chat_id) {
+            return Ok(None);
+        }
+        match client
+            .edit_message_text(chat_id, message_id, html.clone(), reply_markup.clone())
+            .await
+        {
+            Ok(v) => Ok(Some(v)),
+            Err(TelegramError::RateLimited {
+                retry_after_secs,
+                description,
+            }) => {
+                self.record_rate_limit(chat_id, retry_after_secs);
+                Err(TelegramError::RateLimited {
+                    retry_after_secs,
+                    description,
+                })
+            }
+            Err(ref err) if err.is_parse_entities_error() => {
+                if !self.rate_limiter.try_acquire_now(chat_id) {
+                    return Ok(None);
+                }
+                let fallback = render::fallback_plain_html_chunks(&html, render::MAX_CHUNK_CHARS)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                match client
+                    .edit_message_text(chat_id, message_id, fallback, reply_markup)
+                    .await
+                {
+                    Ok(v) => Ok(Some(v)),
+                    Err(TelegramError::RateLimited {
+                        retry_after_secs,
+                        description,
+                    }) => {
+                        self.record_rate_limit(chat_id, retry_after_secs);
+                        Err(TelegramError::RateLimited {
+                            retry_after_secs,
+                            description,
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Err(err) => Err(err),
         }

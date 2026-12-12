@@ -11,7 +11,12 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use super::usage::{
-    exhausted_accounts, fresh_quota_scores, fresh_quota_scores_for_model, windows_at,
+    QuotaWindows, exhausted_accounts, fresh_quota_scores, fresh_quota_scores_for_model,
+    fresh_quota_windows_for_model, windows_at,
+};
+use super::weight::{
+    CacheRobinSettings, account_weight, build_pool_view, is_reserve, weighted_cap,
+    weighted_rendezvous_score,
 };
 use super::{Account, AccountBackend, AccountStore, AffinityEntry, STATE_FILE, State, now_secs};
 use crate::config::BackendPreset;
@@ -81,7 +86,6 @@ fn flight_count(map: &InFlight, store: &AccountStore, name: &str) -> usize {
 #[serde(rename_all = "snake_case")]
 pub enum AccountStrategy {
     /// First eligible account in registry order.
-    #[default]
     Failover,
     /// Fewest in-flight launches, then fewest tokens in the last 5 hours.
     LeastLoaded,
@@ -90,8 +94,15 @@ pub enum AccountStrategy {
     /// Most remaining provider quota first (cached snapshot; 5-point buckets), then fewest
     /// in-flight launches, then priority.
     HighestQuota,
-    /// Sticky project+model affinity with sliding TTL, fair cold allocation via round-robin,
-    /// deterministic Rendezvous spillover under overload, and permanent migration on failure/low quota.
+    /// Sticky project+model affinity with sliding TTL. By default (weighted) cold keys are placed by
+    /// weighted Rendezvous hashing over a pool of healthy non-reserve accounts, where an account's
+    /// weight combines its priority, remaining 5h/7d quota and 7d-reset urgency; reserve accounts
+    /// (high priority number) are only used when nothing else is healthy. Overload spills to the
+    /// next weighted Rendezvous choice (per-account capacity scales with weight) and failure,
+    /// low quota or a freed-up reserve migrates the binding permanently. With
+    /// `cache_robin.weighted = false` it falls back to the legacy round-robin cold allocation with
+    /// unweighted Rendezvous spillover.
+    #[default]
     #[serde(alias = "sticky_robin")]
     CacheRobin,
 }
@@ -160,16 +171,44 @@ pub struct CacheRobinTuning {
     pub overload_factor: f64,
     /// Remaining quota percentage below which an account is treated as low-quota.
     pub low_quota_pct: f64,
+    /// Weighted routing (priority x quota x urgency, reserves); `false` = legacy round-robin.
+    pub weighted: bool,
+    /// Strength of the 7d-reset urgency boost (`0.0` disables it).
+    pub urgency_alpha: f64,
+    /// Reference burn rate in percent of quota per hour (an even weekly pace is `100 / 168`).
+    pub reference_burn_pct_per_hour: f64,
+    /// Accounts with `priority >=` this value are reserves.
+    pub reserve_priority: i32,
 }
 
 impl Default for CacheRobinTuning {
     fn default() -> Self {
+        Self::from_settings(&CacheRobinSettings::default())
+    }
+}
+
+impl CacheRobinTuning {
+    /// Tuning from persisted settings; the non-persisted fields keep their defaults.
+    pub fn from_settings(s: &CacheRobinSettings) -> Self {
         Self {
             ttl_secs: 300,
             min_cap: 4,
             overload_factor: 1.25,
             low_quota_pct: LOW_WATERMARK,
+            weighted: s.weighted,
+            urgency_alpha: f64::from(s.urgency_alpha_pct.min(400)) / 100.0,
+            reference_burn_pct_per_hour: 100.0 / f64::from(s.urgency_reference_hours.max(1)),
+            reserve_priority: s.reserve_priority,
         }
+    }
+
+    /// Tuning from the host `settings.json`; always the defaults under `cfg!(test)` so unit tests
+    /// never read host files.
+    pub fn effective() -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
+        Self::from_settings(&crate::settings::load_settings().cache_robin)
     }
 }
 
@@ -242,7 +281,7 @@ fn mix64(mut x: u64) -> u64 {
     x
 }
 
-fn rendezvous_score(affinity_key: &str, account_name: &str) -> u64 {
+pub(super) fn rendezvous_score(affinity_key: &str, account_name: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for &b in affinity_key.as_bytes() {
         hash ^= u64::from(b);
@@ -397,7 +436,7 @@ pub fn select_with_hint(
         exclude,
         hint,
         now_secs(),
-        CacheRobinTuning::default(),
+        CacheRobinTuning::effective(),
     )
 }
 
@@ -543,6 +582,11 @@ pub(super) fn select_at(
         }
         _ => BTreeMap::new(),
     };
+    let quota_windows = if strategy == AccountStrategy::CacheRobin {
+        fresh_quota_windows_for_model(store, now, hint.and_then(|h| h.model.as_deref()))
+    } else {
+        BTreeMap::new()
+    };
     let mut map = in_flight();
     if strategy == AccountStrategy::CacheRobin {
         return select_cache_robin(
@@ -554,6 +598,7 @@ pub(super) fn select_at(
             now,
             tuning,
             &quota_scores,
+            &quota_windows,
             &exhausted,
             &mut map,
         );
@@ -607,7 +652,7 @@ pub(super) fn select_at(
     Ok(take_lease(&mut map, None, store, chosen.clone(), None))
 }
 
-fn usable_candidates<'a>(
+pub(super) fn usable_candidates<'a>(
     family: AccountBackend,
     family_accounts: &[&'a Account],
     state: &State,
@@ -645,7 +690,7 @@ fn usable_candidates<'a>(
     Ok(candidates)
 }
 
-fn is_healthy_quota(
+pub(super) fn is_healthy_quota(
     account_name: &str,
     quota_scores: &BTreeMap<String, f64>,
     low_quota_pct: f64,
@@ -737,6 +782,7 @@ fn select_cache_robin(
     now: u64,
     tuning: CacheRobinTuning,
     quota_scores: &BTreeMap<String, f64>,
+    quota_windows: &BTreeMap<String, QuotaWindows>,
     exhausted: &BTreeSet<String>,
     map: &mut InFlight,
 ) -> anyhow::Result<Selection> {
@@ -769,6 +815,21 @@ fn select_cache_robin(
     }
 
     let gc_changed = gc_affinity(&mut fresh.affinity, store, &live, now, tuning.ttl_secs);
+    if tuning.weighted {
+        return select_weighted(
+            store,
+            &candidates,
+            &mut fresh,
+            &key,
+            now,
+            tuning,
+            quota_scores,
+            quota_windows,
+            gc_changed,
+            map,
+            &mut live,
+        );
+    }
     let healthy_candidates: Vec<&Account> = candidates
         .iter()
         .copied()
@@ -893,6 +954,137 @@ fn select_cache_robin(
             ))
         }
     }
+}
+
+/// Highest weighted-rendezvous score in `pool`; ties go to the lower priority number, then name.
+fn pick_weighted<'a>(
+    pool: &[&'a Account],
+    affinity_key: &str,
+    weights: &BTreeMap<String, f64>,
+) -> Option<&'a Account> {
+    let score = |a: &Account| {
+        let weight = weights.get(&a.name).copied().unwrap_or(1.0);
+        weighted_rendezvous_score(affinity_key, &a.name, weight)
+    };
+    pool.iter().copied().max_by(|a, b| {
+        score(*a)
+            .total_cmp(&score(*b))
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| b.name.cmp(&a.name))
+    })
+}
+
+/// Members of `pool` other than `primary` whose in-flight load is below their own capacity.
+fn below_cap<'a>(
+    pool: &[&'a Account],
+    primary: &Account,
+    map: &InFlight,
+    store: &AccountStore,
+    cap_of: &dyn Fn(&Account) -> usize,
+) -> Vec<&'a Account> {
+    pool.iter()
+        .copied()
+        .filter(|a| a.name != primary.name && flight_count(map, store, &a.name) < cap_of(*a))
+        .collect()
+}
+
+/// Weighted `cache_robin` placement. Runs under the same locks as the legacy path (the caller
+/// holds `IN_FLIGHT`, `AFFINITY_LIVE` and the store lock) and after parent inheritance and GC.
+#[allow(clippy::too_many_arguments)]
+fn select_weighted(
+    store: &AccountStore,
+    candidates: &[&Account],
+    fresh: &mut State,
+    key: &str,
+    now: u64,
+    tuning: CacheRobinTuning,
+    quota_scores: &BTreeMap<String, f64>,
+    quota_windows: &BTreeMap<String, QuotaWindows>,
+    gc_changed: bool,
+    map: &mut InFlight,
+    live: &mut AffinityLiveMap,
+) -> anyhow::Result<Selection> {
+    let weights: BTreeMap<String, f64> = candidates
+        .iter()
+        .map(|a| {
+            let breakdown = account_weight(a.priority, quota_windows.get(&a.name), now, &tuning);
+            (a.name.clone(), breakdown.weight)
+        })
+        .collect();
+    let total_weight: f64 = weights.values().sum();
+    let view = build_pool_view(candidates, quota_scores, &tuning);
+    let total_in_flight: usize = candidates
+        .iter()
+        .map(|a| flight_count(map, store, &a.name))
+        .sum();
+    let cap_of = |a: &Account| {
+        let weight = weights.get(&a.name).copied().unwrap_or(1.0);
+        weighted_cap(total_in_flight, weight, total_weight, &tuning)
+    };
+
+    let existing = fresh.affinity.get(key).cloned();
+    // `rebind` marks a permanent (re)binding; plain overload spillover never rewrites affinity.
+    let (primary, rebind): (&Account, bool) = {
+        let replacement = pick_weighted(&view.active_pool, key, &weights).unwrap_or(candidates[0]);
+        match &existing {
+            None => (replacement, true),
+            Some(entry) => match candidates.iter().copied().find(|a| a.name == entry.account) {
+                None => (replacement, true),
+                Some(bound) => {
+                    let unhealthy = !view.healthy.iter().any(|a| a.name == bound.name);
+                    let low_quota_migration = unhealthy && !view.healthy.is_empty();
+                    let reserve_release =
+                        is_reserve(bound.priority, &tuning) && !view.healthy_nonreserve.is_empty();
+                    if low_quota_migration || reserve_release {
+                        (replacement, true)
+                    } else {
+                        (bound, false)
+                    }
+                }
+            },
+        }
+    };
+    if rebind {
+        fresh.affinity.insert(
+            key.to_string(),
+            AffinityEntry {
+                account: primary.name.clone(),
+                last_used_at: now,
+            },
+        );
+        store.save(STATE_FILE, &*fresh)?;
+    }
+
+    let chosen: &Account = if flight_count(map, store, &primary.name) < cap_of(primary) {
+        primary
+    } else {
+        let in_pool = below_cap(&view.active_pool, primary, map, store, &cap_of);
+        match pick_weighted(&in_pool, key, &weights) {
+            Some(best) => best,
+            None => {
+                let in_fallback = below_cap(&view.spill_fallback, primary, map, store, &cap_of);
+                pick_weighted(&in_fallback, key, &weights).unwrap_or(primary)
+            }
+        }
+    };
+
+    if !rebind
+        && chosen.name == primary.name
+        && let Some(entry) = &existing
+        && (now > entry.last_used_at || gc_changed)
+    {
+        if let Some(bound) = fresh.affinity.get_mut(key) {
+            bound.last_used_at = bound.last_used_at.max(now);
+        }
+        store.save(STATE_FILE, &*fresh)?;
+    }
+    Ok(take_lease(
+        map,
+        Some(live),
+        store,
+        chosen.clone(),
+        Some(key),
+    ))
 }
 
 /// Records that `account` is now in use by this process.

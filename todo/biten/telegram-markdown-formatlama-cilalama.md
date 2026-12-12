@@ -36,3 +36,9 @@ Aynı metin Markdown işleyen bir istemcide temiz görünürken Telegram'da `**`
 - Telegram 400 "can't parse entities" → `html_to_plain_text` ile okunur düz metin fallback'i.
 - Redaksiyon sertleştirmesi (`harness-core/fleet/redact.rs`): `**mht_…**`, `~~…~~`, `> …`, `| … |`, `…/mht_…` içindeki tokenlar artık maskeleniyor ve kapanış işaretleri korunuyor.
 - Gerçek kullanıcı örneği `real_agent_reply_renders_without_raw_markdown_markers` kabul testi; Telegram'a gönderilen önizleme HTML olarak kabul edildi. `cargo test --workspace` yeşil.
+
+## Tam Markdown Desteği (2026-12-12)
+
+- Parser `render/markdown.rs` (+ `render/markdown_inline.rs`, `render/markdown/`) modüllerine bölündü; kabul fixture'ı `crates/server/src/telegram/testdata/markdown_it_demo.md` (markdown-it demosunun tamamı).
+- Telegram HTML eşlemeleri: başlıklar → `<b>`, yatay çizgi → `──────`, tipografi (©®™±…–—“”), `**`/`__`/`*`/`_`/`~~`, `||spoiler||` → `<tg-spoiler>`, iç içe alıntılar tek `<blockquote>` + `│` derinliği (uzunsa `expandable`), `•◦▪` iç içe listeler ve yazarın numaraları, girintili/dilli kod blokları, hizalı `<pre>` tablolar (sağ/orta hizalama), başlıklı ve referans linkler, görseller `🖼 <a>`, emoji kısa kodları ve ifadeler, Unicode alt/üst simge, `++ins++` → `<u>`, `==mark==` → `<b>`, dipnotlar (¹²³ + sonda liste), tanım listeleri, kısaltmalar (sonda), `::: warning` kapsayıcıları, ters bölü kaçışları.
+- Demo çıktısı Telegram'a gönderildi ve HTML olarak kabul edildi.

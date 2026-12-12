@@ -1,5 +1,6 @@
 use harness_core::fleet::redact::redact_secrets;
 
+use super::helpers::validate_admin_tool_args;
 use super::*;
 
 impl AdminAgent {
@@ -49,6 +50,18 @@ impl AdminAgent {
             return Ok(json!({ "output": msg, "isError": true }));
         }
         let orchestration = main && !matches!(name, "admin_tokens" | "fleet");
+        // Validate arguments BEFORE any approval exists: a malformed call must never prompt a
+        // human. (Orchestration tools are validated by `hub.prevalidate_tool_call` below.)
+        if !orchestration && let Err(err) = validate_admin_tool_args(name, &args) {
+            let msg = redact_secrets(&format!("{err:#}"));
+            self.emit(json!({
+                "kind": "tool",
+                "name": name,
+                "summary": msg,
+                "is_error": true,
+            }));
+            return Ok(json!({ "output": msg, "isError": true }));
+        }
         let gate = if orchestration {
             crate::main_agent::tools::required_approval(name, &args)
         } else if is_ask_human || is_admin_tool_read_only(name, &args) {

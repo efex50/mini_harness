@@ -113,6 +113,12 @@ impl OutboundRateLimiter {
         }
     }
 
+    /// Consumes a token for `chat_id` right now if one is available; never waits. Used by
+    /// progress edits so they can skip a tick instead of queueing ahead of approval cards.
+    pub fn try_acquire_now(&self, chat_id: i64) -> bool {
+        self.try_acquire_at(chat_id, Instant::now()).is_zero()
+    }
+
     /// Attempts to consume a token at `now`; returns `Duration::ZERO` on success or the
     /// minimum delay before retrying.
     pub fn try_acquire_at(&self, chat_id: i64, now: Instant) -> Duration {
@@ -166,4 +172,27 @@ fn chat_bucket<'a>(
             Bucket::new(GROUP_BURST, GROUP_RATE_PER_SEC, now)
         }
     })
+}
+
+#[cfg(test)]
+mod try_acquire_now_tests {
+    use super::*;
+
+    #[test]
+    fn try_acquire_now_never_waits_and_drains_the_burst() {
+        let rl = OutboundRateLimiter::new();
+        // Private chats start with a burst of 2 tokens.
+        assert!(rl.try_acquire_now(42));
+        assert!(rl.try_acquire_now(42));
+        assert!(!rl.try_acquire_now(42));
+        // Another chat is unaffected.
+        assert!(rl.try_acquire_now(43));
+    }
+
+    #[test]
+    fn try_acquire_now_respects_chat_pause() {
+        let rl = OutboundRateLimiter::new();
+        rl.pause_chat(7, Duration::from_secs(30));
+        assert!(!rl.try_acquire_now(7));
+    }
 }

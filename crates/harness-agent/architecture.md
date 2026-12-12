@@ -196,6 +196,31 @@ tools/fleet.rs exposes the list/exec/tool/prompt subset as the fleet MCP tool. s
 - Resume rebinding: an unpinned `-r <session>` bound to a cooling or exhausted account moves to another healthy account of the same family; `session/load` fails on the other account's home, so the ACP layer falls back to `session/new` plus jsonl history replay, and a status event names both accounts. With no healthy alternative, or with a pinned account, the binding is kept.
 - One-shot exit code: the CLI `-p` path exits with `accounts::QUOTA_EXIT_CODE` (75, `EX_TEMPFAIL`) when the run ended with an `InBandQuotaError`.
 
+#### Weighted `cache_robin` (default strategy)
+
+`cache_robin` keys work by `"{family}:{model_class}:{fnv1a64(cwd)}"`. A key stays bound to its account while it is used within `ttl_secs` (sliding) or has a live lease. Subagents inherit an eligible parent account. With `weighted = true` (the default), cold allocation, migration and spillover are weighted (`accounts/weight.rs`):
+
+```
+w               = priority_factor × quota_factor × urgency_boost      (always finite, > 0)
+priority_factor = 100 / max(priority, 1)                 // 50 → 2.0, 100 → 1.0, 200 → 0.5
+quota_factor    = max(min(q5h, q7d) / 100, 0.02)         // capacity of the scarcer window; unknown/stale → 1.0
+urgency_boost   = 1 + α · clamp(ratio − 1, 0, 2)         // "use it or lose it" on the 7d window
+  ratio         = (q7d / max(hours_until_7d_reset, 1)) / reference_burn
+  reference_burn= 100 % / urgency_reference_hours        // even weekly pace (default 100/168 %/h)
+  neutral 1.0 when q7d, the reset time or fresh data is missing, or the reset is already past
+```
+
+- Weighted rendezvous: `score = −w / ln(u)` with `u = hash(key, account) ∈ (0,1)` (the existing FNV + mix64 hash mapped to 53 bits). The highest score wins. An account wins `w / Σw` of the keys. The result is deterministic per key, and a weight change only moves a proportional fraction of keys. Ties break by priority, then by name. The `state.round_robin` counter is not used in weighted mode.
+- The urgency term uses the excess over an even pace, not the raw ratio. An account on or behind pace stays neutral (1.0), so a low 7d remainder is not penalised twice: `quota_factor` already covers capacity. The maximum boost is `1 + 2α`.
+- Health gate (unchanged): an account is *healthy* when its fresh combined score (`quota_score`, i.e. min of 5h/7d buckets for the model) is ≥ `low_quota_pct` (10), or when it is unknown. Exhausted (< 1 %) and cooling accounts are filtered earlier.
+- Reserve accounts: `priority ≥ reserve_priority` (default 200). Pool order: healthy non-reserve, then healthy (including reserves), then all candidates. A key bound to a reserve migrates back once a healthy non-reserve account exists. Spillover never enters reserves while a healthy non-reserve account exists. Parent inheritance may still reuse a reserve parent, because cache reuse wins.
+- Permanent migration (rebinds the affinity): the bound account is gone, cooling or excluded; or it is low-quota while a healthy account exists; or it is a reserve that can be released. The replacement is the weighted-rendezvous winner of the active pool.
+- Overload spillover (temporary, the affinity is kept): `cap_i = max(min_cap, ceil(overload_factor · (L+1) · w_i/Σw), 1)`, where `L` is the total in-flight count over the candidates. With equal weights this is exactly the old `(L+1)/n` cap. An overloaded primary spills to the weighted winner among active-pool accounts below their own cap, then among the remaining candidates (still excluding reserves while a healthy non-reserve account exists); otherwise it stays on the primary.
+- `weighted = false` runs the legacy algorithm unchanged: round-robin cold allocation, unweighted rendezvous, the old cap and no reserves.
+- Tunables: `settings.json` → `"cache_robin": { "weighted": true, "urgency_alpha_pct": 50, "urgency_reference_hours": 168, "reserve_priority": 200 }`. All fields have serde defaults, the object is omitted when it equals the default, and old files load unchanged. The values are integers because `HarnessSettings` derives `Eq`. `CacheRobinTuning::effective()` reads them, and under `cfg!(test)` it returns defaults (no host file read). `ttl_secs` (300), `min_cap` (4), `overload_factor` (1.25) and `low_quota_pct` (10) remain code defaults.
+- Explanation: `mini_harness account usage` (text mode, strategy `cache_robin`) appends a per-family "Routing weights" table from `explain_cache_robin`. It shows prio×, quota×, urgency×, weight, pool share and a reason note, and shares the router's pool logic. It reads only `registry.json`, `state.json` and `quota.json`, never credentials or the network. JSON output is unchanged.
+- Priority, like add, remove, enable, disable and tag, stays a human-only mutation. The router only reads it.
+
 ## 5. Key Types & Data Flow
 
 | Type | Role |

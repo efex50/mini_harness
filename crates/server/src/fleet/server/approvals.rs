@@ -1,6 +1,62 @@
 use super::*;
 
 impl FleetState {
+    /// Longest remaining time among pending human approvals raised by the given worker
+    /// connection, or `None` when that connection has nothing pending.
+    ///
+    /// Approvals carry no fan-out / exec id, so correlation is per worker connection
+    /// (`worker_id` + `worker_conn_id`).
+    pub(crate) fn pending_approval_remaining(
+        &self,
+        worker_id: &str,
+        worker_conn_id: u64,
+    ) -> Option<Duration> {
+        let now = now_ms();
+        self.approvals
+            .lock()
+            .expect("approvals lock poisoned")
+            .values()
+            // Already-expired entries never extend a wait, so a stale entry (e.g. its waiter
+            // was dropped with the worker connection) cannot keep a call alive forever.
+            .filter(|a| {
+                a.worker_id == worker_id && a.worker_conn_id == worker_conn_id && a.expires_ms > now
+            })
+            .map(|a| Duration::from_millis(a.expires_ms - now))
+            .max()
+    }
+
+    /// Awaits `fut` with a `call_timeout` that does not race a human approval.
+    ///
+    /// When the deadline fires while the worker connection still has a pending approval
+    /// (the worker's policy gate is waiting on a human via `fleet/permission_request`), the
+    /// deadline is re-armed to `remaining approval time + call_timeout` (the command still needs
+    /// its own run time once approved) instead of failing the call. Approvals expire after at most
+    /// `APPROVAL_MAX_TIMEOUT_SECS` and are removed on resolution, so the loop is bounded.
+    ///
+    /// Correlation is per worker connection, since approvals carry no fan-out id; with several
+    /// calls in flight on one worker this can only extend a wait, never shorten it.
+    pub(crate) async fn await_with_approval_grace<F: Future>(
+        &self,
+        worker_id: &str,
+        worker_conn_id: u64,
+        call_timeout: Duration,
+        fut: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        tokio::pin!(fut);
+        let mut deadline = tokio::time::Instant::now() + call_timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, &mut fut).await {
+                Ok(out) => return Ok(out),
+                Err(elapsed) => match self.pending_approval_remaining(worker_id, worker_conn_id) {
+                    Some(rem) => {
+                        deadline = tokio::time::Instant::now() + rem + call_timeout;
+                    }
+                    None => return Err(elapsed),
+                },
+            }
+        }
+    }
+
     /// Handles a worker `fleet/permission_request` RPC, queuing a pending approval and awaiting
     /// an operator/controller decision or timeout.
     pub async fn handle_permission_request(

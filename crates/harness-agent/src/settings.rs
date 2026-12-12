@@ -111,6 +111,12 @@ pub struct HarnessSettings {
     /// How accounts are chosen when several are configured (`accounts` module).
     #[serde(default)]
     pub account_strategy: crate::accounts::AccountStrategy,
+    /// Weighted cache_robin tunables (see [`crate::accounts::CacheRobinSettings`]).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::accounts::CacheRobinSettings::is_default"
+    )]
+    pub cache_robin: crate::accounts::CacheRobinSettings,
 }
 
 /// Trust gate of repo-supplied skills.
@@ -1822,7 +1828,9 @@ mod tests {
         assert!(parse_account_strategy("bogus").is_err());
 
         let mut s = HarnessSettings::default();
-        assert_eq!(format_account_strategy(s.account_strategy), "failover");
+        assert_eq!(format_account_strategy(s.account_strategy), "cache_robin");
+        apply_account_strategy_setting(&mut s, "failover").unwrap();
+        assert_eq!(s.account_strategy, AccountStrategy::Failover);
         apply_account_strategy_setting(&mut s, "sticky_robin").unwrap();
         assert_eq!(s.account_strategy, AccountStrategy::CacheRobin);
         assert_eq!(format_account_strategy(s.account_strategy), "cache_robin");
@@ -1868,5 +1876,28 @@ mod tests {
         std::fs::write(&bad_path, "{corrupt").unwrap();
         assert!(save_account_strategy_to(&bad_path, "cache_robin").is_err());
         assert_eq!(std::fs::read_to_string(&bad_path).unwrap(), "{corrupt");
+    }
+
+    #[test]
+    fn cache_robin_tunables_default_roundtrip_and_legacy_files() {
+        use crate::accounts::CacheRobinSettings;
+
+        // Old settings.json files without the key load with defaults and stay unchanged on save.
+        let legacy: HarnessSettings = serde_json::from_str(r#"{"compact_model":"haiku"}"#).unwrap();
+        assert_eq!(legacy.cache_robin, CacheRobinSettings::default());
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("cache_robin\":{"), "{serialized}");
+
+        // Partial objects fill the remaining fields with defaults and are persisted.
+        let custom: HarnessSettings =
+            serde_json::from_str(r#"{"cache_robin":{"weighted":false,"reserve_priority":300}}"#)
+                .unwrap();
+        assert!(!custom.cache_robin.weighted);
+        assert_eq!(custom.cache_robin.reserve_priority, 300);
+        assert_eq!(custom.cache_robin.urgency_alpha_pct, 50);
+        assert_eq!(custom.cache_robin.urgency_reference_hours, 168);
+        let reloaded: HarnessSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(reloaded, custom);
     }
 }

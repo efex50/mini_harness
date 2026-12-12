@@ -6957,9 +6957,25 @@ async fn accounts_strategy_rbac_step_up_and_audit() {
     let initial = send_http(h.admin_addr, "GET", "/api/accounts", &auth_hdrs[..1], None).await;
     assert_eq!(initial.status, 200, "{}", initial.body);
     let initial_json = initial.json();
-    assert_eq!(initial_json["account_strategy"], "failover");
+    // `cache_robin` is the default strategy.
+    assert_eq!(initial_json["account_strategy"], "cache_robin");
     let strategies = initial_json["account_strategies"].as_array().unwrap();
     assert!(strategies.contains(&json!("cache_robin")), "{strategies:?}");
+
+    // Switch away from the default first so the PATCHes below are real changes.
+    {
+        let body = json!({ "strategy": "failover" }).to_string();
+        let resp = send_http(
+            h.admin_addr,
+            "PATCH",
+            "/api/accounts/strategy",
+            &auth_hdrs,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        assert_eq!(resp.json()["account_strategy"], "failover");
+    }
 
     for raw in ["cache_robin", "sticky_robin"] {
         let body = json!({ "strategy": raw }).to_string();

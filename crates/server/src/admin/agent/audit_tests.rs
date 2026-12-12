@@ -971,3 +971,216 @@ async fn acp_blocked_non_admin_tool_is_audited_without_secrets() {
     drop(agent_rpc);
     handler_task.abort();
 }
+
+// ---- BUG-005: malformed admin tool args are rejected BEFORE any approval exists ----
+
+fn validate_err(name: &str, args: Value) -> String {
+    match super::helpers::validate_admin_tool_args(name, &args) {
+        Ok(()) => panic!("expected {name} {args} to be rejected"),
+        Err(err) => format!("{err:#}"),
+    }
+}
+
+fn validate_ok(name: &str, args: Value) {
+    if let Err(err) = super::helpers::validate_admin_tool_args(name, &args) {
+        panic!("expected {name} {args} to be accepted: {err:#}");
+    }
+}
+
+#[test]
+fn validate_admin_tool_args_matrix() {
+    // fleet
+    validate_ok("fleet", json!({}));
+    validate_ok("fleet", json!({ "action": "list" }));
+    assert!(validate_err("fleet", json!({ "action": "exec" })).contains("selector"));
+    assert!(
+        validate_err("fleet", json!({ "action": "exec", "selector": "w" })).contains("command")
+    );
+    validate_ok(
+        "fleet",
+        json!({ "action": "exec", "selector": "w", "command": "id" }),
+    );
+    assert!(
+        validate_err("fleet", json!({ "action": "tool", "selector": "w" })).contains("tool_name")
+    );
+    assert!(
+        validate_err("fleet", json!({ "action": "prompt", "selector": "w" })).contains("prompt")
+    );
+    assert!(validate_err("fleet", json!({ "action": "bogus" })).contains("unknown fleet action"));
+    assert!(validate_err("fleet", json!({ "action": 5 })).contains("must be a string"));
+
+    // admin_connections
+    assert!(
+        validate_err("admin_connections", json!({ "action": "disconnect" })).contains("conn_id")
+    );
+    assert!(
+        validate_err(
+            "admin_connections",
+            json!({ "action": "disconnect", "conn_id": "4" })
+        )
+        .contains("conn_id")
+    );
+    validate_ok(
+        "admin_connections",
+        json!({ "action": "disconnect", "conn_id": 4 }),
+    );
+    validate_ok("admin_connections", json!({ "action": "list" }));
+
+    // admin_tokens
+    assert!(
+        validate_err(
+            "admin_tokens",
+            json!({ "action": "create", "role": "worker" })
+        )
+        .contains("'name'")
+    );
+    assert!(
+        validate_err("admin_tokens", json!({ "action": "create", "name": "x" })).contains("'role'")
+    );
+    assert!(validate_err("admin_tokens", json!({ "action": "freeze" })).contains("'id'"));
+    validate_ok("admin_tokens", json!({ "action": "list" }));
+    validate_ok("admin_tokens", json!({}));
+
+    // Tools not covered by the validator are left to their own guards.
+    validate_ok("telegram", json!({}));
+    validate_ok("telegram", json!({ "action": 5 }));
+    validate_ok("ask_human", json!({}));
+}
+
+/// Main Agent fixture (same wiring as the existing Main-agent tests above).
+fn main_hub_fixture() -> (tempfile::TempDir, Arc<FleetState>, Arc<MainAgentHub>) {
+    use crate::main_agent::MainAgentOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let cfg = AdminAgentConfig {
+        default_backend: BackendPreset::Custom,
+        custom_cmd: Some("false".to_string()),
+        fleet_addr: "127.0.0.1:1".to_string(),
+        fleet_tls: None,
+        ..AdminAgentConfig::default()
+    };
+    let options = MainAgentOptions {
+        root: Some(dir.path().join("main_agent")),
+        ..Default::default()
+    };
+    let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+    state.set_main_hub(Arc::clone(&hub));
+    (dir, state, hub)
+}
+
+/// Asserts that no `approval_request` event is buffered or pending on `rx`.
+fn assert_no_approval_request_event(
+    replay: &[AdminAgentEvent],
+    rx: &mut broadcast::Receiver<AdminAgentEvent>,
+) {
+    for ev in replay {
+        assert!(ev.payload["kind"] != "approval_request", "{ev:?}");
+    }
+    while let Ok(ev) = rx.try_recv() {
+        assert!(ev.payload["kind"] != "approval_request", "{ev:?}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_fleet_args_never_create_an_approval() {
+    let malformed = [
+        json!({ "action": "exec" }),
+        json!({ "action": "exec", "selector": "w1" }),
+        json!({ "action": "tool", "selector": "w1" }),
+        json!({ "action": "prompt", "selector": "w1" }),
+    ];
+
+    // Non-main AdminAgent: Operator and Admin principals must both be refused up front.
+    let (state, agent) = agent(false);
+    for level in [AdminLevel::Operator, AdminLevel::Admin] {
+        set_principal(&agent, level);
+        let (replay, mut rx) = agent.subscribe(None);
+        for args in &malformed {
+            let params = json!({ "name": "fleet", "arguments": args });
+            let out = tokio::time::timeout(
+                Duration::from_secs(5),
+                agent.handle_admin_tool_call_for_test(&params),
+            )
+            .await
+            .expect("malformed args must return without waiting for approval")
+            .unwrap();
+            assert_eq!(out["isError"], true, "{args}");
+            assert!(
+                out["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("requires non-empty"),
+                "{out}"
+            );
+        }
+        assert!(agent.pending_approvals.lock().unwrap().is_empty());
+        assert!(agent.status().pending_approvals.is_empty());
+        assert_no_approval_request_event(&replay, &mut rx);
+    }
+    assert!(records(&state, "admin_agent.approval").is_empty());
+
+    // Main Agent: fleet is validated before the hub's approval gate as well.
+    let (_dir, main_state, hub) = main_hub_fixture();
+    let main = Arc::clone(hub.agent());
+    set_principal(&main, AdminLevel::Operator);
+    let (replay, mut rx) = main.subscribe(None);
+    for args in &malformed {
+        let params = json!({ "name": "fleet", "arguments": args });
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            main.handle_admin_tool_call_for_test(&params),
+        )
+        .await
+        .expect("malformed main fleet args must return without waiting for approval")
+        .unwrap();
+        assert_eq!(out["isError"], true, "{args}");
+    }
+    assert!(main.pending_approvals.lock().unwrap().is_empty());
+    assert_no_approval_request_event(&replay, &mut rx);
+    assert!(records(&main_state, "admin_agent.approval").is_empty());
+}
+
+#[tokio::test]
+async fn valid_fleet_args_still_require_approval() {
+    let (state, agent) = agent(false);
+    set_principal(&agent, AdminLevel::Operator);
+    let (_replay, mut rx) = agent.subscribe(None);
+
+    let a2 = Arc::clone(&agent);
+    let run = tokio::spawn(async move {
+        a2.handle_admin_tool_call_for_test(&json!({
+            "name": "fleet",
+            "arguments": { "action": "exec", "selector": "w1", "command": "id" }
+        }))
+        .await
+        .unwrap()
+    });
+    let req_id = wait_pending(&agent).await;
+
+    let pending = agent.status().pending_approvals;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].tool, "fleet");
+    assert_eq!(pending[0].required_level, AdminLevel::Operator);
+
+    // Deny so the spawned task finishes without executing anything.
+    assert_eq!(
+        agent.approve(&req_id, false, &principal(AdminLevel::Operator)),
+        ApproveOutcome::Resolved
+    );
+    let out = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("fleet task must finish after denial")
+        .unwrap();
+    assert_eq!(out["isError"], true);
+    assert_eq!(out["output"], "Action denied by operator.");
+
+    let mut requests = 0;
+    while let Ok(ev) = rx.try_recv() {
+        if ev.payload["kind"] == "approval_request" {
+            requests += 1;
+        }
+    }
+    assert_eq!(requests, 1);
+    assert_eq!(records(&state, "admin_agent.approval").len(), 1);
+}

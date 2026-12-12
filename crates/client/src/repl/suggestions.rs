@@ -617,7 +617,7 @@ pub(super) fn compute_repl_suggestions(
                     if seen.insert(fill.clone()) {
                         out.push(ReplSuggestion {
                             fill,
-                            desc: "Reset to default (failover)".to_string(),
+                            desc: "Reset to default (cache_robin)".to_string(),
                             takes_arg: false,
                         });
                     }

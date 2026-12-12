@@ -19,6 +19,7 @@ use crate::telegram::TelegramHub;
 use crate::telegram::accounts;
 use crate::telegram::acl::CHANNEL_TOKEN_PREFIX;
 use crate::telegram::acl_cmd;
+use crate::telegram::agent_approvals::{parse_required_level, post_agent_approval_card};
 use crate::telegram::auth::TgPrincipal;
 use crate::telegram::bugs_cmd::{self, BugsCmdOutcome, BugsCommand};
 use crate::telegram::commands::{self, CommandKind, CommandSpec, TelegramCommand};
@@ -1439,7 +1440,17 @@ async fn run_agent_prompt(
         return;
     }
 
-    stream_turn(hub, &principal, reply_to_msg_id, agent, events_rx, turn).await;
+    // Per-chat session: this turn owns its approval cards.
+    Box::pin(stream_turn(
+        hub,
+        &principal,
+        reply_to_msg_id,
+        agent,
+        events_rx,
+        turn,
+        true,
+    ))
+    .await;
 }
 
 /// The Main Agent, when this bridge routes natural language to it and one is running.
@@ -1519,6 +1530,10 @@ async fn run_main_prompt(
 
     // Subscribe before prompting so the start of the turn is not missed.
     let (_backlog, events_rx) = main.subscribe(None);
+    // Tell the approval forwarder where this turn lives (topic + reply target) BEFORE the turn
+    // can raise an approval; restored below if the turn never starts.
+    let prev_origin =
+        hub.set_main_turn_origin(principal.chat_id, principal.thread_id, Some(msg.message_id));
     if let Err(err) = main
         .prompt_from_telegram(
             &text,
@@ -1528,6 +1543,7 @@ async fn run_main_prompt(
         )
         .await
     {
+        hub.restore_main_turn_origin(principal.chat_id, prev_origin);
         let _ = hub
             .send_html(
                 principal.chat_id,
@@ -1552,7 +1568,18 @@ async fn run_main_prompt(
         return;
     };
     let agent = Arc::clone(main.agent());
-    stream_turn(hub, &principal, msg.message_id, agent, events_rx, turn).await;
+    // Main Agent cards are owned by the always-on forwarder (`agent_approvals`): this turn
+    // neither posts them nor sweeps them at the end, so a pending approval keeps live buttons.
+    Box::pin(stream_turn(
+        hub,
+        &principal,
+        msg.message_id,
+        agent,
+        events_rx,
+        turn,
+        false,
+    ))
+    .await;
 }
 
 pub(crate) struct TurnMessage {
@@ -1732,6 +1759,9 @@ impl TurnEvent for MainEvent {
 }
 
 /// Mirrors one turn into Telegram until `turn_done`. `agent` resolves its approvals.
+///
+/// With `post_approvals` the turn posts (and at its end sweeps) the agent's approval cards
+/// itself; without it (Main Agent) the always-on forwarder owns them.
 async fn stream_turn<E: TurnEvent>(
     hub: &Arc<TelegramHub>,
     principal: &TgPrincipal,
@@ -1739,6 +1769,7 @@ async fn stream_turn<E: TurnEvent>(
     agent: Arc<AdminAgent>,
     mut events_rx: broadcast::Receiver<E>,
     turn: TurnMessage,
+    post_approvals: bool,
 ) {
     let placeholder_msg_id = turn.message_id;
     let placeholder_send_seq = turn.send_seq;
@@ -1755,7 +1786,6 @@ async fn stream_turn<E: TurnEvent>(
     let mut turn_approval_nonces: Vec<String> = Vec::new();
 
     let allowed_users = hub.allowed_users_for_chat(principal.chat_id, principal.thread_id);
-    let ttl = Duration::from_secs(hub.approval_ttl_secs());
 
     loop {
         tokio::select! {
@@ -1774,16 +1804,20 @@ async fn stream_turn<E: TurnEvent>(
                 {
                     let preview = render_progress_html(&accumulated, hub.token_str());
                     if !preview.is_empty() {
-                        let _ = hub
-                            .edit_html(
+                        // Never waits for a rate-limit token: a skipped tick just retries
+                        // next time, so progress edits cannot queue ahead of approval cards.
+                        let edited = hub
+                            .edit_html_if_ready(
                                 principal.chat_id,
                                 placeholder_msg_id,
                                 preview,
                                 Some(cancel_kb.clone()),
                             )
                             .await;
-                        last_edited_text = accumulated.clone();
-                        last_edit = Instant::now();
+                        if !matches!(edited, Ok(None)) {
+                            last_edited_text = accumulated.clone();
+                            last_edit = Instant::now();
+                        }
                     }
                 }
             }
@@ -1802,73 +1836,27 @@ async fn stream_turn<E: TurnEvent>(
                                     accumulated.push_str(txt);
                                 }
                             }
-                            "approval_request" => {
+                            // Main Agent cards belong to the forwarder (`post_approvals == false`).
+                            "approval_request" if post_approvals => {
                                 let req_id = payload.get("req_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 let tool = payload.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
                                 let summary = payload.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                let required_level = payload
-                                    .get("required_level")
-                                    .cloned()
-                                    .and_then(|v| serde_json::from_value::<AdminLevel>(v).ok())
-                                    .map(|lvl| lvl.max(AdminLevel::Operator))
-                                    .unwrap_or(AdminLevel::Admin);
-                                if !req_id.is_empty() {
-                                    let ext = ExternalTarget::AgentApproval(&req_id);
-                                    if !agent.is_approval_pending(&req_id)
-                                        || hub.interactions.was_recently_resolved(ext)
-                                        || hub.interactions.has_active_external(
-                                            principal.chat_id,
-                                            ext,
-                                            Instant::now(),
-                                        )
-                                    {
-                                        continue;
-                                    }
-                                    let nonce = InteractionStore::generate_nonce();
-                                    let kb = InteractionStore::approve_deny_keyboard(&nonce);
-                                    let html = format!(
-                                        "🤖 <b>Agent Approval Needed</b>\n<b>ID:</b> <code>{}</code>\n<b>Tool:</b> <code>{}</code>\n<b>Summary:</b> {}",
-                                        hub.safe_html(&req_id),
-                                        hub.safe_html(tool),
-                                        hub.safe_html(&summary),
-                                    );
-                                    if let Ok(sent) = hub
-                                        .send_html(
-                                            principal.chat_id,
-                                            principal.thread_id,
-                                            Some(reply_to_msg_id),
-                                            html.clone(),
-                                            Some(kb),
-                                        )
-                                        .await
-                                    {
-                                        if !agent.is_approval_pending(&req_id)
-                                            || hub.interactions.was_recently_resolved(ext)
-                                        {
-                                            hub.cleanup_raced_approval_message(
-                                                principal.chat_id,
-                                                sent.message_id,
-                                                &html,
-                                            )
-                                            .await;
-                                            continue;
-                                        }
-                                        turn_approval_nonces.push(nonce.clone());
-                                        hub.interactions.insert(PendingInteraction {
-                                            nonce,
-                                            kind: InteractionKind::AgentApproval {
-                                                agent: Arc::clone(&agent),
-                                                req_id,
-                                                summary,
-                                            },
-                                            chat_id: principal.chat_id,
-                                            message_id: sent.message_id,
-                                            allowed_users: allowed_users.clone(),
-                                            min_level: required_level,
-                                            expires_at: Instant::now() + ttl,
-                                            base_html: html,
-                                        });
-                                    }
+                                let required_level = parse_required_level(payload.get("required_level"));
+                                if let Some(nonce) = Box::pin(post_agent_approval_card(
+                                    hub,
+                                    &agent,
+                                    principal.chat_id,
+                                    principal.thread_id,
+                                    Some(reply_to_msg_id),
+                                    allowed_users.clone(),
+                                    &req_id,
+                                    tool,
+                                    &summary,
+                                    required_level,
+                                ))
+                                .await
+                                {
+                                    turn_approval_nonces.push(nonce);
                                 }
                             }
                             "approval_resolved" => {

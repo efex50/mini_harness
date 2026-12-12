@@ -513,15 +513,78 @@ pub(super) fn forget_usage(store: &AccountStore, account: &str) -> anyhow::Resul
 /// (all groups when that group is missing). A disabled bucket counts as 0; buckets with free-form
 /// `detail` (balances) and without a percentage are ignored.
 pub fn quota_score(buckets: &[QuotaBucket], model_hint: Option<&str>) -> Option<f64> {
-    let hint = model_hint.unwrap_or("").to_ascii_lowercase();
-    let value = |b: &QuotaBucket| -> Option<f64> {
-        if b.disabled {
-            return Some(0.0);
+    chosen_window_buckets(buckets, model_hint)
+        .into_iter()
+        .filter_map(bucket_value)
+        .reduce(f64::min)
+}
+
+/// Remaining share (0..=100) of one bucket; a disabled bucket counts as 0.
+fn bucket_value(b: &QuotaBucket) -> Option<f64> {
+    if b.disabled {
+        return Some(0.0);
+    }
+    b.remaining_pct
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 100.0))
+}
+
+/// Per-window remaining quota of one account for a model hint.
+///
+/// `q5h` / `q7d` are the minimum remaining share (0..=100) over the buckets chosen for the hint
+/// (same selection as [`quota_score`]); `reset_7d_at` is the unix time at which the binding 7d
+/// bucket resets, when it is known.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct QuotaWindows {
+    pub q5h: Option<f64>,
+    pub q7d: Option<f64>,
+    pub reset_7d_at: Option<u64>,
+}
+
+/// Splits the buckets chosen for `model_hint` (see [`quota_score`]) into 5h and 7d windows.
+///
+/// The minimum of the known windows equals [`quota_score`] for the same inputs. The 7d reset is
+/// taken from the binding bucket (lowest remaining share; ties use the earliest parseable
+/// reset) and is `None` when absent or unparseable.
+pub fn quota_windows(buckets: &[QuotaBucket], model_hint: Option<&str>) -> QuotaWindows {
+    let mut out = QuotaWindows::default();
+    for b in chosen_window_buckets(buckets, model_hint) {
+        let Some(value) = bucket_value(b) else {
+            continue;
+        };
+        let label = b.label.as_str();
+        if label == "5h" || label.ends_with(" 5h") {
+            out.q5h = Some(out.q5h.map_or(value, |cur| cur.min(value)));
+        } else if label == "7d" || label.ends_with(" 7d") {
+            let reset = b
+                .resets_at
+                .as_deref()
+                .and_then(|s| iso_at(s.trim().as_bytes()));
+            match out.q7d {
+                Some(cur) if value > cur => {}
+                Some(cur) if value == cur => {
+                    out.reset_7d_at = match (out.reset_7d_at, reset) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+                _ => {
+                    out.q7d = Some(value);
+                    out.reset_7d_at = reset;
+                }
+            }
         }
-        b.remaining_pct
-            .filter(|p| p.is_finite())
-            .map(|p| p.clamp(0.0, 100.0))
-    };
+    }
+    out
+}
+
+/// The 5h / 7d buckets that count for `model_hint`: Claude plain `5h` / `7d` (plus `Opus 7d` /
+/// `Sonnet 7d` when hinted) or the AGY group matching the hint.
+fn chosen_window_buckets<'a>(
+    buckets: &'a [QuotaBucket],
+    model_hint: Option<&str>,
+) -> Vec<&'a QuotaBucket> {
+    let hint = model_hint.unwrap_or("").to_ascii_lowercase();
     // (prefix, bucket) of every 5h / 7d bucket; the prefix is empty for plain Claude buckets.
     let windows: Vec<(String, &QuotaBucket)> = buckets
         .iter()
@@ -542,7 +605,7 @@ pub fn quota_score(buckets: &[QuotaBucket], model_hint: Option<&str>) -> Option<
     let (grouped, plain): (Vec<_>, Vec<_>) = windows
         .into_iter()
         .partition(|(p, _)| !p.is_empty() && !is_model(p));
-    let chosen: Vec<&QuotaBucket> = if grouped.is_empty() {
+    if grouped.is_empty() {
         plain
             .into_iter()
             .filter(|(p, _)| p.is_empty() || hint.contains(p.as_str()))
@@ -564,8 +627,7 @@ pub fn quota_score(buckets: &[QuotaBucket], model_hint: Option<&str>) -> Option<
         } else {
             in_group
         }
-    };
-    chosen.into_iter().filter_map(value).reduce(f64::min)
+    }
 }
 
 /// Snapshots from `quota.json` with percentages re-clamped; unreadable data yields none.
@@ -598,6 +660,23 @@ pub(super) fn fresh_quota_scores_for_model(
         .into_iter()
         .filter(|(_, snap)| now.saturating_sub(snap.fetched_at) <= QUOTA_MAX_AGE_SECS)
         .filter_map(|(name, snap)| Some((name, quota_score(&snap.buckets, model_hint)?)))
+        .collect()
+}
+
+/// Per-window quota per account name for an optional model hint from snapshots no older than
+/// [`QUOTA_MAX_AGE_SECS`]. Stale snapshots and snapshots without a usable percentage are absent.
+pub(super) fn fresh_quota_windows_for_model(
+    store: &AccountStore,
+    now: u64,
+    model_hint: Option<&str>,
+) -> BTreeMap<String, QuotaWindows> {
+    load_quota_snapshots(store)
+        .into_iter()
+        .filter(|(_, snap)| now.saturating_sub(snap.fetched_at) <= QUOTA_MAX_AGE_SECS)
+        .filter_map(|(name, snap)| {
+            let windows = quota_windows(&snap.buckets, model_hint);
+            (windows.q5h.is_some() || windows.q7d.is_some()).then_some((name, windows))
+        })
         .collect()
 }
 
