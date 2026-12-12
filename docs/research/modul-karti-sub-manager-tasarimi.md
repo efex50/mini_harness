@@ -592,3 +592,19 @@ Uygulama (Faz 1) onayından önce aşağıdaki 4 tasarım kararının netleştir
    - Proje `PermissionMode::AutoAll` veya `Ask` modundayken `module_card(action="write")` sıradan bir repo dosya düzenlemesi gibi proje izin moduna mı tabi olsun (önerilen — `Ask`'ta onay ister, `AutoAll`'da kart kurallarına uyuyorsa otomatik yazar), yoksa her zaman insan onayı mı istesin?
 4. **Faz 1 Kapsamında `mini_harness` İçin İlk Kartların Üretimi:**
    - Faz 1 kodlaması onaylandığında bu depo için `.mini_harness/modules/index.md` ve 11 modül kartı da aynı fazda oluşturulsun mu, yoksa önce altyapı + testler tamamlanıp kart üretimi ayrı bir adımda mı yapılsın?
+
+
+## Revizyon 1 (kullanıcı, 2026-12-12): Ayrı kart dizini yerine kodun yanında genel amaçlı dokümanlar
+
+`.mini_harness/modules/<id>.md` kartları **yerine** repo içinde, kodun yanında duran standart dokümanlar kullanılacak (isimler kesinleşmedi):
+
+- Crate kökünde `ARCHITECTURE.md` (genel bakış, değişmezler, kararlar; ≤ ~8 KiB) + `API.md` (dışa açık API/sözleşme özeti).
+- Büyük ve dallanan alt modüllerde modül klasörüne `ARCH.md` (isteğe bağlı; yalnızca gerektiğinde).
+- **Sahiplik konumdan türer:** bir doküman bulunduğu klasörü ve alt klasörlerini kapsar (kendi `ARCH.md` dosyası olan alt klasör hariç). `paths` front-matter gereksiz; bu ağaç aynı zamanda sub-manager hiyerarşisi ve WriteFence sınırıdır.
+- `/docs` altı yerine **kodun yanında**: aynı commit'te kod ve doküman birlikte değişir, dosya taşınınca kopmaz.
+- Tazelik: küçük başlık satırı `<!-- synced_at: <sha> -->`; `git diff` / bayatlık / write-back protokolü (§2) aynen geçerli.
+- İndeks elle tutulmaz; doküman ağacından otomatik çıkarılır. KB slug = dosya yolu (bootstrap zaten `architecture.md` tarıyor, genişletilir).
+- **Koruma değişikliği:** dokümanlar coder tarafından da düzenlenebilir (yetki vermez, her zaman untrusted data; risk kod değişikliğiyle aynı, git incelemesinde görünür). `module_card` yazma aracı + ro-bind yerine doğrulama komutu: `mini_harness docs check` (boyut, zorunlu başlıklar, sır taraması, bayatlık); doğrulama kapılarına eklenebilir.
+- Bu repo için geçiş: büyük `crates/*/architecture.md` dosyaları `ARCHITECTURE.md` + `API.md` + alt modül `ARCH.md` dosyalarına **bölünür** (yeniden yazılmaz). Aday alt modüller: `server/fleet/server`, `server/telegram`, `server/main_agent`, `harness-agent/accounts`, `harness-agent/tools/subagent`.
+
+> Bu revizyon §1 (konum/format), §5.1 (KB eşleme) ve §6.1 (koruma) bölümlerini geçersiz kılar; diğer bölümler (tazelik, roller, compaction, aşamalar) geçerlidir.
