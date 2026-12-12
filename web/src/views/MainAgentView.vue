@@ -387,7 +387,7 @@ onBeforeUnmount(() => {
         </span>
         <RouterLink v-if="approvalMode" to="/main/config" title="Modes &amp; Config">
           <StatusPill
-            :status="approvalMode === 'auto-all' ? 'error' : 'ok'"
+            :status="approvalMode === 'auto-all' || approvalMode === 'full-auto' ? 'error' : 'ok'"
             :label="`mode: ${approvalMode}`"
           />
         </RouterLink>

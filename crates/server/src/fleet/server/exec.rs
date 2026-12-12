@@ -22,6 +22,15 @@ impl FleetState {
         worker: &Arc<WorkerHandle>,
         req: ExecRequest,
     ) -> ExecHandle {
+        self.start_exec_with_origin(worker, req, false)
+    }
+
+    pub(crate) fn start_exec_with_origin(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        req: ExecRequest,
+        is_main_origin: bool,
+    ) -> ExecHandle {
         let exec_id = format!("x-{}", self.task_seq.fetch_add(1, Ordering::Relaxed));
         let (tx, events) = mpsc::channel(EXEC_EVENT_BOUND);
         let (done_tx, done) = oneshot::channel();
@@ -34,6 +43,7 @@ impl FleetState {
                 ExecEntry {
                     worker_id: worker.info.id.clone(),
                     worker_conn_id: worker.conn_id,
+                    is_main_origin,
                     tx: tx.clone(),
                     pending_gap: Arc::clone(&pending_gap),
                     received: Arc::clone(&received),
@@ -139,6 +149,9 @@ impl FleetState {
                     if let Some(cwd) = &req.cwd {
                         args["cwd"] = json!(cwd);
                     }
+                    let main_exec_guard = is_main_origin.then(|| {
+                        state.register_main_tool_exec(&id, &worker.info.id, worker.conn_id)
+                    });
                     let res = state
                         .await_with_approval_grace(
                             &worker.info.id,
@@ -146,10 +159,15 @@ impl FleetState {
                             call_timeout,
                             worker.rpc.request(
                                 "harness/tool_call",
-                                json!({ "name": "shell", "arguments": args }),
+                                json!({
+                                    "name": "shell",
+                                    "arguments": args,
+                                    "exec_id": id,
+                                }),
                             ),
                         )
                         .await;
+                    drop(main_exec_guard);
                     match res {
                         Ok(Ok(val)) => {
                             let output = val

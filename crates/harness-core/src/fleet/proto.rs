@@ -448,6 +448,10 @@ pub struct ToolCallParams {
     pub name: String,
     #[serde(default)]
     pub arguments: Value,
+    /// Optional server-issued per-call exec id used to correlate `fleet/permission_request`
+    /// (`exec:<exec_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

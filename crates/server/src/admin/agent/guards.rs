@@ -57,12 +57,28 @@ impl AdminAgent {
 
     /// Resolves any pending approvals whose `required_level` is satisfied by the active prompting
     /// principal and that `allows(tool, args)` permits, notifying waiters as `"policy"`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_pending_approvals_by_policy(
         &self,
         source_tag: &str,
         allows: impl Fn(&str, &Value) -> bool,
     ) -> usize {
-        let prompting = self.prompting_level();
+        self.resolve_pending_approvals_by_policy_with(source_tag, "policy", None, allows)
+    }
+
+    /// Resolves any pending approvals whose `required_level` is satisfied by the active prompting
+    /// principal (or, when no prompter is set, an explicit mode-enabling approver level) and that
+    /// `allows(tool, args)` permits, notifying waiters with `by_tag`.
+    pub(crate) fn resolve_pending_approvals_by_policy_with(
+        &self,
+        source_tag: &str,
+        by_tag: &str,
+        approver_level_override: Option<AdminLevel>,
+        allows: impl Fn(&str, &Value) -> bool,
+    ) -> usize {
+        // G11: never elevate a human prompter above their own level; only turns without a
+        // prompting principal fall back to the enabling Admin level.
+        let effective_level = self.prompting_level().or(approver_level_override);
         let matched: Vec<PendingApprovalEntry> = {
             let mut pending = self
                 .pending_approvals
@@ -71,7 +87,7 @@ impl AdminAgent {
             let keys: Vec<String> = pending
                 .iter()
                 .filter(|(_, entry)| {
-                    prompting.is_some_and(|lvl| lvl >= entry.view.required_level)
+                    effective_level.is_some_and(|lvl| lvl >= entry.view.required_level)
                         && allows(&entry.view.tool, &entry.view.args)
                 })
                 .map(|(k, _)| k.clone())
@@ -84,7 +100,7 @@ impl AdminAgent {
         for entry in matched {
             let _ = entry.reply.send(ApprovalDecision {
                 allowed: true,
-                by: "policy".to_string(),
+                by: by_tag.to_string(),
                 source: source_tag.to_string(),
             });
         }
@@ -117,9 +133,13 @@ impl AdminAgent {
         }
     }
 
-    /// Actor recorded for mutating actions performed by the admin agent.
-    pub(super) fn audit_actor() -> AuditActor {
-        AuditActor::new("admin_agent").token("internal:admin-agent", "Admin Agent")
+    /// Actor recorded for mutating actions performed by this admin/main agent.
+    pub(super) fn audit_actor(&self) -> AuditActor {
+        if self.cfg.policy.main_tools {
+            AuditActor::new("admin_agent").token(INTERNAL_MAIN_AGENT_TOKEN_ID, "Main Agent")
+        } else {
+            AuditActor::new("admin_agent").token(INTERNAL_ADMIN_AGENT_TOKEN_ID, "Admin Agent")
+        }
     }
 
     /// Principal behind the active turn as `{token_id, token_name, level}` (or null).
@@ -250,7 +270,7 @@ impl AdminAgent {
         self.admin.audit.record(
             "admin_agent.refused",
             AuditOutcome::Denied,
-            Self::audit_actor(),
+            self.audit_actor(),
             Some(tool.to_string()),
             json!({
                 "tool": tool,
@@ -276,14 +296,12 @@ impl AdminAgent {
             Ok(_) => self
                 .admin
                 .audit
-                .ok(action, Self::audit_actor(), target, detail),
-            Err(e) => self.admin.audit.error(
-                action,
-                Self::audit_actor(),
-                target,
-                detail,
-                format!("{e:#}"),
-            ),
+                .ok(action, self.audit_actor(), target, detail),
+            Err(e) => {
+                self.admin
+                    .audit
+                    .error(action, self.audit_actor(), target, detail, format!("{e:#}"))
+            }
         }
     }
 

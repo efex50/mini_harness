@@ -1452,7 +1452,19 @@ impl MainAgentHub {
         Ok(out)
     }
 
+    pub(crate) fn apply_full_auto_handoff_directive(&self, prompt: String) -> String {
+        if self.approval_mode() == super::MainApprovalMode::FullAuto {
+            format!(
+                "[System Directive]\n{}\n(For handoffs, only populate `open_questions` or report `blocked` when truly blocked as described above.)\n\n{prompt}",
+                super::FULL_AUTO_DIRECTIVE
+            )
+        } else {
+            prompt
+        }
+    }
+
     async fn run_manager(self: Arc<Self>, handoff_id: String, prompt: String) {
+        let prompt = self.apply_full_auto_handoff_directive(prompt);
         let Some(project) = self.project_of(&handoff_id) else {
             self.finish(
                 &handoff_id,
@@ -2772,5 +2784,48 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("w-offline"))
         );
+    }
+
+    #[tokio::test]
+    async fn full_auto_handoff_directive_present_only_in_full_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::fleet::server::FleetState::new(
+            crate::fleet::proto::FleetServerConfig::default(),
+            None,
+        ));
+        let cfg = crate::admin::agent::AdminAgentConfig {
+            default_backend: crate::config::BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        };
+        let options = super::super::MainAgentOptions {
+            root: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+
+        for mode in [
+            super::super::MainApprovalMode::Ask,
+            super::super::MainApprovalMode::AutoSafe,
+            super::super::MainApprovalMode::AutoAll,
+        ] {
+            hub.set_approval_mode(mode).unwrap();
+            let out = hub.apply_full_auto_handoff_directive("handoff body".to_string());
+            assert_eq!(out, "handoff body", "{mode}");
+            assert!(!out.contains(super::super::FULL_AUTO_DIRECTIVE));
+        }
+
+        let admin = crate::admin::auth::AdminPrincipal {
+            level: crate::fleet::tokens::AdminLevel::Admin,
+            token_id: "tk_admin".into(),
+            token_name: "admin-alice".into(),
+        };
+        hub.set_approval_mode_by(super::super::MainApprovalMode::FullAuto, Some(admin))
+            .unwrap();
+        let out = hub.apply_full_auto_handoff_directive("handoff body".to_string());
+        assert!(out.contains(super::super::FULL_AUTO_DIRECTIVE), "{out}");
+        assert!(out.ends_with("handoff body"), "{out}");
     }
 }

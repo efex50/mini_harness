@@ -35,7 +35,10 @@ use crate::fleet::ctl::{
 use crate::fleet::proto::{constant_time_eq, random_hex_secure, read_line_capped};
 use crate::fleet::registry::{ConnEntry, ConnGuard, ConnKind};
 use crate::fleet::server::AdminCore;
-use crate::fleet::tokens::{AdminLevel, CreateTokenOpts, Role, TokenScope};
+use crate::fleet::tokens::{
+    AdminLevel, CreateTokenOpts, INTERNAL_ADMIN_AGENT_TOKEN_ID, INTERNAL_MAIN_AGENT_TOKEN_ID, Role,
+    TokenScope,
+};
 use crate::main_agent::MainAgentHub;
 use crate::main_agent::tools::MAIN_TOOL_NAMES;
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};

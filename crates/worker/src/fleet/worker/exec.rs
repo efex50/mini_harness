@@ -1,5 +1,15 @@
 use super::*;
 
+fn tool_call_exec_task_id(exec_id: Option<&str>) -> String {
+    match exec_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        Some(id) => format!("exec:{id}"),
+        None => format!("exec:tool-{}", random_hex(8)),
+    }
+}
+
 impl WorkerRuntime {
     pub(super) async fn handle_tool_call(&self, req: IncomingRequest) {
         if self.draining.load(Ordering::SeqCst) {
@@ -49,7 +59,7 @@ impl WorkerRuntime {
                 .to_string();
             let approved = Self::request_remote_exec_approval(
                 &self.rpc,
-                format!("exec:tool-{}", random_hex(8)),
+                tool_call_exec_task_id(params.exec_id.as_deref()),
                 format!(
                     "exec: {}",
                     truncate_chars(&command, APPROVAL_TITLE_MAX_CHARS)
@@ -99,7 +109,7 @@ impl WorkerRuntime {
         {
             let _ = forwarded;
             let res = self
-                .execute_core_tool_call(&params.name, params.arguments)
+                .execute_core_tool_call(&params.name, params.arguments, params.exec_id.as_deref())
                 .await;
             let _ = req.responder.ok(res).await;
         }
@@ -107,7 +117,12 @@ impl WorkerRuntime {
 
     /// worker-lite: run a core tool directly, applying the worker's `PermissionMode`.
     #[cfg(not(feature = "acp"))]
-    pub(super) async fn execute_core_tool_call(&self, name: &str, args: Value) -> Value {
+    pub(super) async fn execute_core_tool_call(
+        &self,
+        name: &str,
+        args: Value,
+        exec_id: Option<&str>,
+    ) -> Value {
         let denied = |msg: String| json!({ "output": msg, "isError": true });
         let permission = self.permission_mode().await;
         if permission == PermissionMode::Ask {
@@ -123,7 +138,7 @@ impl WorkerRuntime {
                 .to_string();
             let approved = Self::request_remote_exec_approval(
                 &self.rpc,
-                format!("exec:tool-{}", random_hex(8)),
+                tool_call_exec_task_id(exec_id),
                 format!(
                     "exec: {}",
                     truncate_chars(&command, APPROVAL_TITLE_MAX_CHARS)

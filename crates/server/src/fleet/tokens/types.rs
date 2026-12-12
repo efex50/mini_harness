@@ -114,6 +114,11 @@ pub const AGENT_MAX_TOKEN_TTL_SECS: u64 = 30 * 86_400;
 pub const DEFAULT_ENROLL_TTL_SECS: u64 = 900;
 pub const MIN_ENROLL_TTL_SECS: u64 = 60;
 pub const MAX_ENROLL_TTL_SECS: u64 = 86_400;
+/// Ephemeral loopback ctl token ID for non-main AdminAgent instances (Web UI, Telegram).
+pub const INTERNAL_ADMIN_AGENT_TOKEN_ID: &str = "internal:admin-agent";
+/// Ephemeral loopback ctl token ID for the server Main Agent (`main_tools == true`).
+pub const INTERNAL_MAIN_AGENT_TOKEN_ID: &str = "internal:main-agent";
+
 /// Actions a scoped ctl token may be limited to.
 ///
 /// `tool` covers only the read-only harness tools (`ls`, `read`, `search`); the mutating
@@ -554,7 +559,10 @@ pub(super) struct TokenStoreInner {
     pub(super) cli_legacy: Option<CliTokenEntry>,
     pub(super) cli_worker: Option<CliTokenEntry>,
     pub(super) cli_ctl: Option<CliTokenEntry>,
-    pub(super) internal_ctl_hash: Option<String>,
+    /// Every live non-Main internal agent (Web Admin Agent, Telegram pool) keeps its own
+    /// token; bounded FIFO so one agent minting never invalidates another's.
+    pub(super) internal_ctl_hashes: Vec<String>,
+    pub(super) internal_main_ctl_hash: Option<String>,
     pub(super) last_flush: Option<Instant>,
     /// Expired tokens already reported by the sweep (in-memory only).
     pub(super) expiry_reported: std::collections::HashSet<String>,

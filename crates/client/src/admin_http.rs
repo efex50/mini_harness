@@ -1020,13 +1020,14 @@ impl AdminHttpClient {
         Ok(cfg)
     }
 
-    /// `PUT /api/main/mode`. `auto-all` additionally requires `confirm == "auto-all"`.
+    /// `PUT /api/main/mode`. `auto-all` and `full-auto` additionally require `confirm` to match
+    /// the mode string.
     pub async fn set_main_mode(&self, mode: &str, confirm: Option<&str>) -> anyhow::Result<()> {
-        if !matches!(mode, "ask" | "auto-safe" | "auto-all") {
-            bail!("invalid approval mode `{mode}`; expected ask, auto-safe or auto-all");
+        if !matches!(mode, "ask" | "auto-safe" | "auto-all" | "full-auto") {
+            bail!("invalid approval mode `{mode}`; expected ask, auto-safe, auto-all or full-auto");
         }
-        if mode == "auto-all" && confirm != Some("auto-all") {
-            bail!("auto-all requires typing `auto-all` to confirm");
+        if matches!(mode, "auto-all" | "full-auto") && confirm != Some(mode) {
+            bail!("{mode} requires typing `{mode}` to confirm");
         }
         let mut body = json!({ "mode": mode });
         if let Some(c) = confirm.filter(|c| !c.is_empty()) {
@@ -1456,6 +1457,78 @@ mod tests {
                 "POST /api/provision/prov_7/approve",
                 "POST /api/provision/prov_7/deny",
                 "POST /api/provision/prov_7/claim"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn main_mode_validation_and_confirm_payload() {
+        let (url, captured) = spawn_mock_admin(|req| {
+            if req.method == "PUT" && req.target == "/api/main/mode" {
+                (
+                    200,
+                    "application/json",
+                    br#"{"approval_mode":"ok"}"#.to_vec(),
+                )
+            } else {
+                (
+                    404,
+                    "application/json",
+                    br#"{"error":"not found"}"#.to_vec(),
+                )
+            }
+        })
+        .await;
+        let client = AdminHttpClient::new(
+            &url,
+            AdminSecret::new("mh_adm_x").unwrap(),
+            TlsClientOptions::default(),
+        )
+        .unwrap();
+
+        for bad_mode in ["yolo", "auto"] {
+            assert!(client.set_main_mode(bad_mode, None).await.is_err());
+        }
+        for (mode, bad_confirm) in [
+            ("auto-all", None),
+            ("auto-all", Some("")),
+            ("auto-all", Some("full-auto")),
+            ("full-auto", None),
+            ("full-auto", Some("")),
+            ("full-auto", Some("auto-all")),
+        ] {
+            assert!(client.set_main_mode(mode, bad_confirm).await.is_err());
+        }
+        assert!(captured.lock().unwrap().is_empty());
+
+        client.set_main_mode("ask", None).await.unwrap();
+        client.set_main_mode("auto-safe", None).await.unwrap();
+        client
+            .set_main_mode("auto-all", Some("auto-all"))
+            .await
+            .unwrap();
+        client
+            .set_main_mode("full-auto", Some("full-auto"))
+            .await
+            .unwrap();
+
+        let bodies: Vec<Value> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                assert_eq!(r.method, "PUT");
+                assert_eq!(r.target, "/api/main/mode");
+                serde_json::from_str(&r.body).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                json!({"mode": "ask"}),
+                json!({"mode": "auto-safe"}),
+                json!({"mode": "auto-all", "confirm": "auto-all"}),
+                json!({"mode": "full-auto", "confirm": "full-auto"}),
             ]
         );
     }

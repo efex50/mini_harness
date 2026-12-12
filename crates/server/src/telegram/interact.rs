@@ -37,6 +37,8 @@ pub enum PendingAction {
         target: super::yolo_cmd::YoloTarget,
         ttl_mins: u64,
     },
+    /// `/mode main full-auto` (Admin + private chat; re-checked on confirm).
+    MainModeFullAuto,
     /// `/channel-token` (private Admin DM; re-checked on confirm, as are the variants below).
     ChannelToken {
         cap: super::acl::ChatCap,

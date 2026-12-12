@@ -205,6 +205,8 @@ fn internal_ctl_token_loopback_only_and_not_persisted() {
     let path = dir.path().join("tokens.json");
     let store = TokenStore::new(Some(path.clone()), None, None, None).unwrap();
     let internal = store.register_internal_ctl_token().unwrap();
+    let main_internal = store.register_internal_main_ctl_token().unwrap();
+    assert_ne!(internal, main_internal);
     let loopback: SocketAddr = "127.0.0.1:7777".parse().unwrap();
     let remote: SocketAddr = "192.168.1.10:7777".parse().unwrap();
 
@@ -214,18 +216,27 @@ fn internal_ctl_token_loopback_only_and_not_persisted() {
     assert_eq!(auth.token_id, "internal:admin-agent");
     assert!(store.is_token_active(&auth.token_id));
 
-    assert_eq!(
-        store
-            .authenticate(Role::Ctl, Some(&internal), remote)
-            .unwrap_err(),
-        "unauthorized"
-    );
-    assert_eq!(
-        store
-            .authenticate(Role::Worker, Some(&internal), loopback)
-            .unwrap_err(),
-        "unauthorized"
-    );
+    let main_auth = store
+        .authenticate(Role::Ctl, Some(&main_internal), loopback)
+        .unwrap();
+    assert_eq!(main_auth.token_id, "internal:main-agent");
+    assert_eq!(main_auth.token_name, "Main Agent");
+    assert!(store.is_token_active(&main_auth.token_id));
+
+    for tok in [&internal, &main_internal] {
+        assert_eq!(
+            store
+                .authenticate(Role::Ctl, Some(tok), remote)
+                .unwrap_err(),
+            "unauthorized"
+        );
+        assert_eq!(
+            store
+                .authenticate(Role::Worker, Some(tok), loopback)
+                .unwrap_err(),
+            "unauthorized"
+        );
+    }
     assert!(!path.exists());
 }
 

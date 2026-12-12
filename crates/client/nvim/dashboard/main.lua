@@ -9,7 +9,7 @@ local M = {}
 
 local first_defined, truncate, make_button = util.first_defined, util.truncate, util.make_button
 
-local MAIN_MODES = { 'ask', 'auto-safe', 'auto-all' }
+local MAIN_MODES = { 'ask', 'auto-safe', 'auto-all', 'full-auto' }
 
 local function get_config(snap)
   local data = util.panel(snap, 'main_config')
@@ -37,7 +37,7 @@ local function fmt_interval(secs)
 end
 
 local function mode_hl(mode)
-  if mode == 'auto-all' then
+  if mode == 'auto-all' or mode == 'full-auto' then
     return 'ExRed'
   elseif mode == 'auto-safe' then
     return 'ExYellow'
@@ -45,13 +45,15 @@ local function mode_hl(mode)
   return 'ExGreen'
 end
 
---- Change the Main approval mode. Always confirmed; `auto-all` needs the typed word.
+--- Change the Main approval mode. Always confirmed; `auto-all` and `full-auto` need the typed word.
 local function change_mode(ctx)
   local current = tostring(first_defined((get_config(ctx.state.snapshot)).approval_mode, '?'))
   local choice = vim.fn.confirm(
-    'Main approval mode (current: ' .. current .. ')',
-    '&ask\n&auto-safe\n&auto-all\n&Cancel',
-    4
+    'Main approval mode (current: '
+      .. current
+      .. ')\nfull-auto: DANGER — everything auto-approved (incl. provision/update/tokens & worker approvals); resets to ask on restart.',
+    '&ask\na&uto-safe\nauto-a&ll\n&full-auto (unconfirmed until restart)\n&Cancel',
+    5
   )
   local mode = MAIN_MODES[choice]
   if not mode then
@@ -61,17 +63,35 @@ local function change_mode(ctx)
     vim.notify('mini-harness: approval mode already ' .. mode, vim.log.levels.INFO)
     return
   end
-  if not util.confirm(string.format('Change Main approval mode: %s -> %s ?', current, mode)) then
+  local confirm_msg = string.format('Change Main approval mode: %s -> %s ?', current, mode)
+  if mode == 'full-auto' then
+    confirm_msg = string.format(
+      'DANGER: Change Main approval mode %s -> full-auto?\n'
+        .. 'Everything will be auto-approved without human confirmation (including provision, update, token tools, and Main-Agent-origin worker approvals).\n'
+        .. 'Never survives a server restart (reverts to ask).',
+      current
+    )
+  elseif mode == 'auto-all' then
+    confirm_msg = string.format(
+      'WARNING: Change Main approval mode %s -> auto-all?\n'
+        .. 'Approves tool calls automatically (never skips provision); reverts to ask on restart.',
+      current
+    )
+  end
+  if not util.confirm(confirm_msg) then
     return
   end
   local params = { mode = mode }
-  if mode == 'auto-all' then
-    local typed = vim.fn.input('Type auto-all to confirm: ')
-    if typed ~= 'auto-all' then
-      vim.notify('mini-harness: auto-all not confirmed; mode unchanged', vim.log.levels.WARN)
+  if mode == 'auto-all' or mode == 'full-auto' then
+    local input_prompt = mode == 'full-auto'
+      and 'DANGER — Type full-auto to confirm: '
+      or 'Type auto-all to confirm: '
+    local typed = vim.fn.input(input_prompt)
+    if vim.trim(typed or '') ~= mode then
+      vim.notify('mini-harness: ' .. mode .. ' not confirmed; mode unchanged', vim.log.levels.WARN)
       return
     end
-    params.confirm = true
+    params.confirm = mode
   end
   ctx.admin('admin/main_mode_set', params)
 end
@@ -196,7 +216,7 @@ function M.build_main_sections(inner_w, state, ctx)
       name = 'main_hint',
       lines = function()
         return {
-          { { 'm change approval mode (confirm; auto-all needs typed word) · x cancel schedule · r refresh', 'CommentFg' } },
+          { { 'm change approval mode (confirm; auto-all/full-auto need typed word) · x cancel schedule · r refresh', 'CommentFg' } },
         }
       end,
     },

@@ -9,8 +9,19 @@ import type { MainConfig, MainConfigPatch } from '@/types/api';
 const session = useSessionStore();
 const toasts = useToastsStore();
 
-const MODES = ['ask', 'auto-safe', 'auto-all'] as const;
+const MODES = ['ask', 'auto-safe', 'auto-all', 'full-auto'] as const;
+type MainMode = (typeof MODES)[number];
+const MODE_LABELS: Record<MainMode, string> = {
+  ask: 'ask',
+  'auto-safe': 'auto-safe',
+  'auto-all': 'auto-all',
+  'full-auto': "full-auto (tam otomatik — her şey onaysız, restart'ta ask'a döner)",
+};
 const BACKENDS = ['default', 'auto', 'claude', 'agy', 'opencode'] as const;
+
+function isDangerousMode(mode: string): boolean {
+  return mode === 'auto-all' || mode === 'full-auto';
+}
 
 const config = ref<MainConfig | null>(null);
 const loadError = ref('');
@@ -52,7 +63,7 @@ function pickMode(m: string): void {
     return;
   }
   confirmText.value = '';
-  if (m === 'auto-all') {
+  if (isDangerousMode(m)) {
     pendingMode.value = m;
     return;
   }
@@ -61,11 +72,22 @@ function pickMode(m: string): void {
 
 async function applyMode(m: string): Promise<void> {
   if (modeBusy.value) return;
+  const confirm = isDangerousMode(m) ? confirmText.value.trim() : undefined;
+  if (isDangerousMode(m) && confirm !== m) {
+    toasts.pushToast('Confirmation required', `Type ${m} to confirm.`, 'error');
+    return;
+  }
   modeBusy.value = true;
   try {
-    const res = await setMainMode(m, m === 'auto-all' ? confirmText.value.trim() : undefined);
+    const res = await setMainMode(m, confirm);
     if (res && typeof res === 'object' && 'approval_mode' in res) {
-      config.value = res;
+      if ('compact_stale_ttl_secs' in res) {
+        config.value = res;
+      } else if (config.value) {
+        config.value = { ...config.value, approval_mode: res.approval_mode };
+      } else {
+        await load();
+      }
     } else {
       await load();
     }
@@ -145,31 +167,54 @@ onMounted(() => {
             :aria-pressed="config.approval_mode === m"
             @click="pickMode(m)"
           >
-            {{ m }}
+            {{ MODE_LABELS[m] }}
           </button>
-          <StatusPill :status="config.approval_mode === 'auto-all' ? 'error' : 'ok'" :label="`current: ${config.approval_mode}`" />
+          <StatusPill
+            :status="isDangerousMode(config.approval_mode) ? 'error' : 'ok'"
+            :label="`current: ${config.approval_mode}`"
+          />
         </div>
 
-        <div v-if="pendingMode === 'auto-all'" class="alert-error" role="alert">
+        <div
+          v-if="config.approval_mode === 'full-auto' && pendingMode !== 'full-auto'"
+          class="alert-error"
+          role="alert"
+        >
           <p>
+            <strong>DANGER — full-auto active:</strong> Everything is auto-approved without human
+            confirmation (including <strong>provision</strong>, <strong>self-update</strong>,
+            <strong>token management</strong>, and <strong>Main-Agent-origin worker approvals</strong>).
+            Never survives a server restart (reverts to <strong>ask</strong>).
+          </p>
+        </div>
+
+        <div v-if="pendingMode && isDangerousMode(pendingMode)" class="alert-error" role="alert">
+          <p v-if="pendingMode === 'full-auto'">
+            <strong>DANGER — full-auto (tam otomatik):</strong> Everything is auto-approved with no
+            human confirmation — including <strong>provision</strong>, <strong>self-update</strong>,
+            <strong>token management</strong>, and <strong>Main-Agent-origin worker approvals</strong>.
+            It never survives a server restart and falls back to <strong>ask</strong>.
+          </p>
+          <p v-else>
             <strong>auto-all</strong> approves tool calls automatically. It never skips provision,
             and it falls back to <strong>ask</strong> after a restart.
           </p>
-          <form class="decision-options" @submit.prevent="applyMode('auto-all')">
+          <form class="decision-options" @submit.prevent="applyMode(pendingMode)">
             <input
               v-model="confirmText"
               type="text"
               class="input mono"
-              placeholder="Type auto-all to confirm"
-              aria-label="Type auto-all to confirm"
+              :placeholder="`Type ${pendingMode} to confirm`"
+              :aria-label="`Type ${pendingMode} to confirm`"
               autocomplete="off"
             />
             <button
               type="submit"
-              class="btn btn-amber btn-sm"
-              :disabled="modeBusy || confirmText.trim() !== 'auto-all'"
+              class="btn btn-sm"
+              :class="pendingMode === 'full-auto' ? 'btn-rose' : 'btn-amber'"
+              :disabled="modeBusy || confirmText.trim() !== pendingMode"
             >
-              Enable auto-all
+              Enable {{ pendingMode }}
             </button>
             <button type="button" class="btn btn-secondary btn-sm" @click="pendingMode = null">
               Cancel

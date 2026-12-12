@@ -16,9 +16,10 @@ use crate::admin::agent::ApproveOutcome;
 use crate::admin::api::{
     AdminAppState, SSE_KEEPALIVE_INTERVAL, SSE_REVALIDATE_INTERVAL, authorize_sse,
 };
-use crate::admin::auth::{AdminIdentity, AuthKind};
+use crate::admin::auth::{AdminIdentity, AdminPrincipal, AuthKind};
 use crate::admin::http::{HttpRequest, HttpResponse, write_sse_headers};
 use crate::fleet::audit::AuditActor;
+use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::skills::SkillDir;
 use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent, PromptError};
 use crate::projects::ProjectSpec;
@@ -352,7 +353,7 @@ async fn main(
             }
         }
         ("GET", ["config"]) => HttpResponse::json(200, &config_view(&hub, &load_settings())),
-        ("PUT", ["mode"]) => put_mode(&hub, req),
+        ("PUT", ["mode"]) => put_mode(&hub, req, &identity.principal),
         ("PATCH", ["config"]) => patch_config(&hub, req),
         ("GET", ["schedules"]) => {
             HttpResponse::json(200, &json!({ "schedules": hub.schedules.list() }))
@@ -415,15 +416,20 @@ struct ModeBody {
     confirm: Option<String>,
 }
 
-/// Validates and applies an approval-mode change. `auto-all` needs `confirm == "auto-all"`.
+/// Validates and applies an approval-mode change. `auto-all` needs `confirm == "auto-all"`;
+/// `full-auto` needs `confirm == "full-auto"` and an Admin principal.
 /// Reaches here only after the Admin level and step-up gates.
 fn apply_mode(
     hub: &MainAgentHub,
     mode: &str,
     confirm: Option<&str>,
+    principal: &AdminPrincipal,
 ) -> Result<MainApprovalMode, (u16, String)> {
     let Some(mode) = MainApprovalMode::parse(mode.trim()) else {
-        return Err((400, "mode must be ask, auto-safe or auto-all".to_string()));
+        return Err((
+            400,
+            "mode must be ask, auto-safe, auto-all or full-auto".to_string(),
+        ));
     };
     if mode == MainApprovalMode::AutoAll && confirm != Some("auto-all") {
         return Err((
@@ -431,18 +437,29 @@ fn apply_mode(
             "auto-all requires confirm=\"auto-all\" in the request body".to_string(),
         ));
     }
-    hub.set_approval_mode(mode)
+    if mode == MainApprovalMode::FullAuto {
+        if confirm != Some("full-auto") {
+            return Err((
+                400,
+                "full-auto requires confirm=\"full-auto\" in the request body".to_string(),
+            ));
+        }
+        if principal.level < AdminLevel::Admin {
+            return Err((403, "full-auto requires an Admin principal".to_string()));
+        }
+    }
+    hub.set_approval_mode_by(mode, Some(principal.clone()))
         .map_err(|_| (500, "failed to persist the approval mode".to_string()))?;
     Ok(mode)
 }
 
 /// `PUT /api/main/mode` (audited as `main.mode` by the central admin audit).
-fn put_mode(hub: &MainAgentHub, req: &HttpRequest) -> HttpResponse {
+fn put_mode(hub: &MainAgentHub, req: &HttpRequest, principal: &AdminPrincipal) -> HttpResponse {
     let body: ModeBody = match parse(req) {
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    match apply_mode(hub, &body.mode, body.confirm.as_deref()) {
+    match apply_mode(hub, &body.mode, body.confirm.as_deref(), principal) {
         Ok(mode) => HttpResponse::json(200, &json!({ "approval_mode": mode })),
         Err((code, msg)) => HttpResponse::error_json(code, &msg),
     }
@@ -592,21 +609,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_mode_requires_confirm_for_auto_all_and_reports_status() {
+    async fn put_mode_requires_confirm_for_auto_all_and_full_auto_and_reports_status() {
         let dir = tempfile::tempdir().unwrap();
         let (_state, hub) = hub(dir.path(), Some(0));
         assert_eq!(hub.status().approval_mode, MainApprovalMode::Ask);
-        let put = |body: Value| put_mode(&hub, &req("PUT", "/api/main/mode", body));
+        let admin = AdminPrincipal {
+            level: AdminLevel::Admin,
+            token_id: "tk_admin".to_string(),
+            token_name: "admin-alice".to_string(),
+        };
+        let operator = AdminPrincipal {
+            level: AdminLevel::Operator,
+            token_id: "tk_op".to_string(),
+            token_name: "op-bob".to_string(),
+        };
+        let put = |body: Value| put_mode(&hub, &req("PUT", "/api/main/mode", body), &admin);
 
-        // auto-all without (or with a wrong) confirm is a 400 and changes nothing.
+        // auto-all and full-auto without (or with a wrong) confirm are 400 and change nothing.
         for body in [
             json!({ "mode": "auto-all" }),
             json!({ "mode": "auto-all", "confirm": "yes" }),
             json!({ "mode": "auto-all", "confirm": "AUTO-ALL" }),
+            json!({ "mode": "full-auto" }),
+            json!({ "mode": "full-auto", "confirm": "yes" }),
+            json!({ "mode": "full-auto", "confirm": "auto-all" }),
+            json!({ "mode": "full-auto", "confirm": "FULL-AUTO" }),
         ] {
             assert_eq!(put(body).status, 400);
             assert_eq!(hub.approval_mode(), MainApprovalMode::Ask);
         }
+        // Operator principal cannot enable full-auto even with matching confirm.
+        assert_eq!(
+            put_mode(
+                &hub,
+                &req(
+                    "PUT",
+                    "/api/main/mode",
+                    json!({ "mode": "full-auto", "confirm": "full-auto" })
+                ),
+                &operator,
+            )
+            .status,
+            403
+        );
+        assert_eq!(hub.approval_mode(), MainApprovalMode::Ask);
+
         // Unknown modes and unknown fields are rejected.
         assert_eq!(put(json!({ "mode": "yolo" })).status, 400);
         assert_eq!(put(json!({ "mode": "ask", "extra": 1 })).status, 400);
@@ -625,8 +672,23 @@ mod tests {
         let resp = put(json!({ "mode": "auto-all", "confirm": "auto-all" }));
         assert_eq!(resp.status, 200);
         assert_eq!(hub.approval_mode(), MainApprovalMode::AutoAll);
+
+        let resp = put(json!({ "mode": "full-auto", "confirm": "full-auto" }));
+        assert_eq!(resp.status, 200);
+        assert_eq!(body_json(&resp)["approval_mode"], "full-auto");
+        assert_eq!(hub.approval_mode(), MainApprovalMode::FullAuto);
+        assert_eq!(
+            serde_json::to_value(hub.status()).unwrap()["approval_mode"],
+            "full-auto"
+        );
+        assert_eq!(
+            hub.full_auto_principal_name().as_deref(),
+            Some("admin-alice")
+        );
+
         assert_eq!(put(json!({ "mode": "ask" })).status, 200);
         assert_eq!(hub.approval_mode(), MainApprovalMode::Ask);
+        assert_eq!(hub.full_auto_principal_name(), None);
     }
 
     #[test]

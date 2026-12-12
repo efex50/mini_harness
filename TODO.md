@@ -14,6 +14,7 @@
 - [Coder Rolüne `agy/sonnet` Adayları ve Kota Bitince Backend Geçiş Sırası](todo/açık/coder-agy-sonnet-ve-backend-failover-sirasi.md)
 
 ### [`todo/biten/`](todo/biten/) — Tamamlanan İşler
+- [Main Agent `full-auto` (Tam Otomatik) Modu](todo/biten/main-agent-full-auto-modu.md)
 - [Remote `connect`: `--role` / `--account` ve Sunucu Hesap Yönlendirmesi](todo/biten/remote-connect-role-ve-hesap-yonlendirme.md)
 - [Telegram Mesaj Formatlama Cilalaması (Markdown → HTML)](todo/biten/telegram-markdown-formatlama-cilalama.md)
 - [`agy` Oturum İzolasyonu, Yaşam Döngüsü ve Otomatik Temizlik (GC)](todo/biten/agy-session-retention.md)

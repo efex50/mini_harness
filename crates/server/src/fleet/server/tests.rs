@@ -3779,3 +3779,1160 @@ async fn approval_grace_is_bounded_by_approval_expiry() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn full_auto_worker_approvals_allow_only_main_agent_and_handoff_origins() {
+    use crate::admin::agent::AdminAgentConfig;
+    use crate::admin::auth::AdminPrincipal;
+    use crate::config::BackendPreset;
+    use crate::fleet::audit::AuditQuery;
+    use crate::fleet::registry::{ConnEntry, ConnKind};
+    use crate::fleet::tokens::AdminLevel;
+    use crate::main_agent::{MainAgentHub, MainAgentOptions, MainApprovalMode};
+    use crate::project_gate::GateHolder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        },
+        MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+
+    let (kill_tx1, _) = watch::channel(false);
+    let _g_main = state.registry.register(ConnEntry {
+        conn_id: 701,
+        kind: ConnKind::AdminAgent,
+        peer: "127.0.0.1:40701".parse().unwrap(),
+        token_id: INTERNAL_MAIN_AGENT_TOKEN_ID.to_string(),
+        token_name: "Main Agent".to_string(),
+        connected_at: Instant::now(),
+        kill: kill_tx1,
+    });
+    let (kill_tx2, _) = watch::channel(false);
+    let _g_cli = state.registry.register(ConnEntry {
+        conn_id: 702,
+        kind: ConnKind::Ctl {
+            client: "cli".to_string(),
+        },
+        peer: "127.0.0.1:40702".parse().unwrap(),
+        token_id: "tk_cli".to_string(),
+        token_name: "cli-ctl".to_string(),
+        connected_at: Instant::now(),
+        kill: kill_tx2,
+    });
+    let (kill_tx3, _) = watch::channel(false);
+    let _g_web_agent = state.registry.register(ConnEntry {
+        conn_id: 703,
+        kind: ConnKind::AdminAgent,
+        peer: "127.0.0.1:40703".parse().unwrap(),
+        token_id: crate::fleet::tokens::INTERNAL_ADMIN_AGENT_TOKEN_ID.to_string(),
+        token_name: "Admin Agent".to_string(),
+        connected_at: Instant::now(),
+        kill: kill_tx3,
+    });
+
+    let peer: SocketAddr = "127.0.0.1:50520".parse().unwrap();
+    let mut h1 = test_worker_hello("w-fa", "n-fa", None);
+    h1.caps.remote_approval = true;
+    h1.caps.subdir = true;
+    h1.caps.scope = true;
+    h1.caps.max_tasks = 8;
+    let (srv1, cli1) = duplex(64 * 1024);
+    let (r1, w1) = tokio::io::split(srv1);
+    let (cli_r1, mut cli_w1) = tokio::io::split(cli1);
+    let mut lines1 = BufReader::new(cli_r1).lines();
+    let wh1 = tokio::spawn(handle_worker(r1, w1, peer, Arc::clone(&state), h1));
+    let welcome: Welcome =
+        serde_json::from_str(&lines1.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(welcome.ok);
+
+    let recorded_scope_grants: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let scope_grants_ref = Arc::clone(&recorded_scope_grants);
+    let responder = tokio::spawn(async move {
+        while let Ok(Some(line)) = lines1.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let method = msg.get("method").and_then(Value::as_str);
+            let result = match method {
+                Some("fleet/run_task") => json!({ "accepted": true }),
+                Some("scope/grant") => {
+                    scope_grants_ref.lock().unwrap().push(msg["params"].clone());
+                    json!({ "ok": true })
+                }
+                _ => json!({}),
+            };
+            if let Some(id) = msg.get("id").filter(|v| !v.is_null()) {
+                let mut out = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result,
+                }))
+                .unwrap();
+                out.push('\n');
+                if cli_w1.write_all(out.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = cli_w1.flush().await;
+            }
+        }
+    });
+
+    let worker = state.worker("w-fa").unwrap();
+    let mut events = state.subscribe_fleet_events();
+    let mk_req = || PromptRequest {
+        selector: "w-fa".to_string(),
+        prompt: "work".to_string(),
+        backend: None,
+        model: None,
+        reasoning: None,
+        timeout_secs: 60,
+        queue_secs: 5,
+        show_thoughts: false,
+        advisor: None,
+        resume_session: None,
+    };
+
+    // 1. Under Ask, a Main-Agent-origin task still posts a pending approval.
+    let task_ask = state
+        .start_prompt(&mk_req(), TaskOwner::Ctl(701), None, None)
+        .await
+        .ok()
+        .unwrap();
+    let ask_tid = task_ask.task_id.clone();
+    let st = Arc::clone(&state);
+    let wk = Arc::clone(&worker);
+    let ask_call = tokio::spawn(async move {
+        st.handle_permission_request(
+            &wk,
+            json!({
+                "task_id": ask_tid,
+                "title": "Ask command",
+                "kind": "execute",
+                "summary": "SECRET_ASK_SUMMARY",
+                "timeout_secs": 30
+            }),
+        )
+        .await
+    });
+    let ap_ask = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                events.recv().await.unwrap()
+            {
+                return approval_id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        state
+            .resolve_approval(
+                &ap_ask,
+                false,
+                ApprovalAuthority::AdminFull,
+                AuditActor::new("admin_web").token("tk_adm", "alice-admin"),
+            )
+            .unwrap()
+    );
+    assert_eq!(ask_call.await.unwrap()["decision"], "deny");
+
+    // 2. Under AutoAll, a Main-Agent-origin worker approval ALSO stays pending;
+    //    switching to FullAuto resolves that pending approval immediately.
+    main.set_approval_mode(MainApprovalMode::AutoAll).unwrap();
+    let st = Arc::clone(&state);
+    let wk = Arc::clone(&worker);
+    let ask_tid2 = task_ask.task_id.clone();
+    let autoall_call = tokio::spawn(async move {
+        st.handle_permission_request(
+            &wk,
+            json!({
+                "task_id": ask_tid2,
+                "title": "Pending before full-auto",
+                "kind": "execute",
+                "summary": "ls",
+                "timeout_secs": 30
+            }),
+        )
+        .await
+    });
+    let ap_autoall = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                events.recv().await.unwrap()
+            {
+                return approval_id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.list_approvals().len(), 1);
+
+    let admin = AdminPrincipal {
+        level: AdminLevel::Admin,
+        token_id: "tk_adm".to_string(),
+        token_name: "alice-admin".to_string(),
+    };
+    main.set_approval_mode_by(MainApprovalMode::FullAuto, Some(admin))
+        .unwrap();
+    let resolved_resp = tokio::time::timeout(Duration::from_secs(3), autoall_call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved_resp["decision"], "allow");
+    assert_eq!(resolved_resp["approval_id"], ap_autoall);
+    assert!(state.list_approvals().is_empty());
+    drop(task_ask);
+    while events.try_recv().is_ok() {}
+
+    // 3. Under FullAuto, Main Agent (`internal:main-agent`) tasks auto-allow WITHOUT posting a card.
+    let task_main = state
+        .start_prompt(&mk_req(), TaskOwner::Ctl(701), None, None)
+        .await
+        .ok()
+        .unwrap();
+    let main_resp = state
+        .handle_permission_request(
+            &worker,
+            json!({
+                "task_id": task_main.task_id,
+                "title": "Main agent command",
+                "kind": "execute",
+                "summary": "SECRET_MAIN_SUMMARY",
+                "timeout_secs": 30
+            }),
+        )
+        .await;
+    assert_eq!(main_resp["decision"], "allow");
+    assert!(state.list_approvals().is_empty());
+    let mut saw_req = false;
+    let mut saw_res = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            FleetEvent::WorkerApprovalRequested { .. } => saw_req = true,
+            FleetEvent::WorkerApprovalResolved {
+                allowed,
+                by,
+                source,
+                ..
+            } => {
+                assert!(allowed);
+                assert_eq!(by, "auto:full-auto");
+                assert_eq!(source, "full-auto");
+                saw_res = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(!saw_req, "auto-allowed request must not post a card");
+    assert!(saw_res, "auto-allow must emit WorkerApprovalResolved");
+
+    // 4. Under FullAuto, Middle Manager handoff tasks (`GateHolder::MainHandoff`) auto-allow
+    //    both normal approvals and `scope` requests.
+    let gate_guard = state
+        .project_gate
+        .acquire(
+            "proj-fa",
+            GateHolder::MainHandoff {
+                turn_id: "h-fa-1".to_string(),
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let task_handoff = state
+        .start_prompt_with(
+            &mk_req(),
+            TaskOwner::Admin(0),
+            None,
+            None,
+            Some(TaskProject {
+                project_id: "proj-fa".to_string(),
+                subdir: "app".to_string(),
+                permission: PermissionMode::Ask,
+                net_policy: harness_core::net_policy::NetPolicy::default(),
+                podman_policy: harness_core::net_policy::PodmanPolicy::default(),
+                git_policy: harness_core::net_policy::GitPolicy::default(),
+                podman_limits: harness_core::net_policy::PodmanLimits::default(),
+            }),
+        )
+        .await
+        .ok()
+        .unwrap();
+    let handoff_resp = state
+        .handle_permission_request(
+            &worker,
+            json!({
+                "task_id": task_handoff.task_id,
+                "title": "Handoff write",
+                "kind": "edit",
+                "summary": "app/main.rs",
+                "timeout_secs": 30
+            }),
+        )
+        .await;
+    assert_eq!(handoff_resp["decision"], "allow");
+    let scope_resp = state
+        .handle_permission_request(
+            &worker,
+            json!({
+                "task_id": task_handoff.task_id,
+                "title": "Scope read",
+                "kind": "scope",
+                "summary": "",
+                "path_canon": "/work/shared/extra",
+                "access": "read",
+                "ttl_secs": 60,
+                "reason": "shared fixtures",
+                "timeout_secs": 30
+            }),
+        )
+        .await;
+    assert_eq!(scope_resp["decision"], "allow");
+    {
+        let grants = recorded_scope_grants.lock().unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0]["grant"]["path"], "/work/shared/extra");
+        assert_eq!(grants[0]["grant"]["origin"], "human");
+    }
+    drop(task_handoff);
+    drop(gate_guard);
+    while events.try_recv().is_ok() {}
+
+    // 5. Server-issued Main-Agent exec (`exec:tool-1`) auto-allows ONLY for that exact id on
+    //    that exact worker connection; spoofed `exec:forged` while in flight, wrong connection id,
+    //    or completed/dropped ids MUST NOT auto-allow.
+    let main_exec_guard = state.register_main_tool_exec("tool-1", "w-fa", worker.conn_id);
+    let exec_resp = state
+        .handle_permission_request(
+            &worker,
+            json!({
+                "task_id": "exec:tool-1",
+                "title": "Main fleet exec",
+                "kind": "execute",
+                "summary": "uptime",
+                "timeout_secs": 30
+            }),
+        )
+        .await;
+    assert_eq!(exec_resp["decision"], "allow");
+
+    // Spoofed `exec:forged` while `tool-1` is STILL in flight on `w-fa` -> MUST ask.
+    while events.try_recv().is_ok() {}
+    let st = Arc::clone(&state);
+    let wk = Arc::clone(&worker);
+    let spoof_call = tokio::spawn(async move {
+        st.handle_permission_request(
+            &wk,
+            json!({
+                "task_id": "exec:forged",
+                "title": "Spoofed exec",
+                "kind": "execute",
+                "summary": "id",
+                "timeout_secs": 30
+            }),
+        )
+        .await
+    });
+    let ap_spoof = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                events.recv().await.unwrap()
+            {
+                return approval_id;
+            }
+        }
+    })
+    .await
+    .expect("spoofed exec:forged must request human approval even while Main exec is in flight");
+    state
+        .resolve_approval(
+            &ap_spoof,
+            false,
+            ApprovalAuthority::AdminFull,
+            AuditActor::new("admin_web").token("tk_adm", "alice-admin"),
+        )
+        .unwrap();
+    assert_eq!(spoof_call.await.unwrap()["decision"], "deny");
+
+    // An exec_id registered for a different worker connection is rejected for this worker.
+    let other_conn_guard =
+        state.register_main_tool_exec("tool-other-conn", "w-fa", worker.conn_id + 999);
+    let wrong_conn_resp = state
+        .handle_permission_request(
+            &worker,
+            json!({
+                "task_id": "exec:tool-other-conn",
+                "title": "Wrong conn exec",
+                "kind": "execute",
+                "summary": "id",
+                "timeout_secs": 30
+            }),
+        )
+        .await;
+    assert_eq!(wrong_conn_resp["decision"], "deny");
+    assert_eq!(wrong_conn_resp["reason"], "unknown exec");
+    drop(other_conn_guard);
+
+    // Once the Main exec finishes/drops, its id is no longer treated as Main.
+    drop(main_exec_guard);
+    while events.try_recv().is_ok() {}
+    let st = Arc::clone(&state);
+    let wk = Arc::clone(&worker);
+    let stale_call = tokio::spawn(async move {
+        st.handle_permission_request(
+            &wk,
+            json!({
+                "task_id": "exec:tool-1",
+                "title": "Stale main exec",
+                "kind": "execute",
+                "summary": "uptime",
+                "timeout_secs": 30
+            }),
+        )
+        .await
+    });
+    let ap_stale = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                events.recv().await.unwrap()
+            {
+                return approval_id;
+            }
+        }
+    })
+    .await
+    .expect("completed/removed exec id must ask");
+    state
+        .resolve_approval(
+            &ap_stale,
+            false,
+            ApprovalAuthority::AdminFull,
+            AuditActor::new("admin_web").token("tk_adm", "alice-admin"),
+        )
+        .unwrap();
+    assert_eq!(stale_call.await.unwrap()["decision"], "deny");
+
+    // 6. Streamed Main-origin exec (`exec:x-main-stream`) auto-allows, while non-Main-Agent
+    //    origins (CLI ctl, web Admin, Web/Telegram AdminAgent `internal:admin-agent`, non-main
+    //    streamed exec) MUST keep asking under FullAuto.
+    let (main_ex_tx, _main_ex_rx) = mpsc::channel(4);
+    state.execs.lock().unwrap().insert(
+        "x-main-stream".to_string(),
+        ExecEntry {
+            worker_id: "w-fa".to_string(),
+            worker_conn_id: worker.conn_id,
+            is_main_origin: true,
+            tx: main_ex_tx,
+            pending_gap: Arc::new(AtomicU64::new(0)),
+            received: Arc::new(AtomicU64::new(0)),
+        },
+    );
+    let main_stream_resp = state
+        .handle_permission_request(
+            &worker,
+            json!({
+                "task_id": "exec:x-main-stream",
+                "title": "Main streamed exec",
+                "kind": "execute",
+                "summary": "hostname",
+                "timeout_secs": 30
+            }),
+        )
+        .await;
+    assert_eq!(main_stream_resp["decision"], "allow");
+
+    let task_cli = state
+        .start_prompt(&mk_req(), TaskOwner::Ctl(702), None, None)
+        .await
+        .ok()
+        .unwrap();
+    let task_web_agent = state
+        .start_prompt(&mk_req(), TaskOwner::Ctl(703), None, None)
+        .await
+        .ok()
+        .unwrap();
+    let task_web = state
+        .start_prompt(&mk_req(), TaskOwner::Admin(1), None, None)
+        .await
+        .ok()
+        .unwrap();
+    let (ex_tx, _ex_rx) = mpsc::channel(4);
+    state.execs.lock().unwrap().insert(
+        "x-streamed".to_string(),
+        ExecEntry {
+            worker_id: "w-fa".to_string(),
+            worker_conn_id: worker.conn_id,
+            is_main_origin: false,
+            tx: ex_tx,
+            pending_gap: Arc::new(AtomicU64::new(0)),
+            received: Arc::new(AtomicU64::new(0)),
+        },
+    );
+
+    for (tid, label) in [
+        (task_cli.task_id.as_str(), "cli ctl"),
+        (task_web_agent.task_id.as_str(), "web/tg admin-agent"),
+        (task_web.task_id.as_str(), "web admin"),
+        ("exec:x-streamed", "streamed exec"),
+    ] {
+        while events.try_recv().is_ok() {}
+        let st = Arc::clone(&state);
+        let wk = Arc::clone(&worker);
+        let tid_owned = tid.to_string();
+        let call = tokio::spawn(async move {
+            st.handle_permission_request(
+                &wk,
+                json!({
+                    "task_id": tid_owned,
+                    "title": "Non-main task",
+                    "kind": "execute",
+                    "summary": "whoami",
+                    "timeout_secs": 30
+                }),
+            )
+            .await
+        });
+        let ap_id = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                    events.recv().await.unwrap()
+                {
+                    return approval_id;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label} must request human approval even in FullAuto"));
+        state
+            .resolve_approval(
+                &ap_id,
+                false,
+                ApprovalAuthority::AdminFull,
+                AuditActor::new("admin_web").token("tk_adm", "alice-admin"),
+            )
+            .unwrap();
+        assert_eq!(call.await.unwrap()["decision"], "deny");
+    }
+
+    // 7. Audit check: full-auto resolutions record `by: "auto:full-auto"` and `mode_enabled_by`,
+    //    and summaries never enter audit records.
+    let resolves = state.audit.recent(&AuditQuery {
+        limit: 100,
+        action_prefix: Some("fleet.approval.resolve".to_string()),
+        ..Default::default()
+    });
+    assert!(resolves.iter().any(|r| {
+        r.detail["decision"] == "allow"
+            && r.detail["by"] == "auto:full-auto"
+            && r.detail["mode_enabled_by"] == "alice-admin"
+    }));
+    let all_ap = state.audit.recent(&AuditQuery {
+        limit: 200,
+        action_prefix: Some("fleet.approval.".to_string()),
+        ..Default::default()
+    });
+    for rec in &all_ap {
+        let s = rec.detail.to_string();
+        assert!(rec.detail.get("summary").is_none());
+        assert!(!s.contains("SECRET_MAIN_SUMMARY"));
+        assert!(!s.contains("SECRET_ASK_SUMMARY"));
+    }
+
+    drop(task_main);
+    drop(task_cli);
+    drop(task_web_agent);
+    drop(task_web);
+    responder.abort();
+    wh1.abort();
+}
+
+#[tokio::test]
+async fn full_auto_ctl_exec_binds_server_exec_id_isolates_web_admin_and_expires_on_timeout() {
+    use crate::admin::agent::AdminAgentConfig;
+    use crate::admin::auth::AdminPrincipal;
+    use crate::fleet::tokens::AdminLevel;
+    use crate::main_agent::{MainAgentHub, MainAgentOptions, MainApprovalMode};
+    use tokio::io::AsyncReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig {
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        },
+        MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+    let admin = AdminPrincipal {
+        level: AdminLevel::Admin,
+        token_id: "tk_adm".to_string(),
+        token_name: "alice-admin".to_string(),
+    };
+    main.set_approval_mode_by(MainApprovalMode::FullAuto, Some(admin))
+        .unwrap();
+
+    // Connect a mock worker capable of sending `fleet/permission_request` back over the same RPC.
+    let peer: SocketAddr = "127.0.0.1:50530".parse().unwrap();
+    let mut h = test_worker_hello("w-ctl-fa", "n-ctl-fa", None);
+    h.caps.remote_approval = true;
+    h.caps.max_tasks = 4;
+    let (srv_w, cli_w) = duplex(64 * 1024);
+    let (wr, ww) = tokio::io::split(srv_w);
+    let (mut cli_wr, cli_ww) = tokio::io::split(cli_w);
+    let wh = tokio::spawn(handle_worker(wr, ww, peer, Arc::clone(&state), h));
+
+    let mut welcome_bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        cli_wr.read_exact(&mut byte).await.unwrap();
+        if byte[0] == b'\n' {
+            break;
+        }
+        welcome_bytes.push(byte[0]);
+    }
+    let welcome: Welcome = serde_json::from_slice(&welcome_bytes).unwrap();
+    assert!(welcome.ok);
+
+    let (worker_rpc, mut worker_reqs, _worker_notifs) =
+        RpcClient::spawn_with_limit(cli_wr, cli_ww, 64 * 1024);
+
+    let seen_exec_ids: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen_ref = Arc::clone(&seen_exec_ids);
+    let stall_next: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let stall_ref = Arc::clone(&stall_next);
+    let send_spoof_during_main: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
+    let spoof_ref = Arc::clone(&send_spoof_during_main);
+
+    let rpc_for_worker = worker_rpc.clone();
+    let worker_task = tokio::spawn(async move {
+        while let Some(req) = worker_reqs.recv().await {
+            if req.method != "harness/tool_call" {
+                let _ = req.responder.ok(json!({})).await;
+                continue;
+            }
+            let exec_id = req.params["exec_id"].as_str().unwrap_or("").to_string();
+            assert!(
+                !exec_id.is_empty(),
+                "server must pass exec_id: {:?}",
+                req.params
+            );
+            seen_ref.lock().unwrap().push(exec_id.clone());
+
+            if stall_ref.swap(false, Ordering::SeqCst) {
+                // Simulate a worker that times out before answering `harness/tool_call`.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    drop(req);
+                });
+                continue;
+            }
+
+            let rpc_clone = rpc_for_worker.clone();
+            let do_spoof = spoof_ref.swap(false, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if do_spoof {
+                    // Concurrent spoofed id while Main exec is in flight must NOT auto-allow.
+                    let spoof_resp = rpc_clone
+                        .request(
+                            "fleet/permission_request",
+                            json!({
+                                "task_id": "exec:forged",
+                                "title": "Spoofed during Main exec",
+                                "kind": "exec",
+                                "summary": "id",
+                                "timeout_secs": 30
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(spoof_resp["decision"], "deny");
+                }
+                let perm_resp = rpc_clone
+                    .request(
+                        "fleet/permission_request",
+                        json!({
+                            "task_id": format!("exec:{exec_id}"),
+                            "title": "Exec command",
+                            "kind": "exec",
+                            "summary": "echo ok",
+                            "timeout_secs": 30
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                let allowed = perm_resp["decision"] == "allow";
+                let _ = req
+                    .responder
+                    .ok(json!({
+                        "output": if allowed { "ok\n" } else { "denied" },
+                        "isError": !allowed,
+                        "exitCode": if allowed { 0 } else { 1 }
+                    }))
+                    .await;
+            });
+        }
+    });
+
+    while state.worker("w-ctl-fa").is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let main_tok = state.tokens.register_internal_main_ctl_token().unwrap();
+    let web_tok = state.tokens.register_internal_ctl_token().unwrap();
+    let mut main_ctl = TestCtl::connect(&state, &main_tok, 50531).await;
+    let mut web_ctl = TestCtl::connect(&state, &web_tok, 50532).await;
+
+    let mut events = state.subscribe_fleet_events();
+    let st_events = Arc::clone(&state);
+    // Any human approval prompt raised during Main exec (the spoofed `exec:forged`) is denied;
+    // the real Main `exec:<exec_id>` must auto-allow without posting a card.
+    let main_exec_fut = main_ctl.call(
+        "fleet/exec",
+        json!({ "selector": "w-ctl-fa", "command": "echo ok" }),
+    );
+    let deny_spoof = tokio::spawn(async move {
+        loop {
+            if let Ok(FleetEvent::WorkerApprovalRequested {
+                approval_id,
+                task_id,
+                ..
+            }) = events.recv().await
+            {
+                assert_eq!(task_id.as_deref(), Some("exec:forged"));
+                st_events
+                    .resolve_approval(
+                        &approval_id,
+                        false,
+                        ApprovalAuthority::AdminFull,
+                        AuditActor::new("admin_web").token("tk_adm", "alice-admin"),
+                    )
+                    .unwrap();
+                break events;
+            }
+        }
+    });
+    let main_res = tokio::time::timeout(Duration::from_secs(5), main_exec_fut)
+        .await
+        .unwrap();
+    assert_eq!(main_res["result"]["ok"], 1, "{main_res}");
+    let mut events = deny_spoof.await.unwrap();
+    while events.try_recv().is_ok() {}
+
+    // 2. Web Admin Agent (`internal:admin-agent`) exec under FullAuto MUST ask a human.
+    let web_exec_fut = web_ctl.call(
+        "fleet/exec",
+        json!({ "selector": "w-ctl-fa", "command": "echo web" }),
+    );
+    let st_events2 = Arc::clone(&state);
+    let deny_web = tokio::spawn(async move {
+        loop {
+            if let Ok(FleetEvent::WorkerApprovalRequested {
+                approval_id,
+                task_id,
+                ..
+            }) = events.recv().await
+            {
+                let tid = task_id.unwrap();
+                assert!(tid.starts_with("exec:tc-"), "{tid}");
+                st_events2
+                    .resolve_approval(
+                        &approval_id,
+                        false,
+                        ApprovalAuthority::AdminFull,
+                        AuditActor::new("admin_web").token("tk_adm", "alice-admin"),
+                    )
+                    .unwrap();
+                break events;
+            }
+        }
+    });
+    let web_res = tokio::time::timeout(Duration::from_secs(5), web_exec_fut)
+        .await
+        .unwrap();
+    // The mock worker reports a human denial as a failed exec; what matters is that it asked.
+    assert_eq!(web_res["result"]["ok"], 0, "{web_res}");
+    let mut events = deny_web.await.unwrap();
+    while events.try_recv().is_ok() {}
+
+    // 3. Timed-out Main `harness/tool_call` removes its `exec_id` on timeout; late permission
+    //    requests reusing that id MUST ask and are never treated as Main.
+    stall_next.store(true, Ordering::SeqCst);
+    let timeout_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        main_ctl.call(
+            "fleet/exec",
+            json!({ "selector": "w-ctl-fa", "command": "sleep 10", "timeout_ms": 50 }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(timeout_res["result"]["timeout"], 1, "{timeout_res}");
+
+    let timed_out_exec_id = seen_exec_ids.lock().unwrap().last().unwrap().clone();
+    let late_req = tokio::spawn({
+        let rpc = worker_rpc.clone();
+        let tid = format!("exec:{timed_out_exec_id}");
+        async move {
+            rpc.request(
+                "fleet/permission_request",
+                json!({
+                    "task_id": tid,
+                    "title": "Late timed-out exec",
+                    "kind": "exec",
+                    "summary": "sleep 10",
+                    "timeout_secs": 30
+                }),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    let ap_late = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalRequested {
+                approval_id,
+                task_id,
+                ..
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(
+                    task_id.as_deref(),
+                    Some(format!("exec:{timed_out_exec_id}").as_str())
+                );
+                return approval_id;
+            }
+        }
+    })
+    .await
+    .expect("timed-out Main exec_id must ask instead of auto-allowing");
+    state
+        .resolve_approval(
+            &ap_late,
+            false,
+            ApprovalAuthority::AdminFull,
+            AuditActor::new("admin_web").token("tk_adm", "alice-admin"),
+        )
+        .unwrap();
+    assert_eq!(late_req.await.unwrap()["decision"], "deny");
+
+    drop(main_ctl);
+    drop(web_ctl);
+    worker_task.abort();
+    wh.abort();
+}
+
+#[tokio::test]
+async fn full_auto_pending_scope_grant_audits_only_after_apply_scope() {
+    use crate::admin::agent::AdminAgentConfig;
+    use crate::admin::auth::AdminPrincipal;
+    use crate::fleet::audit::AuditQuery;
+    use crate::fleet::tokens::AdminLevel;
+    use crate::main_agent::{MainAgentHub, MainAgentOptions, MainApprovalMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig {
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        },
+        MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+
+    let (kill_tx, _) = watch::channel(false);
+    let _g_main = state.registry.register(ConnEntry {
+        conn_id: 751,
+        kind: ConnKind::AdminAgent,
+        peer: "127.0.0.1:40751".parse().unwrap(),
+        token_id: INTERNAL_MAIN_AGENT_TOKEN_ID.to_string(),
+        token_name: "Main Agent".to_string(),
+        connected_at: Instant::now(),
+        kill: kill_tx,
+    });
+
+    let peer: SocketAddr = "127.0.0.1:50540".parse().unwrap();
+    let mut h = test_worker_hello("w-scope-fa", "n-scope-fa", None);
+    h.caps.remote_approval = true;
+    h.caps.subdir = true;
+    h.caps.scope = true;
+    h.caps.max_tasks = 4;
+    let (srv, cli) = duplex(64 * 1024);
+    let (r, w) = tokio::io::split(srv);
+    let (cli_r, mut cli_w) = tokio::io::split(cli);
+    let mut lines = BufReader::new(cli_r).lines();
+    let wh = tokio::spawn(handle_worker(r, w, peer, Arc::clone(&state), h));
+    let welcome: Welcome =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(welcome.ok);
+
+    let fail_grant = Arc::new(AtomicBool::new(true));
+    let fail_ref = Arc::clone(&fail_grant);
+    let responder = tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let method = msg.get("method").and_then(Value::as_str);
+            let payload = match method {
+                Some("fleet/run_task") => json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": { "accepted": true },
+                }),
+                Some("scope/grant") => {
+                    if fail_ref.load(Ordering::SeqCst) {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "error": { "code": -32000, "message": "worker refused grant" },
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "ok": true },
+                        })
+                    }
+                }
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {},
+                }),
+            };
+            if msg.get("id").is_some_and(|v| !v.is_null()) {
+                let mut out = serde_json::to_string(&payload).unwrap();
+                out.push('\n');
+                if cli_w.write_all(out.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = cli_w.flush().await;
+            }
+        }
+    });
+
+    while state.worker("w-scope-fa").is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let worker = state.worker("w-scope-fa").unwrap();
+    let project = TaskProject {
+        project_id: "proj-scope-fa".to_string(),
+        subdir: "app".to_string(),
+        permission: PermissionMode::Ask,
+        net_policy: harness_core::net_policy::NetPolicy::default(),
+        podman_policy: harness_core::net_policy::PodmanPolicy::default(),
+        git_policy: harness_core::net_policy::GitPolicy::default(),
+        podman_limits: harness_core::net_policy::PodmanLimits::default(),
+    };
+    let task = state
+        .start_prompt_with(
+            &PromptRequest {
+                selector: "w-scope-fa".to_string(),
+                prompt: "work".to_string(),
+                backend: None,
+                model: None,
+                reasoning: None,
+                timeout_secs: 60,
+                queue_secs: 5,
+                show_thoughts: false,
+                advisor: None,
+                resume_session: None,
+            },
+            TaskOwner::Ctl(751),
+            None,
+            None,
+            Some(project),
+        )
+        .await
+        .ok()
+        .unwrap();
+
+    let mut events = state.subscribe_fleet_events();
+    let admin = AdminPrincipal {
+        level: AdminLevel::Admin,
+        token_id: "tk_adm".to_string(),
+        token_name: "alice-admin".to_string(),
+    };
+
+    // 1. Pending scope grant whose `apply_scope` fails: MUST record deny, NOT allow.
+    let st = Arc::clone(&state);
+    let wk = Arc::clone(&worker);
+    let tid = task.task_id.clone();
+    let fail_call = tokio::spawn(async move {
+        st.handle_permission_request(
+            &wk,
+            json!({
+                "task_id": tid,
+                "title": "Scope read fail",
+                "kind": "scope",
+                "summary": "",
+                "path_canon": "/work/shared/extra1",
+                "access": "read",
+                "ttl_secs": 60,
+                "reason": "shared fixtures",
+                "timeout_secs": 30
+            }),
+        )
+        .await
+    });
+    let ap_fail = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                events.recv().await.unwrap()
+            {
+                return approval_id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    main.set_approval_mode_by(MainApprovalMode::FullAuto, Some(admin.clone()))
+        .unwrap();
+    let fail_resp = tokio::time::timeout(Duration::from_secs(3), fail_call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fail_resp["decision"], "deny");
+
+    let resolved_fail_ev = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalResolved {
+                approval_id,
+                allowed,
+                by,
+                ..
+            } = events.recv().await.unwrap()
+                && approval_id == ap_fail
+            {
+                return (allowed, by);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(resolved_fail_ev, (false, "auto:full-auto".to_string()));
+
+    let fail_audits: Vec<_> = state
+        .audit
+        .recent(&AuditQuery {
+            limit: 50,
+            action_prefix: Some("fleet.approval.resolve".to_string()),
+            ..Default::default()
+        })
+        .into_iter()
+        .filter(|r| r.detail["approval_id"] == ap_fail)
+        .collect();
+    assert_eq!(fail_audits.len(), 1, "{fail_audits:?}");
+    assert_eq!(
+        fail_audits[0].outcome,
+        crate::fleet::audit::AuditOutcome::Denied
+    );
+    assert_eq!(fail_audits[0].detail["decision"], "deny");
+
+    // 2. Pending scope grant whose `apply_scope` succeeds: records allow after `apply_scope`.
+    main.set_approval_mode(MainApprovalMode::Ask).unwrap();
+    fail_grant.store(false, Ordering::SeqCst);
+    let st = Arc::clone(&state);
+    let wk = Arc::clone(&worker);
+    let tid = task.task_id.clone();
+    let ok_call = tokio::spawn(async move {
+        st.handle_permission_request(
+            &wk,
+            json!({
+                "task_id": tid,
+                "title": "Scope read ok",
+                "kind": "scope",
+                "summary": "",
+                "path_canon": "/work/shared/extra2",
+                "access": "read",
+                "ttl_secs": 60,
+                "reason": "shared fixtures",
+                "timeout_secs": 30
+            }),
+        )
+        .await
+    });
+    let ap_ok = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                events.recv().await.unwrap()
+            {
+                return approval_id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    main.set_approval_mode_by(MainApprovalMode::FullAuto, Some(admin))
+        .unwrap();
+    let ok_resp = tokio::time::timeout(Duration::from_secs(3), ok_call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok_resp["decision"], "allow");
+
+    let resolved_ok_ev = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let FleetEvent::WorkerApprovalResolved {
+                approval_id,
+                allowed,
+                by,
+                ..
+            } = events.recv().await.unwrap()
+                && approval_id == ap_ok
+            {
+                return (allowed, by);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(resolved_ok_ev, (true, "auto:full-auto".to_string()));
+
+    let ok_audits: Vec<_> = state
+        .audit
+        .recent(&AuditQuery {
+            limit: 50,
+            action_prefix: Some("fleet.approval.resolve".to_string()),
+            ..Default::default()
+        })
+        .into_iter()
+        .filter(|r| r.detail["approval_id"] == ap_ok)
+        .collect();
+    assert_eq!(ok_audits.len(), 1, "{ok_audits:?}");
+    assert_eq!(ok_audits[0].outcome, crate::fleet::audit::AuditOutcome::Ok);
+    assert_eq!(ok_audits[0].detail["decision"], "allow");
+
+    drop(task);
+    responder.abort();
+    wh.abort();
+}

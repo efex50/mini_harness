@@ -3168,6 +3168,113 @@ do
     ok(ok_test, err)
   end)
 
+  test('dashboard/main: mode picker lists full-auto, highlights ExRed, and sends confirm string', function()
+    local main_tab = safe.load('dashboard/main')
+    local old_confirm, old_input, old_notify = vim.fn.confirm, vim.fn.input, vim.notify
+    local rpcs, notices, confirm_prompts = {}, {}, {}
+    local function make_ctx(mode)
+      return {
+        state = {
+          snapshot = {
+            panels = {
+              main_config = {
+                config = { approval_mode = mode or 'ask', backend = 'claude', model = 'sonnet' },
+              },
+            },
+          },
+        },
+        ui = {
+          separator = function()
+            return { { '' } }
+          end,
+          table = function(tbl)
+            return tbl
+          end,
+        },
+        admin = function(method, params)
+          rpcs[#rpcs + 1] = { method = method, params = params }
+        end,
+      }
+    end
+
+    vim.notify = function(msg, level)
+      notices[#notices + 1] = { msg = tostring(msg), level = level }
+    end
+
+    local ok_test, err = pcall(function()
+      local sections = main_tab.build_main_sections(80, make_ctx('full-auto').state, make_ctx('full-auto'))
+      local status_lines = sections[1].lines()
+      local found_red = false
+      for _, row in ipairs(status_lines) do
+        if row[1] == 'Approval Mode' and row[2] and row[2][1] then
+          eq(row[2][1][1], 'full-auto')
+          eq(row[2][1][2], 'ExRed')
+          found_red = true
+        end
+      end
+      ok(found_red, 'full-auto approval mode row was not highlighted with ExRed')
+
+      local step = 0
+      vim.fn.confirm = function(msg, buttons)
+        step = step + 1
+        confirm_prompts[#confirm_prompts + 1] = { msg = msg, buttons = buttons }
+        if step == 1 then
+          return 4
+        end
+        return 2
+      end
+      main_tab.keys.m(make_ctx('ask'))
+      eq(#rpcs, 0, 'cancelled confirmation must not send admin/main_mode_set')
+      ok(find(confirm_prompts[1].buttons, 'full-auto'), 'picker missing full-auto entry')
+      ok(find(confirm_prompts[2].msg, 'DANGER'), 'full-auto confirmation missing DANGER warning')
+
+      step = 0
+      vim.fn.confirm = function()
+        step = step + 1
+        return step == 1 and 4 or 1
+      end
+      vim.fn.input = function()
+        return 'auto-all'
+      end
+      main_tab.keys.m(make_ctx('ask'))
+      eq(#rpcs, 0, 'mismatched typed confirmation must not send RPC')
+      ok(#notices > 0 and notices[#notices].level == vim.log.levels.WARN, 'expected WARN notify on abort')
+
+      step = 0
+      vim.fn.input = function()
+        return 'full-auto'
+      end
+      main_tab.keys.m(make_ctx('ask'))
+      eq(#rpcs, 1)
+      eq(rpcs[1].method, 'admin/main_mode_set')
+      eq(rpcs[1].params, { mode = 'full-auto', confirm = 'full-auto' })
+
+      step = 0
+      vim.fn.confirm = function()
+        step = step + 1
+        return step == 1 and 3 or 1
+      end
+      vim.fn.input = function()
+        return 'auto-all'
+      end
+      main_tab.keys.m(make_ctx('ask'))
+      eq(#rpcs, 2)
+      eq(rpcs[2].params, { mode = 'auto-all', confirm = 'auto-all' })
+
+      step = 0
+      vim.fn.confirm = function()
+        step = step + 1
+        return step == 1 and 2 or 1
+      end
+      main_tab.keys.m(make_ctx('ask'))
+      eq(#rpcs, 3)
+      eq(rpcs[3].params, { mode = 'auto-safe' })
+    end)
+
+    vim.fn.confirm, vim.fn.input, vim.notify = old_confirm, old_input, old_notify
+    ok(ok_test, err)
+  end)
+
   test('dashboard: renders when volt.events is unavailable', function()
     local old_loaded, old_preload = package.loaded['volt.events'], package.preload['volt.events']
     package.loaded['volt.events'] = nil

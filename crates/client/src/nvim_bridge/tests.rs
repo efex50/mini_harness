@@ -2283,7 +2283,7 @@ async fn new_admin_rpcs_roundtrip_without_leaking_secrets() {
         .await;
     ui.expect_text("pairing pr_1 deny: denied").await;
 
-    // Main config and mode (auto-all needs an explicit confirmation).
+    // Main config and mode (auto-all and full-auto need explicit confirmation).
     ui.request("admin/main_config", json!({})).await;
     let cfg = ui
         .notification(|m| m["method"] == "panel/update" && m["params"]["panel"] == "main_config")
@@ -2294,7 +2294,13 @@ async fn new_admin_rpcs_roundtrip_without_leaking_secrets() {
         3600
     );
     seen_msgs.push(cfg);
-    for bad in [json!({"mode": "auto-all"}), json!({"mode": "yolo"})] {
+    for bad in [
+        json!({"mode": "auto-all"}),
+        json!({"mode": "full-auto"}),
+        json!({"mode": "full-auto", "confirm": "auto-all"}),
+        json!({"mode": "full-auto", "confirm": true}),
+        json!({"mode": "yolo"}),
+    ] {
         assert!(
             ui.request("admin/main_mode_set", bad)
                 .await
@@ -2317,6 +2323,22 @@ async fn new_admin_rpcs_roundtrip_without_leaking_secrets() {
         assert_eq!(put.1, "/api/main/mode");
         let body: Value = serde_json::from_str(&put.2).unwrap();
         assert_eq!(body, json!({"mode": "auto-all", "confirm": "auto-all"}));
+    }
+    ui.request(
+        "admin/main_mode_set",
+        json!({"mode": "full-auto", "confirm": "full-auto"}),
+    )
+    .await;
+    ui.expect_text("main mode full-auto: ok").await;
+    {
+        let reqs = seen.lock().unwrap();
+        let put = reqs
+            .iter()
+            .rfind(|r| r.0 == "PUT")
+            .expect("PUT /api/main/mode for full-auto");
+        assert_eq!(put.1, "/api/main/mode");
+        let body: Value = serde_json::from_str(&put.2).unwrap();
+        assert_eq!(body, json!({"mode": "full-auto", "confirm": "full-auto"}));
     }
 
     // Schedules.

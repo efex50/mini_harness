@@ -53,7 +53,7 @@ use crate::fleet::task_history::{
 };
 use crate::fleet::tokens::{
     ActivationError, ActivationTokenOpts, BindError, BindOutcome, CreateTokenOpts, CreatedToken,
-    Role, TokenScope, TokenStatus, TokenStore, TokenView,
+    INTERNAL_MAIN_AGENT_TOKEN_ID, Role, TokenScope, TokenStatus, TokenStore, TokenView,
 };
 use crate::profile::ProfileDefaults;
 use crate::projects::EscapeMode;
@@ -129,6 +129,9 @@ pub struct FleetState {
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     approvals: std::sync::Mutex<HashMap<String, ApprovalEntry>>,
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
+    /// Server-issued exec IDs for in-flight Main-Agent-origin `harness/tool_call` shell calls,
+    /// mapping `exec_id -> (worker_id, worker_conn_id)`.
+    main_tool_execs: std::sync::Mutex<HashMap<String, (String, u64)>>,
     shells: std::sync::Mutex<HashMap<String, ShellEntry>>,
     /// Port-forward tunnels (R1).
     pub(super) tunnels: super::tunnels::TunnelRegistry,
@@ -247,6 +250,11 @@ impl WorkerHandle {
     }
 }
 
+enum ApprovalResolution {
+    Human(bool),
+    FullAuto(crate::admin::auth::AdminPrincipal),
+}
+
 struct ApprovalEntry {
     approval_id: String,
     task_id: String,
@@ -258,7 +266,7 @@ struct ApprovalEntry {
     summary: String,
     created_ms: u64,
     expires_ms: u64,
-    reply: oneshot::Sender<bool>,
+    reply: oneshot::Sender<ApprovalResolution>,
     /// Set for `kind == "scope"` requests; only a full admin may resolve those.
     scope: Option<ScopeApproval>,
     recommendation: Option<String>,
@@ -510,6 +518,7 @@ impl FleetState {
             tasks: std::sync::Mutex::new(HashMap::new()),
             approvals: std::sync::Mutex::new(HashMap::new()),
             execs: std::sync::Mutex::new(HashMap::new()),
+            main_tool_execs: std::sync::Mutex::new(HashMap::new()),
             shells: std::sync::Mutex::new(HashMap::new()),
             tunnels: Default::default(),
             pending_audit_last: std::sync::Mutex::new(HashMap::new()),
@@ -1106,6 +1115,7 @@ impl Drop for TaskHandle {
 struct ExecEntry {
     worker_id: String,
     worker_conn_id: u64,
+    is_main_origin: bool,
     tx: mpsc::Sender<ExecEvent>,
     /// Bytes dropped on the server (consumer too slow) not yet reported as a gap.
     pending_gap: Arc<AtomicU64>,

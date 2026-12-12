@@ -137,7 +137,7 @@ impl AdminAgent {
                     );
                     self.admin.audit.denied(
                         "admin_agent.acp_blocked",
-                        Self::audit_actor(),
+                        self.audit_actor(),
                         None,
                         json!({
                             "title": truncate_detail(&redacted_title),

@@ -1,5 +1,8 @@
 use super::*;
 
+/// Upper bound on concurrently valid non-Main internal agent controller tokens.
+const MAX_INTERNAL_CTL_TOKENS: usize = 64;
+
 impl TokenStore {
     /// Initializes a token store, optionally loading persisted managed tokens from `path`
     /// and registering synthetic in-memory CLI tokens.
@@ -93,7 +96,8 @@ impl TokenStore {
                 cli_legacy: make_cli("cli:legacy", "CLI --token", Role::Client, cli_legacy),
                 cli_worker: make_cli("cli:worker", "CLI --worker-token", Role::Worker, cli_worker),
                 cli_ctl: make_cli("cli:ctl", "CLI --ctl-token", Role::Ctl, cli_ctl),
-                internal_ctl_hash: None,
+                internal_ctl_hashes: Vec::new(),
+                internal_main_ctl_hash: None,
                 last_flush: None,
                 expiry_reported: std::collections::HashSet::new(),
             }),
@@ -111,15 +115,33 @@ impl TokenStore {
         )
     }
 
+    fn register_internal_ctl_slot(&self, is_main: bool) -> anyhow::Result<String> {
+        let secret = format!("mhi_{}", random_hex_secure(32)?);
+        let hash = sha256_hex(secret.as_bytes());
+        let mut inner = self.inner.lock().expect("token store lock poisoned");
+        if is_main {
+            inner.internal_main_ctl_hash = Some(hash);
+        } else {
+            if inner.internal_ctl_hashes.len() >= MAX_INTERNAL_CTL_TOKENS {
+                inner.internal_ctl_hashes.remove(0);
+            }
+            inner.internal_ctl_hashes.push(hash);
+        }
+        Ok(secret)
+    }
+
     /// Generates and registers an ephemeral in-memory controller token for the internal admin agent.
     ///
     /// Never persisted to disk and only valid on loopback connections for `Role::Ctl`.
     pub fn register_internal_ctl_token(&self) -> anyhow::Result<String> {
-        let secret = format!("mhi_{}", random_hex_secure(32)?);
-        let hash = sha256_hex(secret.as_bytes());
-        let mut inner = self.inner.lock().expect("token store lock poisoned");
-        inner.internal_ctl_hash = Some(hash);
-        Ok(secret)
+        self.register_internal_ctl_slot(false)
+    }
+
+    /// Generates and registers an ephemeral in-memory controller token for the server Main Agent.
+    ///
+    /// Never persisted to disk and only valid on loopback connections for `Role::Ctl`.
+    pub fn register_internal_main_ctl_token(&self) -> anyhow::Result<String> {
+        self.register_internal_ctl_slot(true)
     }
 
     /// Authenticates a connection for `expected_role`, enforcing strict role separation,
@@ -159,15 +181,33 @@ impl TokenStore {
             return Err("unauthorized");
         };
 
-        // 1. Ephemeral internal admin-agent controller token (loopback + Ctl only).
+        // 1. Ephemeral internal agent controller tokens (loopback + Ctl only).
         if expected_role == Role::Ctl
             && peer.ip().is_loopback()
-            && let Some(ref internal_hash) = inner.internal_ctl_hash
+            && (inner.internal_main_ctl_hash.is_some() || !inner.internal_ctl_hashes.is_empty())
         {
             let presented_hash = sha256_hex(raw.as_bytes());
-            if constant_time_eq(internal_hash.as_bytes(), presented_hash.as_bytes()) {
+            if let Some(ref main_hash) = inner.internal_main_ctl_hash
+                && constant_time_eq(main_hash.as_bytes(), presented_hash.as_bytes())
+            {
                 return Ok(AuthIdentity {
-                    token_id: "internal:admin-agent".to_string(),
+                    token_id: INTERNAL_MAIN_AGENT_TOKEN_ID.to_string(),
+                    token_name: "Main Agent".to_string(),
+                    role: Role::Ctl,
+                    source: TokenSource::Managed,
+                    scope: None,
+                    admin_level: None,
+                    enroll: false,
+                });
+            }
+            let mut internal_match = false;
+            for internal_hash in &inner.internal_ctl_hashes {
+                internal_match |=
+                    constant_time_eq(internal_hash.as_bytes(), presented_hash.as_bytes());
+            }
+            if internal_match {
+                return Ok(AuthIdentity {
+                    token_id: INTERNAL_ADMIN_AGENT_TOKEN_ID.to_string(),
                     token_name: "Admin Agent".to_string(),
                     role: Role::Ctl,
                     source: TokenSource::Managed,

@@ -48,7 +48,7 @@ const EXEC_MAX_BYTES: u64 = 64 * 1024;
 const RUN_TIMEOUT_SECS: u64 = 600;
 /// Longest `/mode` TTL (30 days).
 const MODE_MAX_TTL_MINS: u64 = 43_200;
-const MODE_USAGE: &str = "<code>/mode main &lt;ask|auto-safe|auto-all&gt;</code>\n\
+const MODE_USAGE: &str = "<code>/mode main &lt;ask|auto-safe|auto-all|full-auto&gt;</code>\n\
     <code>/mode &lt;project_id&gt; &lt;ask|auto-read|plan|auto-all&gt; [ttl_dakika]</code>";
 
 /// Parsed command or agent prompt extracted from an authorized Telegram [`Message`].
@@ -871,6 +871,55 @@ async fn handle_mode(
             .await;
         return;
     }
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if parts.as_slice() == ["main", "full-auto"] {
+        if !(principal.level >= AdminLevel::Admin && principal.chat_id > 0) {
+            hub.core.audit.denied(
+                "tg.denied",
+                principal.audit_actor(),
+                None,
+                json!({
+                    "command": "mode",
+                    "mode": "full-auto",
+                    "stage": "request",
+                    "chat_id": principal.chat_id,
+                }),
+                "admin + private chat required",
+            );
+            return;
+        }
+        if hub.core.fleet.main_hub().is_none() {
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    reply_to,
+                    "❌ The Main Agent is not running.".to_string(),
+                    None,
+                )
+                .await;
+            return;
+        }
+        let summary = "Enable full-auto mode for Main Agent".to_string();
+        let html = "⚠️ <b>Confirm Main Agent Full-Auto Mode (60s)</b>\n\
+            <b>Target:</b> <code>main</code>\n\
+            <b>Mode:</b> <code>full-auto</code> (no TTL; cleared on restart)\n\
+            <b>Effect:</b> Auto-approves <b>every</b> Main Agent tool (including \
+            <code>provision</code>, <code>update_request</code>, <code>project archive</code>) \
+            and worker/scope approvals originating from Main Agent or Main Agent handoffs.\n\
+            Use <code>/mode main ask</code> to disable."
+            .to_string();
+        post_step_up_confirm(
+            hub,
+            principal,
+            reply_to,
+            PendingAction::MainModeFullAuto,
+            summary,
+            html,
+        )
+        .await;
+        return;
+    }
     let html = match apply_mode(hub, principal, args) {
         Ok(done) => done,
         Err(err) => format!("❌ {}\n{MODE_USAGE}", hub.safe_html(&err)),
@@ -1007,12 +1056,16 @@ fn apply_mode(hub: &TelegramHub, principal: &TgPrincipal, args: &str) -> Result<
         ["main", raw] => {
             let mode = MainApprovalMode::parse(raw)
                 .ok_or_else(|| format!("Unknown Main Agent mode: {raw}"))?;
+            if mode == MainApprovalMode::FullAuto {
+                return Err("full-auto requires private Admin DM step-up confirmation.".to_string());
+            }
             let main = hub
                 .core
                 .fleet
                 .main_hub()
                 .ok_or("The Main Agent is not running.")?;
-            main.set_approval_mode(mode)
+            hub.bump_yolo_main_gen();
+            main.set_approval_mode_by(mode, Some(principal.admin_principal()))
                 .map_err(|e| format!("Could not save the mode: {e:#}"))?;
             hub.core.audit.ok(
                 "tg.main.mode",
@@ -2645,6 +2698,56 @@ async fn execute_confirmed_action(
                     )
                     .await;
             }
+        }
+        PendingAction::MainModeFullAuto => {
+            if !(principal.level >= AdminLevel::Admin && principal.chat_id > 0) {
+                hub.core.audit.denied(
+                    "tg.denied",
+                    principal.audit_actor(),
+                    None,
+                    json!({
+                        "command": "mode",
+                        "mode": "full-auto",
+                        "stage": "confirm",
+                        "chat_id": principal.chat_id,
+                    }),
+                    "admin + private chat required",
+                );
+                return;
+            }
+            hub.bump_yolo_main_gen();
+            let html = match hub.core.fleet.main_hub() {
+                None => "❌ The Main Agent is not running.".to_string(),
+                Some(main) => match main.set_approval_mode_by(
+                    MainApprovalMode::FullAuto,
+                    Some(principal.admin_principal()),
+                ) {
+                    Ok(()) => {
+                        hub.core.audit.ok(
+                            "tg.main.mode",
+                            principal.audit_actor(),
+                            None,
+                            json!({ "mode": MainApprovalMode::FullAuto }),
+                        );
+                        "✅ Main Agent mode: <b>full-auto</b>\n\
+                         ℹ️ Active until changed or server restart. Use <code>/mode main ask</code> to disable."
+                            .to_string()
+                    }
+                    Err(err) => format!(
+                        "❌ Could not save the mode: {}",
+                        hub.safe_html(&format!("{err:#}"))
+                    ),
+                },
+            };
+            let _ = hub
+                .send_html(
+                    chat_id,
+                    principal.thread_id,
+                    Some(reply_to_msg_id),
+                    html,
+                    None,
+                )
+                .await;
         }
         PendingAction::ExecCmd { worker_id, command } => {
             let Some(worker) = hub.core.fleet.worker(&worker_id) else {

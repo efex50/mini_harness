@@ -579,14 +579,21 @@ impl UiActor {
             }
             "admin/main_mode_set" => {
                 let mode = req_str(params, "mode")?.to_string();
-                if !matches!(mode.as_str(), "ask" | "auto-safe" | "auto-all") {
+                if !matches!(
+                    mode.as_str(),
+                    "ask" | "auto-safe" | "auto-all" | "full-auto"
+                ) {
                     return Err(invalid_params(format!(
-                        "unknown approval mode `{mode}`; use ask, auto-safe or auto-all"
+                        "unknown approval mode `{mode}`; use ask, auto-safe, auto-all or full-auto"
                     )));
                 }
                 let confirm = opt_str(params, "confirm")?.map(str::to_string);
-                if mode == "auto-all" && confirm.as_deref() != Some("auto-all") {
-                    return Err(invalid_params("auto-all requires `confirm` = \"auto-all\""));
+                if matches!(mode.as_str(), "auto-all" | "full-auto")
+                    && confirm.as_deref() != Some(mode.as_str())
+                {
+                    return Err(invalid_params(format!(
+                        "{mode} requires `confirm` = \"{mode}\""
+                    )));
                 }
                 let label = format!("main mode {mode}");
                 self.spawn_admin_action(tab, label, "ok", "main_config", async move {

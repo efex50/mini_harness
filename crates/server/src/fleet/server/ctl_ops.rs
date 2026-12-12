@@ -621,6 +621,7 @@ pub(super) async fn handle_ctl_tool_fanout(
     rec.workers = worker_ids.clone();
     state.history.insert(rec);
 
+    let is_main_actor = actor.token_id.as_deref() == Some(INTERNAL_MAIN_AGENT_TOKEN_ID);
     let req_id_json = serde_json::to_value(&req.id).unwrap_or(Value::Null);
     let fan_sem = Arc::new(Semaphore::new(parallel));
     let mut join_set = JoinSet::new();
@@ -636,6 +637,7 @@ pub(super) async fn handle_ctl_tool_fanout(
         let tool_name_clone = tool_name.clone();
         let args_clone = arguments.clone();
         let state_clone = Arc::clone(&state);
+        let is_main_actor_clone = is_main_actor;
 
         join_set.spawn(async move {
             let _fan_permit = fan_permit;
@@ -665,6 +667,15 @@ pub(super) async fn handle_ctl_tool_fanout(
                 };
             };
 
+            let exec_id = format!(
+                "tc-{}-{}",
+                state_clone.task_seq.fetch_add(1, Ordering::Relaxed),
+                random_hex(8)
+            );
+            let main_exec_guard = (is_main_actor_clone && tool_name_clone == "shell").then(|| {
+                state_clone.register_main_tool_exec(&exec_id, &worker.info.id, worker.conn_id)
+            });
+
             let call_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
             // A pending human approval on this worker connection extends the deadline
             // (see `await_with_approval_grace`) so the wait never races `timeout_ms + 5s`.
@@ -678,10 +689,12 @@ pub(super) async fn handle_ctl_tool_fanout(
                         json!({
                             "name": tool_name_clone,
                             "arguments": args_clone,
+                            "exec_id": exec_id,
                         }),
                     ),
                 )
                 .await;
+            drop(main_exec_guard);
 
             let (status, output, is_error, exit_code) = match rpc_res {
                 Ok(Ok(val)) => {

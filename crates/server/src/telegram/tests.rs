@@ -3947,3 +3947,162 @@ async fn attached_approval_forwarder_never_subscribes_to_admin_events() {
 
     fx.hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn mode_main_full_auto_requires_private_admin_dm_step_up_and_ask_disables_immediately() {
+    use crate::main_agent::MainApprovalMode;
+
+    let fx = bug005_fixture(None).await;
+
+    // 1. `/mode` usage advertises `full-auto`.
+    let before_usage = fx.calls.lock().unwrap().len();
+    let usage_upd: Update = serde_json::from_value(json!({
+        "update_id": 9001,
+        "message": {
+            "message_id": 9001,
+            "chat": { "id": 1111, "type": "private" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/mode"
+        }
+    }))
+    .unwrap();
+    fx.hub.process_inbound_update(usage_upd).await;
+    assert!(
+        fx.calls.lock().unwrap()[before_usage..]
+            .iter()
+            .any(|(m, b)| {
+                m == "sendMessage"
+                    && b["chat_id"] == json!(1111)
+                    && b["text"].as_str().is_some_and(|t| t.contains("full-auto"))
+            }),
+        "MODE_USAGE reply must list full-auto"
+    );
+
+    // 2. `/mode main full-auto` in an Admin group chat (not private DM) is denied with `tg.denied`
+    //    and never posts a confirm card.
+    let before_group = fx.calls.lock().unwrap().len();
+    let group_upd: Update = serde_json::from_value(json!({
+        "update_id": 9002,
+        "message": {
+            "message_id": 9002,
+            "message_thread_id": 42,
+            "chat": { "id": -10012345, "type": "supergroup", "title": "ops" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/mode main full-auto"
+        }
+    }))
+    .unwrap();
+    fx.hub.process_inbound_update(group_upd).await;
+    assert_eq!(fx.main.approval_mode(), MainApprovalMode::Ask);
+    assert!(fx.hub.interactions.is_empty());
+    assert!(
+        fx.calls.lock().unwrap()[before_group..].is_empty(),
+        "denied group /mode main full-auto must emit no Bot API calls"
+    );
+    let denied_cnt = fx
+        .hub
+        .core
+        .audit
+        .recent(&AuditQuery {
+            limit: 50,
+            action_prefix: Some("tg.denied".to_string()),
+            ..Default::default()
+        })
+        .len();
+    assert!(
+        denied_cnt >= 1,
+        "group /mode main full-auto must audit tg.denied"
+    );
+
+    // 3. `/mode main full-auto` in private Admin DM asks for step-up confirmation first.
+    let before_dm = fx.calls.lock().unwrap().len();
+    let dm_upd: Update = serde_json::from_value(json!({
+        "update_id": 9003,
+        "message": {
+            "message_id": 9003,
+            "chat": { "id": 1111, "type": "private" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/mode main full-auto"
+        }
+    }))
+    .unwrap();
+    fx.hub.process_inbound_update(dm_upd).await;
+    assert_eq!(
+        fx.main.approval_mode(),
+        MainApprovalMode::Ask,
+        "full-auto must NOT activate before step-up confirmation"
+    );
+    let confirm_cb = fx.calls.lock().unwrap()[before_dm..]
+        .iter()
+        .find_map(|(m, b)| {
+            if m == "sendMessage" && b["chat_id"] == json!(1111) {
+                b["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                    .as_str()
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .expect("step-up confirm card must be posted to private Admin DM");
+
+    // 4. Pressing Confirm enables FullAuto and records principal + `tg.main.mode`.
+    let cb_upd = Update {
+        update_id: 9004,
+        message: None,
+        edited_message: None,
+        channel_post: None,
+        edited_channel_post: None,
+        callback_query: Some(CallbackQuery {
+            id: "cb-full-auto".to_string(),
+            from: make_user(1111, false),
+            message: Some(Message {
+                message_id: 1,
+                message_thread_id: None,
+                ..make_message(1111, "private", Some(make_user(999_999, true)), "confirm?")
+            }),
+            data: Some(confirm_cb),
+        }),
+    };
+    fx.hub.process_inbound_update(cb_upd).await;
+    // The confirmed action runs on a spawned task.
+    for _ in 0..100 {
+        if fx.main.approval_mode() == MainApprovalMode::FullAuto {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(fx.main.approval_mode(), MainApprovalMode::FullAuto);
+    assert_eq!(fx.main.full_auto_principal_name().as_deref(), Some("alice"));
+    let mode_audits = fx.hub.core.audit.recent(&AuditQuery {
+        limit: 50,
+        action_prefix: Some("tg.main.mode".to_string()),
+        ..Default::default()
+    });
+    assert!(
+        mode_audits.iter().any(|r| r.detail["mode"] == "full-auto"),
+        "tg.main.mode audit must record full-auto"
+    );
+
+    // 5. `/mode main ask` disables immediately without step-up.
+    let ask_upd: Update = serde_json::from_value(json!({
+        "update_id": 9005,
+        "message": {
+            "message_id": 9005,
+            "chat": { "id": 1111, "type": "private" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/mode main ask"
+        }
+    }))
+    .unwrap();
+    fx.hub.process_inbound_update(ask_upd).await;
+    assert_eq!(fx.main.approval_mode(), MainApprovalMode::Ask);
+    assert!(fx.main.full_auto_principal_name().is_none());
+    let mode_audits_after = fx.hub.core.audit.recent(&AuditQuery {
+        limit: 50,
+        action_prefix: Some("tg.main.mode".to_string()),
+        ..Default::default()
+    });
+    assert!(mode_audits_after.iter().any(|r| r.detail["mode"] == "ask"));
+
+    fx.hub.shutdown().await;
+}

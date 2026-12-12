@@ -2209,6 +2209,77 @@ async fn exec_approval_times_out_to_deny() {
     task.abort();
 }
 
+#[tokio::test]
+async fn tool_call_exec_uses_server_exec_id_and_falls_back_when_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Ask);
+    cfg.approval_timeout_secs = crate::fleet::proto::APPROVAL_MIN_TIMEOUT_SECS;
+    let (peer, mut peer_rx, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+
+    let seen_task_ids: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen_ref = Arc::clone(&seen_task_ids);
+    let approvals = tokio::spawn(async move {
+        let mut count = 0usize;
+        while let Some(req) = peer_rx.recv().await {
+            if req.method == "fleet/permission_request" {
+                let task_id = req.params["task_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                seen_ref.lock().unwrap().push(task_id);
+                let _ = req
+                    .responder
+                    .ok(json!({ "decision": "allow", "approval_id": format!("ap-{count}") }))
+                    .await;
+                count += 1;
+                if count == 2 {
+                    return;
+                }
+            }
+        }
+    });
+
+    let res_with_id = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "shell",
+                "arguments": { "command": "echo bound" },
+                "exec_id": "srv-exec-42",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_with_id["isError"], false, "{res_with_id}");
+
+    let res_without_id = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "shell",
+                "arguments": { "command": "echo legacy" },
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_without_id["isError"], false, "{res_without_id}");
+
+    tokio::time::timeout(Duration::from_secs(2), approvals)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ids = seen_task_ids.lock().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], "exec:srv-exec-42");
+    assert!(
+        ids[1].starts_with("exec:tool-") && ids[1].len() > "exec:tool-".len(),
+        "expected fallback exec:tool-<hex>, got {}",
+        ids[1]
+    );
+    task.abort();
+}
+
 fn private_write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
     set_private_mode(path).unwrap();

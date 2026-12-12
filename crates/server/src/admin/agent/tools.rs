@@ -103,31 +103,51 @@ impl AdminAgent {
             // anything else (fleet exec / prompt / writes / token mutations) always needs a
             // human approval, so the agent can never run commands unattended.
             // The one exception is the Main Agent's orchestration tools under a
-            // human-selected `MainApprovalMode`, and never above the prompting principal's level.
-            let level_satisfied = self
+            // human-selected `MainApprovalMode`: when a human prompter is present,
+            // auto-approval never exceeds the prompting principal's level (even under
+            // `full-auto`), whereas system/internal turns without a prompting principal
+            // under Admin-enabled `full-auto` use the enabling Admin principal's level.
+            let main_hub = if main {
+                self.main_hub().or_else(|| self.admin.fleet.main_hub())
+            } else {
+                None
+            };
+            let full_auto_enabler = main_hub.as_ref().and_then(|hub| hub.full_auto_enabled_by());
+            let effective_level = self
                 .prompting_level()
-                .is_some_and(|level| level >= required_level);
+                .or_else(|| full_auto_enabler.as_ref().map(|p| p.level));
+            let level_satisfied = effective_level.is_some_and(|level| level >= required_level);
             let auto_mode = if main && name != "admin_tokens" && level_satisfied {
-                self.main_hub()
-                    .or_else(|| self.admin.fleet.main_hub())
+                main_hub
                     .filter(|hub| hub.should_auto_approve_tool(name, &args))
                     .map(|hub| hub.approval_mode())
             } else {
                 None
             };
             if let Some(mode) = auto_mode {
+                let mut detail = json!({
+                    "tool": name,
+                    "summary": truncate_detail(&summary),
+                    "allowed": true,
+                    "by": if mode == crate::main_agent::MainApprovalMode::FullAuto {
+                        "auto:full-auto"
+                    } else {
+                        "policy"
+                    },
+                    "source": format!("main-mode:{mode}"),
+                    "on_behalf_of": self.on_behalf_of(),
+                });
+                if mode == crate::main_agent::MainApprovalMode::FullAuto
+                    && let Some(ref enabler) = full_auto_enabler
+                    && let Some(obj) = detail.as_object_mut()
+                {
+                    obj.insert("mode_enabled_by".to_string(), json!(enabler.token_name));
+                }
                 self.admin.audit.ok(
                     "admin_agent.approval",
-                    Self::audit_actor(),
+                    self.audit_actor(),
                     Some(name.to_string()),
-                    json!({
-                        "tool": name,
-                        "summary": truncate_detail(&summary),
-                        "allowed": true,
-                        "by": "policy",
-                        "source": format!("main-mode:{mode}"),
-                        "on_behalf_of": self.on_behalf_of(),
-                    }),
+                    detail,
                 );
             } else {
                 let req_id = format!(
@@ -186,7 +206,7 @@ impl AdminAgent {
                     } else {
                         AuditOutcome::Denied
                     },
-                    Self::audit_actor(),
+                    self.audit_actor(),
                     Some(name.to_string()),
                     json!({
                         "tool": name,
@@ -367,7 +387,7 @@ impl AdminAgent {
         }
     }
 
-    fn get_or_mint_internal_ctl_token(&self) -> Result<String> {
+    pub(super) fn get_or_mint_internal_ctl_token(&self) -> Result<String> {
         let mut guard = self
             .internal_ctl_token
             .lock()
@@ -375,7 +395,11 @@ impl AdminAgent {
         if let Some(ref tok) = *guard {
             return Ok(tok.clone());
         }
-        let tok = self.admin.tokens.register_internal_ctl_token()?;
+        let tok = if self.cfg.policy.main_tools {
+            self.admin.tokens.register_internal_main_ctl_token()?
+        } else {
+            self.admin.tokens.register_internal_ctl_token()?
+        };
         *guard = Some(tok.clone());
         Ok(tok)
     }

@@ -1,6 +1,37 @@
 use super::*;
 
+pub(super) struct MainToolExecGuard {
+    state: Arc<FleetState>,
+    exec_id: String,
+}
+
+impl Drop for MainToolExecGuard {
+    fn drop(&mut self) {
+        self.state
+            .main_tool_execs
+            .lock()
+            .expect("main_tool_execs lock poisoned")
+            .remove(&self.exec_id);
+    }
+}
+
 impl FleetState {
+    pub(super) fn register_main_tool_exec(
+        self: &Arc<Self>,
+        exec_id: &str,
+        worker_id: &str,
+        worker_conn_id: u64,
+    ) -> MainToolExecGuard {
+        self.main_tool_execs
+            .lock()
+            .expect("main_tool_execs lock poisoned")
+            .insert(exec_id.to_string(), (worker_id.to_string(), worker_conn_id));
+        MainToolExecGuard {
+            state: Arc::clone(self),
+            exec_id: exec_id.to_string(),
+        }
+    }
+
     /// Longest remaining time among pending human approvals raised by the given worker
     /// connection, or `None` when that connection has nothing pending.
     ///
@@ -112,20 +143,35 @@ impl FleetState {
                             "reason": "unknown task",
                         });
                     };
-                    let execs = self.execs.lock().expect("execs lock poisoned");
-                    if let Some(exec) = execs.get(exec_id)
-                        && (exec.worker_id != worker.info.id
-                            || exec.worker_conn_id != worker.conn_id)
-                    {
+                    let mismatched_stream = self
+                        .execs
+                        .lock()
+                        .expect("execs lock poisoned")
+                        .get(exec_id)
+                        .is_some_and(|exec| {
+                            exec.worker_id != worker.info.id
+                                || exec.worker_conn_id != worker.conn_id
+                        });
+                    let mismatched_tool_exec = !mismatched_stream
+                        && self
+                            .main_tool_execs
+                            .lock()
+                            .expect("main_tool_execs lock poisoned")
+                            .get(exec_id)
+                            .is_some_and(|(wid, cid)| {
+                                wid != &worker.info.id || *cid != worker.conn_id
+                            });
+                    if mismatched_stream || mismatched_tool_exec {
                         return json!({
                             "decision": "deny",
                             "approval_id": Value::Null,
                             "reason": "unknown exec",
                         });
                     }
-                    // Streamed execs are registered in execs; controller exec fan-out uses
-                    // harness/tool_call and has no entry. In both cases the worker's
-                    // authenticated connection is the only authority needed to queue it.
+                    // Streamed execs are registered in `execs`; Main-origin `harness/tool_call`
+                    // shell execs are registered in `main_tool_execs`. Unknown `exec:*` ids may
+                    // still queue a human approval on the worker's authenticated connection,
+                    // while full-auto auto-allow requires an exact server-issued Main-origin entry.
                     (TaskOwner::Admin(0), None)
                 }
             }
@@ -169,6 +215,21 @@ impl FleetState {
                 }
             },
         };
+
+        if let Some(reply) = self
+            .try_auto_allow_full_auto(
+                worker,
+                &req,
+                owner,
+                &title,
+                timeout_secs,
+                &worker_actor,
+                card.as_ref(),
+            )
+            .await
+        {
+            return reply;
+        }
 
         let (approval_id, created_ms, expires_ms, rx) = {
             let mut approvals = self.approvals.lock().expect("approvals lock poisoned");
@@ -267,18 +328,52 @@ impl FleetState {
 
         let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await;
         if let Some(card) = &card {
-            if matches!(outcome, Ok(Ok(true))) {
-                return match self
-                    .apply_scope(worker, &req.task_id, card, GrantOrigin::Human)
-                    .await
-                {
-                    Ok(()) => json!({ "decision": "allow", "approval_id": approval_id }),
-                    Err(reason) => json!({
-                        "decision": "deny",
-                        "approval_id": approval_id,
-                        "reason": reason,
-                    }),
+            if let Ok(Ok(ref resolution)) = outcome {
+                let (allowed, full_auto_enabler) = match resolution {
+                    ApprovalResolution::Human(allow) => (*allow, None),
+                    ApprovalResolution::FullAuto(enabler) => (true, Some(enabler)),
                 };
+                if allowed {
+                    return match self
+                        .apply_scope(worker, &req.task_id, card, GrantOrigin::Human)
+                        .await
+                    {
+                        Ok(()) => {
+                            if let Some(enabler) = full_auto_enabler {
+                                self.record_full_auto_approval_resolution(
+                                    &approval_id,
+                                    &worker.info.id,
+                                    &req.task_id,
+                                    owner,
+                                    &title,
+                                    true,
+                                    None,
+                                    enabler,
+                                );
+                            }
+                            json!({ "decision": "allow", "approval_id": approval_id })
+                        }
+                        Err(reason) => {
+                            if let Some(enabler) = full_auto_enabler {
+                                self.record_full_auto_approval_resolution(
+                                    &approval_id,
+                                    &worker.info.id,
+                                    &req.task_id,
+                                    owner,
+                                    &title,
+                                    false,
+                                    Some(&reason),
+                                    enabler,
+                                );
+                            }
+                            json!({
+                                "decision": "deny",
+                                "approval_id": approval_id,
+                                "reason": reason,
+                            })
+                        }
+                    };
+                }
             }
             let timed_out = outcome.is_err();
             self.deny_scope(
@@ -298,12 +393,12 @@ impl FleetState {
             );
         }
         match outcome {
-            Ok(Ok(true)) => json!({
+            Ok(Ok(ApprovalResolution::Human(true) | ApprovalResolution::FullAuto(_))) => json!({
                 "decision": "allow",
                 "approval_id": approval_id,
                 "reason": Value::Null,
             }),
-            Ok(Ok(false)) => json!({
+            Ok(Ok(ApprovalResolution::Human(false))) => json!({
                 "decision": "deny",
                 "approval_id": approval_id,
                 "reason": "denied",
@@ -353,6 +448,263 @@ impl FleetState {
                     "approval_id": approval_id,
                     "reason": "timeout",
                 })
+            }
+        }
+    }
+
+    fn is_main_agent_origin_request(
+        &self,
+        hub: &crate::main_agent::MainAgentHub,
+        worker_id: &str,
+        worker_conn_id: u64,
+        task_id: &str,
+        owner: TaskOwner,
+    ) -> bool {
+        if let Some(exec_id) = task_id.strip_prefix("exec:") {
+            if let Some(exec) = self.execs.lock().expect("execs lock poisoned").get(exec_id) {
+                return exec.is_main_origin
+                    && exec.worker_id == worker_id
+                    && exec.worker_conn_id == worker_conn_id;
+            }
+            return self
+                .main_tool_execs
+                .lock()
+                .expect("main_tool_execs lock poisoned")
+                .get(exec_id)
+                .is_some_and(|(wid, cid)| wid == worker_id && *cid == worker_conn_id);
+        }
+        hub.is_main_origin_task(task_id)
+            || matches!(
+                owner,
+                TaskOwner::Ctl(conn_id) if self.is_main_agent_conn(conn_id)
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_full_auto_approval_resolution(
+        &self,
+        approval_id: &str,
+        worker_id: &str,
+        task_id: &str,
+        owner: TaskOwner,
+        title: &str,
+        allowed: bool,
+        reason: Option<&str>,
+        enabler: &crate::admin::auth::AdminPrincipal,
+    ) {
+        let decision = if allowed { "allow" } else { "deny" };
+        self.emit_fleet_event(FleetEvent::WorkerApprovalResolved {
+            approval_id: approval_id.to_string(),
+            worker_id: worker_id.to_string(),
+            allowed,
+            by: "auto:full-auto".to_string(),
+            source: "full-auto".to_string(),
+        });
+        self.emit_task_event(
+            task_id,
+            json!({
+                "type": "permission_resolved",
+                "approval_id": approval_id,
+                "decision": decision,
+                "by": "auto:full-auto",
+                "reason": reason,
+            }),
+        );
+        let actor =
+            AuditActor::new("auto").token(enabler.token_id.clone(), enabler.token_name.clone());
+        let detail = json!({
+            "approval_id": approval_id,
+            "task_id": task_id,
+            "decision": decision,
+            "by": "auto:full-auto",
+            "mode_enabled_by": enabler.token_name,
+            "title": title,
+            "owner": owner,
+        });
+        if allowed {
+            self.audit.ok(
+                "fleet.approval.resolve",
+                actor,
+                Some(worker_id.to_string()),
+                detail,
+            );
+        } else {
+            self.audit.denied(
+                "fleet.approval.resolve",
+                actor,
+                Some(worker_id.to_string()),
+                detail,
+                reason.unwrap_or("denied").to_string(),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_auto_allow_full_auto(
+        self: &Arc<Self>,
+        worker: &Arc<WorkerHandle>,
+        req: &PermissionRequestParams,
+        owner: TaskOwner,
+        title: &str,
+        timeout_secs: u64,
+        worker_actor: &AuditActor,
+        card: Option<&ScopeApproval>,
+    ) -> Option<Value> {
+        let hub = self.main_hub()?;
+        if hub.approval_mode() != crate::main_agent::MainApprovalMode::FullAuto {
+            return None;
+        }
+        let enabler = hub.full_auto_enabled_by()?;
+        if !self.is_main_agent_origin_request(
+            &hub,
+            &worker.info.id,
+            worker.conn_id,
+            &req.task_id,
+            owner,
+        ) {
+            return None;
+        }
+
+        let approval_id = format!("ap-{}", random_hex(16));
+        self.audit.ok(
+            "fleet.approval.request",
+            worker_actor.clone(),
+            Some(worker.info.id.clone()),
+            json!({
+                "approval_id": approval_id,
+                "task_id": req.task_id,
+                "title": title,
+                "kind": req.kind,
+                "timeout_secs": timeout_secs,
+                "auto_resolved": true,
+            }),
+        );
+
+        if let Some(card) = card {
+            return Some(
+                match self
+                    .apply_scope(worker, &req.task_id, card, GrantOrigin::Human)
+                    .await
+                {
+                    Ok(()) => {
+                        self.record_full_auto_approval_resolution(
+                            &approval_id,
+                            &worker.info.id,
+                            &req.task_id,
+                            owner,
+                            title,
+                            true,
+                            None,
+                            &enabler,
+                        );
+                        json!({ "decision": "allow", "approval_id": approval_id })
+                    }
+                    Err(reason) => {
+                        self.record_full_auto_approval_resolution(
+                            &approval_id,
+                            &worker.info.id,
+                            &req.task_id,
+                            owner,
+                            title,
+                            false,
+                            Some(&reason),
+                            &enabler,
+                        );
+                        json!({
+                            "decision": "deny",
+                            "approval_id": approval_id,
+                            "reason": reason,
+                        })
+                    }
+                },
+            );
+        }
+
+        self.record_full_auto_approval_resolution(
+            &approval_id,
+            &worker.info.id,
+            &req.task_id,
+            owner,
+            title,
+            true,
+            None,
+            &enabler,
+        );
+        Some(json!({
+            "decision": "allow",
+            "approval_id": approval_id,
+            "reason": Value::Null,
+        }))
+    }
+
+    /// Auto-approves already-pending worker approvals that originated from the Main Agent
+    /// when `full-auto` is enabled.
+    pub(crate) fn resolve_main_full_auto_pending_approvals(
+        &self,
+        enabler: &crate::admin::auth::AdminPrincipal,
+    ) {
+        let Some(hub) = self.main_hub() else {
+            return;
+        };
+        if hub.approval_mode() != crate::main_agent::MainApprovalMode::FullAuto {
+            return;
+        }
+        let candidates: Vec<(String, String, u64, String, TaskOwner)> = {
+            let approvals = self.approvals.lock().expect("approvals lock poisoned");
+            approvals
+                .values()
+                .map(|a| {
+                    (
+                        a.approval_id.clone(),
+                        a.worker_id.clone(),
+                        a.worker_conn_id,
+                        a.task_id.clone(),
+                        a.owner,
+                    )
+                })
+                .collect()
+        };
+        let matching_ids: Vec<String> = candidates
+            .into_iter()
+            .filter(|(_, worker_id, worker_conn_id, task_id, owner)| {
+                self.is_main_agent_origin_request(&hub, worker_id, *worker_conn_id, task_id, *owner)
+            })
+            .map(|(id, _, _, _, _)| id)
+            .collect();
+        let entries: Vec<ApprovalEntry> = {
+            let mut approvals = self.approvals.lock().expect("approvals lock poisoned");
+            matching_ids
+                .into_iter()
+                .filter_map(|id| approvals.remove(&id))
+                .collect()
+        };
+        for entry in entries {
+            let still_connected = self
+                .workers
+                .lock()
+                .expect("workers lock poisoned")
+                .get(&entry.worker_id)
+                .is_some_and(|w| w.conn_id == entry.worker_conn_id);
+            if !still_connected {
+                continue;
+            }
+            let has_scope = entry.scope.is_some();
+            if entry
+                .reply
+                .send(ApprovalResolution::FullAuto(enabler.clone()))
+                .is_ok()
+                && !has_scope
+            {
+                self.record_full_auto_approval_resolution(
+                    &entry.approval_id,
+                    &entry.worker_id,
+                    &entry.task_id,
+                    entry.owner,
+                    &entry.title,
+                    true,
+                    None,
+                    enabler,
+                );
             }
         }
     }
@@ -427,7 +779,7 @@ impl FleetState {
             return Ok(false);
         }
 
-        let _ = entry.reply.send(allow);
+        let _ = entry.reply.send(ApprovalResolution::Human(allow));
         let decision_str = if allow { "allow" } else { "deny" };
         let by = actor.token_name.clone().or_else(|| actor.role.clone());
         let source = match actor.role.as_deref() {

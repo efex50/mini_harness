@@ -1650,7 +1650,7 @@ export interface MainConfig {
 
 export interface MainModeRequest {
   mode: string;
-  /** Required (`"auto-all"`) when `mode` is `auto-all`. */
+  /** Required (`"auto-all"` or `"full-auto"`) when `mode` is `auto-all` or `full-auto`. */
   confirm?: string;
 }
 

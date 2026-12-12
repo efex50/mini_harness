@@ -870,7 +870,7 @@ export function fetchMainConfig(): Promise<MainConfig> {
 }
 
 /**
- * `confirm` must be `"auto-all"` when `mode` is `auto-all`; it is omitted otherwise.
+ * `confirm` must match `mode` (`"auto-all"` or `"full-auto"`) for dangerous modes; it is omitted otherwise.
  * Return type is assumed to be the updated `MainConfig`; verify against the server response.
  */
 export function setMainMode(mode: string, confirm?: string): Promise<MainConfig> {

@@ -1184,3 +1184,262 @@ async fn valid_fleet_args_still_require_approval() {
     assert_eq!(requests, 1);
     assert_eq!(records(&state, "admin_agent.approval").len(), 1);
 }
+
+#[tokio::test]
+async fn full_auto_caps_human_prompts_at_prompter_level_and_uses_enabler_only_without_prompter() {
+    use crate::main_agent::MainApprovalMode;
+
+    let (dir, state, hub) = main_hub_fixture();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]").unwrap();
+    hub.configure_update(
+        crate::update::UpdateConfig {
+            source_repo: repo.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        dir.path().to_path_buf(),
+    );
+
+    // Operator turn starts both an Admin-gated `update_request` and an Operator-gated `fleet`
+    // call while mode is Ask -> both stay pending.
+    set_principal(hub.agent(), AdminLevel::Operator);
+    let a1 = Arc::clone(hub.agent());
+    let pending_upd = tokio::spawn(async move {
+        a1.handle_admin_tool_call(&json!({
+            "name": "update_request",
+            "arguments": { "action": "request", "mode": "source", "pull": false }
+        }))
+        .await
+        .unwrap()
+    });
+    let a2 = Arc::clone(hub.agent());
+    let pending_fleet = tokio::spawn(async move {
+        a2.handle_admin_tool_call(&json!({
+            "name": "fleet",
+            "arguments": { "action": "exec", "selector": "all", "command": "id" }
+        }))
+        .await
+        .unwrap()
+    });
+    let (upd_req_id, _fleet_req_id) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let list = hub.status().pending_approvals;
+            if list.len() == 2 {
+                let upd = list
+                    .iter()
+                    .find(|p| p.tool == "update_request")
+                    .unwrap()
+                    .req_id
+                    .clone();
+                let flt = list
+                    .iter()
+                    .find(|p| p.tool == "fleet")
+                    .unwrap()
+                    .req_id
+                    .clone();
+                break (upd, flt);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both approvals must become pending");
+
+    // Admin enables FullAuto -> pending Operator-gated `fleet` resolves live, whereas pending
+    // Admin-gated `update_request` remains pending because G11 caps the Operator turn at
+    // Operator level (never elevates to the enabling Admin's level).
+    let admin = principal(AdminLevel::Admin);
+    hub.set_approval_mode_by(MainApprovalMode::FullAuto, Some(admin.clone()))
+        .unwrap();
+    let _fleet_pending_out = tokio::time::timeout(Duration::from_secs(5), pending_fleet)
+        .await
+        .expect("full-auto must resolve pending Operator-gated fleet approval")
+        .unwrap();
+    let remaining = hub.status().pending_approvals;
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining[0].req_id, upd_req_id);
+    assert_eq!(remaining[0].tool, "update_request");
+    assert_eq!(remaining[0].required_level, AdminLevel::Admin);
+
+    // Operator cannot approve the pending Admin-only tool; Admin denial completes it.
+    assert_eq!(
+        hub.agent()
+            .approve(&upd_req_id, true, &principal(AdminLevel::Operator)),
+        ApproveOutcome::Forbidden {
+            required: AdminLevel::Admin,
+        }
+    );
+    assert_eq!(
+        hub.agent().approve(&upd_req_id, false, &admin),
+        ApproveOutcome::Resolved
+    );
+    let denied_upd = pending_upd.await.unwrap();
+    assert_eq!(denied_upd["isError"], true);
+    assert_eq!(denied_upd["output"], "Action denied by operator.");
+
+    // Under FullAuto with an Operator prompt:
+    // - New Admin-only tool (`update_request`) STILL requires human Admin approval.
+    let a3 = Arc::clone(hub.agent());
+    let op_upd = tokio::spawn(async move {
+        a3.handle_admin_tool_call(&json!({
+            "name": "update_request",
+            "arguments": { "action": "request", "mode": "source", "pull": false }
+        }))
+        .await
+        .unwrap()
+    });
+    let op_upd_req = wait_pending(hub.agent()).await;
+    let pending_view = hub.status().pending_approvals;
+    assert_eq!(pending_view.len(), 1);
+    assert_eq!(pending_view[0].tool, "update_request");
+    assert_eq!(pending_view[0].required_level, AdminLevel::Admin);
+    assert_eq!(
+        hub.agent().approve(&op_upd_req, false, &admin),
+        ApproveOutcome::Resolved
+    );
+    assert_eq!(
+        op_upd.await.unwrap()["output"],
+        "Action denied by operator."
+    );
+
+    // - Operator-gated `fleet` and un-gated `provision` auto-approve under Operator prompt.
+    let prov_out = hub
+        .agent()
+        .handle_admin_tool_call(&json!({
+            "name": "provision",
+            "arguments": { "action": "request", "name": "w-full-auto" }
+        }))
+        .await
+        .unwrap();
+    assert_ne!(prov_out["isError"], true, "{prov_out}");
+    let _fleet_out = hub
+        .agent()
+        .handle_admin_tool_call(&json!({
+            "name": "fleet",
+            "arguments": { "action": "exec", "selector": "all", "command": "id" }
+        }))
+        .await
+        .unwrap();
+    assert!(hub.agent().pending_approvals.lock().unwrap().is_empty());
+
+    // System/internal turn with NO human prompter (`active_principal == None`) under FullAuto
+    // uses the enabling Admin's level: both live-switching a pending `update_request` and calling
+    // `update_request` directly auto-approve with `by="auto:full-auto"`.
+    hub.set_approval_mode(MainApprovalMode::Ask).unwrap();
+    *hub.agent().active_principal.lock().unwrap() = None;
+    let a4 = Arc::clone(hub.agent());
+    let sys_pending_upd = tokio::spawn(async move {
+        a4.handle_admin_tool_call(&json!({
+            "name": "update_request",
+            "arguments": { "action": "request", "mode": "source", "pull": false }
+        }))
+        .await
+        .unwrap()
+    });
+    let _sys_req = wait_pending(hub.agent()).await;
+    hub.set_approval_mode_by(MainApprovalMode::FullAuto, Some(admin.clone()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sys_pending_upd)
+        .await
+        .expect("full-auto must resolve un-prompted system update_request using enabler level")
+        .unwrap();
+
+    let _sys_direct_upd = hub
+        .agent()
+        .handle_admin_tool_call(&json!({
+            "name": "update_request",
+            "arguments": { "action": "request", "mode": "source", "pull": false }
+        }))
+        .await
+        .unwrap();
+    assert!(hub.agent().pending_approvals.lock().unwrap().is_empty());
+
+    // Admin-prompted turn under FullAuto also auto-approves Admin-gated tools.
+    set_principal(hub.agent(), AdminLevel::Admin);
+    let _admin_upd = hub
+        .agent()
+        .handle_admin_tool_call(&json!({
+            "name": "update_request",
+            "arguments": { "action": "request", "mode": "source", "pull": false }
+        }))
+        .await
+        .unwrap();
+    assert!(hub.agent().pending_approvals.lock().unwrap().is_empty());
+
+    // Web Admin Agent (`main_tools == false`) NEVER auto-approves even on the same FleetState
+    // while MainAgentHub is in FullAuto, and mints `internal:admin-agent` rather than `internal:main-agent`.
+    let web_agent = AdminAgent::new(state.admin_core(), AdminAgentConfig::default());
+    let tg_agent = AdminAgent::new_for_telegram(state.admin_core(), AdminAgentConfig::default());
+    let loopback: std::net::SocketAddr = "127.0.0.1:7777".parse().unwrap();
+    let main_tok = hub.agent().get_or_mint_internal_ctl_token().unwrap();
+    let web_tok = web_agent.get_or_mint_internal_ctl_token().unwrap();
+    let tg_tok = tg_agent.get_or_mint_internal_ctl_token().unwrap();
+    assert_eq!(
+        state
+            .tokens
+            .authenticate(Role::Ctl, Some(&main_tok), loopback)
+            .unwrap()
+            .token_id,
+        "internal:main-agent"
+    );
+    assert_eq!(
+        state
+            .tokens
+            .authenticate(Role::Ctl, Some(&web_tok), loopback)
+            .unwrap()
+            .token_id,
+        "internal:admin-agent"
+    );
+    assert_eq!(
+        state
+            .tokens
+            .authenticate(Role::Ctl, Some(&tg_tok), loopback)
+            .unwrap()
+            .token_id,
+        "internal:admin-agent"
+    );
+
+    set_principal(&web_agent, AdminLevel::Admin);
+    let wa = Arc::clone(&web_agent);
+    let web_call = tokio::spawn(async move {
+        wa.handle_admin_tool_call(&json!({
+            "name": "fleet",
+            "arguments": { "action": "exec", "selector": "w1", "command": "id" }
+        }))
+        .await
+        .unwrap()
+    });
+    let web_req = wait_pending(&web_agent).await;
+    assert_eq!(
+        web_agent.approve(&web_req, false, &admin),
+        ApproveOutcome::Resolved
+    );
+    assert_eq!(
+        web_call.await.unwrap()["output"],
+        "Action denied by operator."
+    );
+
+    let approval_recs = records(&state, "admin_agent.approval");
+    assert!(
+        approval_recs.iter().any(|r| {
+            r.outcome == AuditOutcome::Ok
+                && r.actor.token_id.as_deref() == Some("internal:main-agent")
+                && r.detail["tool"] == "update_request"
+                && r.detail["by"] == "auto:full-auto"
+                && r.detail["source"] == "main-mode:full-auto"
+        }),
+        "expected full-auto audit for update_request: {approval_recs:?}"
+    );
+    assert!(
+        approval_recs.iter().any(|r| {
+            r.outcome == AuditOutcome::Ok
+                && r.actor.token_id.as_deref() == Some("internal:main-agent")
+                && r.detail["tool"] == "fleet"
+                && r.detail["by"] == "auto:full-auto"
+                && r.detail["source"] == "main-mode:full-auto"
+                && r.detail["mode_enabled_by"] == admin.token_name
+        }),
+        "expected full-auto audit for fleet: {approval_recs:?}"
+    );
+}

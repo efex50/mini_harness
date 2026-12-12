@@ -585,8 +585,9 @@ impl MainAgentHub {
         .to_string())
     }
 
-    /// Runs only after a human approved the call (`required_approval` is always `Admin` and
-    /// `MainApprovalMode` never skips it). The source repository comes from `UpdateConfig`.
+    /// Runs after a human approved the call or while `MainApprovalMode::FullAuto` is active
+    /// (`AutoAll` / `AutoSafe` / `Ask` always require human approval). The source repository comes
+    /// from `UpdateConfig`.
     fn update_request_tool(
         &self,
         args: &Value,
@@ -604,7 +605,14 @@ impl MainAgentHub {
             .as_ref()
             .map(|p| p.token_id.as_str())
             .unwrap_or("unknown");
-        let approved_by = format!("human approval (prompted by {prompted_by})");
+        let approved_by = if self.approval_mode() == super::MainApprovalMode::FullAuto {
+            let enabler = self
+                .full_auto_principal_name()
+                .unwrap_or_else(|| "admin".to_string());
+            format!("full-auto (enabled by {enabler}; prompted by {prompted_by})")
+        } else {
+            format!("human approval (prompted by {prompted_by})")
+        };
         let mut summary = mode.summary();
         // `submit_update` pins and re-reads HEAD itself; this is only for the audit trail.
         let head = matches!(mode, crate::update::UpdateMode::Source { .. })

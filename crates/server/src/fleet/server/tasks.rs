@@ -15,8 +15,18 @@ pub(super) fn send_worker_cancel(worker: &Arc<WorkerHandle>, task_id: &str) {
 }
 
 impl FleetState {
+    pub(super) fn is_main_agent_conn(&self, conn_id: u64) -> bool {
+        self.registry
+            .list()
+            .into_iter()
+            .any(|c| c.conn_id == conn_id && c.token_id == INTERNAL_MAIN_AGENT_TOKEN_ID)
+    }
+
     /// Removes a task entry and kills its ACP sessions. Returns whether it was still present.
     pub(super) fn finish_task(&self, task_id: &str) -> bool {
+        if let Some(hub) = self.main_hub() {
+            hub.unregister_main_origin_task(task_id);
+        }
         self.scope_ledger
             .lock()
             .expect("scope ledger lock poisoned")
@@ -162,6 +172,16 @@ impl FleetState {
         })?
         .map_err(|_| (-32000, "ACP semaphore closed".to_string()))?;
 
+        let is_main_origin = match owner {
+            TaskOwner::Ctl(conn_id) => self.is_main_agent_conn(conn_id),
+            TaskOwner::Admin(_) => false,
+        } || project.as_ref().is_some_and(|p| {
+            matches!(
+                self.project_gate.holder(&p.project_id),
+                Some(crate::project_gate::GateHolder::MainHandoff { .. })
+            )
+        });
+
         let task_id = format!("t-{}", self.task_seq.fetch_add(1, Ordering::Relaxed));
         let ticket = random_hex(16);
         let (events_tx, events_rx) = mpsc::channel::<Value>(EVENT_CHANNEL_BOUND);
@@ -186,6 +206,9 @@ impl FleetState {
                 project_id: project.as_ref().map(|p| p.project_id.clone()),
             },
         );
+        if is_main_origin && let Some(hub) = self.main_hub() {
+            hub.register_main_origin_task(&task_id);
+        }
 
         // From here on the handle owns the entry: early returns drop it, which cleans up.
         let mut handle = TaskHandle {

@@ -380,6 +380,10 @@ impl AdminAgent {
             && cur != requested_backend
             && let Err(err) = self.reset_inner(false).await
         {
+            *self
+                .active_principal
+                .lock()
+                .expect("active_principal lock poisoned") = None;
             self.busy.store(false, Ordering::SeqCst);
             return Err(err);
         }
@@ -460,6 +464,10 @@ impl AdminAgent {
         }
 
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        *self
+            .active_principal
+            .lock()
+            .expect("active_principal lock poisoned") = None;
         self.reject_all_pending_approvals(false);
         lock_or_recover(&self.attachments, "attachments").clear();
 
@@ -513,6 +521,11 @@ impl AdminAgent {
                 if !self.completed
                     && self.agent.turn_generation.load(Ordering::SeqCst) == self.turn_gen
                 {
+                    *self
+                        .agent
+                        .active_principal
+                        .lock()
+                        .expect("active_principal lock poisoned") = None;
                     *lock_or_recover(&self.agent.active_turn_abort, "active_turn_abort") = None;
                     self.agent.turn_started_at_ms.store(0, Ordering::SeqCst);
                     self.agent.busy.store(false, Ordering::SeqCst);
@@ -548,6 +561,10 @@ impl AdminAgent {
             return;
         }
 
+        *self
+            .active_principal
+            .lock()
+            .expect("active_principal lock poisoned") = None;
         *lock_or_recover(&self.active_turn_abort, "active_turn_abort") = None;
         self.turn_started_at_ms.store(0, Ordering::SeqCst);
         self.busy.store(false, Ordering::SeqCst);
@@ -849,12 +866,17 @@ impl AdminAgent {
 
         let conn_id = self.admin.fleet.next_conn_id();
         let (kill_tx, mut kill_rx) = watch::channel(false);
+        let (token_id, token_name) = if self.cfg.policy.main_tools {
+            (INTERNAL_MAIN_AGENT_TOKEN_ID, "Main Agent")
+        } else {
+            (INTERNAL_ADMIN_AGENT_TOKEN_ID, "Admin Agent")
+        };
         let conn_guard = self.admin.registry.register(ConnEntry {
             conn_id,
             kind: ConnKind::AdminAgent,
             peer: "127.0.0.1:0".parse().expect("valid loopback addr"),
-            token_id: "internal:admin-agent".to_string(),
-            token_name: "Admin Agent".to_string(),
+            token_id: token_id.to_string(),
+            token_name: token_name.to_string(),
             connected_at: Instant::now(),
             kill: kill_tx,
         });
