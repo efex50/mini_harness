@@ -81,6 +81,8 @@ pub struct ServeConfig {
     pub remote_idle_release_secs: Option<u64>,
     pub remote_use_accounts: Option<bool>,
     pub remote_allow_account_pin: Option<bool>,
+    /// Interval in seconds between enabled-account health probes (`0` disables; default `3600`).
+    pub account_health_interval_secs: Option<u64>,
     /// Default timeout in seconds for Middle Manager handoffs and direct project turns (`0` = unlimited).
     pub manager_timeout_secs: Option<u64>,
     pub allow_agent_tools: Option<bool>,
@@ -544,6 +546,9 @@ impl ServeConfig {
             "remote_idle_release_secs" => self.remote_idle_release_secs = Some(uint(value)?),
             "remote_use_accounts" => self.remote_use_accounts = Some(boolean(value)?),
             "remote_allow_account_pin" => self.remote_allow_account_pin = Some(boolean(value)?),
+            "account_health_interval_secs" => {
+                self.account_health_interval_secs = Some(uint(value)?);
+            }
             "manager_timeout_secs" => self.manager_timeout_secs = Some(uint(value)?),
             "allow_agent_tools" => self.allow_agent_tools = Some(boolean(value)?),
             "admin_agent_autoapprove" => self.admin_agent_autoapprove = Some(boolean(value)?),
@@ -948,5 +953,20 @@ vision = "claude/opus"
 
         assert!(ServeConfig::parse("remote_use_accounts = \"yes\"\n").is_err());
         assert!(ServeConfig::parse("remote_allow_account_pin = 1\n").is_err());
+    }
+
+    #[test]
+    fn account_health_interval_parses_uint_and_zero() {
+        let defaults = ServeConfig::parse("listen = \"127.0.0.1:1\"\n").unwrap();
+        assert_eq!(defaults.account_health_interval_secs, None);
+
+        let off = ServeConfig::parse("account_health_interval_secs = 0\n").unwrap();
+        assert_eq!(off.account_health_interval_secs, Some(0));
+
+        let custom = ServeConfig::parse("account_health_interval_secs = 1800\n").unwrap();
+        assert_eq!(custom.account_health_interval_secs, Some(1800));
+
+        assert!(ServeConfig::parse("account_health_interval_secs = -1\n").is_err());
+        assert!(ServeConfig::parse("account_health_interval_secs = \"1h\"\n").is_err());
     }
 }

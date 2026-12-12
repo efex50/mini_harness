@@ -1274,6 +1274,100 @@ fn refresh_log() -> &'static Mutex<HashMap<String, u64>> {
     LOG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn mark_refreshed(account: &str) {
+    lock_or_recover(refresh_log(), "account-refresh-log").insert(account.to_string(), now_secs());
+}
+
+/// Health status of a single enabled account (never retains raw CLI output or credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountHealth {
+    pub name: String,
+    pub backend: AccountBackend,
+    pub logged_in: bool,
+    /// Unix timestamp in seconds when the Claude login expires (`None` for AGY or when absent).
+    pub login_expires_at: Option<u64>,
+}
+
+fn extract_claude_json(detail: &str) -> Option<serde_json::Value> {
+    let trimmed = detail.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && v.is_object()
+    {
+        return Some(v);
+    }
+    let mut fallback = None;
+    for (idx, _) in detail.match_indices('{') {
+        let mut stream =
+            serde_json::Deserializer::from_str(&detail[idx..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(v)) = stream.next()
+            && v.is_object()
+        {
+            if v.get("loggedIn").is_some() || v.get("loginExpiresAt").is_some() {
+                return Some(v);
+            }
+            if fallback.is_none() {
+                fallback = Some(v);
+            }
+        }
+    }
+    fallback
+}
+
+/// Classifies the output of an `isolation::check` command (`claude auth status` / `agy usage`)
+/// into `(logged_in, login_expires_at)`. Never retains or returns the raw `detail` string.
+pub fn classify_check(backend: AccountBackend, success: bool, detail: &str) -> (bool, Option<u64>) {
+    match backend {
+        AccountBackend::Agy => (success, None),
+        AccountBackend::Claude => {
+            let json = extract_claude_json(detail);
+            let json_logged_out = json
+                .as_ref()
+                .and_then(|v| v.get("loggedIn"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false);
+            let logged_in =
+                success && !super::isolation::reports_logged_out(detail) && !json_logged_out;
+            let login_expires_at = if logged_in {
+                json.as_ref()
+                    .and_then(|v| v.get("loginExpiresAt"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| iso_at(s.trim().as_bytes()))
+            } else {
+                None
+            };
+            (logged_in, login_expires_at)
+        }
+    }
+}
+
+/// Probes every enabled account with the zero-LLM-token [`super::isolation::check`], extracts
+/// Claude `loginExpiresAt` when present (discarding the raw detail), and records each probe in the
+/// in-process refresh log so [`refresh_idle_accounts`] does not double-run. Never spawns host
+/// processes under `cfg!(test)`.
+pub async fn probe_account_health(store: &AccountStore) -> Vec<AccountHealth> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let Ok(accounts) = store.list() else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for account in accounts.into_iter().filter(|a| a.enabled) {
+        let (logged_in, login_expires_at) = match super::isolation::check(store, &account).await {
+            Ok(report) => classify_check(account.backend, report.logged_in, &report.detail),
+            Err(_) => (false, None),
+        };
+        mark_refreshed(&account.name);
+        results.push(AccountHealth {
+            name: account.name,
+            backend: account.backend,
+            logged_in,
+            login_expires_at,
+        });
+    }
+    results
+}
+
 /// Refreshes the credentials of enabled accounts that have been idle for `idle_secs`, using the
 /// zero-token `isolation::check` (`claude auth status` / `agy usage`). An account counts as active
 /// when it has a usage bucket or a refresh more recent than the window. Returns how many checks
@@ -1299,8 +1393,7 @@ pub async fn refresh_idle_accounts(store: &AccountStore, idle_secs: u64) -> usiz
             continue;
         }
         let ok = super::isolation::check(store, account).await.is_ok();
-        lock_or_recover(refresh_log(), "account-refresh-log")
-            .insert(account.name.clone(), now_secs());
+        mark_refreshed(&account.name);
         if ok {
             refreshed += 1;
         }

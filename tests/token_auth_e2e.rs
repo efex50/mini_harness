@@ -58,6 +58,7 @@ async fn spawn_in_process_server() -> TestServer {
         idle_release: std::time::Duration::ZERO,
         remote_use_accounts: true,
         remote_allow_account_pin: true,
+        ..Default::default()
     };
 
     let task = tokio::spawn(async move {
@@ -411,6 +412,7 @@ async fn run_server_with_state_shares_admin_core_and_disconnects_single_conn() {
         idle_release: std::time::Duration::ZERO,
         remote_use_accounts: true,
         remote_allow_account_pin: true,
+        ..Default::default()
     };
 
     let task = tokio::spawn(async move {

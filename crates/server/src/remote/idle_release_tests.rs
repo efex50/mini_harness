@@ -71,6 +71,7 @@ async fn start(mode: &str, idle_release: Duration) -> Server {
         idle_release,
         remote_use_accounts: true,
         remote_allow_account_pin: true,
+        ..Default::default()
     };
     tokio::spawn(serve_with_listener(listener, cfg, Arc::clone(&state)));
     Server {

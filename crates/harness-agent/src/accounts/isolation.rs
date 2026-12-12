@@ -70,7 +70,7 @@ pub async fn check(store: &AccountStore, account: &Account) -> anyhow::Result<Ch
     })
 }
 
-fn reports_logged_out(output: &str) -> bool {
+pub(super) fn reports_logged_out(output: &str) -> bool {
     let compact: String = output.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains("\"loggedIn\":false")
 }

@@ -77,6 +77,7 @@ async fn spawn_harness_custom(
         idle_release: std::time::Duration::ZERO,
         remote_use_accounts: true,
         remote_allow_account_pin: true,
+        ..Default::default()
     };
     let fleet_task = tokio::spawn(async move {
         let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;
@@ -3145,6 +3146,7 @@ async fn pending_approval_admin_endpoints_and_rbac() {
         idle_release: std::time::Duration::ZERO,
         remote_use_accounts: true,
         remote_allow_account_pin: true,
+        ..Default::default()
     };
     let fleet_task = tokio::spawn(async move {
         let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;
@@ -5767,6 +5769,7 @@ async fn spawn_harness_with_agent_cmd(tempdir: TempDir, custom_cmd: String) -> H
         idle_release: std::time::Duration::ZERO,
         remote_use_accounts: true,
         remote_allow_account_pin: true,
+        ..Default::default()
     };
     let fleet_task = tokio::spawn(async move {
         let _ = serve_with_listener(fleet_listener, srv_cfg, state).await;

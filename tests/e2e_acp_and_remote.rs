@@ -606,6 +606,7 @@ async fn server_config_can_be_constructed() {
         idle_release: std::time::Duration::ZERO,
         remote_use_accounts: true,
         remote_allow_account_pin: true,
+        ..Default::default()
     };
     let _ = run_server;
 }
@@ -1424,6 +1425,7 @@ async fn e2e_remote_connect_with_role_and_pinned_account() {
         idle_release: Duration::ZERO,
         remote_use_accounts: true,
         remote_allow_account_pin: true,
+        ..Default::default()
     };
     let settings = HarnessSettings {
         subagent_default_backend: Some("claude".into()),

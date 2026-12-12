@@ -17,13 +17,14 @@ use super::router::{
     with_parent_account, with_parent_account_policy,
 };
 use super::usage::{
-    AccountUsage, QuotaBucket, QuotaSnapshot, QuotaWindows, UsageWindow, account_needs_refresh,
-    claude_usage_outcome, exhausted_accounts, format_account_usage_text, format_quota_bar,
-    format_reset_in, fresh_quota_windows_for_model, is_quota_error, load_quota_snapshots,
-    note_failure, note_failure_capped, parse_agy_usage_tsv, parse_claude_oauth_usage_json,
-    parse_deepseek_balance_json, parse_reset_time, quota_score, quota_view, quota_windows,
-    record_at, refresh_idle_accounts, refresh_quota_cache, seed_quota, store_quota_snapshot,
-    usage_report, windows_at, with_cached_fallback,
+    AccountHealth, AccountUsage, QuotaBucket, QuotaSnapshot, QuotaWindows, UsageWindow,
+    account_needs_refresh, classify_check, claude_usage_outcome, exhausted_accounts,
+    format_account_usage_text, format_quota_bar, format_reset_in, fresh_quota_windows_for_model,
+    is_quota_error, load_quota_snapshots, note_failure, note_failure_capped, parse_agy_usage_tsv,
+    parse_claude_oauth_usage_json, parse_deepseek_balance_json, parse_reset_time,
+    probe_account_health, quota_score, quota_view, quota_windows, record_at, refresh_idle_accounts,
+    refresh_quota_cache, seed_quota, store_quota_snapshot, usage_report, windows_at,
+    with_cached_fallback,
 };
 use super::weight::{
     CacheRobinSettings, QUOTA_FACTOR_FLOOR, account_weight, explain_cache_robin,
@@ -3314,4 +3315,78 @@ async fn cache_robin_parent_account_policy_auto_parent_spread_and_reserve() {
     .unwrap()
     .name;
     assert_eq!(picked_via_select, "efe-gemini");
+}
+
+#[test]
+fn classify_check_handles_claude_and_agy_outcomes() {
+    // Claude logged in with ISO-8601 loginExpiresAt and extra PII fields (discarded).
+    let claude_ok = r#"{
+        "loggedIn": true,
+        "authMethod": "oauth_token",
+        "email": "user@example.com",
+        "orgId": "org_12345",
+        "loginExpiresAt": "2027-01-08T05:13:30.941Z"
+    }"#;
+    assert_eq!(
+        classify_check(Claude, true, claude_ok),
+        (true, Some(1_799_385_210))
+    );
+
+    // Claude logged in without loginExpiresAt.
+    assert_eq!(
+        classify_check(Claude, true, r#"{"loggedIn": true}"#),
+        (true, None)
+    );
+
+    // Claude JSON preceded/followed by stderr noise still parses loginExpiresAt.
+    let noisy = "warning: something\n{\"loggedIn\":true,\"loginExpiresAt\":\"2027-01-08T05:13:30.941Z\"}\ndone\n";
+    assert_eq!(
+        classify_check(Claude, true, noisy),
+        (true, Some(1_799_385_210))
+    );
+
+    // Claude reporting loggedIn:false even on exit 0 => logged_in=false, no expiry.
+    let logged_out = r#"{"loggedIn": false, "loginExpiresAt": "2027-01-08T05:13:30.941Z"}"#;
+    assert_eq!(classify_check(Claude, true, logged_out), (false, None));
+    assert_eq!(
+        classify_check(Claude, true, "{\"loggedIn\":\n  false}"),
+        (false, None)
+    );
+
+    // AGY success vs failure (never parses Claude expiry).
+    assert_eq!(
+        classify_check(
+            Agy,
+            true,
+            "Gemini Models\tFive Hour\t100%\t2027-01-08T05:13:30.941Z"
+        ),
+        (true, None)
+    );
+    assert_eq!(
+        classify_check(Agy, false, "token revoked / login failed"),
+        (false, None)
+    );
+
+    // Garbage detail: never panics; bad loginExpiresAt ignored; failure => logged_in=false.
+    assert_eq!(
+        classify_check(
+            Claude,
+            true,
+            r#"{"loggedIn":true,"loginExpiresAt":"not-an-iso-date"}"#
+        ),
+        (true, None)
+    );
+    assert_eq!(classify_check(Claude, true, "<<<garbage>>>"), (true, None));
+    assert_eq!(
+        classify_check(Claude, false, "<<<garbage>>>"),
+        (false, None)
+    );
+}
+
+#[tokio::test]
+async fn probe_account_health_is_noop_in_tests_even_with_enabled_accounts() {
+    let (_dir, store) = temp_store();
+    let _acc = enabled(&store, "work", Claude);
+    let results: Vec<AccountHealth> = probe_account_health(&store).await;
+    assert!(results.is_empty());
 }

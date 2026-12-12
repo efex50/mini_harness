@@ -47,6 +47,27 @@ pub struct ServerConfig {
     pub remote_use_accounts: bool,
     /// Allow authenticated `connect` clients to pin a specific server account.
     pub remote_allow_account_pin: bool,
+    /// Interval in seconds between enabled-account health probes (`0` disables; default `3600`).
+    pub account_health_interval_secs: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:7878".to_string(),
+            token: None,
+            default_backend: BackendPreset::Agy,
+            custom_cmd: None,
+            allow_agent_tools: false,
+            fleet: FleetServerConfig::default(),
+            tls: None,
+            idle_release: Duration::from_secs(DEFAULT_IDLE_RELEASE_SECS),
+            remote_use_accounts: true,
+            remote_allow_account_pin: true,
+            account_health_interval_secs:
+                crate::account_health::DEFAULT_ACCOUNT_HEALTH_INTERVAL_SECS,
+        }
+    }
 }
 
 /// Default of `--remote-idle-release-secs`.

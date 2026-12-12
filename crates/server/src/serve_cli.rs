@@ -115,6 +115,10 @@ pub struct ServeArgs {
           default_missing_value = "true", value_parser = BoolishValueParser::new())]
     pub remote_allow_account_pin: Option<bool>,
 
+    /// Seconds between enabled-account health probes with Telegram alerts (0 disables; default: 3600)
+    #[arg(long = "account-health-interval-secs", value_name = "SECS")]
+    pub account_health_interval_secs: Option<u64>,
+
     #[arg(long, hide = true)]
     pub heartbeat_secs: Option<u64>,
 
@@ -561,6 +565,10 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
             .remote_allow_account_pin
             .or(file.remote_allow_account_pin)
             .unwrap_or(true),
+        account_health_interval_secs: args
+            .account_health_interval_secs
+            .or(file.account_health_interval_secs)
+            .unwrap_or(crate::account_health::DEFAULT_ACCOUNT_HEALTH_INTERVAL_SECS),
     };
 
     let admin_token = token_from(args.admin_token, file.admin_token_file.as_deref())?;
@@ -888,7 +896,19 @@ pub async fn run(
             main.configure_update(update, data_dir.clone());
             // Reports the result of an update that restarted this server (consumed once).
             tokio::spawn(crate::update::pending::notify_after_restart(
-                data_dir, main, tg_hub,
+                data_dir,
+                main,
+                tg_hub.clone(),
+            ));
+        }
+        if server.account_health_interval_secs > 0
+            && let Ok(account_store) = harness_agent::accounts::AccountStore::open_default()
+        {
+            tokio::spawn(crate::account_health::run_monitor(
+                account_store,
+                Duration::from_secs(server.account_health_interval_secs),
+                tg_hub,
+                state.admin_core().audit,
             ));
         }
     }
@@ -1230,5 +1250,32 @@ mod tests {
         .unwrap();
         assert!(cli_plan.server.remote_use_accounts);
         assert!(cli_plan.server.remote_allow_account_pin);
+    }
+
+    #[test]
+    fn account_health_interval_defaults_3600_and_respects_config_and_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("tokens.json");
+        let cfg_path = dir.path().join("serve.toml");
+        write_new_private(&cfg_path, b"account_health_interval_secs = 0\n").unwrap();
+
+        let default_plan =
+            resolve(parse(&["--token-store", store.to_str().unwrap()]), None).unwrap();
+        assert_eq!(default_plan.server.account_health_interval_secs, 3600);
+
+        let file_plan = resolve(parse(&["--config", cfg_path.to_str().unwrap()]), None).unwrap();
+        assert_eq!(file_plan.server.account_health_interval_secs, 0);
+
+        let cli_plan = resolve(
+            parse(&[
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--account-health-interval-secs",
+                "900",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cli_plan.server.account_health_interval_secs, 900);
     }
 }

@@ -196,6 +196,7 @@ tools/fleet.rs exposes the list/exec/tool/prompt subset as the fleet MCP tool. s
 - Resume rebinding: an unpinned `-r <session>` bound to a cooling or exhausted account moves to another healthy account of the same family; `session/load` fails on the other account's home, so the ACP layer falls back to `session/new` plus jsonl history replay, and a status event names both accounts. With no healthy alternative, or with a pinned account, the binding is kept.
 - One-shot exit code: the CLI `-p` path exits with `accounts::QUOTA_EXIT_CODE` (75, `EX_TEMPFAIL`) when the run ended with an `InBandQuotaError`.
 - Shared launch helper (`accounts/launch.rs`): `plan_account_launch` / `plan_account_launch_with_store` unify local and remote server account selection, quota-cache refresh, and command wrapping; `validate_pinned_account` validates a pinned account name/family/enabled state without acquiring a lease (for early remote handshake checks).
+- Zero-token health probe (`accounts/usage.rs`): `probe_account_health` runs `isolation::check` on each enabled account, classifies outcomes via `classify_check` (parsing Claude `loginExpiresAt` with `iso_at` while discarding raw CLI details/PII), returns `AccountHealth`, and updates `refresh_log()` so `refresh_idle_accounts` does not double-run; `cfg!(test)` never spawns host processes.
 
 #### Weighted `cache_robin` (default strategy)
 

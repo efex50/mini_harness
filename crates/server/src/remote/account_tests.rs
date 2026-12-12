@@ -292,6 +292,7 @@ async fn start_server(
         idle_release: opts.idle_release,
         remote_use_accounts: opts.remote_use_accounts,
         remote_allow_account_pin: opts.remote_allow_account_pin,
+        ..Default::default()
     };
     let task = tokio::spawn(serve_with_listener_and_accounts(
         listener,
