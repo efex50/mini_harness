@@ -413,13 +413,26 @@ fn find_unix(text: &str, now: u64) -> Option<u64> {
 /// Records a quota failure: the account is cooled down until the reset time it reports, or 15
 /// minutes when it reports none. Existing longer cooldowns are kept.
 pub fn note_failure(store: &AccountStore, account: &str, detail: &str) {
+    note_failure_capped(
+        store,
+        account,
+        detail,
+        Duration::from_secs(MAX_COOLDOWN_SECS),
+    );
+}
+
+/// Records a quota failure, capping any inferred cooldown duration at `max`.
+///
+/// Existing longer cooldowns are kept.
+pub fn note_failure_capped(store: &AccountStore, account: &str, detail: &str, max: Duration) {
     if !is_quota_error(detail) {
         return;
     }
+    let max_secs = max.as_secs().min(MAX_COOLDOWN_SECS);
     let now = now_secs();
     let until = parse_reset_time(detail, now)
         .unwrap_or(now.saturating_add(DEFAULT_COOLDOWN_SECS))
-        .min(now.saturating_add(MAX_COOLDOWN_SECS));
+        .min(now.saturating_add(max_secs));
     if let Err(err) = set_cooldown(store, account, until) {
         tracing::warn!(account, "failed to record account cooldown: {err:#}");
     }

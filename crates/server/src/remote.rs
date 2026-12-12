@@ -16,13 +16,21 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::acp::types::{is_harness_mcp_tool, mcp_server_stdio};
-use crate::config::{BackendPreset, resolve_backend_command};
+use crate::config::{BackendPreset, parse_backend_name, resolve_backend_command};
+use crate::fleet::audit::AuditActor;
 use crate::fleet::proto::{CtlHello, FirstLine, FleetServerConfig, WorkerHello, read_line_capped};
 use crate::fleet::registry::{ConnEntry, ConnKind};
 use crate::fleet::server::{FleetState, handle_ctl, handle_worker_with_tls};
 use crate::fleet::tokens::Role;
 use crate::remote_slot::{ConnState, SessionState, is_heartbeat};
+use crate::settings::HarnessSettings;
 use crate::tools::HARNESS_MCP_SERVER_NAME;
+use crate::tools::roles::{self, BackendHealth, ModelSource};
+use harness_agent::accounts::{
+    self, AccountBackend, AccountLease, AccountStore, AccountStrategy, FamilyHealth, LaunchPlan,
+};
+use harness_core::fleet::redact::{redact_secrets, redact_secrets_with_extra};
+use serde::Serialize;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -35,6 +43,10 @@ pub struct ServerConfig {
     pub tls: Option<crate::tls::TlsServerOptions>,
     /// C16: an idle `connect` client gives its ACP slot back after this long; zero disables.
     pub idle_release: Duration,
+    /// Route remote `connect` sessions through server-side provider accounts when configured.
+    pub remote_use_accounts: bool,
+    /// Allow authenticated `connect` clients to pin a specific server account.
+    pub remote_allow_account_pin: bool,
 }
 
 /// Default of `--remote-idle-release-secs`.
@@ -43,6 +55,8 @@ pub const DEFAULT_IDLE_RELEASE_SECS: u64 = 300;
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_BUFFERED: usize = 256;
+/// Upper bound on account cooldowns inferred from remote agent errors/warnings.
+const REMOTE_COOLDOWN_MAX: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Deserialize)]
 struct HelloMessage {
@@ -61,6 +75,238 @@ struct HelloMessage {
     /// Opt-in tools the client serves; only `scope_request` is honored.
     #[serde(default)]
     extra_tools: Vec<String>,
+    /// Optional role spec (`coder`, `fast`, `designer`, `research`, or `role/backend`).
+    #[serde(default)]
+    role: Option<String>,
+    /// Optional explicit model override (used for role resolution & cache_robin affinity).
+    #[serde(default)]
+    model: Option<String>,
+    /// Optional explicit reasoning/effort override.
+    #[serde(default)]
+    reasoning: Option<String>,
+    /// Optional pinned server account name (select-only, never mutates accounts).
+    #[serde(default)]
+    account: Option<String>,
+    /// Optional non-binding parent account hint for remote subagent `cache_robin` affinity.
+    #[serde(default)]
+    parent_account: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WelcomeOk {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    ok: bool,
+    backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role_fallback: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+}
+
+struct RemoteSelection {
+    backend: BackendPreset,
+    model: Option<String>,
+    reasoning: Option<String>,
+    role: Option<String>,
+    role_fallback: Option<String>,
+    role_note: Option<String>,
+}
+
+fn clean_opt(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn normalize_role_arg(raw: &str) -> String {
+    let (role, backend) = roles::split_role_spec(raw);
+    let canonical = match role.as_str() {
+        "middle_manager" | "middle-manager" => "coder",
+        other => other,
+    };
+    match backend {
+        Some(b) => format!("{canonical}/{b}"),
+        None => canonical.to_string(),
+    }
+}
+
+fn effective_account_store(injected: Option<&AccountStore>) -> Option<AccountStore> {
+    if let Some(store) = injected {
+        return Some(store.clone());
+    }
+    if cfg!(test) {
+        None
+    } else {
+        AccountStore::open_default().ok()
+    }
+}
+
+fn effective_harness_settings(injected: Option<&HarnessSettings>) -> HarnessSettings {
+    if let Some(settings) = injected {
+        return settings.clone();
+    }
+    if cfg!(test) {
+        HarnessSettings::default()
+    } else {
+        crate::settings::load_settings()
+    }
+}
+
+fn scrub_remote_error(message: &str, account_store: Option<&AccountStore>) -> String {
+    let store_root = account_store.map(|s| s.root().to_string_lossy().into_owned());
+    let default_root = if cfg!(test) {
+        None
+    } else {
+        harness_core::paths::accounts_dir().map(|p| p.to_string_lossy().into_owned())
+    };
+    let mut extras: Vec<&str> = Vec::new();
+    if let Some(ref root) = store_root {
+        extras.push(root.as_str());
+    }
+    if let Some(ref root) = default_root {
+        extras.push(root.as_str());
+    }
+    if extras.is_empty() {
+        redact_secrets(message)
+    } else {
+        redact_secrets_with_extra(message, &extras)
+    }
+}
+
+fn scrub_json_strings(val: &mut Value, account_store: Option<&AccountStore>) -> bool {
+    match val {
+        Value::String(s) => {
+            let scrubbed = scrub_remote_error(s, account_store);
+            if scrubbed != *s {
+                *s = scrubbed;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= scrub_json_strings(item, account_store);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for v in map.values_mut() {
+                changed |= scrub_json_strings(v, account_store);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+async fn send_welcome_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &str,
+    account_store: Option<&AccountStore>,
+) {
+    let scrubbed = scrub_remote_error(message, account_store);
+    let _ = write_json_line(
+        writer,
+        &json!({ "type": "welcome", "ok": false, "error": scrubbed }),
+    )
+    .await;
+}
+
+fn raw_launch_plan(program: &str, args: &[String]) -> LaunchPlan {
+    LaunchPlan {
+        program: program.to_string(),
+        args: args.to_vec(),
+        label_program: program.to_string(),
+        label_args: args.to_vec(),
+        env_set: Vec::new(),
+        env_remove: Vec::new(),
+    }
+}
+
+fn resolve_remote_selection(
+    hello: &HelloMessage,
+    cfg: &ServerConfig,
+    settings: &HarnessSettings,
+    account_store: Option<&AccountStore>,
+) -> Result<RemoteSelection> {
+    let role_input = clean_opt(hello.role.clone());
+    let model_input = clean_opt(hello.model.clone());
+    let reasoning_input = clean_opt(hello.reasoning.clone());
+    let backend_str = hello.backend.map(|b| b.to_string());
+
+    if let Some(raw_role) = role_input {
+        let normalized_role = normalize_role_arg(&raw_role);
+        let has_cmd = cfg.custom_cmd.is_some();
+        let health = |id: &str| -> BackendHealth {
+            if !roles::backend_command_installed(id) {
+                return BackendHealth::Missing;
+            }
+            if id == "opencode" || !cfg.remote_use_accounts {
+                return BackendHealth::Ready;
+            }
+            let Some(store) = account_store else {
+                return BackendHealth::Ready;
+            };
+            let Some(family) = parse_backend_name(id)
+                .ok()
+                .and_then(AccountBackend::from_preset)
+            else {
+                return BackendHealth::Ready;
+            };
+            match accounts::family_health(store, family) {
+                FamilyHealth::Ready => BackendHealth::Ready,
+                FamilyHealth::Cooling { reset_in_secs } => BackendHealth::Degraded(format!(
+                    "{id}: all accounts cooling down (reset in {reset_in_secs}s)"
+                )),
+                FamilyHealth::Disabled => {
+                    BackendHealth::Degraded(format!("{id}: all accounts disabled"))
+                }
+            }
+        };
+        let sel = roles::resolve_role_with(
+            Some(&normalized_role),
+            backend_str.as_deref(),
+            model_input.as_deref(),
+            reasoning_input.as_deref(),
+            has_cmd,
+            settings,
+            health,
+        )?;
+        let backend = match sel.backend.as_deref() {
+            Some(raw) => parse_backend_name(raw)?,
+            None => hello.backend.unwrap_or(cfg.default_backend),
+        };
+        let role_fallback = (sel.role != roles::ROLE_CUSTOM
+            && sel.model_source != ModelSource::Explicit)
+            .then(|| sel.role.clone());
+        Ok(RemoteSelection {
+            backend,
+            model: sel.model,
+            reasoning: sel.reasoning,
+            role: Some(sel.role),
+            role_fallback,
+            role_note: sel.note,
+        })
+    } else {
+        Ok(RemoteSelection {
+            backend: hello.backend.unwrap_or(cfg.default_backend),
+            model: model_input,
+            reasoning: reasoning_input,
+            role: None,
+            role_fallback: None,
+            role_note: None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -103,11 +349,22 @@ pub async fn serve_with_listener(
     cfg: ServerConfig,
     state: Arc<FleetState>,
 ) -> Result<()> {
+    serve_with_listener_and_accounts(listener, cfg, state, None, None).await
+}
+
+pub async fn serve_with_listener_and_accounts(
+    listener: TcpListener,
+    cfg: ServerConfig,
+    state: Arc<FleetState>,
+    account_store: Option<AccountStore>,
+    harness_settings: Option<HarnessSettings>,
+) -> Result<()> {
     let acceptor = if let Some(ref tls_opts) = cfg.tls {
         Some(Arc::new(crate::tls::build_tls_acceptor(tls_opts)?))
     } else {
         None
     };
+    let injected_settings = harness_settings.map(Arc::new);
     let listen_addr = listener
         .local_addr()
         .map(|a| a.to_string())
@@ -129,6 +386,8 @@ pub async fn serve_with_listener(
         let cfg_clone = cfg.clone();
         let fleet_clone = Arc::clone(&state);
         let acceptor_clone = acceptor.clone();
+        let store_clone = account_store.clone();
+        let settings_clone = injected_settings.clone();
         tokio::spawn(async move {
             // Behind a trusted proxy `peer` becomes the real client address.
             let (peer, transport) = match crate::tls::accept_client(
@@ -154,6 +413,8 @@ pub async fn serve_with_listener(
                 cfg_clone,
                 fleet_clone,
                 tls_active,
+                store_clone,
+                settings_clone,
             )
             .await
             {
@@ -163,6 +424,7 @@ pub async fn serve_with_listener(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client<R, W>(
     reader: R,
     mut tcp_writer: W,
@@ -170,6 +432,8 @@ async fn handle_client<R, W>(
     cfg: ServerConfig,
     fleet: Arc<FleetState>,
     tls_active: bool,
+    account_store: Option<AccountStore>,
+    harness_settings: Option<Arc<HarnessSettings>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -191,11 +455,7 @@ where
     let first: FirstLine = match serde_json::from_str(trimmed) {
         Ok(msg) => msg,
         Err(_) => {
-            let _ = write_json_line(
-                &mut tcp_writer,
-                &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
-            )
-            .await;
+            send_welcome_error(&mut tcp_writer, "invalid hello", account_store.as_ref()).await;
             return Ok(());
         }
     };
@@ -205,25 +465,29 @@ where
             let hello: HelloMessage = match serde_json::from_str(trimmed) {
                 Ok(msg) => msg,
                 Err(_) => {
-                    let _ = write_json_line(
-                        &mut tcp_writer,
-                        &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
-                    )
-                    .await;
+                    send_welcome_error(&mut tcp_writer, "invalid hello", account_store.as_ref())
+                        .await;
                     return Ok(());
                 }
             };
-            handle_legacy(client_reader, tcp_writer, peer, cfg, fleet, hello).await
+            handle_legacy(
+                client_reader,
+                tcp_writer,
+                peer,
+                cfg,
+                fleet,
+                hello,
+                account_store,
+                harness_settings,
+            )
+            .await
         }
         "worker_hello" => {
             let hello: WorkerHello = match serde_json::from_str(trimmed) {
                 Ok(msg) => msg,
                 Err(_) => {
-                    let _ = write_json_line(
-                        &mut tcp_writer,
-                        &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
-                    )
-                    .await;
+                    send_welcome_error(&mut tcp_writer, "invalid hello", account_store.as_ref())
+                        .await;
                     return Ok(());
                 }
             };
@@ -233,27 +497,21 @@ where
             let hello: CtlHello = match serde_json::from_str(trimmed) {
                 Ok(msg) => msg,
                 Err(_) => {
-                    let _ = write_json_line(
-                        &mut tcp_writer,
-                        &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
-                    )
-                    .await;
+                    send_welcome_error(&mut tcp_writer, "invalid hello", account_store.as_ref())
+                        .await;
                     return Ok(());
                 }
             };
             handle_ctl(client_reader, tcp_writer, peer, fleet, hello).await
         }
         _ => {
-            let _ = write_json_line(
-                &mut tcp_writer,
-                &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
-            )
-            .await;
+            send_welcome_error(&mut tcp_writer, "invalid hello", account_store.as_ref()).await;
             Ok(())
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_legacy<R, W>(
     mut client_reader: BufReader<R>,
     mut tcp_writer: W,
@@ -261,27 +519,29 @@ async fn handle_legacy<R, W>(
     cfg: ServerConfig,
     fleet: Arc<FleetState>,
     hello: HelloMessage,
+    account_store: Option<AccountStore>,
+    harness_settings: Option<Arc<HarnessSettings>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     if hello.msg_type != "hello" {
-        let _ = write_json_line(
-            &mut tcp_writer,
-            &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
-        )
-        .await;
+        send_welcome_error(&mut tcp_writer, "invalid hello", account_store.as_ref()).await;
         return Ok(());
     }
+
+    let effective_store = effective_account_store(account_store.as_ref());
+    let effective_settings = effective_harness_settings(harness_settings.as_deref());
 
     let validated_tools = match hello.tools.as_deref() {
         Some(list) => match crate::tools::canonicalize_harness_tools(list) {
             Ok(tools) => Some(tools),
             Err(err) => {
-                let _ = write_json_line(
+                send_welcome_error(
                     &mut tcp_writer,
-                    &json!({ "type": "welcome", "ok": false, "error": format!("invalid tools: {err}") }),
+                    &format!("invalid tools: {err}"),
+                    effective_store.as_ref(),
                 )
                 .await;
                 return Ok(());
@@ -290,101 +550,228 @@ where
         None => None,
     };
 
-    let backend = hello.backend.unwrap_or(cfg.default_backend);
+    enum PendingConnAuth {
+        FleetSidecar {
+            task_id: String,
+            scope: String,
+            permit: OwnedSemaphorePermit,
+            ticket_rx: watch::Receiver<bool>,
+            token_id: String,
+            token_name: String,
+        },
+        Client {
+            token_id: String,
+            token_name: String,
+        },
+    }
 
-    let (worker_scope, ticket_permit, mut kill_rx, mut ticket_kill_rx, _conn_guard) = match (
-        hello.fleet_task.as_deref(),
-        hello.ticket.as_deref(),
-    ) {
-        (Some(task_id), Some(ticket)) => match fleet.claim_fleet_ticket(task_id, ticket) {
-            Ok((scope, permit, ticket_rx, token_id, token_name)) => {
-                let conn_id = fleet.next_conn_id();
-                let (kill_tx, kill_rx) = watch::channel(false);
-                let guard = fleet.registry.register(ConnEntry {
-                    conn_id,
-                    kind: ConnKind::FleetSidecar {
-                        task_id: task_id.to_string(),
-                        worker_id: scope.clone(),
-                    },
-                    peer,
-                    token_id: token_id.clone(),
-                    token_name,
-                    connected_at: Instant::now(),
-                    kill: kill_tx,
-                });
-                let active = if let Some(wid) = token_id.strip_prefix("wid:") {
-                    fleet.inventory.get(wid).is_some_and(|w| {
-                        w.approved
-                            && w.identity_status == crate::fleet::inventory::IdentityStatus::Active
-                    })
-                } else {
-                    fleet.tokens.is_token_active(&token_id)
-                };
-                if !active {
-                    let _ = write_json_line(
+    let (pending_auth, conn_id, actor) =
+        match (hello.fleet_task.as_deref(), hello.ticket.as_deref()) {
+            (Some(task_id), Some(ticket)) => match fleet.claim_fleet_ticket(task_id, ticket) {
+                Ok((scope, permit, ticket_rx, token_id, token_name)) => {
+                    let active = if let Some(wid) = token_id.strip_prefix("wid:") {
+                        fleet.inventory.get(wid).is_some_and(|w| {
+                            w.approved
+                                && w.identity_status
+                                    == crate::fleet::inventory::IdentityStatus::Active
+                        })
+                    } else {
+                        fleet.tokens.is_token_active(&token_id)
+                    };
+                    if !active {
+                        send_welcome_error(
                             &mut tcp_writer,
-                            &json!({ "type": "welcome", "ok": false, "error": "worker identity or token is inactive" }),
+                            "worker identity or token is inactive",
+                            effective_store.as_ref(),
                         )
                         .await;
+                        return Ok(());
+                    }
+                    let conn_id = fleet.next_conn_id();
+                    let actor = AuditActor::new("fleet_sidecar")
+                        .token(&token_id, &token_name)
+                        .peer(peer);
+                    (
+                        PendingConnAuth::FleetSidecar {
+                            task_id: task_id.to_string(),
+                            scope,
+                            permit,
+                            ticket_rx,
+                            token_id,
+                            token_name,
+                        },
+                        conn_id,
+                        actor,
+                    )
+                }
+                Err(err_code) => {
+                    send_welcome_error(&mut tcp_writer, err_code, effective_store.as_ref()).await;
                     return Ok(());
                 }
-                (Some(scope), Some(permit), kill_rx, Some(ticket_rx), guard)
+            },
+            (Some(_), None) | (None, Some(_)) => {
+                send_welcome_error(&mut tcp_writer, "invalid hello", effective_store.as_ref())
+                    .await;
+                return Ok(());
             }
-            Err(err_code) => {
-                let _ = write_json_line(
+            (None, None) => {
+                let auth =
+                    match fleet.authenticate_audited(Role::Client, hello.token.as_deref(), peer) {
+                        Ok(auth) => auth,
+                        Err(err_code) => {
+                            send_welcome_error(&mut tcp_writer, err_code, effective_store.as_ref())
+                                .await;
+                            return Ok(());
+                        }
+                    };
+                if !fleet.tokens.is_token_active(&auth.token_id) {
+                    return Ok(());
+                }
+                let conn_id = fleet.next_conn_id();
+                let actor = AuditActor::new("client")
+                    .token(&auth.token_id, &auth.token_name)
+                    .peer(peer);
+                (
+                    PendingConnAuth::Client {
+                        token_id: auth.token_id,
+                        token_name: auth.token_name,
+                    },
+                    conn_id,
+                    actor,
+                )
+            }
+        };
+
+    let selection =
+        match resolve_remote_selection(&hello, &cfg, &effective_settings, effective_store.as_ref())
+        {
+            Ok(sel) => sel,
+            Err(err) => {
+                send_welcome_error(
                     &mut tcp_writer,
-                    &json!({ "type": "welcome", "ok": false, "error": err_code }),
+                    &format!("{err:#}"),
+                    effective_store.as_ref(),
                 )
                 .await;
                 return Ok(());
             }
-        },
-        (Some(_), None) | (None, Some(_)) => {
-            let _ = write_json_line(
-                &mut tcp_writer,
-                &json!({ "type": "welcome", "ok": false, "error": "invalid hello" }),
-            )
-            .await;
-            return Ok(());
-        }
-        (None, None) => {
-            let auth = match fleet.authenticate_audited(Role::Client, hello.token.as_deref(), peer)
-            {
-                Ok(auth) => auth,
-                Err(err_code) => {
-                    let _ = write_json_line(
-                        &mut tcp_writer,
-                        &json!({ "type": "welcome", "ok": false, "error": err_code }),
-                    )
-                    .await;
-                    return Ok(());
-                }
+        };
+
+    let pinned_account = match hello.account.as_deref() {
+        Some(raw_pin) => {
+            let pin = raw_pin.trim();
+            let pin_target = accounts::validate_name(pin).ok().map(|()| pin.to_string());
+            let deny = |reason: &str| {
+                fleet.audit.denied(
+                    "remote.account.pin",
+                    actor.clone(),
+                    pin_target.clone(),
+                    json!({ "backend": selection.backend.to_string() }),
+                    reason,
+                );
             };
-            let conn_id = fleet.next_conn_id();
-            let (kill_tx, kill_rx) = watch::channel(false);
-            let guard = fleet.registry.register(ConnEntry {
-                conn_id,
-                kind: ConnKind::Client {
-                    backend: backend.to_string(),
-                    cwd: hello.cwd.clone(),
-                },
-                peer,
-                token_id: auth.token_id.clone(),
-                token_name: auth.token_name,
-                connected_at: Instant::now(),
-                kill: kill_tx,
-            });
-            if !fleet.tokens.is_token_active(&auth.token_id) {
+            if !cfg.remote_allow_account_pin {
+                let msg = "account pinning is disabled on this server";
+                deny(msg);
+                send_welcome_error(&mut tcp_writer, msg, effective_store.as_ref()).await;
                 return Ok(());
             }
-            // C16: an interactive client takes an ACP slot only when it needs one.
-            (None, None, kill_rx, None, guard)
+            if !cfg.remote_use_accounts || cfg.custom_cmd.is_some() {
+                let msg = "account pinning is unavailable with the current server configuration";
+                deny(msg);
+                send_welcome_error(&mut tcp_writer, msg, effective_store.as_ref()).await;
+                return Ok(());
+            }
+            let Some(ref store) = effective_store else {
+                let msg = "account pinning is unavailable on this server";
+                deny(msg);
+                send_welcome_error(&mut tcp_writer, msg, None).await;
+                return Ok(());
+            };
+            if let Err(err) = accounts::validate_pinned_account(store, selection.backend, pin) {
+                let scrubbed = scrub_remote_error(&format!("{err:#}"), Some(store));
+                deny(&scrubbed);
+                send_welcome_error(&mut tcp_writer, &scrubbed, Some(store)).await;
+                return Ok(());
+            }
+            Some(pin.to_string())
         }
+        None => None,
     };
 
-    write_json_line(&mut tcp_writer, &json!({ "type": "welcome", "ok": true })).await?;
+    let (program, args) =
+        match resolve_backend_command(selection.backend, cfg.custom_cmd.as_deref()) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                send_welcome_error(
+                    &mut tcp_writer,
+                    &format!("{err:#}"),
+                    effective_store.as_ref(),
+                )
+                .await;
+                return Ok(());
+            }
+        };
 
-    let (program, args) = resolve_backend_command(backend, cfg.custom_cmd.as_deref())?;
+    let (worker_scope, ticket_permit, mut kill_rx, mut ticket_kill_rx, _conn_guard) =
+        match pending_auth {
+            PendingConnAuth::FleetSidecar {
+                task_id,
+                scope,
+                permit,
+                ticket_rx,
+                token_id,
+                token_name,
+            } => {
+                let (kill_tx, kill_rx) = watch::channel(false);
+                let guard = fleet.registry.register(ConnEntry {
+                    conn_id,
+                    kind: ConnKind::FleetSidecar {
+                        task_id,
+                        worker_id: scope.clone(),
+                    },
+                    peer,
+                    token_id,
+                    token_name,
+                    connected_at: Instant::now(),
+                    kill: kill_tx,
+                });
+                (Some(scope), Some(permit), kill_rx, Some(ticket_rx), guard)
+            }
+            PendingConnAuth::Client {
+                token_id,
+                token_name,
+            } => {
+                let (kill_tx, kill_rx) = watch::channel(false);
+                // C16: an interactive client takes an ACP slot only when it needs one.
+                let guard = fleet.registry.register(ConnEntry {
+                    conn_id,
+                    kind: ConnKind::Client {
+                        backend: selection.backend.to_string(),
+                        cwd: hello.cwd.clone(),
+                    },
+                    peer,
+                    token_id,
+                    token_name,
+                    connected_at: Instant::now(),
+                    kill: kill_tx,
+                });
+                (None, None, kill_rx, None, guard)
+            }
+        };
+
+    let welcome = WelcomeOk {
+        msg_type: "welcome",
+        ok: true,
+        backend: selection.backend.to_string(),
+        model: selection.model.clone(),
+        reasoning: selection.reasoning.clone(),
+        role: selection.role.clone(),
+        role_fallback: selection.role_fallback.clone(),
+        role_note: selection.role_note.clone(),
+        account: pinned_account.clone(),
+    };
+    write_json_line(&mut tcp_writer, &serde_json::to_value(welcome)?).await?;
 
     let neutral_dir = resolve_scoped_neutral_dir(worker_scope.as_deref(), hello.cwd.as_deref());
     std::fs::create_dir_all(&neutral_dir)
@@ -495,12 +882,28 @@ where
             "value": extra_tools.join(","),
         }]);
     }
+    let parent_account = if cfg.remote_allow_account_pin {
+        clean_opt(hello.parent_account).filter(|name| accounts::validate_name(name).is_ok())
+    } else {
+        None
+    };
     let mut bridge = Bridge {
         launch: Arc::new(AgentLaunch {
             program,
             args,
             neutral_dir,
             fleet: ticket_permit.is_none().then(|| Arc::clone(&fleet)),
+            backend: selection.backend,
+            custom_cmd: cfg.custom_cmd,
+            model: selection.model,
+            pinned_account,
+            parent_account,
+            role: selection.role,
+            use_accounts: cfg.remote_use_accounts,
+            account_store: effective_store,
+            account_strategy: effective_settings.account_strategy,
+            actor,
+            audit_fleet: Arc::clone(&fleet),
         }),
         // A fleet ticket owns its slot for the whole task: nothing to release.
         idle_release: if ticket_permit.is_none() {
@@ -514,6 +917,7 @@ where
         allow_agent_tools: cfg.allow_agent_tools,
         state: ConnState::default(),
         slot: SlotState::Idle,
+        last_notified_account: None,
         blocked_perm_reqs: HashMap::new(),
         pending_bridge,
         to_client: client_writer_tx,
@@ -559,6 +963,17 @@ struct AgentLaunch {
     neutral_dir: PathBuf,
     /// Where to take a slot from; `None` when the connection already holds one.
     fleet: Option<Arc<FleetState>>,
+    backend: BackendPreset,
+    custom_cmd: Option<String>,
+    model: Option<String>,
+    pinned_account: Option<String>,
+    parent_account: Option<String>,
+    role: Option<String>,
+    use_accounts: bool,
+    account_store: Option<AccountStore>,
+    account_strategy: AccountStrategy,
+    actor: AuditActor,
+    audit_fleet: Arc<FleetState>,
 }
 
 struct AgentProc {
@@ -567,6 +982,8 @@ struct AgentProc {
     stdout: Option<Lines<BufReader<ChildStdout>>>,
     tasks: Vec<AbortOnDrop>,
     _slot: Option<OwnedSemaphorePermit>,
+    _account_lease: Option<AccountLease>,
+    account_name: Option<String>,
 }
 
 impl AgentProc {
@@ -625,24 +1042,23 @@ struct Acquired {
     restored: Vec<(String, String, Option<String>)>,
 }
 
-async fn acquire_agent(launch: Arc<AgentLaunch>, restore: Restore) -> Result<Acquired> {
-    let slot = match &launch.fleet {
-        Some(fleet) => Some(fleet.acquire_acp_slot(SLOT_WAIT).await.context(
-            "busy: all ACP slots are in use; retry later or raise --max-acp on the server",
-        )?),
-        None => None,
-    };
-
-    let program = &launch.program;
-    let mut child = Command::new(program)
-        .args(&launch.args)
-        .current_dir(&launch.neutral_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("failed to spawn ACP agent `{program}`"))?;
+fn spawn_agent_proc(
+    cmd: &mut Command,
+    plan: &LaunchPlan,
+    slot: Option<OwnedSemaphorePermit>,
+    account_lease: Option<AccountLease>,
+    account_name: Option<String>,
+) -> Result<AgentProc> {
+    let mut child = cmd.spawn().with_context(|| {
+        if plan.program == plan.label_program {
+            format!("failed to spawn ACP agent `{}`", plan.label_program)
+        } else {
+            format!(
+                "failed to spawn ACP agent `{}` (via `{}`)",
+                plan.label_program, plan.program
+            )
+        }
+    })?;
     let stdin = child
         .stdin
         .take()
@@ -663,13 +1079,116 @@ async fn acquire_agent(launch: Arc<AgentLaunch>, restore: Restore) -> Result<Acq
             }
         }
     });
-    let mut agent = AgentProc {
+    Ok(AgentProc {
         child,
         stdin,
         stdout: Some(BufReader::new(stdout).lines()),
         tasks: vec![AbortOnDrop(stderr_task)],
         _slot: slot,
+        _account_lease: account_lease,
+        account_name,
+    })
+}
+
+async fn acquire_agent(launch: Arc<AgentLaunch>, restore: Restore) -> Result<Acquired> {
+    let slot = match &launch.fleet {
+        Some(fleet) => Some(fleet.acquire_acp_slot(SLOT_WAIT).await.context(
+            "busy: all ACP slots are in use; retry later or raise --max-acp on the server",
+        )?),
+        None => None,
     };
+
+    let (plan, account_lease, account_name) = if launch.use_accounts && launch.custom_cmd.is_none()
+    {
+        match launch.account_store.as_ref() {
+            Some(store) => {
+                if let Some(pin) = launch.pinned_account.as_deref() {
+                    accounts::validate_pinned_account(store, launch.backend, pin)?;
+                }
+                let planned = accounts::plan_account_launch_with_store(
+                    store,
+                    launch.account_strategy,
+                    launch.backend,
+                    launch.model.as_deref(),
+                    launch.pinned_account.as_deref(),
+                    None,
+                    Some(&launch.neutral_dir),
+                    launch.parent_account.as_deref(),
+                    launch.program.clone(),
+                    launch.args.clone(),
+                )
+                .await?;
+                if let Some(ref account) = planned.account {
+                    let mut detail = json!({
+                        "account": account,
+                        "backend": launch.backend.to_string(),
+                        "role": launch.role,
+                        "pinned": launch.pinned_account.is_some(),
+                    });
+                    if launch.pinned_account.is_none()
+                        && launch.account_strategy == AccountStrategy::CacheRobin
+                        && launch.parent_account.as_deref() == Some(account.as_str())
+                    {
+                        detail["parent_account_hint"] = json!(account);
+                    }
+                    launch.audit_fleet.audit.ok(
+                        "remote.account.select",
+                        launch.actor.clone(),
+                        Some(account.clone()),
+                        detail,
+                    );
+                }
+                (planned.plan, planned.lease, planned.account)
+            }
+            None => {
+                if launch.pinned_account.is_some() {
+                    anyhow::bail!("account pinning is unavailable on this server");
+                }
+                (raw_launch_plan(&launch.program, &launch.args), None, None)
+            }
+        }
+    } else {
+        let plan = match launch.account_store.as_ref() {
+            Some(store) if !store.list()?.is_empty() => {
+                accounts::launch_plan(store, None, launch.program.clone(), launch.args.clone())
+                    .await?
+            }
+            _ => raw_launch_plan(&launch.program, &launch.args),
+        };
+        (plan, None, None)
+    };
+
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args)
+        .current_dir(&launch.neutral_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for key in &plan.env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, val) in &plan.env_set {
+        cmd.env(key, val);
+    }
+
+    let mut agent =
+        match spawn_agent_proc(&mut cmd, &plan, slot, account_lease, account_name.clone()) {
+            Ok(agent) => agent,
+            Err(err) => {
+                if let (Some(store), Some(account)) =
+                    (launch.account_store.as_ref(), account_name.as_deref())
+                {
+                    accounts::note_failure_capped(
+                        store,
+                        account,
+                        &format!("{err:#}"),
+                        REMOTE_COOLDOWN_MAX,
+                    );
+                }
+                return Err(err);
+            }
+        };
 
     let restored = tokio::time::timeout(RESTORE_TIMEOUT, restore_sessions(&mut agent, restore))
         .await
@@ -753,6 +1272,7 @@ struct Bridge {
     allow_agent_tools: bool,
     state: ConnState,
     slot: SlotState,
+    last_notified_account: Option<String>,
     blocked_perm_reqs: HashMap<String, Option<String>>,
     pending_bridge: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     to_client: mpsc::UnboundedSender<String>,
@@ -805,7 +1325,7 @@ impl Bridge {
                 Err(err) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32000, "message": err },
+                    "error": { "code": -32000, "message": self.scrub_error(&err) },
                 }),
             };
             let _ = self.to_client.send(response.to_string());
@@ -897,6 +1417,17 @@ impl Bridge {
         true
     }
 
+    fn active_account_name(&self) -> Option<&str> {
+        match &self.slot {
+            SlotState::Active(agent) => agent.account_name.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn scrub_error(&self, message: &str) -> String {
+        scrub_remote_error(message, self.launch.account_store.as_ref())
+    }
+
     async fn agent_line(&mut self, epoch: u64, line: Option<String>) -> bool {
         if epoch != self.epoch {
             return true;
@@ -905,14 +1436,41 @@ impl Bridge {
             return false; // the agent died
         };
         if let Ok(mut val) = serde_json::from_str::<Value>(line.trim()) {
+            if val.get("method").and_then(Value::as_str) == Some("harness/account") {
+                return true;
+            }
             if !self.allow_agent_tools
                 && let Some((id_key, reject_opt)) =
                     inspect_blocked_permission_request(&val, self.allowed_tools.as_ref())
             {
                 self.blocked_perm_reqs.insert(id_key, reject_opt);
             }
-            if self.state.map_inbound(&mut val) {
+            let (mut modified, event) = self.state.map_inbound(&mut val);
+            if let Some(err_val) = val.get_mut("error") {
+                modified |= scrub_json_strings(err_val, self.launch.account_store.as_ref());
+            }
+            if modified {
                 line = val.to_string();
+            }
+            if let Some(ev) = event
+                && ev.method == "session/prompt"
+                && let (Some(store), Some(account)) = (
+                    self.launch.account_store.as_ref(),
+                    self.active_account_name(),
+                )
+            {
+                if let Some(ref err_text) = ev.error_text {
+                    accounts::note_failure_capped(store, account, err_text, REMOTE_COOLDOWN_MAX);
+                } else {
+                    accounts::record_turn(store, account, ev.turn_usage, ev.cost_delta_usd);
+                    if AccountBackend::from_preset(self.launch.backend) == Some(AccountBackend::Agy)
+                        && ev.turn_usage.is_none()
+                        && let Some(warning) =
+                            accounts::in_band_quota_warning_text(&ev.assistant_text)
+                    {
+                        accounts::note_failure_capped(store, account, warning, REMOTE_COOLDOWN_MAX);
+                    }
+                }
             }
         }
         let sent = self.to_client.send(line).is_ok();
@@ -931,12 +1489,13 @@ impl Bridge {
         } = match acquired {
             Ok(a) => a,
             Err(err) => {
-                eprintln!("remote client: {err:#}");
+                let raw_err = format!("{err:#}");
+                eprintln!("remote client: {}", self.scrub_error(&raw_err));
                 for msg in buffer {
                     if msg.get("method").is_some()
                         && let Some(id) = msg.get("id")
                     {
-                        self.reply_error(id.clone(), &format!("{err:#}"));
+                        self.reply_error(id.clone(), &raw_err);
                     }
                 }
                 return true;
@@ -961,7 +1520,22 @@ impl Bridge {
                 let _ = tx.send((epoch, None));
             })));
         }
+        let next_account = agent.account_name.clone();
         self.slot = SlotState::Active(Box::new(agent));
+        if let Some(account) = next_account
+            && self.last_notified_account.as_deref() != Some(account.as_str())
+        {
+            let notif = json!({
+                "jsonrpc": "2.0",
+                "method": "harness/account",
+                "params": {
+                    "account": account,
+                    "backend": self.launch.backend.to_string(),
+                }
+            });
+            let _ = self.to_client.send(notif.to_string());
+            self.last_notified_account = Some(account);
+        }
         for msg in buffer {
             if !self.forward(msg).await {
                 return false;
@@ -971,8 +1545,9 @@ impl Bridge {
     }
 
     fn reply_error(&self, id: Value, message: &str) {
+        let scrubbed = self.scrub_error(message);
         let err = json!({ "jsonrpc": "2.0", "id": id,
-            "error": { "code": -32000, "message": message } });
+            "error": { "code": -32000, "message": scrubbed } });
         let _ = self.to_client.send(err.to_string());
     }
 
@@ -1822,6 +2397,8 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[cfg(test)]
+mod account_tests;
 #[cfg(test)]
 mod idle_release_tests;
 

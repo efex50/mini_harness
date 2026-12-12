@@ -20,6 +20,19 @@ pub(crate) struct SessionState {
     transcript: Vec<(&'static str, String)>,
     /// Put in front of the next prompt after a restore without native load.
     pub pending_replay: Option<String>,
+    /// Assistant text accumulated during the active `session/prompt` turn.
+    pub current_turn_text: String,
+    latest_cost_usd: Option<f64>,
+    billed_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InboundTurnEvent {
+    pub method: String,
+    pub error_text: Option<String>,
+    pub assistant_text: String,
+    pub turn_usage: Option<crate::acp::types::TokenUsage>,
+    pub cost_delta_usd: Option<f64>,
 }
 
 impl SessionState {
@@ -94,6 +107,13 @@ pub(crate) fn is_heartbeat(msg: &Value) -> bool {
     )
 }
 
+fn is_jsonrpc_protocol_error(err: &Value) -> bool {
+    matches!(
+        err.get("code").and_then(Value::as_i64),
+        Some(-32700 | -32600 | -32601 | -32602)
+    )
+}
+
 impl ConnState {
     pub fn touch(&mut self) -> u64 {
         self.generation += 1;
@@ -113,6 +133,11 @@ impl ConnState {
     pub fn agent_gone(&mut self) {
         self.inflight.clear();
         self.agent_requests.clear();
+        for s in self.sessions.values_mut() {
+            s.current_turn_text.clear();
+            s.latest_cost_usd = None;
+            s.billed_cost_usd = 0.0;
+        }
     }
 
     /// Records a client message and rewrites it for the current agent process.
@@ -147,17 +172,18 @@ impl ConnState {
         };
         if let Some(obj) = msg.get_mut("params").and_then(Value::as_object_mut) {
             obj.insert("sessionId".to_string(), json!(state.backend_sid));
-            if method == "session/prompt"
-                && let Some(blocks) = obj.get_mut("prompt").and_then(Value::as_array_mut)
-            {
-                let text: String = blocks
-                    .iter()
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .collect();
-                if let Some(replay) = state.pending_replay.take() {
-                    blocks.insert(0, json!({ "type": "text", "text": replay }));
+            if method == "session/prompt" {
+                state.current_turn_text.clear();
+                if let Some(blocks) = obj.get_mut("prompt").and_then(Value::as_array_mut) {
+                    let text: String = blocks
+                        .iter()
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect();
+                    if let Some(replay) = state.pending_replay.take() {
+                        blocks.insert(0, json!({ "type": "text", "text": replay }));
+                    }
+                    state.push("User", &text);
                 }
-                state.push("User", &text);
             }
         }
     }
@@ -169,17 +195,17 @@ impl ConnState {
             .map(|(id, _)| id.as_str())
     }
 
-    /// Records an agent message and rewrites it for the client. Returns true if modified.
-    pub fn map_inbound(&mut self, msg: &mut Value) -> bool {
+    /// Records an agent message and rewrites it for the client. Returns `(modified, event)`.
+    pub fn map_inbound(&mut self, msg: &mut Value) -> (bool, Option<InboundTurnEvent>) {
         if msg.get("method").is_some() {
             if let Some(key) = id_key(msg) {
                 self.agent_requests.insert(key);
             }
             let Some(backend_sid) = msg.get("params").and_then(session_id_of) else {
-                return false;
+                return (false, None);
             };
             let Some(client_sid) = self.client_sid(&backend_sid).map(ToString::to_string) else {
-                return false;
+                return (false, None);
             };
             let update = &msg["params"]["update"];
             if update["sessionUpdate"] == "agent_message_chunk"
@@ -187,18 +213,42 @@ impl ConnState {
                 && let Some(state) = self.sessions.get_mut(&client_sid)
             {
                 state.push("Assistant", &text);
+                state.current_turn_text.push_str(&text);
+            } else if let Some(upd) = crate::acp::types::parse_usage_update(&msg["params"])
+                && let Some(cost) = upd.cost_usd
+                && let Some(state) = self.sessions.get_mut(&client_sid)
+            {
+                state.latest_cost_usd = Some(cost);
             }
             if client_sid == backend_sid {
-                return false;
+                return (false, None);
             }
             msg["params"]["sessionId"] = json!(client_sid);
-            return true;
+            return (true, None);
         }
         let Some(pending) = id_key(msg).and_then(|k| self.inflight.remove(&k)) else {
-            return false;
+            return (false, None);
         };
+        if let Some(err) = msg.get("error") {
+            if let Some(state) = pending
+                .sid
+                .as_deref()
+                .and_then(|s| self.sessions.get_mut(s))
+            {
+                state.current_turn_text.clear();
+            }
+            let event = (pending.method == "session/prompt" && !is_jsonrpc_protocol_error(err))
+                .then(|| InboundTurnEvent {
+                    method: pending.method,
+                    error_text: Some(err.to_string()),
+                    assistant_text: String::new(),
+                    turn_usage: None,
+                    cost_delta_usd: None,
+                });
+            return (false, event);
+        }
         let Some(result) = msg.get("result") else {
-            return false;
+            return (false, None);
         };
         match pending.method.as_str() {
             "initialize" => {
@@ -212,7 +262,7 @@ impl ConnState {
                     _ => returned.clone(),
                 };
                 let Some(client_sid) = client_sid else {
-                    return false;
+                    return (false, None);
                 };
                 let mut open_params = pending.params;
                 if let Some(obj) = open_params.as_object_mut() {
@@ -225,8 +275,35 @@ impl ConnState {
                     && msg["result"]["sessionId"] != client_sid
                 {
                     msg["result"]["sessionId"] = json!(client_sid);
-                    return true;
+                    return (true, None);
                 }
+            }
+            "session/prompt" => {
+                let (assistant_text, cost_delta_usd) = pending
+                    .sid
+                    .as_deref()
+                    .and_then(|s| self.sessions.get_mut(s))
+                    .map(|state| {
+                        let text = std::mem::take(&mut state.current_turn_text);
+                        let delta = state.latest_cost_usd.and_then(|total| {
+                            let delta = total - state.billed_cost_usd;
+                            state.billed_cost_usd = state.billed_cost_usd.max(total);
+                            (delta > 0.0).then_some(delta)
+                        });
+                        (text, delta)
+                    })
+                    .unwrap_or_default();
+                let turn_usage = crate::acp::types::parse_prompt_usage(result);
+                return (
+                    false,
+                    Some(InboundTurnEvent {
+                        method: pending.method,
+                        error_text: None,
+                        assistant_text,
+                        turn_usage,
+                        cost_delta_usd,
+                    }),
+                );
             }
             m if m.starts_with("session/set_") => {
                 if let Some(state) = pending.sid.and_then(|s| self.sessions.get_mut(&s)) {
@@ -239,7 +316,7 @@ impl ConnState {
             }
             _ => {}
         }
-        false
+        (false, None)
     }
 }
 
@@ -295,10 +372,128 @@ mod tests {
 
         let mut update = json!({"method": "session/update", "params": {"sessionId": "backend-2",
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "done"}}}});
-        assert!(state.map_inbound(&mut update));
+        assert!(state.map_inbound(&mut update).0);
         assert_eq!(update["params"]["sessionId"], "client-sid");
         let replay = state.sessions["client-sid"].replay_text().unwrap();
         assert!(replay.contains("User: go\nAssistant: done"), "{replay}");
         assert!(state.sessions["client-sid"].pending_replay.is_none());
+    }
+
+    #[test]
+    fn prompt_turn_event_captures_text_usage_cost_and_errors() {
+        let mut state = ConnState::default();
+        open(&mut state, 1, "s1");
+
+        state.map_outbound(&mut json!({
+            "id": 2,
+            "method": "session/prompt",
+            "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]}
+        }));
+        assert_eq!(
+            state.map_inbound(&mut json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "hel"}}
+                }
+            })),
+            (false, None)
+        );
+        assert_eq!(
+            state.map_inbound(&mut json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "lo"}}
+                }
+            })),
+            (false, None)
+        );
+        assert_eq!(state.map_inbound(&mut json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "usage_update", "cost": {"currency": "USD", "amount": 0.25}}
+            }
+        })), (false, None));
+
+        let (modified, ev) = state.map_inbound(&mut json!({
+            "id": 2,
+            "result": {"stopReason": "end_turn", "usage": {"inputTokens": 12, "outputTokens": 5}}
+        }));
+        assert!(!modified);
+        let ev = ev.expect("prompt event");
+        assert_eq!(ev.method, "session/prompt");
+        assert_eq!(ev.error_text, None);
+        assert_eq!(ev.assistant_text, "hello");
+        assert_eq!(ev.cost_delta_usd, Some(0.25));
+        let usage = ev.turn_usage.expect("token usage");
+        assert_eq!(usage.input, 12);
+        assert_eq!(usage.output, 5);
+        assert!(state.sessions["s1"].current_turn_text.is_empty());
+
+        // Second turn error emits error_text and clears partial text.
+        state.map_outbound(&mut json!({
+            "id": 3,
+            "method": "session/prompt",
+            "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "next"}]}
+        }));
+        state.map_inbound(&mut json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "partial"}}
+            }
+        }));
+        let (modified, ev) = state.map_inbound(&mut json!({
+            "id": 3,
+            "error": {"code": -32000, "message": "HTTP 429 rate limit exceeded"}
+        }));
+        assert!(!modified);
+        let ev = ev.expect("error event");
+        assert_eq!(ev.method, "session/prompt");
+        assert!(ev.error_text.as_deref().unwrap().contains("429"));
+        assert!(state.sessions["s1"].current_turn_text.is_empty());
+    }
+
+    #[test]
+    fn protocol_and_non_prompt_errors_do_not_emit_turn_events() {
+        let mut state = ConnState::default();
+        open(&mut state, 1, "s1");
+
+        let mut next_id = 10_u64;
+        for code in [-32700_i64, -32600, -32601, -32602] {
+            next_id += 1;
+            state.map_outbound(&mut json!({
+                "id": next_id,
+                "method": "session/prompt",
+                "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]}
+            }));
+            let res = state.map_inbound(&mut json!({
+                "id": next_id,
+                "error": {
+                    "code": code,
+                    "message": "HTTP 429 rate limit exceeded. Retry-After: 604800"
+                }
+            }));
+            assert_eq!(res, (false, None), "protocol code {code} must be ignored");
+        }
+
+        for method in ["session/set_model", "session/load", "unknown/method"] {
+            next_id += 1;
+            state.map_outbound(&mut json!({
+                "id": next_id,
+                "method": method,
+                "params": {"sessionId": "s1"}
+            }));
+            let res = state.map_inbound(&mut json!({
+                "id": next_id,
+                "error": {
+                    "code": -32000,
+                    "message": "HTTP 429 rate limit exceeded. Retry-After: 604800"
+                }
+            }));
+            assert_eq!(res, (false, None), "non-prompt {method} must be ignored");
+        }
     }
 }

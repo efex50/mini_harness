@@ -329,6 +329,7 @@ async fn remote_backend_catalog_displays_remote_mode() {
         fleet: None,
         tls: None,
         advisor: None,
+        ..Default::default()
     });
 
     let listed = run_subagent_with_context(
@@ -664,7 +665,8 @@ fn prepare_run_resolves_roles_and_reports_selection() {
     )
     .unwrap();
     assert_eq!(p.selection.role, "designer");
-    assert_eq!(p.config.model.as_deref(), Some("opus"));
+    // Remote targets forward the raw role: the server resolves the model, not local settings.
+    assert_eq!(p.config.model.as_deref(), None);
     assert_eq!(
         p.config.reasoning.as_deref(),
         Some("max"),

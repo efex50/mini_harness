@@ -166,15 +166,43 @@ pub(super) fn print_connecting_banner(
     let _ = io::stdout().flush();
 }
 
+fn format_account_segment(session: &AcpSession, pal: Palette) -> String {
+    session
+        .account()
+        .map(|acc| {
+            format!(
+                "  {}│{}  {}account:{} {acc}",
+                pal.dim(),
+                pal.reset(),
+                pal.dim(),
+                pal.reset()
+            )
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn prompt_backend_label(backend_label: &str, account: Option<&str>) -> String {
+    match account.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(acc) => format!("{backend_label}@{acc}"),
+        None => backend_label.to_string(),
+    }
+}
+
 pub(super) async fn print_connected_summary(session: &AcpSession, pal: Palette) {
     let (model, reasoning_suffix, mode, builtin_policy) = session_summary_parts(session, pal).await;
+    let account_segment = format_account_segment(session, pal);
     println!(
-        "{}✓ Connected:{} {}{}{}  {}│{}  {}model:{} {}{}  {}│{}  {}mode:{} {}  {}│{}  {}built-ins:{} {}",
+        "{}✓ Connected:{} {}{}{}  {}│{}  {}backend:{} {}  {}│{}  {}model:{} {}{}{account_segment}  {}│{}  {}mode:{} {}  {}│{}  {}built-ins:{} {}",
         pal.green(),
         pal.reset(),
         pal.bold(),
         session.agent_name(),
         pal.reset(),
+        pal.dim(),
+        pal.reset(),
+        pal.dim(),
+        pal.reset(),
+        session.backend(),
         pal.dim(),
         pal.reset(),
         pal.dim(),
@@ -204,6 +232,7 @@ pub(super) async fn print_banner(
 ) {
     let (model, reasoning_suffix, mode, builtin_policy) = session_summary_parts(session, pal).await;
     let backend_display = format_backend_display(backend_label, remote_addr);
+    let account_segment = format_account_segment(session, pal);
 
     println!(
         "{}{}mini_harness (repl){}  {}│{}  {}{backend_display}{}  {}│{}  agent: {}{}{}",
@@ -221,7 +250,7 @@ pub(super) async fn print_banner(
         pal.reset()
     );
     println!(
-        "  {}model:{} {}{}  {}│{}  {}mode:{} {}  {}│{}  {}built-ins:{} {}",
+        "  {}model:{} {}{}{account_segment}  {}│{}  {}mode:{} {}  {}│{}  {}built-ins:{} {}",
         pal.dim(),
         pal.reset(),
         model,
@@ -323,7 +352,9 @@ pub(super) async fn build_prompt(
         Some(r) => format!("{model} ({r})"),
         None => model,
     };
-    format_prompt_parts(backend_label, &model_display, pal)
+    let account = session.account();
+    let prompt_label = prompt_backend_label(backend_label, account.as_deref());
+    format_prompt_parts(&prompt_label, &model_display, pal)
 }
 
 pub(super) async fn print_prompt(session: &AcpSession, backend_label: &str, pal: Palette) {
@@ -359,6 +390,9 @@ pub(super) async fn print_status(
     println!("  agent:          {}", session.agent_name());
     println!("  session_id:     {}", session.session_id());
     println!("  model:          {model}{reasoning_suffix}");
+    if let Some(account) = session.account() {
+        println!("  account:        {account}");
+    }
     println!("  cwd:            {}", guard.root().display());
     println!("  mode:           {mode}");
     println!("  net:            {}", guard.scope().net_policy());
@@ -388,4 +422,25 @@ pub(super) fn print_stats(session: &AcpSession, pal: Palette) {
         "  warm pool: {} process(es) · {} active session(s) · {} parked",
         pool["processes"], pool["active_sessions"], pool["parked_sessions"]
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_backend_label_includes_account_when_present() {
+        assert_eq!(prompt_backend_label("claude", None), "claude");
+        assert_eq!(prompt_backend_label("claude", Some("")), "claude");
+        assert_eq!(
+            prompt_backend_label("claude", Some("efe-claude-1")),
+            "claude@efe-claude-1"
+        );
+        let (plain, _) = format_prompt_parts(
+            &prompt_backend_label("claude", Some("efe-claude-1")),
+            "sonnet",
+            Palette { enabled: false },
+        );
+        assert_eq!(plain, "claude@efe-claude-1[sonnet] ❯ ");
+    }
 }

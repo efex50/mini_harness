@@ -195,6 +195,7 @@ tools/fleet.rs exposes the list/exec/tool/prompt subset as the fleet MCP tool. s
 - Exhausted accounts: every strategy (failover, least_loaded, round_robin, highest_quota, cache_robin) skips accounts whose fresh (≤ 30 min) `quota.json` snapshot is below 1% while a healthy account of the family exists (`exhausted_accounts`; file read only, no store lock). With no model hint the lower of the default and Gemini groups counts. If all are exhausted the previous behaviour is kept.
 - Resume rebinding: an unpinned `-r <session>` bound to a cooling or exhausted account moves to another healthy account of the same family; `session/load` fails on the other account's home, so the ACP layer falls back to `session/new` plus jsonl history replay, and a status event names both accounts. With no healthy alternative, or with a pinned account, the binding is kept.
 - One-shot exit code: the CLI `-p` path exits with `accounts::QUOTA_EXIT_CODE` (75, `EX_TEMPFAIL`) when the run ended with an `InBandQuotaError`.
+- Shared launch helper (`accounts/launch.rs`): `plan_account_launch` / `plan_account_launch_with_store` unify local and remote server account selection, quota-cache refresh, and command wrapping; `validate_pinned_account` validates a pinned account name/family/enabled state without acquiring a lease (for early remote handshake checks).
 
 #### Weighted `cache_robin` (default strategy)
 

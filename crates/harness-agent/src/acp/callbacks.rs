@@ -130,8 +130,9 @@ pub struct CallbackHandler {
     advisor_runtime: Option<Arc<AdvisorRuntime>>,
     suppress_replay: Arc<AtomicBool>,
     usage: Option<Arc<std::sync::Mutex<UsageStats>>>,
-    /// Account name this session is running under, propagated to child subagent calls.
-    account: Option<String>,
+    /// Account name this session is running under, shared with `AcpSession` for live
+    /// `harness/account` updates on remote sessions and propagated to child subagent calls.
+    account: Arc<std::sync::Mutex<Option<String>>>,
     /// Broker task of the session (0 = top level).
     broker_task: std::sync::atomic::AtomicU64,
 }
@@ -175,14 +176,19 @@ impl CallbackHandler {
             advisor_runtime: None,
             suppress_replay: Arc::new(AtomicBool::new(false)),
             usage: None,
-            account: None,
+            account: Arc::new(std::sync::Mutex::new(None)),
             broker_task: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    pub fn with_account(mut self, account: Option<String>) -> Self {
-        self.account = account;
+    pub fn with_account(self, account: Option<String>) -> Self {
+        *self.account.lock().unwrap_or_else(|e| e.into_inner()) = account;
         self
+    }
+
+    /// Shared handle to the active account name (`harness/account` updates it live).
+    pub fn account_handle(&self) -> Arc<std::sync::Mutex<Option<String>>> {
+        Arc::clone(&self.account)
     }
 
     pub fn with_usage_stats(mut self, usage: Arc<std::sync::Mutex<UsageStats>>) -> Self {
@@ -370,7 +376,60 @@ impl CallbackHandler {
         }
     }
 
+    fn handle_account_notification(&self, params: &Value) {
+        if self.remote_target.is_none() {
+            return;
+        }
+        let Some(raw_account) = params.get("account") else {
+            return;
+        };
+        let next = match raw_account {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                    return;
+                }
+                Some(trimmed.to_string())
+            }
+            Value::Null => None,
+            _ => return,
+        };
+        let prev = {
+            let mut guard = self.account.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.clone();
+            *guard = next.clone();
+            prev
+        };
+        if let Some(old) = prev.as_deref()
+            && prev.as_deref() != next.as_deref()
+        {
+            match next.as_deref() {
+                Some(new) => {
+                    let backend_suffix = params
+                        .get("backend")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                        .map(|b| format!(" ({b})"))
+                        .unwrap_or_default();
+                    self.emit(HarnessEvent::Status(format!(
+                        "Remote account switched from `{old}` to `{new}`{backend_suffix}"
+                    )));
+                }
+                None => {
+                    self.emit(HarnessEvent::Status(format!(
+                        "Remote account `{old}` cleared"
+                    )));
+                }
+            }
+        }
+    }
+
     pub(crate) async fn handle_notification(&self, notif: IncomingNotification) {
+        if notif.method == "harness/account" {
+            self.handle_account_notification(&notif.params);
+            return;
+        }
         if notif.method != "session/update" {
             return;
         }
@@ -1083,8 +1142,19 @@ impl CallbackHandler {
         } else {
             let task = Some(self.broker_task.load(Ordering::SeqCst)).filter(|t| *t != 0);
             let parent_allowed_tools = self.allowed_tools_vec();
+            let current_account = self
+                .account
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut remote_target = self.remote_target.clone();
+            if let Some(ref mut target) = remote_target
+                && current_account.is_some()
+            {
+                target.parent_account = current_account.clone();
+            }
             crate::accounts::with_parent_account(
-                self.account.clone(),
+                current_account,
                 subagent_broker::with_escalation_context(
                     self.child_context(),
                     subagent_broker::CURRENT_TASK.scope(
@@ -1096,7 +1166,7 @@ impl CallbackHandler {
                                 &name,
                                 arguments.clone(),
                                 self.subagent_depth,
-                                self.remote_target.clone(),
+                                remote_target,
                                 self.advisor_runtime.clone(),
                                 parent_allowed_tools,
                             )),
@@ -3140,5 +3210,88 @@ mod tests {
                 .join(".mini_harness/skills/foo/SKILL.md")
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn harness_account_notification_updates_remote_handle_and_ignores_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        // Local sessions ignore `harness/account` so an ACP child cannot spoof its account.
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+        let local = CallbackHandler::new(
+            guard.clone(),
+            Arc::new(RwLock::new(PermissionMode::AutoRead)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            false,
+            local_tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        )
+        .with_account(Some("local-acc".to_string()));
+        local
+            .handle_notification(IncomingNotification {
+                method: "harness/account".to_string(),
+                params: json!({ "account": "spoofed", "backend": "claude" }),
+            })
+            .await;
+        assert_eq!(
+            local.account_handle().lock().unwrap().as_deref(),
+            Some("local-acc")
+        );
+        assert!(local_rx.try_recv().is_err());
+
+        // Remote sessions update the shared account handle silently on initial connect,
+        // and emit a status notice only when the account changes afterwards (failover).
+        let (remote_tx, mut remote_rx) = mpsc::unbounded_channel();
+        let remote = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::AutoRead)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            false,
+            remote_tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        )
+        .with_remote_target(Some(RemoteSubagentTarget::default()));
+        let handle = remote.account_handle();
+        assert_eq!(*handle.lock().unwrap(), None);
+
+        remote
+            .handle_notification(IncomingNotification {
+                method: "harness/account".to_string(),
+                params: json!({ "account": "acc-a", "backend": "agy" }),
+            })
+            .await;
+        assert_eq!(handle.lock().unwrap().as_deref(), Some("acc-a"));
+        assert!(remote_rx.try_recv().is_err());
+
+        // Same account repeated: no status event.
+        remote
+            .handle_notification(IncomingNotification {
+                method: "harness/account".to_string(),
+                params: json!({ "account": "acc-a", "backend": "agy" }),
+            })
+            .await;
+        assert!(remote_rx.try_recv().is_err());
+
+        // Failover to another account: handle updates and status event is emitted.
+        remote
+            .handle_notification(IncomingNotification {
+                method: "harness/account".to_string(),
+                params: json!({ "account": "acc-b", "backend": "agy" }),
+            })
+            .await;
+        assert_eq!(handle.lock().unwrap().as_deref(), Some("acc-b"));
+        match remote_rx.try_recv().unwrap() {
+            HarnessEvent::Status(msg) => {
+                assert!(msg.contains("acc-a") && msg.contains("acc-b"), "{msg}");
+            }
+            other => panic!("expected Status event, got {other:?}"),
+        }
     }
 }

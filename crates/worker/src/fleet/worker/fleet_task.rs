@@ -609,6 +609,7 @@ pub(super) async fn execute_fleet_task(
         }),
         tls: rt.cfg.tls.clone(),
         advisor: advisor.clone(),
+        ..Default::default()
     };
 
     let escalation = EscalationContext::new(

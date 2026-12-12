@@ -73,6 +73,11 @@ pub fn affinity_live_count(store: &AccountStore, affinity_key: &str) -> usize {
     affinity_live().get(&key).copied().unwrap_or(0)
 }
 
+/// Number of active in-process leases currently held for `account` in `store`.
+pub fn in_flight_count(store: &AccountStore, account: &str) -> usize {
+    flight_count(&in_flight(), store, account)
+}
+
 fn flight_key(store: &AccountStore, name: &str) -> (PathBuf, String) {
     (store.root().to_path_buf(), name.to_string())
 }
@@ -793,25 +798,33 @@ fn select_cache_robin(
     let candidates = usable_candidates(family, family_accounts, &fresh, now, exclude, exhausted)?;
     let key = affinity_key(family, hint);
 
-    // Subagent / child inheritance: an eligible parent account in the same family wins directly.
+    // Subagent / child inheritance: an eligible parent account in the same family wins directly,
+    // except reserve accounts cannot win while healthy non-reserve candidates exist.
     if let Some(parent_name) = hint
         .and_then(|h| h.parent_account.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         && let Some(&parent_acct) = candidates.iter().find(|a| a.name == parent_name)
     {
-        let live_key = fresh
-            .affinity
-            .get(&key)
-            .is_some_and(|e| e.account == parent_acct.name)
-            .then_some(key.as_str());
-        return Ok(take_lease(
-            map,
-            Some(&mut *live),
-            store,
-            parent_acct.clone(),
-            live_key,
-        ));
+        let reserve_blocked = is_reserve(parent_acct.priority, &tuning)
+            && candidates.iter().any(|a| {
+                !is_reserve(a.priority, &tuning)
+                    && is_healthy_quota(&a.name, quota_scores, tuning.low_quota_pct)
+            });
+        if !reserve_blocked {
+            let live_key = fresh
+                .affinity
+                .get(&key)
+                .is_some_and(|e| e.account == parent_acct.name)
+                .then_some(key.as_str());
+            return Ok(take_lease(
+                map,
+                Some(&mut *live),
+                store,
+                parent_acct.clone(),
+                live_key,
+            ));
+        }
     }
 
     let gc_changed = gc_affinity(&mut fresh.affinity, store, &live, now, tuning.ttl_secs);

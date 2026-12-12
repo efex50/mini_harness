@@ -56,7 +56,10 @@ use mini_harness::repl::run_repl;
 #[cfg(feature = "server")]
 use mini_harness::serve_cli::{self, ServeArgs, serve_has_flags};
 #[cfg(feature = "client")]
-use mini_harness::session::{OutputFilter, SessionSwitcher, resolve_allowed_tools, run_oneshot};
+use mini_harness::session::{
+    OutputFilter, SessionSwitcher, emit_remote_oneshot_status, parse_remote_account_arg,
+    parse_remote_role_arg, resolve_allowed_tools, resolve_remote_role_and_backend, run_oneshot,
+};
 use mini_harness::settings::{
     HarnessSettings, default_settings_path, format_advisor_model_setting,
     format_compact_model_setting, load_settings, parse_model_spec, save_settings,
@@ -415,6 +418,14 @@ enum Commands {
 
         #[arg(long, value_enum)]
         backend: Option<CliBackend>,
+
+        /// Role preset (`fast`, `coder`, `designer`, `research`, `middle-manager`, or `role/backend`) resolved by the server
+        #[arg(long, value_name = "ROLE", value_parser = parse_remote_role_arg)]
+        role: Option<String>,
+
+        /// Pinned server account name (select-only)
+        #[arg(long, value_name = "NAME", value_parser = parse_remote_account_arg)]
+        account: Option<String>,
 
         #[arg(long)]
         model: Option<String>,
@@ -1088,6 +1099,8 @@ async fn real_main() -> anyhow::Result<()> {
             token,
             tls,
             backend,
+            role,
+            account,
             model,
             reasoning,
             cwd,
@@ -1124,7 +1137,10 @@ async fn real_main() -> anyhow::Result<()> {
             let preset_opt: Option<BackendPreset> = backend.map(Into::into);
             let backend_label = backend
                 .map(|b| b.label().to_string())
+                .or_else(|| role.as_ref().map(|r| format!("role:{r}")))
                 .unwrap_or_else(|| "remote-default".to_string());
+            let (remote_role, remote_backend_override) =
+                resolve_remote_role_and_backend(role, preset_opt)?;
             let use_repl = should_use_repl(repl);
             let interactive = prompt.is_none()
                 && (use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
@@ -1135,7 +1151,7 @@ async fn real_main() -> anyhow::Result<()> {
             };
             let allowed_tools = resolve_allowed_tools(toolset, tools.as_deref(), default_toolset)?;
             let config = HarnessConfig {
-                backend: preset_opt.unwrap_or(BackendPreset::Agy),
+                backend: remote_backend_override.unwrap_or(BackendPreset::Agy),
                 custom_cmd: None,
                 cwd: guard.root().to_path_buf(),
                 model,
@@ -1148,7 +1164,7 @@ async fn real_main() -> anyhow::Result<()> {
                 resume_session,
                 persist_history: !no_history,
                 allowed_tools: Some(allowed_tools),
-                account: None,
+                account,
                 role_fallback: None,
             };
             let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1157,7 +1173,8 @@ async fn real_main() -> anyhow::Result<()> {
                 remote_addr: Some(server.clone()),
                 remote_token: token,
                 remote_tls,
-                remote_backend_override: preset_opt,
+                remote_backend_override,
+                remote_role,
                 events_tx,
                 interactive,
             };
@@ -1363,6 +1380,7 @@ async fn real_main() -> anyhow::Result<()> {
                     remote_token: None,
                     remote_tls: None,
                     remote_backend_override: None,
+                    remote_role: None,
                     events_tx,
                     interactive,
                 };
@@ -1670,6 +1688,9 @@ async fn run_interactive_or_oneshot(
             None => switcher.connect_initial(&guard).await?,
         };
         drop(switcher);
+        if remote_addr.is_some() {
+            emit_remote_oneshot_status(&session, output_filter).await;
+        }
         return run_oneshot(session, events, prompt_text, show_thoughts, output_filter).await;
     }
 
@@ -1698,6 +1719,9 @@ async fn run_interactive_or_oneshot(
         None => switcher.connect_initial(&guard).await?,
     };
     drop(switcher);
+    if remote_addr.is_some() {
+        emit_remote_oneshot_status(&session, output_filter).await;
+    }
     run_oneshot(session, events, stdin_prompt, show_thoughts, output_filter).await
 }
 
@@ -3384,6 +3408,110 @@ mod tests {
 
         assert!(Cli::try_parse_from(["mini_harness", "--role", "wizard"]).is_err());
         assert!(Cli::try_parse_from(["mini_harness", "advise", "--role", "wizard", "hi"]).is_err());
+    }
+
+    #[test]
+    fn connect_cli_parses_and_validates_role_and_account() {
+        let parsed = Cli::try_parse_from([
+            "mini_harness",
+            "connect",
+            "efeserver:7878",
+            "--role",
+            "coder",
+            "--account",
+            "efe-claude-1",
+            "-p",
+            "hello",
+        ])
+        .unwrap();
+        let Some(Commands::Connect {
+            role,
+            account,
+            backend,
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected Connect subcommand");
+        };
+        assert_eq!(role.as_deref(), Some("coder"));
+        assert_eq!(account.as_deref(), Some("efe-claude-1"));
+        assert!(backend.is_none());
+
+        let pinned = Cli::try_parse_from([
+            "mini_harness",
+            "connect",
+            "efeserver",
+            "--role",
+            "middle-manager/claude",
+            "--backend",
+            "claude",
+            "--account",
+            "acc_1",
+        ])
+        .unwrap();
+        let Some(Commands::Connect {
+            role,
+            account,
+            backend,
+            ..
+        }) = pinned.command
+        else {
+            panic!("expected Connect subcommand");
+        };
+        assert_eq!(role.as_deref(), Some("coder/claude"));
+        assert_eq!(account.as_deref(), Some("acc_1"));
+        let (remote_role, backend_override) =
+            resolve_remote_role_and_backend(role, backend.map(Into::into)).unwrap();
+        assert_eq!(remote_role.as_deref(), Some("coder"));
+        assert_eq!(backend_override, Some(BackendPreset::Claude));
+
+        let research =
+            Cli::try_parse_from(["mini_harness", "connect", "efeserver", "--role", "research"])
+                .unwrap();
+        let Some(Commands::Connect { role, .. }) = research.command else {
+            panic!("expected Connect subcommand");
+        };
+        assert_eq!(role.as_deref(), Some("research"));
+
+        let conflict = Cli::try_parse_from([
+            "mini_harness",
+            "connect",
+            "efeserver",
+            "--role",
+            "coder/claude",
+            "--backend",
+            "agy",
+        ])
+        .unwrap();
+        let Some(Commands::Connect { role, backend, .. }) = conflict.command else {
+            panic!("expected Connect subcommand");
+        };
+        assert!(resolve_remote_role_and_backend(role, backend.map(Into::into)).is_err());
+
+        for bad in [
+            vec!["mini_harness", "connect", "efeserver", "--role", "wizard"],
+            vec!["mini_harness", "connect", "efeserver", "--role", "coder/"],
+            vec![
+                "mini_harness",
+                "connect",
+                "efeserver",
+                "--role",
+                "coder/custom",
+            ],
+            vec!["mini_harness", "connect", "efeserver", "--account", ""],
+            vec![
+                "mini_harness",
+                "connect",
+                "efeserver",
+                "--account",
+                "../bad",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 
     #[test]

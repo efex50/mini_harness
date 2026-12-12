@@ -162,8 +162,9 @@ pub struct AcpSession {
     modes: std::sync::Mutex<SessionModes>,
     mode_before_plan: std::sync::Mutex<Option<String>>,
     usage: Arc<std::sync::Mutex<UsageStats>>,
-    /// Account this session is billed to (`None` for default-less and remote sessions).
-    account: Option<String>,
+    /// Account this session is billed to (`None` for default-less sessions). Shared with the
+    /// callback handler so server-announced `harness/account` updates reach remote sessions.
+    account: Arc<std::sync::Mutex<Option<String>>>,
     /// Holds the account's in-flight slot while the session is active.
     _account_lease: Option<AccountLease>,
     /// Cost already attributed to the account, so each turn bills only its delta.
@@ -730,7 +731,7 @@ impl AcpSession {
             rpc,
             session_id: opened.session_id,
             agent_name: process.agent_name.clone(),
-            account,
+            account: handler.account_handle(),
             _account_lease: None,
             billed_cost: std::sync::Mutex::new(0.0),
             backend: config.backend,
@@ -833,6 +834,7 @@ impl AcpSession {
             fleet: None,
             tls,
             advisor: None,
+            ..Default::default()
         };
         Self::connect_remote_target(
             &target,
@@ -863,6 +865,7 @@ impl AcpSession {
             fleet: None,
             tls: None,
             advisor: None,
+            ..Default::default()
         };
         Self::connect_remote_target(
             &target,
@@ -886,9 +889,6 @@ impl AcpSession {
         interactive: bool,
         subagent_depth: usize,
     ) -> Result<Self> {
-        if config.account.is_some() {
-            return Err(anyhow!("accounts are not supported for remote sessions"));
-        }
         let transport = crate::tls::connect_stream(&target.server_addr, target.tls.as_ref())
             .await
             .with_context(|| {
@@ -930,6 +930,21 @@ impl AcpSession {
                 obj.insert("fleet_task".to_string(), json!(ft.task_id));
                 obj.insert("ticket".to_string(), json!(ft.ticket));
             }
+            if let Some(ref role) = target.role {
+                obj.insert("role".to_string(), json!(role));
+            }
+            if let Some(ref model) = config.model {
+                obj.insert("model".to_string(), json!(model));
+            }
+            if let Some(ref reasoning) = config.reasoning {
+                obj.insert("reasoning".to_string(), json!(reasoning));
+            }
+            if let Some(ref account) = config.account {
+                obj.insert("account".to_string(), json!(account));
+            }
+            if let Some(ref parent_account) = target.parent_account {
+                obj.insert("parent_account".to_string(), json!(parent_account));
+            }
         }
         let mut hello_line = serde_json::to_string(&hello)?;
         hello_line.push('\n');
@@ -942,16 +957,53 @@ impl AcpSession {
         if n == 0 {
             return Err(anyhow!("remote server closed connection during handshake"));
         }
-        let welcome: Value = serde_json::from_str(welcome_line.trim())
+        #[derive(serde::Deserialize)]
+        struct WelcomeMessage {
+            #[serde(rename = "type")]
+            msg_type: String,
+            #[serde(default)]
+            ok: Option<bool>,
+            #[serde(default)]
+            error: Option<String>,
+            #[serde(default)]
+            backend: Option<String>,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            reasoning: Option<String>,
+            #[serde(default)]
+            role: Option<String>,
+            #[serde(default)]
+            role_fallback: Option<String>,
+            #[serde(default)]
+            role_note: Option<String>,
+            #[serde(default)]
+            account: Option<String>,
+        }
+        let clean_opt = |v: Option<String>| -> Option<String> {
+            v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let welcome: WelcomeMessage = serde_json::from_str(welcome_line.trim())
             .context("invalid welcome handshake JSON from remote server")?;
-        if welcome.get("type").and_then(Value::as_str) != Some("welcome")
-            || welcome.get("ok").and_then(Value::as_bool) != Some(true)
-        {
-            let err_msg = welcome
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("handshake rejected");
+        if welcome.msg_type != "welcome" || welcome.ok != Some(true) {
+            let err_msg = welcome.error.as_deref().unwrap_or("handshake rejected");
             return Err(anyhow!("remote handshake failed: {err_msg}"));
+        }
+        let welcome_backend = match clean_opt(welcome.backend) {
+            Some(raw) => Some(
+                crate::config::parse_backend_name(&raw)
+                    .with_context(|| format!("invalid backend `{raw}` in remote welcome"))?,
+            ),
+            None => None,
+        };
+        let welcome_model = clean_opt(welcome.model);
+        let welcome_reasoning = clean_opt(welcome.reasoning);
+        let _welcome_role = clean_opt(welcome.role);
+        let welcome_role_fallback = clean_opt(welcome.role_fallback);
+        let welcome_role_note = clean_opt(welcome.role_note);
+        let welcome_account = clean_opt(welcome.account);
+        if let Some(note) = welcome_role_note {
+            let _ = events.send(HarnessEvent::Status(note));
         }
 
         let (rpc, req_rx, notif_rx) = RpcClient::spawn(buf_reader, writer);
@@ -966,6 +1018,8 @@ impl AcpSession {
         } else {
             None
         };
+        let mut child_remote_target = target.clone();
+        child_remote_target.role = None;
         let handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
@@ -982,9 +1036,10 @@ impl AcpSession {
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
             .with_escalation_context(context)
-            .with_remote_target(Some(target.clone()))
+            .with_remote_target(Some(child_remote_target))
             .with_advisor_policy(target.advisor.clone())
-            .with_usage_stats(Arc::clone(&usage)),
+            .with_usage_stats(Arc::clone(&usage))
+            .with_account(welcome_account),
         );
         let tasks = spawn_dispatcher(Arc::clone(&handler), req_rx, notif_rx);
 
@@ -1006,7 +1061,9 @@ impl AcpSession {
             handler.set_suppress_replay(true);
         }
 
-        let backend = backend_override.unwrap_or(config.backend);
+        let backend = welcome_backend
+            .or(backend_override)
+            .unwrap_or(config.backend);
         let session_meta = session_meta_for(backend, config.allow_agent_tools);
         let opened = open_or_resume_session(
             &rpc,
@@ -1038,7 +1095,7 @@ impl AcpSession {
             session_id: opened.session_id,
             agent_name,
             backend,
-            account: None,
+            account: handler.account_handle(),
             _account_lease: None,
             billed_cost: std::sync::Mutex::new(0.0),
             permission_mode,
@@ -1075,11 +1132,16 @@ impl AcpSession {
             usage,
         };
 
+        let requested_model = welcome_model.as_deref().or(config.model.as_deref());
+        let requested_reasoning = welcome_reasoning.as_deref().or(config.reasoning.as_deref());
+        let requested_role_fallback = welcome_role_fallback
+            .as_deref()
+            .or(config.role_fallback.as_deref());
         let effective_reasoning = Box::pin(apply_requested_model(
             &mut session,
-            config.model.as_deref(),
-            config.reasoning.as_deref(),
-            config.role_fallback.as_deref(),
+            requested_model,
+            requested_reasoning,
+            requested_role_fallback,
             &events,
         ))
         .await;
@@ -1158,8 +1220,11 @@ impl AcpSession {
     }
 
     /// Name of the account this session is billed to, when one was selected.
-    pub fn account(&self) -> Option<&str> {
-        self.account.as_deref()
+    pub fn account(&self) -> Option<String> {
+        self.account
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn history_store(&self) -> &HistoryStore {
@@ -1559,10 +1624,14 @@ impl AcpSession {
             );
         }
 
+        let is_remote = self.remote_workspace.is_some();
         let res = match rpc_res {
             Ok(res) => res,
             Err(err) => {
-                note_account_failure(self.account.as_deref(), &err);
+                if !is_remote {
+                    let account = self.account();
+                    note_account_failure(account.as_deref(), &err);
+                }
                 return Err(err);
             }
         };
@@ -1586,7 +1655,8 @@ impl AcpSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .record_turn(u);
         }
-        if let Some(name) = self.account.as_deref() {
+        let account = self.account();
+        if !is_remote && let Some(name) = account.as_deref() {
             let total = self
                 .usage
                 .lock()
@@ -1610,18 +1680,23 @@ impl AcpSession {
             == Some(accounts::AccountBackend::Agy)
             && let Some(warning) = accounts::in_band_quota_warning_text(&assistant_text)
         {
-            if let (Some(name), Ok(store)) = (self.account.as_deref(), AccountStore::open_default())
+            if !is_remote
+                && let (Some(name), Ok(store)) = (account.as_deref(), AccountStore::open_default())
             {
                 accounts::note_failure(&store, name, warning);
             }
-            let _ = self.events.send(HarnessEvent::Status(match &self.account {
-                Some(name) => format!(
+            let status_msg = match (is_remote, account.as_deref()) {
+                (true, Some(name)) => {
+                    format!("Remote account `{name}` hit an in-band quota limit: {warning}")
+                }
+                (false, Some(name)) => format!(
                     "Account `{name}` hit an in-band quota limit; cooldown recorded: {warning}"
                 ),
-                None => format!("Agent hit an in-band quota limit: {warning}"),
-            }));
+                (_, None) => format!("Agent hit an in-band quota limit: {warning}"),
+            };
+            let _ = self.events.send(HarnessEvent::Status(status_msg));
             return Err(anyhow::Error::new(accounts::InBandQuotaError {
-                account: self.account.clone(),
+                account,
                 warning: warning.to_string(),
             }));
         }
@@ -1894,81 +1969,26 @@ async fn account_launch(
     args: Vec<String>,
     events: &mpsc::UnboundedSender<HarnessEvent>,
 ) -> Result<(HarnessConfig, LaunchPlan, Option<AccountLease>)> {
-    // Unit tests must never see the host's real account store: with accounts present, every
-    // spawn would be wrapped in `bwrap --unshare-pid` and host routing state would leak in.
-    let host_store = if cfg!(test) {
-        Err(anyhow::anyhow!(
-            "host account store is disabled in unit tests"
-        ))
-    } else {
-        AccountStore::open_default()
-    };
-    let store = match host_store {
-        Ok(store) => store,
-        Err(_) if config.account.is_none() => {
-            let plan = LaunchPlan {
-                program: program.clone(),
-                args: args.clone(),
-                label_program: program,
-                label_args: args,
-                env_set: Vec::new(),
-                env_remove: Vec::new(),
-            };
-            return Ok((config.clone(), plan, None));
-        }
-        Err(err) => return Err(err),
-    };
-    let strategy = crate::settings::load_settings().account_strategy;
-    let resume = config.resume_session.as_deref().map(|id| {
-        HistoryStore::default_store()
-            .resolve_session_id(id)
-            .unwrap_or_else(|_| id.to_string())
-    });
-    if matches!(
-        strategy,
-        accounts::AccountStrategy::HighestQuota | accounts::AccountStrategy::CacheRobin
-    ) && config.account.is_none()
-        && !resume
-            .as_deref()
-            .is_some_and(|id| accounts::session_is_bound(&store, id))
-        && let Some(family) = accounts::AccountBackend::from_preset(config.backend)
-    {
-        let max_age = match family {
-            accounts::AccountBackend::Claude => std::time::Duration::from_secs(120),
-            accounts::AccountBackend::Agy => std::time::Duration::from_secs(300),
-        };
-        accounts::refresh_quota_cache(&store, family, max_age).await;
-    }
-    let hint = accounts::AffinityHint {
-        cwd: Some(config.cwd.clone()),
-        model: config.model.clone(),
-        parent_account: accounts::current_parent_account(),
-    };
-    let selection = accounts::select_with_hint(
-        &store,
+    let parent_account = accounts::current_parent_account();
+    let planned = accounts::plan_account_launch(
         config.backend,
+        config.model.as_deref(),
         config.account.as_deref(),
-        resume.as_deref(),
-        strategy,
-        &[],
-        Some(&hint),
-    )?;
-    if let Some(id) = resume.as_deref()
-        && let Some(old) = accounts::bound_account(&store, id)
-        && let Some(new) = selection.account.as_ref().map(|a| a.name.as_str())
-        && new != old
-    {
+        config.resume_session.as_deref(),
+        Some(config.cwd.as_path()),
+        parent_account.as_deref(),
+        program,
+        args,
+    )
+    .await?;
+    if let (Some(old), Some(new)) = (planned.rebound_from.as_deref(), planned.account.as_deref()) {
         let _ = events.send(HarnessEvent::Status(format!(
             "session was bound to account `{old}`, which is cooling down or out of quota; continuing on `{new}` with history replay"
         )));
     }
-    let plan = accounts::launch_plan(&store, selection.account.as_ref(), program, args).await?;
     let mut config = config.clone();
-    config.account = selection
-        .account
-        .as_ref()
-        .map(|account| account.name.clone());
-    Ok((config, plan, selection.lease))
+    config.account = planned.account;
+    Ok((config, planned.plan, planned.lease))
 }
 
 /// Records a failed launch or open against the account it was attempted with.
@@ -2524,6 +2544,308 @@ mod plan_tests {
         assert_eq!(progress_directive(true, true, false, false), None);
         assert_eq!(progress_directive(true, false, true, false), None);
         assert_eq!(progress_directive(true, false, false, true), None);
+    }
+}
+
+#[cfg(test)]
+mod remote_handshake_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connect_remote_target_sends_role_and_account_adopts_welcome_tracks_notification_and_skips_local_store()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("client-accounts");
+        let store = AccountStore::open(store_dir.clone());
+        store
+            .add(
+                "acc-live",
+                accounts::AccountBackend::Agy,
+                Default::default(),
+            )
+            .unwrap();
+        store.set_enabled("acc-live", true).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let (hello_tx, hello_rx) = tokio::sync::oneshot::channel::<Value>();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader);
+
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            let hello: Value = serde_json::from_str(line.trim()).unwrap();
+            let _ = hello_tx.send(hello);
+
+            let welcome = json!({
+                "type": "welcome",
+                "ok": true,
+                "backend": "agy",
+                "model": "gemini-3.1-pro-high",
+                "reasoning": "high",
+                "role": "coder",
+                "role_fallback": "coder",
+                "role_note": "rerouted from claude",
+                "account": "acc-init",
+            });
+            writer
+                .write_all(format!("{welcome}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            loop {
+                line.clear();
+                let n = lines.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let id = req.get("id").cloned();
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let Some(id) = id else { continue };
+                match method {
+                    "initialize" => {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "harness/account",
+                            "params": { "account": "acc-live", "backend": "agy" },
+                        });
+                        writer
+                            .write_all(format!("{notif}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 1, "agentInfo": { "name": "mock-remote" } }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "session/new" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "remote-1",
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "currentValue": "default",
+                                        "options": [
+                                            { "value": "default", "name": "default" },
+                                            { "value": "gemini-3.1-pro-high", "name": "Gemini High" }
+                                        ]
+                                    },
+                                    {
+                                        "id": "reasoning",
+                                        "currentValue": "low",
+                                        "options": [
+                                            { "value": "low", "name": "low" },
+                                            { "value": "high", "name": "high" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "session/set_config_option" | "session/set_model" => {
+                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "session/prompt" => {
+                        let chunk = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "remote-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "⚠ Individual quota reached for Gemini. Resets in 1h." }
+                                }
+                            }
+                        });
+                        writer
+                            .write_all(format!("{chunk}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+                writer.flush().await.unwrap();
+            }
+        });
+
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let target = RemoteSubagentTarget {
+            server_addr: addr,
+            token: Some("tok".to_string()),
+            role: Some("coder".to_string()),
+            parent_account: Some("parent-acc".to_string()),
+            ..Default::default()
+        };
+        let cfg = HarnessConfig {
+            backend: BackendPreset::Claude,
+            model: Some("sonnet".to_string()),
+            reasoning: Some("medium".to_string()),
+            account: Some("acc-init".to_string()),
+            persist_history: false,
+            ..Default::default()
+        };
+
+        let mut session =
+            AcpSession::connect_remote_target(&target, None, &cfg, guard, ev_tx, false, 0)
+                .await
+                .expect("connect_remote_target");
+
+        let hello = hello_rx.await.unwrap();
+        assert_eq!(hello["role"], "coder");
+        assert_eq!(hello["model"], "sonnet");
+        assert_eq!(hello["reasoning"], "medium");
+        assert_eq!(hello["account"], "acc-init");
+        assert_eq!(hello["parent_account"], "parent-acc");
+
+        assert_eq!(session.backend(), BackendPreset::Agy);
+        assert_eq!(session.account().as_deref(), Some("acc-live"));
+        {
+            let models = session.models();
+            let m = models.read().await;
+            assert_eq!(m.current_model.as_deref(), Some("gemini-3.1-pro-high"));
+            assert_eq!(m.current_reasoning.as_deref(), Some("high"));
+        }
+
+        let mut statuses = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let HarnessEvent::Status(s) = ev {
+                statuses.push(s);
+            }
+        }
+        assert!(
+            statuses.iter().any(|s| s == "rerouted from claude"),
+            "{statuses:?}"
+        );
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.contains("acc-init") && s.contains("acc-live")),
+            "{statuses:?}"
+        );
+
+        let err = accounts::TEST_ACCOUNTS_DIR
+            .scope(Some(store_dir.clone()), session.prompt("hello"))
+            .await
+            .expect_err("in-band quota surfaces client-side");
+        let quota_err = err
+            .downcast_ref::<accounts::InBandQuotaError>()
+            .expect("InBandQuotaError triggers exit 75");
+        assert_eq!(quota_err.account.as_deref(), Some("acc-live"));
+
+        // Client's local AccountStore must never be modified on remote turns.
+        assert_eq!(store.summaries().unwrap()[0].cooldown_until, None);
+        assert!(!store_dir.join("usage.json").exists());
+
+        session.shutdown().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_remote_target_supports_legacy_minimal_welcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader);
+
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            writer
+                .write_all(b"{\"type\":\"welcome\",\"ok\":true}\n")
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            loop {
+                line.clear();
+                let n = lines.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "initialize" => {
+                        json!({ "protocolVersion": 1, "agentInfo": { "name": "legacy" } })
+                    }
+                    "session/new" => json!({ "sessionId": "leg-1" }),
+                    _ => json!({}),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                writer
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .await
+                    .unwrap();
+                writer.flush().await.unwrap();
+            }
+        });
+
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let target = RemoteSubagentTarget {
+            server_addr: addr,
+            ..Default::default()
+        };
+        let cfg = HarnessConfig {
+            backend: BackendPreset::Claude,
+            persist_history: false,
+            ..Default::default()
+        };
+        let mut session = AcpSession::connect_remote_target(
+            &target,
+            Some(BackendPreset::Claude),
+            &cfg,
+            guard,
+            ev_tx,
+            false,
+            0,
+        )
+        .await
+        .expect("legacy minimal welcome must succeed");
+        assert_eq!(session.backend(), BackendPreset::Claude);
+        assert_eq!(session.account(), None);
+
+        session.shutdown().await;
+        server_task.abort();
     }
 }
 

@@ -44,11 +44,11 @@ Every file under `crates/server/src/`:
 | `main.rs` | Clap CLI: `serve` (delegates to `serve_cli::run`) and `tls-keygen` (calls `tls::generate_self_signed_cert`). |
 | `profile.rs` | `SecurityProfile` (`dev`, `lan`, `internet`), profile defaults, loopback detection and `check_bind` (loopback/TLS/admin-insecure rules). |
 | `tls.rs` | Re-exports `harness_core::tls`; `accept_client` applies PROXY protocol before optional TLS; self-signed certificate generation. |
-| `serve_config.rs` | Dependency-free parser for `serve.toml` (flat keys or one `[server]` table; strings, integers, booleans, multiline string arrays); resolves relative paths against the file. |
-| `serve_cli.rs` | `ServeArgs`/`InitArgs`, precedence resolution into `ServePlan`, startup line, `run`, `serve init`; binds listeners and wires `FleetState`/`AdminCore`. |
+| `serve_config.rs` | Dependency-free parser for `serve.toml` (flat keys or one `[server]` table; strings, integers, booleans, multiline string arrays, including `remote_use_accounts` and `remote_allow_account_pin`); resolves relative paths against the file. |
+| `serve_cli.rs` | `ServeArgs`/`InitArgs`, precedence resolution into `ServePlan` (including `--remote-use-accounts` and `--remote-allow-account-pin`), startup line, `run`, `serve init`; binds listeners and wires `FleetState`/`AdminCore`. |
 | `server_settings.rs` | Runtime-mutable `ServerSettings`, sparse `SettingsPatch` persisted to `settings.json`, validation, profile invariants, security-lowering detection, step-up/persistence. |
 | `listener_tests.rs` | Listener-level tests: PROXY v1/v2, fail-closed behaviour, settings/step-up/token HTTP API. |
-| `remote.rs` | Main listener and legacy ACP bridge: hello dispatch, lazy ACP slots, agent spawn/restore, client JSON-RPC forwarding, MCP tool proxy, permission blocking, chunked file transfer. |
+| `remote.rs` | Main listener and legacy ACP bridge: hello dispatch (`role`/`model`/`reasoning`/`account`/`parent_account`), welcome fields, lazy ACP slots, server-side account routing (`ServerConfig::remote_use_accounts`, `remote_allow_account_pin`), `harness/account` notifications, `remote.account.select` / `remote.account.pin` audit events, agent spawn/restore, client JSON-RPC forwarding, MCP tool proxy, permission blocking, chunked file transfer. |
 | `remote_slot.rs` | Per-connection ACP state while no slot is held: stable client session ids, backend mapping, replay transcript, in-flight/agent-request tracking, idle generation. |
 | `remote/idle_release_tests.rs` | End-to-end idle-release tests with a real server, a scripted ACP agent and a raw client. |
 | `fleet/mod.rs` | Re-exports `harness_agent::fleet::*`; declares server-side fleet stores and exports `AdminCore`. |

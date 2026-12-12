@@ -412,9 +412,14 @@ Remote details:
 - The ACP remote path is implemented in **harness-agent**: the client passes
   server address, optional token, optional **TlsClientOptions**, backend
   override, config, workspace guard, event sender, and interactive flag.
-- The remote handshake sends a **hello** containing token, backend, and the
-  client workspace path; remote TLS can use a CA file, server name override, or
-  explicit insecure-skip-verify.
+- The remote handshake sends a **hello** containing token, backend, optional
+  **role**, **model**, **reasoning**, **account**, and **parent_account**, and
+  the client workspace path; remote TLS can use a CA file, server name override,
+  or explicit insecure-skip-verify.
+- `mini_harness connect` accepts **--role** and **--account** (select-only);
+  when the server routes the session through an isolated account, it emits
+  **harness/account** notifications, surfaced in one-shot runs via
+  **emit_remote_oneshot_status**.
 - In the Neovim bridge, **--server** enables remote ACP; without it the bridge
   connects locally. The bridge reads the remote token from
   **MINI_HARNESS_TOKEN** and TLS options from **MINI_HARNESS_TLS*** environment

@@ -482,6 +482,7 @@ impl WorkerRuntime {
                 fleet: None,
                 tls: cfg.tls.clone(),
                 advisor: None,
+                ..Default::default()
             })),
         );
 

@@ -1,6 +1,7 @@
 //! Named provider accounts: a private registry, one home directory per account, routing and usage.
 
 mod isolation;
+mod launch;
 mod router;
 #[cfg(test)]
 mod tests;
@@ -8,6 +9,7 @@ mod usage;
 mod weight;
 
 pub use isolation::*;
+pub use launch::*;
 pub use router::*;
 pub use usage::*;
 pub use weight::*;

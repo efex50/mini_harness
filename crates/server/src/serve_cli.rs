@@ -105,6 +105,16 @@ pub struct ServeArgs {
     #[arg(long)]
     pub remote_idle_release_secs: Option<u64>,
 
+    /// Route remote `connect` sessions through server provider accounts (default: true)
+    #[arg(long = "remote-use-accounts", num_args = 0..=1, require_equals = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    pub remote_use_accounts: Option<bool>,
+
+    /// Allow authenticated `connect` clients to pin a specific server account (default: true)
+    #[arg(long = "remote-allow-account-pin", num_args = 0..=1, require_equals = true,
+          default_missing_value = "true", value_parser = BoolishValueParser::new())]
+    pub remote_allow_account_pin: Option<bool>,
+
     #[arg(long, hide = true)]
     pub heartbeat_secs: Option<u64>,
 
@@ -543,6 +553,14 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
                 .or(file.remote_idle_release_secs)
                 .unwrap_or(DEFAULT_IDLE_RELEASE_SECS),
         ),
+        remote_use_accounts: args
+            .remote_use_accounts
+            .or(file.remote_use_accounts)
+            .unwrap_or(true),
+        remote_allow_account_pin: args
+            .remote_allow_account_pin
+            .or(file.remote_allow_account_pin)
+            .unwrap_or(true),
     };
 
     let admin_token = token_from(args.admin_token, file.admin_token_file.as_deref())?;
@@ -1178,5 +1196,39 @@ mod tests {
 
         let reopened = crate::admin::totp::TotpStore::open(Some(totp_path)).unwrap();
         assert!(!reopened.is_enrolled("cli:admin"));
+    }
+
+    #[test]
+    fn remote_account_flags_default_true_and_respect_config_and_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("tokens.json");
+        let cfg_path = dir.path().join("serve.toml");
+        write_new_private(
+            &cfg_path,
+            b"remote_use_accounts = false\nremote_allow_account_pin = false\n",
+        )
+        .unwrap();
+
+        let default_plan =
+            resolve(parse(&["--token-store", store.to_str().unwrap()]), None).unwrap();
+        assert!(default_plan.server.remote_use_accounts);
+        assert!(default_plan.server.remote_allow_account_pin);
+
+        let file_plan = resolve(parse(&["--config", cfg_path.to_str().unwrap()]), None).unwrap();
+        assert!(!file_plan.server.remote_use_accounts);
+        assert!(!file_plan.server.remote_allow_account_pin);
+
+        let cli_plan = resolve(
+            parse(&[
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--remote-use-accounts=true",
+                "--remote-allow-account-pin=true",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert!(cli_plan.server.remote_use_accounts);
+        assert!(cli_plan.server.remote_allow_account_pin);
     }
 }

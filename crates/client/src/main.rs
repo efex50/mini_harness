@@ -7,7 +7,10 @@ use clap::{Parser, Subcommand};
 use client::config::{BackendPreset, HarnessConfig, parse_backend_name};
 use client::permission::PermissionMode;
 use client::repl::run_repl;
-use client::session::{OutputFilter, SessionSwitcher, resolve_allowed_tools, run_oneshot};
+use client::session::{
+    OutputFilter, SessionSwitcher, emit_remote_oneshot_status, parse_remote_account_arg,
+    parse_remote_role_arg, resolve_allowed_tools, resolve_remote_role_and_backend, run_oneshot,
+};
 use client::tls::TlsClientOptions;
 use client::tools::{Toolset, WorkspaceGuard, parse_harness_tool_spec};
 
@@ -54,6 +57,12 @@ struct Cli {
 
     #[arg(long)]
     backend: Option<String>,
+    /// Role preset (`fast`, `coder`, `designer`, `research`, `middle-manager`, or `role/backend`) resolved by the server
+    #[arg(long, value_name = "ROLE", value_parser = parse_remote_role_arg)]
+    role: Option<String>,
+    /// Pinned server account name (select-only)
+    #[arg(long, value_name = "NAME", value_parser = parse_remote_account_arg)]
+    account: Option<String>,
     #[arg(long)]
     model: Option<String>,
     #[arg(long)]
@@ -189,7 +198,9 @@ async fn main() -> anyhow::Result<()> {
     let backend_label = cli
         .backend
         .clone()
+        .or_else(|| cli.role.as_ref().map(|r| format!("role:{r}")))
         .unwrap_or_else(|| "remote-default".to_string());
+    let (remote_role, remote_backend_override) = resolve_remote_role_and_backend(cli.role, preset)?;
     let server = normalize_server_addr(
         cli.server
             .as_deref()
@@ -214,7 +225,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let allowed_tools = resolve_allowed_tools(cli.toolset, cli.tools.as_deref(), default_toolset)?;
     let config = HarnessConfig {
-        backend: preset.unwrap_or(BackendPreset::Agy),
+        backend: remote_backend_override.unwrap_or(BackendPreset::Agy),
         custom_cmd: None,
         cwd: guard.root().to_path_buf(),
         model: cli.model,
@@ -227,7 +238,7 @@ async fn main() -> anyhow::Result<()> {
         resume_session: None,
         persist_history: !cli.no_history,
         allowed_tools: Some(allowed_tools),
-        account: None,
+        account: cli.account,
         role_fallback: None,
     };
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -236,7 +247,8 @@ async fn main() -> anyhow::Result<()> {
         remote_addr: Some(server.clone()),
         remote_token: cli.token,
         remote_tls,
-        remote_backend_override: preset,
+        remote_backend_override,
+        remote_role,
         events_tx,
         interactive,
     };
@@ -268,5 +280,51 @@ async fn main() -> anyhow::Result<()> {
     };
     let session = switcher.connect_initial(&guard).await?;
     drop(switcher);
+    emit_remote_oneshot_status(&session, output_filter).await;
     run_oneshot(session, events_rx, prompt, cli.show_thoughts, output_filter).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn client_cli_parses_and_validates_role_and_account() {
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from([
+            "client",
+            "127.0.0.1:7878",
+            "--role",
+            "coder",
+            "--account",
+            "efe-claude-1",
+            "-p",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(cli.role.as_deref(), Some("coder"));
+        assert_eq!(cli.account.as_deref(), Some("efe-claude-1"));
+
+        let role_backend = Cli::try_parse_from([
+            "client",
+            "efeserver",
+            "--role",
+            "middle-manager/claude",
+            "--backend",
+            "claude",
+            "--account",
+            "work_1",
+        ])
+        .unwrap();
+        assert_eq!(role_backend.role.as_deref(), Some("coder/claude"));
+        assert_eq!(role_backend.backend.as_deref(), Some("claude"));
+        assert_eq!(role_backend.account.as_deref(), Some("work_1"));
+
+        assert!(Cli::try_parse_from(["client", "host", "--role", "wizard"]).is_err());
+        assert!(Cli::try_parse_from(["client", "host", "--role", "coder/custom"]).is_err());
+        assert!(Cli::try_parse_from(["client", "host", "--account", ""]).is_err());
+        assert!(Cli::try_parse_from(["client", "host", "--account", "../escape"]).is_err());
+    }
 }

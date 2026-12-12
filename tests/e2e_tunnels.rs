@@ -68,6 +68,8 @@ async fn harness(guacd: Option<SocketAddr>) -> Harness {
         fleet: fleet_cfg,
         tls: None,
         idle_release: Duration::ZERO,
+        remote_use_accounts: true,
+        remote_allow_account_pin: true,
     };
     let fleet_state = Arc::clone(&state);
     let fleet_task = tokio::spawn(async move {

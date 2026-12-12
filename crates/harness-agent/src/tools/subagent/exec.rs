@@ -306,6 +306,7 @@ pub(super) async fn execute_admitted(
     };
     let from_pool = pooled.is_some();
 
+    let mut backend_label = prepared.backend_label.clone();
     let (sub_events_tx, fresh_rx) = mpsc::unbounded_channel();
     let (mut session, mut sub_events_rx) = if let Some(p) = pooled {
         (p.session, p.events)
@@ -314,11 +315,15 @@ pub(super) async fn execute_admitted(
             && prepared.config.custom_cmd.is_none()
         {
             target.advisor = prepared.advisor.clone();
-            crate::tools::tg_reply::with_tg_reply(
+            target.role = prepared.remote_role.clone();
+            if prepared.parent_account.is_some() {
+                target.parent_account = prepared.parent_account.clone();
+            }
+            let session = crate::tools::tg_reply::with_tg_reply(
                 prepared.tg_reply.clone(),
                 Box::pin(AcpSession::connect_remote_target(
                     &target,
-                    Some(prepared.config.backend),
+                    prepared.remote_backend_override,
                     &prepared.config,
                     prepared.sub_guard.clone(),
                     sub_events_tx,
@@ -329,10 +334,12 @@ pub(super) async fn execute_admitted(
             .await
             .with_context(|| {
                 format!(
-                    "failed to launch `{}` subagent on remote server `{}`",
-                    prepared.backend_label, target.server_addr
+                    "failed to launch `{backend_label}` subagent on remote server `{}`",
+                    target.server_addr
                 )
-            })?
+            })?;
+            backend_label = session.backend().to_string();
+            session
         } else {
             let mut extra_env = vec![(DEPTH_ENV.to_string(), prepared.next_depth.to_string())];
             extra_env.extend(subagent_broker::child_env(
@@ -383,16 +390,12 @@ pub(super) async fn execute_admitted(
     if !from_pool {
         if let Some(model_err) = session.model_selection_error().map(str::to_string) {
             session.shutdown().await;
-            bail!(
-                "subagent `{}` failed to select requested model: {model_err}",
-                prepared.backend_label
-            );
+            bail!("subagent `{backend_label}` failed to select requested model: {model_err}",);
         }
         if let Some(reasoning_err) = session.reasoning_selection_error().map(str::to_string) {
             session.shutdown().await;
             bail!(
-                "subagent `{}` failed to select requested reasoning: {reasoning_err}",
-                prepared.backend_label
+                "subagent `{backend_label}` failed to select requested reasoning: {reasoning_err}",
             );
         }
     }
@@ -417,9 +420,8 @@ pub(super) async fn execute_admitted(
         if !native_loaded && prepared.prior_turns.is_none() {
             session.shutdown().await;
             bail!(
-                "subagent resume_session `{}` was not found (neither in subagent session cache nor on `{}` ACP server)",
+                "subagent resume_session `{}` was not found (neither in subagent session cache nor on `{backend_label}` ACP server)",
                 prepared.config.resume_session.as_deref().unwrap_or(""),
-                prepared.backend_label
             );
         }
     }
@@ -480,14 +482,21 @@ pub(super) async fn execute_admitted(
 
     let agent_name = session.agent_name().to_string();
     let session_id = session.session_id().to_string();
-    let active_model = session
-        .models()
-        .read()
-        .await
-        .current_model
-        .clone()
-        .or(prepared.requested_model.clone())
-        .unwrap_or_else(|| "default".to_string());
+    let (active_model, active_reasoning) = {
+        let models = session.models();
+        let guard = models.read().await;
+        (
+            guard
+                .current_model
+                .clone()
+                .or(prepared.requested_model.clone())
+                .unwrap_or_else(|| "default".to_string()),
+            guard.current_reasoning.clone(),
+        )
+    };
+    if meta.reasoning.is_none() {
+        meta.reasoning = active_reasoning;
+    }
 
     if let Some(job) = &bg_job {
         *harness_core::sync::lock_or_recover(&job.model, "subagent-job-model") =
@@ -572,7 +581,7 @@ pub(super) async fn execute_admitted(
             let elapsed_ms = started.elapsed().as_millis();
             let snapshot = collected.lock().await;
             let formatted = format_subagent_output(
-                &prepared.backend_label,
+                &backend_label,
                 &agent_name,
                 &active_model,
                 &session_id,
@@ -594,10 +603,10 @@ pub(super) async fn execute_admitted(
             let elapsed_ms = started.elapsed().as_millis();
             let snapshot = collected.lock().await;
             if snapshot.agent_output.trim().is_empty() && snapshot.errors.is_empty() {
-                return Err(err.context(format!("subagent `{}` failed", prepared.backend_label)));
+                return Err(err.context(format!("subagent `{backend_label}` failed")));
             }
             let formatted = format_subagent_output(
-                &prepared.backend_label,
+                &backend_label,
                 &agent_name,
                 &active_model,
                 &session_id,
@@ -606,10 +615,7 @@ pub(super) async fn execute_admitted(
                 &meta,
                 &snapshot,
             );
-            bail!(
-                "subagent `{}` failed: {err:#}\n{formatted}",
-                prepared.backend_label
-            );
+            bail!("subagent `{backend_label}` failed: {err:#}\n{formatted}",);
         }
         Ok(Ok(stop_reason)) => {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -632,7 +638,7 @@ pub(super) async fn execute_admitted(
                     job.turns.store(turns, Ordering::Relaxed);
                 }
                 let formatted = format_subagent_output(
-                    &prepared.backend_label,
+                    &backend_label,
                     &agent_name,
                     &active_model,
                     &session_id,

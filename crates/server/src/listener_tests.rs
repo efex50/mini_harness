@@ -78,6 +78,8 @@ async fn spawn_fleet(trusted: &[&str]) -> (SocketAddr, Arc<FleetState>) {
         fleet,
         tls: None,
         idle_release: Duration::ZERO,
+        remote_use_accounts: true,
+        remote_allow_account_pin: true,
     };
     tokio::spawn(serve_with_listener(listener, cfg, Arc::clone(&state)));
     (addr, state)

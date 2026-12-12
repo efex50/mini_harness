@@ -99,6 +99,12 @@ Direct deterministic tool execution (no LLM turn):
            cat plan.md | mini_harness advise --model claude/opus --fallback agy/claude-opus-5-5
            mini_harness advise --read-only "Audit crates/server/src/admin/auth.rs"
 
+  connect  Run a remote ACP session (tools run on the client; the agent runs on the server
+           under the server's isolated accounts via `cache_robin` routing):
+           mini_harness connect <host> --tls --tls-ca server.crt --token mht_... \
+             --role coder [--account NAME] --cwd ~/proj -p "..."
+           `--account` only selects an existing server account (accounts stay human-only mutable).
+
   design   Multi-model architectural review loop (`design_loop`):
            mini_harness design --help
 

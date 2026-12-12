@@ -54,6 +54,8 @@ async fn spawn_server() -> TestServer {
         fleet: fleet_cfg,
         tls: None,
         idle_release: std::time::Duration::ZERO,
+        remote_use_accounts: true,
+        remote_allow_account_pin: true,
     };
     let task = tokio::spawn(async move {
         let _ = serve_with_listener(listener, cfg, state).await;

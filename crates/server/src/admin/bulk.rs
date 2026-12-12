@@ -1271,6 +1271,8 @@ mod tests {
             fleet: fleet_cfg,
             tls: None,
             idle_release: std::time::Duration::ZERO,
+            remote_use_accounts: true,
+            remote_allow_account_pin: true,
         };
         let accept_fleet = Arc::clone(&fleet);
         let accept_task = tokio::spawn(async move {

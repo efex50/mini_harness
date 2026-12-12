@@ -442,6 +442,7 @@ async fn e2e_fleet_mcp_tool_and_subagent_worker_dispatch() {
         fleet: None,
         tls: None,
         advisor: None,
+        ..Default::default()
     });
 
     let list_out = run_fleet_tool_mcp(

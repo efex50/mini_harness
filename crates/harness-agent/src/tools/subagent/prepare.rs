@@ -34,6 +34,10 @@ pub(super) struct PreparedRun {
     pub(super) tg_reply: Option<Arc<dyn crate::tools::TgReplySink>>,
     /// Parent account inherited by child runs when `CacheRobin` is active.
     pub(super) parent_account: Option<String>,
+    /// Raw role spec forwarded to the remote server (never resolved locally).
+    pub(super) remote_role: Option<String>,
+    /// Explicit backend override only (`None` lets the remote server resolve role/default).
+    pub(super) remote_backend_override: Option<BackendPreset>,
 }
 
 pub(super) struct Forward {
@@ -232,19 +236,40 @@ pub(super) fn prepare_run_with_allowed(
         args.scope_grants.as_deref().unwrap_or_default(),
     )?;
 
-    let selection = select_role(args, remote.is_some())?;
+    let custom_cmd = non_empty_opt(args.cmd.as_deref());
+    let is_remote_acp = remote.is_some() && custom_cmd.is_none();
+    let (selection, backend, custom_cmd, remote_role, remote_backend_override, backend_label) =
+        if is_remote_acp {
+            let rp = plan_remote_run(args)?;
+            let label = rp
+                .backend_override
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| rp.selection.role.clone());
+            (
+                rp.selection,
+                rp.backend_override.unwrap_or(BackendPreset::Agy),
+                None,
+                rp.raw_role,
+                rp.backend_override,
+                label,
+            )
+        } else {
+            let selection = select_role(args, remote.is_some())?;
+            let research = selection.role == roles::ROLE_RESEARCH;
+            if research && remote.is_some() {
+                // A remote target cannot be held to the research tool allowlist.
+                bail!("role `research` is not available for remote subagents");
+            }
+            if research && guard.scope().net_policy() == NetPolicy::Off {
+                bail!(
+                    "research subagent requires network policy ask or on (currently off); enable via --net ask|on, /net ask|on, or /projects net <id> ask|on"
+                );
+            }
+            let (backend, custom_cmd) = resolve_backend_and_cmd(args, &selection)?;
+            let label = backend.to_string();
+            (selection, backend, custom_cmd, None, None, label)
+        };
     let research = selection.role == roles::ROLE_RESEARCH;
-    if research && remote.is_some() {
-        // A remote target cannot be held to the research tool allowlist.
-        bail!("role `research` is not available for remote subagents");
-    }
-    if research && guard.scope().net_policy() == NetPolicy::Off {
-        bail!(
-            "research subagent requires network policy ask or on (currently off); enable via --net ask|on, /net ask|on, or /projects net <id> ask|on"
-        );
-    }
-    let (backend, custom_cmd) = resolve_backend_and_cmd(args, &selection)?;
-    let backend_label = backend.to_string();
     let permission = parse_permission_mode(args.permission.as_deref())?;
     let background = args.background == Some(true);
     let timeout_ms = resolve_timeout(args.timeout_ms, background, effective_max_timeout_ms());
@@ -342,7 +367,7 @@ pub(super) fn prepare_run_with_allowed(
         persist_history: false,
         allowed_tools: Some(child_allowed_tools),
         account: None,
-        role_fallback: (selection.model_source != roles::ModelSource::Explicit)
+        role_fallback: (!is_remote_acp && selection.model_source != roles::ModelSource::Explicit)
             .then(|| selection.role.clone()),
     };
 
@@ -372,6 +397,97 @@ pub(super) fn prepare_run_with_allowed(
         // Security invariant: subagents never inherit `telegram_reply` from a parent session.
         tg_reply: None,
         parent_account: crate::accounts::current_parent_account(),
+        remote_role,
+        remote_backend_override,
+    })
+}
+
+struct RemotePlan {
+    selection: RoleSelection,
+    raw_role: Option<String>,
+    backend_override: Option<BackendPreset>,
+}
+
+/// Validates role/backend syntax for a remote subagent without reading local role settings.
+fn plan_remote_run(args: &SubagentArgs) -> anyhow::Result<RemotePlan> {
+    let mut backend = non_empty_opt(args.backend.as_deref());
+    let model = non_empty_opt(args.model.as_deref());
+    let reasoning = non_empty_opt(args.reasoning.as_deref());
+    let raw_role_arg = non_empty_opt(args.role.as_deref());
+
+    let mut role_name = raw_role_arg.as_deref().map(|r| r.to_ascii_lowercase());
+    let mut spec_backend: Option<String> = None;
+    if let Some(r) = role_name.take() {
+        let (name, b) = roles::split_role_spec(&r);
+        role_name = Some(name);
+        spec_backend = b;
+    } else if let Some(b) = backend.clone() {
+        let (name, sb) = roles::split_role_spec(&b);
+        if crate::settings::SUBAGENT_ROLES.contains(&name.as_str()) && name != roles::ROLE_CUSTOM {
+            role_name = Some(name);
+            spec_backend = sb;
+            backend = None;
+        }
+    }
+
+    let mut role_name = role_name.unwrap_or_else(|| roles::ROLE_CUSTOM.to_string());
+    if role_name == "manager" {
+        role_name = "designer".to_string();
+    }
+    if !crate::settings::SUBAGENT_ROLES.contains(&role_name.as_str()) {
+        bail!(
+            "unknown subagent role `{role_name}` (expected one of: {})",
+            crate::settings::SUBAGENT_ROLES.join(", ")
+        );
+    }
+    if role_name == roles::ROLE_RESEARCH {
+        // A remote target cannot be held to the research tool allowlist.
+        bail!("role `research` is not available for remote subagents");
+    }
+    if let (Some(a), Some(b)) = (&spec_backend, &backend)
+        && !a.eq_ignore_ascii_case(b)
+    {
+        bail!("conflicting backends: role spec says `{a}` but backend is `{b}`");
+    }
+
+    let explicit_backend_str = spec_backend.or(backend);
+    let backend_override = explicit_backend_str
+        .as_deref()
+        .map(parse_backend_name)
+        .transpose()?;
+    if role_name != roles::ROLE_CUSTOM && backend_override == Some(BackendPreset::Custom) {
+        bail!(
+            "role-based subagents need backend 'agy', 'claude' or 'opencode' (use role=custom with cmd for custom commands)"
+        );
+    }
+    if backend_override == Some(BackendPreset::Custom) {
+        bail!("custom backend requires a non-empty custom command");
+    }
+
+    let raw_role = match raw_role_arg {
+        Some(r) => {
+            let base = r.split('/').next().map(str::trim).unwrap_or("");
+            (!base.is_empty()).then(|| base.to_string())
+        }
+        None => (role_name != roles::ROLE_CUSTOM).then(|| role_name.clone()),
+    };
+    let model_source = if model.is_some() {
+        roles::ModelSource::Explicit
+    } else {
+        roles::ModelSource::RoleDefault
+    };
+    let selection = RoleSelection {
+        role: role_name,
+        backend: backend_override.map(|b| b.to_string()),
+        model,
+        reasoning,
+        model_source,
+        note: None,
+    };
+    Ok(RemotePlan {
+        selection,
+        raw_role,
+        backend_override,
     })
 }
 
@@ -402,4 +518,94 @@ pub(super) fn resolve_backend_and_cmd(
         parse_backend_name(selection.backend.as_deref().unwrap_or("agy"))?
     };
     Ok((backend, custom_cmd))
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prepare_run_remote_forwards_raw_role_model_reasoning_explicit_backend_and_parent_account()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        // Unpinned role: forwarded raw, backend_override stays None, model/reasoning stay None.
+        let p = crate::accounts::with_parent_account(Some("parent-acc".to_string()), async {
+            prepare_run_with_allowed(
+                &guard,
+                &SubagentArgs {
+                    role: Some("coder".to_string()),
+                    prompt: "do work".to_string(),
+                    ..Default::default()
+                },
+                0,
+                Some(RemoteSubagentTarget::default()),
+                None,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(p.remote_role.as_deref(), Some("coder"));
+        assert_eq!(p.remote_backend_override, None);
+        assert_eq!(p.config.model, None);
+        assert_eq!(p.config.reasoning, None);
+        assert_eq!(p.config.role_fallback, None);
+        assert_eq!(p.parent_account.as_deref(), Some("parent-acc"));
+
+        // Explicit role/backend + raw model/reasoning: splits cleanly and preserves overrides.
+        let p2 = prepare_run_with_allowed(
+            &guard,
+            &SubagentArgs {
+                role: Some("designer/claude".to_string()),
+                model: Some("opus".to_string()),
+                reasoning: Some("max".to_string()),
+                prompt: "review".to_string(),
+                ..Default::default()
+            },
+            0,
+            Some(RemoteSubagentTarget::default()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p2.remote_role.as_deref(), Some("designer"));
+        assert_eq!(p2.remote_backend_override, Some(BackendPreset::Claude));
+        assert_eq!(p2.config.model.as_deref(), Some("opus"));
+        assert_eq!(p2.config.reasoning.as_deref(), Some("max"));
+        assert!(p2.prompt.starts_with(roles::MANAGER_DIRECTIVE));
+
+        // Convenience `backend: "fast"` form works remotely too.
+        let p3 = prepare_run_with_allowed(
+            &guard,
+            &SubagentArgs {
+                backend: Some("fast".to_string()),
+                prompt: "quick".to_string(),
+                ..Default::default()
+            },
+            0,
+            Some(RemoteSubagentTarget::default()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p3.remote_role.as_deref(), Some("fast"));
+        assert_eq!(p3.remote_backend_override, None);
+
+        // `research` stays rejected remotely.
+        for bad_role in ["research", "research/claude"] {
+            let err = prepare_run_with_allowed(
+                &guard,
+                &SubagentArgs {
+                    role: Some(bad_role.to_string()),
+                    prompt: "search".to_string(),
+                    ..Default::default()
+                },
+                0,
+                Some(RemoteSubagentTarget::default()),
+                None,
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("not available"), "{err}");
+        }
+    }
 }

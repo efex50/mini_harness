@@ -146,6 +146,9 @@ async fn run_repl_loop(
     let mut printer = ConsoleLogPrinter::new(diag, is_tty, err_pal);
 
     let mut session = if let Some(sess) = initial_session {
+        if remote_addr.is_some() || sess.backend_preset() != BackendPreset::Custom {
+            backend_label = sess.backend().to_string();
+        }
         print_banner(
             &sess,
             &guard,
@@ -219,6 +222,9 @@ async fn run_repl_loop(
         let sess = connect_res.inspect_err(|err| {
             tracing::error!(target: "mh::repl", "connect to {backend_label} failed: {err:#}");
         })?;
+        if remote_addr.is_some() || sess.backend_preset() != BackendPreset::Custom {
+            backend_label = sess.backend().to_string();
+        }
         tracing::info!(
             target: "mh::repl",
             backend = %backend_label,

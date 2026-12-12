@@ -19,6 +19,11 @@ pub struct RemoteSubagentTarget {
     pub fleet: Option<crate::fleet::proto::FleetTicket>,
     pub tls: Option<crate::tls::TlsClientOptions>,
     pub advisor: Option<crate::fleet::proto::AdvisorPolicy>,
+    /// Raw role spec (`coder`, `fast`, `designer`, `role/backend`) sent in `hello` so the server
+    /// resolves it against its own settings; never resolved locally for remote sessions.
+    pub role: Option<String>,
+    /// Account of the parent session, a non-binding `cache_robin` affinity hint for the server.
+    pub parent_account: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

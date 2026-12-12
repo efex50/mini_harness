@@ -167,7 +167,7 @@ impl TabState {
         let quota_source = quota_source_label(
             Some(s.backend.as_str()),
             s.model.as_deref(),
-            account_active,
+            account_active.as_deref(),
             account,
         );
         json!({

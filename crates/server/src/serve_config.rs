@@ -79,6 +79,8 @@ pub struct ServeConfig {
     pub no_audit_log: Option<bool>,
     pub max_acp: Option<usize>,
     pub remote_idle_release_secs: Option<u64>,
+    pub remote_use_accounts: Option<bool>,
+    pub remote_allow_account_pin: Option<bool>,
     /// Default timeout in seconds for Middle Manager handoffs and direct project turns (`0` = unlimited).
     pub manager_timeout_secs: Option<u64>,
     pub allow_agent_tools: Option<bool>,
@@ -540,6 +542,8 @@ impl ServeConfig {
             "no_audit_log" => self.no_audit_log = Some(boolean(value)?),
             "max_acp" => self.max_acp = Some(usize::try_from(uint(value)?)?),
             "remote_idle_release_secs" => self.remote_idle_release_secs = Some(uint(value)?),
+            "remote_use_accounts" => self.remote_use_accounts = Some(boolean(value)?),
+            "remote_allow_account_pin" => self.remote_allow_account_pin = Some(boolean(value)?),
             "manager_timeout_secs" => self.manager_timeout_secs = Some(uint(value)?),
             "allow_agent_tools" => self.allow_agent_tools = Some(boolean(value)?),
             "admin_agent_autoapprove" => self.admin_agent_autoapprove = Some(boolean(value)?),
@@ -928,5 +932,21 @@ vision = "claude/opus"
         let pos = ServeConfig::parse("manager_timeout_secs = 900\n").unwrap();
         assert_eq!(pos.manager_timeout_secs, Some(900));
         assert!(ServeConfig::parse("manager_timeout_secs = -1\n").is_err());
+    }
+
+    #[test]
+    fn remote_account_flags_parse_booleans() {
+        let defaults = ServeConfig::parse("listen = \"127.0.0.1:1\"\n").unwrap();
+        assert_eq!(defaults.remote_use_accounts, None);
+        assert_eq!(defaults.remote_allow_account_pin, None);
+
+        let cfg =
+            ServeConfig::parse("remote_use_accounts = false\nremote_allow_account_pin = false\n")
+                .unwrap();
+        assert_eq!(cfg.remote_use_accounts, Some(false));
+        assert_eq!(cfg.remote_allow_account_pin, Some(false));
+
+        assert!(ServeConfig::parse("remote_use_accounts = \"yes\"\n").is_err());
+        assert!(ServeConfig::parse("remote_allow_account_pin = 1\n").is_err());
     }
 }

@@ -1,14 +1,23 @@
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use harness_agent::accounts::{AccountBackend, AccountStore};
+use server::remote::serve_with_listener_and_accounts;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use mini_harness::acp::AcpSession;
 use mini_harness::acp::callbacks::HarnessEvent;
 use mini_harness::config::{BackendPreset, HarnessConfig, PermissionMode};
+use mini_harness::fleet::proto::FleetServerConfig;
+use mini_harness::fleet::server::FleetState;
 use mini_harness::remote::{ServerConfig, run_server};
-use mini_harness::tools::WorkspaceGuard;
+use mini_harness::settings::HarnessSettings;
+use mini_harness::tools::{RemoteSubagentTarget, WorkspaceGuard};
 
 const MOCK_ACP_SCRIPT: &str = r#"
 import json
@@ -36,7 +45,13 @@ def call_client(req_id, method, params):
             return msg
 
 def run_mcp_roundtrip(mcp_cfg):
-    cmd = [mcp_cfg["command"]] + mcp_cfg.get("args", [])
+    proxy_bin = sys.argv[1] if len(sys.argv) > 1 else None
+    exe = (
+        proxy_bin
+        if proxy_bin and mcp_cfg.get("args", [])[:1] == ["mcp-proxy"]
+        else mcp_cfg["command"]
+    )
+    cmd = [exe] + mcp_cfg.get("args", [])
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -107,6 +122,8 @@ while True:
     elif method == "session/new":
         mcp_servers = params.get("mcpServers", [])
         send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id}})
+    elif method in ("session/set_model", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "session/prompt":
         prompt_text = params["prompt"][0]["text"]
         assert "All built-in agent tools are DISABLED" in prompt_text, f"missing strict directive: {prompt_text}"
@@ -148,6 +165,8 @@ while True:
         # 4. Call the injected MCP server (local mcp-serve OR remote mcp-proxy!)
         assert len(mcp_servers) == 1, f"expected 1 mcp server, got {mcp_servers}"
         mcp_out = run_mcp_roundtrip(mcp_servers[0])
+        mcp_out["mh_account"] = os.environ.get("MH_ACCOUNT")
+        mcp_out["claude_config_dir"] = os.environ.get("CLAUDE_CONFIG_DIR")
 
         # 5. Stream updates back to client
         send({
@@ -585,6 +604,8 @@ async fn server_config_can_be_constructed() {
         fleet: Default::default(),
         tls: None,
         idle_release: std::time::Duration::ZERO,
+        remote_use_accounts: true,
+        remote_allow_account_pin: true,
     };
     let _ = run_server;
 }
@@ -1301,4 +1322,231 @@ async fn e2e_remote_subagent_routes_through_server_and_executes_tools_on_client(
     session.shutdown().await;
     let _ = server_child.kill().await;
     let _ = server_child.wait().await;
+}
+
+struct EnvGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl EnvGuard {
+    async fn enter(vars: &[(&'static str, Option<&str>)]) -> Self {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let lock = LOCK.lock().await;
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(key, val) in vars {
+            saved.push((key, std::env::var_os(key)));
+            // SAFETY: serialized via LOCK across env-mutating tests and restored on Drop.
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.iter().rev() {
+            // SAFETY: serialized via LOCK and restores original values on exit/panic.
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+struct TestServerGuard(tokio::task::JoinHandle<anyhow::Result<()>>);
+
+impl Drop for TestServerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_remote_connect_with_role_and_pinned_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = write_mock_script(dir.path());
+    let mock_cmd = format!(
+        "python3 -I '{}' '{}'",
+        script_path.display(),
+        find_mini_harness_bin().display()
+    );
+
+    let server_store = AccountStore::open(dir.path().join("server-accounts"));
+    for name in ["acc-a", "acc-b"] {
+        server_store
+            .add(name, AccountBackend::Claude, BTreeSet::new())
+            .unwrap();
+        server_store.set_enabled(name, true).unwrap();
+    }
+
+    let client_accounts_dir = dir.path().join("client-accounts");
+    let client_store = AccountStore::open(client_accounts_dir.clone());
+    client_store
+        .add("acc-b", AccountBackend::Claude, BTreeSet::new())
+        .unwrap();
+    client_store.set_enabled("acc-b", true).unwrap();
+    let client_accounts_str = client_accounts_dir.to_string_lossy().into_owned();
+
+    // Drop server guard before EnvGuard restores CLAUDE_ACP_CMD / MINI_HARNESS_ACCOUNTS_DIR.
+    let _env = EnvGuard::enter(&[
+        ("CLAUDE_ACP_CMD", Some(mock_cmd.as_str())),
+        (
+            "MINI_HARNESS_ACCOUNTS_DIR",
+            Some(client_accounts_str.as_str()),
+        ),
+    ])
+    .await;
+
+    let fleet = FleetServerConfig {
+        max_acp: 1,
+        ..FleetServerConfig::default()
+    };
+    let state = Arc::new(FleetState::new(fleet.clone(), None));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_cfg = ServerConfig {
+        listen: addr.to_string(),
+        token: None,
+        default_backend: BackendPreset::Agy,
+        custom_cmd: None,
+        allow_agent_tools: false,
+        fleet,
+        tls: None,
+        idle_release: Duration::ZERO,
+        remote_use_accounts: true,
+        remote_allow_account_pin: true,
+    };
+    let settings = HarnessSettings {
+        subagent_default_backend: Some("claude".into()),
+        ..HarnessSettings::default()
+    };
+    let _server_guard = TestServerGuard(tokio::spawn(serve_with_listener_and_accounts(
+        listener,
+        srv_cfg,
+        Arc::clone(&state),
+        Some(server_store.clone()),
+        Some(settings),
+    )));
+
+    let client_ws = tempfile::tempdir().unwrap();
+    fs::write(
+        client_ws.path().join("client_only.txt"),
+        "secret-client-data\n",
+    )
+    .unwrap();
+
+    let guard = WorkspaceGuard::new(client_ws.path().to_path_buf(), false).unwrap();
+    let target = RemoteSubagentTarget {
+        server_addr: addr.to_string(),
+        role: Some("coder".to_string()),
+        ..Default::default()
+    };
+    let cfg = HarnessConfig {
+        backend: BackendPreset::Agy,
+        cwd: guard.root().to_path_buf(),
+        permission: PermissionMode::AutoAll,
+        persist_history: false,
+        account: Some("acc-b".to_string()),
+        ..Default::default()
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut session = AcpSession::connect_remote_target(&target, None, &cfg, guard, tx, false, 0)
+        .await
+        .expect("remote connect with role and pinned account should succeed");
+
+    assert_eq!(session.backend(), BackendPreset::Claude);
+    assert_eq!(session.account().as_deref(), Some("acc-b"));
+    assert_eq!(
+        session.models().read().await.current_model.as_deref(),
+        Some("sonnet")
+    );
+
+    let stop_reason = session.prompt("remote role account").await.unwrap();
+    assert_eq!(stop_reason, "end_turn");
+
+    let events = drain_events_until(&mut rx, Duration::from_secs(10), |evs| {
+        let has_blocked = evs
+            .iter()
+            .any(|ev| matches!(ev, HarnessEvent::BlockedBuiltinTool { title } if title == "Bash"));
+        let tool_count = evs
+            .iter()
+            .filter(|ev| matches!(ev, HarnessEvent::HarnessToolExecuted { .. }))
+            .count();
+        let text = collect_agent_text(evs);
+        has_blocked
+            && tool_count >= 5
+            && serde_json::from_str::<serde_json::Value>(text.trim()).is_ok()
+    })
+    .await;
+
+    let mut agent_text = String::new();
+    let mut saw_blocked = false;
+    let mut executed_tools = Vec::new();
+    for ev in events {
+        match ev {
+            HarnessEvent::AgentChunk(s) => agent_text.push_str(&s),
+            HarnessEvent::BlockedBuiltinTool { title } if title == "Bash" => {
+                saw_blocked = true;
+            }
+            HarnessEvent::HarnessToolExecuted { name, .. } => executed_tools.push(name),
+            _ => {}
+        }
+    }
+    assert!(saw_blocked, "remote built-in tool Bash should be blocked");
+    assert_eq!(
+        executed_tools,
+        vec!["ls", "read", "edit", "shell", "search"]
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(agent_text.trim()).expect("agent text should be JSON");
+    assert_eq!(
+        parsed["tools"],
+        serde_json::json!(["edit", "fleet", "ls", "read", "search", "shell", "subagent"])
+    );
+    assert!(parsed["ls"].as_str().unwrap().contains("client_only.txt"));
+    assert!(
+        parsed["read"]
+            .as_str()
+            .unwrap()
+            .contains("secret-client-data")
+    );
+    assert_eq!(
+        fs::read_to_string(client_ws.path().join("created_by_agent.txt")).unwrap(),
+        "hello from mock agent\n"
+    );
+    let expected_client_cwd = fs::canonicalize(client_ws.path()).unwrap();
+    assert!(
+        parsed["shell"]
+            .as_str()
+            .unwrap()
+            .contains(expected_client_cwd.to_str().unwrap()),
+        "remote agent shell must execute in CLIENT workspace, got: {}",
+        parsed["shell"]
+    );
+    assert_eq!(parsed["mh_account"].as_str(), Some("acc-b"));
+    assert_eq!(
+        parsed["claude_config_dir"].as_str(),
+        Some(server_store.home("acc-b").to_string_lossy().as_ref())
+    );
+
+    assert!(
+        server_store.root().join("usage.json").exists(),
+        "server AccountStore should record usage for the pinned account"
+    );
+    assert!(!client_accounts_dir.join("usage.json").exists());
+    assert!(!client_accounts_dir.join("state.json").exists());
+    assert_eq!(client_store.summaries().unwrap()[0].cooldown_until, None);
+
+    session.shutdown().await;
 }

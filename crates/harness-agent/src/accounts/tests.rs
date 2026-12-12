@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use harness_core::error::{FetchFailure, FetchOutcome};
 use tempfile::TempDir;
@@ -10,17 +11,17 @@ use super::isolation::build_plan;
 use super::router::AccountStrategy::{CacheRobin, Failover, HighestQuota, LeastLoaded, RoundRobin};
 use super::router::{
     AffinityHint, CacheRobinTuning, FamilyHealth, affinity_key, affinity_live_count, bind_session,
-    current_parent_account, family_health, fnv1a64, model_class, select, select_at,
-    select_with_hint, select_with_tuning, with_parent_account,
+    current_parent_account, family_health, fnv1a64, in_flight_count, model_class, select,
+    select_at, select_with_hint, select_with_tuning, with_parent_account,
 };
 use super::usage::{
     AccountUsage, QuotaBucket, QuotaSnapshot, QuotaWindows, UsageWindow, account_needs_refresh,
     claude_usage_outcome, exhausted_accounts, format_account_usage_text, format_quota_bar,
     format_reset_in, fresh_quota_windows_for_model, is_quota_error, load_quota_snapshots,
-    note_failure, parse_agy_usage_tsv, parse_claude_oauth_usage_json, parse_deepseek_balance_json,
-    parse_reset_time, quota_score, quota_view, quota_windows, record_at, refresh_idle_accounts,
-    refresh_quota_cache, seed_quota, store_quota_snapshot, usage_report, windows_at,
-    with_cached_fallback,
+    note_failure, note_failure_capped, parse_agy_usage_tsv, parse_claude_oauth_usage_json,
+    parse_deepseek_balance_json, parse_reset_time, quota_score, quota_view, quota_windows,
+    record_at, refresh_idle_accounts, refresh_quota_cache, seed_quota, store_quota_snapshot,
+    usage_report, windows_at, with_cached_fallback,
 };
 use super::weight::{
     CacheRobinSettings, QUOTA_FACTOR_FLOOR, account_weight, explain_cache_robin,
@@ -29,7 +30,8 @@ use super::weight::{
 };
 use super::{
     Account, AccountBackend, AccountStore, DEFAULT_PRIORITY, InBandQuotaError, QUOTA_EXIT_CODE,
-    bound_account, in_band_quota_warning_text, now_secs, validate_name, validate_priority,
+    bound_account, in_band_quota_warning_text, now_secs, plan_account_launch,
+    plan_account_launch_with_store, validate_name, validate_pinned_account, validate_priority,
 };
 use crate::acp::TokenUsage;
 use crate::config::BackendPreset;
@@ -2693,4 +2695,352 @@ fn weighted_explain_and_format_mentions_weights() {
     let off_rows = explain_cache_robin(&store, Claude, None, now, off).expect("explain off");
     let off_text = format_cache_robin_weights(Claude, &off_rows, &off);
     assert!(off_text.contains("weighting off"), "{off_text}");
+}
+
+#[tokio::test]
+async fn plan_account_launch_with_store_selects_cache_robin_and_releases_leases_on_drop() {
+    let (dir, store) = temp_store();
+    enabled(&store, "acc-a", Claude);
+    enabled(&store, "acc-b", Claude);
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).expect("mkdir");
+    let hint = AffinityHint {
+        cwd: Some(proj.clone()),
+        model: Some("sonnet".to_string()),
+        parent_account: None,
+    };
+    let key = affinity_key(Claude, Some(&hint));
+
+    let planned = plan_account_launch_with_store(
+        &store,
+        CacheRobin,
+        BackendPreset::Claude,
+        Some("sonnet"),
+        None,
+        None,
+        Some(&proj),
+        None,
+        "claude".to_string(),
+        vec!["acp".to_string()],
+    )
+    .await
+    .expect("planned");
+
+    let chosen = planned.account.clone().expect("selected account");
+    assert!(chosen == "acc-a" || chosen == "acc-b", "{chosen}");
+    assert!(planned.lease.is_some());
+    assert_eq!(planned.strategy, CacheRobin);
+    assert_eq!(planned.rebound_from, None);
+    assert_eq!(in_flight_count(&store, &chosen), 1);
+    assert_eq!(affinity_live_count(&store, &key), 1);
+
+    drop(planned);
+    assert_eq!(in_flight_count(&store, &chosen), 0);
+    assert_eq!(affinity_live_count(&store, &key), 0);
+}
+
+#[tokio::test]
+async fn plan_account_launch_with_store_scrubs_env_and_handles_agy_bwrap_policy() {
+    let (dir, store) = temp_store();
+    enabled(&store, "c1", Claude);
+    enabled(&store, "g1", Agy);
+
+    let claude_plan = plan_account_launch_with_store(
+        &store,
+        CacheRobin,
+        BackendPreset::Claude,
+        None,
+        Some("c1"),
+        None,
+        Some(dir.path()),
+        None,
+        "claude".to_string(),
+        vec!["acp".to_string()],
+    )
+    .await
+    .expect("claude plan");
+    assert_eq!(claude_plan.account.as_deref(), Some("c1"));
+    assert!(claude_plan.plan.env_remove.contains(&"ANTHROPIC_API_KEY"));
+    assert!(
+        claude_plan
+            .plan
+            .env_remove
+            .contains(&"ANTHROPIC_AUTH_TOKEN")
+    );
+    assert!(
+        claude_plan
+            .plan
+            .env_remove
+            .contains(&"CLAUDE_CODE_OAUTH_TOKEN")
+    );
+    let expected_dir = store.home("c1").to_string_lossy().into_owned();
+    assert!(
+        claude_plan
+            .plan
+            .env_set
+            .contains(&("CLAUDE_CONFIG_DIR".to_string(), expected_dir))
+    );
+    assert!(
+        claude_plan
+            .plan
+            .env_set
+            .contains(&("MH_ACCOUNT".to_string(), "c1".to_string()))
+    );
+    drop(claude_plan);
+
+    let agy_res = plan_account_launch_with_store(
+        &store,
+        CacheRobin,
+        BackendPreset::Agy,
+        None,
+        Some("g1"),
+        None,
+        Some(dir.path()),
+        None,
+        "agy".to_string(),
+        vec!["acp".to_string()],
+    )
+    .await;
+    let bwrap_available = harness_core::tools::shell::bwrap_caps().await.available;
+    if bwrap_available {
+        let agy_plan = agy_res.expect("agy plan with bwrap");
+        assert_eq!(agy_plan.account.as_deref(), Some("g1"));
+        assert!(agy_plan.plan.env_remove.contains(&"GEMINI_API_KEY"));
+        assert!(agy_plan.plan.env_remove.contains(&"GOOGLE_API_KEY"));
+        assert!(
+            agy_plan
+                .plan
+                .env_remove
+                .contains(&"GOOGLE_APPLICATION_CREDENTIALS")
+        );
+        assert!(agy_plan.plan.env_remove.contains(&"GOOGLE_CLOUD_PROJECT"));
+        assert!(
+            agy_plan
+                .plan
+                .env_set
+                .contains(&("MH_ACCOUNT".to_string(), "g1".to_string()))
+        );
+    } else {
+        let err = agy_res
+            .expect_err("agy fails closed without bwrap")
+            .to_string();
+        assert!(err.contains("bubblewrap"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn plan_account_launch_with_store_falls_back_to_raw_when_family_empty() {
+    let (_dir, store) = temp_store();
+    let planned = plan_account_launch_with_store(
+        &store,
+        CacheRobin,
+        BackendPreset::Claude,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "claude".to_string(),
+        vec!["acp".to_string()],
+    )
+    .await
+    .expect("raw fallback");
+    assert_eq!(planned.account, None);
+    assert!(planned.lease.is_none());
+    assert_eq!(planned.plan.program, "claude");
+    assert_eq!(planned.plan.args, ["acp"]);
+    assert!(planned.plan.env_set.is_empty());
+    assert!(planned.plan.env_remove.is_empty());
+}
+
+#[tokio::test]
+async fn plan_account_launch_disables_host_store_in_cfg_test() {
+    let unpinned = plan_account_launch(
+        BackendPreset::Claude,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "claude".to_string(),
+        vec!["acp".to_string()],
+    )
+    .await
+    .expect("unpinned falls back to raw in cfg(test)");
+    assert_eq!(unpinned.account, None);
+    assert!(unpinned.lease.is_none());
+    assert_eq!(unpinned.plan.program, "claude");
+
+    let pinned_err = plan_account_launch(
+        BackendPreset::Claude,
+        None,
+        Some("work"),
+        None,
+        None,
+        None,
+        "claude".to_string(),
+        vec!["acp".to_string()],
+    )
+    .await
+    .expect_err("pinned fails without host store in cfg(test)");
+    assert!(
+        pinned_err.to_string().contains("unit tests"),
+        "{pinned_err}"
+    );
+}
+
+#[test]
+fn validate_pinned_account_rejects_invalid_and_unavailable_without_leaking_paths_or_peers() {
+    let (dir, store) = temp_store();
+    enabled(&store, "peer-claude", Claude);
+    enabled(&store, "peer-agy", Agy);
+    store
+        .add("disabled-claude", Claude, BTreeSet::new())
+        .expect("add disabled");
+
+    let store_path = store.root().to_string_lossy().into_owned();
+    let temp_path = dir.path().to_string_lossy().into_owned();
+
+    let assert_hygienic = |err: anyhow::Error, checked: &str| {
+        let msg = err.to_string();
+        assert!(!msg.contains(&store_path), "leaked store path: {msg}");
+        assert!(!msg.contains(&temp_path), "leaked temp path: {msg}");
+        assert!(!msg.contains('/'), "leaked slash/path: {msg}");
+        for peer in ["peer-claude", "peer-agy", "disabled-claude"] {
+            if peer != checked {
+                assert!(!msg.contains(peer), "leaked peer account {peer}: {msg}");
+            }
+        }
+    };
+
+    // Unknown account
+    let err =
+        validate_pinned_account(&store, BackendPreset::Claude, "missing").expect_err("unknown");
+    assert_hygienic(err, "missing");
+
+    // Disabled account
+    let err = validate_pinned_account(&store, BackendPreset::Claude, "disabled-claude")
+        .expect_err("disabled");
+    assert_hygienic(err, "disabled-claude");
+
+    // Wrong family
+    let err = validate_pinned_account(&store, BackendPreset::Claude, "peer-agy")
+        .expect_err("wrong family");
+    assert_hygienic(err, "peer-agy");
+
+    // Invalid names (traversal, uppercase, reserved, spaces)
+    for bad in ["../escape", "/tmp/secret", "Upper", "default", "bad name"] {
+        let err =
+            validate_pinned_account(&store, BackendPreset::Claude, bad).expect_err("invalid name");
+        assert_eq!(err.to_string(), "invalid account name", "bad={bad}");
+        assert_hygienic(err, bad);
+    }
+
+    // Valid enabled account succeeds
+    let ok = validate_pinned_account(&store, BackendPreset::Claude, "peer-claude")
+        .expect("valid pinned account");
+    assert_eq!(ok.name, "peer-claude");
+}
+
+#[test]
+fn note_failure_capped_bounds_inferred_cooldown_without_changing_uncapped() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "a", Claude);
+    enabled(&store, "b", Claude);
+    let cap = Duration::from_secs(15 * 60);
+
+    let before = now_secs();
+    note_failure_capped(&store, "a", "HTTP 429 rate limit, retry-after: 604800", cap);
+    let after = now_secs();
+    let until_a = store
+        .summaries()
+        .expect("summaries")
+        .into_iter()
+        .find(|s| s.name == "a")
+        .and_then(|s| s.cooldown_until)
+        .expect("capped cooldown");
+    assert!(
+        until_a >= before + 15 * 60 && until_a <= after + 15 * 60,
+        "expected capped cooldown in [{}..={}], got {until_a}",
+        before + 15 * 60,
+        after + 15 * 60
+    );
+
+    // Shorter reset hints stay below the cap.
+    note_failure_capped(&store, "b", "HTTP 429 rate limit, retry-after: 120", cap);
+    let after_b = now_secs();
+    let until_b = store
+        .summaries()
+        .expect("summaries")
+        .into_iter()
+        .find(|s| s.name == "b")
+        .and_then(|s| s.cooldown_until)
+        .expect("short cooldown");
+    assert!(
+        until_b >= before + 120 && until_b <= after_b + 120,
+        "expected ~120s cooldown, got {until_b}"
+    );
+
+    // Uncapped `note_failure` preserves local multi-day cooldown behaviour.
+    note_failure(&store, "a", "HTTP 429 rate limit, retry-after: 86400");
+    let until_uncapped = store
+        .summaries()
+        .expect("summaries")
+        .into_iter()
+        .find(|s| s.name == "a")
+        .and_then(|s| s.cooldown_until)
+        .expect("uncapped cooldown");
+    assert!(
+        until_uncapped >= before + 86_400,
+        "expected uncapped 1d cooldown, got {until_uncapped}"
+    );
+}
+
+#[test]
+fn cache_robin_parent_account_respects_reserve_priority() {
+    let (dir, store) = temp_store();
+    for name in ["a", "b", "r"] {
+        enabled(&store, name, Claude);
+    }
+    store.set_priority("r", 200).expect("reserve priority");
+    let tuning = CacheRobinTuning::default();
+    let now = now_secs();
+
+    // Healthy non-reserve candidates exist: a parent_account hint for reserve `r` is ignored.
+    let h_reserve = hint_for(&dir.path().join("res-hint"), Some("sonnet"), Some("r"));
+    let picked = cr_pick_name(&store, &h_reserve, now, tuning);
+    assert_ne!(
+        picked, "r",
+        "reserve hint must not bypass healthy primaries"
+    );
+
+    // Non-reserve parent account hint still wins directly.
+    let other = if picked == "a" { "b" } else { "a" };
+    let h_primary = hint_for(&dir.path().join("res-hint"), Some("sonnet"), Some(other));
+    assert_eq!(cr_pick_name(&store, &h_primary, now, tuning), other);
+
+    // When all non-reserve accounts are unhealthy (5% quota), reserve hint is allowed.
+    seed_quota(&store, "a", now, claude_buckets(5.0, 100.0));
+    seed_quota(&store, "b", now, claude_buckets(5.0, 100.0));
+    let h_fallback = hint_for(&dir.path().join("res-fallback"), Some("sonnet"), Some("r"));
+    assert_eq!(cr_pick_name(&store, &h_fallback, now, tuning), "r");
+
+    // With weighted=false, the reserve rule is inactive and legacy mode honors the hint.
+    let (legacy_dir, legacy_store) = temp_store();
+    for name in ["a", "b", "r"] {
+        enabled(&legacy_store, name, Claude);
+    }
+    legacy_store
+        .set_priority("r", 200)
+        .expect("reserve priority");
+    let legacy = CacheRobinTuning {
+        weighted: false,
+        ..CacheRobinTuning::default()
+    };
+    let h_legacy = hint_for(
+        &legacy_dir.path().join("res-legacy"),
+        Some("sonnet"),
+        Some("r"),
+    );
+    assert_eq!(cr_pick_name(&legacy_store, &h_legacy, now, legacy), "r");
 }

@@ -519,18 +519,21 @@ fn resolve_tool(explicit: Option<&str>, name: &str, home_rel: &str) -> String {
             .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             .unwrap_or(false)
     };
+    // The user's own toolchain (`~/.bun/bin`, `~/.cargo/bin`) wins over PATH: a systemd unit's
+    // PATH often reaches an older distro package first (e.g. /usr/bin/bun 1.3 cannot parse the
+    // lockfile written by ~/.bun/bin/bun 1.4, so `bun install --frozen-lockfile` fails).
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = Path::new(&home).join(home_rel).join(name);
+        if runnable(&candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             let candidate = dir.join(name);
             if runnable(&candidate) {
                 return candidate.to_string_lossy().into_owned();
             }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let candidate = Path::new(&home).join(home_rel).join(name);
-        if runnable(&candidate) {
-            return candidate.to_string_lossy().into_owned();
         }
     }
     name.to_string()

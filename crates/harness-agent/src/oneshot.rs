@@ -477,7 +477,7 @@ async fn attempt(
         observer,
     )
     .await;
-    let session_account = session.account().map(str::to_string);
+    let session_account = session.account();
     let stats = session.usage_stats();
     session.shutdown().await;
     let (text, stop_reason, invalid_output) = result?;

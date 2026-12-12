@@ -5,6 +5,9 @@ use anyhow::Context as _;
 use clap::ValueEnum;
 use tokio::sync::mpsc;
 
+use harness_agent::accounts::{AccountBackend, validate_name};
+use harness_agent::tools::roles::{SubagentRole, split_role_spec};
+
 use crate::acp::AcpSession;
 use crate::acp::callbacks::{HarnessEvent, PendingPermission, PermissionDecision};
 use crate::acp::types::ModelInfo;
@@ -17,7 +20,7 @@ use crate::settings::{
     use_native_compact,
 };
 use crate::tls::TlsClientOptions;
-use crate::tools::{Toolset, WorkspaceGuard, parse_harness_tool_spec};
+use crate::tools::{RemoteSubagentTarget, Toolset, WorkspaceGuard, parse_harness_tool_spec};
 
 #[derive(Clone)]
 pub struct SessionSwitcher {
@@ -26,22 +29,63 @@ pub struct SessionSwitcher {
     pub remote_token: Option<String>,
     pub remote_tls: Option<TlsClientOptions>,
     pub remote_backend_override: Option<BackendPreset>,
+    pub remote_role: Option<String>,
     pub events_tx: mpsc::UnboundedSender<HarnessEvent>,
     pub interactive: bool,
 }
 
+fn account_matches_backend(
+    pinned_backend: Option<BackendPreset>,
+    target_backend: BackendPreset,
+) -> bool {
+    matches!(
+        (
+            pinned_backend.and_then(AccountBackend::from_preset),
+            AccountBackend::from_preset(target_backend),
+        ),
+        (Some(a), Some(b)) if a == b
+    )
+}
+
 impl SessionSwitcher {
+    fn account_for_switch(
+        &self,
+        target_backend: BackendPreset,
+        explicit_switch: bool,
+    ) -> Option<String> {
+        if self.remote_addr.is_none() {
+            return self.base_config.account.clone();
+        }
+        let keep = if explicit_switch {
+            account_matches_backend(self.remote_backend_override, target_backend)
+        } else {
+            self.remote_backend_override.is_none()
+                || account_matches_backend(self.remote_backend_override, target_backend)
+        };
+        if keep {
+            self.base_config.account.clone()
+        } else {
+            None
+        }
+    }
+
     pub async fn connect_initial(&self, guard: &WorkspaceGuard) -> anyhow::Result<AcpSession> {
         if let Some(addr) = &self.remote_addr {
-            AcpSession::connect_remote_with_tls(
-                addr,
-                self.remote_token.clone(),
-                self.remote_tls.clone(),
+            let target = RemoteSubagentTarget {
+                server_addr: addr.clone(),
+                token: self.remote_token.clone(),
+                tls: self.remote_tls.clone(),
+                role: self.remote_role.clone(),
+                ..Default::default()
+            };
+            AcpSession::connect_remote_target(
+                &target,
                 self.remote_backend_override,
                 &self.base_config,
                 guard.clone(),
                 self.events_tx.clone(),
                 self.interactive,
+                0,
             )
             .await
         } else {
@@ -63,20 +107,56 @@ impl SessionSwitcher {
         interactive: bool,
     ) -> anyhow::Result<AcpSession> {
         if let Some(addr) = &self.remote_addr {
-            AcpSession::connect_remote_with_tls(
-                addr,
-                self.remote_token.clone(),
-                self.remote_tls.clone(),
+            // Explicit backend/session switches drop any initial role so the server pins `cfg.backend`.
+            let target = RemoteSubagentTarget {
+                server_addr: addr.clone(),
+                token: self.remote_token.clone(),
+                tls: self.remote_tls.clone(),
+                role: None,
+                ..Default::default()
+            };
+            AcpSession::connect_remote_target(
+                &target,
                 Some(cfg.backend),
                 cfg,
                 guard.clone(),
                 events_tx,
                 interactive,
+                0,
             )
             .await
         } else {
             AcpSession::connect_local(cfg, guard.clone(), events_tx, interactive).await
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_session_with_account(
+        &self,
+        guard: &WorkspaceGuard,
+        backend: BackendPreset,
+        model: Option<String>,
+        reasoning: Option<String>,
+        permission: PermissionMode,
+        resume_session: Option<String>,
+        persist_history: bool,
+        disable_mcp: bool,
+        account: Option<String>,
+    ) -> anyhow::Result<AcpSession> {
+        let mut cfg = self.base_config.clone();
+        cfg.backend = backend;
+        if backend != BackendPreset::Custom {
+            cfg.custom_cmd = None;
+        }
+        cfg.model = model;
+        cfg.reasoning = reasoning;
+        cfg.permission = permission;
+        cfg.resume_session = resume_session;
+        cfg.persist_history = persist_history;
+        cfg.disable_mcp = disable_mcp;
+        cfg.account = account;
+        self.connect_with_config(&cfg, guard, self.events_tx.clone(), self.interactive)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -91,19 +171,18 @@ impl SessionSwitcher {
         persist_history: bool,
         disable_mcp: bool,
     ) -> anyhow::Result<AcpSession> {
-        let mut cfg = self.base_config.clone();
-        cfg.backend = backend;
-        if backend != BackendPreset::Custom {
-            cfg.custom_cmd = None;
-        }
-        cfg.model = model;
-        cfg.reasoning = reasoning;
-        cfg.permission = permission;
-        cfg.resume_session = resume_session;
-        cfg.persist_history = persist_history;
-        cfg.disable_mcp = disable_mcp;
-        self.connect_with_config(&cfg, guard, self.events_tx.clone(), self.interactive)
-            .await
+        self.connect_session_with_account(
+            guard,
+            backend,
+            model,
+            reasoning,
+            permission,
+            resume_session,
+            persist_history,
+            disable_mcp,
+            self.account_for_switch(backend, false),
+        )
+        .await
     }
 
     pub async fn connect_ephemeral_session(
@@ -125,6 +204,7 @@ impl SessionSwitcher {
         cfg.resume_session = None;
         cfg.persist_history = false;
         cfg.disable_mcp = true;
+        cfg.account = self.account_for_switch(backend, true);
         self.connect_with_config(&cfg, guard, events_tx, false)
             .await
     }
@@ -154,7 +234,7 @@ impl SessionSwitcher {
         reasoning: Option<String>,
         permission: PermissionMode,
     ) -> anyhow::Result<AcpSession> {
-        self.connect_session(
+        self.connect_session_with_account(
             guard,
             backend,
             model,
@@ -163,9 +243,75 @@ impl SessionSwitcher {
             None,
             self.base_config.persist_history,
             self.base_config.disable_mcp,
+            self.account_for_switch(backend, true),
         )
         .await
     }
+}
+
+/// Validates `--role` syntax for remote `connect` (`fast|coder|designer|research|middle-manager`
+/// or `role/backend`) without resolving defaults locally.
+pub fn parse_remote_role_arg(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--role cannot be empty");
+    }
+    let (role_part, spec_backend) = split_role_spec(trimmed);
+    if trimmed.contains('/') && spec_backend.is_none() {
+        anyhow::bail!("missing backend after `/` in role `{trimmed}`");
+    }
+    let parsed_role = SubagentRole::parse(&role_part)?;
+    if let Some(ref b) = spec_backend {
+        let preset = parse_backend_name(b)?;
+        if preset == BackendPreset::Custom {
+            anyhow::bail!(
+                "role-based connections need backend 'agy', 'gemini', 'claude', 'claude-adapter' or 'opencode'"
+            );
+        }
+        Ok(format!("{}/{preset}", parsed_role.as_str()))
+    } else {
+        Ok(parsed_role.as_str().to_string())
+    }
+}
+
+/// Validates `--account` syntax for remote `connect` (`1-32` of `[a-z0-9_-]`, starting with `[a-z0-9]`).
+pub fn parse_remote_account_arg(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--account cannot be empty");
+    }
+    validate_name(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+/// Combines validated `--role` and optional `--backend` pin for remote `connect` without
+/// resolving role defaults locally.
+///
+/// Returns `(remote_role, remote_backend_override)` for [`SessionSwitcher`].
+pub fn resolve_remote_role_and_backend(
+    role: Option<String>,
+    backend: Option<BackendPreset>,
+) -> anyhow::Result<(Option<String>, Option<BackendPreset>)> {
+    let Some(raw_role) = role else {
+        return Ok((None, backend));
+    };
+    let normalized = parse_remote_role_arg(&raw_role)?;
+    let (role_name, spec_backend_str) = split_role_spec(&normalized);
+    let spec_backend = spec_backend_str
+        .as_deref()
+        .map(parse_backend_name)
+        .transpose()?;
+    if backend == Some(BackendPreset::Custom) {
+        anyhow::bail!("--role cannot be combined with custom backend");
+    }
+    if let (Some(spec_b), Some(pin_b)) = (spec_backend, backend)
+        && !backends_equivalent(spec_b, pin_b)
+    {
+        anyhow::bail!(
+            "conflicting backends: --role specifies `{spec_b}` but --backend is `{pin_b}`"
+        );
+    }
+    Ok((Some(role_name), backend.or(spec_backend)))
 }
 
 /// Resolves `--toolset` and `--tools` against a mode-specific default toolset.
@@ -723,6 +869,38 @@ pub(crate) fn oneshot_event_output(
         }
         _ => OneshotEventOutput::None,
     }
+}
+
+/// Formats the concise one-shot status line for a connected remote session.
+pub fn format_remote_status_line(
+    backend: BackendPreset,
+    model: Option<&str>,
+    account: Option<&str>,
+) -> String {
+    let model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let account = account
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    format!("[remote] backend={backend} model={model} account={account}")
+}
+
+/// Emits the concise `[remote]` status line to stderr before a remote one-shot turn when
+/// `output_filter == OutputFilter::Raw`.
+pub async fn emit_remote_oneshot_status(session: &AcpSession, output_filter: OutputFilter) {
+    if output_filter != OutputFilter::Raw {
+        return;
+    }
+    let model = session.models().read().await.current_model.clone();
+    let account = session.account();
+    eprintln!(
+        "{}",
+        format_remote_status_line(session.backend(), model.as_deref(), account.as_deref())
+    );
+    let _ = io::stderr().flush();
 }
 
 pub async fn run_oneshot(
@@ -1561,5 +1739,182 @@ for line in sys.stdin:
             err.to_string()
                 .contains("--toolset and --tools cannot be combined")
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn parse_remote_role_arg_accepts_roles_aliases_and_role_slash_backend() {
+        for (raw, expected) in [
+            ("fast", "fast"),
+            ("FAST", "fast"),
+            ("coder", "coder"),
+            ("designer", "designer"),
+            ("research", "research"),
+            ("middle-manager", "coder"),
+            ("Middle_Manager", "coder"),
+            ("coder/claude", "coder/claude"),
+            ("Middle-Manager/Claude", "coder/claude"),
+            ("fast/agy", "fast/agy"),
+            ("designer/opencode", "designer/opencode"),
+            ("coder/gemini", "coder/gemini"),
+            ("coder/claude-adapter", "coder/claude-adapter"),
+        ] {
+            assert_eq!(
+                parse_remote_role_arg(raw).unwrap(),
+                expected,
+                "role `{raw}`"
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "wizard",
+            "custom",
+            "coder/",
+            "/claude",
+            "coder/custom",
+            "coder/bogus",
+            "coder/claude/extra",
+        ] {
+            assert!(
+                parse_remote_role_arg(bad).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_remote_account_arg_validates_name_and_rejects_invalid() {
+        for ok in ["efe-claude-1", "acc_2", "0work"] {
+            assert_eq!(parse_remote_account_arg(ok).unwrap(), ok);
+        }
+        assert_eq!(
+            parse_remote_account_arg("  efe-claude-1  ").unwrap(),
+            "efe-claude-1"
+        );
+        for bad in ["", "   ", "default", "tag", "all", "../escape", "Bad"] {
+            assert!(
+                parse_remote_account_arg(bad).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_remote_role_and_backend_handles_pins_and_conflicts() {
+        assert_eq!(
+            resolve_remote_role_and_backend(None, None).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_remote_role_and_backend(None, Some(BackendPreset::Claude)).unwrap(),
+            (None, Some(BackendPreset::Claude))
+        );
+        assert_eq!(
+            resolve_remote_role_and_backend(Some("coder".into()), None).unwrap(),
+            (Some("coder".into()), None)
+        );
+        assert_eq!(
+            resolve_remote_role_and_backend(Some("middle-manager".into()), None).unwrap(),
+            (Some("coder".into()), None)
+        );
+        assert_eq!(
+            resolve_remote_role_and_backend(Some("coder".into()), Some(BackendPreset::Claude))
+                .unwrap(),
+            (Some("coder".into()), Some(BackendPreset::Claude))
+        );
+        assert_eq!(
+            resolve_remote_role_and_backend(Some("coder/claude".into()), None).unwrap(),
+            (Some("coder".into()), Some(BackendPreset::Claude))
+        );
+        assert_eq!(
+            resolve_remote_role_and_backend(
+                Some("coder/claude".into()),
+                Some(BackendPreset::Claude)
+            )
+            .unwrap(),
+            (Some("coder".into()), Some(BackendPreset::Claude))
+        );
+        assert_eq!(
+            resolve_remote_role_and_backend(Some("coder/agy".into()), Some(BackendPreset::Gemini))
+                .unwrap(),
+            (Some("coder".into()), Some(BackendPreset::Gemini))
+        );
+
+        assert!(
+            resolve_remote_role_and_backend(Some("coder/claude".into()), Some(BackendPreset::Agy))
+                .is_err()
+        );
+        assert!(
+            resolve_remote_role_and_backend(Some("coder".into()), Some(BackendPreset::Custom))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn format_remote_status_line_formats_backend_model_and_account() {
+        assert_eq!(
+            format_remote_status_line(
+                BackendPreset::Claude,
+                Some("claude-sonnet-4-6"),
+                Some("efe-claude-1")
+            ),
+            "[remote] backend=claude model=claude-sonnet-4-6 account=efe-claude-1"
+        );
+        assert_eq!(
+            format_remote_status_line(BackendPreset::Agy, None, None),
+            "[remote] backend=agy model=default account=none"
+        );
+        assert_eq!(
+            format_remote_status_line(BackendPreset::OpenCode, Some("  "), Some("")),
+            "[remote] backend=opencode model=default account=none"
+        );
+    }
+
+    #[test]
+    fn switcher_account_for_switch_clears_mismatched_remote_account() {
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let make =
+            |override_backend: Option<BackendPreset>, account: Option<&str>| SessionSwitcher {
+                base_config: HarnessConfig {
+                    backend: override_backend.unwrap_or(BackendPreset::Agy),
+                    account: account.map(str::to_string),
+                    ..Default::default()
+                },
+                remote_addr: Some("127.0.0.1:7878".into()),
+                remote_token: None,
+                remote_tls: None,
+                remote_backend_override: override_backend,
+                remote_role: Some("coder".into()),
+                events_tx: events_tx.clone(),
+                interactive: true,
+            };
+
+        // Explicit backend switch from claude pin to agy drops claude account.
+        let pinned = make(Some(BackendPreset::Claude), Some("efe-claude-1"));
+        assert_eq!(
+            pinned
+                .account_for_switch(BackendPreset::Claude, true)
+                .as_deref(),
+            Some("efe-claude-1")
+        );
+        assert_eq!(pinned.account_for_switch(BackendPreset::Agy, true), None);
+        assert_eq!(pinned.account_for_switch(BackendPreset::Agy, false), None);
+
+        // Role-based session without backend override preserves account for /session & /compact,
+        // but drops it on explicit /backend switch or cross-backend ephemeral summarizer.
+        let role_only = make(None, Some("efe-claude-1"));
+        assert_eq!(
+            role_only
+                .account_for_switch(BackendPreset::Claude, false)
+                .as_deref(),
+            Some("efe-claude-1")
+        );
+        assert_eq!(role_only.account_for_switch(BackendPreset::Agy, true), None);
     }
 }

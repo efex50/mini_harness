@@ -599,6 +599,7 @@ impl UiActor {
             remote_token: spec.remote_token,
             remote_tls: spec.remote_tls,
             remote_backend_override: spec.remote_backend_override,
+            remote_role: None,
             events_tx,
             interactive: true,
         };
