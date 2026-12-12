@@ -43,3 +43,4 @@
 - [Büke + `efevm` Dinamik Komut / Mod Sistemi](todo/fikir/buke-efevm-dinamik-komut-mod-sistemi.md)
 - [İsteğe Bağlı Küçük Takip İşleri](todo/fikir/istege-bagli-kucuk-takip-isleri.md)
 - [Roblox Oyun Geliştirme Deneme Ortamı (Stud + Monitörsüz GPU Masaüstü + Video)](todo/fikir/roblox-stud-oyun-test-ortami.md)
+- [Modül Kartı + Sub-Manager Hafızası](todo/fikir/modul-karti-ve-sub-manager-hafizasi.md)
