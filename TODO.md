@@ -12,6 +12,7 @@
 - [OIDC / SSO Canlı Doğrulama](todo/açık/oidc-sso-canli-dogrulama.md)
 - [Gerçek Backend Canlı Doğrulama](todo/açık/gercek-backend-canli-dogrulama.md)
 - [Coder Rolüne `agy/sonnet` Adayları ve Kota Bitince Backend Geçiş Sırası](todo/açık/coder-agy-sonnet-ve-backend-failover-sirasi.md)
+- [Yeni Dokümantasyon Şeması: `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`](todo/açık/yeni-dokumantasyon-semasi.md)
 
 ### [`todo/biten/`](todo/biten/) — Tamamlanan İşler
 - [Main Agent `full-auto` (Tam Otomatik) Modu](todo/biten/main-agent-full-auto-modu.md)
