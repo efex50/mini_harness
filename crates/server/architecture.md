@@ -105,17 +105,24 @@ Every file under `crates/server/src/`:
 | `admin/ratelimit.rs` | Per-token millitoken-bucket rate limiter for authenticated admin API requests. |
 | `admin/totp.rs` | Step-up TOTP 2FA (RFC 6238) with replay protection and single-use recovery codes. |
 | `projects.rs` | `ProjectRegistry`: which worker directory a Middle Manager owns, plus the human-authored permission and escape policy (`projects.json`). |
+| `project_gate.rs` | Per-project policy gate and permission/escape enforcement helpers. |
+| `project_naming.rs` | Project slug/naming validation and normalization. |
 | `provision.rs` | `ProvisionBroker`: deterministic, secret-blind provisioning; agents request, humans approve, activation secret is minted at claim time (`provision.json`). |
+| `bugs/` | Bug report store, policy, autofix orchestration, and GitHub issue sync (`mod.rs`, `store.rs`, `policy.rs`, `autofix.rs`, `github.rs`). |
+| `update.rs`, `update/` | Server self-update orchestration (`apply.rs`, `pending.rs`, `swap.rs`, `verify.rs`, `tests.rs`). |
 | `main_agent/mod.rs` | `MainAgentHub`, `MainApprovalMode`, Main Agent events and turn lifecycle. |
 | `main_agent/workflow.rs` | Executor for `workflow_core` handoffs and design-loop state; completion reports. |
 | `main_agent/tools.rs` | Main Agent MCP tools; origins, permissions and escape policies come from the server, never model arguments. |
+| `main_agent/project_notes.rs` | Per-project notes storage and injection for Main Agent turns. |
 | `main_agent/schedule.rs` | One-shot and recurring Main Agent prompts. |
 | `main_agent/skills.rs` | Operator-managed `main:` and `project:` skills. |
 | `main_agent/store.rs` | Owner-only, symlink-refusing storage under `<data>/main_agent/`. |
 | `knowledge/` | FTS5 project knowledge base (`mod.rs`, `store.rs`, `sanitize.rs`, `chunk.rs`, `bootstrap.rs`): SQLite schema migration, `<data source="knowledge">` framing, `[[slug]]`/structured `wiki_links`, server-derived attribution. |
 | `telegram/mod.rs` | Telegram bot runtime and module tree. |
 | `telegram/commands.rs` | Single source of truth for slash commands and `setMyCommands` menu. |
-| `telegram/dispatch.rs` | Command parsing and handling (`status`, `workers`, `tasks`, `task`, `approvals`, `token(s)`, `cancel`, `mode`, `run`, `exec`, `ask`). |
+| `telegram/dispatch.rs` | Command parsing and handling (`status`, `workers`, `tasks`, `task`, `approvals`, `token(s)`, `cancel`, `mode`, `run`, `exec`, `ask`, `accounts`, `bugs`, `update`, `yolo`, ACL commands). |
+| `telegram/accounts.rs`, `bugs_cmd.rs`, `update_cmd.rs`, `yolo_cmd.rs` | Telegram handlers for `/accounts`, `/bugs`, `/update`, and `/yolo`. |
+| `telegram/acl.rs`, `acl_cmd.rs`, `acl_target.rs`, `targets.rs`, `agent_approvals.rs`, `relay.rs` | Telegram ACL store & commands (`/channel_token`, `/auth`, `/chats`, `/revoke_chat`, `/allow_user`, `/revoke_user`, `/users`), target resolution, agent approvals, and Middle Manager reply relay. |
 | `telegram/project_cmd.rs`, `telegram/projects_cmd.rs`, `telegram/project_route.rs` | `/project` listing & policy toggles (`net`/`podman`/`git`/`timeout`/`allow-outside-workspace`/`allow-all`), `/projects` management & chat-target routing. |
 | `telegram/media.rs` | Inbound media: bounded download, private storage, conversion to prompt text or ACP content blocks. |
 | `telegram/auth.rs` | Principal resolution; runs before any dispatch. |

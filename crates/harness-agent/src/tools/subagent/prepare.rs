@@ -34,6 +34,8 @@ pub(super) struct PreparedRun {
     pub(super) tg_reply: Option<Arc<dyn crate::tools::TgReplySink>>,
     /// Parent account inherited by child runs when `CacheRobin` is active.
     pub(super) parent_account: Option<String>,
+    /// Parent-account routing policy (`auto`, `parent`, or `spread`).
+    pub(super) account_policy: crate::accounts::ParentAccountPolicy,
     /// Raw role spec forwarded to the remote server (never resolved locally).
     pub(super) remote_role: Option<String>,
     /// Explicit backend override only (`None` lets the remote server resolve role/default).
@@ -48,11 +50,12 @@ pub(super) struct Forward {
     pub(super) allowed_tools: Option<Vec<String>>,
 }
 
-/// Role/reasoning facts reported in result headers.
+/// Role/reasoning/account facts reported in result headers.
 pub(super) struct RunMeta {
     pub(super) role: String,
     pub(super) reasoning: Option<String>,
     pub(super) note: Option<String>,
+    pub(super) account: Option<String>,
 }
 
 /// Role + advisor resolution for a remote (fleet) prompt. Backend availability on the worker
@@ -238,6 +241,8 @@ pub(super) fn prepare_run_with_allowed(
 
     let custom_cmd = non_empty_opt(args.cmd.as_deref());
     let is_remote_acp = remote.is_some() && custom_cmd.is_none();
+    let account_policy = parse_account_policy(args.account_policy.as_deref())?;
+    let pinned_account = non_empty_opt(args.account.as_deref());
     let (selection, backend, custom_cmd, remote_role, remote_backend_override, backend_label) =
         if is_remote_acp {
             let rp = plan_remote_run(args)?;
@@ -269,6 +274,9 @@ pub(super) fn prepare_run_with_allowed(
             let label = backend.to_string();
             (selection, backend, custom_cmd, None, None, label)
         };
+    if let Some(ref pin) = pinned_account {
+        validate_subagent_pinned_account(pin, is_remote_acp, backend, remote_backend_override)?;
+    }
     let research = selection.role == roles::ROLE_RESEARCH;
     let permission = parse_permission_mode(args.permission.as_deref())?;
     let background = args.background == Some(true);
@@ -366,10 +374,20 @@ pub(super) fn prepare_run_with_allowed(
         resume_session,
         persist_history: false,
         allowed_tools: Some(child_allowed_tools),
-        account: None,
+        account: pinned_account.clone(),
         role_fallback: (!is_remote_acp && selection.model_source != roles::ModelSource::Explicit)
             .then(|| selection.role.clone()),
     };
+
+    let raw_parent_account = crate::accounts::current_parent_account()
+        .or_else(|| remote.as_ref().and_then(|r| r.parent_account.clone()));
+    let parent_account = resolve_child_parent_account(
+        raw_parent_account,
+        pinned_account.as_deref(),
+        account_policy,
+        is_remote_acp,
+        selection.model.as_deref(),
+    );
 
     Ok(PreparedRun {
         config,
@@ -396,10 +414,61 @@ pub(super) fn prepare_run_with_allowed(
         context: subagent_broker::current_escalation_context(),
         // Security invariant: subagents never inherit `telegram_reply` from a parent session.
         tg_reply: None,
-        parent_account: crate::accounts::current_parent_account(),
+        parent_account,
+        account_policy,
         remote_role,
         remote_backend_override,
     })
+}
+
+pub(super) fn validate_subagent_pinned_account(
+    pin: &str,
+    is_remote_acp: bool,
+    local_backend: BackendPreset,
+    remote_backend_override: Option<BackendPreset>,
+) -> anyhow::Result<()> {
+    if crate::accounts::validate_name(pin).is_err() {
+        bail!("invalid account name");
+    }
+    if is_remote_acp {
+        if let Some(b) = remote_backend_override
+            && crate::accounts::AccountBackend::from_preset(b).is_none()
+        {
+            bail!("account `{pin}` is not available for backend {b}");
+        }
+        return Ok(());
+    }
+    if crate::accounts::AccountBackend::from_preset(local_backend).is_none() {
+        bail!("account `{pin}` is not available for backend {local_backend}");
+    }
+    let store = crate::accounts::AccountStore::open_for_runtime().map_err(|_| {
+        anyhow::anyhow!("account `{pin}` is not available for backend {local_backend}")
+    })?;
+    crate::accounts::validate_pinned_account(&store, local_backend, pin)?;
+    Ok(())
+}
+
+fn resolve_child_parent_account(
+    raw_parent: Option<String>,
+    pinned_account: Option<&str>,
+    policy: crate::accounts::ParentAccountPolicy,
+    is_remote_acp: bool,
+    model: Option<&str>,
+) -> Option<String> {
+    if pinned_account.is_some() || policy == crate::accounts::ParentAccountPolicy::Spread {
+        return None;
+    }
+    let parent = raw_parent?;
+    if is_remote_acp
+        && policy == crate::accounts::ParentAccountPolicy::Auto
+        && let Ok(store) = crate::accounts::AccountStore::open_for_runtime()
+    {
+        let min_pct = crate::accounts::CacheRobinTuning::effective().parent_affinity_min_quota_pct;
+        if !crate::accounts::parent_account_is_comfortable(&store, &parent, model, min_pct) {
+            return None;
+        }
+    }
+    Some(parent)
 }
 
 struct RemotePlan {

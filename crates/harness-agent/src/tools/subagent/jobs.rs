@@ -43,6 +43,7 @@ pub(super) struct BackgroundSubagentJob {
     pub(super) reasoning: Option<String>,
     pub(super) model: std::sync::Mutex<String>,
     pub(super) session_id: std::sync::Mutex<Option<String>>,
+    pub(super) account: std::sync::Mutex<Option<String>>,
     pub(super) started: Instant,
     pub(super) finished: std::sync::Mutex<Option<Instant>>,
     pub(super) status: RwLock<JobStatus>,
@@ -111,6 +112,7 @@ pub(super) async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::R
         reasoning: prepared.config.reasoning.clone(),
         model: std::sync::Mutex::new(initial_model),
         session_id: std::sync::Mutex::new(None),
+        account: std::sync::Mutex::new(prepared.config.account.clone()),
         started: Instant::now(),
         finished: std::sync::Mutex::new(None),
         status: RwLock::new(JobStatus::Running),
@@ -131,9 +133,10 @@ pub(super) async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::R
 
     let job_for_task = Arc::clone(&job);
     let parent_account = prepared.parent_account.clone();
+    let account_policy = prepared.account_policy;
     let handle = tokio::spawn(crate::accounts::with_parent_account(
         parent_account,
-        async move {
+        crate::accounts::with_parent_account_policy(account_policy, async move {
             if let Some(gate) = follower_gate {
                 gate.wait(subagent_pool::STAGGER_TIMEOUT).await;
             }
@@ -150,7 +153,7 @@ pub(super) async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::R
                 }
             }
             job_for_task.notify.notify_waiters();
-        },
+        }),
     ));
 
     *lock_or_recover(&job.abort_handle, "subagent-job-abort") = Some(handle.abort_handle());
@@ -158,8 +161,12 @@ pub(super) async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::R
     let note_line = note.map(|n| format!("\nnote: {n}")).unwrap_or_default();
     let reasoning = job.reasoning.as_deref().unwrap_or("default");
     let model = lock_or_recover(&job.model, "subagent-job-model").clone();
+    let account_part = lock_or_recover(&job.account, "subagent-job-account")
+        .as_deref()
+        .map(|a| format!(" account={a}"))
+        .unwrap_or_default();
     Ok(format!(
-        "[subagent background job_id={job_id} backend={backend_label} role={} model={model} reasoning={reasoning} label={label} status=running]{note_line}\nUse subagent with action=\"status\" or action=\"wait\" and job_id=\"{job_id}\".",
+        "[subagent background job_id={job_id} backend={backend_label} role={} model={model} reasoning={reasoning}{account_part} label={label} status=running]{note_line}\nUse subagent with action=\"status\" or action=\"wait\" and job_id=\"{job_id}\".",
         job.role
     ))
 }
@@ -192,17 +199,22 @@ pub(super) async fn handle_background_list_jobs() -> anyhow::Result<String> {
     let mut lines = vec!["[subagent jobs]".to_string()];
     for job in jobs {
         let model = lock_or_recover(&job.model, "subagent-job-model").clone();
+        let account_part = lock_or_recover(&job.account, "subagent-job-account")
+            .as_deref()
+            .map(|a| format!(" account={a}"))
+            .unwrap_or_default();
         let label = job.label();
         let status_label = job.status.read().await.label();
         let tools_count = job.live_tools.lock().await.len();
         let elapsed_ms = job.elapsed_ms();
         let escalations = pending_escalation_lines(&job);
         lines.push(format!(
-            "- job_id={} role={} backend={} model={} label={} status={} elapsed={}ms tools={} turns={}",
+            "- job_id={} role={} backend={} model={}{} label={} status={} elapsed={}ms tools={} turns={}",
             job.id,
             job.role,
             job.backend,
             model,
+            account_part,
             label,
             status_label,
             elapsed_ms,
@@ -307,11 +319,18 @@ pub(super) async fn get_background_job(id: &str) -> anyhow::Result<Arc<Backgroun
 pub(super) async fn format_single_job_status(job: &BackgroundSubagentJob) -> String {
     let model = lock_or_recover(&job.model, "subagent-job-model").clone();
     let session_id = lock_or_recover(&job.session_id, "subagent-job-session").clone();
+    let account = lock_or_recover(&job.account, "subagent-job-account").clone();
     let status = job.status.read().await.clone();
     let tools = job.live_tools.lock().await.clone();
     let live_out = job.live_output.lock().await.clone();
     let elapsed_ms = job.elapsed_ms();
 
+    let account_part = account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|a| format!(" account={a}"))
+        .unwrap_or_default();
     let session_part = session_id
         .as_deref()
         .map(|s| format!(" session={s}"))
@@ -319,7 +338,7 @@ pub(super) async fn format_single_job_status(job: &BackgroundSubagentJob) -> Str
     let label = job.label();
     let reasoning = job.reasoning.as_deref().unwrap_or("default");
     let mut out = format!(
-        "[subagent job_id={} backend={} role={} model={} reasoning={reasoning} label={label} status={} elapsed={}ms{session_part}]",
+        "[subagent job_id={} backend={} role={} model={} reasoning={reasoning}{account_part} label={label} status={} elapsed={}ms{session_part}]",
         job.id,
         job.backend,
         job.role,

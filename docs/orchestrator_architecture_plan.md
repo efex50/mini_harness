@@ -1,5 +1,7 @@
 # Architecture Plan: Server Main Agent, Project Middle Managers & Scoped Escalation
 
+> **Status: Historical Plan** — This architecture plan has been implemented (and extended with `MainApprovalMode::FullAuto` and immediate approval cards). See [`architecture.md`](../architecture.md) and [`crates/server/architecture.md`](../crates/server/architecture.md) for the current implementation.
+
 > **Status:** 📋 **Planned** (2026-12-07). Tracked in [`TODO.md`](../TODO.md).
 > **Reviewed with:** `claude/opus` (Claude CLI `--model opus --permission-mode plan`, read-only workspace inspection). Every seam below was verified against the current tree.
 

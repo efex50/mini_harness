@@ -79,11 +79,7 @@ pub async fn plan_account_launch(
 ) -> anyhow::Result<PlannedAccountLaunch> {
     // Unit tests must never see the host's real account store: with accounts present, every
     // spawn would be wrapped in `bwrap --unshare-pid` and host routing state would leak in.
-    let host_store = if cfg!(test) {
-        Err(anyhow!("host account store is disabled in unit tests"))
-    } else {
-        AccountStore::open_default()
-    };
+    let host_store = AccountStore::open_for_runtime();
     let store = match host_store {
         Ok(store) => store,
         Err(_) if pinned.is_none() => {

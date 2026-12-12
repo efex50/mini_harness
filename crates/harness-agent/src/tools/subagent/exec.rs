@@ -91,6 +91,10 @@ pub async fn run_subagent_with_allowed(
                 if args.scope_grants.as_ref().is_some_and(|g| !g.is_empty()) {
                     bail!("scope_grants cannot be delegated to a remote worker");
                 }
+                let _ = parse_account_policy(args.account_policy.as_deref())?;
+                if non_empty_opt(args.account.as_deref()).is_some() {
+                    bail!("account pinning is not supported with worker");
+                }
                 // Roles resolve locally; availability of backends on the worker is unknown, so
                 // none is assumed missing (no fallback).
                 let (selection, child_advisor) = resolve_remote_prompt(
@@ -251,6 +255,7 @@ pub(super) async fn execute_admitted(
         role: prepared.selection.role.clone(),
         reasoning: prepared.config.reasoning.clone(),
         note: prepared.selection.note.clone(),
+        account: prepared.config.account.clone(),
     };
     // C6: only local, preset-backend, advisor-less sessions are parked (a pooled advisor runtime
     // would carry its used-call budget over to the next turn).
@@ -295,6 +300,16 @@ pub(super) async fn execute_admitted(
     // The process may be full by now; then resume through a fresh session instead.
     let pooled = match pooled {
         Some(mut p) => {
+            if let Some(ref req) = prepared.config.account
+                && let Some(bound) = p.session.account()
+                && bound != *req
+            {
+                let sid = p.session.session_id().to_string();
+                subagent_pool::session_pool()
+                    .put(key_for(&sid), p, prepared.pool_ttl)
+                    .await;
+                bail!("session is bound to account `{bound}`, not the requested account");
+            }
             if p.session.unpark() {
                 Some(p)
             } else {
@@ -316,9 +331,7 @@ pub(super) async fn execute_admitted(
         {
             target.advisor = prepared.advisor.clone();
             target.role = prepared.remote_role.clone();
-            if prepared.parent_account.is_some() {
-                target.parent_account = prepared.parent_account.clone();
-            }
+            target.parent_account = prepared.parent_account.clone();
             let session = crate::tools::tg_reply::with_tg_reply(
                 prepared.tg_reply.clone(),
                 Box::pin(AcpSession::connect_remote_target(
@@ -364,20 +377,26 @@ pub(super) async fn execute_admitted(
             }
             // C11/C12: reuse a warm process when one has a free session slot.
             // Security invariant: prepared.tg_reply is always None so children never inherit it.
-            crate::tools::tg_reply::with_tg_reply(
-                prepared.tg_reply.clone(),
-                subagent_broker::with_escalation_context(
-                    prepared.context.clone(),
-                    crate::skills::with_skill_index(
-                        prepared.skills.clone(),
-                        Box::pin(AcpSession::connect_pooled(
-                            &prepared.config,
-                            prepared.sub_guard.clone(),
-                            sub_events_tx,
-                            &extra_env,
-                            prepared.advisor.clone(),
-                            prepared.primer.as_ref(),
-                        )),
+            crate::accounts::with_parent_account(
+                prepared.parent_account.clone(),
+                crate::accounts::with_parent_account_policy(
+                    prepared.account_policy,
+                    crate::tools::tg_reply::with_tg_reply(
+                        prepared.tg_reply.clone(),
+                        subagent_broker::with_escalation_context(
+                            prepared.context.clone(),
+                            crate::skills::with_skill_index(
+                                prepared.skills.clone(),
+                                Box::pin(AcpSession::connect_pooled(
+                                    &prepared.config,
+                                    prepared.sub_guard.clone(),
+                                    sub_events_tx,
+                                    &extra_env,
+                                    prepared.advisor.clone(),
+                                    prepared.primer.as_ref(),
+                                )),
+                            ),
+                        ),
                     ),
                 ),
             )
@@ -497,12 +516,17 @@ pub(super) async fn execute_admitted(
     if meta.reasoning.is_none() {
         meta.reasoning = active_reasoning;
     }
+    let active_account = session.account();
+    if active_account.is_some() {
+        meta.account = active_account.clone();
+    }
 
     if let Some(job) = &bg_job {
         *harness_core::sync::lock_or_recover(&job.model, "subagent-job-model") =
             active_model.clone();
         *harness_core::sync::lock_or_recover(&job.session_id, "subagent-job-session") =
             Some(session_id.clone());
+        *harness_core::sync::lock_or_recover(&job.account, "subagent-job-account") = active_account;
     }
 
     // The index goes after the primer and role directive, never into the shared primer. Pooled
@@ -572,6 +596,11 @@ pub(super) async fn execute_admitted(
             *used = session.usage_stats().total.since(&usage_before);
             let _ = session.cancel().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
+            meta.account = session.account().or_else(|| meta.account.take());
+            if let Some(job) = &bg_job {
+                *harness_core::sync::lock_or_recover(&job.account, "subagent-job-account") =
+                    meta.account.clone();
+            }
             session.discard_process();
             session.shutdown().await;
             drop(session);
@@ -595,6 +624,11 @@ pub(super) async fn execute_admitted(
         Ok(Err(err)) => {
             *used = session.usage_stats().total.since(&usage_before);
             tokio::time::sleep(Duration::from_millis(20)).await;
+            meta.account = session.account().or_else(|| meta.account.take());
+            if let Some(job) = &bg_job {
+                *harness_core::sync::lock_or_recover(&job.account, "subagent-job-account") =
+                    meta.account.clone();
+            }
             session.discard_process();
             session.shutdown().await;
             drop(session);
@@ -619,6 +653,11 @@ pub(super) async fn execute_admitted(
         }
         Ok(Ok(stop_reason)) => {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            meta.account = session.account().or_else(|| meta.account.take());
+            if let Some(job) = &bg_job {
+                *harness_core::sync::lock_or_recover(&job.account, "subagent-job-account") =
+                    meta.account.clone();
+            }
             let events = finish_collector(stop_tx, collector_task).await;
 
             let elapsed_ms = started.elapsed().as_millis();

@@ -137,6 +137,7 @@ fn format_output_includes_header_and_tool_summaries() {
         role: "coder".to_string(),
         reasoning: Some("high".to_string()),
         note: Some("backend `agy` is not installed; fell back to `claude`".to_string()),
+        account: None,
     };
     let text = format_subagent_output(
         "claude",
@@ -154,6 +155,26 @@ fn format_output_includes_header_and_tool_summaries() {
     assert!(text.contains("tools: read[ok]: src/lib.rs"));
     assert!(text.contains("blocked_builtins: Bash"));
     assert!(text.ends_with("\n\nDone analyzing."));
+
+    let meta_with_account = RunMeta {
+        role: "fast".to_string(),
+        reasoning: None,
+        note: None,
+        account: Some("mustafa-gemini".to_string()),
+    };
+    let with_acc = format_subagent_output(
+        "agy",
+        "agy-agent",
+        "gemini-4-flash",
+        "sess-456",
+        "end_turn",
+        100,
+        &meta_with_account,
+        &collected,
+    );
+    assert!(with_acc.starts_with(
+        "[subagent backend=agy role=fast agent=\"agy-agent\" model=gemini-4-flash reasoning=default account=mustafa-gemini stop=end_turn elapsed=100ms session=sess-456]"
+    ));
 }
 
 #[tokio::test]
@@ -300,6 +321,7 @@ fn background_job_elapsed_freezes_when_finished() {
         reasoning: None,
         model: std::sync::Mutex::new("default".to_string()),
         session_id: std::sync::Mutex::new(None),
+        account: std::sync::Mutex::new(None),
         started: Instant::now() - Duration::from_millis(50),
         finished: std::sync::Mutex::new(None),
         status: RwLock::new(JobStatus::Running),
@@ -1179,4 +1201,507 @@ async fn tg_reply_stripped_across_subagent_broker_forwarded_runs() {
     .await;
     assert_eq!(out, "broker-ok");
     assert!(!saw_tg_reply.load(Ordering::SeqCst));
+}
+
+#[test]
+fn subagent_args_deserialize_and_parse_account_fields() {
+    use crate::accounts::ParentAccountPolicy;
+
+    let parsed: SubagentArgs = serde_json::from_value(serde_json::json!({
+        "prompt": "do work",
+        "role": "fast",
+        "account": "mustafa-gemini",
+        "account_policy": "spread",
+    }))
+    .expect("deserialize SubagentArgs");
+    assert_eq!(parsed.account.as_deref(), Some("mustafa-gemini"));
+    assert_eq!(parsed.account_policy.as_deref(), Some("spread"));
+
+    let minimal: SubagentArgs = serde_json::from_value(serde_json::json!({
+        "prompt": "do work",
+    }))
+    .expect("minimal SubagentArgs");
+    assert_eq!(minimal.account, None);
+    assert_eq!(minimal.account_policy, None);
+
+    assert_eq!(
+        parse_account_policy(None).unwrap(),
+        ParentAccountPolicy::Auto
+    );
+    assert_eq!(
+        parse_account_policy(Some("   ")).unwrap(),
+        ParentAccountPolicy::Auto
+    );
+    assert_eq!(
+        parse_account_policy(Some("AUTO")).unwrap(),
+        ParentAccountPolicy::Auto
+    );
+    assert_eq!(
+        parse_account_policy(Some(" parent ")).unwrap(),
+        ParentAccountPolicy::Parent
+    );
+    assert_eq!(
+        parse_account_policy(Some("Spread")).unwrap(),
+        ParentAccountPolicy::Spread
+    );
+    assert!(parse_account_policy(Some("bogus")).is_err());
+}
+
+#[tokio::test]
+async fn prepare_run_validates_account_pin_and_applies_account_policy() {
+    use crate::accounts::{
+        AccountBackend, AccountStore, ParentAccountPolicy, TEST_ACCOUNTS_DIR, with_parent_account,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    let store_dir = dir.path().join("accounts");
+    let store = AccountStore::open(store_dir.clone());
+    for (name, backend, on) in [
+        ("murat-agy", AccountBackend::Agy, true),
+        ("mustafa-gemini", AccountBackend::Agy, true),
+        ("disabled-agy", AccountBackend::Agy, false),
+        ("peer-claude", AccountBackend::Claude, true),
+    ] {
+        store.add(name, backend, Default::default()).unwrap();
+        if on {
+            store.set_enabled(name, true).unwrap();
+        }
+    }
+
+    let store_path = store_dir.to_string_lossy().into_owned();
+    let assert_hygienic = |err: anyhow::Error, checked: &str| {
+        let msg = err.to_string();
+        assert!(!msg.contains(&store_path), "leaked store path: {msg}");
+        assert!(!msg.contains('/'), "leaked slash/path: {msg}");
+        for peer in ["murat-agy", "mustafa-gemini", "disabled-agy", "peer-claude"] {
+            if peer != checked {
+                assert!(!msg.contains(peer), "leaked peer account {peer}: {msg}");
+            }
+        }
+    };
+
+    TEST_ACCOUNTS_DIR
+        .scope(
+            Some(store_dir.clone()),
+            with_parent_account(Some("murat-agy".to_string()), async {
+                // Valid pin selects the account and clears parent_account.
+                let pinned = prepare_run(
+                    &guard,
+                    &SubagentArgs {
+                        backend: Some("agy".to_string()),
+                        prompt: "work".to_string(),
+                        account: Some("mustafa-gemini".to_string()),
+                        ..Default::default()
+                    },
+                    0,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(pinned.config.account.as_deref(), Some("mustafa-gemini"));
+                assert_eq!(pinned.parent_account, None);
+
+                // Unknown, disabled, wrong-family and malformed names fail generically.
+                for bad in ["missing-acc", "disabled-agy", "peer-claude"] {
+                    let err = prepare_run(
+                        &guard,
+                        &SubagentArgs {
+                            backend: Some("agy".to_string()),
+                            prompt: "work".to_string(),
+                            account: Some(bad.to_string()),
+                            ..Default::default()
+                        },
+                        0,
+                        None,
+                    )
+                    .err()
+                    .unwrap();
+                    assert_hygienic(err, bad);
+                }
+                for bad_syntax in ["../escape", "Upper", "default", "bad name"] {
+                    let err = prepare_run(
+                        &guard,
+                        &SubagentArgs {
+                            backend: Some("agy".to_string()),
+                            prompt: "work".to_string(),
+                            account: Some(bad_syntax.to_string()),
+                            ..Default::default()
+                        },
+                        0,
+                        None,
+                    )
+                    .err()
+                    .unwrap();
+                    assert_eq!(err.to_string(), "invalid account name", "bad={bad_syntax}");
+                    assert_hygienic(err, bad_syntax);
+                }
+
+                // `spread` drops parent_account even when parent is set.
+                let spread = prepare_run(
+                    &guard,
+                    &SubagentArgs {
+                        backend: Some("agy".to_string()),
+                        prompt: "work".to_string(),
+                        account_policy: Some("spread".to_string()),
+                        ..Default::default()
+                    },
+                    0,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(spread.account_policy, ParentAccountPolicy::Spread);
+                assert_eq!(spread.parent_account, None);
+
+                // `parent` preserves parent_account and Parent policy.
+                let parent = prepare_run(
+                    &guard,
+                    &SubagentArgs {
+                        backend: Some("agy".to_string()),
+                        prompt: "work".to_string(),
+                        account_policy: Some("parent".to_string()),
+                        ..Default::default()
+                    },
+                    0,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(parent.account_policy, ParentAccountPolicy::Parent);
+                assert_eq!(parent.parent_account.as_deref(), Some("murat-agy"));
+
+                // Invalid account_policy fails fast.
+                assert!(
+                    prepare_run(
+                        &guard,
+                        &SubagentArgs {
+                            backend: Some("agy".to_string()),
+                            prompt: "work".to_string(),
+                            account_policy: Some("invalid".to_string()),
+                            ..Default::default()
+                        },
+                        0,
+                        None,
+                    )
+                    .is_err()
+                );
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn remote_subagent_account_pin_spread_and_low_quota_auto() {
+    use crate::accounts::{
+        AccountBackend, AccountStore, QuotaBucket, TEST_ACCOUNTS_DIR, now_secs, seed_quota,
+        with_parent_account,
+    };
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    let store_dir = dir.path().join("accounts");
+    let store = AccountStore::open(store_dir.clone());
+    for name in ["murat-agy", "mustafa-gemini"] {
+        store
+            .add(name, AccountBackend::Agy, Default::default())
+            .unwrap();
+        store.set_enabled(name, true).unwrap();
+    }
+    let now = now_secs();
+    let agy_buckets = |q5h: f64, q7d: f64| {
+        vec![
+            QuotaBucket {
+                label: "Gemini 5h".to_string(),
+                remaining_pct: Some(q5h),
+                resets_at: None,
+                disabled: false,
+                detail: None,
+            },
+            QuotaBucket {
+                label: "Gemini 7d".to_string(),
+                remaining_pct: Some(q7d),
+                resets_at: None,
+                disabled: false,
+                detail: None,
+            },
+        ]
+    };
+    seed_quota(&store, "murat-agy", now, agy_buckets(20.0, 80.0));
+    seed_quota(&store, "mustafa-gemini", now, agy_buckets(90.0, 90.0));
+
+    // Prepare checks: low-quota parent + auto omits parent_account; parent keeps it; spread omits it.
+    TEST_ACCOUNTS_DIR
+        .scope(
+            Some(store_dir.clone()),
+            with_parent_account(Some("murat-agy".to_string()), async {
+                let p_auto_low = prepare_run(
+                    &guard,
+                    &SubagentArgs {
+                        backend: Some("agy".to_string()),
+                        model: Some("gemini-4-flash".to_string()),
+                        prompt: "work".to_string(),
+                        ..Default::default()
+                    },
+                    0,
+                    Some(RemoteSubagentTarget::default()),
+                )
+                .unwrap();
+                assert_eq!(p_auto_low.parent_account, None);
+
+                let p_parent = prepare_run(
+                    &guard,
+                    &SubagentArgs {
+                        backend: Some("agy".to_string()),
+                        model: Some("gemini-4-flash".to_string()),
+                        account_policy: Some("parent".to_string()),
+                        prompt: "work".to_string(),
+                        ..Default::default()
+                    },
+                    0,
+                    Some(RemoteSubagentTarget::default()),
+                )
+                .unwrap();
+                assert_eq!(p_parent.parent_account.as_deref(), Some("murat-agy"));
+
+                let p_spread = prepare_run(
+                    &guard,
+                    &SubagentArgs {
+                        backend: Some("agy".to_string()),
+                        model: Some("gemini-4-flash".to_string()),
+                        account_policy: Some("spread".to_string()),
+                        prompt: "work".to_string(),
+                        ..Default::default()
+                    },
+                    0,
+                    Some(RemoteSubagentTarget::default()),
+                )
+                .unwrap();
+                assert_eq!(p_spread.parent_account, None);
+
+                let p_pinned = prepare_run(
+                    &guard,
+                    &SubagentArgs {
+                        role: Some("fast".to_string()),
+                        account: Some("server-only-acc".to_string()),
+                        prompt: "work".to_string(),
+                        ..Default::default()
+                    },
+                    0,
+                    Some(RemoteSubagentTarget::default()),
+                )
+                .unwrap();
+                assert_eq!(p_pinned.config.account.as_deref(), Some("server-only-acc"));
+                assert_eq!(p_pinned.parent_account, None);
+            }),
+        )
+        .await;
+
+    // Live mock remote TCP server: verifies hello fields + `account=` in result header and `advise`.
+    let spawn_mock_remote = |welcome_acc: Option<&'static str>, notif_acc: Option<&'static str>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (hello_tx, hello_rx) = tokio::sync::oneshot::channel::<Value>();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader);
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            let hello: Value = serde_json::from_str(line.trim()).unwrap();
+            let _ = hello_tx.send(hello);
+
+            let welcome = json!({
+                "type": "welcome",
+                "ok": true,
+                "backend": "agy",
+                "account": welcome_acc,
+            });
+            writer
+                .write_all(format!("{welcome}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            loop {
+                line.clear();
+                let n = lines.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        if let Some(acc) = notif_acc {
+                            let notif = json!({
+                                "jsonrpc": "2.0",
+                                "method": "harness/account",
+                                "params": { "account": acc, "backend": "agy" },
+                            });
+                            writer
+                                .write_all(format!("{notif}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 1, "agentInfo": { "name": "mock-agy" } }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "session/new" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "rem-sess-1" }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "session/prompt" => {
+                        let chunk = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "rem-sess-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "remote-ok" }
+                                }
+                            }
+                        });
+                        writer
+                            .write_all(format!("{chunk}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+                writer.flush().await.unwrap();
+            }
+        });
+        (addr, hello_rx, task)
+    };
+
+    // Case A: pinned `account` forwards hello.account, omits hello.parent_account, and shows `account=` in output.
+    let (addr_a, hello_rx_a, task_a) = spawn_mock_remote(Some("mustafa-gemini"), None).await;
+    let target_a = RemoteSubagentTarget {
+        server_addr: addr_a,
+        parent_account: Some("murat-agy".to_string()),
+        ..Default::default()
+    };
+    let out_a = TEST_ACCOUNTS_DIR
+        .scope(
+            Some(store_dir.clone()),
+            with_parent_account(
+                Some("murat-agy".to_string()),
+                run_subagent_with_context(
+                    &guard,
+                    SubagentArgs {
+                        role: Some("fast".to_string()),
+                        account: Some("mustafa-gemini".to_string()),
+                        prompt: "run pinned".to_string(),
+                        ..Default::default()
+                    },
+                    0,
+                    Some(target_a),
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+    let hello_a = hello_rx_a.await.unwrap();
+    assert_eq!(hello_a["account"], "mustafa-gemini");
+    assert!(hello_a.get("parent_account").is_none());
+    assert!(out_a.contains("account=mustafa-gemini"), "{out_a}");
+    task_a.abort();
+
+    // Case B: `spread` omits `parent_account` even when RemoteSubagentTarget had parent_account set,
+    // and live `harness/account` updates `account=` in the result header.
+    let (addr_b, hello_rx_b, task_b) = spawn_mock_remote(None, Some("mustafa-gemini")).await;
+    let target_b = RemoteSubagentTarget {
+        server_addr: addr_b,
+        parent_account: Some("murat-agy".to_string()),
+        ..Default::default()
+    };
+    let out_b = TEST_ACCOUNTS_DIR
+        .scope(
+            Some(store_dir.clone()),
+            with_parent_account(
+                Some("murat-agy".to_string()),
+                run_subagent_with_context(
+                    &guard,
+                    SubagentArgs {
+                        role: Some("fast".to_string()),
+                        account_policy: Some("spread".to_string()),
+                        prompt: "run spread".to_string(),
+                        ..Default::default()
+                    },
+                    0,
+                    Some(target_b),
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+    let hello_b = hello_rx_b.await.unwrap();
+    assert!(hello_b.get("account").is_none());
+    assert!(hello_b.get("parent_account").is_none());
+    assert!(out_b.contains("account=mustafa-gemini"), "{out_b}");
+    task_b.abort();
+
+    // Case C: `advise` sharing remote AcpSession also reports `account=` in its `[advisor ...]` header.
+    let (addr_c, _hello_rx_c, task_c) = spawn_mock_remote(None, Some("adv-acc")).await;
+    let target_c = RemoteSubagentTarget {
+        server_addr: addr_c,
+        ..Default::default()
+    };
+    let rt = Arc::new(AdvisorRuntime::new(crate::fleet::proto::AdvisorPolicy {
+        enabled: true,
+        backend: Some("agy".to_string()),
+        model: Some("gemini-4-neon".to_string()),
+        reasoning: None,
+        max_calls: 3,
+    }));
+    let out_c = run_subagent_with_full_context(
+        &guard,
+        SubagentArgs {
+            action: Some("advise".to_string()),
+            prompt: "stuck on issue".to_string(),
+            ..Default::default()
+        },
+        0,
+        Some(target_c),
+        Some(Arc::clone(&rt)),
+    )
+    .await
+    .unwrap();
+    assert!(out_c.contains("account=adv-acc"), "{out_c}");
+    rt.shutdown().await;
+    task_c.abort();
 }

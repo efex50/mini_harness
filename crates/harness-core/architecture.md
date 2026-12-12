@@ -73,7 +73,7 @@ Isolation boundaries are deliberate:
 
 | File | Responsibility |
 |---|---|
-| src/lib.rs | Public module declarations: cast, console, fleet, httpc, inventory_detail, kvkk, lease, permission, policy, proxy_proto, rpc, tls, tools, update. |
+| src/lib.rs | Public module declarations: cast, console, error, fleet, httpc, inventory_detail, kvkk, lease, mcp_ident, net_policy, paths, permission, policy, proxy_proto, rpc, sync, tls, tools, update. |
 | src/cast.rs | asciinema v2 (.cast) format: CastHeader, CastEvent/CastEventKind, event-line formatting, resize parsing, Utf8ChunkDecoder, bounded streaming CastReader (CastLimits) and size-capped CastWriter with a truncation marker. Generic over BufRead/Write; no filesystem or async code. |
 | src/console.rs | Process-wide set_owned()/owned() flag; while a frontend owns diagnostic output, raw stderr warnings are suppressed. |
 | src/httpc.rs | Minimal HTTP/1.1 client over rustls: caller-chosen socket addresses, is_public_ip check helper, redirects refused, response cap (256 KiB default), timeouts (10 s default), and errors that omit URL paths, queries and bodies. |

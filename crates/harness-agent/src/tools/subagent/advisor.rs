@@ -327,9 +327,17 @@ pub(super) async fn handle_advise(
                 }
                 last_len = len;
             }
+            let account_part = adv
+                .session
+                .account()
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|a| format!(" account={a}"))
+                .unwrap_or_default();
             let advice = adv.buf.lock().await.clone();
             Ok(format!(
-                "[advisor {label} (call {call_num}/{max})]\n\n{}",
+                "[advisor {label}{account_part} (call {call_num}/{max})]\n\n{}",
                 advice.trim()
             ))
         }

@@ -719,7 +719,7 @@ pub(super) fn store_quota_snapshot(
 
 /// Test hook: writes a snapshot as if it had been fetched at `fetched_at`.
 #[cfg(test)]
-pub(super) fn seed_quota(
+pub(crate) fn seed_quota(
     store: &AccountStore,
     name: &str,
     fetched_at: u64,

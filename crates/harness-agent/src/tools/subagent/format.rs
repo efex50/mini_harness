@@ -115,6 +115,30 @@ pub(super) fn format_backend_catalog(
             bail!("cwd is not a directory: {}", guard.display_rel(&cwd));
         }
         let permission = parse_permission_mode(args.permission.as_deref())?;
+        let account_policy = parse_account_policy(args.account_policy.as_deref())?;
+        let pinned_account = non_empty_opt(args.account.as_deref());
+        let is_remote_acp = remote.is_some() && custom_cmd.is_none();
+        if let Some(pin) = pinned_account.as_deref() {
+            let remote_override = is_remote_acp.then_some(backend).filter(|_| {
+                non_empty_opt(args.backend.as_deref()).is_some()
+                    || args
+                        .role
+                        .as_deref()
+                        .and_then(|r| roles::split_role_spec(r).1)
+                        .is_some()
+            });
+            validate_subagent_pinned_account(pin, is_remote_acp, backend, remote_override)?;
+        }
+        let account_suffix = pinned_account
+            .map(|a| format!(" account={a}"))
+            .unwrap_or_default();
+        let policy_suffix = args
+            .account_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|_| format!(" account_policy={account_policy}"))
+            .unwrap_or_default();
         let model_label = selection.model.as_deref().unwrap_or("default").to_string();
         let model_label = model_label.as_str();
 
@@ -139,7 +163,7 @@ pub(super) fn format_backend_catalog(
             && custom_cmd.is_none()
         {
             lines.push(format!(
-                "backend={backend} mode: remote server ({}) cwd={} permission={permission} model={model_label}",
+                "backend={backend} mode: remote server ({}) cwd={} permission={permission} model={model_label}{account_suffix}{policy_suffix}",
                 target.server_addr,
                 guard.display_rel(&cwd)
             ));
@@ -152,7 +176,7 @@ pub(super) fn format_backend_catalog(
                 "no"
             };
             lines.push(format!(
-                "backend={backend} command=`{resolved_cmd}` installed: {installed} cwd={} permission={permission} model={model_label}",
+                "backend={backend} command=`{resolved_cmd}` installed: {installed} cwd={} permission={permission} model={model_label}{account_suffix}{policy_suffix}",
                 guard.display_rel(&cwd)
             ));
         }
@@ -237,15 +261,21 @@ pub(super) fn format_subagent_output(
 ) -> String {
     let role = &meta.role;
     let reasoning = meta.reasoning.as_deref().unwrap_or("default");
-    let mut out = if session_id.trim().is_empty() {
-        format!(
-            "[subagent backend={backend} role={role} agent=\"{agent_name}\" model={model} reasoning={reasoning} stop={stop_reason} elapsed={elapsed_ms}ms]"
-        )
+    let account_part = meta
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|a| format!(" account={a}"))
+        .unwrap_or_default();
+    let session_part = if session_id.trim().is_empty() {
+        String::new()
     } else {
-        format!(
-            "[subagent backend={backend} role={role} agent=\"{agent_name}\" model={model} reasoning={reasoning} stop={stop_reason} elapsed={elapsed_ms}ms session={session_id}]"
-        )
+        format!(" session={session_id}")
     };
+    let mut out = format!(
+        "[subagent backend={backend} role={role} agent=\"{agent_name}\" model={model} reasoning={reasoning}{account_part} stop={stop_reason} elapsed={elapsed_ms}ms{session_part}]"
+    );
     if let Some(note) = &meta.note {
         out.push_str("\nnote: ");
         out.push_str(note);

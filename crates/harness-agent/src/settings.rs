@@ -1889,13 +1889,21 @@ mod tests {
         assert!(!serialized.contains("cache_robin\":{"), "{serialized}");
 
         // Partial objects fill the remaining fields with defaults and are persisted.
-        let custom: HarnessSettings =
-            serde_json::from_str(r#"{"cache_robin":{"weighted":false,"reserve_priority":300}}"#)
-                .unwrap();
+        let custom: HarnessSettings = serde_json::from_str(
+            r#"{"cache_robin":{"weighted":false,"reserve_priority":300,"parent_affinity_min_quota_pct":40}}"#,
+        )
+        .unwrap();
         assert!(!custom.cache_robin.weighted);
         assert_eq!(custom.cache_robin.reserve_priority, 300);
         assert_eq!(custom.cache_robin.urgency_alpha_pct, 50);
         assert_eq!(custom.cache_robin.urgency_reference_hours, 168);
+        assert_eq!(custom.cache_robin.parent_affinity_min_quota_pct, 40);
+        let partial_default: HarnessSettings =
+            serde_json::from_str(r#"{"cache_robin":{"weighted":false}}"#).unwrap();
+        assert_eq!(
+            partial_default.cache_robin.parent_affinity_min_quota_pct,
+            25
+        );
         let reloaded: HarnessSettings =
             serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(reloaded, custom);

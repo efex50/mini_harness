@@ -1,6 +1,6 @@
 # worker-lite Architecture
 
-`crates/worker-lite` is a thin binary crate: its entire implementation is `src/main.rs` (67 lines). It reuses the `worker` crate's daemon, CLI, configuration, and `harness-core` protocol instead of duplicating the roughly 7,600-line shared worker runtime.
+`crates/worker-lite` is a thin binary crate: its entire implementation is `src/main.rs` (71 lines). It reuses the `worker` crate's daemon, CLI, configuration, and `harness-core` protocol instead of duplicating the roughly 7,600-line shared worker runtime.
 
 ## 1. Purpose & Role in Workspace
 

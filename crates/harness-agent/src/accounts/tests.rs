@@ -10,9 +10,11 @@ use super::AccountBackend::{Agy, Claude};
 use super::isolation::build_plan;
 use super::router::AccountStrategy::{CacheRobin, Failover, HighestQuota, LeastLoaded, RoundRobin};
 use super::router::{
-    AffinityHint, CacheRobinTuning, FamilyHealth, affinity_key, affinity_live_count, bind_session,
-    current_parent_account, family_health, fnv1a64, in_flight_count, model_class, select,
-    select_at, select_with_hint, select_with_tuning, with_parent_account,
+    AffinityHint, CacheRobinTuning, FamilyHealth, ParentAccountPolicy, affinity_key,
+    affinity_live_count, bind_session, current_parent_account, current_parent_account_policy,
+    family_health, fnv1a64, in_flight_count, model_class, parent_account_is_comfortable, select,
+    select_at, select_at_with_policy, select_with_hint, select_with_policy, select_with_tuning,
+    with_parent_account, with_parent_account_policy,
 };
 use super::usage::{
     AccountUsage, QuotaBucket, QuotaSnapshot, QuotaWindows, UsageWindow, account_needs_refresh,
@@ -2182,15 +2184,17 @@ fn assert_settings_fields(
     alpha_pct: u32,
     hours: u32,
     reserve: i32,
+    parent_min_pct: u32,
 ) {
     assert_eq!(
         (
             s.weighted,
             s.urgency_alpha_pct,
             s.urgency_reference_hours,
-            s.reserve_priority
+            s.reserve_priority,
+            s.parent_affinity_min_quota_pct
         ),
-        (weighted, alpha_pct, hours, reserve)
+        (weighted, alpha_pct, hours, reserve, parent_min_pct)
     );
 }
 
@@ -2617,20 +2621,20 @@ fn weighted_cap_scales_with_weight_share() {
 #[test]
 fn cache_robin_settings_serde_defaults_and_legacy_settings_load() {
     let d = CacheRobinSettings::default();
-    assert_settings_fields(&d, true, 50, 168, 200);
+    assert_settings_fields(&d, true, 50, 168, 200, 25);
     assert!(d.is_default());
 
     let parsed: CacheRobinSettings = serde_json::from_str("{}").expect("empty object");
-    assert_settings_fields(&parsed, true, 50, 168, 200);
+    assert_settings_fields(&parsed, true, 50, 168, 200, 25);
 
     let partial: CacheRobinSettings =
         serde_json::from_str(r#"{"urgency_alpha_pct": 80}"#).expect("partial");
-    assert_settings_fields(&partial, true, 80, 168, 200);
+    assert_settings_fields(&partial, true, 80, 168, 200, 25);
 
     // A legacy settings file without a cache_robin section loads with the defaults.
     let settings: crate::settings::HarnessSettings =
         serde_json::from_str(r#"{"account_strategy":"cache_robin"}"#).expect("legacy settings");
-    assert_settings_fields(&settings.cache_robin, true, 50, 168, 200);
+    assert_settings_fields(&settings.cache_robin, true, 50, 168, 200, 25);
     // A default section is not written back out.
     let json =
         serde_json::to_value(crate::settings::HarnessSettings::default()).expect("serialize");
@@ -2645,12 +2649,14 @@ fn cache_robin_settings_serde_defaults_and_legacy_settings_load() {
         urgency_alpha_pct: 80,
         urgency_reference_hours: 24,
         reserve_priority: 300,
+        parent_affinity_min_quota_pct: 40,
     };
     let t = CacheRobinTuning::from_settings(&custom);
     assert!(!t.weighted);
     assert_close(t.urgency_alpha, 0.8);
     assert_close(t.reference_burn_pct_per_hour, 100.0 / 24.0);
     assert_eq!(t.reserve_priority, 300);
+    assert_close(t.parent_affinity_min_quota_pct, 40.0);
 
     let default_tuning = CacheRobinTuning::default();
     assert!(is_reserve(200, &default_tuning));
@@ -3043,4 +3049,269 @@ fn cache_robin_parent_account_respects_reserve_priority() {
         Some("r"),
     );
     assert_eq!(cr_pick_name(&legacy_store, &h_legacy, now, legacy), "r");
+}
+
+#[tokio::test]
+async fn cache_robin_parent_account_policy_auto_parent_spread_and_reserve() {
+    let (dir, store) = temp_store();
+    agy_trio(&store);
+    let now = now_secs();
+    let tuning = CacheRobinTuning::default();
+    let agy_buckets =
+        |q5h: f64, q7d: f64| vec![qb("Gemini 5h", Some(q5h)), qb("Gemini 7d", Some(q7d))];
+
+    // Find a project directory whose cold weighted rendezvous prefers `mustafa-gemini` (when
+    // `murat-agy` has low quota or equal quota) so non-shortcut picks deterministically land on
+    // `mustafa-gemini` without colliding with `murat-agy`.
+    seed_quota(&store, "murat-agy", now, agy_buckets(80.0, 80.0));
+    seed_quota(&store, "mustafa-gemini", now, agy_buckets(90.0, 90.0));
+    seed_quota(&store, "efe-gemini", now, agy_buckets(100.0, 100.0));
+    let mut spread_proj = None;
+    for i in 0..64 {
+        let candidate = dir.path().join(format!("proj-{i}"));
+        let h_none = hint_for(&candidate, Some("gemini-4-flash"), None);
+        let picked = select_at(
+            &store,
+            BackendPreset::Agy,
+            None,
+            None,
+            CacheRobin,
+            &[],
+            Some(&h_none),
+            now,
+            tuning,
+        )
+        .unwrap()
+        .account
+        .unwrap()
+        .name;
+        if picked == "mustafa-gemini" {
+            spread_proj = Some(candidate);
+            break;
+        }
+    }
+    let proj = spread_proj.expect("expected a project routing to mustafa-gemini");
+
+    // Pick a never-used cold project where `murat-agy` (20%) loses weighted rendezvous to
+    // `mustafa-gemini` (90%), computed purely in memory so `state.affinity` stays cold.
+    let w_murat_low = account_weight(
+        100,
+        Some(&QuotaWindows {
+            q5h: Some(20.0),
+            q7d: Some(80.0),
+            reset_7d_at: None,
+        }),
+        now,
+        &tuning,
+    )
+    .weight;
+    let w_mustafa = account_weight(
+        100,
+        Some(&QuotaWindows {
+            q5h: Some(90.0),
+            q7d: Some(90.0),
+            reset_7d_at: None,
+        }),
+        now,
+        &tuning,
+    )
+    .weight;
+    let cold_proj = (0..64)
+        .map(|i| dir.path().join(format!("cold-proj-{i}")))
+        .find(|p| {
+            let k = affinity_key(Agy, Some(&hint_for(p, Some("gemini-4-flash"), None)));
+            weighted_rendezvous_score(&k, "mustafa-gemini", w_mustafa)
+                > weighted_rendezvous_score(&k, "murat-agy", w_murat_low)
+        })
+        .expect("expected a cold project favoring mustafa-gemini");
+
+    let pick = |hint: &AffinityHint, t: CacheRobinTuning, policy: ParentAccountPolicy| {
+        select_at_with_policy(
+            &store,
+            BackendPreset::Agy,
+            None,
+            None,
+            CacheRobin,
+            &[],
+            Some(hint),
+            now,
+            t,
+            policy,
+        )
+        .unwrap()
+        .account
+        .unwrap()
+        .name
+    };
+    let h_murat = hint_for(&proj, Some("gemini-4-flash"), Some("murat-agy"));
+
+    // 1) Comfortable parent (both 5h=80% and 7d=80% >= 25%):
+    //    - Auto inherits `murat-agy`
+    //    - Parent inherits `murat-agy`
+    //    - Spread ignores parent hint and picks `mustafa-gemini`
+    assert!(parent_account_is_comfortable(
+        &store,
+        "murat-agy",
+        Some("gemini-4-flash"),
+        25.0
+    ));
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Auto),
+        "murat-agy"
+    );
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Parent),
+        "murat-agy"
+    );
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Spread),
+        "mustafa-gemini"
+    );
+
+    // 2) Boundary: exact 25% on both 5h and 7d still passes `Auto`.
+    seed_quota(&store, "murat-agy", now, agy_buckets(25.0, 25.0));
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Auto),
+        "murat-agy"
+    );
+
+    // 3) Low 5h quota (`20%` < 25%, yet >= 10% `low_quota_pct` so still healthy):
+    //    - Auto (including default select_with_hint!) skips parent shortcut -> `mustafa-gemini`
+    //    - Parent keeps current behavior -> `murat-agy`
+    //    - Spread -> `mustafa-gemini`
+    seed_quota(&store, "murat-agy", now, agy_buckets(20.0, 80.0));
+    assert!(!parent_account_is_comfortable(
+        &store,
+        "murat-agy",
+        Some("gemini-4-flash"),
+        25.0
+    ));
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Auto),
+        "mustafa-gemini"
+    );
+    assert_eq!(
+        select_with_hint(
+            &store,
+            BackendPreset::Agy,
+            None,
+            None,
+            CacheRobin,
+            &[],
+            Some(&h_murat),
+        )
+        .unwrap()
+        .account
+        .unwrap()
+        .name,
+        "mustafa-gemini"
+    );
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Parent),
+        "murat-agy"
+    );
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Spread),
+        "mustafa-gemini"
+    );
+    // A brand-new cold key under `Auto` with a low-quota parent routes straight to `mustafa-gemini`.
+    let h_cold = hint_for(&cold_proj, Some("gemini-4-flash"), Some("murat-agy"));
+    assert_eq!(
+        pick(&h_cold, tuning, ParentAccountPolicy::Auto),
+        "mustafa-gemini"
+    );
+
+    // 4) Low 7d quota (`5h=80%, 7d=15%`): Auto also falls back to spread, Parent sticks.
+    seed_quota(&store, "murat-agy", now, agy_buckets(80.0, 15.0));
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Auto),
+        "mustafa-gemini"
+    );
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Parent),
+        "murat-agy"
+    );
+
+    // 5) Configurable threshold: raising `parent_affinity_min_quota_pct` to 50 makes 40% spread.
+    seed_quota(&store, "murat-agy", now, agy_buckets(40.0, 80.0));
+    assert_eq!(
+        pick(&h_murat, tuning, ParentAccountPolicy::Auto),
+        "murat-agy"
+    );
+    let strict = CacheRobinTuning {
+        parent_affinity_min_quota_pct: 50.0,
+        ..tuning
+    };
+    assert_eq!(
+        pick(&h_murat, strict, ParentAccountPolicy::Auto),
+        "mustafa-gemini"
+    );
+
+    // 6) Task-local `with_parent_account_policy` propagates into `select_with_policy` / `select_with_hint`.
+    assert_eq!(current_parent_account_policy(), ParentAccountPolicy::Auto);
+    seed_quota(&store, "murat-agy", now, agy_buckets(20.0, 80.0));
+    let forced_parent = with_parent_account_policy(ParentAccountPolicy::Parent, async {
+        assert_eq!(current_parent_account_policy(), ParentAccountPolicy::Parent);
+        select_with_hint(
+            &store,
+            BackendPreset::Agy,
+            None,
+            None,
+            CacheRobin,
+            &[],
+            Some(&h_murat),
+        )
+        .unwrap()
+        .account
+        .unwrap()
+        .name
+    })
+    .await;
+    assert_eq!(forced_parent, "murat-agy");
+
+    // 7) Reserve rule is kept across Auto and Parent: `efe-gemini` (priority 200) never wins while
+    //    a healthy non-reserve account (`mustafa-gemini`) exists.
+    let h_reserve = hint_for(
+        &dir.path().join("res-agy"),
+        Some("gemini-4-flash"),
+        Some("efe-gemini"),
+    );
+    assert_ne!(
+        pick(&h_reserve, tuning, ParentAccountPolicy::Auto),
+        "efe-gemini"
+    );
+    assert_ne!(
+        pick(&h_reserve, tuning, ParentAccountPolicy::Parent),
+        "efe-gemini"
+    );
+
+    // Only when all non-reserve accounts are unhealthy (< 10%) may the reserve win.
+    seed_quota(&store, "murat-agy", now, agy_buckets(5.0, 80.0));
+    seed_quota(&store, "mustafa-gemini", now, agy_buckets(5.0, 80.0));
+    assert_eq!(
+        pick(&h_reserve, tuning, ParentAccountPolicy::Auto),
+        "efe-gemini"
+    );
+    assert_eq!(
+        pick(&h_reserve, tuning, ParentAccountPolicy::Parent),
+        "efe-gemini"
+    );
+    // Spread ignores the reserve parent hint too, and still selects `efe-gemini` here because
+    // both non-reserves are unhealthy so `efe-gemini` is the sole healthy candidate in active_pool.
+    let picked_via_select = select_with_policy(
+        &store,
+        BackendPreset::Agy,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&h_reserve),
+        tuning,
+        ParentAccountPolicy::Spread,
+    )
+    .unwrap()
+    .account
+    .unwrap()
+    .name;
+    assert_eq!(picked_via_select, "efe-gemini");
 }

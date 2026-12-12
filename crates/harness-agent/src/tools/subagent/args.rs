@@ -67,6 +67,12 @@ pub struct SubagentArgs {
     /// Paths delegated to the child at spawn; each must be within the caller's own scope.
     #[serde(default, deserialize_with = "deserialize_scope_grants")]
     pub scope_grants: Option<Vec<ScopeGrantSpec>>,
+    /// Optional existing account name to pin this subagent to (select-only).
+    #[serde(default)]
+    pub account: Option<String>,
+    /// Parent-account routing policy: `auto` (default), `parent`, or `spread`.
+    #[serde(default)]
+    pub account_policy: Option<String>,
 }
 
 pub(super) const MAX_SPAWN_GRANTS: usize = 16;
@@ -151,5 +157,14 @@ pub(super) fn parse_permission_mode(raw: Option<&str>) -> anyhow::Result<Permiss
                 "unknown permission mode `{other}` (expected 'auto-read', 'plan', 'ask', or 'auto-all')"
             )
         }),
+    }
+}
+
+pub(super) fn parse_account_policy(
+    raw: Option<&str>,
+) -> anyhow::Result<crate::accounts::ParentAccountPolicy> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(crate::accounts::ParentAccountPolicy::Auto),
+        Some(other) => crate::accounts::ParentAccountPolicy::parse(other),
     }
 }

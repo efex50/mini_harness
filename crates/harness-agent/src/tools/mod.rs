@@ -63,7 +63,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
     schemas.extend(vec![
         serde_json::json!({
             "name": "subagent",
-            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, research, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session. Reuse a worker with resume_session for sequential tasks; spawn new workers only for parallel work.",
+            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default) and 'claude' (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, research, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session. Reuse a worker with resume_session for sequential tasks; spawn new workers only for parallel work. By default (`account_policy=\"auto\"`), a child inherits the parent account while its 5h and 7d quota remain >= 25% and spills to other accounts otherwise; pass `account_policy=\"spread\"` to always use other accounts' quota via cache_robin, `account_policy=\"parent\"` to stick to the parent account while healthy, or `account` to select a specific existing account.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -171,6 +171,15 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                         "minimum": 1,
                         "maximum": 5,
                         "description": "Maximum advisor calls allowed for this subagent (1..=5, default 3)."
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "Optional existing account name to pin this subagent to (select-only; never mutates accounts)."
+                    },
+                    "account_policy": {
+                        "type": "string",
+                        "enum": ["auto", "parent", "spread"],
+                        "description": "Parent-account routing policy when `account` is not set: 'auto' (default: inherit parent account while both 5h and 7d remaining quota >= 25%, else spread across eligible accounts), 'parent' (stick to parent account while healthy), or 'spread' (ignore parent account and use other accounts' quota via cache_robin)."
                     }
                 },
                 "additionalProperties": false
@@ -413,10 +422,16 @@ mod tests {
             max_out_desc.contains("stdout and stderr each capped up to max_output; default 20480")
         );
 
-        let sub_props =
-            schemas.iter().find(|s| s["name"] == "subagent").unwrap()["inputSchema"]["properties"]
-                .as_object()
-                .unwrap();
+        let sub_schema = schemas.iter().find(|s| s["name"] == "subagent").unwrap();
+        let sub_desc = sub_schema["description"].as_str().unwrap();
+        assert!(sub_desc.contains("account_policy=\"spread\""));
+        let sub_props = sub_schema["inputSchema"]["properties"].as_object().unwrap();
+        assert!(sub_props.contains_key("account"));
+        assert!(sub_props.contains_key("account_policy"));
+        assert_eq!(
+            sub_props["account_policy"]["enum"],
+            serde_json::json!(["auto", "parent", "spread"])
+        );
         let backend_desc = sub_props["backend"]["description"].as_str().unwrap();
         assert!(backend_desc.contains("'agy' (default)"));
         assert!(backend_desc.contains("'claude'"));

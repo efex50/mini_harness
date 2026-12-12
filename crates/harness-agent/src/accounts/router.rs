@@ -32,9 +32,49 @@ static IN_FLIGHT: Mutex<InFlight> = Mutex::new(BTreeMap::new());
 /// In-process active lease counts per `(store_root, affinity_key)` for [`AccountStrategy::CacheRobin`].
 pub static AFFINITY_LIVE: Mutex<AffinityLiveMap> = Mutex::new(BTreeMap::new());
 
+/// How [`AccountStrategy::CacheRobin`] handles a `parent_account` affinity hint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParentAccountPolicy {
+    /// Inherit the parent account only while both its 5h and 7d remaining quota fractions are at
+    /// least `parent_affinity_min_quota_pct`; otherwise fall back to normal `cache_robin`.
+    #[default]
+    Auto,
+    /// Stick to the parent account whenever it is an eligible non-reserve-blocked candidate.
+    Parent,
+    /// Ignore the parent hint and route via normal weighted `cache_robin`.
+    Spread,
+}
+
+impl ParentAccountPolicy {
+    /// Parses a parent-account routing policy (`"auto"`, `"parent"`, or `"spread"`).
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "parent" => Ok(Self::Parent),
+            "spread" => Ok(Self::Spread),
+            other => {
+                bail!("unknown account_policy `{other}` (expected 'auto', 'parent', or 'spread')")
+            }
+        }
+    }
+}
+
+impl fmt::Display for ParentAccountPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Parent => "parent",
+            Self::Spread => "spread",
+        })
+    }
+}
+
 tokio::task_local! {
     /// Account name of the parent ACP session spawning a child run (`CacheRobin` inheritance).
     static CURRENT_PARENT_ACCOUNT: Option<String>;
+    /// Parent-account routing policy for the active launch (`Auto` when unset).
+    static CURRENT_PARENT_ACCOUNT_POLICY: ParentAccountPolicy;
 }
 
 /// Runs `fut` with `account` visible as the parent account for [`AccountStrategy::CacheRobin`].
@@ -43,6 +83,21 @@ pub async fn with_parent_account<F: std::future::Future>(
     fut: F,
 ) -> F::Output {
     CURRENT_PARENT_ACCOUNT.scope(account, fut).await
+}
+
+/// Runs `fut` with `policy` active for [`AccountStrategy::CacheRobin`] parent-account routing.
+pub async fn with_parent_account_policy<F: std::future::Future>(
+    policy: ParentAccountPolicy,
+    fut: F,
+) -> F::Output {
+    CURRENT_PARENT_ACCOUNT_POLICY.scope(policy, fut).await
+}
+
+/// Active parent-account policy from the task scope (`Auto` when unset).
+pub fn current_parent_account_policy() -> ParentAccountPolicy {
+    CURRENT_PARENT_ACCOUNT_POLICY
+        .try_with(|p| *p)
+        .unwrap_or_default()
 }
 
 /// Parent account from the active task scope, falling back to `MH_ACCOUNT` in the environment.
@@ -184,6 +239,9 @@ pub struct CacheRobinTuning {
     pub reference_burn_pct_per_hour: f64,
     /// Accounts with `priority >=` this value are reserves.
     pub reserve_priority: i32,
+    /// Minimum 5h and 7d remaining quota percentage required for automatic parent-account
+    /// inheritance (`auto` policy).
+    pub parent_affinity_min_quota_pct: f64,
 }
 
 impl Default for CacheRobinTuning {
@@ -204,6 +262,7 @@ impl CacheRobinTuning {
             urgency_alpha: f64::from(s.urgency_alpha_pct.min(400)) / 100.0,
             reference_burn_pct_per_hour: 100.0 / f64::from(s.urgency_reference_hours.max(1)),
             reserve_priority: s.reserve_priority,
+            parent_affinity_min_quota_pct: f64::from(s.parent_affinity_min_quota_pct.min(100)),
         }
     }
 
@@ -446,6 +505,7 @@ pub fn select_with_hint(
 }
 
 /// Like [`select_with_hint`], using explicit [`CacheRobinTuning`] parameters.
+#[allow(clippy::too_many_arguments)]
 pub fn select_with_tuning(
     store: &AccountStore,
     backend: BackendPreset,
@@ -456,7 +516,33 @@ pub fn select_with_tuning(
     hint: Option<&AffinityHint>,
     tuning: CacheRobinTuning,
 ) -> anyhow::Result<Selection> {
-    select_at(
+    select_with_policy(
+        store,
+        backend,
+        pinned,
+        resume_session,
+        strategy,
+        exclude,
+        hint,
+        tuning,
+        current_parent_account_policy(),
+    )
+}
+
+/// Like [`select_with_tuning`], with an explicit [`ParentAccountPolicy`] override.
+#[allow(clippy::too_many_arguments)]
+pub fn select_with_policy(
+    store: &AccountStore,
+    backend: BackendPreset,
+    pinned: Option<&str>,
+    resume_session: Option<&str>,
+    strategy: AccountStrategy,
+    exclude: &[String],
+    hint: Option<&AffinityHint>,
+    tuning: CacheRobinTuning,
+    policy: ParentAccountPolicy,
+) -> anyhow::Result<Selection> {
+    select_at_with_policy(
         store,
         backend,
         pinned,
@@ -466,6 +552,7 @@ pub fn select_with_tuning(
         hint,
         now_secs(),
         tuning,
+        policy,
     )
 }
 
@@ -480,6 +567,33 @@ pub(super) fn select_at(
     hint: Option<&AffinityHint>,
     now: u64,
     tuning: CacheRobinTuning,
+) -> anyhow::Result<Selection> {
+    select_at_with_policy(
+        store,
+        backend,
+        pinned,
+        resume_session,
+        strategy,
+        exclude,
+        hint,
+        now,
+        tuning,
+        current_parent_account_policy(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_at_with_policy(
+    store: &AccountStore,
+    backend: BackendPreset,
+    pinned: Option<&str>,
+    resume_session: Option<&str>,
+    strategy: AccountStrategy,
+    exclude: &[String],
+    hint: Option<&AffinityHint>,
+    now: u64,
+    tuning: CacheRobinTuning,
+    policy: ParentAccountPolicy,
 ) -> anyhow::Result<Selection> {
     let Some(family) = AccountBackend::from_preset(backend) else {
         if let Some(name) = pinned {
@@ -602,6 +716,7 @@ pub(super) fn select_at(
             hint,
             now,
             tuning,
+            policy,
             &quota_scores,
             &quota_windows,
             &exhausted,
@@ -705,6 +820,39 @@ pub(super) fn is_healthy_quota(
         .is_none_or(|&pct| pct >= low_quota_pct)
 }
 
+/// True when `account_name`'s cached 5h and 7d quota fractions are both at least `min_quota_pct`
+/// (unknown snapshots or unknown windows count as comfortable, matching `weight::quota_factor`).
+pub(super) fn is_comfortable_parent_quota(
+    account_name: &str,
+    quota_windows: &BTreeMap<String, QuotaWindows>,
+    min_quota_pct: f64,
+) -> bool {
+    let Some(windows) = quota_windows.get(account_name) else {
+        return true;
+    };
+    let ok = |pct: Option<f64>| {
+        pct.filter(|p| p.is_finite())
+            .is_none_or(|p| p >= min_quota_pct)
+    };
+    ok(windows.q5h) && ok(windows.q7d)
+}
+
+/// Checks whether `account` still has comfortable quota (both 5h and 7d >= `min_quota_pct`) in
+/// `store` for optional `model`. Missing snapshots or unknown windows return `true`.
+pub fn parent_account_is_comfortable(
+    store: &AccountStore,
+    account: &str,
+    model: Option<&str>,
+    min_quota_pct: f64,
+) -> bool {
+    let now = now_secs();
+    if exhausted_accounts(store, now, model).contains(account) {
+        return false;
+    }
+    let quota_windows = fresh_quota_windows_for_model(store, now, model);
+    is_comfortable_parent_quota(account, &quota_windows, min_quota_pct)
+}
+
 fn compute_cap(total_in_flight: usize, eligible_count: usize, tuning: CacheRobinTuning) -> usize {
     let n = eligible_count.max(1) as f64;
     let l = total_in_flight as f64;
@@ -786,6 +934,7 @@ fn select_cache_robin(
     hint: Option<&AffinityHint>,
     now: u64,
     tuning: CacheRobinTuning,
+    policy: ParentAccountPolicy,
     quota_scores: &BTreeMap<String, f64>,
     quota_windows: &BTreeMap<String, QuotaWindows>,
     exhausted: &BTreeSet<String>,
@@ -798,12 +947,16 @@ fn select_cache_robin(
     let candidates = usable_candidates(family, family_accounts, &fresh, now, exclude, exhausted)?;
     let key = affinity_key(family, hint);
 
-    // Subagent / child inheritance: an eligible parent account in the same family wins directly,
-    // except reserve accounts cannot win while healthy non-reserve candidates exist.
-    if let Some(parent_name) = hint
-        .and_then(|h| h.parent_account.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    // Subagent / child inheritance:
+    // - `Spread`: ignore the parent hint and route via normal `cache_robin`.
+    // - `Auto` (default): inherit the parent account only when not reserve-blocked and both its 5h
+    //   and 7d quota fractions are >= `parent_affinity_min_quota_pct`.
+    // - `Parent`: inherit the parent account while eligible (and not reserve-blocked).
+    if policy != ParentAccountPolicy::Spread
+        && let Some(parent_name) = hint
+            .and_then(|h| h.parent_account.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         && let Some(&parent_acct) = candidates.iter().find(|a| a.name == parent_name)
     {
         let reserve_blocked = is_reserve(parent_acct.priority, &tuning)
@@ -811,7 +964,16 @@ fn select_cache_robin(
                 !is_reserve(a.priority, &tuning)
                     && is_healthy_quota(&a.name, quota_scores, tuning.low_quota_pct)
             });
-        if !reserve_blocked {
+        let quota_ok = match policy {
+            ParentAccountPolicy::Auto => is_comfortable_parent_quota(
+                &parent_acct.name,
+                quota_windows,
+                tuning.parent_affinity_min_quota_pct,
+            ),
+            ParentAccountPolicy::Parent => true,
+            ParentAccountPolicy::Spread => false,
+        };
+        if !reserve_blocked && quota_ok {
             let live_key = fresh
                 .affinity
                 .get(&key)

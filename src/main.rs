@@ -256,6 +256,11 @@ struct Cli {
     #[arg(long, value_enum)]
     backend: Option<CliBackend>,
 
+    /// Pinned account name (select-only)
+    #[cfg(feature = "client")]
+    #[arg(long, value_name = "NAME", value_parser = parse_remote_account_arg)]
+    account: Option<String>,
+
     #[cfg(feature = "client")]
     #[arg(long)]
     cmd: Option<String>,
@@ -1370,7 +1375,7 @@ async fn real_main() -> anyhow::Result<()> {
                     resume_session,
                     persist_history: !cli.no_history,
                     allowed_tools: Some(allowed_tools),
-                    account: None,
+                    account: cli.account,
                     role_fallback: resolved.role_fallback,
                 };
                 let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1824,6 +1829,8 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
                     advisor_max_calls: None,
                     request_id: None,
                     scope_grants: None,
+                    account: None,
+                    account_policy: None,
                 },
             )
             .await?
@@ -3510,6 +3517,36 @@ mod tests {
             assert!(
                 Cli::try_parse_from(&bad).is_err(),
                 "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_cli_parses_and_validates_account() {
+        use clap::CommandFactory;
+
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from([
+            "mini_harness",
+            "--backend",
+            "agy",
+            "--account",
+            "efe-agy",
+            "-p",
+            "hello",
+        ])
+        .unwrap();
+        assert_eq!(cli.account.as_deref(), Some("efe-agy"));
+        assert!(cli.command.is_none());
+
+        let trimmed = Cli::try_parse_from(["mini_harness", "--account", "  acc_1  "]).unwrap();
+        assert_eq!(trimmed.account.as_deref(), Some("acc_1"));
+
+        for bad in ["", "   ", "../bad", "Upper", "all", "default", "bad name"] {
+            assert!(
+                Cli::try_parse_from(["mini_harness", "--account", bad]).is_err(),
+                "expected rejection for --account {bad:?}"
             );
         }
     }

@@ -11,6 +11,8 @@ mod weight;
 pub use isolation::*;
 pub use launch::*;
 pub use router::*;
+#[cfg(test)]
+pub(crate) use usage::seed_quota;
 pub use usage::*;
 pub use weight::*;
 
@@ -170,6 +172,24 @@ impl AccountStore {
             .context("cannot locate the accounts directory (HOME is unset)")?;
         let root = std::path::absolute(root).context("cannot resolve the accounts directory")?;
         Ok(Self::open(root))
+    }
+
+    /// Opens the host account store in production, or the task-local `TEST_ACCOUNTS_DIR` in unit
+    /// tests; refuses to touch the host store when `TEST_ACCOUNTS_DIR` is unset under `cfg!(test)`.
+    pub fn open_for_runtime() -> anyhow::Result<Self> {
+        #[cfg(test)]
+        {
+            if let Ok(Some(dir)) = TEST_ACCOUNTS_DIR.try_with(Clone::clone) {
+                let root = std::path::absolute(dir)
+                    .context("cannot resolve the test accounts directory")?;
+                return Ok(Self::open(root));
+            }
+            bail!("host account store is disabled in unit tests");
+        }
+        #[cfg(not(test))]
+        {
+            Self::open_default()
+        }
     }
 
     pub fn open(root: PathBuf) -> Self {

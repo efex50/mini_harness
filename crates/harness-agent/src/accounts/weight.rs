@@ -57,6 +57,9 @@ pub struct CacheRobinSettings {
     pub urgency_reference_hours: u32,
     /// Accounts with `priority >=` this value are reserves.
     pub reserve_priority: i32,
+    /// Minimum 5h and 7d remaining quota percentage required for automatic parent-account
+    /// inheritance (`25` => both windows >= 25%); clamped to `0..=100` when converted.
+    pub parent_affinity_min_quota_pct: u32,
 }
 
 impl Default for CacheRobinSettings {
@@ -66,6 +69,7 @@ impl Default for CacheRobinSettings {
             urgency_alpha_pct: 50,
             urgency_reference_hours: 168,
             reserve_priority: 200,
+            parent_affinity_min_quota_pct: 25,
         }
     }
 }

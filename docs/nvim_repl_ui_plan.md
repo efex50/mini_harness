@@ -1,5 +1,7 @@
 # Architecture Plan: `ReplCore` Abstraction, Dual Frontends (Terminal + Native Neovim Buffers) & `tracing` Diagnostics
 
+> **Status: Historical Plan** — This architecture plan has been implemented. See [`crates/repl-core/architecture.md`](../crates/repl-core/architecture.md), [`crates/client/architecture.md`](../crates/client/architecture.md), and [`crates/harness-diag/architecture.md`](../crates/harness-diag/architecture.md) for the current implementation.
+
 > **Status:** ✅ **Implemented** on `feat/nvim-repl-ui` (2026-12-03). Sections 1–8 are the original design; see the two sections below for what was added and where the code differs. Open follow-ups live in [`TODO.md`](../TODO.md).
 > **Branch:** `feat/nvim-repl-ui` (separate from `main`)
 > **Reviewed with:** `agy/opus` (architecture, IPC, `tracing` safety, migration strategy) & `deepseek/deepseek-flash` (line-by-line `repl.rs`/`nvim_bridge.rs` decomposition & Lua UX audit)

@@ -57,7 +57,7 @@ The crate deliberately does not implement filesystem tools, shell sandboxing, RP
 
 | File | Responsibility |
 |---|---|
-| src/lib.rs | Public module list (acp, backends, config, fleet, history, mcp, oneshot, primer, settings, skills, tools, usage); re-exports permission, rpc and tls from harness-core. |
+| src/lib.rs | Public module list (accounts, acp, agy_store, backends, capabilities, config, fleet, history, mcp, oneshot, primer, settings, skills, tools, usage); re-exports permission, rpc and tls from harness-core. |
 | src/oneshot.rs | One prompt, one fresh private ACP session, with an ordered fallback chain and no history or interactive approvals; used by `advise` and the design loop. |
 | src/skills/ | Role-isolated skills: `discover.rs` (user, repo `.mini_harness/skills` gated by `skills_repo`, and hash-checked pushed skills), `parse.rs` (SKILL.md), `render.rs` (`[Skills]` index), `tool.rs` (`skill_read` with a per-session budget of 64 KiB). Skill text is reference only and never grants tools. |
 | src/config.rs | BackendPreset, HarnessConfig, parse_backend_name, resolve_backend_command, shell-like split_command_line. |

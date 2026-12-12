@@ -102,6 +102,7 @@ Key boundary facts:
 | **src/design.rs** | Path 2 executor of **workflow_core::DesignLoop**: panelists via **harness_agent::oneshot**; artifacts under **.mini_harness/designs/<id>/**. |
 | **src/escalation.rs** | Root decider for local sessions: subagent **ask** prompts and **scope_request**s shown as approvals. |
 | **src/main_client.rs** | Path 1 client: a view onto the server-hosted Main Agent over the fleet ctl channel (**main/** methods). |
+| **src/skills_cmd.rs** | Shared `/skills` listing, repo-skill trust status, and safe reading helpers for the REPL and Neovim bridge. |
 
 ### nvim_bridge/ and repl/ submodules
 
@@ -115,6 +116,8 @@ Key boundary facts:
 | **nvim_bridge/slash.rs** | Slash commands carried out in the UI (see 4.3). |
 | **nvim_bridge/media.rs** | Cast playback and PTY shell methods. |
 | **nvim_bridge/admin.rs** | Admin HTTP RPCs, run off the actor. |
+| **nvim_bridge/accounts.rs** | Account data for the model picker and per-tab account selection (names, flags, priorities, tag badges, quota snapshots). |
+| **nvim_bridge/settings.rs** | Schema-driven `settings/get` and `settings/update` for the Neovim settings editor. |
 | **nvim_bridge/orchestrator.rs** | Bridge side of the Path 1 **main** tab, the local design loop, and provisioning commands. |
 | **nvim_bridge/runtime.rs** | Stdin reader, writer task, **BridgeArgs**, **BridgeHandle**, and **start**. |
 | **nvim_bridge/helpers.rs** | Multi-tab protocol helpers, log waiting, and **build_diff**. |
@@ -125,8 +128,6 @@ Key boundary facts:
 | **repl/commands.rs**, **local_cmds.rs**, **model_cmd.rs** | Slash-command handling, local **/ls**, **/read**, **/shell**, and model/backend switching. |
 | **repl/input.rs**, **display.rs**, **turn.rs** | Key input, rendering, and turn streaming. |
 | **repl/tests.rs** | REPL unit tests (test-only module). |
-
-### Embedded Lua modules
 
 ### Embedded Lua modules
 

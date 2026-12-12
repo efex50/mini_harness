@@ -78,6 +78,7 @@ and the update/rollback state machine.
 | `src/fleet/worker/scope.rs` | Project scoping: `resolve_subdir`, per-task permission ceiling (`task_permission`), `--max-project-escape` ceiling, L2 scope grants (`scope/grant`), scope leases and scope audit. |
 | `src/fleet/worker/sessions.rs` | `sessions/list` and `sessions/history` (`acp`): worker-cwd confinement, redaction, size budgets. |
 | `src/fleet/worker/state.rs` | Worker log ring (`WorkerLog`), running-task journal (`RunningTaskStore`), state and default-path helpers. |
+| `src/fleet/worker/tg_relay.rs` | `acp` only. Telegram reply relay: binds `telegram_reply` tool calls on a worker task to an opaque `OriginRef` and forwards replies to the server. |
 | `src/fleet/worker/tests.rs` | Worker test suite (38 tests), driven through a `tokio::io::duplex` peer `RpcClient`. |
 | `src/fleet/worker/policy_gate.rs` | Local policy (G14) and lease (G15) enforcement: `PolicyHost`, protected files, audit chain, path/capability gates, named actions, signed policy updates, lease grant/revoke/expiry sweep and forced close of running work. |
 | `src/fleet/worker/tunnel.rs` | R1/F21 port forwarding and R4/R12 desktop host: allowlist check, consent gate, loopback-only connect, credit-based data flow, idle/lifetime limits, access-log records. |

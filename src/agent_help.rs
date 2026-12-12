@@ -47,6 +47,7 @@ Key flags:
   --backend <agy|claude|claude-adapter|opencode|gemini|custom>
   --model <name>                Model override (or backend/model in advise)
   --reasoning <low|medium|high> Reasoning effort (alias: --effort)
+  --account <name>              Select existing provider account (select-only)
   --permission <mode>           auto-read (default) | plan | ask | auto-all
   --output-filter <mode>        raw | clean (text+errors) | final (last answer only)
                                 Shortcuts: --quiet-tools (=clean), --final-only (=final)
@@ -66,7 +67,8 @@ Key flags:
 Inside a harness session (default MCP enabled), the agent can spawn child agents
 in parallel using the `subagent` MCP tool:
   - action="spawn":   Start a background subagent. Params: prompt, role ("fast"|"coder"|"designer"|"research"),
-                      backend ("claude"|"agy"|"opencode"), model, cwd, scope_grants.
+                      backend ("claude"|"agy"|"opencode"), model, cwd, scope_grants,
+                      account, account_policy ("auto"|"parent"|"spread").
   - action="wait":    Wait for one or more spawned subagents to finish.
   - action="status":  Inspect running/completed subagents.
   - action="message": Send a follow-up message to an existing subagent.
@@ -75,6 +77,8 @@ in parallel using the `subagent` MCP tool:
 
 Tips:
   - Assign disjoint file sets when spawning parallel subagents to avoid edit conflicts.
+  - Pass account_policy="spread" to use other accounts' quota (default "auto" inherits the
+    parent account while 5h and 7d quota remain >= 25%), or account="<name>" to pin an account.
   - Check configured roles & per-process session caps: `mini_harness settings`
   - Multiple subagents on the same backend share pooled ACP processes up to `session_cap`.
 

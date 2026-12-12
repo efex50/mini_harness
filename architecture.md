@@ -104,7 +104,8 @@ It shuts down the subagent session pool before exiting. With
 |---|---|---|
 | `ui [bridge options] [-- nvim args]` | `client` | Isolated Neovim UI; `--debug-cinema[=<path>]` records the session (Unix). |
 | `nvim-bridge` | `client` | JSON-RPC stdio bridge spawned by the Lua UI. |
-| `connect HOST[:PORT]` | `client` | Remote ACP client; default port 7878. |
+| `connect HOST[:PORT]` | `client` | Remote ACP client (`--role`, `--account` for server-side account routing); default port 7878. |
+| `update` | `server` | Self-update (`status`, `source`, `binary`, `rollback`; human-only, refused inside subagents). |
 | `history` | `client` | List saved conversation sessions. |
 | `fleet` | `client` | `login`, `profiles`, `logout`, `list`, `exec`, `tool`, `prompt`, `cancel`, `forward`, `ls`, `cp`, `pull`, `push`. |
 | `serve` | `server` | Start the fleet/ACP bridge and optional admin listener. |

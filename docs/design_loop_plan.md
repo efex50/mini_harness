@@ -1,5 +1,7 @@
 # Design Loop Plan: Revision-Bound Multi-Model Architecture Review
 
+> **Status: Historical Plan** — This design plan has been implemented. See [`architecture.md`](../architecture.md), [`crates/workflow-core/architecture.md`](../crates/workflow-core/architecture.md), and [`crates/harness-agent/architecture.md`](../crates/harness-agent/architecture.md) for the current implementation.
+
 > **Status:** 📋 **Planned** (2026-12-07). Seam: [`orchestrator_architecture_plan.md` §6](orchestrator_architecture_plan.md#6-pluggable-loop-seam-sans-io-workflow). Tracked in [`TODO.md`](../TODO.md) Faz 6b.
 > **Reviewed with:** `claude/opus` (Claude CLI `--model opus --permission-mode plan`, verified against `crates/harness-agent/src/backends/`, `crates/harness-agent/src/config.rs`, `src/main.rs` `advise`, and `crates/repl-core/src/api.rs`).
 
