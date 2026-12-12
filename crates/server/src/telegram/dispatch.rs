@@ -33,7 +33,8 @@ use crate::telegram::project_cmd;
 use crate::telegram::project_route;
 use crate::telegram::projects_cmd;
 use crate::telegram::render::{
-    RenderedOutput, escape_html, redact_for_telegram, render_progress_html, render_text, safe_html,
+    AgentTextJoiner, RenderedOutput, escape_html, redact_for_telegram, render_progress_html,
+    render_text, safe_html,
 };
 use crate::telegram::targets::ChatTarget;
 use crate::telegram::types::{BotCommand, CallbackQuery, InlineKeyboardMarkup, Message, Update};
@@ -1776,7 +1777,7 @@ async fn stream_turn<E: TurnEvent>(
     let cancel_kb = InteractionStore::cancel_keyboard(&turn.cancel_nonce);
     // Skips what a previous turn may still be flushing.
     let mut started = false;
-    let mut accumulated = String::new();
+    let mut accumulated = AgentTextJoiner::default();
     let mut last_edited_text = String::new();
     let mut last_edit = Instant::now();
     let mut typing_tick = tokio::time::interval(TYPING_INTERVAL);
@@ -1794,7 +1795,7 @@ async fn stream_turn<E: TurnEvent>(
             }
             _ = edit_tick.tick() => {
                 if !accumulated.is_empty()
-                    && accumulated != last_edited_text
+                    && accumulated.as_str() != last_edited_text
                     && last_edit.elapsed() >= STREAM_EDIT_INTERVAL
                     && !hub.has_newer_message_after(
                         principal.chat_id,
@@ -1802,7 +1803,7 @@ async fn stream_turn<E: TurnEvent>(
                         placeholder_send_seq,
                     )
                 {
-                    let preview = render_progress_html(&accumulated, hub.token_str());
+                    let preview = render_progress_html(accumulated.as_str(), hub.token_str());
                     if !preview.is_empty() {
                         // Never waits for a rate-limit token: a skipped tick just retries
                         // next time, so progress edits cannot queue ahead of approval cards.
@@ -1815,7 +1816,7 @@ async fn stream_turn<E: TurnEvent>(
                             )
                             .await;
                         if !matches!(edited, Ok(None)) {
-                            last_edited_text = accumulated.clone();
+                            last_edited_text = accumulated.as_str().to_string();
                             last_edit = Instant::now();
                         }
                     }
@@ -1833,9 +1834,11 @@ async fn stream_turn<E: TurnEvent>(
                         match kind {
                             "agent" => {
                                 if let Some(txt) = payload.get("text").and_then(|v| v.as_str()) {
-                                    accumulated.push_str(txt);
+                                    accumulated.push_text(txt);
                                 }
                             }
+                            // A tool call splits the reply: the next text starts a paragraph.
+                            k if k.starts_with("tool") => accumulated.boundary(),
                             // Main Agent cards belong to the forwarder (`post_approvals == false`).
                             "approval_request" if post_approvals => {
                                 let req_id = payload.get("req_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1874,10 +1877,7 @@ async fn stream_turn<E: TurnEvent>(
                             }
                             "error" => {
                                 if let Some(txt) = payload.get("text").and_then(|v| v.as_str()) {
-                                    if !accumulated.is_empty() {
-                                        accumulated.push('\n');
-                                    }
-                                    accumulated.push_str(txt);
+                                    accumulated.push_line(txt);
                                 }
                             }
                             "blocked" => {
@@ -1947,8 +1947,8 @@ async fn stream_turn<E: TurnEvent>(
 
     hub.interactions.remove_nonce(&turn.cancel_nonce);
 
-    let final_raw = if !accumulated.trim().is_empty() {
-        accumulated
+    let final_raw = if !accumulated.as_str().trim().is_empty() {
+        accumulated.into_string()
     } else if let Some(err) = turn_error {
         format!("Agent turn failed: {err}")
     } else if !blocked_tools.is_empty() {

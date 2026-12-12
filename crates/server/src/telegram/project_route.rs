@@ -21,7 +21,6 @@ use serde_json::{Value, json};
 
 use crate::fleet::server::{PromptRequest, TaskOwner, TaskProject};
 use crate::fleet::store_util::now_unix;
-use crate::fleet::task_history::extract_agent_text;
 use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::project_notes::{NoteOutcome, ProjectNote};
 use crate::project_gate::{GateBusy, GateHolder};
@@ -34,7 +33,7 @@ use crate::telegram::dispatch::{
     assemble_prompt, collect_media, deliver_turn_output, post_placeholder,
 };
 use crate::telegram::interact::InteractionKind;
-use crate::telegram::render::{render_progress_html, render_text};
+use crate::telegram::render::{AgentTextJoiner, render_progress_html, render_text};
 use crate::telegram::targets::ChatTarget;
 use crate::telegram::types::Message;
 
@@ -339,7 +338,7 @@ pub(crate) async fn route(
     let turn = post_placeholder(hub, &principal, msg.message_id, cancel_kind).await;
 
     let mut events = task.take_events();
-    let mut accumulated = String::new();
+    let mut accumulated = AgentTextJoiner::default();
     let mut last_edited_text = String::new();
     let mut last_edit = Instant::now();
     let mut typing_tick = tokio::time::interval(TYPING_INTERVAL);
@@ -355,7 +354,7 @@ pub(crate) async fn route(
             _ = edit_tick.tick() => {
                 if let Some(ref t) = turn
                     && !accumulated.is_empty()
-                    && accumulated != last_edited_text
+                    && accumulated.as_str() != last_edited_text
                     && last_edit.elapsed() >= STREAM_EDIT_INTERVAL
                     && !hub.has_newer_message_after(
                         principal.chat_id,
@@ -363,30 +362,25 @@ pub(crate) async fn route(
                         t.send_seq,
                     )
                 {
-                    let preview = render_progress_html(&accumulated, hub.token_str());
+                    let preview = render_progress_html(accumulated.as_str(), hub.token_str());
                     if !preview.is_empty() {
                         let kb = crate::telegram::interact::InteractionStore::cancel_keyboard(&t.cancel_nonce);
                         let _ = hub
                             .edit_html(principal.chat_id, t.message_id, preview, Some(kb))
                             .await;
-                        last_edited_text = accumulated.clone();
+                        last_edited_text = accumulated.as_str().to_string();
                         last_edit = Instant::now();
                     }
                 }
             }
-            Some(ev) = events.recv() => {
-                if let Some(chunk) = extract_agent_text(&ev) {
-                    accumulated.push_str(chunk);
-                }
-            }
+            Some(ev) = events.recv() => accumulated.feed_event(&ev),
             done = &mut wait => break done,
         }
     };
     while let Ok(ev) = events.try_recv() {
-        if let Some(chunk) = extract_agent_text(&ev) {
-            accumulated.push_str(chunk);
-        }
+        accumulated.feed_event(&ev);
     }
+    let accumulated = accumulated.into_string();
 
     hub.unregister_project_task(chat_key);
     if let Some(ref t) = turn {

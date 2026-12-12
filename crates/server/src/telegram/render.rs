@@ -453,6 +453,81 @@ fn append_opening(out: &mut String, open_tags: &[OpenTag]) {
     }
 }
 
+/// Joins streamed agent text into one Markdown document. The agent's text arrives in
+/// segments split by tool calls, and a segment starts a new paragraph after a tool event:
+/// otherwise `Bakıyorum:` + `## Sonuç` would glue into `Bakıyorum:## Sonuç` and block
+/// Markdown (headings, lists, fences, tables) would lose its line start and render raw.
+#[derive(Debug, Default)]
+pub(crate) struct AgentTextJoiner {
+    text: String,
+    pending_break: bool,
+}
+
+impl AgentTextJoiner {
+    /// Feeds one streamed event (`kind` or `type` field): agent text is appended, a tool
+    /// event marks a paragraph boundary, anything else (thoughts, usage) is ignored.
+    pub(crate) fn feed_event(&mut self, ev: &serde_json::Value) {
+        let ty = ev
+            .get("kind")
+            .or_else(|| ev.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if ty == "agent" {
+            if let Some(txt) = ev.get("text").and_then(serde_json::Value::as_str) {
+                self.push_text(txt);
+            }
+        } else if ty.starts_with("tool") {
+            self.boundary();
+        }
+    }
+
+    pub(crate) fn push_text(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.pending_break && !self.text.trim().is_empty() {
+            let trailing_newlines = self.text.len() - self.text.trim_end_matches('\n').len();
+            if !chunk.starts_with('\n') || trailing_newlines + leading_newlines(chunk) < 2 {
+                for _ in trailing_newlines..2 {
+                    self.text.push('\n');
+                }
+            }
+        }
+        self.pending_break = false;
+        self.text.push_str(chunk);
+    }
+
+    /// Marks a segment boundary (a tool call happened): the next text starts a paragraph.
+    pub(crate) fn boundary(&mut self) {
+        self.pending_break = true;
+    }
+
+    /// Appends a separate line (e.g. an error notice) after the current text.
+    pub(crate) fn push_line(&mut self, line: &str) {
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        self.pending_break = false;
+        self.text.push_str(line);
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        self.text
+    }
+}
+
+fn leading_newlines(s: &str) -> usize {
+    s.len() - s.trim_start_matches('\n').len()
+}
+
 /// Formats a short preview suitable for streaming `editMessageText` progress updates.
 pub fn render_progress_html(raw: &str, bot_token: Option<&str>) -> String {
     let redacted = redact_for_telegram(raw, bot_token);
@@ -596,6 +671,40 @@ pub fn format_ask_html(question: &str, bot_token: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joiner_starts_a_paragraph_after_tool_events_so_block_markdown_renders() {
+        let mut j = AgentTextJoiner::default();
+        j.feed_event(&serde_json::json!({ "kind": "agent", "text": "Bakıyorum" }));
+        j.feed_event(&serde_json::json!({ "kind": "agent", "text": ":" }));
+        j.feed_event(&serde_json::json!({ "kind": "tool", "title": "read" }));
+        j.feed_event(&serde_json::json!({ "kind": "thought", "text": "hmm" }));
+        j.feed_event(&serde_json::json!({ "kind": "agent", "text": "## Sonuç\n- **a**" }));
+        j.feed_event(&serde_json::json!({ "type": "tool_call", "title": "ls" }));
+        j.feed_event(
+            &serde_json::json!({ "type": "agent", "text": "\n\n```rust\nfn x() {}\n```" }),
+        );
+        assert_eq!(
+            j.as_str(),
+            "Bakıyorum:\n\n## Sonuç\n- **a**\n\n```rust\nfn x() {}\n```"
+        );
+        let html = markdown_to_telegram_html(j.as_str());
+        assert!(html.contains("<b>Sonuç</b>"), "{html}");
+        assert!(!html.contains("##"), "{html}");
+        assert!(
+            html.contains("<pre><code class=\"language-rust\">"),
+            "{html}"
+        );
+
+        // No boundary: chunks of one message keep gluing without separators.
+        let mut k = AgentTextJoiner::default();
+        k.push_text("mer");
+        k.push_text("haba");
+        k.boundary();
+        assert_eq!(k.as_str(), "merhaba");
+        k.push_line("❌ hata");
+        assert_eq!(k.into_string(), "merhaba\n❌ hata");
+    }
 
     #[test]
     fn markdown_blocks_headings_lists_quotes_hr_and_fences() {
