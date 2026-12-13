@@ -14,6 +14,7 @@
 - [Ajan Mesaj Kuyruğu Revizyonu: Kuyruk + Anında Mesaj + Otomatik Okuma + Bitirmeden Önce Kontrol](todo/açık/ajan-mesaj-kuyrugu-ve-aninda-mesaj.md)
 - [Yeni Dokümantasyon Şeması: `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`](todo/açık/yeni-dokumantasyon-semasi.md)
 - [Codex / ChatGPT Backend'i + `chatgpt` Hesap Ailesi](todo/açık/codex-acp-backend.md)
+- [Script Tabanlı Araç Çağrısı ("Code Mode") — `run_script`](todo/açık/script-tabanli-arac-cagrisi-code-mode.md)
 
 ### [`todo/biten/`](todo/biten/) — Tamamlanan İşler
 - [Rol Aday Listeleri (`role_candidates`): `backend/model-seviye` Sıralı Seçim ve Kota Geçişi](todo/biten/coder-agy-sonnet-ve-backend-failover-sirasi.md)
@@ -50,4 +51,3 @@
 - [Roblox Oyun Geliştirme Deneme Ortamı (Stud + Monitörsüz GPU Masaüstü + Video)](todo/fikir/roblox-stud-oyun-test-ortami.md)
 - [Modül Kartı + Sub-Manager Hafızası](todo/fikir/modul-karti-ve-sub-manager-hafizasi.md)
 - [Vektörel Bilgi Bankası: Bilge-embedding-1B + Karma Arama](todo/fikir/vektorel-bilgi-bankasi-bilge-embedding.md)
-- [Script Tabanlı Araç Çağrısı ("Code Mode") — `run_script`](todo/fikir/script-tabanli-arac-cagrisi-code-mode.md)
