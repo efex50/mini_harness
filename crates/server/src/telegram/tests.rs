@@ -4106,3 +4106,167 @@ async fn mode_main_full_auto_requires_private_admin_dm_step_up_and_ask_disables_
 
     fx.hub.shutdown().await;
 }
+
+#[test]
+fn approval_delete_after_secs_config_validation_and_serve_toml() {
+    let default_cfg = TelegramConfig::default();
+    assert_eq!(
+        default_cfg.approval_delete_after_secs,
+        crate::telegram::config::DEFAULT_APPROVAL_DELETE_AFTER_SECS
+    );
+    assert_eq!(default_cfg.approval_delete_after_secs, 10);
+
+    // 0 disables auto-delete and is valid; > MAX is rejected.
+    crate::telegram::config::validate_approval_delete_after(0).unwrap();
+    crate::telegram::config::validate_approval_delete_after(10).unwrap();
+    crate::telegram::config::validate_approval_delete_after(3600).unwrap();
+    assert!(crate::telegram::config::validate_approval_delete_after(3601).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let toml_path = dir.path().join("serve.toml");
+    std::fs::write(&toml_path, "[telegram]\napproval_delete_after_secs = 15\n").unwrap();
+    let parsed = ServeConfig::load(&toml_path).unwrap();
+    assert_eq!(parsed.telegram.approval_delete_after_secs, Some(15));
+}
+
+#[tokio::test]
+async fn resolved_approval_cards_auto_delete_and_handle_errors_gracefully() {
+    // 1. Auto-delete disabled (`approval_delete_after_secs = 0`): never calls `deleteMessage`.
+    {
+        let (base, calls) = start_recording_mock().await;
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let mut cfg = sample_config();
+        cfg.enabled = false;
+        cfg.api_base = base;
+        cfg.approval_delete_after_secs = 0;
+        let hub =
+            TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+        let agent = AdminAgent::new(state.admin_core(), AdminAgentConfig::default());
+        hub.interactions.insert(PendingInteraction {
+            nonce: "no-del-1".to_string(),
+            kind: InteractionKind::AgentApproval {
+                agent,
+                req_id: "apr_nodel".to_string(),
+                summary: "shell".to_string(),
+            },
+            chat_id: 1111,
+            message_id: 501,
+            allowed_users: vec![1111],
+            min_level: AdminLevel::Admin,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            base_html: "🤖 <b>Agent Approval Needed</b>".to_string(),
+        });
+        hub.sync_external_resolution(
+            ExternalTarget::AgentApproval("apr_nodel"),
+            true,
+            "alice",
+            "web",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let log = calls.lock().unwrap().clone();
+        assert!(log.iter().any(|(m, _)| m == "editMessageText"));
+        assert!(
+            !log.iter().any(|(m, _)| m == "deleteMessage"),
+            "must not delete when approval_delete_after_secs == 0: {log:?}"
+        );
+        hub.shutdown().await;
+    }
+
+    // 2. Enabled (`approval_delete_after_secs = 1`): edits immediately and deletes after delay.
+    {
+        let (base, calls) = start_recording_mock().await;
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let mut cfg = sample_config();
+        cfg.enabled = false;
+        cfg.api_base = base;
+        cfg.approval_delete_after_secs = 1;
+        let hub =
+            TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+        let agent = AdminAgent::new(state.admin_core(), AdminAgentConfig::default());
+        hub.interactions.insert(PendingInteraction {
+            nonce: "auto-del-1".to_string(),
+            kind: InteractionKind::AgentApproval {
+                agent,
+                req_id: "apr_del".to_string(),
+                summary: "shell".to_string(),
+            },
+            chat_id: 1111,
+            message_id: 777,
+            allowed_users: vec![1111],
+            min_level: AdminLevel::Admin,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            base_html: "🤖 <b>Agent Approval Needed</b>".to_string(),
+        });
+        hub.sync_external_resolution(
+            ExternalTarget::AgentApproval("apr_del"),
+            false,
+            "alice",
+            "web",
+        )
+        .await;
+
+        // Immediately after resolution: edited, not yet deleted.
+        {
+            let log = calls.lock().unwrap();
+            assert!(log.iter().any(|(m, _)| m == "editMessageText"));
+            assert!(!log.iter().any(|(m, _)| m == "deleteMessage"));
+        }
+
+        // Wait up to 2.5s for the 1s scheduled deleteMessage to arrive.
+        let mut deleted = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let log = calls.lock().unwrap();
+            if log.iter().any(|(m, body)| {
+                m == "deleteMessage" && body["chat_id"] == 1111 && body["message_id"] == 777
+            }) {
+                deleted = true;
+                break;
+            }
+        }
+        assert!(deleted, "expected deleteMessage(1111, 777) after delay");
+        hub.shutdown().await;
+    }
+
+    // 3. Delete error (e.g. missing bot delete permission) is logged and ignored gracefully.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_bot_request(&mut stream).await;
+                seen_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let payload = json!({
+                    "ok": false,
+                    "error_code": 400,
+                    "description": "Bad Request: message can't be deleted"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let mut cfg = sample_config();
+        cfg.enabled = false;
+        cfg.api_base = base;
+        let hub =
+            TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+        hub.schedule_approval_card_delete_after(1111, 888, Duration::from_millis(20));
+        for _ in 0..30 {
+            if seen.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        hub.shutdown().await;
+    }
+}

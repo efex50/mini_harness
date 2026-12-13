@@ -15,6 +15,9 @@ pub const MAX_ALLOWED_SESSIONS: usize = 16;
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 120;
 pub const MIN_APPROVAL_TTL_SECS: u64 = 10;
 pub const MAX_APPROVAL_TTL_SECS: u64 = 3600;
+/// Delay before auto-deleting resolved Telegram approval cards (`0` disables auto-delete).
+pub const DEFAULT_APPROVAL_DELETE_AFTER_SECS: u64 = 10;
+pub const MAX_APPROVAL_DELETE_AFTER_SECS: u64 = 3600;
 pub const DEFAULT_POLL_TIMEOUT_SECS: u64 = 25;
 pub const DEFAULT_COALESCE_WINDOW_SECS: u64 = 60;
 
@@ -131,6 +134,8 @@ pub struct TelegramRuntimeSettings {
     pub max_sessions: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_ttl_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_delete_after_secs: Option<u64>,
 }
 
 impl TelegramRuntimeSettings {
@@ -140,6 +145,7 @@ impl TelegramRuntimeSettings {
             && self.chats.is_none()
             && self.max_sessions.is_none()
             && self.approval_ttl_secs.is_none()
+            && self.approval_delete_after_secs.is_none()
     }
 
     pub fn merge(&mut self, newer: &Self) {
@@ -158,6 +164,9 @@ impl TelegramRuntimeSettings {
         if newer.approval_ttl_secs.is_some() {
             self.approval_ttl_secs = newer.approval_ttl_secs;
         }
+        if newer.approval_delete_after_secs.is_some() {
+            self.approval_delete_after_secs = newer.approval_delete_after_secs;
+        }
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -174,6 +183,9 @@ impl TelegramRuntimeSettings {
         if let Some(ttl) = self.approval_ttl_secs {
             validate_approval_ttl(ttl)?;
         }
+        if let Some(secs) = self.approval_delete_after_secs {
+            validate_approval_delete_after(secs)?;
+        }
         Ok(())
     }
 }
@@ -189,6 +201,7 @@ pub struct TelegramFileConfig {
     pub webhook_path_id: Option<String>,
     pub max_sessions: Option<usize>,
     pub approval_ttl_secs: Option<u64>,
+    pub approval_delete_after_secs: Option<u64>,
     pub users: Vec<TelegramUserRule>,
     pub chats: Vec<TelegramChatRule>,
 }
@@ -207,6 +220,8 @@ pub struct TelegramConfig {
     pub chats: Vec<TelegramChatRule>,
     pub max_sessions: usize,
     pub approval_ttl_secs: u64,
+    /// Delay in seconds before auto-deleting resolved approval cards (`0` disables auto-delete).
+    pub approval_delete_after_secs: u64,
     pub data_dir: Option<PathBuf>,
     pub poll_timeout_secs: u64,
     pub coalesce_window_secs: u64,
@@ -250,6 +265,10 @@ impl fmt::Debug for TelegramConfig {
             .field("chats", &self.chats)
             .field("max_sessions", &self.max_sessions)
             .field("approval_ttl_secs", &self.approval_ttl_secs)
+            .field(
+                "approval_delete_after_secs",
+                &self.approval_delete_after_secs,
+            )
             .field("data_dir", &self.data_dir)
             .field("poll_timeout_secs", &self.poll_timeout_secs)
             .field("coalesce_window_secs", &self.coalesce_window_secs)
@@ -271,6 +290,7 @@ impl Default for TelegramConfig {
             chats: Vec::new(),
             max_sessions: DEFAULT_MAX_SESSIONS,
             approval_ttl_secs: DEFAULT_APPROVAL_TTL_SECS,
+            approval_delete_after_secs: DEFAULT_APPROVAL_DELETE_AFTER_SECS,
             data_dir: None,
             poll_timeout_secs: DEFAULT_POLL_TIMEOUT_SECS,
             coalesce_window_secs: DEFAULT_COALESCE_WINDOW_SECS,
@@ -292,6 +312,7 @@ impl TelegramConfig {
         validate_and_normalize_chats(&mut self.chats)?;
         validate_max_sessions(self.max_sessions)?;
         validate_approval_ttl(self.approval_ttl_secs)?;
+        validate_approval_delete_after(self.approval_delete_after_secs)?;
         if self.api_base.trim().is_empty() {
             bail!("telegram api_base cannot be empty");
         }
@@ -418,6 +439,15 @@ pub fn validate_approval_ttl(ttl: u64) -> anyhow::Result<()> {
     if !(MIN_APPROVAL_TTL_SECS..=MAX_APPROVAL_TTL_SECS).contains(&ttl) {
         bail!(
             "telegram approval_ttl_secs must be between {MIN_APPROVAL_TTL_SECS} and {MAX_APPROVAL_TTL_SECS}"
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_approval_delete_after(secs: u64) -> anyhow::Result<()> {
+    if secs > MAX_APPROVAL_DELETE_AFTER_SECS {
+        bail!(
+            "telegram approval_delete_after_secs must be between 0 and {MAX_APPROVAL_DELETE_AFTER_SECS}"
         );
     }
     Ok(())

@@ -310,6 +310,7 @@ fn test_tg_config(
         ],
         max_sessions: 2,
         approval_ttl_secs: 120,
+        approval_delete_after_secs: 10,
         data_dir,
         poll_timeout_secs: 1,
         coalesce_window_secs: 60,

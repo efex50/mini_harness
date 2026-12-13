@@ -2163,6 +2163,7 @@ async fn resolve_taken_interaction(
                         "telegram",
                     )
                     .await;
+                    hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
                 }
                 Ok(false) => {
                     hub.interactions
@@ -2178,6 +2179,7 @@ async fn resolve_taken_interaction(
                             Some(InlineKeyboardMarkup::empty()),
                         )
                         .await;
+                    hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
                 }
                 Err((_, msg)) => {
                     let _ = hub
@@ -2228,6 +2230,7 @@ async fn resolve_taken_interaction(
                             "telegram",
                         )
                         .await;
+                        hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
                     }
                     Err((status, msg)) => {
                         let cb_text = if status == 404 || status == 410 {
@@ -2272,6 +2275,7 @@ async fn resolve_taken_interaction(
                                 Some(InlineKeyboardMarkup::empty()),
                             )
                             .await;
+                        hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
                     }
                     Err(_) => {
                         let _ = hub
@@ -2327,6 +2331,7 @@ async fn resolve_taken_interaction(
                             "telegram",
                         )
                         .await;
+                        hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
                     }
                     Ok((_, false)) => {
                         let _ = hub
@@ -2382,6 +2387,7 @@ async fn resolve_taken_interaction(
                                 Some(InlineKeyboardMarkup::empty()),
                             )
                             .await;
+                        hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
                     }
                     Err(_) => {
                         let _ = hub
@@ -2435,6 +2441,7 @@ async fn resolve_taken_interaction(
                         "telegram",
                     )
                     .await;
+                    hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
                 }
                 ApproveOutcome::Unknown => {
                     hub.interactions
@@ -2450,6 +2457,7 @@ async fn resolve_taken_interaction(
                             Some(InlineKeyboardMarkup::empty()),
                         )
                         .await;
+                    hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
                 }
                 ApproveOutcome::Forbidden { required } => {
                     let _ = hub
@@ -2565,6 +2573,9 @@ async fn resolve_taken_interaction(
                         "telegram",
                     )
                     .await;
+                    if !approve {
+                        hub.schedule_approval_card_delete(entry.chat_id, entry.message_id);
+                    }
                 }
                 Err((_, msg)) => {
                     let _ = hub

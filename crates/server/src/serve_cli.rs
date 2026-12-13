@@ -35,9 +35,9 @@ use crate::telegram::TelegramHub;
 use crate::telegram::client::{BotToken, TelegramClient};
 use crate::telegram::config::MediaReaderConfig;
 use crate::telegram::config::{
-    DEFAULT_API_BASE, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_COALESCE_WINDOW_SECS,
-    DEFAULT_MAX_SESSIONS, DEFAULT_POLL_TIMEOUT_SECS, TelegramConfig, TelegramMode, TokenSource,
-    read_private_secret_file,
+    DEFAULT_API_BASE, DEFAULT_APPROVAL_DELETE_AFTER_SECS, DEFAULT_APPROVAL_TTL_SECS,
+    DEFAULT_COALESCE_WINDOW_SECS, DEFAULT_MAX_SESSIONS, DEFAULT_POLL_TIMEOUT_SECS, TelegramConfig,
+    TelegramMode, TokenSource, read_private_secret_file,
 };
 use crate::tls::{TlsClientOptions, TlsServerOptions, generate_self_signed_cert};
 
@@ -674,6 +674,11 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
             .approval_ttl_secs
             .or(file.telegram.approval_ttl_secs)
             .unwrap_or(DEFAULT_APPROVAL_TTL_SECS),
+        approval_delete_after_secs: overrides
+            .telegram
+            .approval_delete_after_secs
+            .or(file.telegram.approval_delete_after_secs)
+            .unwrap_or(DEFAULT_APPROVAL_DELETE_AFTER_SECS),
         data_dir: tg_data_dir,
         poll_timeout_secs: DEFAULT_POLL_TIMEOUT_SECS,
         coalesce_window_secs: DEFAULT_COALESCE_WINDOW_SECS,

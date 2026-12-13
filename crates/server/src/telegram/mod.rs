@@ -56,8 +56,8 @@ use crate::telegram::auth::{InboundRateLimiter, resolve_principal_with_acl};
 use crate::telegram::client::{BotToken, TelegramClient, TelegramError};
 use crate::telegram::config::{
     ChatRole, TelegramChatRule, TelegramConfig, TelegramMode, TelegramRuntimeSettings,
-    TelegramUserRule, TokenSource, validate_and_normalize_chats, validate_approval_ttl,
-    validate_max_sessions, validate_users,
+    TelegramUserRule, TokenSource, validate_and_normalize_chats, validate_approval_delete_after,
+    validate_approval_ttl, validate_max_sessions, validate_users,
 };
 use crate::telegram::dispatch::{handle_authorized_update, is_addressed_to_bot};
 use crate::telegram::interact::{
@@ -165,6 +165,8 @@ pub struct TelegramRuntimePatch {
     pub max_sessions: Option<usize>,
     #[serde(default)]
     pub approval_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub approval_delete_after_secs: Option<u64>,
 }
 
 /// Result of ingesting a `POST /telegram/webhook/<id>` request.
@@ -604,6 +606,62 @@ impl TelegramHub {
             .read()
             .expect("config lock poisoned")
             .approval_ttl_secs
+    }
+
+    pub fn approval_delete_after_secs(&self) -> u64 {
+        self.config
+            .read()
+            .expect("config lock poisoned")
+            .approval_delete_after_secs
+    }
+
+    /// Schedules deletion of a resolved Telegram approval card after `approval_delete_after_secs`.
+    /// No-op when `approval_delete_after_secs == 0` or no Telegram client is configured.
+    pub(crate) fn schedule_approval_card_delete(&self, chat_id: i64, message_id: i64) {
+        let delay_secs = self.approval_delete_after_secs();
+        if delay_secs == 0 {
+            return;
+        }
+        self.schedule_approval_card_delete_after(
+            chat_id,
+            message_id,
+            Duration::from_secs(delay_secs),
+        );
+    }
+
+    /// Schedules deletion of a resolved Telegram approval card after an explicit `delay`.
+    /// Errors (missing delete permission, already deleted, rate limit) are logged and ignored.
+    pub(crate) fn schedule_approval_card_delete_after(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        delay: Duration,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let mut shutdown = self.subscribe_shutdown();
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+            if let Err(err) = client.delete_message(chat_id, message_id).await {
+                eprintln!(
+                    "[telegram] auto-delete of resolved approval card ({chat_id}/{message_id}) failed: {}",
+                    harness_core::fleet::redact::redact_secrets(&err.to_string())
+                );
+            }
+        });
     }
 
     pub fn allowed_users_for_chat(&self, chat_id: i64, thread_id: Option<i64>) -> Vec<i64> {
@@ -1368,6 +1426,7 @@ impl TelegramHub {
         };
         let by_html = self.safe_html(by);
         let src_html = escape_html(source);
+        let should_auto_delete = !matches!(target, ExternalTarget::Provision(_)) || !approved;
         for (chat_id, message_id, base_html) in stale {
             let _ = self
                 .edit_html(
@@ -1380,6 +1439,9 @@ impl TelegramHub {
                     Some(InlineKeyboardMarkup::empty()),
                 )
                 .await;
+            if should_auto_delete {
+                self.schedule_approval_card_delete(chat_id, message_id);
+            }
         }
     }
 
@@ -1422,6 +1484,10 @@ impl TelegramHub {
             validate_approval_ttl(ttl).map_err(|e| format!("{e:#}"))?;
             next.approval_ttl_secs = ttl;
         }
+        if let Some(secs) = patch.approval_delete_after_secs {
+            validate_approval_delete_after(secs).map_err(|e| format!("{e:#}"))?;
+            next.approval_delete_after_secs = secs;
+        }
         if next.enabled && self.client.is_none() {
             return Err("cannot enable Telegram without a configured bot token".to_string());
         }
@@ -1441,6 +1507,7 @@ impl TelegramHub {
             chats: Some(cfg.chats.clone()),
             max_sessions: Some(cfg.max_sessions),
             approval_ttl_secs: Some(cfg.approval_ttl_secs),
+            approval_delete_after_secs: Some(cfg.approval_delete_after_secs),
         }
     }
 
@@ -1482,6 +1549,7 @@ impl TelegramHub {
             "chats": cfg.chats,
             "max_sessions": cfg.max_sessions,
             "approval_ttl_secs": cfg.approval_ttl_secs,
+            "approval_delete_after_secs": cfg.approval_delete_after_secs,
             "metrics": self.metrics_snapshot(),
         })
     }
@@ -2005,6 +2073,7 @@ pub fn disabled_status_view(cfg: Option<&TelegramConfig>) -> Value {
             "chats": c.chats,
             "max_sessions": c.max_sessions,
             "approval_ttl_secs": c.approval_ttl_secs,
+            "approval_delete_after_secs": c.approval_delete_after_secs,
             "metrics": TelegramMetricsSnapshot::default(),
         }),
         None => json!({
@@ -2017,6 +2086,7 @@ pub fn disabled_status_view(cfg: Option<&TelegramConfig>) -> Value {
             "chats": [],
             "max_sessions": config::DEFAULT_MAX_SESSIONS,
             "approval_ttl_secs": config::DEFAULT_APPROVAL_TTL_SECS,
+            "approval_delete_after_secs": config::DEFAULT_APPROVAL_DELETE_AFTER_SECS,
             "metrics": TelegramMetricsSnapshot::default(),
         }),
     }

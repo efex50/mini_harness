@@ -120,6 +120,7 @@ pub(super) fn handle_telegram_put(app: &AdminAppState, req: &HttpRequest) -> Htt
             chats: patch.chats,
             max_sessions: patch.max_sessions,
             approval_ttl_secs: patch.approval_ttl_secs,
+            approval_delete_after_secs: patch.approval_delete_after_secs,
         };
         match app.core.fleet.settings.update_telegram(runtime) {
             Ok(()) => HttpResponse::json(200, &disabled_status_view(None)),

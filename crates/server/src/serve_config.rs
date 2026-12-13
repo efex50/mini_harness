@@ -487,6 +487,9 @@ impl ServeConfig {
             "webhook_path_id" => self.telegram.webhook_path_id = Some(string(value)?),
             "max_sessions" => self.telegram.max_sessions = Some(usize::try_from(uint(value)?)?),
             "approval_ttl_secs" => self.telegram.approval_ttl_secs = Some(uint(value)?),
+            "approval_delete_after_secs" => {
+                self.telegram.approval_delete_after_secs = Some(uint(value)?);
+            }
             "route" => {
                 self.telegram.route = Some(match string(value)?.as_str() {
                     "main" => TelegramRoute::Main,
