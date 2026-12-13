@@ -54,12 +54,94 @@ watch(
 function syncPolling(isAdmin: boolean): void {
   if (isAdmin) {
     store.startPolling();
+    void store.loadRoleCandidates();
   } else {
     store.stopPolling();
   }
 }
 
 watch(canEdit, syncPolling);
+
+const ROLE_NAMES = ['coder', 'designer', 'fast', 'research'] as const;
+const roleDraft = ref<Record<string, string[]>>({
+  coder: [],
+  designer: [],
+  fast: [],
+  research: [],
+});
+const roleInputs = ref<Record<string, string>>({
+  coder: '',
+  designer: '',
+  fast: '',
+  research: '',
+});
+const rolesDirty = ref(false);
+
+watch(
+  () => store.roleCandidates,
+  (val) => {
+    if (!val || store.savingRoles) return;
+    const next: Record<string, string[]> = {};
+    for (const r of ROLE_NAMES) {
+      next[r] = [...(val.candidates[r] ?? [])];
+    }
+    roleDraft.value = next;
+    rolesDirty.value = false;
+  },
+  { immediate: true }
+);
+
+function addRoleCandidate(role: string): void {
+  const raw = (roleInputs.value[role] ?? '').trim();
+  if (!raw) return;
+  const list = roleDraft.value[role] ?? [];
+  if (!list.some((item) => item.toLowerCase() === raw.toLowerCase())) {
+    roleDraft.value[role] = [...list, raw];
+    rolesDirty.value = true;
+  }
+  roleInputs.value[role] = '';
+}
+
+function removeRoleCandidate(role: string, idx: number): void {
+  const list = roleDraft.value[role] ?? [];
+  roleDraft.value[role] = list.filter((_, i) => i !== idx);
+  rolesDirty.value = true;
+}
+
+function moveRoleCandidate(role: string, idx: number, delta: number): void {
+  const list = [...(roleDraft.value[role] ?? [])];
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= list.length) return;
+  const [item] = list.splice(idx, 1);
+  list.splice(nextIdx, 0, item);
+  roleDraft.value[role] = list;
+  rolesDirty.value = true;
+}
+
+function resetRoleDraft(): void {
+  const val = store.roleCandidates;
+  const next: Record<string, string[]> = {};
+  for (const r of ROLE_NAMES) {
+    next[r] = [...(val?.candidates[r] ?? [])];
+  }
+  roleDraft.value = next;
+  rolesDirty.value = false;
+}
+
+async function onSaveRoleCandidates(): Promise<void> {
+  if (!canEdit.value || store.savingRoles) return;
+  const ok = await store.saveRoleCandidates(roleDraft.value);
+  if (ok) {
+    rolesDirty.value = false;
+    toasts.pushToast('Role candidates saved', 'role_candidates.json updated', 'success');
+  } else {
+    toasts.pushToast(
+      'Role candidates update failed',
+      store.rolesError ?? 'Failed to save role candidates',
+      'error'
+    );
+  }
+}
 
 async function onStrategyChange(event: Event): Promise<void> {
   const selectEl = event.target as HTMLSelectElement;
@@ -164,14 +246,116 @@ onBeforeUnmount(() => store.stopPolling());
         <AccountQuotaCard v-for="acc in store.accounts" :key="acc.name" :account="acc" />
       </section>
 
+      <section class="card roles-card">
+        <div class="roles-header">
+          <div>
+            <h2 class="card-title">Role Candidates (<code>role_candidates.json</code>)</h2>
+            <p class="text-sm text-muted">
+              Ordered <code>backend/model[-effort]</code> routing per role (e.g.
+              <code>agy/sonnet-high</code>, <code>claude/sonnet-high</code>,
+              <code>codex/sol-high</code>). Saving requires step-up re-authentication.
+              <template v-if="store.roleCandidates">
+                Source: <code>{{ store.roleCandidates.source }}</code>.
+              </template>
+            </p>
+          </div>
+          <div class="roles-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="store.savingRoles || !rolesDirty"
+              @click="resetRoleDraft"
+            >
+              Reset
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="!canEdit || store.savingRoles || !rolesDirty"
+              @click="onSaveRoleCandidates"
+            >
+              {{ store.savingRoles ? 'Saving...' : 'Save Role Candidates' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="store.roleCandidates?.warning" class="alert-error roles-alert" role="alert">
+          {{ store.roleCandidates.warning }}
+        </div>
+        <div v-if="store.rolesError" class="alert-error roles-alert" role="alert">
+          {{ store.rolesError }}
+        </div>
+
+        <div class="roles-grid">
+          <div v-for="role in ROLE_NAMES" :key="role" class="role-box">
+            <h3 class="role-name">{{ role }}</h3>
+            <div v-if="(roleDraft[role] ?? []).length === 0" class="text-sm text-muted role-empty">
+              (built-in default order)
+            </div>
+            <ol v-else class="role-list">
+              <li v-for="(entry, idx) in roleDraft[role]" :key="`${role}-${idx}-${entry}`" class="role-item">
+                <code class="role-entry">{{ entry }}</code>
+                <span class="role-item-btns">
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    :disabled="idx === 0 || store.savingRoles"
+                    aria-label="Move up"
+                    @click="moveRoleCandidate(role, idx, -1)"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    :disabled="idx === (roleDraft[role]?.length ?? 0) - 1 || store.savingRoles"
+                    aria-label="Move down"
+                    @click="moveRoleCandidate(role, idx, 1)"
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-xs"
+                    :disabled="store.savingRoles"
+                    aria-label="Remove"
+                    @click="removeRoleCandidate(role, idx)"
+                  >
+                    ×
+                  </button>
+                </span>
+              </li>
+            </ol>
+            <form class="role-add-form" @submit.prevent="addRoleCandidate(role)">
+              <input
+                v-model="roleInputs[role]"
+                type="text"
+                class="input role-input"
+                placeholder="e.g. agy/sonnet-high"
+                :disabled="store.savingRoles"
+              />
+              <button
+                type="submit"
+                class="btn btn-secondary btn-sm"
+                :disabled="store.savingRoles || !(roleInputs[role] ?? '').trim()"
+              >
+                Add
+              </button>
+            </form>
+          </div>
+        </div>
+      </section>
+
       <section class="card manage-hint">
         <h2 class="card-title">Managing accounts</h2>
         <p class="text-sm text-muted">
           Account changes are human-only and not available from the Web UI. Use the CLI:
         </p>
-        <pre class="mono text-sm hint-code">mini_harness account add|priority|enable|disable|remove ...</pre>
+        <pre class="mono text-sm hint-code">mini_harness account add|priority|enable|disable|remove ...
+mini_harness role coder add agy/sonnet-high</pre>
         <p class="text-sm text-muted">
-          or Telegram (private admin DM, with step-up): <span class="mono">/accounts ...</span>
+          or Telegram (private admin DM, with step-up): <span class="mono">/accounts ...</span> or
+          <span class="mono">/role ...</span>
         </p>
       </section>
     </template>
@@ -209,5 +393,77 @@ onBeforeUnmount(() => store.stopPolling());
   border-radius: 6px;
   background: rgba(128, 128, 128, 0.12);
   overflow-x: auto;
+}
+.roles-card {
+  margin-top: 20px;
+}
+.roles-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.roles-actions {
+  display: flex;
+  gap: 8px;
+}
+.roles-alert {
+  margin-bottom: 12px;
+}
+.roles-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
+}
+.role-box {
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.role-name {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.role-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.role-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.role-entry {
+  word-break: break-all;
+}
+.role-item-btns {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.btn-xs {
+  padding: 2px 6px;
+  font-size: 0.75rem;
+}
+.role-add-form {
+  display: flex;
+  gap: 6px;
+  margin-top: auto;
+}
+.role-input {
+  flex: 1;
+  min-width: 0;
 }
 </style>

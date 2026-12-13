@@ -149,6 +149,7 @@ pub(super) fn admin_audit_action(method: &str, path: &str) -> (String, Option<St
         ["accounts", "strategy"] if method == "PATCH" => {
             ("accounts.strategy.update".to_string(), None)
         }
+        ["roles"] if method == "PUT" => ("roles.candidates.update".to_string(), None),
         ["main", "schedules", id] if method == "DELETE" => {
             ("main.schedule.cancel".to_string(), Some((*id).to_string()))
         }

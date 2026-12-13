@@ -93,6 +93,11 @@ define_commands! {
         menu: true,
         description: "Manage accounts, quota and usage",
     },
+    Role => {
+        name: "role",
+        menu: true,
+        description: "Manage role candidate lists (Admin DM)",
+    },
     Project => {
         name: "project",
         menu: true,
@@ -270,7 +275,7 @@ mod tests {
     #[test]
     fn menu_commands_pass_bot_command_validation() {
         let menu = menu_commands();
-        assert_eq!(menu.len(), 17);
+        assert_eq!(menu.len(), 18);
         BotCommand::validate_list(&menu).unwrap();
 
         let names: Vec<&str> = menu.iter().map(|c| c.command.as_str()).collect();
@@ -282,6 +287,7 @@ mod tests {
                 "cancel",
                 "mode",
                 "accounts",
+                "role",
                 "project",
                 "projects",
                 "yolo",

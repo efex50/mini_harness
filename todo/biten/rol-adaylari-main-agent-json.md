@@ -1,7 +1,7 @@
 # Rol Aday Listesini Main Agent JSON Dosyasına Taşı
 
-- **Durum:** açık
-- **Tarih:** 2026-12-13
+- **Durum:** tamamlandı
+- **Tarih:** 2026-12-13 (tamamlandı: 2026-12-13)
 - **Bağımlılık:** `todo/açık/coder-agy-sonnet-ve-backend-failover-sirasi.md` (rol aday listeleri, `role_candidates`) — o iş ilk sürümde listeyi `settings.json`'dan okuyabilir; bu todo konumu taşır.
 
 ## İstenen (kullanıcı, 2026-12-13)
@@ -31,4 +31,8 @@ Rol aday listesi (`coder`, `designer`, `fast`, `research` için `backend/model-s
 - [x] CLI `mini_harness role` + `role migrate` ve REPL/Neovim `/role` aday listesi komutları `role_candidates.json`'a yazar.
 - [x] `account usage -v` / `mini_harness role` / `-h agent` listenin kaynağını gösterir (`main_agent json` / `settings.json` / `default`).
 - [x] Dokümanlar: `crates/server/architecture.md`, `crates/harness-agent/architecture.md`.
-- [ ] Telegram Admin DM `/role` + Web Admin step-up düzenleme ekranı (sonraki faz).
+- [x] Telegram Admin DM `/role` (read-only listeleme + 60 sn step-up onaylı mutasyonlar) ve Web Admin `GET/PUT /api/roles` (Admin RBAC + step-up + audit) + `AccountsView.vue` Rol Adayları düzenleme ekranı.
+
+## Doğrulama Özeti
+
+- `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo check -p worker --no-default-features`, `cargo check -p worker-lite`, `cd web && bun run typecheck && bun run build`, `cargo test -p server` (760 passed, 0 failed).

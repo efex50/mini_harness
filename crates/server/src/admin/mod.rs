@@ -10,7 +10,7 @@ pub mod ratelimit;
 pub mod rbac;
 pub mod rdp;
 pub mod recording;
-mod rmm_api;
+pub(crate) mod rmm_api;
 pub mod shell;
 pub mod tools;
 pub mod totp;

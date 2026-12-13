@@ -23,6 +23,7 @@ pub mod projects_cmd;
 pub mod ratelimit;
 pub mod relay;
 pub mod render;
+mod role_cmd;
 pub mod session;
 pub mod state;
 pub mod targets;

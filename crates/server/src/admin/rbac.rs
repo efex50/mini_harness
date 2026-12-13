@@ -219,9 +219,9 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         ("POST", ["projects"]) | ("PUT" | "DELETE", ["projects", _]) => AdminLevel::Admin,
         // Network and container policy of a project: admin.
         ("PUT", ["projects", _, "escape", "net_policy" | "podman_policy"]) => AdminLevel::Admin,
-        // Account quotas/strategy, Main Agent mode/config and schedules are fleet-wide: admin only.
-        ("GET", ["accounts"] | ["main", "config" | "schedules"])
-        | ("PUT", ["main", "mode"])
+        // Account quotas/strategy, role candidates, Main Agent mode/config and schedules are fleet-wide: admin only.
+        ("GET", ["accounts"] | ["roles"] | ["main", "config" | "schedules"])
+        | ("PUT", ["main", "mode"] | ["roles"])
         | ("PATCH", ["main", "config"] | ["accounts", "strategy"])
         | ("DELETE", ["main", "schedules", _]) => AdminLevel::Admin,
         _ => AdminLevel::Admin,

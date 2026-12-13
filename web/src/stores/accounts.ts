@@ -1,7 +1,17 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
-import { fetchAccounts, updateAccountStrategy } from '@/api/http';
-import type { AccountStrategy, AccountUsage, QuotaBucket } from '@/types/api';
+import {
+  fetchAccounts,
+  fetchRoleCandidates,
+  updateAccountStrategy,
+  updateRoleCandidates,
+} from '@/api/http';
+import type {
+  AccountStrategy,
+  AccountUsage,
+  QuotaBucket,
+  RoleCandidatesResponse,
+} from '@/types/api';
 
 const POLL_INTERVAL_MS = 60_000;
 const WARN_THRESHOLD_PCT = 20;
@@ -41,6 +51,11 @@ export const useAccountsStore = defineStore('accounts', () => {
   const error = ref<string | null>(null);
   const strategyError = ref<string | null>(null);
   const lastFetched = ref<number | null>(null);
+
+  const roleCandidates = ref<RoleCandidatesResponse | null>(null);
+  const loadingRoles = ref(false);
+  const savingRoles = ref(false);
+  const rolesError = ref<string | null>(null);
 
   let timer: number | null = null;
   let listening = false;
@@ -89,6 +104,34 @@ export const useAccountsStore = defineStore('accounts', () => {
       return false;
     } finally {
       savingStrategy.value = false;
+    }
+  }
+
+  async function loadRoleCandidates(): Promise<void> {
+    if (loadingRoles.value) return;
+    loadingRoles.value = true;
+    try {
+      roleCandidates.value = await fetchRoleCandidates();
+      rolesError.value = null;
+    } catch (err) {
+      rolesError.value = err instanceof Error ? err.message : 'Failed to load role candidates';
+    } finally {
+      loadingRoles.value = false;
+    }
+  }
+
+  async function saveRoleCandidates(candidates: Record<string, string[]>): Promise<boolean> {
+    if (savingRoles.value) return false;
+    savingRoles.value = true;
+    rolesError.value = null;
+    try {
+      roleCandidates.value = await updateRoleCandidates(candidates);
+      return true;
+    } catch (err) {
+      rolesError.value = err instanceof Error ? err.message : 'Failed to save role candidates';
+      return false;
+    } finally {
+      savingRoles.value = false;
     }
   }
 
@@ -177,8 +220,14 @@ export const useAccountsStore = defineStore('accounts', () => {
     error,
     strategyError,
     lastFetched,
+    roleCandidates,
+    loadingRoles,
+    savingRoles,
+    rolesError,
     refresh,
     setStrategy,
+    loadRoleCandidates,
+    saveRoleCandidates,
     startPolling,
     stopPolling,
     worstRemaining,

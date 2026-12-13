@@ -902,10 +902,12 @@ fn main_mode_config_and_schedule_routes_need_step_up_and_audit_names() {
     assert!(step_up_reason(&app, &mk("PUT", "/api/main/mode")).is_some());
     assert!(step_up_reason(&app, &mk("PATCH", "/api/main/config")).is_some());
     assert!(step_up_reason(&app, &mk("PATCH", "/api/accounts/strategy")).is_some());
+    assert!(step_up_reason(&app, &mk("PUT", "/api/roles")).is_some());
     assert!(step_up_reason(&app, &mk("DELETE", "/api/main/schedules/sch-1")).is_some());
     assert!(step_up_reason(&app, &mk("GET", "/api/main/config")).is_none());
     assert!(step_up_reason(&app, &mk("GET", "/api/main/schedules")).is_none());
     assert!(step_up_reason(&app, &mk("GET", "/api/accounts")).is_none());
+    assert!(step_up_reason(&app, &mk("GET", "/api/roles")).is_none());
     // Existing rules are unchanged.
     assert!(step_up_reason(&app, &mk("PATCH", "/api/workers/w1/config")).is_some());
     assert!(step_up_reason(&app, &mk("PATCH", "/api/settings")).is_none());
@@ -921,6 +923,10 @@ fn main_mode_config_and_schedule_routes_need_step_up_and_audit_names() {
     assert_eq!(
         admin_audit_action("PATCH", "/api/accounts/strategy"),
         ("accounts.strategy.update".to_string(), None)
+    );
+    assert_eq!(
+        admin_audit_action("PUT", "/api/roles"),
+        ("roles.candidates.update".to_string(), None)
     );
     assert_eq!(
         admin_audit_action("DELETE", "/api/main/schedules/sch-1"),

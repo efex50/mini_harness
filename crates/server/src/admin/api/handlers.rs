@@ -448,6 +448,7 @@ pub(super) fn step_up_reason(app: &AdminAppState, req: &HttpRequest) -> Option<&
             ["projects", _, "escape", "net_policy"] => Some("project network policy change"),
             ["projects", _, "escape", "podman_policy"] => Some("project podman policy change"),
             ["main", "skills", _] | ["projects", _, "skills", _] => Some("skill change"),
+            ["roles"] => Some("role candidates change"),
             _ => None,
         };
     }

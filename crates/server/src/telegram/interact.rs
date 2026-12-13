@@ -30,6 +30,10 @@ pub enum PendingAction {
     },
     /// `/accounts` mutation (add/enable/disable/tag/remove), run by `accounts::execute_account_action`.
     Account(super::accounts::AccountAction),
+    /// `/role` candidate-list mutation (Admin DM + step-up), run by `role_cmd::execute_role_action`.
+    RoleCandidates {
+        args: String,
+    },
     /// `/update`: replace the running binaries (Admin + private chat; re-checked on confirm).
     Update(crate::update::UpdateMode),
     /// `/dangerously-skip-permissions` / `/yolo` (Admin + private chat; re-checked on confirm).

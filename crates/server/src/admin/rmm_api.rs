@@ -397,6 +397,159 @@ async fn update_account_strategy(
     HttpResponse::json(200, &json!({ "account_strategy": formatted }))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_ROLE_CANDIDATES_PATH: Option<std::path::PathBuf>;
+}
+
+/// Configurable role names for `role_candidates.json` (excludes `custom`).
+pub(crate) const CONFIGURABLE_ROLES: &[&str] = &["coder", "designer", "fast", "research"];
+
+/// Resolves the server's Main Agent `role_candidates.json` path (consistent with `remote.rs`).
+pub(crate) fn server_role_candidates_path(
+    fleet: &crate::fleet::server::FleetState,
+) -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Ok(Some(p)) = TEST_ROLE_CANDIDATES_PATH.try_with(Clone::clone) {
+        return p;
+    }
+    if let Some(override_path) = std::env::var_os(harness_core::paths::ROLE_CANDIDATES_PATH_ENV)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        return override_path;
+    }
+    crate::fleet::store_util::sibling(fleet.cfg.token_store_path.as_deref(), "main_agent")
+        .map(|d| d.join(harness_core::paths::ROLE_CANDIDATES_FILE))
+        .unwrap_or_else(harness_agent::settings::default_role_candidates_path)
+}
+
+fn role_candidates_json(
+    fleet: &crate::fleet::server::FleetState,
+    settings: &harness_agent::settings::HarnessSettings,
+) -> Value {
+    let rc_path = server_role_candidates_path(fleet);
+    let loaded = harness_agent::settings::load_effective_role_candidates_with_override(
+        Some(&rc_path),
+        settings,
+    );
+    let mut candidates = BTreeMap::new();
+    for &role in CONFIGURABLE_ROLES {
+        let entries = loaded.map.get(role).cloned().unwrap_or_default();
+        candidates.insert(role.to_string(), entries);
+    }
+    json!({
+        "roles": CONFIGURABLE_ROLES,
+        "candidates": candidates,
+        "source": loaded.source.short_label(),
+        "source_label": loaded.source.label(),
+        "warning": loaded.warning,
+        "suggest_migration": loaded.should_suggest_migration(settings),
+    })
+}
+
+fn get_role_candidates(app: &AdminAppState, identity: &AdminIdentity) -> HttpResponse {
+    if identity.principal.level != AdminLevel::Admin
+        || allowed_workers(app, identity, AdminLevel::Viewer).is_some()
+    {
+        return HttpResponse::error_json(
+            403,
+            "role candidates are available to unscoped admins only",
+        );
+    }
+    let settings = harness_agent::settings::load_settings_from(&settings_path());
+    HttpResponse::json(200, &role_candidates_json(&app.core.fleet, &settings))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRoleCandidatesBody {
+    candidates: BTreeMap<String, Vec<String>>,
+}
+
+fn update_role_candidates(
+    app: &AdminAppState,
+    req: &HttpRequest,
+    identity: &AdminIdentity,
+    actor: &AuditActor,
+) -> HttpResponse {
+    if identity.principal.level != AdminLevel::Admin
+        || allowed_workers(app, identity, AdminLevel::Viewer).is_some()
+    {
+        return HttpResponse::error_json(
+            403,
+            "role candidates are available to unscoped admins only",
+        );
+    }
+    let body = match parse::<UpdateRoleCandidatesBody>(req) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    let mut normalized: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (raw_role, entries) in body.candidates {
+        let role = raw_role.trim().to_ascii_lowercase();
+        if !CONFIGURABLE_ROLES.contains(&role.as_str()) {
+            return HttpResponse::error_json(
+                400,
+                &redact_secrets(&format!(
+                    "unknown or non-configurable role `{raw_role}` (expected one of: {})",
+                    CONFIGURABLE_ROLES.join(", ")
+                )),
+            );
+        }
+        if entries.len() > 32 {
+            return HttpResponse::error_json(
+                400,
+                &format!("role `{role}` exceeds maximum of 32 candidates"),
+            );
+        }
+        let mut clean = Vec::new();
+        for raw_entry in entries {
+            let trimmed = raw_entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Err(err) = harness_agent::tools::roles::parse_role_candidate(trimmed) {
+                return HttpResponse::error_json(
+                    400,
+                    &redact_secrets(&format!(
+                        "invalid candidate `{trimmed}` for role `{role}`: {err:#}"
+                    )),
+                );
+            }
+            if !clean
+                .iter()
+                .any(|e: &String| e.eq_ignore_ascii_case(trimmed))
+            {
+                clean.push(trimmed.to_string());
+            }
+        }
+        if !clean.is_empty() {
+            normalized.insert(role, clean);
+        }
+    }
+
+    let path = server_role_candidates_path(&app.core.fleet);
+    if let Err(err) = harness_agent::settings::save_role_candidates_to(&path, &normalized) {
+        eprintln!("[roles] failed to save role_candidates.json: {err:#}");
+        return HttpResponse::error_json(500, "failed to save role candidates");
+    }
+
+    let summary: BTreeMap<String, usize> = normalized
+        .iter()
+        .map(|(k, v)| (k.clone(), v.len()))
+        .collect();
+    app.core.audit.ok(
+        "roles.candidates.updated",
+        actor.clone(),
+        None,
+        json!({ "counts": summary }),
+    );
+    let settings = harness_agent::settings::load_settings_from(&settings_path());
+    HttpResponse::json(200, &role_candidates_json(&app.core.fleet, &settings))
+}
+
 async fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> HttpResponse {
     let query = req.query.as_deref();
     let group = match query_param(query, "group_by").as_deref() {
@@ -489,6 +642,8 @@ pub(super) async fn dispatch(
         ("PATCH", ["accounts", "strategy"]) => {
             update_account_strategy(app, req, identity, actor).await
         }
+        ("GET", ["roles"]) => get_role_candidates(app, identity),
+        ("PUT", ["roles"]) => update_role_candidates(app, req, identity, actor),
         ("GET", ["jobs"]) => HttpResponse::json(200, &json!({ "jobs": rmm.jobs.list() })),
         ("POST", ["jobs"]) => match parse::<DeploymentJob>(req) {
             Ok(job) => {
@@ -988,5 +1143,134 @@ mod tests {
             .await;
 
         assert!(!settings_file.exists());
+    }
+
+    #[tokio::test]
+    async fn roles_get_and_put_validate_persist_audit_and_enforce_unscoped_admin() {
+        use crate::admin::api::{test_app, test_req};
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let rc_file = dir.path().join("main_agent/role_candidates.json");
+        let app = test_app();
+        app.core
+            .fleet
+            .rmm
+            .groups
+            .add(GroupBinding {
+                id: "g-scoped-roles".into(),
+                subject: "token:scoped-adm".into(),
+                role: AdminLevel::Admin,
+                scope_tags: vec!["dept:ops".into()],
+            })
+            .unwrap();
+
+        let admin = bearer_identity(AdminLevel::Admin, "adm");
+        let admin_actor = AuditActor::new("admin_bearer")
+            .token("adm", "adm")
+            .admin_level("admin");
+        let viewer = bearer_identity(AdminLevel::Viewer, "viewer");
+        let scoped_admin = bearer_identity(AdminLevel::Admin, "scoped-adm");
+
+        TEST_SETTINGS_PATH
+            .scope(
+                Some(settings_file),
+                TEST_ROLE_CANDIDATES_PATH.scope(Some(rc_file.clone()), async {
+                    // Non-admin and scoped-admin cannot GET or PUT /api/roles.
+                    for caller in [&viewer, &scoped_admin] {
+                        let actor = AuditActor::new("admin_bearer")
+                            .token(&caller.principal.token_id, &caller.principal.token_name)
+                            .admin_level(caller.principal.level.as_str());
+                        for req in [
+                            test_req("GET", "/api/roles", Value::Null),
+                            test_req("PUT", "/api/roles", json!({ "candidates": {} })),
+                        ] {
+                            let resp = dispatch(&app, &req, caller, &actor).await.unwrap();
+                            assert_eq!(resp.status, 403, "{} {}", req.method, req.path);
+                        }
+                    }
+
+                    // Initial GET returns default source.
+                    let resp = dispatch(
+                        &app,
+                        &test_req("GET", "/api/roles", Value::Null),
+                        &admin,
+                        &admin_actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(resp.status, 200);
+                    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+                    assert_eq!(body["source"], "default");
+
+                    // Reject unknown role and invalid candidate (and redact secrets in error text).
+                    let bad_role = dispatch(
+                        &app,
+                        &test_req(
+                            "PUT",
+                            "/api/roles",
+                            json!({ "candidates": { "custom": ["agy/sonnet-high"] } }),
+                        ),
+                        &admin,
+                        &admin_actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(bad_role.status, 400);
+
+                    let bad_cand = dispatch(
+                        &app,
+                        &test_req(
+                            "PUT",
+                            "/api/roles",
+                            json!({ "candidates": { "coder": ["mht_0123456789abcdef"] } }),
+                        ),
+                        &admin,
+                        &admin_actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(bad_cand.status, 400);
+                    let bad_txt = String::from_utf8_lossy(&bad_cand.body);
+                    assert!(!bad_txt.contains("mht_0123456789abcdef"), "{bad_txt}");
+
+                    // Valid PUT writes role_candidates.json and emits audit event.
+                    let ok_put = dispatch(
+                        &app,
+                        &test_req(
+                            "PUT",
+                            "/api/roles",
+                            json!({
+                                "candidates": {
+                                    "coder": ["agy/sonnet-high", "claude/sonnet-high"],
+                                    "fast": ["agy/hydrogen-low"]
+                                }
+                            }),
+                        ),
+                        &admin,
+                        &admin_actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(ok_put.status, 200);
+                    let ok_body: Value = serde_json::from_slice(&ok_put.body).unwrap();
+                    assert_eq!(ok_body["source"], "main_agent json");
+                    assert_eq!(
+                        ok_body["candidates"]["coder"],
+                        json!(["agy/sonnet-high", "claude/sonnet-high"])
+                    );
+                    assert_eq!(ok_body["candidates"]["fast"], json!(["agy/hydrogen-low"]));
+
+                    assert!(rc_file.is_file());
+
+                    let audits = app.core.audit.recent(&crate::fleet::audit::AuditQuery {
+                        limit: 20,
+                        action_prefix: Some("roles.candidates.updated".into()),
+                        ..Default::default()
+                    });
+                    assert_eq!(audits.len(), 1);
+                }),
+            )
+            .await;
     }
 }

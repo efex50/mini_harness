@@ -12,12 +12,12 @@
 - [OIDC / SSO Canlı Doğrulama](todo/açık/oidc-sso-canli-dogrulama.md)
 - [Gerçek Backend Canlı Doğrulama](todo/açık/gercek-backend-canli-dogrulama.md)
 - [Rol Aday Listeleri (`role_candidates`): `backend/model-seviye` Sıralı Seçim ve Kota Geçişi](todo/açık/coder-agy-sonnet-ve-backend-failover-sirasi.md)
-- [Rol Aday Listesini Main Agent JSON Dosyasına Taşı](todo/açık/rol-adaylari-main-agent-json.md)
 - [Ajan Mesaj Kuyruğu Revizyonu: Kuyruk + Anında Mesaj + Otomatik Okuma + Bitirmeden Önce Kontrol](todo/açık/ajan-mesaj-kuyrugu-ve-aninda-mesaj.md)
 - [Yeni Dokümantasyon Şeması: `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`](todo/açık/yeni-dokumantasyon-semasi.md)
 - [Codex / ChatGPT Backend'i + `chatgpt` Hesap Ailesi](todo/açık/codex-acp-backend.md)
 
 ### [`todo/biten/`](todo/biten/) — Tamamlanan İşler
+- [Rol Aday Listesini Main Agent JSON Dosyasına Taşı](todo/biten/rol-adaylari-main-agent-json.md)
 - [Hesap İzolasyonu: `bwrap` Varsayılan Olarak Yalnız Dotfile (tmpfs Yok)](todo/biten/hesap-bwrap-yalniz-dotfile.md)
 - [Main Agent `full-auto` (Tam Otomatik) Modu](todo/biten/main-agent-full-auto-modu.md)
 - [Remote `connect`: `--role` / `--account` ve Sunucu Hesap Yönlendirmesi](todo/biten/remote-connect-role-ve-hesap-yonlendirme.md)

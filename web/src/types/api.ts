@@ -1607,6 +1607,15 @@ export interface AccountStrategyResponse {
   account_strategy: AccountStrategy;
 }
 
+export interface RoleCandidatesResponse {
+  roles: string[];
+  candidates: Record<string, string[]>;
+  source: string;
+  source_label: string;
+  warning: string | null;
+  suggest_migration: boolean;
+}
+
 // ---------------------------------------------------------------- Pairing
 
 /** HTTP view of a pending worker pairing. Only the masked `pair_code_hint` is exposed. */

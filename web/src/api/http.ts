@@ -33,6 +33,7 @@ import type {
   ReauthResponse,
   RecordingsQueryParams,
   RecordingsResponse,
+  RoleCandidatesResponse,
   RunbookDeleteResponse,
   RunbookPayload,
   RunbookResponse,
@@ -842,6 +843,16 @@ export function updateAccountStrategy(
   strategy: AccountStrategy
 ): Promise<AccountStrategyResponse> {
   return apiPatch<AccountStrategyResponse>('/api/accounts/strategy', { strategy });
+}
+
+export function fetchRoleCandidates(): Promise<RoleCandidatesResponse> {
+  return apiGet<RoleCandidatesResponse>('/api/roles');
+}
+
+export function updateRoleCandidates(
+  candidates: Record<string, string[]>
+): Promise<RoleCandidatesResponse> {
+  return apiPut<RoleCandidatesResponse>('/api/roles', { candidates });
 }
 
 // ---------------------------------------------------------------- Pairing

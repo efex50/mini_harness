@@ -36,6 +36,7 @@ use crate::telegram::render::{
     AgentTextJoiner, RenderedOutput, escape_html, redact_for_telegram, render_progress_html,
     render_text, safe_html,
 };
+use crate::telegram::role_cmd;
 use crate::telegram::targets::ChatTarget;
 use crate::telegram::types::{BotCommand, CallbackQuery, InlineKeyboardMarkup, Message, Update};
 use crate::telegram::update_cmd;
@@ -63,6 +64,7 @@ pub enum ParsedCommand {
     Cancel,
     Mode { args: String },
     Accounts { args: String },
+    Role { args: String },
     Update { args: String },
     Bugs { args: String },
     Project { args: String },
@@ -92,6 +94,7 @@ impl TelegramCommand for ParsedCommand {
             ParsedCommand::Cancel => CommandKind::Cancel,
             ParsedCommand::Mode { .. } => CommandKind::Mode,
             ParsedCommand::Accounts { .. } => CommandKind::Accounts,
+            ParsedCommand::Role { .. } => CommandKind::Role,
             ParsedCommand::Update { .. } => CommandKind::Update,
             ParsedCommand::Bugs { .. } => CommandKind::Bugs,
             ParsedCommand::Project { .. } => CommandKind::Project,
@@ -341,6 +344,9 @@ pub fn parse_message_command(
             Some(CommandKind::Accounts) => ParsedCommand::Accounts {
                 args: rest.trim().to_string(),
             },
+            Some(CommandKind::Role) => ParsedCommand::Role {
+                args: rest.trim().to_string(),
+            },
             Some(CommandKind::Update) => ParsedCommand::Update {
                 args: rest.trim().to_string(),
             },
@@ -458,6 +464,15 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
         ParsedCommand::Ignore => {}
         ParsedCommand::Accounts { args } => {
             Box::pin(accounts::handle_accounts(
+                hub,
+                &principal,
+                msg.message_id,
+                &args,
+            ))
+            .await;
+        }
+        ParsedCommand::Role { args } => {
+            Box::pin(role_cmd::handle_role(
                 hub,
                 &principal,
                 msg.message_id,
@@ -2663,6 +2678,18 @@ async fn execute_confirmed_action(
         }
         PendingAction::Account(account_action) => {
             let text = accounts::execute_account_action(hub, &principal, account_action).await;
+            let _ = hub
+                .send_html(
+                    chat_id,
+                    principal.thread_id,
+                    Some(reply_to_msg_id),
+                    hub.safe_html(&text),
+                    None,
+                )
+                .await;
+        }
+        PendingAction::RoleCandidates { args } => {
+            let text = role_cmd::execute_role_action(hub, &principal, args).await;
             let _ = hub
                 .send_html(
                     chat_id,
