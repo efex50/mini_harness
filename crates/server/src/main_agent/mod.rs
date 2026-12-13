@@ -12,12 +12,19 @@ pub mod tools;
 pub mod workflow;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use harness_agent::config::{BackendPreset, parse_backend_name};
+#[cfg(not(test))]
+use harness_agent::settings::default_role_candidates_path;
+use harness_agent::settings::{
+    HarnessSettings, MAIN_ROLE, ensure_main_role_candidate_persisted, load_role_candidates_from,
+};
 use harness_agent::skills::{SkillSession, render_index};
+use harness_agent::tools::roles::{BackendHealth, local_candidate_health, parse_role_candidate};
 use harness_core::error::sanitize_for_boundary;
 use harness_core::fleet::redact::redact_secrets;
 use harness_core::sync::lock_or_recover;
@@ -228,6 +235,132 @@ struct ApprovalModeState {
     enabled_by: Option<AdminPrincipal>,
 }
 
+/// Resolved backend/account/model/reasoning target for the Main Agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainAgentTarget {
+    pub backend: BackendPreset,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+fn resolve_main_role_candidates_path(root: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(not(test))]
+    if let Some(override_path) = std::env::var_os(harness_core::paths::ROLE_CANDIDATES_PATH_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(override_path);
+    }
+    if let Some(dir) = root {
+        return Some(dir.join(harness_core::paths::ROLE_CANDIDATES_FILE));
+    }
+    #[cfg(not(test))]
+    {
+        Some(default_role_candidates_path())
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+}
+
+fn live_main_candidate_health(
+    backend: &str,
+    model: Option<&str>,
+    account: Option<&str>,
+) -> BackendHealth {
+    if cfg!(test) {
+        return BackendHealth::Ready;
+    }
+    local_candidate_health(backend, model, account)
+}
+
+/// Resolves the Main Agent's backend/account/model/reasoning from `role_candidates.json` (`"main"`),
+/// falling back to `fallback_backend` with `None` model/reasoning when `"main"` is absent or invalid.
+pub fn resolve_main_agent_target_with_health<F>(
+    rc_path: Option<&Path>,
+    settings: &HarnessSettings,
+    fallback_backend: BackendPreset,
+    candidate_health: F,
+) -> MainAgentTarget
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
+{
+    let loaded = load_role_candidates_from(rc_path, settings);
+    if let Some(warn) = &loaded.warning {
+        eprintln!("[main] role_candidates warning: {}", redact_secrets(warn));
+    }
+    let Some(raw_entries) = loaded.for_role(MAIN_ROLE) else {
+        return MainAgentTarget {
+            backend: fallback_backend,
+            account: None,
+            model: None,
+            reasoning: None,
+        };
+    };
+
+    let mut parsed = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        match parse_role_candidate(raw) {
+            Ok(mut cand) => {
+                if cand.reasoning.is_none() {
+                    cand.reasoning = settings
+                        .role_model(MAIN_ROLE, cand.backend)
+                        .and_then(|rm| rm.reasoning);
+                }
+                parsed.push(cand);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[main] ignoring invalid `main` candidate `{}`: {}",
+                    redact_secrets(raw),
+                    redact_secrets(&format!("{err:#}"))
+                );
+            }
+        }
+    }
+
+    let picked = parsed
+        .iter()
+        .find(|c| {
+            matches!(
+                candidate_health(c.backend, Some(&c.model), c.account.as_deref()),
+                BackendHealth::Ready
+            )
+        })
+        .or_else(|| parsed.first());
+
+    match picked.and_then(|c| parse_backend_name(c.backend).ok().map(|b| (b, c))) {
+        Some((backend, cand)) => MainAgentTarget {
+            backend,
+            account: cand.account.clone(),
+            model: Some(cand.model.clone()),
+            reasoning: cand.reasoning.clone(),
+        },
+        None => MainAgentTarget {
+            backend: fallback_backend,
+            account: None,
+            model: None,
+            reasoning: None,
+        },
+    }
+}
+
+/// Resolves the Main Agent's target using live backend & account health checks.
+pub fn resolve_main_agent_target(
+    rc_path: Option<&Path>,
+    settings: &HarnessSettings,
+    fallback_backend: BackendPreset,
+) -> MainAgentTarget {
+    resolve_main_agent_target_with_health(
+        rc_path,
+        settings,
+        fallback_backend,
+        live_main_candidate_health,
+    )
+}
+
 /// Everything about the Main Agent that is not already in [`AdminAgentConfig`].
 #[derive(Debug, Clone, Default)]
 pub struct MainAgentOptions {
@@ -285,6 +418,10 @@ pub struct MainAgentHub {
     /// `[update]` settings and the persistent data dir; `None` until the server configures it
     /// (and always `None` for a memory-only server), which disables `update_request`.
     update: Mutex<Option<(crate::update::UpdateConfig, PathBuf)>>,
+    /// Path to `role_candidates.json` for resolving the `"main"` agent/backend/model selection.
+    role_candidates_path: Option<PathBuf>,
+    /// Backend configured via `serve.toml` / CLI before `role_candidates.json` overrides.
+    fallback_backend: BackendPreset,
 }
 
 impl MainAgentHub {
@@ -296,9 +433,34 @@ impl MainAgentHub {
     ) -> anyhow::Result<Arc<Self>> {
         agent_cfg.autoapprove = false;
         agent_cfg.policy = AdminToolPolicy::main();
+        let persistent = options.root.is_some();
+        let fallback_backend = agent_cfg.default_backend;
+        let role_candidates_path = resolve_main_role_candidates_path(options.root.as_deref());
+        let harness_settings = if cfg!(test) {
+            HarnessSettings::default()
+        } else {
+            harness_agent::settings::load_settings()
+        };
+        if persistent
+            && fallback_backend != BackendPreset::Custom
+            && let Some(ref rc_path) = role_candidates_path
+            && let Err(err) =
+                ensure_main_role_candidate_persisted(rc_path, &harness_settings, fallback_backend)
+        {
+            eprintln!(
+                "[main] failed to persist default `main` entry in {}: {}",
+                rc_path.display(),
+                redact_secrets(&format!("{err:#}"))
+            );
+        }
+        let initial_target = resolve_main_agent_target(
+            role_candidates_path.as_deref(),
+            &harness_settings,
+            fallback_backend,
+        );
+        agent_cfg.default_backend = initial_target.backend;
         let default_target = agent_cfg.default_backend.to_string();
         let agent = AdminAgent::new(core.clone(), agent_cfg);
-        let persistent = options.root.is_some();
         let db = options
             .db
             .or_else(|| persistent.then(|| core.fleet.db()).flatten());
@@ -444,6 +606,8 @@ impl MainAgentHub {
             compact_stale_ttl_secs: options.compact_stale_ttl_secs,
             manager_timeout_secs: options.manager_timeout_secs,
             update: Mutex::new(None),
+            role_candidates_path,
+            fallback_backend,
         });
         hub.agent.set_main_hub(Arc::downgrade(&hub));
         hub.spawn_forwarders();
@@ -984,6 +1148,21 @@ impl MainAgentHub {
         parts.join("\n\n")
     }
 
+    /// Resolves the active Main Agent backend/account/model/reasoning from `role_candidates.json`
+    /// (`"main"`), falling back to the server's configured `fallback_backend`.
+    pub fn resolve_main_target(&self) -> MainAgentTarget {
+        let settings = if cfg!(test) {
+            HarnessSettings::default()
+        } else {
+            harness_agent::settings::load_settings()
+        };
+        resolve_main_agent_target(
+            self.role_candidates_path.as_deref(),
+            &settings,
+            self.fallback_backend,
+        )
+    }
+
     async fn start_turn(
         &self,
         text: &str,
@@ -1009,10 +1188,18 @@ impl MainAgentHub {
         let effective_prompt = self.assemble_turn_prompt(text, reply_chat);
         let actor =
             AuditActor::new("main").token(principal.token_id.clone(), principal.token_name.clone());
+        let main_target = self.resolve_main_target();
         self.agent.set_attachments(attachments);
         if let Err(err) = self
             .agent
-            .prompt(&effective_prompt, None, None, None, principal)
+            .prompt_with_account(
+                &effective_prompt,
+                Some(main_target.backend),
+                main_target.account,
+                main_target.model,
+                main_target.reasoning,
+                principal,
+            )
             .await
         {
             // Nothing was admitted: leave no per-turn state behind.
@@ -1817,5 +2004,120 @@ mod tests {
                 "expected full-auto downgrade audit: {recs:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn main_agent_persists_and_loads_main_role_candidates_from_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc_path = dir.path().join(harness_core::paths::ROLE_CANDIDATES_FILE);
+
+        // 1. Fresh persistent hub with non-Custom backend seeds `"main"` into role_candidates.json.
+        {
+            let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+            let cfg = AdminAgentConfig {
+                default_backend: BackendPreset::Claude,
+                ..AdminAgentConfig::default()
+            };
+            let hub = MainAgentHub::new(
+                state.admin_core(),
+                cfg,
+                MainAgentOptions {
+                    root: Some(dir.path().to_path_buf()),
+                    ..MainAgentOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(rc_path.is_file(), "role_candidates.json must be seeded");
+            let saved = harness_agent::settings::load_role_candidates_file_map(&rc_path).unwrap();
+            assert_eq!(saved["main"], vec!["claude/sonnet-high"]);
+            assert_eq!(hub.status().backend, "claude");
+        }
+
+        // 2. Updating `"main"` in role_candidates.json (with @account + model + effort) is picked up
+        //    live on startup and by resolve_main_target without changing serve.toml.
+        {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "main".to_string(),
+                vec![
+                    "agy@work/gemini-4-neon-high".to_string(),
+                    "claude/sonnet-high".to_string(),
+                ],
+            );
+            harness_agent::settings::save_role_candidates_to(&rc_path, &map).unwrap();
+
+            let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+            let cfg = AdminAgentConfig {
+                default_backend: BackendPreset::Codex,
+                ..AdminAgentConfig::default()
+            };
+            let hub = MainAgentHub::new(
+                state.admin_core(),
+                cfg,
+                MainAgentOptions {
+                    root: Some(dir.path().to_path_buf()),
+                    ..MainAgentOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(hub.status().backend, "agy");
+
+            let resolved = resolve_main_agent_target_with_health(
+                Some(&rc_path),
+                &HarnessSettings::default(),
+                BackendPreset::Codex,
+                |_, _, _| BackendHealth::Ready,
+            );
+            assert_eq!(
+                resolved,
+                MainAgentTarget {
+                    backend: BackendPreset::Agy,
+                    account: Some("work".to_string()),
+                    model: Some("gemini-4-neon".to_string()),
+                    reasoning: Some("high".to_string()),
+                }
+            );
+
+            // 3. When first candidate is quota-exhausted, fails over to second candidate in `"main"`.
+            let failover = resolve_main_agent_target_with_health(
+                Some(&rc_path),
+                &HarnessSettings::default(),
+                BackendPreset::Codex,
+                |backend, _, _| {
+                    if backend == "agy" {
+                        BackendHealth::Degraded("agy: quota exhausted".into())
+                    } else {
+                        BackendHealth::Ready
+                    }
+                },
+            );
+            assert_eq!(
+                failover,
+                MainAgentTarget {
+                    backend: BackendPreset::Claude,
+                    account: None,
+                    model: Some("sonnet".to_string()),
+                    reasoning: Some("high".to_string()),
+                }
+            );
+        }
+
+        // 4. Absent `"main"` falls back cleanly to configured default_backend.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let fallback = resolve_main_agent_target_with_health(
+            Some(&empty_dir.path().join("role_candidates.json")),
+            &HarnessSettings::default(),
+            BackendPreset::Codex,
+            |_, _, _| BackendHealth::Ready,
+        );
+        assert_eq!(
+            fallback,
+            MainAgentTarget {
+                backend: BackendPreset::Codex,
+                account: None,
+                model: None,
+                reasoning: None,
+            }
+        );
     }
 }

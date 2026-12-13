@@ -22,7 +22,7 @@ use crate::telegram::render::escape_html;
 
 const USAGE_HTML: &str = "Usage:\n\
     <code>/role [list]</code>\n\
-    <code>/role &lt;coder|designer|fast|research&gt; [list]</code>\n\
+    <code>/role &lt;main|coder|designer|fast|research&gt; [list]</code>\n\
     <code>/role &lt;role&gt; add &lt;backend/model[-effort]&gt; [--at N]</code>\n\
     <code>/role &lt;role&gt; remove &lt;N|entry&gt;</code>\n\
     <code>/role &lt;role&gt; move &lt;from&gt; &lt;to&gt;</code>\n\
@@ -315,6 +315,14 @@ mod tests {
     fn parse_role_args_handles_read_and_mutations_and_rejects_bad_input() {
         assert_eq!(parse_role_args("").unwrap(), ParsedRoleCmd::ListAll);
         assert_eq!(parse_role_args("list").unwrap(), ParsedRoleCmd::ListAll);
+        assert_eq!(
+            parse_role_args("main").unwrap(),
+            ParsedRoleCmd::ListRole("main".into())
+        );
+        assert!(matches!(
+            parse_role_args("main add claude/sonnet-high --at 1").unwrap(),
+            ParsedRoleCmd::Mutate { canonical_args, .. } if canonical_args == "main add claude/sonnet-high --at 1"
+        ));
         assert_eq!(
             parse_role_args("coder").unwrap(),
             ParsedRoleCmd::ListRole("coder".into())

@@ -18,10 +18,12 @@ pub use account_isolation::{
 };
 pub use role_candidates::{
     LoadedRoleCandidates, RoleCandidatesSource, apply_role_candidates_file_command,
-    default_role_candidates_path, is_role_candidate_list_subcommand,
-    load_effective_role_candidates, load_effective_role_candidates_with_override,
-    load_role_candidates_file_map, load_role_candidates_from, migrate_role_candidates_to_file,
-    resolve_read_role_candidates_path, save_role_candidates_to,
+    default_main_candidate_for_backend, default_role_candidates_path,
+    ensure_main_role_candidate_persisted, is_configurable_role_candidate,
+    is_role_candidate_list_subcommand, load_effective_role_candidates,
+    load_effective_role_candidates_with_override, load_role_candidates_file_map,
+    load_role_candidates_from, migrate_role_candidates_to_file, resolve_read_role_candidates_path,
+    save_role_candidates_to,
 };
 
 pub const CONFIG_DIR_ENV: &str = "MINI_HARNESS_CONFIG_DIR";
@@ -274,8 +276,13 @@ pub struct RoleModel {
     pub reasoning: Option<String>,
 }
 
+/// Role name representing the server Main Agent in `role_candidates.json`.
+pub const MAIN_ROLE: &str = "main";
 /// Subagent roles understood by the `subagent` tool.
 pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "research", "custom"];
+/// All roles configurable in `role_candidates.json` (Main Agent + subagent roles, excluding `custom`).
+pub const CONFIGURABLE_ROLE_CANDIDATES: &[&str] =
+    &["main", "coder", "designer", "fast", "research"];
 /// Backends that role tables are keyed by.
 pub const ROLE_BACKENDS: &[&str] = &["agy", "claude", "opencode", "codex"];
 pub const DEFAULT_SUBAGENT_SESSION_TTL_SECS: u64 = 300;
@@ -319,6 +326,10 @@ pub fn advisor_defaults(backend: BackendPreset) -> (Option<String>, Option<Strin
 /// Built-in role defaults for the primary backends.
 pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
     let (model, reasoning) = match (role, backend) {
+        ("main", "agy") => ("gemini-4-neon", "high"),
+        ("main", "claude") => ("sonnet", "high"),
+        ("main", "codex") => (CODEX_DEFAULT_MODEL, CODEX_DEFAULT_EFFORT),
+        ("main", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "high"),
         ("fast", "codex") => ("gpt-6-luna", "medium"),
         // Sol for bulk coding; Astra stays the designer/advisor model.
         ("coder", "codex") => ("gpt-6.2-sol", "high"),
@@ -489,13 +500,13 @@ fn parse_toggle(raw: &str) -> Result<bool> {
 /// `/role <role> list`, `/role <role> add <backend[/model[-level]]> [--at N]`,
 /// `/role <role> remove <N|entry>`, `/role <role> move <N> <M>`, `/role <role> clear`.
 pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str = "Usage: /role <coder|designer|fast|research> <agy|claude|opencode|codex> <model|default> [reasoning] | <list|add <entry> [--at N]|remove <N|entry>|move <N> <M>|clear>";
+    const USAGE: &str = "Usage: /role <main|coder|designer|fast|research> <agy|claude|opencode|codex> <model|default> [reasoning] | <list|add <entry> [--at N]|remove <N|entry>|move <N> <M>|clear>";
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.len() < 2 {
         anyhow::bail!(USAGE);
     }
     let role = parts[0].to_ascii_lowercase();
-    if !SUBAGENT_ROLES.contains(&role.as_str()) || role == "custom" {
+    if !is_configurable_role_candidate(&role) {
         anyhow::bail!("unknown or non-configurable role `{}`. {USAGE}", parts[0]);
     }
     match parts[1].to_ascii_lowercase().as_str() {

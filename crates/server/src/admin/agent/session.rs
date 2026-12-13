@@ -36,14 +36,21 @@ fn plain_launch_plan(program: String, args: Vec<String>) -> LaunchPlan {
     }
 }
 
-/// Resolves an isolated account launch plan for `backend`, honoring `settings.account_strategy`.
+/// Resolves an isolated account launch plan for `backend`, honoring `settings.account_strategy`,
+/// optional explicit `requested_account`, and `model_hint` (for per-group `agy` quota routing).
 async fn prepare_account_launch(
     backend: BackendPreset,
+    requested_account: Option<&str>,
+    model_hint: Option<&str>,
     program: String,
     args: Vec<String>,
 ) -> Result<(LaunchPlan, Option<String>, Option<AccountLease>)> {
     if cfg!(test) {
-        return Ok((plain_launch_plan(program, args), None, None));
+        return Ok((
+            plain_launch_plan(program, args),
+            requested_account.map(str::to_string),
+            None,
+        ));
     }
     let Some(family) = AccountBackend::from_preset(backend) else {
         return Ok((plain_launch_plan(program, args), None, None));
@@ -55,7 +62,14 @@ async fn prepare_account_launch(
     if strategy == AccountStrategy::HighestQuota {
         accounts::refresh_quota_cache(&store, family, family.quota_max_age()).await;
     }
-    let selection = accounts::select(&store, backend, None, None, strategy, &[])?;
+    let selection = accounts::select(
+        &store,
+        backend,
+        requested_account,
+        model_hint,
+        strategy,
+        &[],
+    )?;
     let plan = accounts::launch_plan(&store, selection.account.as_ref(), program, args).await?;
     let account_name = selection.account.map(|a| a.name);
     Ok((plan, account_name, selection.lease))
@@ -217,7 +231,7 @@ impl AdminAgent {
         let backend = lock_or_recover(&self.status_state, "status_state").backend;
         let mut guard = self.session.lock().await;
         if guard.is_none() {
-            *guard = Some(self.spawn_session(backend).await?);
+            *guard = Some(self.spawn_session(backend, None, None).await?);
         }
         Ok(guard
             .as_ref()
@@ -347,6 +361,20 @@ impl AdminAgent {
         reasoning: Option<String>,
         principal: AdminPrincipal,
     ) -> Result<()> {
+        self.prompt_with_account(text, backend, None, model, reasoning, principal)
+            .await
+    }
+
+    /// Starts a background prompt turn with an optional pinned `account` (from `role_candidates.json`).
+    pub async fn prompt_with_account(
+        self: &Arc<Self>,
+        text: impl Into<String>,
+        backend: Option<BackendPreset>,
+        account: Option<String>,
+        model: Option<String>,
+        reasoning: Option<String>,
+        principal: AdminPrincipal,
+    ) -> Result<()> {
         let text = text.into();
         if text.trim().is_empty() {
             bail!("prompt cannot be empty");
@@ -368,14 +396,17 @@ impl AdminAgent {
         let requested_backend =
             backend.unwrap_or_else(|| lock_or_recover(&self.status_state, "status_state").backend);
 
-        let active_backend = {
+        let active_target = {
             let guard = self.session.lock().await;
-            guard.as_ref().map(|s| s.backend)
+            guard.as_ref().map(|s| (s.backend, s.account_name.clone()))
         };
-        if let Some(cur) = active_backend
-            && cur != requested_backend
-            && let Err(err) = self.reset_inner(false).await
-        {
+        let needs_session_switch = active_target.is_some_and(|(cur_backend, cur_account)| {
+            cur_backend != requested_backend
+                || account
+                    .as_deref()
+                    .is_some_and(|req| cur_account.as_deref() != Some(req))
+        });
+        if needs_session_switch && let Err(err) = self.reset_inner(false).await {
             *self
                 .active_principal
                 .lock()
@@ -392,7 +423,7 @@ impl AdminAgent {
         let agent = Arc::clone(self);
         let handle = tokio::spawn(async move {
             agent
-                .run_turn(turn_gen, text, requested_backend, model, reasoning)
+                .run_turn(turn_gen, text, requested_backend, account, model, reasoning)
                 .await;
         });
         *lock_or_recover(&self.active_turn_abort, "active_turn_abort") =
@@ -503,6 +534,7 @@ impl AdminAgent {
         turn_gen: u64,
         text: String,
         backend: BackendPreset,
+        account: Option<String>,
         model: Option<String>,
         reasoning: Option<String>,
     ) {
@@ -544,6 +576,7 @@ impl AdminAgent {
         let attachments = std::mem::take(&mut *lock_or_recover(&self.attachments, "attachments"));
         let input = TurnInput {
             backend,
+            account: account.as_deref(),
             text: &text,
             model: model.as_deref(),
             reasoning: reasoning.as_deref(),
@@ -592,12 +625,15 @@ impl AdminAgent {
     ) -> Result<String> {
         let TurnInput {
             backend,
+            account: requested_account,
             text,
             model: requested_model,
             reasoning: requested_reasoning,
             attachments,
         } = *input;
-        let (rpc, session_id, is_first_turn) = self.ensure_session(backend).await?;
+        let (rpc, session_id, is_first_turn) = self
+            .ensure_session(backend, requested_account, requested_model)
+            .await?;
         *was_first = is_first_turn;
 
         if let Some(model) = requested_model.map(str::trim).filter(|s| !s.is_empty())
@@ -657,6 +693,8 @@ impl AdminAgent {
     pub(super) async fn ensure_session(
         self: &Arc<Self>,
         backend: BackendPreset,
+        account: Option<&str>,
+        model_hint: Option<&str>,
     ) -> Result<(RpcClient, String, bool)> {
         let mut guard = self.session.lock().await;
         if let Some(ref existing) = *guard {
@@ -664,7 +702,7 @@ impl AdminAgent {
             return Ok((existing.rpc.clone(), existing.session_id.clone(), is_first));
         }
 
-        let created = self.spawn_session(backend).await?;
+        let created = self.spawn_session(backend, account, model_hint).await?;
         let is_first = created.first_turn.swap(false, Ordering::SeqCst);
         let rpc = created.rpc.clone();
         let session_id = created.session_id.clone();
@@ -675,6 +713,8 @@ impl AdminAgent {
     pub(super) async fn spawn_session(
         self: &Arc<Self>,
         backend: BackendPreset,
+        account: Option<&str>,
+        model_hint: Option<&str>,
     ) -> Result<ActiveAdminSession> {
         let admin_dir = std::env::temp_dir().join("mini_harness_admin");
         std::fs::create_dir_all(&admin_dir).with_context(|| {
@@ -692,7 +732,7 @@ impl AdminAgent {
         };
         let (program, args) = resolve_backend_command(backend, custom_cmd)?;
         let (plan, account_name, account_lease) =
-            prepare_account_launch(backend, program, args).await?;
+            prepare_account_launch(backend, account, model_hint, program, args).await?;
         let label_program = plan.label_program.clone();
 
         let bridge_secret = random_hex_secure(24)?;

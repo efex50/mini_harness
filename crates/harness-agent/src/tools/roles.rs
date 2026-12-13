@@ -12,8 +12,8 @@ use crate::accounts::{
 };
 use crate::config::{BackendPreset, parse_backend_name, resolve_backend_command};
 use crate::settings::{
-    HarnessSettings, LoadedRoleCandidates, ROLE_BACKENDS, SUBAGENT_ROLES,
-    load_effective_role_candidates,
+    CONFIGURABLE_ROLE_CANDIDATES, HarnessSettings, LoadedRoleCandidates, ROLE_BACKENDS,
+    SUBAGENT_ROLES, load_effective_role_candidates,
 };
 
 pub const ROLE_CUSTOM: &str = "custom";
@@ -414,7 +414,7 @@ pub fn role_candidates_for(
 }
 
 /// Human-readable role candidates table showing source, per-candidate health status, and active
-/// selection for every configurable role (`coder`, `designer`, `fast`, `research`).
+/// selection for every configurable role (`main`, `coder`, `designer`, `fast`, `research`).
 pub fn format_role_candidates_report<F>(
     settings: &HarnessSettings,
     loaded: &LoadedRoleCandidates,
@@ -437,7 +437,7 @@ where
             crate::settings::default_role_candidates_path().display()
         ));
     }
-    for role in ["coder", "designer", "fast", "research"] {
+    for role in CONFIGURABLE_ROLE_CANDIDATES {
         let role_tag = if loaded.for_role(role).is_some() {
             loaded.source.short_label()
         } else {

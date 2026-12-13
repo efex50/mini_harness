@@ -17,7 +17,87 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
 
-use super::{HarnessSettings, SUBAGENT_ROLES, TEMP_FILE_COUNTER};
+use super::{
+    CONFIGURABLE_ROLE_CANDIDATES, HarnessSettings, MAIN_ROLE, TEMP_FILE_COUNTER, default_role_model,
+};
+use crate::config::BackendPreset;
+
+/// Returns `true` when `role` is a configurable key in `role_candidates.json`
+/// (`main`, `coder`, `designer`, `fast`, `research`).
+pub fn is_configurable_role_candidate(role: &str) -> bool {
+    CONFIGURABLE_ROLE_CANDIDATES.contains(&role)
+}
+
+/// Returns the default `role_candidates.json` entry (`<backend>/<model>[-<level>]`) for the
+/// Main Agent given a configured [`BackendPreset`], or `None` for [`BackendPreset::Custom`].
+pub fn default_main_candidate_for_backend(backend: BackendPreset) -> Option<String> {
+    let backend_id = match backend {
+        BackendPreset::Agy | BackendPreset::Gemini => "agy",
+        BackendPreset::Claude | BackendPreset::ClaudeAdapter => "claude",
+        BackendPreset::Codex => "codex",
+        BackendPreset::OpenCode => "opencode",
+        BackendPreset::Custom => return None,
+    };
+    let rm = default_role_model(MAIN_ROLE, backend_id)?;
+    Some(match rm.reasoning {
+        Some(level) => format!("{backend_id}/{}-{level}", rm.model),
+        None => format!("{backend_id}/{}", rm.model),
+    })
+}
+
+/// Ensures `role_candidates.json` at `path` contains a `"main"` entry for the Main Agent.
+///
+/// - No-op (returns `Ok(false)`) when `fallback_backend` is [`BackendPreset::Custom`] or when
+///   `"main"` is already non-empty in `path`.
+/// - Refuses symlinks and corrupt JSON without overwriting existing content.
+/// - When creating a new file while legacy `settings.role_candidates` is non-empty, copies valid
+///   legacy entries alongside `"main"` so creating `role_candidates.json` never silently shadows
+///   legacy `settings.json` role lists.
+pub fn ensure_main_role_candidate_persisted(
+    path: &Path,
+    settings: &HarnessSettings,
+    fallback_backend: BackendPreset,
+) -> Result<bool> {
+    let Some(default_entry) = default_main_candidate_for_backend(fallback_backend) else {
+        return Ok(false);
+    };
+    let mut map = match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut seeded = BTreeMap::new();
+            for (role, entries) in &settings.role_candidates {
+                let key = role.trim().to_ascii_lowercase();
+                if !is_configurable_role_candidate(&key) {
+                    continue;
+                }
+                let valid: Vec<String> = entries
+                    .iter()
+                    .filter_map(|e| crate::tools::roles::parse_role_candidate(e).ok())
+                    .map(|c| c.to_string())
+                    .collect();
+                if !valid.is_empty() {
+                    seeded.insert(key, valid);
+                }
+            }
+            seeded
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "refusing to read/write role candidates through symlink: {}",
+                path.display()
+            );
+        }
+        Ok(_) => read_and_parse_map(path)?,
+    };
+    if map.get(MAIN_ROLE).is_some_and(|v| !v.is_empty()) {
+        return Ok(false);
+    }
+    map.insert(MAIN_ROLE.to_string(), vec![default_entry]);
+    save_role_candidates_to(path, &map)?;
+    Ok(true)
+}
 
 /// Origin of the effective role candidate lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -314,7 +394,7 @@ pub fn apply_role_candidates_file_command(
     settings: &HarnessSettings,
     args: &str,
 ) -> Result<(String, bool)> {
-    const USAGE: &str = "Usage: role <coder|designer|fast|research> <list|add <entry> [--at N]|remove <N|entry>|move <from> <to>|clear> | role migrate [--force]";
+    const USAGE: &str = "Usage: role <main|coder|designer|fast|research> <list|add <entry> [--at N]|remove <N|entry>|move <from> <to>|clear> | role migrate [--force]";
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.is_empty() {
         bail!(USAGE);
@@ -334,7 +414,7 @@ pub fn apply_role_candidates_file_command(
         bail!(USAGE);
     }
     let role = parts[0].to_ascii_lowercase();
-    if !SUBAGENT_ROLES.contains(&role.as_str()) || role == "custom" {
+    if !is_configurable_role_candidate(&role) {
         bail!("unknown or non-configurable role `{}`. {USAGE}", parts[0]);
     }
 
@@ -492,7 +572,7 @@ pub fn migrate_role_candidates_to_file(
     // Validate every entry before writing so we never write a broken file.
     for (role, entries) in &settings.role_candidates {
         let role_key = role.trim().to_ascii_lowercase();
-        if !SUBAGENT_ROLES.contains(&role_key.as_str()) || role_key == "custom" {
+        if !is_configurable_role_candidate(&role_key) {
             bail!("settings.json contains unsupported role `{role}` in `role_candidates`");
         }
         for entry in entries {
@@ -700,5 +780,67 @@ mod tests {
         apply_role_candidates_file_command(&rc_path, &settings, "coder clear").unwrap();
         let map = load_role_candidates_file_map(&rc_path).unwrap();
         assert!(!map.contains_key("coder"));
+    }
+
+    #[test]
+    fn main_role_persisted_loaded_and_editable_via_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc_path = dir.path().join("server/main_agent/role_candidates.json");
+        let mut settings = HarnessSettings::default();
+        settings
+            .role_candidates
+            .insert("coder".into(), vec!["agy/sonnet-high".into()]);
+
+        // Custom backend never seeds disk.
+        assert!(
+            !ensure_main_role_candidate_persisted(&rc_path, &settings, BackendPreset::Custom)
+                .unwrap()
+        );
+        assert!(!rc_path.exists());
+
+        // Seeding creates role_candidates.json with "main" while preserving legacy settings roles.
+        assert!(
+            ensure_main_role_candidate_persisted(&rc_path, &settings, BackendPreset::Claude)
+                .unwrap()
+        );
+        let map = load_role_candidates_file_map(&rc_path).unwrap();
+        assert_eq!(map["main"], vec!["claude/sonnet-high"]);
+        assert_eq!(map["coder"], vec!["agy/sonnet-high"]);
+
+        // Calling again when "main" already exists is a no-op and does not overwrite edits.
+        assert!(
+            !ensure_main_role_candidate_persisted(&rc_path, &settings, BackendPreset::Agy).unwrap()
+        );
+        let map = load_role_candidates_file_map(&rc_path).unwrap();
+        assert_eq!(map["main"], vec!["claude/sonnet-high"]);
+
+        // CLI/REPL/Telegram file commands support `main`.
+        let (_, wrote) = apply_role_candidates_file_command(
+            &rc_path,
+            &settings,
+            "main add agy/gemini-4-neon-high --at 1",
+        )
+        .unwrap();
+        assert!(wrote);
+        let (listed, wrote) =
+            apply_role_candidates_file_command(&rc_path, &settings, "main list").unwrap();
+        assert!(!wrote);
+        assert!(listed.contains("1. agy/gemini-4-neon-high"));
+        assert!(listed.contains("2. claude/sonnet-high"));
+
+        apply_role_candidates_file_command(&rc_path, &settings, "main move 2 1").unwrap();
+        let map = load_role_candidates_file_map(&rc_path).unwrap();
+        assert_eq!(
+            map["main"],
+            vec!["claude/sonnet-high", "agy/gemini-4-neon-high"]
+        );
+
+        // Corrupt JSON is never overwritten by ensure_main_role_candidate_persisted.
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{ broken").unwrap();
+        assert!(
+            ensure_main_role_candidate_persisted(&corrupt, &settings, BackendPreset::Agy).is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&corrupt).unwrap(), "{ broken");
     }
 }

@@ -134,6 +134,7 @@ fn should_discard_on_stop(class: &ErrorClass, process_exited: bool) -> bool {
 /// Inputs of one turn, replayed unchanged by every attempt.
 pub(super) struct TurnInput<'a> {
     pub(super) backend: BackendPreset,
+    pub(super) account: Option<&'a str>,
     pub(super) text: &'a str,
     pub(super) model: Option<&'a str>,
     pub(super) reasoning: Option<&'a str>,

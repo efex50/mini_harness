@@ -402,8 +402,9 @@ tokio::task_local! {
     static TEST_ROLE_CANDIDATES_PATH: Option<std::path::PathBuf>;
 }
 
-/// Configurable role names for `role_candidates.json` (excludes `custom`).
-pub(crate) const CONFIGURABLE_ROLES: &[&str] = &["coder", "designer", "fast", "research"];
+/// Configurable role names for `role_candidates.json` (Main Agent + subagent roles, excludes `custom`).
+pub(crate) const CONFIGURABLE_ROLES: &[&str] =
+    harness_agent::settings::CONFIGURABLE_ROLE_CANDIDATES;
 
 /// Resolves the server's Main Agent `role_candidates.json` path (consistent with `remote.rs`).
 pub(crate) fn server_role_candidates_path(
@@ -1234,7 +1235,7 @@ mod tests {
                     let bad_txt = String::from_utf8_lossy(&bad_cand.body);
                     assert!(!bad_txt.contains("mht_0123456789abcdef"), "{bad_txt}");
 
-                    // Valid PUT writes role_candidates.json and emits audit event.
+                    // Valid PUT writes role_candidates.json (including Main Agent `"main"`) and emits audit event.
                     let ok_put = dispatch(
                         &app,
                         &test_req(
@@ -1242,6 +1243,7 @@ mod tests {
                             "/api/roles",
                             json!({
                                 "candidates": {
+                                    "main": ["agy/gemini-4-neon-high", "claude/sonnet-high"],
                                     "coder": ["agy/sonnet-high", "claude/sonnet-high"],
                                     "fast": ["agy/hydrogen-low"]
                                 }
@@ -1255,6 +1257,10 @@ mod tests {
                     assert_eq!(ok_put.status, 200);
                     let ok_body: Value = serde_json::from_slice(&ok_put.body).unwrap();
                     assert_eq!(ok_body["source"], "main_agent json");
+                    assert_eq!(
+                        ok_body["candidates"]["main"],
+                        json!(["agy/gemini-4-neon-high", "claude/sonnet-high"])
+                    );
                     assert_eq!(
                         ok_body["candidates"]["coder"],
                         json!(["agy/sonnet-high", "claude/sonnet-high"])
