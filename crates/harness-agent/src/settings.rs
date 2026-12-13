@@ -11,9 +11,17 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod account_isolation;
+mod role_candidates;
 
 pub use account_isolation::{
     AccountIsolationMode, ConfigTarget, account_isolation_from, isolation_prefix,
+};
+pub use role_candidates::{
+    LoadedRoleCandidates, RoleCandidatesSource, apply_role_candidates_file_command,
+    default_role_candidates_path, is_role_candidate_list_subcommand,
+    load_effective_role_candidates, load_effective_role_candidates_with_override,
+    load_role_candidates_file_map, load_role_candidates_from, migrate_role_candidates_to_file,
+    resolve_read_role_candidates_path, save_role_candidates_to,
 };
 
 pub const CONFIG_DIR_ENV: &str = "MINI_HARNESS_CONFIG_DIR";
@@ -432,9 +440,19 @@ impl HarnessSettings {
 
 /// Human-readable role table lines (effective values, overrides marked with `*`).
 pub fn format_roles_setting(settings: &HarnessSettings) -> Vec<String> {
+    let loaded = load_effective_role_candidates(settings);
     let mut lines = Vec::new();
+    if loaded.source != RoleCandidatesSource::Default || loaded.warning.is_some() {
+        lines.push(format!(
+            "role_candidates source = {}",
+            loaded.source.label()
+        ));
+    }
+    if let Some(warn) = &loaded.warning {
+        lines.push(format!("role_candidates warning = {warn}"));
+    }
     for role in SUBAGENT_ROLES.iter().filter(|r| **r != "custom") {
-        if let Some(cands) = settings.role_candidates.get(*role).filter(|c| !c.is_empty()) {
+        if let Some(cands) = loaded.for_role(role) {
             lines.push(format!("{role} candidates = [{}]", cands.join(", ")));
         }
         for backend in ROLE_BACKENDS {

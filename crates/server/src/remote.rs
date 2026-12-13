@@ -276,6 +276,13 @@ fn resolve_remote_selection(
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
+        let server_rc_path =
+            crate::fleet::store_util::sibling(cfg.fleet.token_store_path.as_deref(), "main_agent")
+                .map(|d| d.join(harness_core::paths::ROLE_CANDIDATES_FILE));
+        let loaded_candidates = crate::settings::load_effective_role_candidates_with_override(
+            server_rc_path.as_deref(),
+            settings,
+        );
         let sel = if explicit_account {
             // Explicit client `--account` pin disables candidate-list auto-routing.
             roles::resolve_role_with(
@@ -288,13 +295,14 @@ fn resolve_remote_selection(
                 |id| roles::candidate_health_in_store(store_opt, id, None, None),
             )?
         } else {
-            roles::resolve_role_with_candidates(
+            roles::resolve_role_with_loaded_candidates(
                 Some(&normalized_role),
                 backend_str.as_deref(),
                 model_input.as_deref(),
                 reasoning_input.as_deref(),
                 has_cmd,
                 settings,
+                &loaded_candidates,
                 |id, model, acct| roles::candidate_health_in_store(store_opt, id, model, acct),
             )?
         };

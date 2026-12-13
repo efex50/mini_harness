@@ -2919,6 +2919,84 @@ fn weighted_explain_and_format_mentions_weights() {
     assert!(off_text.contains("weighting off"), "{off_text}");
 }
 
+#[test]
+fn explain_cache_robin_agy_splits_gemini_and_claude_gpt_groups_without_contradiction() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "efe-gemini", Agy);
+    enabled(&store, "murat-agy", Agy);
+    let now = now_secs();
+    seed_quota(
+        &store,
+        "efe-gemini",
+        now,
+        vec![
+            qb_reset("Gemini 5h", 100.0, now + 3 * 3600),
+            qb_reset("Gemini 7d", 0.0, now + 24 * 3600),
+            qb_reset("Claude/GPT 5h", 100.0, now + 3 * 3600),
+            qb_reset("Claude/GPT 7d", 100.0, now + 7 * 86_400),
+        ],
+    );
+    seed_quota(
+        &store,
+        "murat-agy",
+        now,
+        vec![
+            qb_reset("Gemini 5h", 90.0, now + 3 * 3600),
+            qb_reset("Gemini 7d", 40.0, now + 7 * 86_400),
+            qb_reset("Claude/GPT 5h", 100.0, now + 3 * 3600),
+            qb_reset("Claude/GPT 7d", 75.0, now + 7 * 86_400),
+        ],
+    );
+
+    let tuning = CacheRobinTuning::default();
+    let gem_rows =
+        explain_cache_robin(&store, Agy, Some("gemini-4-hydrogen"), now, tuning).expect("gemini");
+    let efe_gem = gem_rows.iter().find(|r| r.name == "efe-gemini").unwrap();
+    assert_eq!(efe_gem.q7d, Some(0.0));
+    assert_eq!(efe_gem.note, "exhausted");
+    assert!(!efe_gem.in_pool);
+    let murat_gem = gem_rows.iter().find(|r| r.name == "murat-agy").unwrap();
+    assert_eq!(murat_gem.q7d, Some(40.0));
+    assert!(murat_gem.in_pool);
+
+    let cg_rows =
+        explain_cache_robin(&store, Agy, Some("sonnet"), now, tuning).expect("claude/gpt");
+    let efe_cg = cg_rows.iter().find(|r| r.name == "efe-gemini").unwrap();
+    assert_eq!(efe_cg.q5h, Some(100.0));
+    assert_eq!(efe_cg.q7d, Some(100.0));
+    assert_eq!(efe_cg.note, "pool");
+    assert!(efe_cg.in_pool);
+
+    // Per-group cooldown cools only the affected group in the routing table.
+    super::note_failure_for_model(
+        &store,
+        "murat-agy",
+        Some("gemini-4-hydrogen"),
+        "quota exhausted; Resets in 30m",
+    );
+    let gem_after =
+        explain_cache_robin(&store, Agy, Some("gemini-4-hydrogen"), now, tuning).expect("gemini2");
+    assert_eq!(
+        gem_after
+            .iter()
+            .find(|r| r.name == "murat-agy")
+            .unwrap()
+            .note,
+        "cooling"
+    );
+    let cg_after = explain_cache_robin(&store, Agy, Some("sonnet"), now, tuning).expect("cg2");
+    assert_eq!(
+        cg_after
+            .iter()
+            .find(|r| r.name == "murat-agy")
+            .unwrap()
+            .note,
+        "pool"
+    );
+    let rendered = super::format_cache_robin_weights_titled("agy / claude/gpt", &cg_after, &tuning);
+    assert!(rendered.contains("agy / claude/gpt"), "{rendered}");
+}
+
 #[tokio::test]
 async fn plan_account_launch_with_store_selects_cache_robin_and_releases_leases_on_drop() {
     let (dir, store) = temp_store();

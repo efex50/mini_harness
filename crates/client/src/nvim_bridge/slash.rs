@@ -255,6 +255,22 @@ impl UiActor {
             self.show_result(id, "/role", "", Ok(table));
             return;
         }
+        if crate::settings::is_role_candidate_list_subcommand(args) {
+            let rc_path = crate::settings::default_role_candidates_path();
+            match crate::settings::apply_role_candidates_file_command(&rc_path, &settings, args) {
+                Ok((msg, true)) => {
+                    self.apply_saved_settings(
+                        id,
+                        settings,
+                        show_thoughts,
+                        &format!("{msg} (saved to {})", rc_path.display()),
+                    );
+                }
+                Ok((msg, false)) => self.show_result(id, "/role", args, Ok(msg)),
+                Err(err) => self.tab_notice(id, NoticeLevel::Error, format!("{err:#}")),
+            }
+            return;
+        }
         let applied = apply_role_command(&mut settings, args)
             .and_then(|msg| save_settings_with_ui(&path, &settings, show_thoughts).map(|()| msg));
         match applied {
@@ -388,6 +404,19 @@ impl UiActor {
                 ))
             }
         } else if subcmd.eq_ignore_ascii_case("role") {
+            if crate::settings::is_role_candidate_list_subcommand(rest) {
+                let rc_path = crate::settings::default_role_candidates_path();
+                match crate::settings::apply_role_candidates_file_command(&rc_path, &settings, rest)
+                {
+                    Ok((msg, true)) => {
+                        let summary = format!("[role] {msg} (saved to {})", rc_path.display());
+                        self.apply_saved_settings(id, settings, show_thoughts, &summary);
+                    }
+                    Ok((msg, false)) => self.show_result(id, "/settings role", rest, Ok(msg)),
+                    Err(err) => self.tab_notice(id, NoticeLevel::Error, format!("{err:#}")),
+                }
+                return;
+            }
             apply_role_command(&mut settings, rest)
         } else if subcmd.eq_ignore_ascii_case("subagent") {
             apply_subagent_setting(&mut settings, rest)

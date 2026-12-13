@@ -70,6 +70,18 @@ impl SessionSwitcher {
     }
 
     pub async fn connect_initial(&self, guard: &WorkspaceGuard) -> anyhow::Result<AcpSession> {
+        self.connect_initial_with_events(guard, &self.base_config, self.events_tx.clone())
+            .await
+    }
+
+    /// Connects a fresh session using an explicit config and event channel, preserving remote
+    /// role/backend routing (used by oneshot quota failover retries).
+    pub async fn connect_initial_with_events(
+        &self,
+        guard: &WorkspaceGuard,
+        cfg: &HarnessConfig,
+        events_tx: mpsc::UnboundedSender<HarnessEvent>,
+    ) -> anyhow::Result<AcpSession> {
         if let Some(addr) = &self.remote_addr {
             let target = RemoteSubagentTarget {
                 server_addr: addr.clone(),
@@ -81,21 +93,15 @@ impl SessionSwitcher {
             AcpSession::connect_remote_target(
                 &target,
                 self.remote_backend_override,
-                &self.base_config,
+                cfg,
                 guard.clone(),
-                self.events_tx.clone(),
+                events_tx,
                 self.interactive,
                 0,
             )
             .await
         } else {
-            AcpSession::connect_local(
-                &self.base_config,
-                guard.clone(),
-                self.events_tx.clone(),
-                self.interactive,
-            )
-            .await
+            AcpSession::connect_local(cfg, guard.clone(), events_tx, self.interactive).await
         }
     }
 

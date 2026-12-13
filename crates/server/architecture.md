@@ -378,7 +378,7 @@ State is persisted next to `tokens.json` when a token store is configured; witho
 | `recordings/` | `index.jsonl`, shell `.cast` files, VNC `.vncrec` files |
 | `projects.json` | project registry (permission/escape policy) |
 | `provision.json` | provisioning requests and state |
-| `main_agent/` | Main Agent history, memory, `handoffs/`, `designs/<id>/`, `schedules.json`, `skills/` |
+| `main_agent/` | Main Agent history, memory, `handoffs/`, `designs/<id>/`, `schedules.json`, `skills/`, `role_candidates.json` (human-only, `0600`, write-protected by `WorkspaceGuard`) |
 | `telegram_media/` | short-lived private Telegram downloads (swept) |
 
 Writes use atomic owner-only replacement where the module owns the file. Task history finalises records left `running` by a server crash as `aborted (server restart)`.

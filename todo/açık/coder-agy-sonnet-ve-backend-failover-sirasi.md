@@ -42,11 +42,11 @@ Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanam�
 
 ## Yapılacaklar / Doğrulama
 
-- [ ] Tasarım danışmanlığı: Astra (`--backend codex`, advisor) — ayrıştırma kuralları, hesap/aile çakışması, router ile etkileşim, soğuma/geçiş, uzak `connect --role` yolu.
-- [ ] `settings.json` `role_candidates` + ayrıştırıcı (`RoleCandidate { backend: Family, account_pin: Option<String>, model: String, reasoning: Option<String> }`) + testler.
-- [ ] `resolve_role_with`: liste varsa adayları sırayla değerlendir (aile sağlığı + model kota grubu + hesap durumu); seçimde `account` pin'i ve `account_policy` ile uyum.
-- [ ] Canlı katalog eşleştirme (`role_catalog::select_role_model_from_catalog`); `agy` üzerinde Sonnet kimliğini doğrula.
-- [ ] In-band kota hatasında sonraki adaya geçiş (yerel ACP, subagent, uzak `connect --role` sunucu tarafı — `todo/biten/remote-connect-role-ve-hesap-yonlendirme.md`).
-- [ ] Görünürlük (`account usage -v`, `-h agent`) ve `/role` komutları.
-- [ ] Testler: sıralı tarama, backend girdileri (+ varsa açık hesap sabitleme sözdizimi), kota grubu bitince atlama (agy Gemini bitmiş ama Claude/GPT dolu → `agy/sonnet` seçilir), çalışma sırasında geçiş, katalogda olmayan aday, geriye uyum, açık `--backend/--model` önceliği.
-- [ ] Dokümanlar: `crates/harness-agent/architecture.md`, `mini_harness -h agent`.
+- [x] `settings.json` `role_candidates` + ayrıştırıcı (`RoleCandidate { backend, account, model, reasoning }`) + testler (`2b980a7`).
+- [x] `resolve_role_with_candidates` / `resolve_role_with_loaded_candidates`: liste varsa adayları sırayla değerlendir (aile sağlığı + model kota grubu + hesap durumu); seçimde `account` pin'i ve `account_policy` ile uyum (`2b980a7`).
+- [x] Canlı katalog eşleştirme (`role_catalog::select_role_model_from_catalog`) + `agy` Sonnet/Gemini grup ayrımı (`agy_quota_group_for_model`).
+- [x] In-band kota hatasında sonraki adaya/hesaba geçiş (yerel `-p`, uzak `connect -p`, subagent `exec.rs`, `oneshot.rs`).
+- [x] Görünürlük (`account usage -v` grup bazlı ağırlıklar + rol aday tablosu, `-h agent`) ve `mini_harness role` / `/role` komutları (subagent içi mutasyon reddi).
+- [x] Testler: sıralı tarama, backend girdileri + `@account` sabitleme, kota grubu bitince atlama (agy Gemini bitmiş ama Claude/GPT dolu → `agy/sonnet`), katalog eşleştirme, geriye uyum, açık `--backend/--model` önceliği, `account usage` grup tablosu.
+- [x] Dokümanlar: `crates/harness-agent/architecture.md`, `mini_harness -h agent`.
+- [ ] Canlı doğrulama: gerçek `agy` oturumunda Sonnet canlı katalog ID eşleşmesini ve in-band kota geçişini doğrula.

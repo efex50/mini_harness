@@ -124,6 +124,14 @@ Direct deterministic tool execution (no LLM turn):
   settings View or configure defaults (roles, compact-model, advisor, session caps):
            mini_harness settings
 
+  role     Inspect ordered role candidate lists (`coder`, `designer`, `fast`, `research`) and
+           their active source (`<config>/server/main_agent/role_candidates.json` ->
+           `settings.json` -> defaults):
+           mini_harness role                    # read-only candidate list & health status
+           mini_harness role coder list         # read-only list for one role
+           Mutations (`add`, `remove`, `move`, `clear`, `migrate`) are HUMAN-ONLY (refused
+           inside subagents; `role_candidates.json` is write-protected by WorkspaceGuard).
+
   update   Self-update is HUMAN-ONLY: `update source|binary|rollback` refuse inside subagents
            and agents must not run them. `mini_harness update status` and `mini_harness version
            [--json]` are read-only. An agent that needs a new build must request it through the

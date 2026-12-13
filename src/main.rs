@@ -641,6 +641,13 @@ enum Commands {
         action: Option<SettingsSubcommand>,
     },
 
+    /// Inspect or edit Main Agent role candidate lists (`role_candidates.json`; mutations are human-only)
+    Role {
+        /// Subcommand args, e.g. `coder list`, `coder add agy/sonnet-high [--at 1]`, `coder remove 2`, `coder move 2 1`, `coder clear`, `migrate [--force]`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Manage isolated provider accounts (human-only; refused inside subagents)
     #[cfg(any(feature = "client", feature = "server"))]
     Account {
@@ -1193,6 +1200,13 @@ async fn real_main() -> anyhow::Result<()> {
                 Some(switcher.connect_initial(&guard).await?)
             };
 
+            let retry_policy = OneshotQuotaRetry {
+                role: None,
+                explicit_backend: remote_backend_override.is_some(),
+                explicit_model: switcher.base_config.model.is_some(),
+                explicit_account: switcher.base_config.account.is_some(),
+                explicit_reasoning: switcher.base_config.reasoning.clone(),
+            };
             run_interactive_or_oneshot(
                 initial_session,
                 switcher,
@@ -1204,6 +1218,7 @@ async fn real_main() -> anyhow::Result<()> {
                 show_thoughts,
                 use_repl,
                 output_filter,
+                retry_policy,
             )
             .await
         }
@@ -1314,6 +1329,7 @@ async fn real_main() -> anyhow::Result<()> {
         #[cfg(feature = "server")]
         Some(Commands::TlsKeygen { out_dir, sans }) => run_tls_keygen(out_dir, sans),
         Some(Commands::Settings { action }) => run_settings_command(action),
+        Some(Commands::Role { args }) => run_role_cli(&args),
         #[cfg(any(feature = "client", feature = "server"))]
         Some(Commands::Account { action }) => account_cli::run(action).await,
         Some(Commands::Sessions { action }) => sessions_cli::run(action),
@@ -1377,6 +1393,13 @@ async fn real_main() -> anyhow::Result<()> {
                 };
                 let allowed_tools =
                     resolve_allowed_tools(cli.toolset, cli.tools.as_deref(), default_toolset)?;
+                let retry_policy = OneshotQuotaRetry {
+                    role: cli.role,
+                    explicit_backend: cli.backend.is_some(),
+                    explicit_model: cli.model.is_some(),
+                    explicit_account: cli.account.as_deref().is_some_and(|a| !a.trim().is_empty()),
+                    explicit_reasoning: cli.reasoning.clone(),
+                };
                 let config = HarnessConfig {
                     backend: resolved.backend,
                     custom_cmd: cli.cmd,
@@ -1421,6 +1444,7 @@ async fn real_main() -> anyhow::Result<()> {
                     cli.show_thoughts,
                     use_repl,
                     cli_output_filter,
+                    retry_policy,
                 )
                 .await
             }
@@ -1690,6 +1714,162 @@ fn apply_rtk_preference(enable: bool, disable: bool) {
 }
 
 #[cfg(feature = "client")]
+struct OneshotQuotaRetry {
+    role: Option<SubagentRole>,
+    explicit_backend: bool,
+    explicit_model: bool,
+    explicit_account: bool,
+    explicit_reasoning: Option<String>,
+}
+
+#[cfg(feature = "client")]
+const MAX_ONESHOT_QUOTA_ATTEMPTS: usize = 4;
+
+#[cfg(feature = "client")]
+#[allow(clippy::too_many_arguments)]
+async fn run_oneshot_with_quota_failover(
+    initial_session: Option<AcpSession>,
+    switcher: SessionSwitcher,
+    guard: &WorkspaceGuard,
+    events: tokio::sync::mpsc::UnboundedReceiver<mini_harness::acp::callbacks::HarnessEvent>,
+    prompt_text: String,
+    remote_addr: Option<&str>,
+    show_thoughts: bool,
+    output_filter: OutputFilter,
+    retry: OneshotQuotaRetry,
+) -> anyhow::Result<()> {
+    let mut cfg = switcher.base_config.clone();
+    let mut current_session = initial_session;
+    let mut current_events = Some(events);
+    let mut seen_accounts: Vec<String> = Vec::new();
+    let mut seen_targets: Vec<(BackendPreset, Option<String>, Option<String>)> = Vec::new();
+    let mut attempt = 0usize;
+
+    loop {
+        let (session, ev_rx) = match (current_session.take(), current_events.take()) {
+            (Some(s), Some(rx)) => (s, rx),
+            (None, Some(rx)) => (switcher.connect_initial(guard).await?, rx),
+            _ => {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let s = switcher
+                    .connect_initial_with_events(guard, &cfg, tx)
+                    .await?;
+                (s, rx)
+            }
+        };
+        if remote_addr.is_some() {
+            emit_remote_oneshot_status(&session, output_filter).await;
+        }
+        let used_backend = session.backend().to_string();
+        let used_account = session.account();
+        let res = run_oneshot(
+            session,
+            ev_rx,
+            prompt_text.clone(),
+            show_thoughts,
+            output_filter,
+        )
+        .await;
+        let err = match res {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        let Some(in_band) = err.downcast_ref::<mini_harness::accounts::InBandQuotaError>() else {
+            return Err(err);
+        };
+        attempt += 1;
+        if cfg.resume_session.is_some()
+            || cfg.custom_cmd.is_some()
+            || retry.explicit_account
+            || attempt >= MAX_ONESHOT_QUOTA_ATTEMPTS
+        {
+            return Err(err);
+        }
+        let failed_account = in_band.account.clone().or(used_account);
+        if let Some(ref acct) = failed_account
+            && !seen_accounts.iter().any(|a| a == acct)
+        {
+            seen_accounts.push(acct.clone());
+        }
+        seen_targets.push((cfg.backend, cfg.model.clone(), failed_account.clone()));
+
+        if remote_addr.is_some() {
+            // Remote server already recorded the cooldown; reconnect to pick next account/candidate.
+            eprintln!(
+                "[quota] {used_backend} hit quota ({}); retrying on next eligible remote account/candidate...",
+                in_band.warning
+            );
+            continue;
+        }
+
+        let mut next_cfg = cfg.clone();
+        if retry.role.is_some() && !retry.explicit_backend && !retry.explicit_model {
+            let settings = load_settings();
+            if let Ok(resolved) = resolve_root_target_with_candidates(
+                retry.role,
+                None,
+                None,
+                None,
+                retry.explicit_reasoning.as_deref(),
+                &settings,
+                roles::local_candidate_health,
+            ) {
+                next_cfg.backend = resolved.backend;
+                next_cfg.model = resolved.model;
+                next_cfg.reasoning = resolved.reasoning;
+                next_cfg.account = resolved.account;
+                next_cfg.role_fallback = resolved.role_fallback;
+            }
+        }
+
+        let same_target = next_cfg.backend == cfg.backend && next_cfg.model == cfg.model;
+        if same_target {
+            if failed_account.is_none() || next_cfg.account.is_some() {
+                return Err(err);
+            }
+            let has_other_account = mini_harness::accounts::AccountStore::open_for_runtime()
+                .ok()
+                .and_then(|store| {
+                    let strategy = load_settings().account_strategy;
+                    mini_harness::accounts::select_with_hint(
+                        &store,
+                        next_cfg.backend,
+                        None,
+                        None,
+                        strategy,
+                        &seen_accounts,
+                        Some(&mini_harness::accounts::AffinityHint {
+                            cwd: Some(next_cfg.cwd.clone()),
+                            model: next_cfg.model.clone(),
+                            parent_account: None,
+                        }),
+                    )
+                    .ok()
+                })
+                .and_then(|sel| sel.account)
+                .is_some();
+            if !has_other_account {
+                return Err(err);
+            }
+        } else if seen_targets.iter().any(|(b, m, a)| {
+            *b == next_cfg.backend
+                && *m == next_cfg.model
+                && (*a == next_cfg.account || next_cfg.account.is_none())
+        }) {
+            return Err(err);
+        }
+
+        eprintln!(
+            "[quota] {used_backend}/{} hit quota; retrying on {}/{}...",
+            cfg.model.as_deref().unwrap_or("default"),
+            next_cfg.backend,
+            next_cfg.model.as_deref().unwrap_or("default"),
+        );
+        cfg = next_cfg;
+    }
+}
+
+#[cfg(feature = "client")]
 #[allow(clippy::too_many_arguments)]
 async fn run_interactive_or_oneshot(
     initial_session: Option<AcpSession>,
@@ -1702,17 +1882,21 @@ async fn run_interactive_or_oneshot(
     show_thoughts: bool,
     use_repl: bool,
     output_filter: OutputFilter,
+    retry: OneshotQuotaRetry,
 ) -> anyhow::Result<()> {
     if let Some(prompt_text) = prompt {
-        let session = match initial_session {
-            Some(s) => s,
-            None => switcher.connect_initial(&guard).await?,
-        };
-        drop(switcher);
-        if remote_addr.is_some() {
-            emit_remote_oneshot_status(&session, output_filter).await;
-        }
-        return run_oneshot(session, events, prompt_text, show_thoughts, output_filter).await;
+        return run_oneshot_with_quota_failover(
+            initial_session,
+            switcher,
+            &guard,
+            events,
+            prompt_text,
+            remote_addr.as_deref(),
+            show_thoughts,
+            output_filter,
+            retry,
+        )
+        .await;
     }
 
     if use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()) {
@@ -1735,15 +1919,18 @@ async fn run_interactive_or_oneshot(
     if stdin_prompt.trim().is_empty() {
         bail!("No prompt provided (use --prompt, --repl, pipe stdin, or run in a TTY)");
     }
-    let session = match initial_session {
-        Some(s) => s,
-        None => switcher.connect_initial(&guard).await?,
-    };
-    drop(switcher);
-    if remote_addr.is_some() {
-        emit_remote_oneshot_status(&session, output_filter).await;
-    }
-    run_oneshot(session, events, stdin_prompt, show_thoughts, output_filter).await
+    run_oneshot_with_quota_failover(
+        initial_session,
+        switcher,
+        &guard,
+        events,
+        stdin_prompt,
+        remote_addr.as_deref(),
+        show_thoughts,
+        output_filter,
+        retry,
+    )
+    .await
 }
 
 async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
@@ -2346,6 +2533,42 @@ fn run_tls_keygen(out_dir: PathBuf, sans: Vec<String>) -> anyhow::Result<()> {
         "  mini_harness fleet -s 127.0.0.1:7878 --tls-ca {} list",
         cert_path.display()
     );
+    Ok(())
+}
+
+fn run_role_cli(args: &[String]) -> anyhow::Result<()> {
+    let settings = load_settings();
+    if args.is_empty() {
+        let loaded = mini_harness::settings::load_effective_role_candidates(&settings);
+        let store = mini_harness::accounts::AccountStore::open_default().ok();
+        let report =
+            roles::format_role_candidates_report(&settings, &loaded, |backend, model, acct| {
+                roles::candidate_health_in_store(store.as_ref(), backend, model, acct)
+            });
+        print!("{report}");
+        return Ok(());
+    }
+    let joined = args.join(" ");
+    let is_read_only = args.len() == 2 && args[1].eq_ignore_ascii_case("list");
+    if !is_read_only && mini_harness::tools::subagent::current_depth_from_env() > 0 {
+        bail!("role candidate mutations are human-only; refusing inside a subagent");
+    }
+    if mini_harness::settings::is_role_candidate_list_subcommand(&joined) {
+        let rc_path = mini_harness::settings::default_role_candidates_path();
+        let (msg, wrote) = mini_harness::settings::apply_role_candidates_file_command(
+            &rc_path, &settings, &joined,
+        )?;
+        if wrote {
+            println!("{msg} (saved to {})", rc_path.display());
+        } else {
+            println!("{msg}");
+        }
+        return Ok(());
+    }
+    let mut settings = settings;
+    let msg = mini_harness::settings::apply_role_command(&mut settings, &joined)?;
+    let path = save_settings(&settings)?;
+    println!("{msg} (saved to {})", path.display());
     Ok(())
 }
 

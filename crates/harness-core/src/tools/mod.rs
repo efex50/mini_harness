@@ -936,6 +936,9 @@ impl WorkspaceGuard {
         if crate::paths::is_telegram_path(canonical) {
             bail!("access to telegram directory is forbidden: {raw}");
         }
+        if access == ScopeAccess::Write && crate::paths::is_role_candidates_path(canonical) {
+            bail!("refusing write to protected role candidates file: {raw}");
+        }
         if access == ScopeAccess::Write && !allow_skill_write && is_protected_skill_path(canonical)
         {
             bail!("refusing write to protected harness skill path: {raw}");
@@ -1369,6 +1372,41 @@ mod tests {
             WorkspaceGuard::new(accounts.join("alice"), false)
                 .err()
                 .unwrap(),
+        );
+    }
+
+    #[test]
+    fn role_candidates_json_is_write_protected_even_with_allow_outside() {
+        let _lock = crate::paths::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = base.join("ws");
+        let main_agent = base.join("cfg/server/main_agent");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&main_agent).unwrap();
+        let rc_file = main_agent.join(crate::paths::ROLE_CANDIDATES_FILE);
+        std::fs::write(&rc_file, "{}").unwrap();
+
+        let _env = EnvGuard::set(crate::paths::ROLE_CANDIDATES_PATH_ENV, &rc_file);
+        let guard = WorkspaceGuard::new(ws, true).unwrap();
+        let err = guard
+            .resolve_for_write(rc_file.to_str().unwrap())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("protected role candidates file"),
+            "unexpected error: {err}"
+        );
+
+        // Also denied for a non-existent file under an alternate main_agent directory.
+        let other = base.join("custom/main_agent/role_candidates.json");
+        let err2 = guard
+            .resolve_for_write(other.to_str().unwrap())
+            .unwrap_err();
+        assert!(
+            err2.to_string().contains("protected role candidates file"),
+            "unexpected error: {err2}"
         );
     }
 

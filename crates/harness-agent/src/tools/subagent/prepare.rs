@@ -40,6 +40,10 @@ pub(super) struct PreparedRun {
     pub(super) remote_role: Option<String>,
     /// Explicit backend override only (`None` lets the remote server resolve role/default).
     pub(super) remote_backend_override: Option<BackendPreset>,
+    /// Original subagent arguments (used to re-resolve role candidates on in-band quota failover).
+    pub(super) original_args: SubagentArgs,
+    /// Inherited parent tool allowlist (used when re-preparing on in-band quota failover).
+    pub(super) parent_allowed_tools: Option<Vec<String>>,
 }
 
 pub(super) struct Forward {
@@ -333,7 +337,7 @@ pub(super) fn prepare_run_with_allowed(
     }
 
     let cli_tools = super::super::Toolset::Cli.harness_tools();
-    let child_allowed_tools = match parent_allowed_tools {
+    let child_allowed_tools = match parent_allowed_tools.as_ref() {
         Some(parent) => {
             let normalized: Vec<String> = parent
                 .iter()
@@ -431,6 +435,8 @@ pub(super) fn prepare_run_with_allowed(
         account_policy,
         remote_role,
         remote_backend_override,
+        original_args: args.clone(),
+        parent_allowed_tools,
     })
 }
 

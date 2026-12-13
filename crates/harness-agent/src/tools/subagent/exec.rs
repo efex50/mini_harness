@@ -240,8 +240,133 @@ pub(super) async fn execute_prepared_run(
     result
 }
 
+const MAX_QUOTA_FAILOVER_ATTEMPTS: usize = 4;
+
 pub(super) async fn execute_admitted(
-    prepared: PreparedRun,
+    mut prepared: PreparedRun,
+    bg_job: Option<Arc<BackgroundSubagentJob>>,
+    task_id: u64,
+    progress_tx: Option<mpsc::Sender<BrokerProgress>>,
+    used: &mut crate::acp::TokenUsage,
+) -> anyhow::Result<String> {
+    let mut seen_accounts: Vec<String> = Vec::new();
+    let mut seen_candidates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut attempt = 0usize;
+
+    loop {
+        let prev_backend = prepared.backend_label.clone();
+        let prev_model = prepared.requested_model.clone();
+        let prev_pin = prepared.config.account.clone();
+        let mut attempt_used = crate::acp::TokenUsage::default();
+        let res = execute_admitted_once(
+            &prepared,
+            bg_job.clone(),
+            task_id,
+            progress_tx.clone(),
+            &mut attempt_used,
+        )
+        .await;
+        used.add(&attempt_used);
+
+        let err = match res {
+            Ok(output) => return Ok(output),
+            Err(err) => err,
+        };
+        let Some(in_band) = err.downcast_ref::<crate::accounts::InBandQuotaError>() else {
+            return Err(err);
+        };
+        attempt += 1;
+        if prepared.has_resume
+            || prepared.config.custom_cmd.is_some()
+            || attempt >= MAX_QUOTA_FAILOVER_ATTEMPTS
+        {
+            return Err(err);
+        }
+        let failed_account = in_band.account.clone().or(prev_pin.clone());
+        if let Some(ref acct) = failed_account
+            && !seen_accounts.iter().any(|a| a == acct)
+        {
+            seen_accounts.push(acct.clone());
+        }
+        seen_candidates.push((
+            prev_backend.clone(),
+            prev_model.clone(),
+            failed_account.clone(),
+        ));
+
+        let Ok(mut next) = prepare_run_with_allowed(
+            &prepared.parent_guard,
+            &prepared.original_args,
+            prepared.next_depth.saturating_sub(1),
+            prepared.remote.clone(),
+            prepared.parent_allowed_tools.clone(),
+        ) else {
+            return Err(err);
+        };
+        next.parent_task = prepared.parent_task;
+        next.context = prepared.context.clone();
+
+        let same_backend_model =
+            next.backend_label == prev_backend && next.requested_model == prev_model;
+        if same_backend_model {
+            if prepared.original_args.account.is_some()
+                || (prepared.remote.is_none() && failed_account.is_none())
+            {
+                return Err(err);
+            }
+            if prepared.remote.is_none() {
+                let has_other_account = crate::accounts::AccountStore::open_for_runtime()
+                    .ok()
+                    .and_then(|store| {
+                        let strategy = crate::settings::load_settings().account_strategy;
+                        crate::accounts::select_with_hint(
+                            &store,
+                            next.config.backend,
+                            None,
+                            None,
+                            strategy,
+                            &seen_accounts,
+                            Some(&crate::accounts::AffinityHint {
+                                cwd: Some(next.config.cwd.clone()),
+                                model: next.config.model.clone(),
+                                parent_account: None,
+                            }),
+                        )
+                        .ok()
+                    })
+                    .and_then(|sel| sel.account)
+                    .is_some();
+                if !has_other_account {
+                    return Err(err);
+                }
+            }
+        } else if seen_candidates.iter().any(|(b, m, a)| {
+            *b == next.backend_label
+                && *m == next.requested_model
+                && (*a == next.config.account || next.config.account.is_none())
+        }) {
+            return Err(err);
+        }
+
+        let failover_note = format!(
+            "quota failover after {prev_backend}/{} -> {}/{}",
+            prev_model.as_deref().unwrap_or("default"),
+            next.backend_label,
+            next.requested_model.as_deref().unwrap_or("default"),
+        );
+        match &mut next.selection.note {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&failover_note);
+            }
+            None => next.selection.note = Some(failover_note),
+        }
+        prepared = next;
+    }
+}
+
+async fn execute_admitted_once(
+    prepared: &PreparedRun,
     bg_job: Option<Arc<BackgroundSubagentJob>>,
     task_id: u64,
     progress_tx: Option<mpsc::Sender<BrokerProgress>>,
@@ -636,6 +761,13 @@ pub(super) async fn execute_admitted(
 
             let elapsed_ms = started.elapsed().as_millis();
             let snapshot = collected.lock().await;
+            if err
+                .downcast_ref::<crate::accounts::InBandQuotaError>()
+                .is_some()
+            {
+                // Preserve typed InBandQuotaError so outer failover loops can rotate accounts/candidates.
+                return Err(err);
+            }
             if snapshot.agent_output.trim().is_empty() && snapshot.errors.is_empty() {
                 return Err(err.context(format!("subagent `{backend_label}` failed")));
             }

@@ -34,7 +34,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::router::{CacheRobinTuning, is_healthy_quota, rendezvous_score, usable_candidates};
+use super::router::{
+    CacheRobinTuning, active_cooldown_for_model, is_healthy_quota, rendezvous_score,
+    usable_candidates,
+};
 use super::usage::{
     QuotaWindows, exhausted_accounts, fresh_quota_scores_for_model, fresh_quota_windows_for_model,
 };
@@ -313,9 +316,16 @@ pub fn explain_cache_robin(
     let mut family_accounts: Vec<&Account> =
         accounts.iter().filter(|a| a.backend == family).collect();
     family_accounts.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
-    let candidates: Vec<&Account> =
-        usable_candidates(family, &family_accounts, &state, now, &[], &exhausted, model_hint)
-            .unwrap_or_default();
+    let candidates: Vec<&Account> = usable_candidates(
+        family,
+        &family_accounts,
+        &state,
+        now,
+        &[],
+        &exhausted,
+        model_hint,
+    )
+    .unwrap_or_default();
     let view = build_pool_view(&candidates, &quota_scores, &tuning);
 
     let mut rows: Vec<AccountWeightRow> = family_accounts
@@ -333,7 +343,7 @@ pub fn explain_cache_robin(
                 .and_then(|w| w.reset_7d_at)
                 .filter(|&reset| reset > now)
                 .map(|reset| (reset - now) as f64 / 3600.0);
-            let cooling = state.cooldowns.get(name).is_some_and(|&t| t > now);
+            let cooling = active_cooldown_for_model(account, &state, now, model_hint).is_some();
             let note = if !account.enabled {
                 "disabled".to_string()
             } else if cooling {
@@ -414,7 +424,17 @@ pub fn format_cache_robin_weights(
     rows: &[AccountWeightRow],
     tuning: &CacheRobinTuning,
 ) -> String {
-    let mut out = format!("Routing weights (cache_robin, {}):\n", family.label());
+    format_cache_robin_weights_titled(family.label(), rows, tuning)
+}
+
+/// Compact aligned text table of `rows` with an explicit group title (e.g. `"agy / gemini"` or
+/// `"agy / claude/gpt"`).
+pub fn format_cache_robin_weights_titled(
+    title: &str,
+    rows: &[AccountWeightRow],
+    tuning: &CacheRobinTuning,
+) -> String {
+    let mut out = format!("Routing weights (cache_robin, {title}):\n");
     if !tuning.weighted {
         out.push_str("  weighting off: legacy round-robin\n");
     }

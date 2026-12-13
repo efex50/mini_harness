@@ -6,6 +6,15 @@ use std::path::{Path, PathBuf};
 /// Overrides the accounts directory when set to a non-empty value.
 pub const ACCOUNTS_DIR_ENV: &str = "MINI_HARNESS_ACCOUNTS_DIR";
 
+/// Overrides the config directory when set to a non-empty value.
+pub const CONFIG_DIR_ENV: &str = "MINI_HARNESS_CONFIG_DIR";
+
+/// Overrides the Main Agent role candidates JSON file path when set to a non-empty value.
+pub const ROLE_CANDIDATES_PATH_ENV: &str = "MINI_HARNESS_ROLE_CANDIDATES_PATH";
+
+/// Filename for the human-owned Main Agent role candidate list.
+pub const ROLE_CANDIDATES_FILE: &str = "role_candidates.json";
+
 /// Serializes unit tests in this crate that temporarily mutate process-wide environment variables.
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -33,6 +42,72 @@ pub fn accounts_dir() -> Option<PathBuf> {
     )
 }
 
+/// Base harness config directory, or `None` when no location can be determined.
+///
+/// Resolution order: `$MINI_HARNESS_CONFIG_DIR` when non-empty, then
+/// `$XDG_CONFIG_HOME/mini_harness` when `XDG_CONFIG_HOME` is an absolute path, then
+/// `$HOME/.config/mini_harness` when `HOME` is non-empty. Never falls back to a temporary dir.
+pub fn config_dir() -> Option<PathBuf> {
+    resolve_config_dir(
+        std::env::var_os(CONFIG_DIR_ENV),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Primary Main Agent role candidate list path:
+/// `$MINI_HARNESS_ROLE_CANDIDATES_PATH`, else `<config_dir>/server/main_agent/role_candidates.json`.
+pub fn main_agent_role_candidates_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os(ROLE_CANDIDATES_PATH_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(override_path);
+    }
+    config_dir().map(|d| {
+        d.join("server")
+            .join("main_agent")
+            .join(ROLE_CANDIDATES_FILE)
+    })
+}
+
+/// Alternate Main Agent role candidate list path used by default `serve` layouts without a
+/// `server/` subdirectory: `<config_dir>/main_agent/role_candidates.json`.
+pub fn fallback_main_agent_role_candidates_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("main_agent").join(ROLE_CANDIDATES_FILE))
+}
+
+/// True when `path` points to a human-owned Main Agent `role_candidates.json` file.
+///
+/// Matches the configured primary/fallback paths (and their canonicalized equivalents), the
+/// equivalent `<data_dir>` locations, and any `<...>/main_agent/role_candidates.json` path so
+/// custom `--token-store` layouts are also write-protected against LLM/subagent mutations.
+pub fn is_role_candidates_path(path: &Path) -> bool {
+    if matches_file_or_canonical(path, main_agent_role_candidates_path())
+        || matches_file_or_canonical(path, fallback_main_agent_role_candidates_path())
+        || matches_file_or_canonical(
+            path,
+            data_dir().map(|d| {
+                d.join("server")
+                    .join("main_agent")
+                    .join(ROLE_CANDIDATES_FILE)
+            }),
+        )
+        || matches_file_or_canonical(
+            path,
+            data_dir().map(|d| d.join("main_agent").join(ROLE_CANDIDATES_FILE)),
+        )
+    {
+        return true;
+    }
+    path.file_name().and_then(|n| n.to_str()) == Some(ROLE_CANDIDATES_FILE)
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("main_agent")
+}
+
 /// Directory holding Telegram state (including `acl.json`), or `None` when no data directory
 /// can be determined.
 pub fn telegram_dir() -> Option<PathBuf> {
@@ -57,6 +132,29 @@ fn is_within_dir_or_canonical(path: &Path, dir: Option<PathBuf>) -> bool {
     };
     is_within(path, &dir)
         || canonicalize_lenient(&dir).is_some_and(|canonical| is_within(path, &canonical))
+}
+
+fn matches_file_or_canonical(path: &Path, target: Option<PathBuf>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    path == target || canonicalize_lenient(&target).is_some_and(|canonical| path == canonical)
+}
+
+fn resolve_config_dir(
+    override_dir: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    let non_empty = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = non_empty(override_dir) {
+        return Some(dir);
+    }
+    if let Some(xdg) = non_empty(xdg_config_home).filter(|p| p.is_absolute()) {
+        return Some(xdg.join("mini_harness"));
+    }
+    let home = non_empty(home)?;
+    Some(home.join(".config/mini_harness"))
 }
 
 fn resolve_data_dir(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
@@ -166,5 +264,35 @@ mod tests {
         // Missing accounts dir under a symlinked parent keeps its missing tail.
         let missing = canonicalize_lenient(&base.join("home_link/new/accounts")).unwrap();
         assert_eq!(missing, real.join("new/accounts"));
+    }
+
+    #[test]
+    fn resolve_config_dir_and_role_candidates_detection() {
+        assert_eq!(
+            resolve_config_dir(os("/cfg"), os("/x"), os("/h")),
+            Some(PathBuf::from("/cfg"))
+        );
+        assert_eq!(
+            resolve_config_dir(os(""), os("/x"), os("/h")),
+            Some(PathBuf::from("/x/mini_harness"))
+        );
+        assert_eq!(
+            resolve_config_dir(None, os("rel"), os("/h")),
+            Some(PathBuf::from("/h/.config/mini_harness"))
+        );
+        assert_eq!(resolve_config_dir(None, None, None), None);
+
+        assert!(is_role_candidates_path(Path::new(
+            "/home/u/.config/mini_harness/server/main_agent/role_candidates.json"
+        )));
+        assert!(is_role_candidates_path(Path::new(
+            "/srv/custom/main_agent/role_candidates.json"
+        )));
+        assert!(!is_role_candidates_path(Path::new(
+            "/srv/custom/other/role_candidates.json"
+        )));
+        assert!(!is_role_candidates_path(Path::new(
+            "/srv/custom/main_agent/notes.md"
+        )));
     }
 }

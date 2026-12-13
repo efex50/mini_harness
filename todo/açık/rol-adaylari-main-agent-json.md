@@ -25,9 +25,10 @@ Rol aday listesi (`coder`, `designer`, `fast`, `research` için `backend/model-s
 
 ## Yapılacaklar / Doğrulama
 
-- [ ] `role_candidates.json` okuyucu/yazıcı (server + harness-agent ortak yol çözümü `harness_core::paths`).
-- [ ] Öncelik sırası: Main Agent JSON → `settings.json` → varsayılanlar; testleri.
-- [ ] `WorkspaceGuard` yazma reddi + test; Main Agent/subagent erişimsizliği.
-- [ ] CLI `/role` komutları dosyaya yazsın; Telegram/Web Admin düzenleme (step-up).
-- [ ] `account usage -v` / `-h agent` listenin kaynağını göstersin (`main_agent json` / `settings.json` / varsayılan).
-- [ ] Dokümanlar: `crates/server/architecture.md`, `crates/harness-agent/architecture.md`.
+- [x] `role_candidates.json` okuyucu/yazıcı (0600, symlink reddi, atomik rename, server + harness-agent ortak yol çözümü `harness_core::paths`).
+- [x] Öncelik sırası: Main Agent JSON → `settings.json` → varsayılanlar; bozuk dosyada uyarı + fail-open düşüş; testleri.
+- [x] `WorkspaceGuard` yazma reddi + test; `mini_harness role` mutasyonları subagent içinde reddedilir.
+- [x] CLI `mini_harness role` + `role migrate` ve REPL/Neovim `/role` aday listesi komutları `role_candidates.json`'a yazar.
+- [x] `account usage -v` / `mini_harness role` / `-h agent` listenin kaynağını gösterir (`main_agent json` / `settings.json` / `default`).
+- [x] Dokümanlar: `crates/server/architecture.md`, `crates/harness-agent/architecture.md`.
+- [ ] Telegram Admin DM `/role` + Web Admin step-up düzenleme ekranı (sonraki faz).

@@ -343,13 +343,15 @@ async fn usage_cmd(name: Option<&str>, json_out: bool, verbose: bool) -> Result<
     );
     if verbose {
         print_cache_robin_weights(&store, &rows, now_unix);
+        print_role_candidates_summary(&store);
     }
     Ok(())
 }
 
 /// Prints the weighted `cache_robin` routing table per account family when that strategy is
-/// active. Display only: reads the registry, state and cached quota, never credentials; errors
-/// are ignored.
+/// active. For `agy`, prints separate tables for the independent `gemini` and `claude/gpt`
+/// quota groups so displayed 5h/7d percentages and exhausted/cooling states match actual routing.
+/// Display only: reads the registry, state and cached quota, never credentials; errors are ignored.
 fn print_cache_robin_weights(store: &AccountStore, rows: &[accounts::AccountUsage], now_unix: u64) {
     let settings = mini_harness::settings::load_settings();
     if settings.account_strategy != accounts::AccountStrategy::CacheRobin {
@@ -363,16 +365,42 @@ fn print_cache_robin_weights(store: &AccountStore, rows: &[accounts::AccountUsag
         }
     }
     for family in families {
-        if let Ok(weights) = accounts::explain_cache_robin(store, family, None, now_unix, tuning)
-            && !weights.is_empty()
-        {
-            println!();
-            print!(
-                "{}",
-                accounts::format_cache_robin_weights(family, &weights, &tuning)
-            );
+        let groups: &[(&str, Option<&str>)] = match family {
+            AccountBackend::Agy => &[
+                ("agy / gemini", Some("gemini-4-hydrogen")),
+                ("agy / claude/gpt", Some("sonnet")),
+            ],
+            _ => &[(family.label(), None)],
+        };
+        for &(title, model_hint) in groups {
+            if let Ok(weights) =
+                accounts::explain_cache_robin(store, family, model_hint, now_unix, tuning)
+                && !weights.is_empty()
+            {
+                println!();
+                print!(
+                    "{}",
+                    accounts::format_cache_robin_weights_titled(title, &weights, &tuning)
+                );
+            }
         }
     }
+}
+
+/// Prints the effective role candidate lists (`coder`, `designer`, `fast`, `research`), their
+/// source (`main_agent json` / `settings.json` / `default`), per-candidate status, and active pick.
+fn print_role_candidates_summary(store: &AccountStore) {
+    let settings = mini_harness::settings::load_settings();
+    let loaded = mini_harness::settings::load_effective_role_candidates(&settings);
+    let report = mini_harness::tools::roles::format_role_candidates_report(
+        &settings,
+        &loaded,
+        |backend, model, acct| {
+            mini_harness::tools::roles::candidate_health_in_store(Some(store), backend, model, acct)
+        },
+    );
+    println!();
+    print!("{report}");
 }
 
 /// Launch specification for an unrestricted interactive account CLI (`claude`, `agy`, or `codex`).
