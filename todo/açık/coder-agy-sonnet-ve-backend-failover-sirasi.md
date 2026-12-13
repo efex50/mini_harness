@@ -1,22 +1,51 @@
-# Coder Rolüne `agy/sonnet` Adayları ve Kota Bitince Backend Geçiş Sırası
+# Rol Aday Listeleri (`role_candidates`): `hesap|aile/model-seviye` Sıralı Seçim ve Kota Geçişi
 
 - **Durum:** açık
-- **Tarih:** 2026-12-12
+- **Tarih:** 2026-12-12 (2026-12-13: kullanıcının liste tasarımıyla genişletildi)
 
 ## Bağlam
 
-`coder` rolü bugün backend başına tek model eşliyor (`crates/harness-agent/src/tools/roles.rs`: `coder/agy = gemini-4-hydrogen (xhigh)`, `coder/claude = sonnet (high)`). `agy` üzerinden Claude Sonnet modeli de kullanılabildiği hâlde coder rolünde aday değil. Kota bittiğinde rol çözümü hesap/backend sağlığına göre bir backend seçiyor, ama "önce agy içinde kal, en son claude'a geç" gibi açık bir **öncelik sırası** yok.
+Bugünkü seçim (`crates/harness-agent/src/tools/roles.rs`) üç ayrı adım:
+1. **Backend sırası** koda gömülü (`role_candidate_backends`): varsayılan `agy` önce, sonra `claude → opencode → codex`; `subagent_default_backend = "auto"` ise fast için `agy → claude → opencode → codex`, diğerleri `claude → agy → opencode → codex`. Soğumadaki/kurulu olmayan backend atlanır.
+2. **Model:** (rol, backend) başına **tek** model (`settings.rs` `default_role_model`; `subagent_roles` ile değiştirilebilir ama yine tek).
+3. **Hesap:** backend seçildikten sonra router (`cache_robin`) o ailenin hesapları arasından seçer; rol karışmaz.
 
-İstenen (kullanıcı, 2026-12-12):
-1. `agy/sonnet` (agy backend'i üzerinden Sonnet) **coder backend adayı** olarak eklensin.
-2. Kota bittiğinde geçiş sırası: **önce diğer `agy`/`sonnet` adaylarına** (aynı backend'in diğer hesapları ve diğer agy modeli), **en son `claude` backend'ine** geçilsin.
+Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanamıyor; agy'nin `agy/claude` kotası yalnız elle `--backend agy --model sonnet` ile kullanılıyor.
+
+## İstenen (kullanıcı)
+
+- 2026-12-12: `agy/sonnet` coder adayı olsun; kota bitince önce diğer agy/sonnet adayları, **en son `claude`**.
+- 2026-12-13: Her rol için **sıralı aday listesi**, ör. `["efe/sonnet5.5-high", "efe-gemini/hydrogen-low", "efe-gpt/sol5.2-high"]`; yeni aday eklemek tek satır olsun (ör. `"efe-gemini/sonnet5.5-high"`). Aynı mekanizma **coder, designer, fast** (ve research) için.
+
+## Tasarım Taslağı
+
+```jsonc
+// settings.json
+"role_candidates": {
+  "coder":    ["efe/sonnet-high", "agy/sonnet-high", "agy/hydrogen-xhigh", "efe-gpt/sol-high"],
+  "designer": ["agy/neon-high", "efe/opus-high", "codex/astra-high"],
+  "fast":     ["agy/hydrogen-low", "efe/haiku-medium", "codex/luna-medium"]
+}
+```
+
+- **Girdi biçimi:** `<hedef>/<model>[-<seviye>]`
+  - `<hedef>` = **hesap adı** (`efe-gemini`: o hesaba sabitlenir) **veya aile/backend** (`agy`, `claude`, `chatgpt`/`codex`, `opencode`: ailedeki uygun hesabı router kotaya göre seçer → hesaplar arası dağıtım korunur). Hesap adı ile aile adı çakışırsa hesap öncelikli + uyarı (ya da `account:`/`family:` öneki — tasarımda karar).
+  - `<model>` kısa ad (`sonnet`, `sol`, `luna`, `hydrogen`) → o backend'in **canlı model kataloğunda** eşleştirilir (`role_catalog`); tam kimlik de yazılabilir (`gpt-6.2-sol`, `gemini-4-hydrogen`). Katalogda yoksa aday **atlanır** (hata değil, not düşülür).
+  - `<seviye>` yoksa rolün varsayılan reasoning'i. Model adlarındaki `-` ile karışmaması için ayrıştırma: son `-` sonrası bilinen seviye kümesindeyse (`low|medium|high|xhigh|max|ultra|persistent|minimal`) seviye sayılır.
+- **Seçim algoritması:** liste sırayla taranır; aday atlanır eğer: hesap kapalı / girişi düşmüş / soğumada, ya da **o modelin kota grubu** bitmiş (agy'de Sonnet için `Claude/GPT` grubu, Hydrogen için `Gemini` grubu — `chosen_window_buckets` model ipucuyla zaten grup seçiyor). İlk uygun aday kazanır.
+- **Çalışma sırasında kota hatası** (agy `⚠ Individual quota reached`, çıkış 75 — `bug/006`; Claude/Codex limit hataları): o aday soğumaya alınır, **listedeki bir sonraki adaya** geçilir (aynı ailenin diğer hesapları `aile/…` girdisinde router tarafından zaten denenir).
+- **Geriye uyum:** `role_candidates` tanımlı değilse bugünkü sistem aynen çalışır; eski `subagent_roles` tek-model biçimi okunmaya devam eder. Açık `--backend` / `--model` / `--account` verilirse liste devre dışı.
+- **Görünürlük:** `mini_harness account usage -v` ve `-h agent`: her rolün listesi, her adayın durumu (uygun / kota bitti / kapalı / katalogda yok) ve seçilen aday.
+- **Komutlar:** `/role coder list`, `/role coder add <girdi> [--at N]`, `/role coder remove <N|girdi>`, `/role coder move <N> <M>`; Telegram/Web/Neovim ayar ekranları sonra.
+- **Güvenlik:** liste yalnız insan tarafından düzenlenir (`settings.json`, CLI, Admin + step-up); LLM/subagent değiştiremez. Hesap sabitlemesi mevcut `account` pin kurallarını (aile uyumu, kapalı hesap reddi) kullanır.
 
 ## Yapılacaklar / Doğrulama
 
-- [ ] Rol kataloğunda bir rol için **sıralı aday listesi** desteği: örn. `coder = [agy:gemini-4-hydrogen, agy:sonnet, claude:sonnet]` (`settings.json` `subagent_roles` ile özelleştirilebilir; eski tek-model biçimi geriye uyumlu okunmalı).
-- [ ] `agy` üzerinde Sonnet model kimliğini canlı katalogdan doğrula (`role_catalog::select_role_model_from_catalog`); katalogda yoksa aday atlansın, hata vermesin.
-- [ ] Geçiş sırası: aday listesinde sırayla ilerle; her aday için önce aynı backend'in sağlıklı diğer hesapları (`cache_robin` ağırlıklı seçim) denenir, aile tamamen soğumadaysa/kotası bittiyse bir sonraki adaya geçilir; `claude` backend'i en son.
-- [ ] Bu sıra hem başlangıç seçiminde (`resolve_role_with` + `accounts::family_health`) hem de in-band kota hatasında (agy `⚠ Individual quota reached`, çıkış kodu 75; bkz. `bug/006`) uygulansın.
-- [ ] Uzak `connect --role coder` (bkz. `todo/biten/remote-connect-role-ve-hesap-yonlendirme.md`) sunucu tarafında aynı sırayı kullansın.
-- [ ] `mini_harness account usage` / `-h agent` çıktısında rolün aday sırası ve hangisinin seçildiği görünsün.
-- [ ] Testler: aday sırası, agy ailesi soğumadayken agy/sonnet → claude geçişi, eski `subagent_roles` biçimiyle geriye uyumluluk.
+- [ ] Tasarım danışmanlığı: Astra (`--backend codex`, advisor) — ayrıştırma kuralları, hesap/aile çakışması, router ile etkileşim, soğuma/geçiş, uzak `connect --role` yolu.
+- [ ] `settings.json` `role_candidates` + ayrıştırıcı (`RoleCandidate { target: Account|Family, model: String, reasoning: Option<String> }`) + testler.
+- [ ] `resolve_role_with`: liste varsa adayları sırayla değerlendir (aile sağlığı + model kota grubu + hesap durumu); seçimde `account` pin'i ve `account_policy` ile uyum.
+- [ ] Canlı katalog eşleştirme (`role_catalog::select_role_model_from_catalog`); `agy` üzerinde Sonnet kimliğini doğrula.
+- [ ] In-band kota hatasında sonraki adaya geçiş (yerel ACP, subagent, uzak `connect --role` sunucu tarafı — `todo/biten/remote-connect-role-ve-hesap-yonlendirme.md`).
+- [ ] Görünürlük (`account usage -v`, `-h agent`) ve `/role` komutları.
+- [ ] Testler: sıralı tarama, hesap/aile girdileri, kota grubu bitince atlama (agy Gemini bitmiş ama Claude/GPT dolu → `agy/sonnet` seçilir), çalışma sırasında geçiş, katalogda olmayan aday, geriye uyum, açık `--backend/--model` önceliği.
+- [ ] Dokümanlar: `crates/harness-agent/architecture.md`, `mini_harness -h agent`.

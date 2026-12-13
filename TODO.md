@@ -11,7 +11,7 @@
 ### [`todo/açık/`](todo/açık/) — Aktif İşler & Canlı Doğrulama
 - [OIDC / SSO Canlı Doğrulama](todo/açık/oidc-sso-canli-dogrulama.md)
 - [Gerçek Backend Canlı Doğrulama](todo/açık/gercek-backend-canli-dogrulama.md)
-- [Coder Rolüne `agy/sonnet` Adayları ve Kota Bitince Backend Geçiş Sırası](todo/açık/coder-agy-sonnet-ve-backend-failover-sirasi.md)
+- [Rol Aday Listeleri (`role_candidates`): `hesap|aile/model-seviye` Sıralı Seçim ve Kota Geçişi](todo/açık/coder-agy-sonnet-ve-backend-failover-sirasi.md)
 - [Yeni Dokümantasyon Şeması: `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`](todo/açık/yeni-dokumantasyon-semasi.md)
 - [Codex / ChatGPT Backend'i + `chatgpt` Hesap Ailesi](todo/açık/codex-acp-backend.md)
 
