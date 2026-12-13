@@ -42,6 +42,7 @@ pub fn run_search(guard: &WorkspaceGuard, args: SearchArgs) -> anyhow::Result<St
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(".");
     let start_path = guard.resolve_existing(raw_path)?;
+    guard.check_not_secret(&start_path, raw_path)?;
     let case_sensitive = args.case_sensitive.unwrap_or(false);
     let use_regex = args.regex.unwrap_or(false);
     let context_lines = args.context_lines.unwrap_or(0).clamp(0, 10);
@@ -317,8 +318,12 @@ fn collect_files(
             continue;
         }
         let path = entry.path();
-        // Never collect or descend into the account store or telegram state (symlinks are skipped above).
-        if crate::paths::is_account_path(&path) || crate::paths::is_telegram_path(&path) {
+        // Never collect or descend into the account store, telegram state, or secret paths
+        // (symlinks are skipped above; secret deny-list applies even when respect_ignore=false).
+        if crate::paths::is_account_path(&path)
+            || crate::paths::is_telegram_path(&path)
+            || guard.is_secret_path(&path)
+        {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();

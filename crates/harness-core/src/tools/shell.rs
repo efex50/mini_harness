@@ -1109,6 +1109,7 @@ fn build_bwrap_fs_args(
     root: &Path,
     scope_binds: &[(PathBuf, ScopeAccess)],
     masked_dirs: &[PathBuf],
+    masked_files: &[PathBuf],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--unshare-pid",
@@ -1165,6 +1166,7 @@ fn build_bwrap_fs_args(
         }
     }
     args.extend(protected_skill_bind_args(root));
+    args.extend(protected_secret_policy_bind_args(root));
     args.extend(worktree_git_bind_args(root));
     args.extend(rust_toolchain_bind_args());
     // After every other bind, so nothing re-exposes a protected path read-write.
@@ -1172,6 +1174,35 @@ fn build_bwrap_fs_args(
     for dir in masked_dirs {
         args.push(OsString::from("--tmpfs"));
         args.push(dir.as_os_str().to_owned());
+    }
+    for file in masked_files {
+        args.push(OsString::from("--ro-bind"));
+        args.push(OsString::from("/dev/null"));
+        args.push(file.as_os_str().to_owned());
+    }
+    args
+}
+
+fn protected_secret_policy_bind_args(root: &Path) -> Vec<OsString> {
+    let mut args = Vec::new();
+    let repo_policy = root.join(super::secrets::PROJECT_SECRETS_REL);
+    if std::fs::symlink_metadata(&repo_policy)
+        .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+    {
+        args.push(OsString::from("--ro-bind"));
+        args.push(repo_policy.as_os_str().to_owned());
+        args.push(repo_policy.into_os_string());
+    }
+    if let Some(host_policy) = crate::paths::host_secret_policy_path() {
+        if let Ok(canon) = std::fs::canonicalize(&host_policy) {
+            if canon.starts_with(root)
+                && std::fs::symlink_metadata(&canon).is_ok_and(|m| m.file_type().is_file())
+            {
+                args.push(OsString::from("--ro-bind"));
+                args.push(canon.as_os_str().to_owned());
+                args.push(canon.into_os_string());
+            }
+        }
     }
     args
 }
@@ -1315,15 +1346,27 @@ async fn build_sandboxed_command(
         let mut c = Command::new(launcher);
         c.args(prefix);
         // Mask protected data directories (accounts, telegram) that exist inside the workspace
-        // root, and the runtime socket directories the sandbox would otherwise expose.
+        // root, runtime socket directories, and workspace secret files/directories.
         let scope_binds = guard.scope().take_shell_binds(guard.root());
-        let mut masked = masked_data_dirs(guard.root());
-        masked.extend(masked_runtime_dirs_from(
+        let mut masked_dirs = masked_data_dirs(guard.root());
+        masked_dirs.extend(masked_runtime_dirs_from(
             guard.root(),
             &scope_binds,
             runtime_socket_dirs(std::env::var_os("XDG_RUNTIME_DIR")),
         ));
-        c.args(build_bwrap_fs_args(guard.root(), &scope_binds, &masked));
+        let secret_masks = super::secrets::collect_secret_masks(
+            guard.root(),
+            &scope_binds,
+            guard.secret_policy(),
+            &masked_dirs,
+        );
+        masked_dirs.extend(secret_masks.dirs);
+        c.args(build_bwrap_fs_args(
+            guard.root(),
+            &scope_binds,
+            &masked_dirs,
+            &secret_masks.files,
+        ));
         c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
         match program {
@@ -2669,7 +2712,7 @@ mod tests {
         let full = |net| {
             let (program, mut args) = sandbox_launcher(net, true, Some(path_var)).unwrap();
             let prefix_len = args.len();
-            args.extend(build_bwrap_fs_args(&ws, &[], &masked));
+            args.extend(build_bwrap_fs_args(&ws, &[], &masked, &[]));
             (program, prefix_len, args)
         };
         let (off_program, off_len, off) = full(NetMode::None);
@@ -2778,7 +2821,7 @@ mod tests {
 
         assert!(masked.contains(&accounts), "missing accounts: {masked:?}");
         assert!(masked.contains(&telegram), "missing telegram: {masked:?}");
-        let fs_args = build_bwrap_fs_args(&data_dir, &[], &masked);
+        let fs_args = build_bwrap_fs_args(&data_dir, &[], &masked, &[]);
         assert!(
             fs_args
                 .windows(2)
@@ -2853,5 +2896,78 @@ mod tests {
         );
         assert!(!skills.join("evil").exists());
         assert!(!mgr_skills.join("evil").exists());
+    }
+
+    #[tokio::test]
+    async fn bwrap_masks_workspace_secret_files_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(ws.join(".env"), "TG_BOT_TOKEN=topsecret\n").unwrap();
+        std::fs::create_dir_all(ws.join("certs")).unwrap();
+        std::fs::write(ws.join("certs/tls.key"), "PRIVATE_KEY\n").unwrap();
+        std::fs::create_dir_all(ws.join("accounts/alice")).unwrap();
+        std::fs::write(ws.join("accounts/alice/tok.json"), "ACCOUNT_TOK\n").unwrap();
+        std::fs::create_dir_all(ws.join(".mini_harness")).unwrap();
+        std::fs::write(
+            ws.join(".mini_harness/secrets.json"),
+            r#"{ "deny": ["custom.secret"] }"#,
+        )
+        .unwrap();
+        std::fs::write(ws.join("custom.secret"), "CUSTOM_SECRET\n").unwrap();
+        std::fs::write(ws.join("ok.txt"), "visible\n").unwrap();
+
+        let guard = WorkspaceGuard::new(ws.clone(), false).unwrap();
+        let masks =
+            crate::tools::secrets::collect_secret_masks(&ws, &[], guard.secret_policy(), &[]);
+        let args = build_bwrap_fs_args(&ws, &[], &masks.dirs, &masks.files);
+
+        // Secret regular files are masked with `--ro-bind /dev/null <file>`.
+        for target in [
+            ws.join(".env"),
+            ws.join("certs/tls.key"),
+            ws.join("custom.secret"),
+        ] {
+            assert!(
+                args.windows(3).any(|w| {
+                    w[0] == *"--ro-bind" && w[1] == *"/dev/null" && w[2] == target.as_os_str()
+                }),
+                "missing /dev/null mask for {target:?} in {args:?}"
+            );
+        }
+        // Secret directories (`**/accounts/**`) are masked with `--tmpfs <dir>`.
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == *"--tmpfs" && w[1] == ws.join("accounts").as_os_str()),
+            "missing --tmpfs for accounts in {args:?}"
+        );
+        // Existing `.mini_harness/secrets.json` is mounted read-only.
+        let policy_path = ws.join(".mini_harness/secrets.json");
+        assert!(
+            args.windows(3).any(|w| {
+                w[0] == *"--ro-bind"
+                    && w[1] == policy_path.as_os_str()
+                    && w[2] == policy_path.as_os_str()
+            }),
+            "missing --ro-bind for secrets.json in {args:?}"
+        );
+
+        let caps = bwrap_caps().await;
+        if !caps.available {
+            return;
+        }
+        let out = run_shell(
+            &guard,
+            ShellArgs {
+                command: "echo env=$(cat .env); echo key=$(cat certs/tls.key); echo custom=$(cat custom.secret); echo acc=$(ls accounts); echo ok=$(cat ok.txt)".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!out.contains("topsecret"), "{out}");
+        assert!(!out.contains("PRIVATE_KEY"), "{out}");
+        assert!(!out.contains("CUSTOM_SECRET"), "{out}");
+        assert!(!out.contains("alice"), "{out}");
+        assert!(out.contains("ok=visible"), "{out}");
     }
 }

@@ -463,6 +463,9 @@ pub(super) fn files_read_blocking(
     let resolved = guard
         .resolve_existing(raw_path)
         .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
+    guard
+        .check_not_secret(&resolved, raw_path)
+        .map_err(|e| (ERR_DENIED, format!("{e:#}")))?;
     let meta = std::fs::metadata(&resolved)
         .map_err(|e| (ERR_INVALID_PARAMS, format!("failed to stat file: {e}")))?;
     if !meta.is_file() {
@@ -809,4 +812,25 @@ pub(super) fn files_write_inner(
         size: total_bytes,
         sha256: actual_sha,
     })
+}
+
+#[cfg(test)]
+mod secret_file_tests {
+    use super::*;
+
+    #[test]
+    fn files_read_blocking_refuses_secret_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(ws.join(".env"), "TG_BOT_TOKEN=secret").unwrap();
+        std::fs::write(ws.join("ok.txt"), "hello").unwrap();
+
+        let guard = WorkspaceGuard::new(ws, false).unwrap();
+        let (code, msg) = files_read_blocking(&guard, ".env", 0, 1024).unwrap_err();
+        assert_eq!(code, ERR_DENIED);
+        assert!(msg.contains("secret file"), "{msg}");
+
+        let ok = files_read_blocking(&guard, "ok.txt", 0, 1024).unwrap();
+        assert_eq!(ok["size"], 5);
+    }
 }

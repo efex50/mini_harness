@@ -20,6 +20,7 @@ pub struct ReadArgs {
 
 pub fn run_read(guard: &WorkspaceGuard, args: ReadArgs) -> anyhow::Result<String> {
     let resolved = guard.resolve_existing(&args.path)?;
+    guard.check_not_secret(&resolved, &args.path)?;
     let rel = guard.display_rel(&resolved);
     let meta = std::fs::metadata(&resolved)
         .with_context(|| format!("failed to stat file: {}", resolved.display()))?;

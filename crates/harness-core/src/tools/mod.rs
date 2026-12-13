@@ -5,6 +5,7 @@ pub mod ignore;
 pub mod ls;
 pub mod read;
 pub mod search;
+pub mod secrets;
 pub mod shell;
 mod shell_chain;
 pub mod toolset;
@@ -716,6 +717,7 @@ pub struct WorkspaceGuard {
     root: PathBuf,
     allow_outside: bool,
     scope: ScopeSet,
+    secret_policy: Arc<secrets::SecretPolicy>,
 }
 
 impl WorkspaceGuard {
@@ -741,11 +743,39 @@ impl WorkspaceGuard {
             );
         }
         scope.register_root(&canonical)?;
+        let secret_policy = Arc::new(secrets::SecretPolicy::load_for_workspace(&canonical));
         Ok(Self {
             root: canonical,
             allow_outside,
             scope,
+            secret_policy,
         })
+    }
+
+    pub fn secret_policy(&self) -> &secrets::SecretPolicy {
+        &self.secret_policy
+    }
+
+    /// Returns `true` when `path` matches the workspace secret file deny-list.
+    pub fn is_secret_path(&self, path: &Path) -> bool {
+        self.secret_policy.is_secret(&self.root, path)
+    }
+
+    /// Fails with a clear "secret file" error when either the canonical target or the normalized
+    /// requested path matches the workspace secret deny-list.
+    pub fn check_not_secret(&self, canonical: &Path, raw: &str) -> anyhow::Result<()> {
+        if let Some(pat) = self.secret_policy.matched_pattern(&self.root, canonical) {
+            bail!(
+                "refusing access to secret file `{raw}` (matched secret deny-list pattern `{pat}`)"
+            );
+        }
+        let normalized = lexical_normalize(&self.join_raw(raw));
+        if let Some(pat) = self.secret_policy.matched_pattern(&self.root, &normalized) {
+            bail!(
+                "refusing access to secret file `{raw}` (matched secret deny-list pattern `{pat}`)"
+            );
+        }
+        Ok(())
     }
 
     pub fn scope(&self) -> &ScopeSet {
@@ -938,6 +968,12 @@ impl WorkspaceGuard {
         }
         if access == ScopeAccess::Write && crate::paths::is_role_candidates_path(canonical) {
             bail!("refusing write to protected role candidates file: {raw}");
+        }
+        if access == ScopeAccess::Write && secrets::is_protected_secret_policy_path(canonical) {
+            bail!("refusing write to protected secret policy file: {raw}");
+        }
+        if access == ScopeAccess::Write {
+            self.check_not_secret(canonical, raw)?;
         }
         if access == ScopeAccess::Write && !allow_skill_write && is_protected_skill_path(canonical)
         {

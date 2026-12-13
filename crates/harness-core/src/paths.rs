@@ -15,6 +15,12 @@ pub const ROLE_CANDIDATES_PATH_ENV: &str = "MINI_HARNESS_ROLE_CANDIDATES_PATH";
 /// Filename for the human-owned Main Agent role candidate list.
 pub const ROLE_CANDIDATES_FILE: &str = "role_candidates.json";
 
+/// Overrides the host-owned secret file policy JSON path when set to a non-empty value.
+pub const SECRET_POLICY_PATH_ENV: &str = "MINI_HARNESS_SECRET_POLICY_PATH";
+
+/// Filename for the host-owned secret file policy override file (`<config_dir>/secret_policy.json`).
+pub const SECRET_POLICY_FILE: &str = "secret_policy.json";
+
 /// Serializes unit tests in this crate that temporarily mutate process-wide environment variables.
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -106,6 +112,23 @@ pub fn is_role_candidates_path(path: &Path) -> bool {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             == Some("main_agent")
+}
+
+/// Host-owned secret policy JSON path:
+/// `$MINI_HARNESS_SECRET_POLICY_PATH`, else `<config_dir>/secret_policy.json`.
+pub fn host_secret_policy_path() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os(SECRET_POLICY_PATH_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(override_path);
+    }
+    config_dir().map(|d| d.join(SECRET_POLICY_FILE))
+}
+
+/// True when `path` points to the host-owned `secret_policy.json` file.
+pub fn is_host_secret_policy_path(path: &Path) -> bool {
+    matches_file_or_canonical(path, host_secret_policy_path())
 }
 
 /// Directory holding Telegram state (including `acl.json`), or `None` when no data directory

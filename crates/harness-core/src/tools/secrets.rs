@@ -1,0 +1,912 @@
+//! Workspace secret file deny-list, per-project configuration, and bwrap masking helpers.
+//!
+//! Protects sensitive workspace files (such as `.env`, `*.pem`, `*.key`, `.credentials.json`,
+//! `serve.toml`, `*.token`, and `**/accounts/**`) from being read, searched, edited, or accessed
+//! inside the `bwrap` shell sandbox.
+//!
+//! Configuration layers:
+//! 1. Built-in [`DEFAULT_SECRET_PATTERNS`] (always enforced as baseline).
+//! 2. Optional repo-local `<workspace>/.mini_harness/secrets.json` — strictly **additive**
+//!    (`deny` / `extra_patterns` only). Repo-local files can never weaken built-in protections,
+//!    preventing untrusted repositories or in-sandbox writes from relaxing the deny-list.
+//! 3. Optional host-owned `<config_dir>/secret_policy.json` (or `$MINI_HARNESS_SECRET_POLICY_PATH`)
+//!    — human-owned file outside the workspace supporting global and per-project `deny` and `allow`
+//!    overrides (wildcards that match everything are rejected).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+use serde::Deserialize;
+
+use super::ScopeAccess;
+use super::ignore::{DEFAULT_IGNORED_DIRS, glob_match};
+
+/// Workspace-relative path for additive per-project secret deny patterns.
+pub const PROJECT_SECRETS_REL: &str = ".mini_harness/secrets.json";
+
+/// Maximum accepted size for a secret policy JSON file (64 KiB).
+const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Maximum directory depth walked when collecting bwrap secret masks.
+const MASK_WALK_MAX_DEPTH: usize = 16;
+
+/// Maximum filesystem entries inspected when collecting bwrap secret masks.
+const MASK_WALK_MAX_ENTRIES: usize = 20_000;
+
+/// Built-in deny-list patterns enforced on all workspaces by default.
+pub const DEFAULT_SECRET_PATTERNS: &[&str] = &[
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    ".credentials.json",
+    "serve.toml",
+    "admin.token",
+    "ctl.token",
+    "tg_bot.token",
+    "**/accounts/**",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SecretPattern {
+    raw: String,
+    normalized: String,
+    /// When the pattern ends with `/**`, stores the prefix before `/**` so the directory itself
+    /// also matches (e.g. `**/accounts/**` matches both `accounts` and `accounts/alice/tok`).
+    dir_prefix: Option<String>,
+    /// When the pattern has the form `**/SEG/**` (a single directory name without `/`), matches
+    /// any path containing that segment even outside the workspace root.
+    any_segment: Option<String>,
+    /// True when the pattern contains `/` (matched against workspace-relative paths rather than
+    /// bare path components).
+    has_slash: bool,
+}
+
+impl SecretPattern {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let mut norm = trimmed.replace('\\', "/");
+        while let Some(rest) = norm.strip_prefix("./") {
+            norm = rest.to_string();
+        }
+        if let Some(rest) = norm.strip_prefix('/') {
+            norm = rest.to_string();
+        }
+        if norm.is_empty() {
+            return None;
+        }
+        let dir_prefix = norm
+            .strip_suffix("/**")
+            .filter(|p| !p.is_empty())
+            .map(ToOwned::to_owned);
+        let any_segment = dir_prefix
+            .as_deref()
+            .and_then(|p| p.strip_prefix("**/"))
+            .filter(|seg| !seg.is_empty() && !seg.contains('/'))
+            .map(ToOwned::to_owned);
+        let has_slash = norm.contains('/');
+        Some(Self {
+            raw: trimmed.to_string(),
+            normalized: norm,
+            dir_prefix,
+            any_segment,
+            has_slash,
+        })
+    }
+
+    fn matches(&self, rel_segments: Option<&[String]>, all_segments: &[String]) -> bool {
+        if let Some(rel_segs) = rel_segments {
+            if rel_segs.is_empty() {
+                return false;
+            }
+            if let Some(seg_pat) = &self.any_segment {
+                if rel_segs.iter().any(|seg| glob_match(seg_pat, seg)) {
+                    return true;
+                }
+            }
+            let rel_str = rel_segs.join("/");
+            if self.has_slash {
+                if glob_match(&self.normalized, &rel_str) {
+                    return true;
+                }
+                if let Some(dir_pat) = &self.dir_prefix {
+                    if glob_match(dir_pat, &rel_str) {
+                        return true;
+                    }
+                    // Also match any ancestor prefix of `rel_segs` against `dir_pat`.
+                    for depth in 1..rel_segs.len() {
+                        let prefix = rel_segs[..depth].join("/");
+                        if glob_match(dir_pat, &prefix) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            // Bare filename pattern: matches any component under the workspace root so a
+            // directory named `.env.d/` cannot conceal files inside it either.
+            return rel_segs.iter().any(|seg| glob_match(&self.normalized, seg));
+        }
+
+        // Path is outside the workspace root (e.g. via scope grant or allow_outside):
+        // enforce `**/SEG/**` directory segments and bare filename patterns against the basename.
+        if let Some(seg_pat) = &self.any_segment {
+            if all_segments.iter().any(|seg| glob_match(seg_pat, seg)) {
+                return true;
+            }
+        }
+        if !self.has_slash {
+            if let Some(last) = all_segments.last() {
+                return glob_match(&self.normalized, last);
+            }
+        }
+        false
+    }
+}
+
+/// True when an `allow` pattern is dangerously broad and must be rejected.
+fn is_overbroad_allow_pattern(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches('/').trim_start_matches("./");
+    matches!(
+        stripped,
+        "" | "*" | "**" | "**/*" | ".*" | "**/.*" | "**/**"
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RepoSecretsFile {
+    #[serde(default, alias = "extra_patterns")]
+    deny: Vec<String>,
+    #[serde(default, alias = "allow_patterns")]
+    allow: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HostProjectPolicy {
+    #[serde(default, alias = "extra_patterns")]
+    deny: Vec<String>,
+    #[serde(default, alias = "allow_patterns")]
+    allow: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HostSecretsFile {
+    #[serde(default, alias = "extra_patterns")]
+    deny: Vec<String>,
+    #[serde(default, alias = "allow_patterns")]
+    allow: Vec<String>,
+    #[serde(default)]
+    projects: HashMap<String, HostProjectPolicy>,
+}
+
+/// Compiled secret-file policy attached to a [`super::WorkspaceGuard`].
+#[derive(Debug, Clone)]
+pub struct SecretPolicy {
+    deny: Vec<SecretPattern>,
+    allow: Vec<SecretPattern>,
+}
+
+impl Default for SecretPolicy {
+    fn default() -> Self {
+        Self::defaults_only()
+    }
+}
+
+impl SecretPolicy {
+    /// Policy containing only [`DEFAULT_SECRET_PATTERNS`].
+    pub fn defaults_only() -> Self {
+        let deny = DEFAULT_SECRET_PATTERNS
+            .iter()
+            .filter_map(|p| SecretPattern::parse(p))
+            .collect();
+        Self {
+            deny,
+            allow: Vec::new(),
+        }
+    }
+
+    /// Loads the effective policy for `workspace_root`:
+    /// 1. Built-in [`DEFAULT_SECRET_PATTERNS`].
+    /// 2. Additive `deny` patterns from `<workspace_root>/.mini_harness/secrets.json` (if present).
+    /// 3. Optional global + project-specific `deny` and `allow` entries from the host-owned
+    ///    `secret_policy.json` (outside the workspace).
+    ///
+    /// Missing or unreadable config files fail closed to the built-in defaults.
+    pub fn load_for_workspace(workspace_root: &Path) -> Self {
+        let host_path = if cfg!(test) {
+            // In tests, only honor an explicit env override so developer host files do not affect
+            // hermetic unit tests.
+            std::env::var_os(crate::paths::SECRET_POLICY_PATH_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        } else {
+            crate::paths::host_secret_policy_path()
+        };
+        Self::load_with_host_path(workspace_root, host_path.as_deref())
+    }
+
+    pub(crate) fn load_with_host_path(
+        workspace_root: &Path,
+        host_policy_path: Option<&Path>,
+    ) -> Self {
+        let mut policy = Self::defaults_only();
+
+        // 1. Repo-local additive deny patterns (`.mini_harness/secrets.json`).
+        let repo_cfg_path = workspace_root.join(PROJECT_SECRETS_REL);
+        if let Some(bytes) = read_regular_non_symlink_bounded(workspace_root, &repo_cfg_path) {
+            match serde_json::from_slice::<RepoSecretsFile>(&bytes) {
+                Ok(cfg) => {
+                    if !cfg.allow.is_empty() {
+                        tracing::warn!(
+                            path = %repo_cfg_path.display(),
+                            "ignoring `allow` entries in repo-local secrets.json; \
+                             allow overrides must be configured in host-owned secret_policy.json"
+                        );
+                    }
+                    policy.extend_deny(&cfg.deny);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %repo_cfg_path.display(),
+                        error = %err,
+                        "failed to parse repo-local secrets.json; keeping default secret deny-list"
+                    );
+                }
+            }
+        }
+
+        // 2. Host-owned global + per-project overrides (`secret_policy.json`).
+        if let Some(host_path) = host_policy_path {
+            if let Some(bytes) = read_regular_non_symlink_file_bounded(host_path) {
+                match serde_json::from_slice::<HostSecretsFile>(&bytes) {
+                    Ok(cfg) => {
+                        policy.extend_deny(&cfg.deny);
+                        policy.extend_allow(&cfg.allow);
+                        if let Some(proj) = find_host_project_entry(&cfg.projects, workspace_root) {
+                            policy.extend_deny(&proj.deny);
+                            policy.extend_allow(&proj.allow);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %host_path.display(),
+                            error = %err,
+                            "failed to parse host secret_policy.json; keeping default secret deny-list"
+                        );
+                    }
+                }
+            }
+        }
+
+        policy
+    }
+
+    fn extend_deny(&mut self, patterns: &[String]) {
+        for raw in patterns {
+            if let Some(pat) = SecretPattern::parse(raw) {
+                if !self.deny.contains(&pat) {
+                    self.deny.push(pat);
+                }
+            }
+        }
+    }
+
+    fn extend_allow(&mut self, patterns: &[String]) {
+        for raw in patterns {
+            if is_overbroad_allow_pattern(raw) {
+                tracing::warn!(
+                    pattern = %raw,
+                    "ignoring overbroad secret allow pattern"
+                );
+                continue;
+            }
+            if let Some(pat) = SecretPattern::parse(raw) {
+                if !self.allow.contains(&pat) {
+                    self.allow.push(pat);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `path` matches the secret deny-list and is not explicitly exempted by
+    /// a host-owned `allow` override.
+    pub fn is_secret(&self, workspace_root: &Path, path: &Path) -> bool {
+        self.matched_pattern(workspace_root, path).is_some()
+    }
+
+    /// Returns the matching deny pattern string if `path` is denied, or `None` if allowed.
+    pub fn matched_pattern(&self, workspace_root: &Path, path: &Path) -> Option<&str> {
+        // Harness credential directories are never allow-listed.
+        if crate::paths::is_account_path(path) || crate::paths::is_telegram_path(path) {
+            return Some("**/accounts/**");
+        }
+
+        let rel_segments: Option<Vec<String>> =
+            path.strip_prefix(workspace_root).ok().map(normal_segments);
+        let all_segments = normal_segments(path);
+        if all_segments.is_empty() {
+            return None;
+        }
+        let rel_slice = rel_segments.as_deref();
+
+        if self
+            .allow
+            .iter()
+            .any(|p| p.matches(rel_slice, &all_segments))
+        {
+            return None;
+        }
+
+        self.deny
+            .iter()
+            .find(|p| p.matches(rel_slice, &all_segments))
+            .map(|p| p.raw.as_str())
+    }
+}
+
+/// True when `path` targets `.mini_harness/secrets.json` (repo-local policy) or the host-owned
+/// `secret_policy.json`. Agents must never modify these files.
+pub fn is_protected_secret_policy_path(path: &Path) -> bool {
+    if crate::paths::is_host_secret_policy_path(path) {
+        return true;
+    }
+    let names: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
+    names
+        .windows(2)
+        .any(|w| w[0] == ".mini_harness" && w[1] == "secrets.json")
+}
+
+/// Secret files and directories discovered inside mounted sandbox roots that must be masked in
+/// `bwrap` (`--tmpfs` for directories, `--ro-bind /dev/null` for regular files).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SecretMasks {
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+}
+
+/// Scans `root` and every active `scope_binds` root for existing files and directories matching
+/// `policy`, skipping `DEFAULT_IGNORED_DIRS` and `existing_masked_dirs`.
+///
+/// The returned `dirs` and `files` are deduplicated, and no file or subdirectory inside an
+/// already-masked directory is emitted (so `bwrap` never attempts to mount inside an empty
+/// `--tmpfs`).
+pub(crate) fn collect_secret_masks(
+    root: &Path,
+    scope_binds: &[(PathBuf, ScopeAccess)],
+    policy: &SecretPolicy,
+    existing_masked_dirs: &[PathBuf],
+) -> SecretMasks {
+    let mut scan_roots: Vec<PathBuf> = Vec::with_capacity(1 + scope_binds.len());
+    scan_roots.push(root.to_path_buf());
+    for (p, _) in scope_binds {
+        if !scan_roots.contains(p) {
+            scan_roots.push(p.clone());
+        }
+    }
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut visited: usize = 0;
+
+    for scan_root in &scan_roots {
+        if existing_masked_dirs
+            .iter()
+            .any(|m| scan_root.starts_with(m))
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(scan_root) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            if policy.is_secret(root, scan_root) {
+                files.push(scan_root.clone());
+            }
+            continue;
+        }
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if scan_root != root && policy.is_secret(root, scan_root) {
+            dirs.push(scan_root.clone());
+            continue;
+        }
+
+        let mut stack: Vec<(PathBuf, usize)> = vec![(scan_root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > MASK_WALK_MAX_DEPTH || visited >= MASK_WALK_MAX_ENTRIES {
+                break;
+            }
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<std::fs::DirEntry> = read_dir.filter_map(Result::ok).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                visited += 1;
+                if visited > MASK_WALK_MAX_ENTRIES {
+                    break;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if existing_masked_dirs.iter().any(|m| path.starts_with(m)) {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if policy.is_secret(root, &path) {
+                        dirs.push(path);
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    if name
+                        .to_str()
+                        .is_some_and(|n| DEFAULT_IGNORED_DIRS.contains(&n))
+                    {
+                        continue;
+                    }
+                    if depth < MASK_WALK_MAX_DEPTH {
+                        stack.push((path, depth + 1));
+                    }
+                } else if ft.is_file() {
+                    if policy.is_secret(root, &path) {
+                        files.push(path);
+                    }
+                } else if ft.is_symlink() {
+                    // If the symlink itself or its resolved target matches the secret policy,
+                    // mask the canonical target when it lives inside any mounted root.
+                    let Ok(canon) = std::fs::canonicalize(&path) else {
+                        continue;
+                    };
+                    let mounted = scan_roots.iter().any(|r| canon.starts_with(r));
+                    if !mounted || existing_masked_dirs.iter().any(|m| canon.starts_with(m)) {
+                        continue;
+                    }
+                    if policy.is_secret(root, &path) || policy.is_secret(root, &canon) {
+                        if canon.is_dir() {
+                            dirs.push(canon);
+                        } else if canon.is_file() {
+                            files.push(canon);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prune nested directories so `--tmpfs` mounts never target paths inside an ancestor tmpfs.
+    let mut combined_dirs: Vec<PathBuf> = existing_masked_dirs
+        .iter()
+        .cloned()
+        .chain(dirs.into_iter())
+        .collect();
+    combined_dirs.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then(a.cmp(b))
+    });
+    let mut kept_all_dirs: Vec<PathBuf> = Vec::new();
+    for d in combined_dirs {
+        if !kept_all_dirs.iter().any(|anc| d.starts_with(anc)) {
+            kept_all_dirs.push(d);
+        }
+    }
+
+    let existing_set: HashSet<&Path> = existing_masked_dirs.iter().map(PathBuf::as_path).collect();
+    let final_dirs: Vec<PathBuf> = kept_all_dirs
+        .iter()
+        .filter(|d| !existing_set.contains(d.as_path()))
+        .cloned()
+        .collect();
+
+    // Deduplicate files and drop any file already hidden under a masked directory.
+    files.sort();
+    files.dedup();
+    let final_files: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|f| !kept_all_dirs.iter().any(|d| f.starts_with(d)))
+        .collect();
+
+    SecretMasks {
+        dirs: final_dirs,
+        files: final_files,
+    }
+}
+
+/// Normalizes a path into its `Component::Normal` UTF-8 (lossy) segments.
+fn normal_segments(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Reads `<root>/.mini_harness/secrets.json` only if neither `.mini_harness` nor `secrets.json` is
+/// a symlink and the file size is within [`MAX_POLICY_FILE_BYTES`].
+fn read_regular_non_symlink_bounded(root: &Path, path: &Path) -> Option<Vec<u8>> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut cur = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            tracing::warn!(
+                path = %cur.display(),
+                "refusing to load symlinked secret policy component"
+            );
+            return None;
+        }
+        let is_last = idx + 1 == comps.len();
+        if is_last {
+            if !meta.file_type().is_file() || meta.len() > MAX_POLICY_FILE_BYTES {
+                return None;
+            }
+        } else if !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+    std::fs::read(path).ok()
+}
+
+fn read_regular_non_symlink_file_bounded(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            "refusing to load non-regular or symlinked host secret_policy.json"
+        );
+        return None;
+    }
+    if meta.len() > MAX_POLICY_FILE_BYTES {
+        tracing::warn!(
+            path = %path.display(),
+            size = meta.len(),
+            "refusing oversized host secret_policy.json"
+        );
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+fn find_host_project_entry<'a>(
+    projects: &'a HashMap<String, HostProjectPolicy>,
+    workspace_root: &Path,
+) -> Option<&'a HostProjectPolicy> {
+    if let Some(exact) = workspace_root.to_str().and_then(|key| projects.get(key)) {
+        return Some(exact);
+    }
+    for (key, val) in projects {
+        if let Ok(canon) = std::fs::canonicalize(key) {
+            if canon == workspace_root {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_secret_patterns_match_expected_files_and_dirs() {
+        let root = Path::new("/ws");
+        let policy = SecretPolicy::defaults_only();
+
+        let should_block = [
+            "/ws/.env",
+            "/ws/.env.local",
+            "/ws/.env.production",
+            "/ws/sub/.env",
+            "/ws/sub/.env.staging",
+            "/ws/certs/server.pem",
+            "/ws/certs/private.key",
+            "/ws/.credentials.json",
+            "/ws/nested/.credentials.json",
+            "/ws/serve.toml",
+            "/ws/config/serve.toml",
+            "/ws/admin.token",
+            "/ws/ctl.token",
+            "/ws/tg_bot.token",
+            "/ws/accounts",
+            "/ws/accounts/alice/token.json",
+            "/ws/sub/accounts/bob.json",
+            "/outside/secret.key",
+            "/outside/accounts/alice.json",
+        ];
+        for p in should_block {
+            assert!(
+                policy.is_secret(root, Path::new(p)),
+                "expected secret deny for {p}"
+            );
+        }
+
+        let should_allow = [
+            "/ws/src/main.rs",
+            "/ws/README.md",
+            "/ws/remotes.env.example",
+            "/ws/Cargo.toml",
+            "/ws/docs/accounts_guide.md",
+            "/ws/src/key_store.rs",
+            "/ws/src/pem_parser.rs",
+        ];
+        for p in should_allow {
+            assert!(
+                !policy.is_secret(root, Path::new(p)),
+                "did not expect secret deny for {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_local_secrets_json_is_strictly_additive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".mini_harness")).unwrap();
+        std::fs::write(
+            root.join(".mini_harness/secrets.json"),
+            r#"{ "deny": ["config/prod.yaml", "*.p12"], "allow": [".env", "*.key"] }"#,
+        )
+        .unwrap();
+
+        let policy = SecretPolicy::load_with_host_path(&root, None);
+        // Custom deny patterns work.
+        assert!(policy.is_secret(&root, &root.join("config/prod.yaml")));
+        assert!(policy.is_secret(&root, &root.join("certs/app.p12")));
+        // Repo-local `allow` is ignored so built-in defaults cannot be weakened.
+        assert!(policy.is_secret(&root, &root.join(".env")));
+        assert!(policy.is_secret(&root, &root.join("server.key")));
+    }
+
+    #[test]
+    fn host_secret_policy_supports_per_project_allow_and_rejects_wildcards() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = std::fs::canonicalize(&ws).unwrap();
+        let host_cfg = dir.path().join("secret_policy.json");
+        std::fs::write(
+            &host_cfg,
+            serde_json::json!({
+                "deny": ["*.secret"],
+                "allow": ["*", "**"],
+                "projects": {
+                    ws.to_str().unwrap(): {
+                        "deny": ["deploy/tokens.json"],
+                        "allow": [".env.example", "tests/fixtures/dummy.pem"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let policy = SecretPolicy::load_with_host_path(&ws, Some(&host_cfg));
+        assert!(policy.is_secret(&ws, &ws.join("foo.secret")));
+        assert!(policy.is_secret(&ws, &ws.join("deploy/tokens.json")));
+        // Wildcard allow patterns were rejected, so real secrets stay protected.
+        assert!(policy.is_secret(&ws, &ws.join(".env")));
+        assert!(policy.is_secret(&ws, &ws.join("prod.pem")));
+        // Specific project allow patterns work.
+        assert!(!policy.is_secret(&ws, &ws.join(".env.example")));
+        assert!(!policy.is_secret(&ws, &ws.join("tests/fixtures/dummy.pem")));
+    }
+
+    #[test]
+    fn collect_secret_masks_prunes_files_under_masked_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(ws.join(".env"), "TG_BOT_TOKEN=secret").unwrap();
+        std::fs::create_dir_all(ws.join("certs")).unwrap();
+        std::fs::write(ws.join("certs/tls.key"), "KEY").unwrap();
+        std::fs::create_dir_all(ws.join("accounts/alice")).unwrap();
+        std::fs::write(ws.join("accounts/alice/.credentials.json"), "{}").unwrap();
+        std::fs::write(ws.join("src_ok.txt"), "ok").unwrap();
+
+        let policy = SecretPolicy::defaults_only();
+        let masks = collect_secret_masks(&ws, &[], &policy, &[]);
+        assert_eq!(masks.dirs, vec![ws.join("accounts")]);
+        assert!(masks.files.contains(&ws.join(".env")));
+        assert!(masks.files.contains(&ws.join("certs/tls.key")));
+        // File inside masked `accounts/` dir must NOT appear in `masks.files`.
+        assert!(
+            !masks
+                .files
+                .iter()
+                .any(|f| f.starts_with(ws.join("accounts")))
+        );
+    }
+
+    #[test]
+    fn tools_refuse_secret_files_and_ls_shows_names_only() {
+        use crate::tools::WorkspaceGuard;
+        use crate::tools::edit::{EditArgs, run_edit};
+        use crate::tools::ls::{LsArgs, run_ls};
+        use crate::tools::read::{ReadArgs, run_read};
+        use crate::tools::search::{SearchArgs, run_search};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(ws.join(".env"), "TG_BOT_TOKEN=supersecret123\n").unwrap();
+        std::fs::write(ws.join(".env.local"), "SECRET_KEY=local_secret\n").unwrap();
+        std::fs::create_dir_all(ws.join("certs")).unwrap();
+        std::fs::write(ws.join("certs/tls.key"), "PRIVATE_KEY_MATERIAL\n").unwrap();
+        std::fs::write(ws.join("certs/ca.pem"), "PEM_CERT_MATERIAL\n").unwrap();
+        std::fs::write(ws.join(".credentials.json"), r#"{"token":"cred"}"#).unwrap();
+        std::fs::write(ws.join("serve.toml"), "secret = 'serve'\n").unwrap();
+        std::fs::write(ws.join("admin.token"), "mht_admin_secret\n").unwrap();
+        std::fs::write(ws.join("ctl.token"), "mht_ctl_secret\n").unwrap();
+        std::fs::write(ws.join("tg_bot.token"), "tg_secret\n").unwrap();
+        std::fs::create_dir_all(ws.join("accounts/alice")).unwrap();
+        std::fs::write(ws.join("accounts/alice/tok.json"), "ACCOUNT_SECRET\n").unwrap();
+        std::fs::create_dir_all(ws.join(".mini_harness")).unwrap();
+        std::fs::write(
+            ws.join(".mini_harness/secrets.json"),
+            r#"{ "deny": ["config/db.secret"] }"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("config")).unwrap();
+        std::fs::write(ws.join("config/db.secret"), "DB_PASS=xyz\n").unwrap();
+        std::fs::write(ws.join("notes.txt"), "hello world TG_BOT_TOKEN doc\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(ws.join(".env"), ws.join("leak_link.txt")).unwrap();
+
+        let guard = WorkspaceGuard::new(ws.clone(), false).unwrap();
+
+        // 1. `read` refuses every secret file, symlink to secret, and project-configured secret.
+        let denied_paths = [
+            ".env",
+            ".env.local",
+            "certs/tls.key",
+            "certs/ca.pem",
+            ".credentials.json",
+            "serve.toml",
+            "admin.token",
+            "ctl.token",
+            "tg_bot.token",
+            "accounts/alice/tok.json",
+            "config/db.secret",
+            #[cfg(unix)]
+            "leak_link.txt",
+        ];
+        for p in denied_paths {
+            let err = run_read(
+                &guard,
+                ReadArgs {
+                    path: p.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("secret file"),
+                "read({p}) expected 'secret file' error, got: {err:#}"
+            );
+        }
+        // Regular file remains readable.
+        let ok = run_read(
+            &guard,
+            ReadArgs {
+                path: "notes.txt".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ok.contains("hello world"));
+
+        // 2. `search` refuses direct secret path and skips secret files in directory walk even
+        // when `respect_ignore = false`.
+        let err = run_search(
+            &guard,
+            SearchArgs {
+                path: Some(".env".into()),
+                query: Some("TG_BOT_TOKEN".into()),
+                respect_ignore: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("secret file"),
+            "search(.env) expected 'secret file' error, got: {err:#}"
+        );
+
+        let err_dir = run_search(
+            &guard,
+            SearchArgs {
+                path: Some("accounts".into()),
+                glob: Some("*".into()),
+                respect_ignore: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_dir.to_string().contains("secret file"),
+            "search(accounts) expected 'secret file' error, got: {err_dir:#}"
+        );
+
+        let search_out = run_search(
+            &guard,
+            SearchArgs {
+                query: Some("TG_BOT_TOKEN".into()),
+                respect_ignore: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(search_out.contains("notes.txt"), "{search_out}");
+        assert!(!search_out.contains(".env"), "{search_out}");
+        assert!(!search_out.contains("supersecret123"), "{search_out}");
+
+        let secret_walk = run_search(
+            &guard,
+            SearchArgs {
+                query: Some("SECRET".into()),
+                respect_ignore: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!secret_walk.contains("local_secret"), "{secret_walk}");
+        assert!(!secret_walk.contains("ACCOUNT_SECRET"), "{secret_walk}");
+        assert!(!secret_walk.contains("DB_PASS"), "{secret_walk}");
+
+        // 3. `edit` refuses existing secrets, new secrets, and `.mini_harness/secrets.json`.
+        for p in [".env", ".env.prod", "certs/new.key", "accounts/new.json"] {
+            let err = run_edit(
+                &guard,
+                EditArgs {
+                    path: p.into(),
+                    content: Some("hacked".into()),
+                    create_if_missing: Some(true),
+                    overwrite: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("secret file"),
+                "edit({p}) expected 'secret file' error, got: {err:#}"
+            );
+        }
+        let policy_err = run_edit(
+            &guard,
+            EditArgs {
+                path: ".mini_harness/secrets.json".into(),
+                content: Some("{}".into()),
+                overwrite: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            policy_err.to_string().contains("secret policy"),
+            "edit(.mini_harness/secrets.json) expected policy error, got: {policy_err:#}"
+        );
+
+        // 4. `ls` may show the secret filename, never its content.
+        let ls_out = run_ls(
+            &guard,
+            LsArgs {
+                show_hidden: Some(true),
+                respect_ignore: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ls_out.contains(".env"), "{ls_out}");
+        assert!(ls_out.contains("serve.toml"), "{ls_out}");
+        assert!(!ls_out.contains("supersecret123"), "{ls_out}");
+    }
+}
