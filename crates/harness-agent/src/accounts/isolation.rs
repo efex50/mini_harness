@@ -193,6 +193,36 @@ fn path_str(path: &Path) -> anyhow::Result<String> {
         .with_context(|| format!("path `{}` is not valid UTF-8", path.display()))
 }
 
+/// Runs a plan with a timeout and returns its raw, size-capped stdout for machine parsing.
+///
+/// The text is NOT redacted (redaction would corrupt structured output such as JSON), so callers
+/// must only parse it and pass any human-facing part through `redact_secrets` before showing it.
+pub(super) async fn run_isolated_stdout_raw(plan: &LaunchPlan) -> anyhow::Result<(bool, String)> {
+    const MAX_RAW_BYTES: usize = 256 * 1024;
+    let mut cmd = tokio::process::Command::new(&plan.program);
+    cmd.args(&plan.args).stdin(Stdio::null()).kill_on_drop(true);
+    for key in &plan.env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in &plan.env_set {
+        cmd.env(key, value);
+    }
+    let output = tokio::time::timeout(COMMAND_TIMEOUT, cmd.output())
+        .await
+        .with_context(|| format!("`{}` timed out", plan.label_program))?
+        .with_context(|| format!("failed to run `{}`", plan.label_program))?;
+    if output.stdout.len() > MAX_RAW_BYTES {
+        bail!(
+            "`{}` output exceeds {MAX_RAW_BYTES} bytes",
+            plan.label_program
+        );
+    }
+    Ok((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    ))
+}
+
 /// Runs a plan with a timeout. Returns the exit success and the redacted, size-capped output.
 pub(super) async fn run_isolated(plan: &LaunchPlan) -> anyhow::Result<(bool, String)> {
     let mut cmd = tokio::process::Command::new(&plan.program);

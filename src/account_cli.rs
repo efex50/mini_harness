@@ -36,11 +36,14 @@ pub enum AccountCommand {
     Check {
         name: Option<String>,
     },
-    /// Show rolling 5h/24h/7d usage (and live `agy usage` for AGY accounts)
+    /// Show provider quotas (5h / 7d) per account
     Usage {
         name: Option<String>,
         #[arg(long, default_value_t = false)]
         json: bool,
+        /// Also show local token/cost totals and the routing weight table
+        #[arg(long, short = 'v', default_value_t = false)]
+        verbose: bool,
     },
     Enable {
         name: String,
@@ -87,7 +90,11 @@ pub async fn run(cmd: AccountCommand) -> Result<()> {
         }
         AccountCommand::List { json } => list(json),
         AccountCommand::Check { name } => check_cmd(name.as_deref()).await,
-        AccountCommand::Usage { name, json } => usage_cmd(name.as_deref(), json).await,
+        AccountCommand::Usage {
+            name,
+            json,
+            verbose,
+        } => usage_cmd(name.as_deref(), json, verbose).await,
         AccountCommand::Enable { name } => {
             refuse_if_subagent()?;
             open_store()?.set_enabled(&name, true)?;
@@ -314,7 +321,7 @@ async fn check_cmd(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-async fn usage_cmd(name: Option<&str>, json_out: bool) -> Result<()> {
+async fn usage_cmd(name: Option<&str>, json_out: bool, verbose: bool) -> Result<()> {
     let store = open_store()?;
     let rows = accounts::usage_report(&store, name).await?;
     if json_out {
@@ -329,8 +336,13 @@ async fn usage_cmd(name: Option<&str>, json_out: bool) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    print!("{}", accounts::format_account_usage_text(&rows, now_unix));
-    print_cache_robin_weights(&store, &rows, now_unix);
+    print!(
+        "{}",
+        accounts::format_account_usage_text(&rows, now_unix, verbose)
+    );
+    if verbose {
+        print_cache_robin_weights(&store, &rows, now_unix);
+    }
     Ok(())
 }
 

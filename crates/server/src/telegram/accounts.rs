@@ -1060,7 +1060,7 @@ async fn usage_text(name: Option<&str>) -> Result<String, String> {
     for row in &mut rows {
         row.native = row.native.as_deref().map(strip_ansi);
     }
-    let text = format_account_usage_text(&rows, now_unix());
+    let text = format_account_usage_text(&rows, now_unix(), false);
     Ok(harness_core::fleet::redact::redact_secrets(&text))
 }
 

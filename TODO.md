@@ -14,6 +14,7 @@
 - [Coder Rolüne `agy/sonnet` Adayları ve Kota Bitince Backend Geçiş Sırası](todo/açık/coder-agy-sonnet-ve-backend-failover-sirasi.md)
 - [Yeni Dokümantasyon Şeması: `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`](todo/açık/yeni-dokumantasyon-semasi.md)
 - [Codex / ChatGPT Backend'i + `chatgpt` Hesap Ailesi](todo/açık/codex-acp-backend.md)
+- [Hesap İzolasyonu: `bwrap` Varsayılan Olarak Yalnız Dotfile (tmpfs Yok)](todo/açık/hesap-bwrap-yalniz-dotfile.md)
 
 ### [`todo/biten/`](todo/biten/) — Tamamlanan İşler
 - [Main Agent `full-auto` (Tam Otomatik) Modu](todo/biten/main-agent-full-auto-modu.md)

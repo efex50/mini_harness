@@ -20,11 +20,11 @@ use super::usage::{
     AccountHealth, AccountUsage, QuotaBucket, QuotaSnapshot, QuotaWindows, UsageWindow,
     account_needs_refresh, classify_check, claude_usage_outcome, exhausted_accounts,
     format_account_usage_text, format_quota_bar, format_reset_in, fresh_quota_windows_for_model,
-    is_quota_error, load_quota_snapshots, note_failure, note_failure_capped, parse_agy_usage_tsv,
-    parse_claude_oauth_usage_json, parse_deepseek_balance_json, parse_reset_time,
-    probe_account_health, quota_score, quota_view, quota_windows, record_at, refresh_idle_accounts,
-    refresh_quota_cache, seed_quota, store_quota_snapshot, usage_report, windows_at,
-    with_cached_fallback,
+    is_quota_error, load_quota_snapshots, note_failure, note_failure_capped, parse_agy_usage_json,
+    parse_agy_usage_tsv, parse_claude_oauth_usage_json, parse_deepseek_balance_json,
+    parse_reset_time, probe_account_health, quota_score, quota_view, quota_windows, record_at,
+    refresh_idle_accounts, refresh_quota_cache, seed_quota, store_quota_snapshot, usage_report,
+    windows_at, with_cached_fallback,
 };
 use super::weight::{
     CacheRobinSettings, QUOTA_FACTOR_FLOOR, account_weight, explain_cache_robin,
@@ -591,6 +591,97 @@ async fn usage_report_lists_turns_and_rejects_unknown_accounts() {
 }
 
 #[test]
+fn agy_json_keeps_model_groups_and_orders_windows() {
+    let raw = r#"{
+        "status": "SUCCESS",
+        "response": "Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-19T21:54:19Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-12-13T18:53:52Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+        "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly",
+                 "remaining_fraction":1,"reset_time":"2026-12-19T21:54:19Z"},
+                {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h",
+                 "remaining_fraction":1,"reset_time":"2026-12-13T18:53:52Z"}
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1},
+                {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}
+            ]}
+        ]}}
+    }"#;
+    let q = parse_agy_usage_json(raw).unwrap();
+    let labels: Vec<_> = q.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Gemini 5h", "Gemini 7d", "Claude/GPT 5h", "Claude/GPT 7d"]
+    );
+    assert!(
+        q.iter()
+            .all(|b| b.remaining_pct == Some(100.0) && !b.disabled)
+    );
+    assert_eq!(q[0].resets_at.as_deref(), Some("2026-12-13T18:53:52Z"));
+    assert_eq!(q[1].resets_at.as_deref(), Some("2026-12-19T21:54:19Z"));
+    assert_eq!(q[2].resets_at, None);
+    assert_eq!(q[3].resets_at, None);
+}
+
+#[test]
+fn agy_json_distinguishes_disabled_and_unknown() {
+    let raw = r#"{"command":{"data":{"groups":[
+        {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-5h","window":"5h","disabled":true},
+            {"window":"weekly","reset_time":""},
+            {"name":"Daily Limit Remaining","status":"DISABLED"},
+            {"name":"Monthly Limit Remaining","value":"disabled"}
+        ]},
+        {"name":"Gemini Models","buckets":[
+            {"name":"Five Hour Limit Remaining","remaining_fraction":0.25},
+            {"window":"weekly","remaining_fraction":1.1}
+        ]}
+    ]}}}"#;
+    let q = parse_agy_usage_json(raw).unwrap();
+    assert_eq!(q[0].label, "Claude/GPT 5h");
+    assert!(q[0].disabled && q[2].disabled && q[3].disabled);
+    assert_eq!(q[0].remaining_pct, None);
+    assert!(!q[1].disabled);
+    assert_eq!(q[1].remaining_pct, None);
+    assert_eq!(q[1].resets_at, None);
+    assert_eq!(q[4].label, "Gemini 5h");
+    assert_eq!(q[4].remaining_pct, Some(25.0));
+    assert_eq!(q[5].remaining_pct, Some(100.0));
+}
+
+#[test]
+fn agy_json_disabled_marker_wins_over_fraction() {
+    // Live shape: a 5h window suspended by a hit weekly limit still reports fraction 1.
+    let raw = r#"{"command":{"data":{"groups":[{"name":"Claude and GPT models","buckets":[
+        {"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-16T11:31:56Z"},
+        {"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}
+    ]}]}},"usage":{"input_tokens":0}}"#;
+    let q = parse_agy_usage_json(raw).unwrap();
+    assert_eq!(q[0].label, "Claude/GPT 5h");
+    assert!(q[0].disabled);
+    assert_eq!(q[0].remaining_pct, None);
+    assert_eq!(q[1].remaining_pct, Some(0.0));
+}
+
+#[test]
+fn agy_json_falls_back_to_response_without_groups() {
+    let raw = r#"{"response":"Gemini Models\tWeekly Limit Remaining\t42%\t\n"}"#;
+    let q = parse_agy_usage_json(raw).unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].label, "Gemini 7d");
+    assert_eq!(q[0].remaining_pct, Some(42.0));
+}
+
+#[test]
+fn agy_json_rejects_plain_tsv() {
+    assert_eq!(
+        parse_agy_usage_json("Gemini Models\tWeekly Limit Remaining\t42%"),
+        None
+    );
+}
+
+#[test]
 fn agy_tsv_is_parsed_into_ordered_buckets() {
     let raw = "Gemini Models\tWeekly Limit Remaining\t24%\t2026-12-12T21:54:19Z\n\
 Gemini Models\tFive Hour Limit Remaining\t95%\t2026-12-09T12:06:14Z\n\
@@ -694,11 +785,12 @@ fn quota_note_explains_missing_and_cached_buckets() {
         priority: DEFAULT_PRIORITY,
         quota_note: note,
     };
-    let text = format_account_usage_text(&[row], NOW);
+    let text = format_account_usage_text(&[row], NOW, false);
     assert!(
-        text.contains("\n  quota: stale (10m · http_429)\n"),
+        text.starts_with("efe (claude) [enabled] (stale)\n"),
         "{text}"
     );
+    assert!(!text.contains("quota:"), "{text}");
 }
 
 #[tokio::test]
@@ -710,6 +802,8 @@ async fn usage_report_notes_missing_claude_credentials() {
         report[0].quota_note.as_deref(),
         Some("quota unavailable: no_credentials")
     );
+    let text = format_account_usage_text(&report, NOW, false);
+    assert!(text.contains("  quota: quota unavailable: no_credentials\n"));
 }
 
 #[test]
@@ -764,7 +858,12 @@ fn account_usage_text_is_aligned() {
         priority: DEFAULT_PRIORITY,
         quota_note: None,
     };
-    let text = format_account_usage_text(&[row], now);
+    let compact = format_account_usage_text(std::slice::from_ref(&row), now, false);
+    assert!(!compact.contains("Local"), "{compact}");
+    assert!(!compact.contains("Routing"), "{compact}");
+    assert!(compact.contains("100% left") && compact.contains("rate-limited"));
+
+    let text = format_account_usage_text(&[row], now, true);
     let expected = concat!(
         "efe (claude) [enabled]\n",
         "  5h Limit          [██████████] 100% left\n",
@@ -852,7 +951,7 @@ fn deepseek_row_renders_cleanly() {
         quota_note: None,
     };
     // No `Local` line: the provider row has no local turns.
-    let text = format_account_usage_text(&[row(true)], NOW);
+    let text = format_account_usage_text(&[row(true)], NOW, false);
     assert_eq!(
         text,
         concat!(
@@ -860,7 +959,7 @@ fn deepseek_row_renders_cleanly() {
             "  DeepSeek Balance  $0.72 USD (topped up: $0.72, granted: $0.00)\n",
         )
     );
-    let text = format_account_usage_text(&[row(false)], NOW);
+    let text = format_account_usage_text(&[row(false)], NOW, false);
     assert!(text.ends_with("granted: $0.00) (unavailable)\n"), "{text}");
     assert!(!text.contains("Local"), "{text}");
 }

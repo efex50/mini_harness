@@ -10,7 +10,7 @@ use harness_core::error::{FetchFailure, FetchOutcome, SkipReason};
 use harness_core::sync::lock_or_recover;
 use serde::{Deserialize, Serialize};
 
-use super::isolation::{launch_plan, run_isolated};
+use super::isolation::{launch_plan, run_isolated_stdout_raw};
 use super::router::is_account_usable;
 use super::{
     Account, AccountBackend, AccountStore, DEFAULT_PRIORITY, QUOTA_FILE, STATE_FILE, State,
@@ -795,7 +795,7 @@ pub async fn refresh_quota_cache(store: &AccountStore, family: AccountBackend, m
                 AccountBackend::Claude => fetch_claude_oauth_usage(&store, &account).await,
                 AccountBackend::Agy => agy_usage(&store, &account)
                     .await
-                    .map(|out| parse_agy_usage_tsv(&out))
+                    .map(|(quotas, _)| quotas)
                     .unwrap_or_default(),
             };
             (account.name, buckets)
@@ -872,10 +872,7 @@ pub async fn usage_report(
                     (None, quotas, note, live)
                 }
                 AccountBackend::Agy => match agy_usage(&store, &account).await {
-                    Ok(output) => {
-                        let quotas = parse_agy_usage_tsv(&output);
-                        (Some(output), quotas.clone(), None, quotas)
-                    }
+                    Ok((quotas, native)) => (Some(native), quotas.clone(), None, quotas),
                     Err(err) => (
                         Some(format!("unavailable: {err:#}")),
                         Vec::new(),
@@ -1065,16 +1062,29 @@ fn json_amount(val: Option<&serde_json::Value>) -> String {
     }
 }
 
-async fn agy_usage(store: &AccountStore, account: &Account) -> anyhow::Result<String> {
+/// Quota buckets and the redacted human-readable text from `agy usage --json`.
+///
+/// The JSON is parsed from the raw stdout: `redact_secrets` would corrupt it (it masks token-count
+/// fields), so only the human `response` text (or the raw text when it is not JSON) is redacted
+/// and returned for display.
+async fn agy_usage(
+    store: &AccountStore,
+    account: &Account,
+) -> anyhow::Result<(Vec<QuotaBucket>, String)> {
     let plan = launch_plan(
         store,
         Some(account),
         "agy".to_string(),
-        vec!["usage".to_string()],
+        vec!["usage".to_string(), "--json".to_string()],
     )
     .await?;
-    let (_, output) = run_isolated(&plan).await?;
-    Ok(output)
+    let (_, raw) = run_isolated_stdout_raw(&plan).await?;
+    let quotas = parse_agy_usage_json(&raw).unwrap_or_else(|| parse_agy_usage_tsv(&raw));
+    let human = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(json) => json["response"].as_str().unwrap_or_default().to_owned(),
+        Err(_) => raw,
+    };
+    Ok((quotas, harness_core::fleet::redact::redact_secrets(&human)))
 }
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -1442,6 +1452,87 @@ pub fn parse_claude_oauth_usage_json(val: &serde_json::Value) -> Vec<QuotaBucket
         .collect()
 }
 
+/// Structured quotas from `agy usage --json`, with the human response as a TSV fallback.
+pub fn parse_agy_usage_json(raw: &str) -> Option<Vec<QuotaBucket>> {
+    let json: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let Some(groups) = json["command"]["data"]["groups"]
+        .as_array()
+        .filter(|groups| !groups.is_empty())
+    else {
+        return Some(parse_agy_usage_tsv(
+            json["response"].as_str().unwrap_or_default(),
+        ));
+    };
+
+    let mut names = Vec::new();
+    let mut rows = Vec::new();
+    for group in groups {
+        let Some(name) = group["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(buckets) = group["buckets"].as_array() else {
+            continue;
+        };
+        let label = shorten_agy_group(name);
+        let idx = agy_group_index(&mut names, &label);
+        for bucket in buckets {
+            let (kind, rank) = match bucket["window"].as_str() {
+                Some("5h") => ("5h".to_string(), 0),
+                Some("weekly") => ("7d".to_string(), 1),
+                _ => shorten_agy_kind(bucket["name"].as_str().unwrap_or_default().trim()),
+            };
+            if kind.is_empty() {
+                continue;
+            }
+            // An explicit `disabled` marker wins: agy reports `"disabled": true` together with a
+            // meaningless `remaining_fraction: 1` for a 5h window suspended by a hit weekly limit.
+            let disabled = bucket["disabled"].as_bool() == Some(true)
+                || ["status", "value"].iter().any(|&key| {
+                    bucket[key]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
+                });
+            let remaining_pct = if disabled {
+                None
+            } else {
+                bucket["remaining_fraction"]
+                    .as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|fraction| (fraction * 100.0).clamp(0.0, 100.0))
+            };
+            let resets_at = bucket["reset_time"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            rows.push((
+                idx,
+                rank,
+                QuotaBucket {
+                    label: format!("{label} {kind}"),
+                    remaining_pct,
+                    resets_at,
+                    disabled,
+                    detail: None,
+                },
+            ));
+        }
+    }
+    rows.sort_by_key(|(idx, rank, _)| (*idx, *rank));
+    Some(rows.into_iter().map(|(_, _, bucket)| bucket).collect())
+}
+
+fn agy_group_index(groups: &mut Vec<String>, group: &str) -> usize {
+    groups.iter().position(|g| g == group).unwrap_or_else(|| {
+        groups.push(group.to_owned());
+        groups.len() - 1
+    })
+}
+
 /// Buckets from `agy usage` tab-separated output: `group<TAB>kind<TAB>value<TAB>reset`.
 /// Groups keep their first-seen order; within a group `5h` precedes `7d`.
 pub fn parse_agy_usage_tsv(raw: &str) -> Vec<QuotaBucket> {
@@ -1468,10 +1559,7 @@ pub fn parse_agy_usage_tsv(raw: &str) -> Vec<QuotaBucket> {
             .get(3)
             .filter(|s| !s.is_empty())
             .map(|s| (*s).to_string());
-        let idx = groups.iter().position(|g| *g == group).unwrap_or_else(|| {
-            groups.push(group.clone());
-            groups.len() - 1
-        });
+        let idx = agy_group_index(&mut groups, &group);
         rows.push((
             idx,
             rank,
@@ -1546,8 +1634,8 @@ pub fn format_quota_bar(remaining_pct: f64) -> String {
     format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
 }
 
-/// Aligned, human-readable report of accounts, their quota buckets and local usage.
-pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64) -> String {
+/// Aligned, human-readable report of accounts, their quota buckets and optional local usage.
+pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64, show_local: bool) -> String {
     let mut out = String::new();
     for row in rows {
         let state = if row.enabled { "enabled" } else { "disabled" };
@@ -1555,7 +1643,12 @@ pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64) -> String
             .provider_label
             .as_deref()
             .unwrap_or_else(|| row.backend.label());
-        out.push_str(&format!("{} ({provider}) [{state}]\n", row.name));
+        let note = row.quota_note.as_deref();
+        out.push_str(&format!("{} ({provider}) [{state}]", row.name));
+        if !row.quotas.is_empty() && note.is_some_and(|s| s.starts_with("stale")) {
+            out.push_str(" (stale)");
+        }
+        out.push('\n');
         let display = |b: &QuotaBucket| match b.label.as_str() {
             l @ ("5h" | "7d") => format!("{l} Limit"),
             l => l.to_string(),
@@ -1602,13 +1695,13 @@ pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64) -> String
             }
             out.push('\n');
         }
-        if let Some(note) = row.quota_note.as_deref() {
+        if let Some(note) = note.filter(|_| row.quotas.is_empty()) {
             out.push_str(&format!("  quota: {note}\n"));
         }
         // Provider-backed rows with no local turns have nothing to say about local usage. The 7 day
         // window contains the other two, so zero turns there means zero everywhere.
         let hide_local = row.provider_label.is_some() && row.week.turns == 0;
-        if !hide_local {
+        if show_local && !hide_local {
             let w =
                 |name: &str, u: &UsageWindow| format!("{name}: {}t/${:.2}", u.turns, u.cost_usd);
             let pad = " ".repeat(width.saturating_sub("Local".len()));
