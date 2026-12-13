@@ -8,8 +8,8 @@ use client::config::{BackendPreset, HarnessConfig, parse_backend_name};
 use client::permission::PermissionMode;
 use client::repl::run_repl;
 use client::session::{
-    OutputFilter, SessionSwitcher, emit_remote_oneshot_status, parse_remote_account_arg,
-    parse_remote_role_arg, resolve_allowed_tools, resolve_remote_role_and_backend, run_oneshot,
+    OutputFilter, SessionSwitcher, parse_remote_account_arg, parse_remote_role_arg,
+    resolve_allowed_tools, resolve_remote_role_and_backend, run_oneshot_with_quota_failover,
 };
 use client::tls::TlsClientOptions;
 use client::tools::{Toolset, WorkspaceGuard, parse_harness_tool_spec};
@@ -174,6 +174,19 @@ fn normalize_server_addr(raw: &str) -> String {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let result = real_main().await;
+    if let Err(err) = &result
+        && err
+            .downcast_ref::<client::accounts::InBandQuotaError>()
+            .is_some()
+    {
+        eprintln!("Error: {err:#}");
+        std::process::exit(client::accounts::QUOTA_EXIT_CODE);
+    }
+    result
+}
+
+async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     client::diag::init_global();
     apply_rtk_preference(cli.rtk, cli.no_rtk);
@@ -278,10 +291,15 @@ async fn main() -> anyhow::Result<()> {
             buf
         }
     };
-    let session = switcher.connect_initial(&guard).await?;
-    drop(switcher);
-    emit_remote_oneshot_status(&session, output_filter).await;
-    run_oneshot(session, events_rx, prompt, cli.show_thoughts, output_filter).await
+    drop(events_rx);
+    run_oneshot_with_quota_failover(
+        &switcher,
+        &guard,
+        prompt,
+        cli.show_thoughts,
+        output_filter,
+    )
+    .await
 }
 
 #[cfg(test)]

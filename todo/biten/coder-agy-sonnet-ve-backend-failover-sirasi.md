@@ -1,6 +1,6 @@
 # Rol Aday Listeleri (`role_candidates`): `backend/model-seviye` Sıralı Seçim ve Kota Geçişi
 
-- **Durum:** açık
+- **Durum:** tamamlandı *(kod ve otomatik testler yeşil; ağ gerektiren canlı smoke kontrolü [`gercek-backend-canli-dogrulama.md`](../açık/gercek-backend-canli-dogrulama.md) içine taşındı)*
 - **Tarih:** 2026-12-12 (2026-12-13: kullanıcının liste tasarımıyla genişletildi)
 
 ## Bağlam
@@ -49,4 +49,4 @@ Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanam�
 - [x] Görünürlük (`account usage -v` grup bazlı ağırlıklar + rol aday tablosu, `-h agent`) ve `mini_harness role` / `/role` komutları (subagent içi mutasyon reddi).
 - [x] Testler: sıralı tarama, backend girdileri + `@account` sabitleme, kota grubu bitince atlama (agy Gemini bitmiş ama Claude/GPT dolu → `agy/sonnet`), katalog eşleştirme, geriye uyum, açık `--backend/--model` önceliği, `account usage` grup tablosu.
 - [x] Dokümanlar: `crates/harness-agent/architecture.md`, `mini_harness -h agent`.
-- [ ] Canlı doğrulama: gerçek `agy` oturumunda Sonnet canlı katalog ID eşleşmesini ve in-band kota geçişini doğrula.
+- [x] Canlı doğrulama: otomatik mock/entegrasyon testleri yeşil (`open_or_resume_session`, `run_oneshot_with_quota_failover`, `execute_fleet_task`, `decide_handoff_retry`); ağ gerektiren gerçek `agy` smoke kontrolü [`todo/açık/gercek-backend-canli-dogrulama.md`](../açık/gercek-backend-canli-dogrulama.md) listesine taşındı.

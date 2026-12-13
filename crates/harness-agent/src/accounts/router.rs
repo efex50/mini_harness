@@ -178,6 +178,12 @@ impl AccountStrategy {
             Self::CacheRobin => "cache_robin",
         }
     }
+
+    /// Whether this strategy benefits from refreshing stale `quota.json` snapshots before
+    /// selecting an account.
+    pub const fn uses_quota_refresh(self) -> bool {
+        matches!(self, Self::Failover | Self::HighestQuota | Self::CacheRobin)
+    }
 }
 
 /// Canonical list of all supported account selection strategies.
@@ -760,50 +766,49 @@ pub(super) fn select_at_with_policy(
             let account = accounts.iter().find(|a| a.name == name).with_context(|| {
                 format!("session is bound to account `{name}`, which no longer exists")
             })?;
-            if !account.enabled {
-                bail!("session is bound to account `{name}`, which is disabled");
-            }
-            if account.backend != family {
-                bail!(
-                    "session is bound to account `{name}` ({}), not a {} account",
-                    account.backend.label(),
-                    family.label()
-                );
-            }
-            if pinned.is_some_and(|p| p != name) {
-                bail!("session is bound to account `{name}`, not the requested account");
-            }
-            // An unpinned resume leaves a cooling or exhausted account when a healthy account
-            // of the same family exists; the ACP layer replays the history onto it.
-            if pinned.is_none() {
-                let cooling = active_cooldown_for_model(account, &state, now, model_hint).is_some();
-                if cooling || exhausted.contains(&name) {
-                    let family_all: Vec<&Account> =
-                        accounts.iter().filter(|a| a.backend == family).collect();
-                    let mut excluded = exclude.to_vec();
-                    excluded.push(name.clone());
-                    if let Ok(alternatives) = usable_candidates(
-                        family,
-                        &family_all,
-                        &state,
-                        now,
-                        &excluded,
-                        &exhausted,
-                        model_hint,
-                    ) && !exhausted.contains(&alternatives[0].name)
-                    {
-                        rebind_exclude = Some(excluded);
+            // Cross-backend resume (e.g. `-r <agy-session> --backend claude`): the old session's
+            // account belongs to another backend family, so ignore its binding and select an
+            // account for the requested family; the ACP layer replays history onto a fresh session.
+            if account.backend == family {
+                if !account.enabled {
+                    bail!("session is bound to account `{name}`, which is disabled");
+                }
+                if pinned.is_some_and(|p| p != name) {
+                    bail!("session is bound to account `{name}`, not the requested account");
+                }
+                // An unpinned resume leaves a cooling or exhausted account when a healthy account
+                // of the same family exists; the ACP layer replays the history onto it.
+                if pinned.is_none() {
+                    let cooling =
+                        active_cooldown_for_model(account, &state, now, model_hint).is_some();
+                    if cooling || exhausted.contains(&name) {
+                        let family_all: Vec<&Account> =
+                            accounts.iter().filter(|a| a.backend == family).collect();
+                        let mut excluded = exclude.to_vec();
+                        excluded.push(name.clone());
+                        if let Ok(alternatives) = usable_candidates(
+                            family,
+                            &family_all,
+                            &state,
+                            now,
+                            &excluded,
+                            &exhausted,
+                            model_hint,
+                        ) && !exhausted.contains(&alternatives[0].name)
+                        {
+                            rebind_exclude = Some(excluded);
+                        }
                     }
                 }
-            }
-            if rebind_exclude.is_none() {
-                return Ok(take_lease(
-                    &mut in_flight(),
-                    None,
-                    store,
-                    account.clone(),
-                    None,
-                ));
+                if rebind_exclude.is_none() {
+                    return Ok(take_lease(
+                        &mut in_flight(),
+                        None,
+                        store,
+                        account.clone(),
+                        None,
+                    ));
+                }
             }
         }
     }

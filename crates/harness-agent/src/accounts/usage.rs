@@ -199,10 +199,43 @@ pub fn in_band_quota_warning_text(answer: &str) -> Option<&str> {
 /// Remaining-quota percentage below which an account counts as exhausted.
 pub(super) const EXHAUSTED_PCT: f64 = 1.0;
 
-/// Accounts whose fresh cached quota snapshot says they are out of quota.
+/// True when any relevant bucket in `buckets` is currently exhausted at `now`.
 ///
-/// Reads `quota.json` only (no store lock, no network). Without a model hint the lower of the
-/// default group and the Gemini group counts, because agy defaults to the Claude/GPT group and
+/// A bucket with an explicit parseable `resets_at` timestamp stays exhausted until `reset_ts`
+/// even if the snapshot itself is older than [`QUOTA_MAX_AGE_SECS`], and stops counting as
+/// exhausted once `now >= reset_ts`. Without a parseable `resets_at`, the bucket only counts
+/// while the snapshot is within [`QUOTA_MAX_AGE_SECS`].
+fn bucket_group_exhausted_at(
+    buckets: &[QuotaBucket],
+    model_hint: Option<&str>,
+    fetched_at: u64,
+    now: u64,
+) -> bool {
+    let snapshot_fresh = now.saturating_sub(fetched_at) <= QUOTA_MAX_AGE_SECS;
+    chosen_window_buckets(buckets, model_hint)
+        .into_iter()
+        .any(|b| {
+            let Some(val) = bucket_value(b) else {
+                return false;
+            };
+            if val >= EXHAUSTED_PCT {
+                return false;
+            }
+            match b
+                .resets_at
+                .as_deref()
+                .and_then(|s| iso_at(s.trim().as_bytes()))
+            {
+                Some(reset_ts) => reset_ts > now,
+                None => snapshot_fresh,
+            }
+        })
+}
+
+/// Accounts whose cached quota snapshot says they are currently out of quota.
+///
+/// Reads `quota.json` only (no store lock, no network). Without a model hint the default group
+/// and the Gemini group are both checked, because agy defaults to the Claude/GPT group and
 /// would otherwise miss an exhausted Gemini group.
 pub(super) fn exhausted_accounts(
     store: &AccountStore,
@@ -211,19 +244,20 @@ pub(super) fn exhausted_accounts(
 ) -> BTreeSet<String> {
     load_quota_snapshots(store)
         .into_iter()
-        .filter(|(_, snap)| now.saturating_sub(snap.fetched_at) <= QUOTA_MAX_AGE_SECS)
         .filter_map(|(name, snap)| {
-            let score = match model_hint {
-                Some(m) => quota_score(&snap.buckets, Some(m)),
-                None => [
-                    quota_score(&snap.buckets, None),
-                    quota_score(&snap.buckets, Some("gemini")),
-                ]
-                .into_iter()
-                .flatten()
-                .reduce(f64::min),
-            }?;
-            (score < EXHAUSTED_PCT).then_some(name)
+            let is_exhausted = match model_hint {
+                Some(m) => bucket_group_exhausted_at(&snap.buckets, Some(m), snap.fetched_at, now),
+                None => {
+                    bucket_group_exhausted_at(&snap.buckets, None, snap.fetched_at, now)
+                        || bucket_group_exhausted_at(
+                            &snap.buckets,
+                            Some("gemini"),
+                            snap.fetched_at,
+                            now,
+                        )
+                }
+            };
+            is_exhausted.then_some(name)
         })
         .collect()
 }

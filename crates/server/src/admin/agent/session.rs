@@ -1,6 +1,4 @@
-use harness_agent::accounts::{
-    self, AccountBackend, AccountLease, AccountStore, AccountStrategy, LaunchPlan,
-};
+use harness_agent::accounts::{self, AccountBackend, AccountLease, AccountStore, LaunchPlan};
 use harness_core::error::sanitize_for_boundary;
 
 use super::*;
@@ -59,7 +57,7 @@ async fn prepare_account_launch(
         return Ok((plain_launch_plan(program, args), None, None));
     };
     let strategy = crate::settings::load_settings().account_strategy;
-    if strategy == AccountStrategy::HighestQuota {
+    if strategy.uses_quota_refresh() && requested_account.is_none() {
         accounts::refresh_quota_cache(&store, family, family.quota_max_age()).await;
     }
     let selection = accounts::select(

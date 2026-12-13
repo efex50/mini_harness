@@ -1744,24 +1744,43 @@ async fn run_oneshot_with_quota_failover(
     let mut seen_accounts: Vec<String> = Vec::new();
     let mut seen_targets: Vec<(BackendPreset, Option<String>, Option<String>)> = Vec::new();
     let mut attempt = 0usize;
+    let mut last_quota_err: Option<anyhow::Error> = None;
 
     loop {
-        let (session, ev_rx) = match (current_session.take(), current_events.take()) {
+        let (mut session, ev_rx) = match (current_session.take(), current_events.take()) {
             (Some(s), Some(rx)) => (s, rx),
             (None, Some(rx)) => (switcher.connect_initial(guard).await?, rx),
             _ => {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                let s = switcher
-                    .connect_initial_with_events(guard, &cfg, tx)
-                    .await?;
-                (s, rx)
+                match switcher.connect_initial_with_events(guard, &cfg, tx).await {
+                    Ok(s) => (s, rx),
+                    Err(connect_err) => {
+                        if attempt > 0
+                            && client::session::is_account_pool_exhausted_error(&connect_err)
+                            && let Some(quota_err) = last_quota_err.take()
+                        {
+                            return Err(quota_err);
+                        }
+                        return Err(connect_err);
+                    }
+                }
             }
         };
+        let used_account = session.account();
+        if attempt > 0
+            && remote_addr.is_some()
+            && let Some(ref acct) = used_account
+            && seen_accounts.iter().any(|a| a == acct)
+        {
+            session.shutdown().await;
+            if let Some(quota_err) = last_quota_err.take() {
+                return Err(quota_err);
+            }
+        }
         if remote_addr.is_some() {
             emit_remote_oneshot_status(&session, output_filter).await;
         }
         let used_backend = session.backend().to_string();
-        let used_account = session.account();
         let res = run_oneshot(
             session,
             ev_rx,
@@ -1778,8 +1797,7 @@ async fn run_oneshot_with_quota_failover(
             return Err(err);
         };
         attempt += 1;
-        if cfg.resume_session.is_some()
-            || cfg.custom_cmd.is_some()
+        if cfg.custom_cmd.is_some()
             || retry.explicit_account
             || attempt >= MAX_ONESHOT_QUOTA_ATTEMPTS
         {
@@ -1799,11 +1817,16 @@ async fn run_oneshot_with_quota_failover(
                 "[quota] {used_backend} hit quota ({}); retrying on next eligible remote account/candidate...",
                 in_band.warning
             );
+            last_quota_err = Some(err);
             continue;
         }
 
         let mut next_cfg = cfg.clone();
-        if retry.role.is_some() && !retry.explicit_backend && !retry.explicit_model {
+        if retry.role.is_some()
+            && cfg.resume_session.is_none()
+            && !retry.explicit_backend
+            && !retry.explicit_model
+        {
             let settings = load_settings();
             if let Ok(resolved) = resolve_root_target_with_candidates(
                 retry.role,
@@ -1829,25 +1852,13 @@ async fn run_oneshot_with_quota_failover(
             }
             let has_other_account = mini_harness::accounts::AccountStore::open_for_runtime()
                 .ok()
-                .and_then(|store| {
-                    let strategy = load_settings().account_strategy;
-                    mini_harness::accounts::select_with_hint(
+                .is_some_and(|store| {
+                    client::session::local_has_eligible_account_outside(
                         &store,
-                        next_cfg.backend,
-                        None,
-                        None,
-                        strategy,
+                        &next_cfg,
                         &seen_accounts,
-                        Some(&mini_harness::accounts::AffinityHint {
-                            cwd: Some(next_cfg.cwd.clone()),
-                            model: next_cfg.model.clone(),
-                            parent_account: None,
-                        }),
                     )
-                    .ok()
-                })
-                .and_then(|sel| sel.account)
-                .is_some();
+                });
             if !has_other_account {
                 return Err(err);
             }
@@ -1865,6 +1876,7 @@ async fn run_oneshot_with_quota_failover(
             next_cfg.backend,
             next_cfg.model.as_deref().unwrap_or("default"),
         );
+        last_quota_err = Some(err);
         cfg = next_cfg;
     }
 }

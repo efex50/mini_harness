@@ -432,6 +432,9 @@ fn redacted_tail(text: &str, max_chars: usize) -> String {
     format!("…{}", trimmed[start_byte..].trim_start())
 }
 
+/// Maximum number of server-side quota-failover retries for one Middle Manager handoff run.
+const MAX_HANDOFF_QUOTA_RETRIES: usize = 2;
+
 fn is_stale_session_error(msg: &str) -> bool {
     // Normalize quoting so "invalid `resume_session`" also matches.
     let lower: String = msg
@@ -448,6 +451,100 @@ fn is_stale_session_error(msg: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// True when an error indicates the account pool is already fully exhausted/cooling down
+/// (or worker failover reconnect already ran out of accounts), so retrying cannot succeed.
+fn is_exhausted_fleet_quota_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    (lower.contains("all ") && lower.contains("accounts are unavailable"))
+        || lower.contains("failover reconnect failed")
+}
+
+/// Returns the quota warning/error text if `result` failed due to quota (either as a task error
+/// or as an in-band quota warning surfaced in `Ok(out.text)`).
+fn handoff_quota_error_detail(
+    result: &Result<ProjectTaskOutput, ProjectTaskError>,
+) -> Option<String> {
+    match result {
+        Err(err) if harness_agent::accounts::is_quota_error(&err.message) => {
+            Some(err.message.clone())
+        }
+        Ok(out) => {
+            harness_agent::accounts::in_band_quota_warning_text(&out.text).map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoffRetryAction {
+    None,
+    ClearStaleAndRetryFresh,
+    QuotaFailoverRetry { clear_session: bool },
+}
+
+fn decide_handoff_retry(
+    result: &Result<ProjectTaskOutput, ProjectTaskError>,
+    has_resume: bool,
+    retried_fresh_session: bool,
+    quota_retries: usize,
+    has_healthy_account_candidate: bool,
+) -> HandoffRetryAction {
+    if let Some(detail) = handoff_quota_error_detail(result) {
+        if quota_retries < MAX_HANDOFF_QUOTA_RETRIES
+            && has_healthy_account_candidate
+            && !is_exhausted_fleet_quota_error(&detail)
+        {
+            return HandoffRetryAction::QuotaFailoverRetry {
+                clear_session: has_resume,
+            };
+        }
+        return HandoffRetryAction::None;
+    }
+    if !retried_fresh_session && has_resume {
+        let is_stale = match result {
+            Err(err) => is_stale_session_error(&err.message),
+            Ok(out) => {
+                out.text.trim().is_empty()
+                    && out.stop_reason.as_deref().is_some_and(|s| s != "end_turn")
+            }
+        };
+        if is_stale {
+            return HandoffRetryAction::ClearStaleAndRetryFresh;
+        }
+    }
+    HandoffRetryAction::None
+}
+
+fn has_healthy_account_for_project(project: &Project) -> bool {
+    let backend_name = project
+        .manager
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agy");
+    let Ok(preset) = harness_agent::config::parse_backend_name(backend_name) else {
+        return false;
+    };
+    let Some(family) = harness_agent::accounts::AccountBackend::from_preset(preset) else {
+        return false;
+    };
+    let Ok(store) = harness_agent::accounts::AccountStore::open_for_runtime() else {
+        return false;
+    };
+    let Ok(accounts) = store.list() else {
+        return false;
+    };
+    if !accounts.iter().any(|a| a.backend == family && a.enabled) {
+        return false;
+    }
+    harness_agent::accounts::family_health_for_model(
+        &store,
+        family,
+        project.manager.model.as_deref(),
+    ) == harness_agent::accounts::FamilyHealth::Ready
 }
 
 fn format_diagnostic_lines(handoff_id: &str, headline: String, out: &ProjectTaskOutput) -> String {
@@ -1524,47 +1621,72 @@ impl MainAgentHub {
             .worker(&project.worker_id)
             .is_some_and(|w| w.info.caps.sessions);
         let initial_resume = project.manager_session_id.clone().filter(|_| resumable);
-        let mut result = self
-            .project_task(
-                &project,
-                prompt.clone(),
-                None,
-                initial_resume.clone(),
-                None,
-                timeout_secs,
-                Some(&handoff_id),
-                origin_ref.clone(),
-            )
-            .await;
+        let mut current_resume = initial_resume.clone();
         let mut retried_fresh_session = false;
-        let should_retry_fresh = initial_resume.is_some()
-            && match &result {
-                Err(err) => is_stale_session_error(&err.message),
-                Ok(out) => {
-                    out.text.trim().is_empty()
-                        && out.stop_reason.as_deref().is_some_and(|s| s != "end_turn")
-                }
-            };
-        if should_retry_fresh {
-            eprintln!(
-                "[main] handoff {handoff_id} clearing stale manager session for project `{}` and retrying fresh",
-                project.id
-            );
-            let _ = self.core.fleet.projects.clear_manager_session(&project.id);
-            retried_fresh_session = true;
-            result = self
+        let mut quota_retries = 0usize;
+        let result = loop {
+            let attempt_res = self
                 .project_task(
                     &project,
-                    prompt,
+                    prompt.clone(),
                     None,
-                    None,
+                    current_resume.clone(),
                     None,
                     timeout_secs,
                     Some(&handoff_id),
                     origin_ref.clone(),
                 )
                 .await;
-        }
+            let has_healthy_candidate = handoff_quota_error_detail(&attempt_res)
+                .is_some_and(|_| has_healthy_account_for_project(&project));
+            match decide_handoff_retry(
+                &attempt_res,
+                current_resume.is_some(),
+                retried_fresh_session,
+                quota_retries,
+                has_healthy_candidate,
+            ) {
+                HandoffRetryAction::ClearStaleAndRetryFresh => {
+                    eprintln!(
+                        "[main] handoff {handoff_id} clearing stale manager session for project `{}` and retrying fresh",
+                        project.id
+                    );
+                    let _ = self.core.fleet.projects.clear_manager_session(&project.id);
+                    retried_fresh_session = true;
+                    current_resume = None;
+                }
+                HandoffRetryAction::QuotaFailoverRetry { clear_session } => {
+                    quota_retries += 1;
+                    eprintln!(
+                        "[main] handoff {handoff_id} hit quota error for project `{}`; retrying on next healthy account ({quota_retries}/{MAX_HANDOFF_QUOTA_RETRIES})",
+                        project.id
+                    );
+                    if clear_session {
+                        let _ = self.core.fleet.projects.clear_manager_session(&project.id);
+                        retried_fresh_session = true;
+                        current_resume = None;
+                    }
+                }
+                HandoffRetryAction::None => {
+                    // Never treat an unrecovered in-band quota warning as a valid completion.
+                    break match attempt_res {
+                        Ok(out) => {
+                            if let Some(warning) =
+                                harness_agent::accounts::in_band_quota_warning_text(&out.text)
+                            {
+                                Err(ProjectTaskError {
+                                    message: redact_secrets(&format!("quota reached: {warning}")),
+                                    partial: out,
+                                })
+                            } else {
+                                Ok(out)
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                }
+            }
+        };
         if let Some(ref origin_ref) = origin_ref {
             self.core.fleet.origins.end_turn(origin_ref, Instant::now());
         }
@@ -2549,6 +2671,100 @@ mod tests {
                 "unexpected stale match: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn decide_handoff_retry_handles_quota_failover_stale_session_and_bounds() {
+        let quota_err = Err(ProjectTaskError {
+            message: "account `mustafa-gemini` hit its quota: ⚠ Individual quota reached. Resets in 2h."
+                .into(),
+            partial: ProjectTaskOutput::default(),
+        });
+
+        // 1. Quota error with healthy account & resumed session -> retries and clears session.
+        assert_eq!(
+            decide_handoff_retry(&quota_err, true, false, 0, true),
+            HandoffRetryAction::QuotaFailoverRetry {
+                clear_session: true
+            }
+        );
+        // 2. Quota error on a fresh session -> retries without needing clear_session.
+        assert_eq!(
+            decide_handoff_retry(&quota_err, false, true, 1, true),
+            HandoffRetryAction::QuotaFailoverRetry {
+                clear_session: false
+            }
+        );
+        // 3. Exhausted retry budget -> stops cleanly (no infinite loop).
+        assert_eq!(
+            decide_handoff_retry(&quota_err, false, false, MAX_HANDOFF_QUOTA_RETRIES, true),
+            HandoffRetryAction::None
+        );
+        // 4. Exhausted account fleet (no healthy account candidate) -> stops immediately.
+        assert_eq!(
+            decide_handoff_retry(&quota_err, true, false, 0, false),
+            HandoffRetryAction::None
+        );
+        // 5. All-accounts-unavailable / worker failover reconnect failed -> stops immediately
+        // even if caller passed true.
+        let fleet_exhausted = Err(ProjectTaskError {
+            message: "all agy accounts are unavailable; earliest cooldown reset in 3600s".into(),
+            partial: ProjectTaskOutput::default(),
+        });
+        assert_eq!(
+            decide_handoff_retry(&fleet_exhausted, true, false, 0, true),
+            HandoffRetryAction::None
+        );
+        let worker_reconnect_exhausted = Err(ProjectTaskError {
+            message: "account `mustafa-gemini` hit its quota (failover reconnect failed: no accounts)"
+                .into(),
+            partial: ProjectTaskOutput::default(),
+        });
+        assert_eq!(
+            decide_handoff_retry(&worker_reconnect_exhausted, false, false, 0, true),
+            HandoffRetryAction::None
+        );
+
+        // 6. In-band quota warning returned in Ok(out.text) also triggers quota failover.
+        let ok_in_band = Ok(ProjectTaskOutput {
+            text: "⚠ Individual quota reached for Gemini. Resets in 1h30m.".into(),
+            stop_reason: Some("end_turn".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            decide_handoff_retry(&ok_in_band, true, false, 0, true),
+            HandoffRetryAction::QuotaFailoverRetry {
+                clear_session: true
+            }
+        );
+        assert_eq!(
+            decide_handoff_retry(&ok_in_band, true, false, 0, false),
+            HandoffRetryAction::None
+        );
+
+        // 7. Stale session error still clears & retries fresh once, then stops.
+        let stale_err = Err(ProjectTaskError {
+            message: "session not found on worker".into(),
+            partial: ProjectTaskOutput::default(),
+        });
+        assert_eq!(
+            decide_handoff_retry(&stale_err, true, false, 0, true),
+            HandoffRetryAction::ClearStaleAndRetryFresh
+        );
+        assert_eq!(
+            decide_handoff_retry(&stale_err, true, true, 0, true),
+            HandoffRetryAction::None
+        );
+
+        // 8. Normal non-quota, non-stale error never retries.
+        let hard_err = Err(ProjectTaskError {
+            message: "permission denied".into(),
+            partial: ProjectTaskOutput::default(),
+        });
+        assert_eq!(
+            decide_handoff_retry(&hard_err, true, false, 0, true),
+            HandoffRetryAction::None
+        );
     }
 
     #[test]

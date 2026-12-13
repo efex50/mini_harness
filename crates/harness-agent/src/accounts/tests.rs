@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 use super::AccountBackend::{Agy, Chatgpt, Claude};
 use super::isolation::{NAMED_ENV_REMOVE, build_plan, chatgpt_status};
+use super::launch::should_refresh_quota_cache;
 use super::router::AccountStrategy::{CacheRobin, Failover, HighestQuota, LeastLoaded, RoundRobin};
 use super::router::{
     AffinityHint, CacheRobinTuning, FamilyHealth, ParentAccountPolicy, affinity_key,
@@ -4005,4 +4006,232 @@ async fn chatgpt_quota_fallback_preserves_timestamp() {
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0].remaining_pct, Some(80.0));
     assert_eq!(note.as_deref(), Some("stale (10m · timeout)"));
+}
+
+#[test]
+fn failover_quota_refresh_trigger_and_stale_resets_at_handling() {
+    let (_dir, store) = temp_store();
+    // Single account: failover has nowhere to fail over, so no refresh is needed.
+    enabled(&store, "a-agy", Agy);
+    assert!(!should_refresh_quota_cache(
+        &store, Failover, Agy, None, None, NOW
+    ));
+
+    // Add a second account -> missing snapshots trigger lightweight refresh for Failover.
+    enabled(&store, "b-agy", Agy);
+    assert!(should_refresh_quota_cache(
+        &store, Failover, Agy, None, None, NOW
+    ));
+    // Pinned account never triggers refresh.
+    assert!(!should_refresh_quota_cache(
+        &store,
+        Failover,
+        Agy,
+        Some("a-agy"),
+        None,
+        NOW
+    ));
+
+    // Fresh snapshots on both accounts -> no refresh needed.
+    seed_quota(&store, "a-agy", NOW - 60, vec![qb("Gemini 5h", Some(80.0))]);
+    seed_quota(&store, "b-agy", NOW - 60, vec![qb("Gemini 5h", Some(90.0))]);
+    assert!(!should_refresh_quota_cache(
+        &store, Failover, Agy, None, None, NOW
+    ));
+
+    // Snapshot older than Agy's quota_max_age (300s) -> Failover triggers lightweight refresh.
+    seed_quota(
+        &store,
+        "a-agy",
+        NOW - 360,
+        vec![qb("Gemini 5h", Some(80.0))],
+    );
+    assert!(should_refresh_quota_cache(
+        &store, Failover, Agy, None, None, NOW
+    ));
+
+    // Bound resume on an account with a stale snapshot triggers refresh when an alternative exists.
+    bind_session(&store, "sess-agy", "a-agy").expect("bind");
+    assert!(should_refresh_quota_cache(
+        &store,
+        Failover,
+        Agy,
+        None,
+        Some("sess-agy"),
+        NOW
+    ));
+
+    // Staleness handling in exhausted_accounts:
+    // 1. Stale snapshot (> 30 min old) WITH future `resets_at` STILL counts as exhausted.
+    let future_reset = "2027-01-01T00:00:00Z";
+    let past_reset = "2020-01-01T00:00:00Z";
+    let stale_time = NOW - 3600; // 60m old (> 30m QUOTA_MAX_AGE_SECS)
+    seed_quota(
+        &store,
+        "a-agy",
+        stale_time,
+        vec![
+            QuotaBucket {
+                label: "Gemini 5h".to_string(),
+                remaining_pct: Some(0.0),
+                resets_at: Some(future_reset.to_string()),
+                disabled: false,
+                detail: None,
+            },
+            qb("Claude/GPT 5h", Some(100.0)),
+        ],
+    );
+    seed_quota(&store, "b-agy", NOW - 30, vec![qb("Gemini 5h", Some(70.0))]);
+    assert!(exhausted_accounts(&store, NOW, Some("gemini")).contains("a-agy"));
+    assert!(!exhausted_accounts(&store, NOW, Some("sonnet")).contains("a-agy"));
+    let picked = select_at(
+        &store,
+        BackendPreset::Agy,
+        None,
+        None,
+        Failover,
+        &[],
+        Some(&AffinityHint {
+            cwd: None,
+            model: Some("gemini".to_string()),
+            parent_account: None,
+        }),
+        NOW,
+        CacheRobinTuning::default(),
+    )
+    .expect("failover select")
+    .account
+    .expect("account")
+    .name;
+    assert_eq!(picked, "b-agy");
+
+    // 2. Fresh snapshot (< 30 min old) whose `resets_at` is already in the past is NO LONGER exhausted.
+    seed_quota(
+        &store,
+        "a-agy",
+        NOW - 60,
+        vec![QuotaBucket {
+            label: "Gemini 5h".to_string(),
+            remaining_pct: Some(0.0),
+            resets_at: Some(past_reset.to_string()),
+            disabled: false,
+            detail: None,
+        }],
+    );
+    assert!(!exhausted_accounts(&store, NOW, Some("gemini")).contains("a-agy"));
+    let recovered = select_at(
+        &store,
+        BackendPreset::Agy,
+        None,
+        None,
+        Failover,
+        &[],
+        None,
+        NOW,
+        CacheRobinTuning::default(),
+    )
+    .expect("recovered select")
+    .account
+    .expect("account")
+    .name;
+    assert_eq!(recovered, "a-agy");
+
+    // 3. Stale snapshot (> 30 min old) WITHOUT `resets_at` is ignored (not exhausted).
+    seed_quota(
+        &store,
+        "a-agy",
+        stale_time,
+        vec![qb("Gemini 5h", Some(0.0))],
+    );
+    assert!(!exhausted_accounts(&store, NOW, Some("gemini")).contains("a-agy"));
+}
+
+#[tokio::test]
+async fn cross_backend_resume_of_bound_session_selects_target_family_for_replay() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "murat-agy", Agy);
+    enabled(&store, "claude-a", Claude);
+    enabled(&store, "claude-b", Claude);
+    bind_session(&store, "agy-sess-1", "murat-agy").expect("bind");
+
+    // `-r agy-sess-1 --backend claude` succeeds and picks a Claude account (no cross-family error).
+    let sel = select(
+        &store,
+        BackendPreset::Claude,
+        None,
+        Some("agy-sess-1"),
+        Failover,
+        &[],
+    )
+    .expect("cross-backend resume must succeed");
+    assert_eq!(sel.account.as_ref().map(|a| a.name.as_str()), Some("claude-a"));
+    // Original binding stays intact so resuming back on agy still remembers its account.
+    assert_eq!(bound_account(&store, "agy-sess-1").as_deref(), Some("murat-agy"));
+
+    // Explicit `--account claude-b` on cross-backend resume honors the pinned Claude account.
+    let pinned = select(
+        &store,
+        BackendPreset::Claude,
+        Some("claude-b"),
+        Some("agy-sess-1"),
+        Failover,
+        &[],
+    )
+    .expect("cross-backend pinned resume");
+    assert_eq!(
+        pinned.account.as_ref().map(|a| a.name.as_str()),
+        Some("claude-b")
+    );
+
+    // Explicit `--account murat-agy --backend claude` still rejects the family mismatch.
+    let wrong_pin = select(
+        &store,
+        BackendPreset::Claude,
+        Some("murat-agy"),
+        Some("agy-sess-1"),
+        Failover,
+        &[],
+    );
+    assert!(wrong_pin.is_err());
+
+    // Even if the previously bound agy account is disabled, resuming on `--backend claude` works.
+    store.set_enabled("murat-agy", false).expect("disable agy");
+    let planned = plan_account_launch_with_store(
+        &store,
+        Failover,
+        BackendPreset::Claude,
+        None,
+        None,
+        Some("agy-sess-1"),
+        None,
+        None,
+        "claude-agent-acp".to_string(),
+        Vec::new(),
+    )
+    .await
+    .expect("plan cross-backend launch");
+    assert_eq!(planned.account.as_deref(), Some("claude-a"));
+    assert_eq!(planned.rebound_from.as_deref(), Some("murat-agy"));
+    assert!(planned.rebound_cross_backend);
+
+    // If no Claude accounts exist at all, cross-backend resume falls back to host Claude (account=None).
+    store.remove("claude-a").expect("rm claude-a");
+    store.remove("claude-b").expect("rm claude-b");
+    let host_planned = plan_account_launch_with_store(
+        &store,
+        Failover,
+        BackendPreset::Claude,
+        None,
+        None,
+        Some("agy-sess-1"),
+        None,
+        None,
+        "claude-agent-acp".to_string(),
+        Vec::new(),
+    )
+    .await
+    .expect("host fallback cross-backend launch");
+    assert_eq!(host_planned.account, None);
+    assert_eq!(host_planned.rebound_from.as_deref(), Some("murat-agy"));
+    assert!(host_planned.rebound_cross_backend);
 }

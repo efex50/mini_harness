@@ -5,10 +5,11 @@ use std::path::Path;
 
 use anyhow::anyhow;
 
+use super::usage::load_quota_snapshots;
 use super::{
     Account, AccountBackend, AccountLease, AccountStore, AccountStrategy, AffinityHint, LaunchPlan,
-    bound_account, launch_plan, refresh_quota_cache, select_with_hint, session_is_bound,
-    validate_name,
+    STATE_FILE, State, bound_account, is_account_usable, launch_plan, now_secs,
+    refresh_quota_cache, select_with_hint, validate_name,
 };
 use crate::config::BackendPreset;
 use crate::history::HistoryStore;
@@ -25,6 +26,75 @@ pub struct PlannedAccountLaunch {
     pub strategy: AccountStrategy,
     /// Account a resumed session was bound to when routing moved it to another one.
     pub rebound_from: Option<String>,
+    /// True when `resume_session` was bound to an account from a different backend family
+    /// (e.g. `-r <agy-session> --backend claude`), so the new backend will replay history.
+    pub rebound_cross_backend: bool,
+}
+
+/// Decides whether `plan_account_launch_with_store` should run a lightweight quota refresh
+/// before account selection.
+///
+/// - Never refreshes when an account is explicitly `pinned` or when the strategy does not use
+///   quota snapshots.
+/// - For `Failover`: refreshes only when there are at least two enabled accounts in `family`
+///   (so failover is possible) and at least one usable account has a missing or stale snapshot
+///   (`>= family.quota_max_age()`).
+/// - For `HighestQuota` and `CacheRobin`: refreshes whenever unbound, or when an unpinned
+///   bound resume has a stale/missing snapshot and an alternative account exists.
+pub(super) fn should_refresh_quota_cache(
+    store: &AccountStore,
+    strategy: AccountStrategy,
+    family: AccountBackend,
+    pinned: Option<&str>,
+    resume_session: Option<&str>,
+    now: u64,
+) -> bool {
+    if !strategy.uses_quota_refresh() || pinned.is_some() {
+        return false;
+    }
+    let (Ok(accounts), Ok(state)) = (store.list(), store.load::<State>(STATE_FILE)) else {
+        return false;
+    };
+    let family_enabled: Vec<&Account> = accounts
+        .iter()
+        .filter(|a| a.backend == family && a.enabled)
+        .collect();
+    if family_enabled.is_empty() {
+        return false;
+    }
+    let max_age_secs = family.quota_max_age().as_secs();
+    let snapshots = load_quota_snapshots(store);
+    let is_stale = |name: &str| {
+        snapshots
+            .get(name)
+            .is_none_or(|s| now.saturating_sub(s.fetched_at) >= max_age_secs)
+    };
+    let bound_same_family = resume_session
+        .and_then(|id| bound_account(store, id))
+        .and_then(|name| accounts.iter().find(|a| a.name == name))
+        .filter(|a| a.backend == family);
+
+    if let Some(bound) = bound_same_family {
+        // Bound resume only benefits from a refresh if an alternative exists and the bound
+        // account's quota snapshot is missing or stale.
+        return family_enabled.len() >= 2 && is_stale(&bound.name);
+    }
+
+    if strategy == AccountStrategy::Failover {
+        if family_enabled.len() < 2 {
+            return false;
+        }
+        return family_enabled
+            .iter()
+            .filter(|a| is_account_usable(a, &state, now, &[]))
+            .any(|a| is_stale(&a.name));
+    }
+
+    // HighestQuota / CacheRobin: refresh if any usable account in the family is stale/missing.
+    family_enabled
+        .iter()
+        .filter(|a| is_account_usable(a, &state, now, &[]))
+        .any(|a| is_stale(&a.name))
 }
 
 /// Validates a pinned account without acquiring a lease (for early remote handshake checks).
@@ -88,6 +158,7 @@ pub async fn plan_account_launch(
                 account: None,
                 strategy: AccountStrategy::default(),
                 rebound_from: None,
+                rebound_cross_backend: false,
             });
         }
         Err(err) => return Err(err),
@@ -127,12 +198,8 @@ pub async fn plan_account_launch_with_store(
     program: String,
     args: Vec<String>,
 ) -> anyhow::Result<PlannedAccountLaunch> {
-    if matches!(
-        strategy,
-        AccountStrategy::HighestQuota | AccountStrategy::CacheRobin
-    ) && pinned.is_none()
-        && !resume_session.is_some_and(|id| session_is_bound(store, id))
-        && let Some(family) = AccountBackend::from_preset(backend)
+    if let Some(family) = AccountBackend::from_preset(backend)
+        && should_refresh_quota_cache(store, strategy, family, pinned, resume_session, now_secs())
     {
         refresh_quota_cache(store, family, family.quota_max_age()).await;
     }
@@ -151,8 +218,15 @@ pub async fn plan_account_launch_with_store(
         Some(&hint),
     )?;
     let account = selection.account.as_ref().map(|a| a.name.clone());
-    let rebound_from = match (resume_session, account.as_deref()) {
-        (Some(id), Some(new)) => bound_account(store, id).filter(|old| old != new),
+    let bound_prev = resume_session.and_then(|id| bound_account(store, id));
+    let target_family = AccountBackend::from_preset(backend);
+    let rebound_cross_backend = bound_prev
+        .as_deref()
+        .and_then(|old| store.get(old).ok().flatten())
+        .is_some_and(|old_acc| Some(old_acc.backend) != target_family);
+    let rebound_from = match (bound_prev, account.as_deref()) {
+        (Some(old), Some(new)) if old != new => Some(old),
+        (Some(old), None) if rebound_cross_backend => Some(old),
         _ => None,
     };
     let plan = launch_plan(store, selection.account.as_ref(), program, args).await?;
@@ -162,5 +236,6 @@ pub async fn plan_account_launch_with_store(
         account,
         strategy,
         rebound_from,
+        rebound_cross_backend,
     })
 }

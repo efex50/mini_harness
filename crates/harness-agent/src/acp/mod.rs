@@ -2042,10 +2042,28 @@ async fn account_launch(
         args,
     )
     .await?;
-    if let (Some(old), Some(new)) = (planned.rebound_from.as_deref(), planned.account.as_deref()) {
-        let _ = events.send(HarnessEvent::Status(format!(
-            "session was bound to account `{old}`, which is cooling down or out of quota; continuing on `{new}` with history replay"
-        )));
+    if let Some(old) = planned.rebound_from.as_deref() {
+        let msg = if planned.rebound_cross_backend {
+            match planned.account.as_deref() {
+                Some(new) => format!(
+                    "session was bound to account `{old}` on another backend; continuing on `{}` (`{new}`) with history replay",
+                    config.backend
+                ),
+                None => format!(
+                    "session was bound to account `{old}` on another backend; continuing on `{}` with history replay",
+                    config.backend
+                ),
+            }
+        } else if let Some(new) = planned.account.as_deref() {
+            format!(
+                "session was bound to account `{old}`, which is cooling down or out of quota; continuing on `{new}` with history replay"
+            )
+        } else {
+            String::new()
+        };
+        if !msg.is_empty() {
+            let _ = events.send(HarnessEvent::Status(msg));
+        }
     }
     let mut config = config.clone();
     config.account = planned.account;
@@ -2914,6 +2932,181 @@ mod remote_handshake_tests {
         assert_eq!(session.account(), None);
 
         session.shutdown().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn open_or_resume_session_falls_back_to_jsonl_replay_when_session_load_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = HistoryStore::new(dir.path().join("history"));
+        history
+            .append_turn(
+                "agy-other-home-sess",
+                "user",
+                "implement widget parser",
+                None,
+            )
+            .unwrap();
+        history
+            .append_turn(
+                "agy-other-home-sess",
+                "assistant",
+                "I parsed the widget format in src/widget.rs.",
+                None,
+            )
+            .unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+        let (rpc, _req_rx, _notif_rx) = RpcClient::spawn(BufReader::new(c_read), c_write);
+
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<Vec<(String, Option<String>)>>();
+        let server_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(s_read);
+            let mut line = String::new();
+            let mut seen = Vec::new();
+            loop {
+                line.clear();
+                let n = lines.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let method = req
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let req_sid = req
+                    .get("params")
+                    .and_then(|p| p.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                seen.push((method.clone(), req_sid));
+                let resp = match method.as_str() {
+                    "session/load" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32004,
+                            "message": "session not found in this account home"
+                        }
+                    }),
+                    "session/new" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "fresh-replay-sess-2" }
+                    }),
+                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                s_write
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .await
+                    .unwrap();
+                s_write.flush().await.unwrap();
+                if method == "session/new" {
+                    break;
+                }
+            }
+            let _ = seen_tx.send(seen);
+        });
+
+        let init_res = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": { "loadSession": true }
+        });
+        let opened = open_or_resume_session(
+            &rpc,
+            &history,
+            Some("agy-other-home-sess"),
+            &init_res,
+            dir.path().to_str().unwrap(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("session/load error must fall back to session/new + jsonl replay");
+
+        let seen = seen_rx.await.unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "session/load".to_string(),
+                    Some("agy-other-home-sess".to_string())
+                ),
+                ("session/new".to_string(), None),
+            ]
+        );
+        assert_eq!(opened.session_id, "fresh-replay-sess-2");
+        assert_eq!(opened.resumed_mode, Some("jsonl replay"));
+        let replay = opened
+            .pending_replay
+            .as_deref()
+            .expect("pending_replay must be populated from history");
+        assert!(replay.contains("implement widget parser"), "{replay}");
+        assert!(
+            replay.contains("I parsed the widget format in src/widget.rs."),
+            "{replay}"
+        );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn open_or_resume_session_uses_native_load_when_session_load_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = HistoryStore::new(dir.path().join("history"));
+        history
+            .append_turn("agy-same-home-sess", "user", "hello", None)
+            .unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (c_read, c_write) = tokio::io::split(client_io);
+        let (s_read, mut s_write) = tokio::io::split(server_io);
+        let (rpc, _req_rx, _notif_rx) = RpcClient::spawn(BufReader::new(c_read), c_write);
+
+        let server_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(s_read);
+            let mut line = String::new();
+            let _ = lines.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            let id = req.get("id").cloned().unwrap();
+            assert_eq!(req["method"], "session/load");
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "sessionId": "agy-same-home-sess" }
+            });
+            s_write
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+            s_write.flush().await.unwrap();
+        });
+
+        let init_res = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": { "loadSession": true }
+        });
+        let opened = open_or_resume_session(
+            &rpc,
+            &history,
+            Some("agy-same-home-sess"),
+            &init_res,
+            dir.path().to_str().unwrap(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("native session/load should succeed");
+
+        assert_eq!(opened.session_id, "agy-same-home-sess");
+        assert_eq!(opened.resumed_mode, Some("native session/load"));
+        assert_eq!(opened.pending_replay, None);
         server_task.abort();
     }
 }

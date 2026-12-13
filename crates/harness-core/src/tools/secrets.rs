@@ -60,6 +60,29 @@ struct SecretPattern {
     /// True when the pattern contains `/` (matched against workspace-relative paths rather than
     /// bare path components).
     has_slash: bool,
+    /// True only for the built-in default `**/accounts/**` rule so standard source-code trees
+    /// (e.g. `src/accounts/**`, `crates/*/src/accounts/**`) are not falsely masked while real
+    /// credential/account directories and explicit deny patterns stay strictly blocked.
+    skip_source_tree_accounts: bool,
+}
+
+/// True when `rel_segments` (workspace-relative path components) contains at least one
+/// `accounts` directory and every `accounts` segment sits under a `src` ancestor within the
+/// workspace (e.g. `src/accounts/mod.rs` or `crates/harness-agent/src/accounts/router.rs`).
+///
+/// Paths such as `accounts/alice/tok.json`, `sub/accounts/bob.json`, or
+/// `accounts/src/accounts/tok.json` return `false` and remain denied.
+fn is_source_tree_accounts(rel_segments: &[String]) -> bool {
+    let mut seen_accounts = false;
+    for (idx, seg) in rel_segments.iter().enumerate() {
+        if seg == "accounts" {
+            seen_accounts = true;
+            if !rel_segments[..idx].iter().any(|anc| anc == "src") {
+                return false;
+            }
+        }
+    }
+    seen_accounts
 }
 
 impl SecretPattern {
@@ -94,12 +117,16 @@ impl SecretPattern {
             dir_prefix,
             any_segment,
             has_slash,
+            skip_source_tree_accounts: false,
         })
     }
 
     fn matches(&self, rel_segments: Option<&[String]>, all_segments: &[String]) -> bool {
         if let Some(rel_segs) = rel_segments {
             if rel_segs.is_empty() {
+                return false;
+            }
+            if self.skip_source_tree_accounts && is_source_tree_accounts(rel_segs) {
                 return false;
             }
             if let Some(seg_pat) = &self.any_segment {
@@ -201,7 +228,13 @@ impl SecretPolicy {
     pub fn defaults_only() -> Self {
         let deny = DEFAULT_SECRET_PATTERNS
             .iter()
-            .filter_map(|p| SecretPattern::parse(p))
+            .filter_map(|p| {
+                let mut pat = SecretPattern::parse(p)?;
+                if pat.any_segment.as_deref() == Some("accounts") {
+                    pat.skip_source_tree_accounts = true;
+                }
+                Some(pat)
+            })
             .collect();
         Self {
             deny,
@@ -621,6 +654,10 @@ mod tests {
             "/ws/accounts",
             "/ws/accounts/alice/token.json",
             "/ws/sub/accounts/bob.json",
+            "/ws/accounts/src/accounts/token.json",
+            "/ws/src/accounts/.env",
+            "/ws/crates/harness-agent/src/accounts/private.key",
+            "/ws/crates/harness-agent/src/accounts/.credentials.json",
             "/outside/secret.key",
             "/outside/accounts/alice.json",
         ];
@@ -633,6 +670,11 @@ mod tests {
 
         let should_allow = [
             "/ws/src/main.rs",
+            "/ws/src/accounts",
+            "/ws/src/accounts/mod.rs",
+            "/ws/crates/harness-agent/src/accounts",
+            "/ws/crates/harness-agent/src/accounts/router.rs",
+            "/ws/packages/web/src/api/accounts/handler.ts",
             "/ws/README.md",
             "/ws/remotes.env.example",
             "/ws/Cargo.toml",
@@ -646,6 +688,62 @@ mod tests {
                 "did not expect secret deny for {p}"
             );
         }
+
+        // A workspace whose own parent path contains `src` must still protect `<ws>/accounts/**`.
+        let ws_under_src = Path::new("/home/user/src/myproj");
+        assert!(policy.is_secret(
+            ws_under_src,
+            Path::new("/home/user/src/myproj/accounts/alice/token.json")
+        ));
+        assert!(!policy.is_secret(
+            ws_under_src,
+            Path::new("/home/user/src/myproj/src/accounts/router.rs")
+        ));
+    }
+
+    #[test]
+    fn collect_secret_masks_keeps_src_accounts_unmasked_but_masks_secrets_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(ws.join("crates/harness-agent/src/accounts")).unwrap();
+        std::fs::write(
+            ws.join("crates/harness-agent/src/accounts/router.rs"),
+            "pub fn route() {}",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("crates/harness-agent/src/accounts/.env"),
+            "SECRET=1",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("accounts/alice")).unwrap();
+        std::fs::write(ws.join("accounts/alice/token.json"), "{}").unwrap();
+
+        let policy = SecretPolicy::defaults_only();
+        let masks = collect_secret_masks(&ws, &[], &policy, &[]);
+        // Real `accounts/` dir is masked with tmpfs, while `src/accounts/` is NOT.
+        assert_eq!(masks.dirs, vec![ws.join("accounts")]);
+        // Secret files inside `src/accounts/` are still individually masked.
+        assert!(
+            masks
+                .files
+                .contains(&ws.join("crates/harness-agent/src/accounts/.env"))
+        );
+        assert!(
+            !masks
+                .files
+                .contains(&ws.join("crates/harness-agent/src/accounts/router.rs"))
+        );
+
+        // Explicit repo-local deny can still opt in to denying `src/accounts/**`.
+        std::fs::create_dir_all(ws.join(".mini_harness")).unwrap();
+        std::fs::write(
+            ws.join(".mini_harness/secrets.json"),
+            r#"{ "deny": ["crates/harness-agent/src/accounts/**"] }"#,
+        )
+        .unwrap();
+        let stricter = SecretPolicy::load_with_host_path(&ws, None);
+        assert!(stricter.is_secret(&ws, &ws.join("crates/harness-agent/src/accounts/router.rs")));
     }
 
     #[test]

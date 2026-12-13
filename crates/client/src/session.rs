@@ -5,7 +5,10 @@ use anyhow::Context as _;
 use clap::ValueEnum;
 use tokio::sync::mpsc;
 
-use harness_agent::accounts::{AccountBackend, validate_name};
+use harness_agent::accounts::{
+    AccountBackend, AccountStore, AffinityHint, InBandQuotaError, is_quota_error, select_with_hint,
+    validate_name,
+};
 use harness_agent::tools::roles::{SubagentRole, split_role_spec};
 
 use crate::acp::AcpSession;
@@ -956,22 +959,164 @@ pub async fn run_oneshot(
     drop(session);
     let final_text = event_task.await.unwrap_or_default();
 
-    if output_filter == OutputFilter::Final {
-        if !final_text.is_empty() {
-            print!("{final_text}");
-            if !final_text.ends_with('\n') {
-                println!();
+    let is_in_band_quota = matches!(
+        &prompt_result,
+        Some(Err(err)) if err.downcast_ref::<InBandQuotaError>().is_some()
+    );
+    if !is_in_band_quota {
+        if output_filter == OutputFilter::Final {
+            if !final_text.is_empty() {
+                print!("{final_text}");
+                if !final_text.ends_with('\n') {
+                    println!();
+                }
+                let _ = io::stdout().flush();
             }
-            let _ = io::stdout().flush();
+        } else {
+            println!();
         }
-    } else {
-        println!();
     }
 
     if let Some(Err(err)) = prompt_result {
         return Err(err);
     }
     Ok(())
+}
+
+/// Maximum number of connection/turn attempts in a single `-p` one-shot run when an in-band
+/// quota warning triggers account failover.
+pub const MAX_ONESHOT_QUOTA_ATTEMPTS: usize = 4;
+
+/// True when a reconnect error indicates the account pool is exhausted/cooling down, so callers
+/// should preserve the prior [`InBandQuotaError`] (keeping exit code 75) rather than masking it.
+pub fn is_account_pool_exhausted_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    (msg.contains("all ") && msg.contains("accounts are unavailable")) || is_quota_error(&msg)
+}
+
+/// Checks whether a local account store still has another eligible account outside `seen_accounts`.
+pub fn local_has_eligible_account_outside(
+    store: &AccountStore,
+    cfg: &HarnessConfig,
+    seen_accounts: &[String],
+) -> bool {
+    let strategy = load_settings().account_strategy;
+    select_with_hint(
+        store,
+        cfg.backend,
+        None,
+        cfg.resume_session.as_deref(),
+        strategy,
+        seen_accounts,
+        Some(&AffinityHint {
+            cwd: Some(cfg.cwd.clone()),
+            model: cfg.model.clone(),
+            parent_account: None,
+        }),
+    )
+    .ok()
+    .and_then(|sel| sel.account)
+    .is_some_and(|acc| !seen_accounts.iter().any(|seen| seen == &acc.name))
+}
+
+/// Runs a one-shot `-p` turn via `switcher`, automatically retrying on the next eligible account
+/// within the same invocation when an [`InBandQuotaError`] occurs (instead of immediately exiting
+/// 75).
+///
+/// Retries are bounded by [`MAX_ONESHOT_QUOTA_ATTEMPTS`], skipped when an explicit `--account`
+/// pin or custom command is active, and stop immediately if no unseen healthy account remains
+/// (preserving the [`InBandQuotaError`] so the process exits with code 75).
+pub async fn run_oneshot_with_quota_failover(
+    switcher: &SessionSwitcher,
+    guard: &WorkspaceGuard,
+    prompt: String,
+    show_thoughts: bool,
+    output_filter: OutputFilter,
+) -> anyhow::Result<()> {
+    let cfg = &switcher.base_config;
+    let explicit_account = cfg.account.is_some();
+    let is_remote = switcher.remote_addr.is_some();
+    let mut seen_accounts: Vec<String> = Vec::new();
+    let mut attempt = 0usize;
+    let mut last_quota_err: Option<anyhow::Error> = None;
+
+    loop {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut session = match switcher.connect_initial_with_events(guard, cfg, tx).await {
+            Ok(s) => s,
+            Err(connect_err) => {
+                if attempt > 0
+                    && is_account_pool_exhausted_error(&connect_err)
+                    && let Some(quota_err) = last_quota_err.take()
+                {
+                    return Err(quota_err);
+                }
+                return Err(connect_err);
+            }
+        };
+        let used_account = session.account();
+        if attempt > 0
+            && let Some(ref acct) = used_account
+            && seen_accounts.iter().any(|s| s == acct)
+        {
+            // Server or local router handed back an already-exhausted account; stop without
+            // sending another prompt to it.
+            session.shutdown().await;
+            if let Some(quota_err) = last_quota_err.take() {
+                return Err(quota_err);
+            }
+        }
+        if is_remote {
+            emit_remote_oneshot_status(&session, output_filter).await;
+        }
+        let used_backend = session.backend().to_string();
+        let res = run_oneshot(
+            session,
+            rx,
+            prompt.clone(),
+            show_thoughts,
+            output_filter,
+        )
+        .await;
+        let err = match res {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        let Some(in_band) = err.downcast_ref::<InBandQuotaError>() else {
+            return Err(err);
+        };
+        attempt += 1;
+        if explicit_account || cfg.custom_cmd.is_some() || attempt >= MAX_ONESHOT_QUOTA_ATTEMPTS {
+            return Err(err);
+        }
+        let failed_account = in_band.account.clone().or(used_account);
+        if let Some(ref acct) = failed_account
+            && !seen_accounts.iter().any(|s| s == acct)
+        {
+            seen_accounts.push(acct.clone());
+        }
+        let warning = in_band.warning.clone();
+
+        if !is_remote {
+            if failed_account.is_none() {
+                return Err(err);
+            }
+            let has_other = AccountStore::open_for_runtime()
+                .ok()
+                .is_some_and(|store| local_has_eligible_account_outside(&store, cfg, &seen_accounts));
+            if !has_other {
+                return Err(err);
+            }
+            eprintln!(
+                "[quota] {used_backend} hit quota ({warning}); retrying on next eligible account..."
+            );
+        } else {
+            eprintln!(
+                "[quota] {used_backend} hit quota ({warning}); retrying on next eligible remote account..."
+            );
+        }
+        last_quota_err = Some(err);
+    }
 }
 
 pub fn split_first_token(s: &str) -> Option<(&str, &str)> {
@@ -1922,5 +2067,339 @@ mod remote_tests {
             Some("efe-claude-1")
         );
         assert_eq!(role_only.account_for_switch(BackendPreset::Agy, true), None);
+    }
+
+    async fn spawn_mock_quota_remote_server(
+        script: Vec<(&'static str, Result<&'static str, &'static str>)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let prompts_seen = Arc::new(AtomicUsize::new(0));
+        let prompts_seen_srv = Arc::clone(&prompts_seen);
+
+        let handle = tokio::spawn(async move {
+            for (idx, (acct, outcome)) in script.into_iter().enumerate() {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let prompts_seen_conn = Arc::clone(&prompts_seen_srv);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader);
+                    let mut line = String::new();
+                    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    match outcome {
+                        Err(handshake_err) => {
+                            let welcome = json!({
+                                "type": "welcome",
+                                "ok": false,
+                                "error": handshake_err,
+                            });
+                            let _ = writer
+                                .write_all(format!("{welcome}\n").as_bytes())
+                                .await;
+                            let _ = writer.flush().await;
+                        }
+                        Ok(answer_text) => {
+                            let welcome = json!({
+                                "type": "welcome",
+                                "ok": true,
+                                "backend": "agy",
+                                "account": acct,
+                            });
+                            let _ = writer
+                                .write_all(format!("{welcome}\n").as_bytes())
+                                .await;
+                            let _ = writer.flush().await;
+
+                            loop {
+                                line.clear();
+                                let n = lines.read_line(&mut line).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                    break;
+                                };
+                                let Some(id) = req.get("id").cloned() else {
+                                    continue;
+                                };
+                                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                                match method {
+                                    "initialize" => {
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "protocolVersion": 1, "agentInfo": { "name": "mock" } }
+                                        });
+                                        let _ = writer
+                                            .write_all(format!("{resp}\n").as_bytes())
+                                            .await;
+                                    }
+                                    "session/new" => {
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "sessionId": format!("mock-sess-{idx}") }
+                                        });
+                                        let _ = writer
+                                            .write_all(format!("{resp}\n").as_bytes())
+                                            .await;
+                                    }
+                                    "session/prompt" => {
+                                        prompts_seen_conn.fetch_add(1, Ordering::SeqCst);
+                                        let chunk = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": format!("mock-sess-{idx}"),
+                                                "update": {
+                                                    "sessionUpdate": "agent_message_chunk",
+                                                    "content": { "type": "text", "text": answer_text }
+                                                }
+                                            }
+                                        });
+                                        let _ = writer
+                                            .write_all(format!("{chunk}\n").as_bytes())
+                                            .await;
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "end_turn" }
+                                        });
+                                        let _ = writer
+                                            .write_all(format!("{resp}\n").as_bytes())
+                                            .await;
+                                    }
+                                    _ => {
+                                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                                        let _ = writer
+                                            .write_all(format!("{resp}\n").as_bytes())
+                                            .await;
+                                    }
+                                }
+                                let _ = writer.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, prompts_seen, handle)
+    }
+
+    #[tokio::test]
+    async fn run_oneshot_with_quota_failover_retries_on_next_account_and_succeeds() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let (addr, prompts_seen, srv) = spawn_mock_quota_remote_server(vec![
+            (
+                "acc-1",
+                Ok("⚠ Individual quota reached for Gemini. Resets in 2h9m7s."),
+            ),
+            ("acc-2", Ok("completed cleanly on acc-2")),
+        ])
+        .await;
+
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let switcher = SessionSwitcher {
+            base_config: HarnessConfig {
+                backend: BackendPreset::Agy,
+                cwd: guard.root().to_path_buf(),
+                persist_history: false,
+                ..Default::default()
+            },
+            remote_addr: Some(addr),
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: Some(BackendPreset::Agy),
+            remote_role: None,
+            events_tx,
+            interactive: false,
+        };
+
+        run_oneshot_with_quota_failover(
+            &switcher,
+            &guard,
+            "hello".to_string(),
+            false,
+            OutputFilter::Final,
+        )
+        .await
+        .expect("should succeed after failing over to acc-2");
+        assert_eq!(prompts_seen.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn run_oneshot_with_quota_failover_stops_on_same_account_exhausted_pool_and_pinned() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        // 1. Server returns the same exhausted account on reconnect -> stops without a 2nd prompt
+        // and preserves InBandQuotaError.
+        let (addr, prompts_seen, srv) = spawn_mock_quota_remote_server(vec![
+            (
+                "acc-1",
+                Ok("⚠ Individual quota reached for Gemini. Resets in 1h."),
+            ),
+            ("acc-1", Ok("should never be prompted")),
+        ])
+        .await;
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let switcher = SessionSwitcher {
+            base_config: HarnessConfig {
+                backend: BackendPreset::Agy,
+                cwd: guard.root().to_path_buf(),
+                persist_history: false,
+                ..Default::default()
+            },
+            remote_addr: Some(addr),
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: Some(BackendPreset::Agy),
+            remote_role: None,
+            events_tx,
+            interactive: false,
+        };
+        let err = run_oneshot_with_quota_failover(
+            &switcher,
+            &guard,
+            "hello".to_string(),
+            false,
+            OutputFilter::Final,
+        )
+        .await
+        .expect_err("must stop when server repeats exhausted account");
+        assert!(err.downcast_ref::<InBandQuotaError>().is_some());
+        assert_eq!(prompts_seen.load(Ordering::SeqCst), 1);
+        srv.abort();
+
+        // 2. Reconnect fails because all remote accounts are cooling down -> preserves
+        // InBandQuotaError so exit code 75 still triggers.
+        let (addr, prompts_seen, srv) = spawn_mock_quota_remote_server(vec![
+            (
+                "acc-1",
+                Ok("⚠ Individual quota reached for Gemini. Resets in 1h."),
+            ),
+            (
+                "",
+                Err("all agy accounts are unavailable; earliest cooldown reset in 3600s"),
+            ),
+        ])
+        .await;
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let switcher = SessionSwitcher {
+            base_config: HarnessConfig {
+                backend: BackendPreset::Agy,
+                cwd: guard.root().to_path_buf(),
+                persist_history: false,
+                ..Default::default()
+            },
+            remote_addr: Some(addr),
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: Some(BackendPreset::Agy),
+            remote_role: None,
+            events_tx,
+            interactive: false,
+        };
+        let err = run_oneshot_with_quota_failover(
+            &switcher,
+            &guard,
+            "hello".to_string(),
+            false,
+            OutputFilter::Final,
+        )
+        .await
+        .expect_err("must return InBandQuotaError when pool is exhausted");
+        assert!(err.downcast_ref::<InBandQuotaError>().is_some());
+        assert_eq!(prompts_seen.load(Ordering::SeqCst), 1);
+        srv.abort();
+
+        // 3. Pinned --account never retries.
+        let (addr, prompts_seen, srv) = spawn_mock_quota_remote_server(vec![
+            (
+                "acc-1",
+                Ok("⚠ Individual quota reached for Gemini. Resets in 1h."),
+            ),
+            ("acc-2", Ok("must not be reached")),
+        ])
+        .await;
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let switcher = SessionSwitcher {
+            base_config: HarnessConfig {
+                backend: BackendPreset::Agy,
+                cwd: guard.root().to_path_buf(),
+                account: Some("acc-1".to_string()),
+                persist_history: false,
+                ..Default::default()
+            },
+            remote_addr: Some(addr),
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: Some(BackendPreset::Agy),
+            remote_role: None,
+            events_tx,
+            interactive: false,
+        };
+        let err = run_oneshot_with_quota_failover(
+            &switcher,
+            &guard,
+            "hello".to_string(),
+            false,
+            OutputFilter::Final,
+        )
+        .await
+        .expect_err("pinned account must not retry");
+        assert!(err.downcast_ref::<InBandQuotaError>().is_some());
+        assert_eq!(prompts_seen.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[test]
+    fn local_has_eligible_account_outside_tracks_remaining_healthy_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountStore::open(dir.path().join("accounts"));
+        store
+            .add("acc-a", AccountBackend::Agy, Default::default())
+            .unwrap();
+        store
+            .add("acc-b", AccountBackend::Agy, Default::default())
+            .unwrap();
+        store.set_enabled("acc-a", true).unwrap();
+        store.set_enabled("acc-b", true).unwrap();
+
+        let cfg = HarnessConfig {
+            backend: BackendPreset::Agy,
+            cwd: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        assert!(local_has_eligible_account_outside(
+            &store,
+            &cfg,
+            &["acc-a".to_string()]
+        ));
+        assert!(!local_has_eligible_account_outside(
+            &store,
+            &cfg,
+            &["acc-a".to_string(), "acc-b".to_string()]
+        ));
     }
 }

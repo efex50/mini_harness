@@ -3289,3 +3289,192 @@ fn worker_without_allow_outside_flag_never_grants_outside_access() {
     ));
     assert!(!scope::task_allow_outside(true, false, true));
 }
+
+#[cfg(feature = "acp")]
+#[test]
+fn decide_fleet_quota_retry_enforces_typed_error_budget_and_unseen_account() {
+    use fleet_task::{FleetQuotaRetryDecision, MAX_FLEET_QUOTA_RETRIES, decide_fleet_quota_retry};
+
+    let non_quota = anyhow::anyhow!("backend crashed");
+    assert_eq!(
+        decide_fleet_quota_retry(&non_quota, Some("acc-1"), &[], 0),
+        FleetQuotaRetryDecision::Stop
+    );
+
+    let quota_err = anyhow::Error::new(harness_agent::accounts::InBandQuotaError {
+        account: Some("mustafa-gemini".to_string()),
+        warning: "⚠ Individual quota reached. Resets in 2h.".to_string(),
+    });
+    assert_eq!(
+        decide_fleet_quota_retry(&quota_err, Some("mustafa-gemini"), &[], 0),
+        FleetQuotaRetryDecision::Retry {
+            failed_account: Some("mustafa-gemini".to_string()),
+            warning: "⚠ Individual quota reached. Resets in 2h.".to_string(),
+        }
+    );
+
+    // Already seen account stops immediately instead of looping.
+    assert_eq!(
+        decide_fleet_quota_retry(
+            &quota_err,
+            Some("mustafa-gemini"),
+            &["mustafa-gemini".to_string()],
+            1
+        ),
+        FleetQuotaRetryDecision::Stop
+    );
+
+    // Exhausted retry budget stops cleanly.
+    assert_eq!(
+        decide_fleet_quota_retry(&quota_err, Some("efe-gemini"), &[], MAX_FLEET_QUOTA_RETRIES),
+        FleetQuotaRetryDecision::Stop
+    );
+}
+
+#[cfg(feature = "acp")]
+#[tokio::test]
+async fn execute_fleet_task_retries_on_in_band_quota_and_succeeds_on_next_account() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let prompts_seen = Arc::new(AtomicUsize::new(0));
+    let prompts_seen_srv = Arc::clone(&prompts_seen);
+
+    let srv = tokio::spawn(async move {
+        let script = [
+            (
+                "mustafa-gemini",
+                "⚠ Individual quota reached for Gemini. Resets in 2h9m7s.",
+            ),
+            ("efe-gemini", "handoff completed cleanly on efe-gemini"),
+        ];
+        for (idx, (acct, answer)) in script.into_iter().enumerate() {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let prompts_seen_conn = Arc::clone(&prompts_seen_srv);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader);
+                let mut line = String::new();
+                if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let welcome = json!({
+                    "type": "welcome",
+                    "ok": true,
+                    "backend": "agy",
+                    "account": acct,
+                });
+                let _ = writer.write_all(format!("{welcome}\n").as_bytes()).await;
+                let _ = writer.flush().await;
+                loop {
+                    line.clear();
+                    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                        break;
+                    };
+                    let Some(id) = req.get("id").cloned() else {
+                        continue;
+                    };
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1, "agentInfo": { "name": "mock-agy" } }
+                            });
+                            let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                        }
+                        "session/new" => {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": format!("fleet-sess-{idx}") }
+                            });
+                            let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                        }
+                        "session/prompt" => {
+                            prompts_seen_conn.fetch_add(1, Ordering::SeqCst);
+                            let chunk = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": format!("fleet-sess-{idx}"),
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": answer }
+                                    }
+                                }
+                            });
+                            let _ = writer.write_all(format!("{chunk}\n").as_bytes()).await;
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                        }
+                        _ => {
+                            let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                        }
+                    }
+                    let _ = writer.flush().await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.server = addr;
+    cfg.persist_history = false;
+    let (_peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+
+    let (_ctx, crx) = watch::channel(false);
+    let sid_slot = Arc::new(std::sync::Mutex::new(None));
+    let mut usage = None;
+    let params = RunTaskParams {
+        task_id: "t-quota-failover".to_string(),
+        ticket: "tk-1".to_string(),
+        prompt: "run handoff".to_string(),
+        backend: Some("agy".to_string()),
+        model: None,
+        reasoning: None,
+        timeout_secs: Some(15),
+        show_thoughts: false,
+        advisor: None,
+        resume_session: None,
+        subdir: None,
+        scope_grants: Vec::new(),
+        permission: None,
+        skills: Vec::new(),
+        net_policy: Default::default(),
+        podman_policy: Default::default(),
+        git_policy: harness_core::net_policy::GitPolicy::Off,
+        podman_limits: Default::default(),
+        origin: None,
+        knowledge_enabled: false,
+        allow_outside_workspace: false,
+    };
+
+    let (stop_reason, err_msg) =
+        execute_fleet_task(&rt, params, crx, Arc::clone(&sid_slot), &mut usage).await;
+    assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(err_msg, None);
+    assert_eq!(prompts_seen.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sid_slot.lock().unwrap().as_deref(),
+        Some("fleet-sess-1")
+    );
+
+    srv.abort();
+    task.abort();
+}

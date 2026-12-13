@@ -301,10 +301,7 @@ async fn refresh_quota_once(backend: BackendPreset, strategy: accounts::AccountS
     let Some(family) = accounts::AccountBackend::from_preset(backend) else {
         return;
     };
-    if !matches!(
-        strategy,
-        accounts::AccountStrategy::HighestQuota | accounts::AccountStrategy::CacheRobin
-    ) {
+    if !strategy.uses_quota_refresh() {
         return;
     }
     let Ok(store) = AccountStore::open_default() else {
