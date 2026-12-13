@@ -79,6 +79,7 @@ fn parse_account_backend(raw: &str) -> rusqlite::Result<AccountBackend> {
     match raw {
         "claude" => Ok(AccountBackend::Claude),
         "agy" => Ok(AccountBackend::Agy),
+        "chatgpt" => Ok(AccountBackend::Chatgpt),
         other => Err(invalid_text_col(
             1,
             format!("unknown account backend `{other}`"),

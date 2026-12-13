@@ -6,8 +6,8 @@ use std::time::Duration;
 use harness_core::error::{FetchFailure, FetchOutcome};
 use tempfile::TempDir;
 
-use super::AccountBackend::{Agy, Claude};
-use super::isolation::build_plan;
+use super::AccountBackend::{Agy, Chatgpt, Claude};
+use super::isolation::{NAMED_ENV_REMOVE, build_plan, chatgpt_status};
 use super::router::AccountStrategy::{CacheRobin, Failover, HighestQuota, LeastLoaded, RoundRobin};
 use super::router::{
     AffinityHint, CacheRobinTuning, FamilyHealth, ParentAccountPolicy, affinity_key,
@@ -38,6 +38,7 @@ use super::{
 };
 use crate::acp::TokenUsage;
 use crate::config::BackendPreset;
+use crate::settings::AccountIsolationMode;
 use crate::tools::subagent_pool::PoolKey;
 
 const NOW: u64 = 1_790_000_000;
@@ -374,6 +375,7 @@ fn claude_plan_isolates_home_and_env() {
         "claude".to_string(),
         vec!["x".to_string()],
         true,
+        AccountIsolationMode::Strict,
     )
     .expect("plan");
     assert_eq!(plan.program, "bwrap");
@@ -409,6 +411,19 @@ fn claude_plan_isolates_home_and_env() {
     assert_eq!(plan.label_program, "claude");
     assert_eq!(plan.label_args, ["x"]);
 
+    assert!(
+        build_plan(
+            &store,
+            Some(&account),
+            Some(&user_home),
+            "claude".to_string(),
+            vec!["x".to_string()],
+            false,
+            AccountIsolationMode::Strict,
+        )
+        .is_err()
+    );
+
     let plain = build_plan(
         &store,
         Some(&account),
@@ -416,6 +431,7 @@ fn claude_plan_isolates_home_and_env() {
         "claude".to_string(),
         vec!["x".to_string()],
         false,
+        AccountIsolationMode::Dotfiles,
     )
     .expect("plan");
     assert_eq!(plain.program, "claude");
@@ -439,6 +455,7 @@ fn agy_requires_bwrap_and_binds_over_tmpfs() {
         "agy".to_string(),
         Vec::new(),
         false,
+        AccountIsolationMode::Strict,
     );
     assert!(no_bwrap.is_err());
 
@@ -449,6 +466,7 @@ fn agy_requires_bwrap_and_binds_over_tmpfs() {
         "agy".to_string(),
         Vec::new(),
         true,
+        AccountIsolationMode::Strict,
     )
     .expect("plan");
     let home = store.home("g").to_str().expect("utf8").to_string();
@@ -470,6 +488,39 @@ fn agy_requires_bwrap_and_binds_over_tmpfs() {
         .expect("bind");
     assert!(tmpfs < bind);
     assert!(plan.env_remove.contains(&"GEMINI_API_KEY"));
+
+    let dotfiles = build_plan(
+        &store,
+        Some(&account),
+        Some(&user_home),
+        "agy".to_string(),
+        Vec::new(),
+        true,
+        AccountIsolationMode::Dotfiles,
+    )
+    .expect("dotfiles agy");
+    assert_eq!(dotfiles.program, "bwrap");
+    assert_eq!(
+        dotfiles.args,
+        vec![
+            "--die-with-parent",
+            "--unshare-pid",
+            "--bind",
+            "/",
+            "/",
+            "--dev-bind",
+            "/dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--bind",
+            home.as_str(),
+            gemini.as_str(),
+            "--",
+            "agy",
+        ]
+    );
+    assert!(!dotfiles.args.iter().any(|a| a == "--tmpfs"));
 }
 
 #[test]
@@ -482,6 +533,7 @@ fn unaccounted_launch_is_unchanged_without_accounts() {
         "claude".to_string(),
         vec!["x".to_string()],
         true,
+        AccountIsolationMode::Strict,
     )
     .expect("plan");
     assert_eq!(plan.program, "claude");
@@ -489,10 +541,32 @@ fn unaccounted_launch_is_unchanged_without_accounts() {
     assert!(plan.env_set.is_empty() && plan.env_remove.is_empty());
 
     enabled(&store, "a", Claude);
-    let wrapped =
-        build_plan(&store, None, None, "claude".to_string(), Vec::new(), true).expect("plan");
+    let wrapped = build_plan(
+        &store,
+        None,
+        None,
+        "claude".to_string(),
+        Vec::new(),
+        true,
+        AccountIsolationMode::Strict,
+    )
+    .expect("plan");
     assert_eq!(wrapped.program, "bwrap");
     assert_eq!(wrapped.label_program, "claude");
+
+    let dotfiles_host = build_plan(
+        &store,
+        None,
+        None,
+        "claude".to_string(),
+        vec!["x".to_string()],
+        false,
+        AccountIsolationMode::Dotfiles,
+    )
+    .expect("dotfiles host");
+    assert_eq!(dotfiles_host.program, "claude");
+    assert_eq!(dotfiles_host.args, ["x"]);
+    assert!(dotfiles_host.env_set.is_empty() && dotfiles_host.env_remove.is_empty());
 }
 
 #[test]
@@ -1434,6 +1508,7 @@ fn quota_file_is_private_secret_free_and_masked() {
         "claude".to_string(),
         Vec::new(),
         true,
+        AccountIsolationMode::Strict,
     )
     .expect("plan");
     assert!(path.starts_with(&root));
@@ -3529,4 +3604,324 @@ async fn probe_account_health_is_noop_in_tests_even_with_enabled_accounts() {
     let _acc = enabled(&store, "work", Claude);
     let results: Vec<AccountHealth> = probe_account_health(&store).await;
     assert!(results.is_empty());
+}
+
+#[test]
+fn account_family_roundtrip_and_ages() {
+    use clap::ValueEnum;
+
+    assert_eq!(
+        AccountBackend::from_preset(BackendPreset::Codex),
+        Some(Chatgpt)
+    );
+    assert_eq!(AccountBackend::from_preset(BackendPreset::OpenCode), None);
+    assert_eq!(AccountBackend::from_preset(BackendPreset::Custom), None);
+    assert_eq!(Chatgpt.label(), "chatgpt");
+    assert_eq!(
+        AccountBackend::from_str("chatgpt", false).expect("clap value"),
+        Chatgpt
+    );
+    assert_eq!(Claude.quota_max_age(), Duration::from_secs(120));
+    assert_eq!(Chatgpt.quota_max_age(), Duration::from_secs(120));
+    assert_eq!(Agy.quota_max_age(), Duration::from_secs(300));
+
+    let serialized = serde_json::to_string(&Chatgpt).expect("serialize");
+    assert_eq!(serialized, "\"chatgpt\"");
+    assert_eq!(
+        serde_json::from_str::<AccountBackend>(&serialized).expect("deserialize"),
+        Chatgpt
+    );
+
+    let (_dir, store) = temp_store();
+    fs::create_dir_all(store.root()).expect("mkdir root");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(store.root(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    let old_registry = serde_json::json!({
+        "version": 1,
+        "accounts": [
+            {
+                "name": "legacy-claude",
+                "backend": "claude",
+                "tags": [],
+                "enabled": true,
+                "created_at": 100
+            },
+            {
+                "name": "oai",
+                "backend": "chatgpt",
+                "tags": ["plus"],
+                "enabled": true,
+                "created_at": 200
+            }
+        ]
+    });
+    fs::write(
+        store.root().join("registry.json"),
+        serde_json::to_vec_pretty(&old_registry).unwrap(),
+    )
+    .expect("write registry");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            store.root().join("registry.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod registry");
+    }
+    let list = store.list().expect("load registry");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].priority, DEFAULT_PRIORITY);
+    assert_eq!(list[1].backend, Chatgpt);
+    assert!(validate_pinned_account(&store, BackendPreset::Codex, "oai").is_ok());
+    assert!(validate_pinned_account(&store, BackendPreset::Codex, "legacy-claude").is_err());
+    assert!(validate_pinned_account(&store, BackendPreset::Claude, "oai").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn chatgpt_private_home_is_created_and_checked() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (dir, store) = temp_store();
+    let acc = store
+        .add("oai", Chatgpt, BTreeSet::new())
+        .expect("add chatgpt");
+    assert!(!acc.enabled);
+    let home = store.home("oai");
+    let codex_home = home.join("codex");
+    assert_eq!(
+        fs::metadata(&home).expect("meta").permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&codex_home)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    let user_home = dir.path().join("home");
+    build_plan(
+        &store,
+        Some(&acc),
+        Some(&user_home),
+        "codex".to_string(),
+        Vec::new(),
+        false,
+        AccountIsolationMode::Dotfiles,
+    )
+    .expect("valid private dirs");
+
+    // Wide permissions on `<home>/codex` must fail.
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    assert!(
+        build_plan(
+            &store,
+            Some(&acc),
+            Some(&user_home),
+            "codex".to_string(),
+            Vec::new(),
+            false,
+            AccountIsolationMode::Dotfiles,
+        )
+        .is_err()
+    );
+
+    // Symlinked `<home>/codex` must fail.
+    fs::remove_dir(&codex_home).expect("rm codex");
+    let target = dir.path().join("other");
+    fs::create_dir(&target).expect("mkdir");
+    symlink(&target, &codex_home).expect("symlink");
+    assert!(
+        build_plan(
+            &store,
+            Some(&acc),
+            Some(&user_home),
+            "codex".to_string(),
+            Vec::new(),
+            false,
+            AccountIsolationMode::Dotfiles,
+        )
+        .is_err()
+    );
+
+    store.remove("oai").expect("remove chatgpt account");
+    assert!(!home.exists());
+    assert!(target.exists());
+}
+
+#[test]
+fn chatgpt_named_plans_both_modes() {
+    let (dir, store) = temp_store();
+    let acc = enabled(&store, "oai", Chatgpt);
+    let user_home = dir.path().join("home");
+    let home = store.home("oai");
+    let codex_home = home.join("codex");
+    assert_ne!(home, codex_home);
+    let root_str = store.root().to_str().expect("utf8").to_string();
+    let codex_str = codex_home.to_str().expect("utf8").to_string();
+    let user_codex_str = user_home.join(".codex").to_str().expect("utf8").to_string();
+
+    // Dotfiles mode: direct execution with CODEX_HOME and shared env_remove.
+    let dotfiles = build_plan(
+        &store,
+        Some(&acc),
+        Some(&user_home),
+        "codex-acp".to_string(),
+        vec!["--flag".to_string()],
+        false,
+        AccountIsolationMode::Dotfiles,
+    )
+    .expect("dotfiles plan");
+    assert_eq!(dotfiles.program, "codex-acp");
+    assert_eq!(dotfiles.args, ["--flag"]);
+    assert_eq!(dotfiles.label_program, "codex-acp");
+    assert_eq!(dotfiles.label_args, ["--flag"]);
+    assert!(
+        dotfiles
+            .env_set
+            .contains(&("CODEX_HOME".to_string(), codex_str.clone()))
+    );
+    assert!(
+        dotfiles
+            .env_set
+            .contains(&("MH_ACCOUNT".to_string(), "oai".to_string()))
+    );
+    assert_eq!(dotfiles.env_remove, NAMED_ENV_REMOVE);
+
+    // Strict mode: wrapped in bwrap with masks + bind C C + tmpfs U/.codex.
+    assert!(
+        build_plan(
+            &store,
+            Some(&acc),
+            Some(&user_home),
+            "codex-acp".to_string(),
+            Vec::new(),
+            false,
+            AccountIsolationMode::Strict,
+        )
+        .is_err()
+    );
+    let strict = build_plan(
+        &store,
+        Some(&acc),
+        Some(&user_home),
+        "codex-acp".to_string(),
+        vec!["--flag".to_string()],
+        true,
+        AccountIsolationMode::Strict,
+    )
+    .expect("strict plan");
+    assert_eq!(strict.program, "bwrap");
+    assert_eq!(
+        strict.args,
+        vec![
+            "--die-with-parent",
+            "--unshare-pid",
+            "--bind",
+            "/",
+            "/",
+            "--dev-bind",
+            "/dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            root_str.as_str(),
+            "--bind",
+            codex_str.as_str(),
+            codex_str.as_str(),
+            "--tmpfs",
+            user_codex_str.as_str(),
+            "--",
+            "codex-acp",
+            "--flag",
+        ]
+    );
+    assert_eq!(strict.label_program, "codex-acp");
+    assert_eq!(strict.label_args, ["--flag"]);
+    assert!(
+        strict
+            .env_set
+            .contains(&("CODEX_HOME".to_string(), codex_str))
+    );
+    assert!(
+        strict
+            .env_set
+            .contains(&("MH_ACCOUNT".to_string(), "oai".to_string()))
+    );
+    assert_eq!(strict.env_remove, NAMED_ENV_REMOVE);
+}
+
+#[test]
+fn chatgpt_status_matrix_and_classify_check() {
+    let ok = chatgpt_status(true, "  Logged in using ChatGPT \n");
+    assert!(ok.logged_in);
+    assert_eq!(ok.detail, "Logged in using ChatGPT");
+    assert_eq!(
+        classify_check(Chatgpt, ok.logged_in, &ok.detail),
+        (true, None)
+    );
+
+    for (success, stdout) in [
+        (false, "Logged in using ChatGPT"),
+        (true, "Logged in using an API key"),
+        (false, "Not logged in"),
+        (true, "Not logged in"),
+        (true, "Logged in using ChatGPT\nLogged in using an API key"),
+        (true, "sk-proj-SECRET-12345 /home/efe/.codex/auth.json"),
+        (false, "stderr sk-proj-SECRET-12345"),
+    ] {
+        let rep = chatgpt_status(success, stdout);
+        assert!(!rep.logged_in, "case ({success}, {stdout:?})");
+        assert!(!rep.detail.contains("SECRET-12345"), "{}", rep.detail);
+        assert!(!rep.detail.contains("/home/efe"), "{}", rep.detail);
+        assert_eq!(
+            classify_check(Chatgpt, rep.logged_in, &rep.detail),
+            (false, None)
+        );
+    }
+}
+
+#[tokio::test]
+async fn chatgpt_quota_fallback_preserves_timestamp() {
+    let (_dir, store) = temp_store();
+    let _acc = enabled(&store, "oai", Chatgpt);
+    seed_quota(
+        &store,
+        "oai",
+        NOW - 600,
+        vec![QuotaBucket {
+            label: "5h".to_string(),
+            remaining_pct: Some(80.0),
+            resets_at: None,
+            disabled: false,
+            detail: None,
+        }],
+    );
+
+    // In cfg!(test), usage_report skips live I/O and keeps cached snapshot timestamp intact.
+    let report = usage_report(&store, Some("oai")).await.expect("report");
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].native, None);
+    let snap = load_quota_snapshots(&store)
+        .get("oai")
+        .cloned()
+        .expect("cached snapshot");
+    assert_eq!(snap.fetched_at, NOW - 600);
+
+    let (buckets, note) = quota_view(with_cached_fallback(
+        FetchOutcome::Unavailable(FetchFailure::Timeout),
+        Some(&snap),
+        NOW,
+    ));
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0].remaining_pct, Some(80.0));
+    assert_eq!(note.as_deref(), Some("stale (10m · timeout)"));
 }

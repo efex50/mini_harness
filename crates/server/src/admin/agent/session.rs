@@ -53,11 +53,7 @@ async fn prepare_account_launch(
     };
     let strategy = crate::settings::load_settings().account_strategy;
     if strategy == AccountStrategy::HighestQuota {
-        let max_age = match family {
-            AccountBackend::Claude => Duration::from_secs(120),
-            AccountBackend::Agy => Duration::from_secs(300),
-        };
-        accounts::refresh_quota_cache(&store, family, max_age).await;
+        accounts::refresh_quota_cache(&store, family, family.quota_max_age()).await;
     }
     let selection = accounts::select(&store, backend, None, None, strategy, &[])?;
     let plan = accounts::launch_plan(&store, selection.account.as_ref(), program, args).await?;

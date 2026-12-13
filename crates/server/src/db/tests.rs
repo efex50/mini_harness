@@ -685,6 +685,25 @@ fn legacy_json_import_is_lossless_idempotent_and_creates_0600_backups() {
             priority: 10,
         }]
     );
+
+    let oai = Account {
+        name: "oai-main".into(),
+        backend: AccountBackend::Chatgpt,
+        tags: BTreeSet::new(),
+        enabled: true,
+        created_at: 1_700_000_200,
+        priority: 100,
+    };
+    let reg_dir = tempfile::tempdir().unwrap();
+    let reg_path = reg_dir.path().join("registry.json");
+    std::fs::write(
+        &reg_path,
+        serde_json::to_vec(&serde_json::json!({ "version": 1, "accounts": [oai.clone()] }))
+            .unwrap(),
+    )
+    .unwrap();
+    crate::db::sync_accounts_mirror(&db, &reg_path).unwrap();
+    assert_eq!(db.load_accounts_mirror().unwrap(), vec![oai]);
 }
 
 #[cfg(unix)]

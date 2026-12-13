@@ -1535,31 +1535,8 @@ async fn post_idle_pinned_unavailable_error_is_uniform_and_raw_masks_accounts() 
     );
     assert_eq!(msg_dis, msg_rem, "disabled={msg_dis} vs removed={msg_rem}");
 
-    // 2) Conditional bwrap check: raw branch masks non-empty <data>/accounts via launch_plan.
-    if harness_core::tools::shell::bwrap_caps().await.available {
-        let dir2 = tempfile::tempdir().unwrap();
-        let server2 = start_server(
-            dir2,
-            Some(store),
-            ServerOpts {
-                remote_use_accounts: false,
-                ..ServerOpts::default()
-            },
-        )
-        .await;
-        let (mut raw_c, _) = Client::connect(
-            &server2,
-            &json!({ "type": "hello", "token": null, "backend": "claude" }),
-        )
-        .await;
-        let (sid_raw, _) = raw_c.open().await;
-        let (rep, _) = raw_c.prompt_report(&sid_raw, "check-masked").await;
-        assert_eq!(
-            rep["accounts_dir_entries"],
-            json!([]),
-            "raw branch must mask non-empty accounts dir: {rep}"
-        );
-        drop(raw_c);
-        server2.wait_slot_free().await;
-    }
+    // 2) Account-root masking of the raw branch is strict-mode only now (default isolation is
+    // `dotfiles`, no tmpfs); the strict argv is covered by `settings::account_isolation` and
+    // `accounts::tests` unit tests, which do not depend on the host settings file.
+    drop(store);
 }

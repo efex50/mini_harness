@@ -67,11 +67,11 @@ pub enum AccountCommand {
         #[arg(long, default_value_t = false)]
         yes: bool,
     },
-    /// Launch the account's native interactive CLI (`claude` TUI or `agy` REPL) with no sandbox restrictions
+    /// Launch the account's native interactive CLI (`claude` TUI, `agy` REPL, or `codex`) with no sandbox restrictions
     Cli {
         /// Account name (e.g. `efe-gemini`, `efe`)
         name: String,
-        /// Optional arguments passed through to `claude` or `agy` (after `--`)
+        /// Optional arguments passed through to `claude`, `agy`, or `codex` (after `--`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -206,7 +206,8 @@ async fn add(name: &str, backend: AccountBackend, tags: &[String], no_login: boo
             Err(err) => eprintln!("warning: could not start login for '{name}': {err}"),
         }
     } else {
-        // `claude auth login` exits on its own once the login completes.
+        // `claude auth login` and `codex login --device-auth` exit on their own once the login
+        // completes.
         match cmd.status() {
             Ok(status) if status.success() => {}
             Ok(status) => {
@@ -374,7 +375,7 @@ fn print_cache_robin_weights(store: &AccountStore, rows: &[accounts::AccountUsag
     }
 }
 
-/// Launch specification for an unrestricted interactive account CLI (`claude` or `agy`).
+/// Launch specification for an unrestricted interactive account CLI (`claude`, `agy`, or `codex`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliLaunchPlan {
     program: String,
@@ -408,6 +409,15 @@ fn build_cli_launch_plan(
                 "CLAUDE_CODE_OAUTH_TOKEN",
             ],
         }),
+        AccountBackend::Chatgpt => {
+            let codex_home = path_str(&account_dir.join("codex"))?;
+            Ok(CliLaunchPlan {
+                program: "codex".to_string(),
+                args: extra_args.to_vec(),
+                env_set: vec![("CODEX_HOME".to_string(), codex_home)],
+                env_remove: accounts::NAMED_ENV_REMOVE.to_vec(),
+            })
+        }
         AccountBackend::Agy => {
             if user_home.as_os_str().is_empty() {
                 bail!("HOME must be set for agy accounts");
@@ -468,6 +478,9 @@ fn cli_cmd_with(
     accounts::validate_name(&account.name)?;
     let account_dir = store.home(&account.name);
     check_private_dir(&account_dir)?;
+    if account.backend == AccountBackend::Chatgpt {
+        check_private_dir(&account_dir.join("codex"))?;
+    }
 
     let user_home_path = user_home.unwrap_or_else(|| Path::new(""));
     let plan = build_cli_launch_plan(account.backend, &account_dir, user_home_path, args)?;
@@ -853,5 +866,53 @@ mod tests {
                 .expect_err("exit 7 must fail");
             assert!(err.to_string().contains("exited with status 7"));
         }
+    }
+
+    #[test]
+    fn chatgpt_cli_launch_plan_sets_codex_home_and_scrubs_openai_envs() {
+        let account_dir = Path::new("/home/efe/.local/share/mini_harness/accounts/oai");
+        let extra = vec!["--model".to_string(), "gpt-5".to_string()];
+
+        let plan =
+            build_cli_launch_plan(AccountBackend::Chatgpt, account_dir, Path::new(""), &extra)
+                .expect("chatgpt launch plan");
+
+        assert_eq!(plan.program, "codex");
+        assert_eq!(plan.args, extra);
+        assert_eq!(
+            plan.env_set,
+            vec![(
+                "CODEX_HOME".to_string(),
+                account_dir.join("codex").to_string_lossy().into_owned(),
+            )]
+        );
+        assert!(plan.env_remove.contains(&"OPENAI_API_KEY"));
+        assert!(plan.env_remove.contains(&"CODEX_API_KEY"));
+        assert!(plan.env_remove.contains(&"AZURE_OPENAI_API_KEY"));
+
+        let parsed =
+            TestAccountCli::try_parse_from(["account", "add", "oai", "--backend", "chatgpt"])
+                .expect("parse chatgpt backend");
+        assert!(matches!(
+            parsed.action,
+            AccountCommand::Add {
+                name,
+                backend: AccountBackend::Chatgpt,
+                ..
+            } if name == "oai"
+        ));
+    }
+
+    #[test]
+    fn cli_cmd_with_requires_private_codex_subdir_for_chatgpt() {
+        let (_dir, store) = temp_store();
+        let home_dir = tempfile::tempdir().expect("home");
+        store
+            .add("oai", AccountBackend::Chatgpt, BTreeSet::new())
+            .expect("add chatgpt");
+        fs::remove_dir(store.home("oai").join("codex")).expect("remove codex subdir");
+        let err = cli_cmd_with(&store, Some(home_dir.path()), None, "oai", &[])
+            .expect_err("missing codex subdir must fail");
+        assert!(err.to_string().contains("codex"), "{err}");
     }
 }

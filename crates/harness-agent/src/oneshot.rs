@@ -305,11 +305,7 @@ async fn refresh_quota_once(backend: BackendPreset, strategy: accounts::AccountS
     let Ok(store) = AccountStore::open_default() else {
         return;
     };
-    let max_age = match family {
-        accounts::AccountBackend::Claude => std::time::Duration::from_secs(120),
-        accounts::AccountBackend::Agy => std::time::Duration::from_secs(300),
-    };
-    accounts::refresh_quota_cache(&store, family, max_age).await;
+    accounts::refresh_quota_cache(&store, family, family.quota_max_age()).await;
 }
 
 /// Next account for `backend` outside `excluded`; `None` when accounts do not apply.

@@ -1,6 +1,6 @@
 # Hesap İzolasyonu: `bwrap` Varsayılan Olarak Yalnız Dotfile Yönlendirmesi (tmpfs Yok)
 
-- **Durum:** açık (kullanıcı isteği, uygulama sonraya bırakıldı)
+- **Durum:** uygulandı 2026-12-13 (varsayılan `dotfiles`, `settings.json` `"account_isolation": "strict"` ile eski davranış) — taşınabilir: `todo/biten/`
 - **Tarih:** 2026-12-13
 
 ## Bağlam

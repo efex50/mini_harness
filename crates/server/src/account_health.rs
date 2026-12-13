@@ -449,6 +449,7 @@ mod tests {
             &[
                 probe("c-out", AccountBackend::Claude, false, Some(soon)),
                 probe("g-ok", AccountBackend::Agy, true, Some(soon)),
+                probe("oai-ok", AccountBackend::Chatgpt, true, Some(soon)),
             ],
             DAY0,
         );
@@ -458,6 +459,44 @@ mod tests {
                 account: "c-out".to_string(),
                 backend: AccountBackend::Claude,
             }]
+        );
+    }
+
+    #[test]
+    fn chatgpt_health_alerts_use_chatgpt_label_and_recover() {
+        let mut state = HealthMonitorState::default();
+        let down = evaluate_probes(
+            &mut state,
+            &[probe("oai", AccountBackend::Chatgpt, false, None)],
+            DAY0,
+        );
+        assert_eq!(
+            down,
+            vec![HealthAlert::LoggedOut {
+                account: "oai".to_string(),
+                backend: AccountBackend::Chatgpt,
+            }]
+        );
+        assert_eq!(
+            format_alert_text(&down[0]),
+            "⚠️ Hesap oturumu düştü: oai (chatgpt). Yeniden giriş: `mini_harness account cli oai` (host üzerinde)."
+        );
+
+        let rec = evaluate_probes(
+            &mut state,
+            &[probe("oai", AccountBackend::Chatgpt, true, None)],
+            DAY0 + 3600,
+        );
+        assert_eq!(
+            rec,
+            vec![HealthAlert::Recovered {
+                account: "oai".to_string(),
+                backend: AccountBackend::Chatgpt,
+            }]
+        );
+        assert_eq!(
+            format_alert_text(&rec[0]),
+            "✅ Hesap oturumu geri geldi: oai (chatgpt)."
         );
     }
 

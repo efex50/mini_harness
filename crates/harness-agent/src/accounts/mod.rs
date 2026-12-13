@@ -1,5 +1,6 @@
 //! Named provider accounts: a private registry, one home directory per account, routing and usage.
 
+mod chatgpt;
 mod isolation;
 mod launch;
 mod router;
@@ -66,6 +67,7 @@ const MAX_TAGS: usize = 16;
 pub enum AccountBackend {
     Claude,
     Agy,
+    Chatgpt,
 }
 
 impl AccountBackend {
@@ -74,7 +76,8 @@ impl AccountBackend {
         match preset {
             BackendPreset::Claude | BackendPreset::ClaudeAdapter => Some(Self::Claude),
             BackendPreset::Agy | BackendPreset::Gemini => Some(Self::Agy),
-            BackendPreset::OpenCode | BackendPreset::Codex | BackendPreset::Custom => None,
+            BackendPreset::Codex => Some(Self::Chatgpt),
+            BackendPreset::OpenCode | BackendPreset::Custom => None,
         }
     }
 
@@ -82,6 +85,15 @@ impl AccountBackend {
         match self {
             Self::Claude => "claude",
             Self::Agy => "agy",
+            Self::Chatgpt => "chatgpt",
+        }
+    }
+
+    /// Maximum age of cached quota snapshots before a pre-launch refresh is triggered.
+    pub fn quota_max_age(self) -> std::time::Duration {
+        match self {
+            Self::Claude | Self::Chatgpt => std::time::Duration::from_secs(120),
+            Self::Agy => std::time::Duration::from_secs(300),
         }
     }
 }
@@ -233,6 +245,14 @@ impl AccountStore {
         }
         create_private_dir(&home)
             .with_context(|| format!("failed to create `{}`", home.display()))?;
+        let codex_home = (backend == AccountBackend::Chatgpt).then(|| home.join("codex"));
+        if let Some(ref codex_home) = codex_home
+            && let Err(err) = create_private_dir(codex_home)
+                .with_context(|| format!("failed to create `{}`", codex_home.display()))
+        {
+            let _ = fs::remove_dir(&home);
+            return Err(err);
+        }
         let account = Account {
             name: name.to_string(),
             backend,
@@ -242,7 +262,13 @@ impl AccountStore {
             priority: DEFAULT_PRIORITY,
         };
         registry.accounts.push(account.clone());
-        self.save(REGISTRY_FILE, &registry)?;
+        if let Err(err) = self.save(REGISTRY_FILE, &registry) {
+            if let Some(ref codex_home) = codex_home {
+                let _ = fs::remove_dir(codex_home);
+            }
+            let _ = fs::remove_dir(&home);
+            return Err(err);
+        }
         Ok(account)
     }
 

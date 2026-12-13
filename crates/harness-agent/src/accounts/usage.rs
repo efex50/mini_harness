@@ -793,6 +793,12 @@ pub async fn refresh_quota_cache(store: &AccountStore, family: AccountBackend, m
             let _claim = claim;
             let buckets = match account.backend {
                 AccountBackend::Claude => fetch_claude_oauth_usage(&store, &account).await,
+                AccountBackend::Chatgpt => {
+                    match super::chatgpt::fetch_chatgpt_usage(&store, &account).await {
+                        FetchOutcome::Fresh(buckets) => buckets,
+                        _ => Vec::new(),
+                    }
+                }
                 AccountBackend::Agy => agy_usage(&store, &account)
                     .await
                     .map(|(quotas, _)| quotas)
@@ -861,8 +867,12 @@ pub async fn usage_report(
         set.spawn(async move {
             // `live` holds only freshly fetched buckets: cached ones must not be re-stamped.
             let (native, quotas, quota_note, live) = match account.backend {
-                AccountBackend::Claude => {
-                    let outcome = fetch_claude_oauth_usage_outcome(&store, &account).await;
+                AccountBackend::Claude | AccountBackend::Chatgpt => {
+                    let outcome = if account.backend == AccountBackend::Claude {
+                        fetch_claude_oauth_usage_outcome(&store, &account).await
+                    } else {
+                        super::chatgpt::fetch_chatgpt_usage(&store, &account).await
+                    };
                     let live = match &outcome {
                         FetchOutcome::Fresh(buckets) => buckets.clone(),
                         _ => Vec::new(),
@@ -1323,11 +1333,12 @@ fn extract_claude_json(detail: &str) -> Option<serde_json::Value> {
     fallback
 }
 
-/// Classifies the output of an `isolation::check` command (`claude auth status` / `agy usage`)
-/// into `(logged_in, login_expires_at)`. Never retains or returns the raw `detail` string.
+/// Classifies the output of an `isolation::check` command (`claude auth status` / `agy usage` /
+/// `codex login status`) into `(logged_in, login_expires_at)`. Never retains or returns the raw
+/// `detail` string.
 pub fn classify_check(backend: AccountBackend, success: bool, detail: &str) -> (bool, Option<u64>) {
     match backend {
-        AccountBackend::Agy => (success, None),
+        AccountBackend::Agy | AccountBackend::Chatgpt => (success, None),
         AccountBackend::Claude => {
             let json = extract_claude_json(detail);
             let json_logged_out = json

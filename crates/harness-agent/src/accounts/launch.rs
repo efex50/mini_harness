@@ -2,7 +2,6 @@
 //! refresh the quota cache when the strategy needs it and wrap the agent command for it.
 
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::anyhow;
 
@@ -135,11 +134,7 @@ pub async fn plan_account_launch_with_store(
         && !resume_session.is_some_and(|id| session_is_bound(store, id))
         && let Some(family) = AccountBackend::from_preset(backend)
     {
-        let max_age = match family {
-            AccountBackend::Claude => Duration::from_secs(120),
-            AccountBackend::Agy => Duration::from_secs(300),
-        };
-        refresh_quota_cache(store, family, max_age).await;
+        refresh_quota_cache(store, family, family.quota_max_age()).await;
     }
     let hint = AffinityHint {
         cwd: cwd.map(Path::to_path_buf),

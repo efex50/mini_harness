@@ -201,6 +201,12 @@ pub(crate) fn parse_accounts_args(args: &str, is_private: bool) -> Result<Accoun
         ("check", [name]) => Ok(AccountsCommand::Check(Some(name_of(name)?))),
         ("add", [name, backend, tags @ ..]) => {
             let name = name_of(name)?;
+            if backend.eq_ignore_ascii_case("chatgpt") {
+                return Err(
+                    "chatgpt accounts require local device login; run `mini_harness account add <name> --backend chatgpt` with the local CLI"
+                        .to_string(),
+                );
+            }
             let backend = backend_from_word(backend)
                 .ok_or_else(|| "backend must be claude or agy".to_string())?;
             let tags = valid_tags(tags)?;
@@ -1104,13 +1110,7 @@ fn backend_from_word(word: &str) -> Option<AccountBackend> {
 }
 
 fn backend_label(backend: &AccountBackend) -> &'static str {
-    if AccountBackend::from_preset(BackendPreset::Claude).as_ref() == Some(backend) {
-        "claude"
-    } else if AccountBackend::from_preset(BackendPreset::Agy).as_ref() == Some(backend) {
-        "agy"
-    } else {
-        "other"
-    }
+    backend.label()
 }
 
 fn store_add(
@@ -1240,6 +1240,12 @@ mod tests {
             Ok(AccountsCommand::Usage(Some("work".to_string())))
         );
         assert!(cmd("add work gemini").is_err(), "unknown backend");
+        let chatgpt_err = cmd("add work chatgpt").expect_err("chatgpt rejected on telegram");
+        assert!(
+            chatgpt_err.contains("local CLI"),
+            "unexpected error: {chatgpt_err}"
+        );
+        assert_eq!(backend_label(&AccountBackend::Chatgpt), "chatgpt");
         assert!(cmd("add work").is_err(), "missing backend");
         assert!(cmd("tag work").is_err(), "tag needs at least one tag");
         assert!(cmd("enable").is_err(), "enable needs a name");

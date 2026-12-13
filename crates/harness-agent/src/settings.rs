@@ -10,6 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+mod account_isolation;
+
+pub use account_isolation::{
+    AccountIsolationMode, ConfigTarget, account_isolation_from, isolation_prefix,
+};
+
 pub const CONFIG_DIR_ENV: &str = "MINI_HARNESS_CONFIG_DIR";
 pub const STATE_DIR_ENV: &str = "MINI_HARNESS_STATE_DIR";
 pub const DEFAULT_COMPACT_MAX_CHARS: usize = 60_000;
@@ -112,6 +118,9 @@ pub struct HarnessSettings {
     /// How accounts are chosen when several are configured (`accounts` module).
     #[serde(default)]
     pub account_strategy: crate::accounts::AccountStrategy,
+    /// Account isolation mode for spawned agent CLIs (`dotfiles` or `strict`).
+    #[serde(default)]
+    pub account_isolation: AccountIsolationMode,
     /// Weighted cache_robin tunables (see [`crate::accounts::CacheRobinSettings`]).
     #[serde(
         default,

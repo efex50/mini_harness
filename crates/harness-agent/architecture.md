@@ -223,6 +223,23 @@ urgency_boost   = 1 + α · clamp(ratio − 1, 0, 2)         // "use it or lose 
 - Explanation: `mini_harness account usage` (text mode, strategy `cache_robin`) appends a per-family "Routing weights" table from `explain_cache_robin`. It shows prio×, quota×, urgency×, weight, pool share and a reason note, and shares the router's pool logic. It reads only `registry.json`, `state.json` and `quota.json`, never credentials or the network. JSON output is unchanged.
 - Priority, like add, remove, enable, disable and tag, stays a human-only mutation. The router only reads it.
 
+#### Account isolation modes
+
+`settings/account_isolation.rs` defines the `bwrap` prefix policy (`AccountIsolationMode`, `ConfigTarget`, `account_isolation_from`, `isolation_prefix`). `HarnessSettings.account_isolation` defaults to `dotfiles` (`AccountIsolationMode::Dotfiles`); strict isolation is opt-in via `settings.json` (`"account_isolation": "strict"`).
+
+With `B0 = --die-with-parent --unshare-pid --bind / / --dev-bind /dev /dev --proc /proc`, `R = root`, `Hm = home`, `C = Hm/codex`, and `U = user_home`:
+
+| Target | `dotfiles` (default) | `strict` |
+|---|---|---|
+| `Host` | direct (`None`) | direct (`None`) if `!has_accounts`, else `B0 --tmpfs R` |
+| `Claude` | direct (`None`) | `B0 --tmpfs R --bind Hm Hm --tmpfs U/.claude` |
+| `Gemini` | `B0 --bind Hm U/.gemini` | `B0 --tmpfs R --bind Hm U/.gemini` |
+| `Codex` | direct (`None`) | `B0 --tmpfs R --bind C C --tmpfs U/.codex` |
+
+- Wrapped rows fail closed when `bwrap` is unavailable or a required path (`R`, `Hm`, `U`) is missing or invalid UTF-8; direct rows require no `bwrap`.
+- Native-tool risk: in `dotfiles` mode (no `--tmpfs R` mask), agent built-in/native tools running as the same OS user can read other account profiles on disk. `strict` mode restores the `--tmpfs R` root mask and masks host `~/.claude` / `~/.codex`.
+- `WorkspaceGuard::check_scope` (hard-deny on `<data>/accounts`) and the `harness-core` shell tool sandbox are unchanged.
+
 ## 5. Key Types & Data Flow
 
 | Type | Role |
