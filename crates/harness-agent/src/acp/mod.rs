@@ -1837,12 +1837,18 @@ impl AcpSession {
             task.abort();
         }
         let process = self.process.take();
+        let is_remote = process.is_none() && self.remote_workspace.is_some();
         match std::mem::replace(&mut self.slot, Slot::Private) {
             Slot::Leased(lease) => lease.release().await,
             Slot::Parked(parked) => drop(parked),
             Slot::Private => {
                 if let Some(process) = process {
                     process.terminate().await;
+                    self.rpc.close();
+                } else if is_remote {
+                    // Explicitly tear down the remote RPC transport and await task exit so the
+                    // server observes EOF and releases the TicketSlotGuard before reconnect.
+                    self.rpc.close_and_wait().await;
                 }
             }
         }
@@ -1852,14 +1858,26 @@ impl AcpSession {
 impl Drop for AcpSession {
     /// Covers aborted runs: cancel the turn and free the slot, keeping a pooled process warm.
     fn drop(&mut self) {
-        // A handed-over fork base session has no process and must stay routed.
+        // A handed-over fork base session has no process and no remote workspace and must stay routed.
         if self.process.is_some() {
             self.detach();
             for task in &self.tasks {
                 task.abort();
             }
+        } else if self.remote_workspace.is_some() {
+            for task in &self.tasks {
+                task.abort();
+            }
+            self.rpc.close();
         }
     }
+}
+
+/// Returns `true` when an error from [`AcpSession::connect_remote_target`] represents a transient
+/// remote `busy` handshake rejection (e.g. while an aborted/previous remote slot is still settling).
+pub fn is_transient_remote_busy_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("remote handshake failed: busy")
 }
 
 /// Returns the effective `allowed_tools` list for a session, collapsing `--no-mcp` to `Some([])`.

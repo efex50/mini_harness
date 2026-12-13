@@ -35,11 +35,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::router::{
-    CacheRobinTuning, active_cooldown_for_model, is_healthy_quota, rendezvous_score,
-    usable_candidates,
+    CacheRobinTuning, active_cooldown_for_model, is_account_usable_for_model, is_healthy_quota,
+    rendezvous_score, usable_candidates,
 };
 use super::usage::{
-    QuotaWindows, exhausted_accounts, fresh_quota_scores_for_model, fresh_quota_windows_for_model,
+    QuotaWindows, agy_quota_group_for_model, cached_quota_windows_for_model, exhausted_accounts,
+    fresh_quota_scores_for_model, fresh_quota_windows_for_model,
 };
 use super::{Account, AccountBackend, AccountStore, STATE_FILE, State};
 
@@ -71,7 +72,7 @@ impl Default for CacheRobinSettings {
             weighted: true,
             urgency_alpha_pct: 50,
             urgency_reference_hours: 168,
-            reserve_priority: 200,
+            reserve_priority: 9999,
             parent_affinity_min_quota_pct: 25,
         }
     }
@@ -481,6 +482,290 @@ pub fn format_cache_robin_weights_titled(
         tuning.urgency_alpha, reference_hours, tuning.reserve_priority
     ));
     out
+}
+
+/// Priority / availability tier of a role candidate's backing `(backend, quota_bucket)`.
+///
+/// Ordered strictly from most preferred (`Primary`) to least preferred (`Missing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateTier {
+    /// Backed by at least one healthy, non-reserve, non-cooling, non-exhausted account.
+    Primary,
+    /// Backed only by healthy reserve account(s) (`priority >= reserve_priority`).
+    Reserve,
+    /// Backend is available without registered accounts (e.g. `opencode` or default host login).
+    Default,
+    /// Usable non-exhausted account exists, but all usable accounts are below `low_quota_pct`.
+    Low,
+    /// All backing accounts are cooling down, exhausted, or disabled.
+    Unavailable,
+    /// Backend binary is not installed.
+    Missing,
+}
+
+impl CandidateTier {
+    /// Strict ordering key (lower is better).
+    pub const fn rank_order(self) -> u8 {
+        match self {
+            Self::Primary => 0,
+            Self::Reserve => 1,
+            Self::Default => 2,
+            Self::Low => 3,
+            Self::Unavailable => 4,
+            Self::Missing => 5,
+        }
+    }
+
+    /// Short human-readable tier label for CLI, Telegram, API, and Web UI outputs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Reserve => "reserve",
+            Self::Default => "default",
+            Self::Low => "low",
+            Self::Unavailable => "unavailable",
+            Self::Missing => "missing",
+        }
+    }
+
+    /// Whether the candidate has at least one usable (non-exhausted, non-cooling, installed) path.
+    pub const fn is_usable(self) -> bool {
+        matches!(
+            self,
+            Self::Primary | Self::Reserve | Self::Default | Self::Low
+        )
+    }
+}
+
+/// Pure, read-only dynamic ranking evaluation for one `(backend, quota_bucket, account)` candidate.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CandidateQuotaEval {
+    pub tier: CandidateTier,
+    /// Lowest numeric account priority among the winning tier's accounts, if account-backed.
+    pub priority: Option<i32>,
+    /// Computed `cache_robin` effective weight of the best available account in the winning tier
+    /// (`0.0` when unavailable/missing; `1.0` for untracked default login).
+    pub score: f64,
+    /// Quota bucket label (e.g. `"agy/gemini"`, `"agy/claude/gpt"`, `"claude"`, `"chatgpt"`, `"opencode"`).
+    pub quota_bucket: String,
+    /// Best backing account name in the winning tier, if any.
+    pub best_account: Option<String>,
+    /// Optional human-readable status detail (e.g. cooldown/exhaustion reason).
+    pub reason: Option<String>,
+}
+
+/// Canonical quota bucket label for `(family, model_hint)`.
+pub fn quota_bucket_label(family: AccountBackend, model_hint: Option<&str>) -> String {
+    match family {
+        AccountBackend::Agy => format!("agy/{}", agy_quota_group_for_model(model_hint)),
+        AccountBackend::Claude => "claude".to_string(),
+        AccountBackend::Chatgpt => "chatgpt".to_string(),
+    }
+}
+
+/// Evaluates a candidate's dynamic ranking tier and `cache_robin` quota score against `store`.
+///
+/// Pure calculation over the registry, `state.json`, and cached `quota.json` (no network or mutation):
+/// - Healthy non-reserve accounts form `CandidateTier::Primary`, ordered strictly by lowest numeric
+///   `priority`, then highest `account_weight(...).weight` within that priority tier.
+/// - Healthy reserve accounts (`priority >= reserve_priority`) form `CandidateTier::Reserve`.
+/// - Usable accounts below `low_quota_pct` form `CandidateTier::Low`.
+/// - Exhausted / cooling / disabled buckets form `CandidateTier::Unavailable`.
+/// - Families with zero registered accounts (when unpinned) return `CandidateTier::Default` (score `1.0`).
+pub fn evaluate_account_candidate_in_store(
+    store: Option<&AccountStore>,
+    family: AccountBackend,
+    model_hint: Option<&str>,
+    pinned_account: Option<&str>,
+    now: u64,
+    tuning: &CacheRobinTuning,
+) -> CandidateQuotaEval {
+    let quota_bucket = quota_bucket_label(family, model_hint);
+    let label = match pinned_account {
+        Some(name) => format!("{}@{name}", family.label()),
+        None => family.label().to_string(),
+    };
+    let model_suffix = model_hint
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" for `{m}`"))
+        .unwrap_or_default();
+
+    let Some(store) = store else {
+        return CandidateQuotaEval {
+            tier: CandidateTier::Default,
+            priority: None,
+            score: 1.0,
+            quota_bucket,
+            best_account: None,
+            reason: None,
+        };
+    };
+    let Ok(accounts) = store.list() else {
+        return CandidateQuotaEval {
+            tier: CandidateTier::Default,
+            priority: None,
+            score: 1.0,
+            quota_bucket,
+            best_account: None,
+            reason: None,
+        };
+    };
+    let Ok(state) = store.load::<State>(STATE_FILE) else {
+        return CandidateQuotaEval {
+            tier: CandidateTier::Default,
+            priority: None,
+            score: 1.0,
+            quota_bucket,
+            best_account: None,
+            reason: None,
+        };
+    };
+
+    let family_accounts: Vec<&Account> = match pinned_account {
+        Some(pin) => accounts
+            .iter()
+            .filter(|a| a.backend == family && a.name == pin)
+            .collect(),
+        None => accounts.iter().filter(|a| a.backend == family).collect(),
+    };
+
+    if family_accounts.is_empty() {
+        return match pinned_account {
+            Some(_) => CandidateQuotaEval {
+                tier: CandidateTier::Unavailable,
+                priority: None,
+                score: 0.0,
+                quota_bucket,
+                best_account: None,
+                reason: Some(format!("{label}: disabled")),
+            },
+            None => CandidateQuotaEval {
+                tier: CandidateTier::Default,
+                priority: None,
+                score: 1.0,
+                quota_bucket,
+                best_account: None,
+                reason: None,
+            },
+        };
+    }
+
+    let exhausted = exhausted_accounts(store, now, model_hint);
+    let quota_scores = fresh_quota_scores_for_model(store, now, model_hint);
+    let windows = cached_quota_windows_for_model(store, now, model_hint);
+
+    let active_not_cooling: Vec<&Account> = family_accounts
+        .iter()
+        .copied()
+        .filter(|a| is_account_usable_for_model(a, &state, now, &[], model_hint))
+        .collect();
+    let usable: Vec<&Account> = active_not_cooling
+        .iter()
+        .copied()
+        .filter(|a| !exhausted.contains(&a.name))
+        .collect();
+
+    if usable.is_empty() {
+        let reason = if !active_not_cooling.is_empty() {
+            format!("{label}: quota exhausted{model_suffix}")
+        } else if let Some(reset) = family_accounts
+            .iter()
+            .filter(|a| a.enabled)
+            .filter_map(|a| active_cooldown_for_model(a, &state, now, model_hint))
+            .min()
+        {
+            let reset_in_secs = reset.saturating_sub(now);
+            format!("{label}: cooling down{model_suffix} (reset in {reset_in_secs}s)")
+        } else {
+            format!("{label}: disabled")
+        };
+        return CandidateQuotaEval {
+            tier: CandidateTier::Unavailable,
+            priority: None,
+            score: 0.0,
+            quota_bucket,
+            best_account: None,
+            reason: Some(reason),
+        };
+    }
+
+    let pick_best_in_group = |group: &[&Account]| -> (i32, f64, String) {
+        let best_priority = group
+            .iter()
+            .map(|a| a.priority)
+            .min()
+            .expect("non-empty group");
+        let mut best: Option<(f64, &str)> = None;
+        for acct in group
+            .iter()
+            .copied()
+            .filter(|a| a.priority == best_priority)
+        {
+            let w = account_weight(acct.priority, windows.get(&acct.name), now, tuning).weight;
+            match best {
+                None => best = Some((w, acct.name.as_str())),
+                Some((bw, bn)) => {
+                    if w > bw + 1e-9 || ((w - bw).abs() <= 1e-9 && acct.name.as_str() < bn) {
+                        best = Some((w, acct.name.as_str()));
+                    }
+                }
+            }
+        }
+        let (score, name) = best.expect("at least one account with best_priority");
+        (best_priority, score, name.to_string())
+    };
+
+    let healthy_nonreserve: Vec<&Account> = usable
+        .iter()
+        .copied()
+        .filter(|a| {
+            is_healthy_quota(&a.name, &quota_scores, tuning.low_quota_pct)
+                && !is_reserve(a.priority, tuning)
+        })
+        .collect();
+    if !healthy_nonreserve.is_empty() {
+        let (priority, score, best_account) = pick_best_in_group(&healthy_nonreserve);
+        return CandidateQuotaEval {
+            tier: CandidateTier::Primary,
+            priority: Some(priority),
+            score,
+            quota_bucket,
+            best_account: Some(best_account),
+            reason: None,
+        };
+    }
+
+    let healthy_reserve: Vec<&Account> = usable
+        .iter()
+        .copied()
+        .filter(|a| {
+            is_healthy_quota(&a.name, &quota_scores, tuning.low_quota_pct)
+                && is_reserve(a.priority, tuning)
+        })
+        .collect();
+    if !healthy_reserve.is_empty() {
+        let (priority, score, best_account) = pick_best_in_group(&healthy_reserve);
+        return CandidateQuotaEval {
+            tier: CandidateTier::Reserve,
+            priority: Some(priority),
+            score,
+            quota_bucket,
+            best_account: Some(best_account),
+            reason: None,
+        };
+    }
+
+    let (priority, score, best_account) = pick_best_in_group(&usable);
+    CandidateQuotaEval {
+        tier: CandidateTier::Low,
+        priority: Some(priority),
+        score,
+        quota_bucket,
+        best_account: Some(best_account),
+        reason: Some(format!("{label}: low quota{model_suffix}")),
+    }
 }
 
 #[cfg(test)]

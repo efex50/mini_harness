@@ -20,6 +20,7 @@ fn revoking_a_token_cancels_its_running_tasks_g12() {
                 owner: TaskOwner::Ctl(1),
                 first_slot: None,
                 acp_count: Arc::new(AtomicUsize::new(0)),
+                slot_freed: Arc::new(Notify::new()),
                 acp_kills: vec![kill_tx],
                 events: events_tx,
                 done: Some(done_tx),
@@ -590,6 +591,7 @@ fn ticket_validation_limits_and_permit_release() {
             owner: TaskOwner::Ctl(2),
             first_slot: Some(first_permit),
             acp_count: Arc::new(AtomicUsize::new(0)),
+            slot_freed: Arc::new(Notify::new()),
             acp_kills: Vec::new(),
             events: events_tx,
             done: Some(done_tx),
@@ -641,6 +643,111 @@ fn ticket_validation_limits_and_permit_release() {
     assert_eq!(state.acp_counts(), (0, 2));
 }
 
+#[tokio::test]
+async fn claim_fleet_ticket_wait_recovers_when_previous_slot_releases() {
+    let state = Arc::new(FleetState::new(
+        FleetServerConfig {
+            max_acp: 2,
+            max_acp_per_task: 1,
+            ..FleetServerConfig::default()
+        },
+        None,
+    ));
+    let first_permit = state.acp_slots.clone().try_acquire_owned().unwrap();
+    let (events_tx, _events_rx) = mpsc::channel(8);
+    let (done_tx, _done_rx) = oneshot::channel();
+    state.tasks.lock().unwrap().insert(
+        "t-failover".to_string(),
+        TaskEntry {
+            worker_id: "w-alpha".to_string(),
+            worker_conn_id: 1,
+            token_id: "open:worker".to_string(),
+            token_name: "Open (worker)".to_string(),
+            ticket: "secret-ticket".to_string(),
+            owner: TaskOwner::Ctl(2),
+            first_slot: Some(first_permit),
+            acp_count: Arc::new(AtomicUsize::new(0)),
+            slot_freed: Arc::new(Notify::new()),
+            acp_kills: Vec::new(),
+            events: events_tx,
+            done: Some(done_tx),
+            dropped: Arc::new(AtomicU64::new(0)),
+            project_id: None,
+        },
+    );
+
+    let (_, p1, _, _, _) = state
+        .claim_fleet_ticket("t-failover", "secret-ticket")
+        .unwrap();
+    assert_eq!(
+        state
+            .claim_fleet_ticket("t-failover", "secret-ticket")
+            .unwrap_err(),
+        "busy"
+    );
+
+    // Simulate old session tearing down 40ms later (e.g. quota failover reconnect).
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(p1);
+    });
+
+    let (scope, p2, _, _, _) = state
+        .claim_fleet_ticket_wait("t-failover", "secret-ticket", Duration::from_secs(2))
+        .await
+        .expect("claim_fleet_ticket_wait should succeed once previous slot drops");
+    assert_eq!(scope, "w-alpha");
+    assert_eq!(state.acp_counts(), (1, 2));
+    drop(p2);
+    assert_eq!(state.acp_counts(), (0, 2));
+}
+
+#[tokio::test]
+async fn active_task_guard_drop_clamps_stale_health_acp_tasks() {
+    let (a, _b) = duplex(1024);
+    let (ar, aw) = tokio::io::split(a);
+    let (rpc, _req, _notif) = RpcClient::spawn_with_limit(ar, aw, 64 * 1024);
+    let hello = test_worker_hello("w-health", "n-health", None);
+    let worker = Arc::new(WorkerHandle {
+        info: WorkerInfo::from_hello(&hello, "127.0.0.1:1234"),
+        nonce: hello.nonce,
+        conn_id: 1,
+        token_id: "tok".into(),
+        token_name: "tok".into(),
+        rpc,
+        inflight: Arc::new(Semaphore::new(1)),
+        active_tasks: AtomicUsize::new(1),
+        missed_pings: AtomicU32::new(0),
+        rtt_ms: AtomicU32::new(RTT_UNSET),
+        connected_at: Instant::now(),
+        kill: watch::channel(false).0,
+        tags: std::sync::RwLock::new(vec![]),
+        caps: std::sync::RwLock::new(hello.caps.clone()),
+        draining: AtomicBool::new(false),
+        disc_reason: std::sync::Mutex::new(None),
+        health: std::sync::Mutex::new(Some((
+            WorkerHealth {
+                acp_tasks: Some(1),
+                ..WorkerHealth::default()
+            },
+            1_000,
+        ))),
+    });
+
+    let guard = ActiveTaskGuard {
+        worker: Arc::clone(&worker),
+    };
+    drop(guard);
+
+    assert_eq!(worker.active_tasks.load(Ordering::SeqCst), 0);
+    let (h, _) = worker.health_snapshot().expect("health present");
+    assert_eq!(
+        h.acp_tasks,
+        Some(0),
+        "stale health.acp_tasks must drop to 0 when active_tasks reaches 0"
+    );
+}
+
 #[test]
 fn cancel_task_ownership_and_expected_worker_matrix() {
     let state = FleetState::new(FleetServerConfig::default(), None);
@@ -659,6 +766,7 @@ fn cancel_task_ownership_and_expected_worker_matrix() {
                 owner,
                 first_slot: None,
                 acp_count: Arc::new(AtomicUsize::new(0)),
+                slot_freed: Arc::new(Notify::new()),
                 acp_kills: vec![kill_tx],
                 events: events_tx,
                 done: Some(done_tx),
@@ -2444,6 +2552,7 @@ async fn remote_approval_clamps_timeout_to_min_and_times_out() {
             owner: TaskOwner::Admin(1),
             first_slot: None,
             acp_count: Arc::new(AtomicUsize::new(0)),
+            slot_freed: Arc::new(Notify::new()),
             acp_kills: vec![],
             events: events_tx,
             done: Some(done_tx),

@@ -18,12 +18,12 @@ pub use account_isolation::{
 };
 pub use role_candidates::{
     LoadedRoleCandidates, RoleCandidatesSource, apply_role_candidates_file_command,
-    default_main_candidate_for_backend, default_role_candidates_path,
-    ensure_main_role_candidate_persisted, is_configurable_role_candidate,
-    is_role_candidate_list_subcommand, load_effective_role_candidates,
-    load_effective_role_candidates_with_override, load_role_candidates_file_map,
-    load_role_candidates_from, migrate_role_candidates_to_file, resolve_read_role_candidates_path,
-    save_role_candidates_to,
+    default_main_candidate_for_backend, default_main_candidates_for_backend,
+    default_role_candidates_path, ensure_main_role_candidate_persisted,
+    is_configurable_role_candidate, is_role_candidate_list_subcommand,
+    load_effective_role_candidates, load_effective_role_candidates_with_override,
+    load_role_candidates_file_map, load_role_candidates_from, migrate_role_candidates_to_file,
+    resolve_read_role_candidates_path, save_role_candidates_to,
 };
 
 pub const CONFIG_DIR_ENV: &str = "MINI_HARNESS_CONFIG_DIR";
@@ -334,7 +334,7 @@ pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
         // Sol for bulk coding; Astra stays the designer/advisor model.
         ("coder", "codex") => ("gpt-6.2-sol", "high"),
         ("designer", "codex") => (CODEX_DEFAULT_MODEL, "high"),
-        ("research", "codex") => ("gpt-6.2-astra", "medium"),
+        ("research", "codex") => (CODEX_DEFAULT_MODEL, "medium"),
         ("coder", "agy") => ("gemini-4-hydrogen", "xhigh"),
         ("coder", "claude") => ("sonnet", "high"),
         ("coder", "opencode") => ("opencode/big-pickle", "high"),
@@ -456,6 +456,14 @@ impl HarnessSettings {
 /// Human-readable role table lines (effective values, overrides marked with `*`).
 pub fn format_roles_setting(settings: &HarnessSettings) -> Vec<String> {
     let loaded = load_effective_role_candidates(settings);
+    format_roles_setting_with_loaded(settings, &loaded)
+}
+
+/// Human-readable role table lines using an explicitly loaded [`LoadedRoleCandidates`].
+pub fn format_roles_setting_with_loaded(
+    settings: &HarnessSettings,
+    loaded: &LoadedRoleCandidates,
+) -> Vec<String> {
     let mut lines = Vec::new();
     if loaded.source != RoleCandidatesSource::Default || loaded.warning.is_some() {
         lines.push(format!(
@@ -1769,7 +1777,7 @@ mod tests {
             ("fast", "gpt-6-luna", "medium"),
             ("coder", "gpt-6.2-sol", "high"),
             ("designer", "gpt-6.3-astra", "high"),
-            ("research", "gpt-6.2-astra", "medium"),
+            ("research", "gpt-6.3-astra", "medium"),
         ] {
             let selected = settings.role_model(role, "codex").unwrap();
             assert_eq!(selected.model, model);

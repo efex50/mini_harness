@@ -390,13 +390,27 @@ fn print_cache_robin_weights(store: &AccountStore, rows: &[accounts::AccountUsag
 /// Prints the effective role candidate lists (`coder`, `designer`, `fast`, `research`), their
 /// source (`main_agent json` / `settings.json` / `default`), per-candidate status, and active pick.
 fn print_role_candidates_summary(store: &AccountStore) {
-    let settings = mini_harness::settings::load_settings();
-    let loaded = mini_harness::settings::load_effective_role_candidates(&settings);
-    let report = mini_harness::tools::roles::format_role_candidates_report(
+    let settings = if cfg!(test) {
+        mini_harness::settings::HarnessSettings::default()
+    } else {
+        mini_harness::settings::load_settings()
+    };
+    let loaded = if cfg!(test) {
+        mini_harness::settings::load_role_candidates_from(None, &settings)
+    } else {
+        mini_harness::settings::load_effective_role_candidates(&settings)
+    };
+    let report = mini_harness::tools::roles::format_role_candidates_report_with_eval(
         &settings,
         &loaded,
         |backend, model, acct| {
-            mini_harness::tools::roles::candidate_health_in_store(Some(store), backend, model, acct)
+            mini_harness::tools::roles::candidate_eval_in_store(
+                Some(store),
+                &settings,
+                backend,
+                model,
+                acct,
+            )
         },
     );
     println!();

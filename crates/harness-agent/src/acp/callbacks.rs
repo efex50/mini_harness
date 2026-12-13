@@ -1562,9 +1562,12 @@ pub fn spawn_local_mcp_bridge(handler: Arc<CallbackHandler>) -> LocalBridgeFutur
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?.to_string();
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
         let task = tokio::spawn(async move {
+            let _shutdown_tx = shutdown_tx;
             while let Ok((stream, _)) = listener.accept().await {
                 let h = Arc::clone(&handler);
+                let mut shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -1586,13 +1589,16 @@ pub fn spawn_local_mcp_bridge(handler: Arc<CallbackHandler>) -> LocalBridgeFutur
 
                     let mut lines = BufReader::new(reader).lines();
                     loop {
-                        let line = match lines.next_line().await {
-                            Ok(Some(line)) => line,
-                            Ok(None) => break,
-                            Err(err) => {
-                                tracing::warn!("local MCP bridge read failed: {err}");
-                                break;
-                            }
+                        let line = tokio::select! {
+                            res = lines.next_line() => match res {
+                                Ok(Some(line)) => line,
+                                Ok(None) => break,
+                                Err(err) => {
+                                    tracing::warn!("local MCP bridge read failed: {err}");
+                                    break;
+                                }
+                            },
+                            _ = shutdown.changed() => break,
                         };
                         let trimmed = line.trim();
                         if trimmed.is_empty() {

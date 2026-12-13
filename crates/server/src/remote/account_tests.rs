@@ -1220,7 +1220,7 @@ async fn parent_account_hint_policy_validation_reserve_and_audit() {
     add_account(&store, "acc-a", AccountBackend::Claude, true);
     add_account(&store, "acc-b", AccountBackend::Claude, true);
     add_account(&store, "acc-reserve", AccountBackend::Claude, true);
-    store.set_priority("acc-reserve", 200).unwrap();
+    store.set_priority("acc-reserve", 9999).unwrap();
 
     let _env = EnvGuard::enter(&[("CLAUDE_ACP_CMD", Some(mock_cmd.as_str()))]).await;
     let settings = HarnessSettings {

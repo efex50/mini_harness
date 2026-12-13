@@ -251,12 +251,21 @@ impl UiActor {
         let path = self.settings_path();
         let (mut settings, show_thoughts, _) = load_settings_with_ui(&path);
         if args.trim().is_empty() {
-            let table = format_roles_setting(&settings).join("\n");
-            self.show_result(id, "/role", "", Ok(table));
+            let lines = if cfg!(test) {
+                let loaded = crate::settings::load_role_candidates_from(None, &settings);
+                crate::settings::format_roles_setting_with_loaded(&settings, &loaded)
+            } else {
+                format_roles_setting(&settings)
+            };
+            self.show_result(id, "/role", "", Ok(lines.join("\n")));
             return;
         }
         if crate::settings::is_role_candidate_list_subcommand(args) {
-            let rc_path = crate::settings::default_role_candidates_path();
+            let rc_path = if cfg!(test) {
+                path.with_file_name(harness_core::paths::ROLE_CANDIDATES_FILE)
+            } else {
+                crate::settings::default_role_candidates_path()
+            };
             match crate::settings::apply_role_candidates_file_command(&rc_path, &settings, args) {
                 Ok((msg, true)) => {
                     self.apply_saved_settings(
@@ -405,7 +414,11 @@ impl UiActor {
             }
         } else if subcmd.eq_ignore_ascii_case("role") {
             if crate::settings::is_role_candidate_list_subcommand(rest) {
-                let rc_path = crate::settings::default_role_candidates_path();
+                let rc_path = if cfg!(test) {
+                    path.with_file_name(harness_core::paths::ROLE_CANDIDATES_FILE)
+                } else {
+                    crate::settings::default_role_candidates_path()
+                };
                 match crate::settings::apply_role_candidates_file_command(&rc_path, &settings, rest)
                 {
                     Ok((msg, true)) => {

@@ -3470,9 +3470,239 @@ async fn execute_fleet_task_retries_on_in_band_quota_and_succeeds_on_next_accoun
     assert_eq!(stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(err_msg, None);
     assert_eq!(prompts_seen.load(Ordering::SeqCst), 2);
+    assert_eq!(sid_slot.lock().unwrap().as_deref(), Some("fleet-sess-1"));
+
+    srv.abort();
+    task.abort();
+}
+
+#[cfg(feature = "acp")]
+#[tokio::test]
+async fn execute_fleet_task_failover_closes_old_conn_and_retries_transient_busy() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let first_conn_closed = Arc::new(AtomicBool::new(false));
+    let first_conn_closed_srv = Arc::clone(&first_conn_closed);
+    let busy_rejects = Arc::new(AtomicUsize::new(0));
+    let busy_rejects_srv = Arc::clone(&busy_rejects);
+
+    let srv = tokio::spawn(async move {
+        // Conn 1: murat-agy hits in-band quota, then client MUST close TCP cleanly.
+        let (stream1, _) = listener.accept().await.unwrap();
+        let closed_flag = Arc::clone(&first_conn_closed_srv);
+        tokio::spawn(async move {
+            let (reader, mut writer) = stream1.into_split();
+            let mut lines = BufReader::new(reader);
+            let mut line = String::new();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let welcome = json!({
+                "type": "welcome",
+                "ok": true,
+                "backend": "agy",
+                "account": "murat-agy",
+            });
+            let _ = writer.write_all(format!("{welcome}\n").as_bytes()).await;
+            let _ = writer.flush().await;
+            loop {
+                line.clear();
+                match lines.read_line(&mut line).await {
+                    Ok(0) | Err(_) => {
+                        closed_flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                    break;
+                };
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 1, "agentInfo": { "name": "mock-agy" } }
+                        });
+                        let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                    "session/new" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "fleet-sess-busy-0" }
+                        });
+                        let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                    "session/prompt" => {
+                        let chunk = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "fleet-sess-busy-0",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "⚠ Individual quota reached. Resets in 1h54m." }
+                                }
+                            }
+                        });
+                        let _ = writer.write_all(format!("{chunk}\n").as_bytes()).await;
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        });
+                        let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                    _ => {
+                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                        let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                }
+                let _ = writer.flush().await;
+            }
+        });
+
+        // Conn 2: transient `busy` rejection while previous slot is settling.
+        let (stream2, _) = listener.accept().await.unwrap();
+        busy_rejects_srv.fetch_add(1, Ordering::SeqCst);
+        {
+            let (reader, mut writer) = stream2.into_split();
+            let mut lines = BufReader::new(reader);
+            let mut line = String::new();
+            let _ = lines.read_line(&mut line).await;
+            let reject = json!({ "type": "welcome", "ok": false, "error": "busy" });
+            let _ = writer.write_all(format!("{reject}\n").as_bytes()).await;
+            let _ = writer.flush().await;
+        }
+
+        // Conn 3: failover reconnect succeeds on efe-gemini.
+        let (stream3, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream3.into_split();
+        let mut lines = BufReader::new(reader);
+        let mut line = String::new();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let welcome = json!({
+            "type": "welcome",
+            "ok": true,
+            "backend": "agy",
+            "account": "efe-gemini",
+        });
+        let _ = writer.write_all(format!("{welcome}\n").as_bytes()).await;
+        let _ = writer.flush().await;
+        loop {
+            line.clear();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                break;
+            };
+            let Some(id) = req.get("id").cloned() else {
+                continue;
+            };
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "initialize" => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 1, "agentInfo": { "name": "mock-agy" } }
+                    });
+                    let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+                "session/new" => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "fleet-sess-busy-1" }
+                    });
+                    let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+                "session/prompt" => {
+                    let chunk = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "fleet-sess-busy-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "recovered after busy" }
+                            }
+                        }
+                    });
+                    let _ = writer.write_all(format!("{chunk}\n").as_bytes()).await;
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    });
+                    let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+                _ => {
+                    let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                    let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+            }
+            let _ = writer.flush().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.server = addr;
+    cfg.persist_history = false;
+    let (_peer, task, rt) = spawn_test_runtime_rt(cfg).await;
+
+    let (_ctx, crx) = watch::channel(false);
+    let sid_slot = Arc::new(std::sync::Mutex::new(None));
+    let mut usage = None;
+    let params = RunTaskParams {
+        task_id: "t-busy-failover".to_string(),
+        ticket: "tk-busy".to_string(),
+        prompt: "run handoff".to_string(),
+        backend: Some("agy".to_string()),
+        model: None,
+        reasoning: None,
+        timeout_secs: Some(15),
+        show_thoughts: false,
+        advisor: None,
+        resume_session: None,
+        subdir: None,
+        scope_grants: Vec::new(),
+        permission: None,
+        skills: Vec::new(),
+        net_policy: Default::default(),
+        podman_policy: Default::default(),
+        git_policy: harness_core::net_policy::GitPolicy::Off,
+        podman_limits: Default::default(),
+        origin: None,
+        knowledge_enabled: false,
+        allow_outside_workspace: false,
+    };
+
+    let (stop_reason, err_msg) =
+        execute_fleet_task(&rt, params, crx, Arc::clone(&sid_slot), &mut usage).await;
+    assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(err_msg, None);
+    assert_eq!(busy_rejects.load(Ordering::SeqCst), 1);
+    assert!(
+        first_conn_closed.load(Ordering::SeqCst),
+        "first remote session TCP connection must be closed on shutdown before failover"
+    );
     assert_eq!(
         sid_slot.lock().unwrap().as_deref(),
-        Some("fleet-sess-1")
+        Some("fleet-sess-busy-1")
     );
 
     srv.abort();

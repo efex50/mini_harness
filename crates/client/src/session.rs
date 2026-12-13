@@ -1070,14 +1070,7 @@ pub async fn run_oneshot_with_quota_failover(
             emit_remote_oneshot_status(&session, output_filter).await;
         }
         let used_backend = session.backend().to_string();
-        let res = run_oneshot(
-            session,
-            rx,
-            prompt.clone(),
-            show_thoughts,
-            output_filter,
-        )
-        .await;
+        let res = run_oneshot(session, rx, prompt.clone(), show_thoughts, output_filter).await;
         let err = match res {
             Ok(()) => return Ok(()),
             Err(err) => err,
@@ -1101,9 +1094,9 @@ pub async fn run_oneshot_with_quota_failover(
             if failed_account.is_none() {
                 return Err(err);
             }
-            let has_other = AccountStore::open_for_runtime()
-                .ok()
-                .is_some_and(|store| local_has_eligible_account_outside(&store, cfg, &seen_accounts));
+            let has_other = AccountStore::open_for_runtime().ok().is_some_and(|store| {
+                local_has_eligible_account_outside(&store, cfg, &seen_accounts)
+            });
             if !has_other {
                 return Err(err);
             }
@@ -2107,9 +2100,7 @@ mod remote_tests {
                                 "ok": false,
                                 "error": handshake_err,
                             });
-                            let _ = writer
-                                .write_all(format!("{welcome}\n").as_bytes())
-                                .await;
+                            let _ = writer.write_all(format!("{welcome}\n").as_bytes()).await;
                             let _ = writer.flush().await;
                         }
                         Ok(answer_text) => {
@@ -2119,9 +2110,7 @@ mod remote_tests {
                                 "backend": "agy",
                                 "account": acct,
                             });
-                            let _ = writer
-                                .write_all(format!("{welcome}\n").as_bytes())
-                                .await;
+                            let _ = writer.write_all(format!("{welcome}\n").as_bytes()).await;
                             let _ = writer.flush().await;
 
                             loop {
@@ -2136,7 +2125,8 @@ mod remote_tests {
                                 let Some(id) = req.get("id").cloned() else {
                                     continue;
                                 };
-                                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                                let method =
+                                    req.get("method").and_then(Value::as_str).unwrap_or("");
                                 match method {
                                     "initialize" => {
                                         let resp = json!({
@@ -2144,9 +2134,8 @@ mod remote_tests {
                                             "id": id,
                                             "result": { "protocolVersion": 1, "agentInfo": { "name": "mock" } }
                                         });
-                                        let _ = writer
-                                            .write_all(format!("{resp}\n").as_bytes())
-                                            .await;
+                                        let _ =
+                                            writer.write_all(format!("{resp}\n").as_bytes()).await;
                                     }
                                     "session/new" => {
                                         let resp = json!({
@@ -2154,9 +2143,8 @@ mod remote_tests {
                                             "id": id,
                                             "result": { "sessionId": format!("mock-sess-{idx}") }
                                         });
-                                        let _ = writer
-                                            .write_all(format!("{resp}\n").as_bytes())
-                                            .await;
+                                        let _ =
+                                            writer.write_all(format!("{resp}\n").as_bytes()).await;
                                     }
                                     "session/prompt" => {
                                         prompts_seen_conn.fetch_add(1, Ordering::SeqCst);
@@ -2171,23 +2159,21 @@ mod remote_tests {
                                                 }
                                             }
                                         });
-                                        let _ = writer
-                                            .write_all(format!("{chunk}\n").as_bytes())
-                                            .await;
+                                        let _ =
+                                            writer.write_all(format!("{chunk}\n").as_bytes()).await;
                                         let resp = json!({
                                             "jsonrpc": "2.0",
                                             "id": id,
                                             "result": { "stopReason": "end_turn" }
                                         });
-                                        let _ = writer
-                                            .write_all(format!("{resp}\n").as_bytes())
-                                            .await;
+                                        let _ =
+                                            writer.write_all(format!("{resp}\n").as_bytes()).await;
                                     }
                                     _ => {
-                                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
-                                        let _ = writer
-                                            .write_all(format!("{resp}\n").as_bytes())
-                                            .await;
+                                        let resp =
+                                            json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                                        let _ =
+                                            writer.write_all(format!("{resp}\n").as_bytes()).await;
                                     }
                                 }
                                 let _ = writer.flush().await;

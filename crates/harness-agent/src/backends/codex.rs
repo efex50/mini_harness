@@ -30,7 +30,6 @@ const fn model(id: &'static str) -> CatalogModel {
 pub const CODEX_MODELS: &[CatalogModel] = &[
     model(CODEX_DEFAULT_MODEL),
     model("gpt-6.2-sol"),
-    model("gpt-6.2-astra"),
     model("gpt-6.1-terra"),
     model("gpt-6.1-sol"),
     model("gpt-6-astra"),

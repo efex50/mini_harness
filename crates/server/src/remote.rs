@@ -74,6 +74,9 @@ impl Default for ServerConfig {
 pub const DEFAULT_IDLE_RELEASE_SECS: u64 = 300;
 /// How long a request queues for a free ACP slot before failing with `busy`.
 const SLOT_WAIT: Duration = Duration::from_secs(30);
+/// Short bounded wait when claiming a fleet task ticket slot so rapid reconnects (quota
+/// failover or sequential subagents) settle cleanly while the previous ACP connection tears down.
+const FLEET_TICKET_SLOT_WAIT: Duration = Duration::from_secs(3);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_BUFFERED: usize = 256;
 /// Upper bound on account cooldowns inferred from remote agent errors/warnings.
@@ -279,10 +282,14 @@ fn resolve_remote_selection(
         let server_rc_path =
             crate::fleet::store_util::sibling(cfg.fleet.token_store_path.as_deref(), "main_agent")
                 .map(|d| d.join(harness_core::paths::ROLE_CANDIDATES_FILE));
-        let loaded_candidates = crate::settings::load_effective_role_candidates_with_override(
-            server_rc_path.as_deref(),
-            settings,
-        );
+        let loaded_candidates = if cfg!(test) {
+            crate::settings::load_role_candidates_from(server_rc_path.as_deref(), settings)
+        } else {
+            crate::settings::load_effective_role_candidates_with_override(
+                server_rc_path.as_deref(),
+                settings,
+            )
+        };
         let sel = if explicit_account {
             // Explicit client `--account` pin disables candidate-list auto-routing.
             roles::resolve_role_with(
@@ -295,7 +302,7 @@ fn resolve_remote_selection(
                 |id| roles::candidate_health_in_store(store_opt, id, None, None),
             )?
         } else {
-            roles::resolve_role_with_loaded_candidates(
+            roles::resolve_role_with_loaded_eval(
                 Some(&normalized_role),
                 backend_str.as_deref(),
                 model_input.as_deref(),
@@ -303,7 +310,9 @@ fn resolve_remote_selection(
                 has_cmd,
                 settings,
                 &loaded_candidates,
-                |id, model, acct| roles::candidate_health_in_store(store_opt, id, model, acct),
+                |id, model, acct| {
+                    roles::candidate_eval_in_store(store_opt, settings, id, model, acct)
+                },
             )?
         };
         let backend = match sel.backend.as_deref() {
@@ -593,7 +602,10 @@ where
 
     let (pending_auth, conn_id, actor) =
         match (hello.fleet_task.as_deref(), hello.ticket.as_deref()) {
-            (Some(task_id), Some(ticket)) => match fleet.claim_fleet_ticket(task_id, ticket) {
+            (Some(task_id), Some(ticket)) => match fleet
+                .claim_fleet_ticket_wait(task_id, ticket, FLEET_TICKET_SLOT_WAIT)
+                .await
+            {
                 Ok((scope, permit, ticket_rx, token_id, token_name)) => {
                     let active = if let Some(wid) = token_id.strip_prefix("wid:") {
                         fleet.inventory.get(wid).is_some_and(|w| {

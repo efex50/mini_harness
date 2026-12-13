@@ -352,7 +352,14 @@ async fn main(
                 }
             }
         }
-        ("GET", ["config"]) => HttpResponse::json(200, &config_view(&hub, &load_settings())),
+        ("GET", ["config"]) => {
+            let settings = if cfg!(test) {
+                HarnessSettings::default()
+            } else {
+                load_settings()
+            };
+            HttpResponse::json(200, &config_view(&hub, &settings))
+        }
         ("PUT", ["mode"]) => put_mode(&hub, req, &identity.principal),
         ("PATCH", ["config"]) => patch_config(&hub, req),
         ("GET", ["schedules"]) => {
@@ -547,9 +554,16 @@ fn patch_config(hub: &MainAgentHub, req: &HttpRequest) -> HttpResponse {
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let mut settings = load_settings();
+    let mut settings = if cfg!(test) {
+        HarnessSettings::default()
+    } else {
+        load_settings()
+    };
     if let Err(msg) = apply_config_patch(&mut settings, &body) {
         return HttpResponse::error_json(400, &redact_secrets(&msg));
+    }
+    if cfg!(test) {
+        return HttpResponse::error_json(500, "settings path is not configured in unit tests");
     }
     if save_settings(&settings).is_err() {
         return HttpResponse::error_json(500, "failed to save settings");

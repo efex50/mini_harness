@@ -292,14 +292,8 @@ async fn real_main() -> anyhow::Result<()> {
         }
     };
     drop(events_rx);
-    run_oneshot_with_quota_failover(
-        &switcher,
-        &guard,
-        prompt,
-        cli.show_thoughts,
-        output_filter,
-    )
-    .await
+    run_oneshot_with_quota_failover(&switcher, &guard, prompt, cli.show_thoughts, output_filter)
+        .await
 }
 
 #[cfg(test)]

@@ -104,14 +104,14 @@ pub fn resolve_remote_prompt(
 pub(super) fn resolve_advisor_role(args: &SubagentArgs) -> anyhow::Result<Option<RoleSelection>> {
     let settings = crate::settings::load_settings();
     if let Some(role) = non_empty_opt(args.advisor_role.as_deref()) {
-        let sel = roles::resolve_role_with_candidates(
+        let sel = roles::resolve_role_with_eval(
             Some(&role),
             args.advisor_backend.as_deref(),
             args.advisor_model.as_deref(),
             None,
             false,
             &settings,
-            roles::local_candidate_health,
+            |b, m, a| roles::local_candidate_eval(&settings, b, m, a),
         )?;
         return Ok((sel.role != roles::ROLE_CUSTOM).then_some(sel));
     }
@@ -123,7 +123,7 @@ pub(super) fn resolve_advisor_role(args: &SubagentArgs) -> anyhow::Result<Option
     {
         let loaded = crate::settings::load_effective_role_candidates(&settings);
         if loaded.for_role(roles::ROLE_ADVISOR).is_some() {
-            let sel = roles::resolve_role_with_loaded_candidates(
+            let sel = roles::resolve_role_with_loaded_eval(
                 Some(roles::ROLE_ADVISOR),
                 None,
                 None,
@@ -131,7 +131,7 @@ pub(super) fn resolve_advisor_role(args: &SubagentArgs) -> anyhow::Result<Option
                 false,
                 &settings,
                 &loaded,
-                roles::local_candidate_health,
+                |b, m, a| roles::local_candidate_eval(&settings, b, m, a),
             )?;
             return Ok(Some(sel));
         }
@@ -198,14 +198,14 @@ pub(super) fn select_role(
             roles::local_backend_health,
         )
     } else {
-        roles::resolve_role_with_candidates(
+        roles::resolve_role_with_eval(
             args.role.as_deref(),
             args.backend.as_deref(),
             args.model.as_deref(),
             args.reasoning.as_deref(),
             has_cmd,
             &settings,
-            roles::local_candidate_health,
+            |b, m, a| roles::local_candidate_eval(&settings, b, m, a),
         )
     }
 }

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::fleet::redact::redact_secrets;
 use crate::sync::lock_or_recover;
@@ -100,6 +101,53 @@ pub struct IncomingNotification {
 
 type PendingMap = Arc<Mutex<HashMap<RpcId, oneshot::Sender<Result<Value, RpcError>>>>>;
 
+#[derive(Debug)]
+struct RpcShutdown {
+    reader_task: Mutex<Option<JoinHandle<()>>>,
+    writer_task: Mutex<Option<JoinHandle<()>>>,
+    pending: PendingMap,
+    closed: Arc<AtomicBool>,
+}
+
+impl RpcShutdown {
+    fn fail_pending(&self) {
+        let mut guard = lock_or_recover(&self.pending, "rpc.pending");
+        self.closed.store(true, Ordering::SeqCst);
+        for (_, tx) in guard.drain() {
+            let _ = tx.send(Err(RpcError {
+                code: -32000,
+                message: "RPC connection closed (EOF)".to_string(),
+                data: None,
+            }));
+        }
+    }
+
+    fn abort_all(&self) -> (Option<JoinHandle<()>>, Option<JoinHandle<()>>) {
+        let reader = lock_or_recover(&self.reader_task, "rpc.reader_task").take();
+        let writer = lock_or_recover(&self.writer_task, "rpc.writer_task").take();
+        if let Some(ref handle) = reader {
+            handle.abort();
+        }
+        if let Some(ref handle) = writer {
+            handle.abort();
+        }
+        self.fail_pending();
+        (reader, writer)
+    }
+}
+
+impl Drop for RpcShutdown {
+    fn drop(&mut self) {
+        // Abort the reader task so its cloned `writer_tx` is dropped immediately.
+        // Leave the writer task to flush any already-queued notifications before closing
+        // once all `writer_tx` senders drop.
+        if let Some(reader) = lock_or_recover(&self.reader_task, "rpc.reader_task").take() {
+            reader.abort();
+        }
+        self.fail_pending();
+    }
+}
+
 /// Bidirectional JSON-RPC 2.0 client/peer over newline-delimited JSON.
 #[derive(Debug, Clone)]
 pub struct RpcClient {
@@ -107,6 +155,7 @@ pub struct RpcClient {
     pending: PendingMap,
     next_id: Arc<AtomicI64>,
     closed: Arc<AtomicBool>,
+    shutdown: Arc<RpcShutdown>,
 }
 
 /// Formats a JSON-RPC error without duplicating an `RPC error -NNNNN:` prefix that is
@@ -159,7 +208,7 @@ impl RpcClient {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
 
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             while let Some(line) = writer_rx.recv().await {
                 if writer.write_all(line.as_bytes()).await.is_err() {
                     break;
@@ -171,12 +220,13 @@ impl RpcClient {
                     break;
                 }
             }
+            let _ = writer.shutdown().await;
         });
 
         let pending_reader = Arc::clone(&pending);
         let closed_reader = Arc::clone(&closed);
         let writer_tx_reader = writer_tx.clone();
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             loop {
                 match crate::fleet::proto::read_line_capped(&mut buf_reader, max_line_bytes).await {
@@ -225,13 +275,41 @@ impl RpcClient {
             }
         });
 
+        let shutdown = Arc::new(RpcShutdown {
+            reader_task: Mutex::new(Some(reader_task)),
+            writer_task: Mutex::new(Some(writer_task)),
+            pending: Arc::clone(&pending),
+            closed: Arc::clone(&closed),
+        });
+
         let client = Self {
             writer_tx,
             pending,
             next_id: Arc::new(AtomicI64::new(1)),
             closed,
+            shutdown,
         };
         (client, req_rx, notif_rx)
+    }
+
+    /// Immediately aborts the background reader/writer tasks and fails any pending requests.
+    ///
+    /// This drops both stream halves promptly so remote TCP/TLS peers observe EOF without
+    /// waiting for idle timeouts.
+    pub fn close(&self) {
+        let _ = self.shutdown.abort_all();
+    }
+
+    /// Aborts the background reader/writer tasks and awaits their exit so the underlying
+    /// transport halves are guaranteed dropped before returning.
+    pub async fn close_and_wait(&self) {
+        let (reader, writer) = self.shutdown.abort_all();
+        if let Some(handle) = reader {
+            let _ = handle.await;
+        }
+        if let Some(handle) = writer {
+            let _ = handle.await;
+        }
     }
 
     /// Sends a JSON-RPC 2.0 request and awaits its response.
@@ -555,5 +633,139 @@ mod tests {
             format_rpc_error(-32602, "RPC error -32009: target exists"),
             "RPC error -32602: RPC error -32009: target exists"
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_rpc_client_flushes_notify_and_closes_peer_stream() {
+        use tokio::io::AsyncBufReadExt;
+
+        let (a_stream, b_stream) = tokio::io::duplex(4096);
+        let (a_read, a_write) = tokio::io::split(a_stream);
+        let (client_a, _req_a, _notif_a) = RpcClient::spawn(a_read, a_write);
+
+        client_a
+            .notify("bye", json!({ "ok": true }))
+            .await
+            .expect("notify queued");
+        drop(client_a);
+
+        let mut peer_reader = tokio::io::BufReader::new(b_stream);
+        let mut first_line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer_reader.read_line(&mut first_line),
+        )
+        .await
+        .expect("notify delivered promptly")
+        .expect("read line");
+        assert!(n > 0);
+        assert!(first_line.contains("\"bye\""), "got: {first_line}");
+
+        let mut eof_line = String::new();
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer_reader.read_line(&mut eof_line),
+        )
+        .await
+        .expect("peer must observe EOF after RpcClient drop")
+        .expect("read eof");
+        assert_eq!(eof, 0, "expected EOF, got: {eof_line}");
+    }
+
+    #[tokio::test]
+    async fn close_and_wait_immediately_closes_transport_even_with_open_clone() {
+        use tokio::io::AsyncBufReadExt;
+
+        let (a_stream, b_stream) = tokio::io::duplex(4096);
+        let (a_read, a_write) = tokio::io::split(a_stream);
+        let (client_a, _req_a, _notif_a) = RpcClient::spawn(a_read, a_write);
+        let _clone = client_a.clone();
+
+        client_a.close_and_wait().await;
+
+        let mut peer_reader = tokio::io::BufReader::new(b_stream);
+        let mut eof_line = String::new();
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer_reader.read_line(&mut eof_line),
+        )
+        .await
+        .expect("peer must observe EOF immediately after close_and_wait")
+        .expect("read eof");
+        assert_eq!(eof, 0, "expected EOF, got: {eof_line}");
+        assert!(client_a.request("after_close", Value::Null).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_closes_then_client_teardown_completes_within_timeout() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncBufReadExt, AsyncWrite};
+
+        struct StalledShutdownWriter;
+        impl AsyncWrite for StalledShutdownWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        // 1. Peer closes its side with an open RpcClient clone and pending request ->
+        // pending fails with EOF and close/close_and_wait complete promptly.
+        let (a_stream, mut b_stream) = tokio::io::duplex(4096);
+        let (a_read, a_write) = tokio::io::split(a_stream);
+        let (client_a, _req_a, _notif_a) = RpcClient::spawn(a_read, a_write);
+        let clone = client_a.clone();
+        let req_fut = tokio::spawn({
+            let c = client_a.clone();
+            async move { c.request("slow", Value::Null).await }
+        });
+
+        let mut b_reader = BufReader::new(&mut b_stream);
+        let mut line = String::new();
+        assert!(b_reader.read_line(&mut line).await.unwrap() > 0);
+        drop(b_reader);
+        drop(b_stream);
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), req_fut)
+            .await
+            .expect("pending request must fail promptly on peer EOF")
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOF"), "expected EOF error, got {err}");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), client_a.close_and_wait())
+            .await
+            .expect("close_and_wait must complete promptly after peer closes");
+        assert!(clone.request("after_close", Value::Null).await.is_err());
+
+        // 2. Even if writer.shutdown() would hang forever, close_and_wait aborts the writer task.
+        let (c_stream, p_stream) = tokio::io::duplex(1024);
+        let (c_read, _c_write) = tokio::io::split(c_stream);
+        let (stalled_client, _req_s, _notif_s) = RpcClient::spawn(c_read, StalledShutdownWriter);
+        drop(p_stream);
+        stalled_client.notify("bye", json!({})).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stalled_client.close_and_wait(),
+        )
+        .await
+        .expect("close_and_wait must abort a stalled writer.shutdown()");
     }
 }

@@ -460,28 +460,45 @@ async fn execute_admitted_once(
             target.advisor = prepared.advisor.clone();
             target.role = prepared.remote_role.clone();
             target.parent_account = prepared.parent_account.clone();
-            let session = crate::tools::tg_reply::with_tg_reply(
-                prepared.tg_reply.clone(),
-                crate::tools::knowledge::with_knowledge_sink(
-                    None,
-                    Box::pin(AcpSession::connect_remote_target(
-                        &target,
-                        prepared.remote_backend_override,
-                        &prepared.config,
-                        prepared.sub_guard.clone(),
-                        sub_events_tx,
-                        false,
-                        prepared.next_depth,
-                    )),
-                ),
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to launch `{backend_label}` subagent on remote server `{}`",
-                    target.server_addr
+            let mut busy_attempt = 0usize;
+            const REMOTE_BUSY_BACKOFF_MS: &[u64] = &[100, 200, 400];
+            let session = loop {
+                let connect_res = crate::tools::tg_reply::with_tg_reply(
+                    prepared.tg_reply.clone(),
+                    crate::tools::knowledge::with_knowledge_sink(
+                        None,
+                        Box::pin(AcpSession::connect_remote_target(
+                            &target,
+                            prepared.remote_backend_override,
+                            &prepared.config,
+                            prepared.sub_guard.clone(),
+                            sub_events_tx.clone(),
+                            false,
+                            prepared.next_depth,
+                        )),
+                    ),
                 )
-            })?;
+                .await;
+                match connect_res {
+                    Ok(session) => break session,
+                    Err(err)
+                        if crate::acp::is_transient_remote_busy_error(&err)
+                            && busy_attempt < REMOTE_BUSY_BACKOFF_MS.len() =>
+                    {
+                        let delay = Duration::from_millis(REMOTE_BUSY_BACKOFF_MS[busy_attempt]);
+                        busy_attempt += 1;
+                        tokio::time::sleep(delay).await;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "failed to launch `{backend_label}` subagent on remote server `{}`",
+                                target.server_addr
+                            )
+                        });
+                    }
+                }
+            };
             backend_label = session.backend().to_string();
             session
         } else {

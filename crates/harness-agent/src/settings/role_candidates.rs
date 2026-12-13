@@ -45,10 +45,36 @@ pub fn default_main_candidate_for_backend(backend: BackendPreset) -> Option<Stri
     })
 }
 
-/// Ensures `role_candidates.json` at `path` contains a `"main"` entry for the Main Agent.
+/// Returns the full default `"main"` candidate pool with `fallback_backend` ordered first as
+/// tie-breaker, or an empty vector for [`BackendPreset::Custom`].
+pub fn default_main_candidates_for_backend(
+    backend: BackendPreset,
+    settings: &HarnessSettings,
+) -> Vec<String> {
+    let backend_id = match backend {
+        BackendPreset::Agy | BackendPreset::Gemini => "agy",
+        BackendPreset::Claude | BackendPreset::ClaudeAdapter => "claude",
+        BackendPreset::Codex => "codex",
+        BackendPreset::OpenCode => "opencode",
+        BackendPreset::Custom => return Vec::new(),
+    };
+    let mut effective = settings.clone();
+    effective.subagent_default_backend = Some(backend_id.to_string());
+    let empty = LoadedRoleCandidates::default();
+    crate::tools::roles::role_candidates_for_with_source(MAIN_ROLE, &effective, &empty)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect()
+}
+
+/// Ensures `role_candidates.json` at `path` contains a dynamic `"main"` pool for the Main Agent.
 ///
 /// - No-op (returns `Ok(false)`) when `fallback_backend` is [`BackendPreset::Custom`] or when
-///   `"main"` is already non-empty in `path`.
+///   `"main"` is already configured with a multi-candidate or custom override.
+/// - Automatically upgrades the legacy single-entry auto-seeded default
+///   (`[default_main_candidate_for_backend(fallback_backend)]`) into the full multi-backend
+///   default `"main"` pool so `"main"` participates in dynamic score-based ranking.
 /// - Refuses symlinks and corrupt JSON without overwriting existing content.
 /// - When creating a new file while legacy `settings.role_candidates` is non-empty, copies valid
 ///   legacy entries alongside `"main"` so creating `role_candidates.json` never silently shadows
@@ -61,6 +87,10 @@ pub fn ensure_main_role_candidate_persisted(
     let Some(default_entry) = default_main_candidate_for_backend(fallback_backend) else {
         return Ok(false);
     };
+    let default_pool = default_main_candidates_for_backend(fallback_backend, settings);
+    if default_pool.is_empty() {
+        return Ok(false);
+    }
     let mut map = match std::fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut seeded = BTreeMap::new();
@@ -91,10 +121,16 @@ pub fn ensure_main_role_candidate_persisted(
         }
         Ok(_) => read_and_parse_map(path)?,
     };
-    if map.get(MAIN_ROLE).is_some_and(|v| !v.is_empty()) {
-        return Ok(false);
+    if let Some(existing) = map.get(MAIN_ROLE)
+        && !existing.is_empty()
+    {
+        let is_legacy_single_pin =
+            existing.len() == 1 && existing[0].eq_ignore_ascii_case(&default_entry);
+        if !is_legacy_single_pin {
+            return Ok(false);
+        }
     }
-    map.insert(MAIN_ROLE.to_string(), vec![default_entry]);
+    map.insert(MAIN_ROLE.to_string(), default_pool);
     save_role_candidates_to(path, &map)?;
     Ok(true)
 }
@@ -197,7 +233,10 @@ pub fn resolve_read_role_candidates_path(explicit: Option<&Path>) -> PathBuf {
         return primary;
     }
     #[cfg(not(test))]
-    if let Some(fallback) = harness_core::paths::fallback_main_agent_role_candidates_path()
+    if std::env::var_os(harness_core::paths::ROLE_CANDIDATES_PATH_ENV)
+        .filter(|v| !v.is_empty())
+        .is_none()
+        && let Some(fallback) = harness_core::paths::fallback_main_agent_role_candidates_path()
         && fallback.exists()
     {
         return fallback;
@@ -798,23 +837,53 @@ mod tests {
         );
         assert!(!rc_path.exists());
 
-        // Seeding creates role_candidates.json with "main" while preserving legacy settings roles.
+        // Seeding creates role_candidates.json with the full dynamic "main" pool (starting with
+        // the configured fallback backend) while preserving legacy settings roles.
         assert!(
             ensure_main_role_candidate_persisted(&rc_path, &settings, BackendPreset::Claude)
                 .unwrap()
         );
         let map = load_role_candidates_file_map(&rc_path).unwrap();
-        assert_eq!(map["main"], vec!["claude/sonnet-high"]);
+        assert_eq!(map["main"][0], "claude/sonnet-high");
+        assert!(
+            map["main"].iter().any(|e| e == "agy/gemini-4-neon-high"),
+            "seeded main pool should include agy gemini: {:?}",
+            map["main"]
+        );
+        assert!(
+            map["main"].iter().any(|e| e == "agy/sonnet-high"),
+            "seeded main pool should include agy claude/gpt: {:?}",
+            map["main"]
+        );
+        assert!(
+            map["main"].iter().any(|e| e.starts_with("codex/")),
+            "seeded main pool should include codex: {:?}",
+            map["main"]
+        );
         assert_eq!(map["coder"], vec!["agy/sonnet-high"]);
 
-        // Calling again when "main" already exists is a no-op and does not overwrite edits.
+        // Calling again when "main" already has a multi-candidate pool is a no-op.
         assert!(
             !ensure_main_role_candidate_persisted(&rc_path, &settings, BackendPreset::Agy).unwrap()
         );
-        let map = load_role_candidates_file_map(&rc_path).unwrap();
-        assert_eq!(map["main"], vec!["claude/sonnet-high"]);
+        let map_after = load_role_candidates_file_map(&rc_path).unwrap();
+        assert_eq!(map_after["main"], map["main"]);
+
+        // Legacy single-candidate auto-seeded pin is upgraded to the full dynamic pool.
+        let mut legacy_pin = BTreeMap::new();
+        legacy_pin.insert("main".into(), vec!["agy/gemini-4-neon-high".into()]);
+        save_role_candidates_to(&rc_path, &legacy_pin).unwrap();
+        assert!(
+            ensure_main_role_candidate_persisted(&rc_path, &settings, BackendPreset::Agy).unwrap()
+        );
+        let upgraded = load_role_candidates_file_map(&rc_path).unwrap();
+        assert!(upgraded["main"].len() > 1, "{:?}", upgraded["main"]);
+        assert_eq!(upgraded["main"][0], "agy/gemini-4-neon-high");
 
         // CLI/REPL/Telegram file commands support `main`.
+        let mut two = BTreeMap::new();
+        two.insert("main".into(), vec!["claude/sonnet-high".into()]);
+        save_role_candidates_to(&rc_path, &two).unwrap();
         let (_, wrote) = apply_role_candidates_file_command(
             &rc_path,
             &settings,
@@ -893,5 +962,28 @@ mod tests {
         apply_role_candidates_file_command(&rc_path, &settings, "advisor clear").unwrap();
         let map = load_role_candidates_file_map(&rc_path).unwrap();
         assert!(!map.contains_key("advisor"));
+    }
+
+    #[test]
+    fn effective_role_candidates_respects_explicit_and_stays_hermetic() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc_path = dir.path().join("main_agent/role_candidates.json");
+        let empty = HarnessSettings::default();
+
+        // Missing explicit path in unit tests returns Default (never reads host config).
+        let initial = load_effective_role_candidates_with_override(Some(&rc_path), &empty);
+        assert_eq!(initial.source, RoleCandidatesSource::Default);
+        assert!(initial.map.is_empty());
+
+        // Creating the explicit path loads it cleanly.
+        let mut map = BTreeMap::new();
+        map.insert("coder".into(), vec!["claude/sonnet-high".into()]);
+        save_role_candidates_to(&rc_path, &map).unwrap();
+        let loaded = load_effective_role_candidates_with_override(Some(&rc_path), &empty);
+        assert_eq!(loaded.source, RoleCandidatesSource::MainAgentJson(rc_path));
+        assert_eq!(
+            loaded.for_role("coder"),
+            Some(&["claude/sonnet-high".to_string()][..])
+        );
     }
 }

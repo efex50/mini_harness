@@ -18,8 +18,8 @@ use super::router::{
     with_parent_account, with_parent_account_policy,
 };
 use super::usage::{
-    AccountHealth, AccountUsage, QuotaBucket, QuotaSnapshot, QuotaWindows, UsageWindow,
-    account_needs_refresh, classify_check, claude_usage_outcome, exhausted_accounts,
+    AccountHealth, AccountUsage, QUOTA_MAX_AGE_SECS, QuotaBucket, QuotaSnapshot, QuotaWindows,
+    UsageWindow, account_needs_refresh, classify_check, claude_usage_outcome, exhausted_accounts,
     format_account_usage_text, format_quota_bar, format_reset_in, fresh_quota_windows_for_model,
     is_quota_error, load_quota_snapshots, note_failure, note_failure_capped, parse_agy_usage_json,
     parse_agy_usage_tsv, parse_claude_oauth_usage_json, parse_deepseek_balance_json,
@@ -28,9 +28,9 @@ use super::usage::{
     windows_at, with_cached_fallback,
 };
 use super::weight::{
-    CacheRobinSettings, QUOTA_FACTOR_FLOOR, account_weight, explain_cache_robin,
-    format_cache_robin_weights, is_reserve, priority_factor, quota_factor, urgency_boost,
-    weighted_cap, weighted_rendezvous_score,
+    CacheRobinSettings, QUOTA_FACTOR_FLOOR, account_weight, evaluate_account_candidate_in_store,
+    explain_cache_robin, format_cache_robin_weights, is_reserve, priority_factor, quota_factor,
+    urgency_boost, weighted_cap, weighted_rendezvous_score,
 };
 use super::{
     Account, AccountBackend, AccountStore, DEFAULT_PRIORITY, InBandQuotaError, QUOTA_EXIT_CODE,
@@ -2146,7 +2146,7 @@ async fn cache_robin_parent_account_inheritance() {
 
 const INDIVIDUAL_QUOTA: &str = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h9m7s.";
 
-/// Three agy accounts: `murat-agy` and `mustafa-gemini` at priority 100, `efe-gemini` at 200.
+/// Three agy accounts: `murat-agy` and `mustafa-gemini` at priority 100, `efe-gemini` at 9999 (reserve).
 fn agy_trio(store: &AccountStore) {
     enabled(store, "murat-agy", Agy);
     enabled(store, "mustafa-gemini", Agy);
@@ -2157,7 +2157,9 @@ fn agy_trio(store: &AccountStore) {
     store
         .set_priority("mustafa-gemini", 100)
         .expect("mustafa priority");
-    store.set_priority("efe-gemini", 200).expect("efe priority");
+    store
+        .set_priority("efe-gemini", 9999)
+        .expect("efe priority");
 }
 
 fn agy_pick(store: &AccountStore, strategy: super::router::AccountStrategy) -> String {
@@ -2765,12 +2767,46 @@ fn weighted_stale_or_missing_quota_is_neutral() {
 }
 
 #[test]
+fn role_candidate_weights_use_stale_quota() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "stale", Claude);
+    enabled(&store, "fresh", Claude);
+    let tuning = CacheRobinTuning::default();
+    let evaluate = |pinned_account: Option<&str>| {
+        evaluate_account_candidate_in_store(
+            Some(&store),
+            Claude,
+            Some("sonnet"),
+            pinned_account,
+            NOW,
+            &tuning,
+        )
+    };
+
+    assert_close(evaluate(Some("stale")).score, 1.0);
+    seed_quota(
+        &store,
+        "stale",
+        NOW - QUOTA_MAX_AGE_SECS - 1,
+        claude_buckets(94.0, 28.0),
+    );
+    seed_quota(&store, "fresh", NOW, claude_buckets(95.0, 95.0));
+
+    let stale = evaluate(Some("stale"));
+    let fresh = evaluate(Some("fresh"));
+    assert_close(stale.score, 0.28);
+    assert_close(fresh.score, 0.95);
+    assert!(fresh.score > stale.score);
+    assert_eq!(evaluate(None).best_account.as_deref(), Some("fresh"));
+}
+
+#[test]
 fn weighted_reserve_used_only_when_no_non_reserve_is_healthy() {
     let (dir, store) = temp_store();
     for name in ["a", "b", "r"] {
         enabled(&store, name, Claude);
     }
-    store.set_priority("r", 200).expect("reserve priority");
+    store.set_priority("r", 9999).expect("reserve priority");
     let tuning = CacheRobinTuning::default();
     let now = now_secs();
 
@@ -2802,7 +2838,7 @@ fn weighted_reserve_used_only_when_no_non_reserve_is_healthy() {
         enabled(&legacy_store, name, Claude);
     }
     legacy_store
-        .set_priority("r", 200)
+        .set_priority("r", 9999)
         .expect("reserve priority");
     let legacy = CacheRobinTuning {
         weighted: false,
@@ -2838,20 +2874,20 @@ fn weighted_cap_scales_with_weight_share() {
 #[test]
 fn cache_robin_settings_serde_defaults_and_legacy_settings_load() {
     let d = CacheRobinSettings::default();
-    assert_settings_fields(&d, true, 50, 168, 200, 25);
+    assert_settings_fields(&d, true, 50, 168, 9999, 25);
     assert!(d.is_default());
 
     let parsed: CacheRobinSettings = serde_json::from_str("{}").expect("empty object");
-    assert_settings_fields(&parsed, true, 50, 168, 200, 25);
+    assert_settings_fields(&parsed, true, 50, 168, 9999, 25);
 
     let partial: CacheRobinSettings =
         serde_json::from_str(r#"{"urgency_alpha_pct": 80}"#).expect("partial");
-    assert_settings_fields(&partial, true, 80, 168, 200, 25);
+    assert_settings_fields(&partial, true, 80, 168, 9999, 25);
 
     // A legacy settings file without a cache_robin section loads with the defaults.
     let settings: crate::settings::HarnessSettings =
         serde_json::from_str(r#"{"account_strategy":"cache_robin"}"#).expect("legacy settings");
-    assert_settings_fields(&settings.cache_robin, true, 50, 168, 200, 25);
+    assert_settings_fields(&settings.cache_robin, true, 50, 168, 9999, 25);
     // A default section is not written back out.
     let json =
         serde_json::to_value(crate::settings::HarnessSettings::default()).expect("serialize");
@@ -2876,7 +2912,8 @@ fn cache_robin_settings_serde_defaults_and_legacy_settings_load() {
     assert_close(t.parent_affinity_min_quota_pct, 40.0);
 
     let default_tuning = CacheRobinTuning::default();
-    assert!(is_reserve(200, &default_tuning));
+    assert!(is_reserve(9999, &default_tuning));
+    assert!(!is_reserve(200, &default_tuning));
     assert!(!is_reserve(199, &default_tuning));
     let off = CacheRobinTuning {
         weighted: false,
@@ -3303,7 +3340,7 @@ fn cache_robin_parent_account_respects_reserve_priority() {
     for name in ["a", "b", "r"] {
         enabled(&store, name, Claude);
     }
-    store.set_priority("r", 200).expect("reserve priority");
+    store.set_priority("r", 9999).expect("reserve priority");
     let tuning = CacheRobinTuning::default();
     let now = now_secs();
 
@@ -3332,7 +3369,7 @@ fn cache_robin_parent_account_respects_reserve_priority() {
         enabled(&legacy_store, name, Claude);
     }
     legacy_store
-        .set_priority("r", 200)
+        .set_priority("r", 9999)
         .expect("reserve priority");
     let legacy = CacheRobinTuning {
         weighted: false,
@@ -3564,7 +3601,7 @@ async fn cache_robin_parent_account_policy_auto_parent_spread_and_reserve() {
     .await;
     assert_eq!(forced_parent, "murat-agy");
 
-    // 7) Reserve rule is kept across Auto and Parent: `efe-gemini` (priority 200) never wins while
+    // 7) Reserve rule is kept across Auto and Parent: `efe-gemini` (priority 9999) never wins while
     //    a healthy non-reserve account (`mustafa-gemini`) exists.
     let h_reserve = hint_for(
         &dir.path().join("res-agy"),
@@ -4164,9 +4201,15 @@ async fn cross_backend_resume_of_bound_session_selects_target_family_for_replay(
         &[],
     )
     .expect("cross-backend resume must succeed");
-    assert_eq!(sel.account.as_ref().map(|a| a.name.as_str()), Some("claude-a"));
+    assert_eq!(
+        sel.account.as_ref().map(|a| a.name.as_str()),
+        Some("claude-a")
+    );
     // Original binding stays intact so resuming back on agy still remembers its account.
-    assert_eq!(bound_account(&store, "agy-sess-1").as_deref(), Some("murat-agy"));
+    assert_eq!(
+        bound_account(&store, "agy-sess-1").as_deref(),
+        Some("murat-agy")
+    );
 
     // Explicit `--account claude-b` on cross-backend resume honors the pinned Claude account.
     let pinned = select(

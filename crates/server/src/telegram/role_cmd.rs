@@ -137,15 +137,28 @@ pub(crate) fn parse_role_args(raw_args: &str) -> Result<ParsedRoleCmd, String> {
 }
 
 fn format_role_list_html(hub: &TelegramHub, only_role: Option<&str>) -> String {
-    let settings = harness_agent::settings::load_settings();
+    let settings = if cfg!(test) {
+        harness_agent::settings::HarnessSettings::default()
+    } else {
+        harness_agent::settings::load_settings()
+    };
     let rc_path = server_role_candidates_path(&hub.core.fleet);
-    let loaded = harness_agent::settings::load_effective_role_candidates_with_override(
-        Some(&rc_path),
-        &settings,
-    );
+    let loaded = if cfg!(test) {
+        harness_agent::settings::load_role_candidates_from(rc_path.as_deref(), &settings)
+    } else {
+        harness_agent::settings::load_effective_role_candidates_with_override(
+            rc_path.as_deref(),
+            &settings,
+        )
+    };
+    let store = if cfg!(test) {
+        None
+    } else {
+        harness_agent::accounts::AccountStore::open_default().ok()
+    };
 
     let mut out = format!(
-        "<b>Role Candidates</b> (source: <code>{}</code>)",
+        "<b>Role Candidates</b> (source: <code>{}</code>, dynamic quota ranking)",
         escape_html(loaded.source.short_label())
     );
     if let Some(warn) = &loaded.warning {
@@ -159,19 +172,64 @@ fn format_role_list_html(hub: &TelegramHub, only_role: Option<&str>) -> String {
         None => CONFIGURABLE_ROLES.to_vec(),
     };
     for role in roles {
-        out.push_str(&format!("\n\n<b>{}</b>:", escape_html(role)));
-        match loaded.for_role(role) {
-            Some(list) => {
-                for (idx, item) in list.iter().enumerate() {
+        let origin_tag = if loaded.for_role(role).is_some() {
+            loaded.source.short_label()
+        } else {
+            "default"
+        };
+        out.push_str(&format!(
+            "\n\n<b>{}</b> (<i>{}</i>):",
+            escape_html(role),
+            escape_html(origin_tag)
+        ));
+        match harness_agent::tools::roles::role_candidates_for_with_source(role, &settings, &loaded)
+        {
+            Ok(candidates) => {
+                let ranked = harness_agent::tools::roles::rank_role_candidates(
+                    &candidates,
+                    |backend, model, acct| {
+                        harness_agent::tools::roles::candidate_eval_in_store(
+                            store.as_ref(),
+                            &settings,
+                            backend,
+                            model,
+                            acct,
+                        )
+                    },
+                );
+                for row in ranked {
+                    let tier_badge = harness_agent::tools::roles::format_candidate_tier_badge(
+                        row.tier,
+                        row.priority,
+                    );
+                    let score_str = if row.tier.is_usable() {
+                        format!("{:.2}", row.score)
+                    } else {
+                        "-".to_string()
+                    };
+                    let marker = if row.selected { " ★" } else { "" };
+                    let acct = row
+                        .best_account
+                        .as_deref()
+                        .map(|a| format!(" · {}", escape_html(a)))
+                        .unwrap_or_default();
                     out.push_str(&format!(
-                        "\n  {}. <code>{}</code>",
-                        idx + 1,
-                        escape_html(item)
+                        "\n  #{}. <code>{}</code> [{} | {} | score {}{}]{}",
+                        row.rank,
+                        escape_html(&row.candidate),
+                        escape_html(&tier_badge),
+                        escape_html(&row.quota_bucket),
+                        score_str,
+                        acct,
+                        marker
                     ));
                 }
             }
-            None => {
-                out.push_str("\n  <i>(built-in default order)</i>");
+            Err(err) => {
+                out.push_str(&format!(
+                    "\n  <i>invalid list: {}</i>",
+                    escape_html(&redact_secrets(&format!("{err:#}")))
+                ));
             }
         }
     }
@@ -281,8 +339,14 @@ pub(crate) async fn execute_role_action(
         return "Denied: /role mutations require a private Admin DM.".to_string();
     }
 
-    let path = server_role_candidates_path(&hub.core.fleet);
-    let settings = harness_agent::settings::load_settings();
+    let Some(path) = server_role_candidates_path(&hub.core.fleet) else {
+        return "Failed: role candidates path is not configured.".to_string();
+    };
+    let settings = if cfg!(test) {
+        harness_agent::settings::HarnessSettings::default()
+    } else {
+        harness_agent::settings::load_settings()
+    };
     match harness_agent::settings::apply_role_candidates_file_command(&path, &settings, &args) {
         Ok((msg, wrote)) => {
             hub.core.audit.ok(

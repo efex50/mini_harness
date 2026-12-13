@@ -642,14 +642,15 @@ fn line_editor_grapheme_cluster_width_movement_and_deletion() {
 fn parse_subagent_args_accepts_role_spec_in_backend_slot() {
     let args = parse_subagent_args("coder/claude fix the bug").unwrap();
     assert_eq!(args.backend.as_deref(), Some("coder/claude"));
-    let sel = crate::tools::roles::resolve_role(
+    let sel = crate::tools::roles::resolve_role_with_loaded(
         args.role.as_deref(),
         args.backend.as_deref(),
         None,
         None,
         false,
         &HarnessSettings::default(),
-        &|_| true,
+        &crate::settings::LoadedRoleCandidates::default(),
+        |_| crate::tools::roles::BackendHealth::Ready,
     )
     .unwrap();
     assert_eq!(

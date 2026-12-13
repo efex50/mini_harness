@@ -255,9 +255,10 @@ onBeforeUnmount(() => store.stopPolling());
           <div>
             <h2 class="card-title">Role Candidates (<code>role_candidates.json</code>)</h2>
             <p class="text-sm text-muted">
-              Ordered <code>backend/model[-effort]</code> routing per role (e.g.
-              <code>agy/sonnet-high</code>, <code>claude/sonnet-high</code>,
-              <code>codex/sol-high</code>). Saving requires step-up re-authentication.
+              Eligible <code>backend/model[-effort]</code> model pool per role, dynamically ranked
+              by priority tier (<code>primary</code> &gt; <code>reserve</code> &gt;
+              <code>low</code>) and live <code>cache_robin</code> quota score (pool order breaks
+              ties). Saving requires step-up re-authentication.
               <template v-if="store.roleCandidates">
                 Source: <code>{{ store.roleCandidates.source }}</code>.
               </template>
@@ -294,7 +295,7 @@ onBeforeUnmount(() => store.stopPolling());
           <div v-for="role in ROLE_NAMES" :key="role" class="role-box">
             <h3 class="role-name">{{ role }}</h3>
             <div v-if="(roleDraft[role] ?? []).length === 0" class="text-sm text-muted role-empty">
-              (built-in default order)
+              (built-in default pool)
             </div>
             <ol v-else class="role-list">
               <li v-for="(entry, idx) in roleDraft[role]" :key="`${role}-${idx}-${entry}`" class="role-item">
@@ -330,6 +331,29 @@ onBeforeUnmount(() => store.stopPolling());
                 </span>
               </li>
             </ol>
+            <div v-if="(store.roleCandidates?.ranked?.[role] ?? []).length > 0" class="role-ranked">
+              <div class="role-ranked-title text-muted">Live dynamic ranking</div>
+              <div
+                v-for="row in store.roleCandidates?.ranked?.[role] ?? []"
+                :key="`${role}-rank-${row.rank}-${row.candidate}`"
+                class="role-ranked-row"
+                :class="{ 'is-selected': row.selected }"
+              >
+                <span class="role-rank-num mono">#{{ row.rank }}</span>
+                <code class="role-rank-cand">{{ row.candidate }}</code>
+                <span class="role-tier-badge" :class="`tier-${row.tier}`">
+                  {{ row.tier }}<template v-if="row.priority != null"> p{{ row.priority }}</template>
+                </span>
+                <span class="role-rank-meta text-muted mono">
+                  {{ row.quota_bucket }} ·
+                  {{
+                    row.tier === 'unavailable' || row.tier === 'missing'
+                      ? row.status
+                      : `score ${row.score.toFixed(2)}`
+                  }}
+                </span>
+              </div>
+            </div>
             <form class="role-add-form" @submit.prevent="addRoleCandidate(role)">
               <input
                 v-model="roleInputs[role]"
@@ -469,5 +493,56 @@ mini_harness role coder add agy/sonnet-high</pre>
 .role-input {
   flex: 1;
   min-width: 0;
+}
+.role-ranked {
+  border-top: 1px dashed var(--border, rgba(128, 128, 128, 0.25));
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.78rem;
+}
+.role-ranked-title {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.role-ranked-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.role-ranked-row.is-selected {
+  background: rgba(56, 189, 248, 0.12);
+}
+.role-rank-num {
+  font-weight: 600;
+}
+.role-tier-badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  background: rgba(128, 128, 128, 0.18);
+}
+.role-tier-badge.tier-primary {
+  background: rgba(34, 197, 94, 0.18);
+  color: #4ade80;
+}
+.role-tier-badge.tier-reserve {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+.role-tier-badge.tier-low,
+.role-tier-badge.tier-unavailable,
+.role-tier-badge.tier-missing {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+.role-rank-meta {
+  font-size: 0.72rem;
 }
 </style>

@@ -288,6 +288,16 @@ fn settings_path() -> std::path::PathBuf {
     if let Ok(Some(path)) = TEST_SETTINGS_PATH.try_with(Clone::clone) {
         return path;
     }
+    #[cfg(test)]
+    {
+        static TEST_SANDBOX_DIR: std::sync::OnceLock<tempfile::TempDir> =
+            std::sync::OnceLock::new();
+        return TEST_SANDBOX_DIR
+            .get_or_init(|| tempfile::tempdir().expect("rmm test settings tempdir"))
+            .path()
+            .join("settings.json");
+    }
+    #[cfg(not(test))]
     harness_agent::settings::default_settings_path()
 }
 
@@ -304,6 +314,9 @@ async fn accounts_usage(refresh: bool) -> Value {
         let mut value = serde_json::to_value(report).unwrap_or_default();
         sanitize_accounts(&mut value);
         return value;
+    }
+    if cfg!(test) {
+        return Value::Null;
     }
     ACCOUNTS_CACHE
         .get(refresh, || async {
@@ -397,51 +410,94 @@ async fn update_account_strategy(
     HttpResponse::json(200, &json!({ "account_strategy": formatted }))
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    static TEST_ROLE_CANDIDATES_PATH: Option<std::path::PathBuf>;
-}
-
 /// Configurable role names for `role_candidates.json` (Main Agent + subagent roles, excludes `custom`).
 pub(crate) const CONFIGURABLE_ROLES: &[&str] =
     harness_agent::settings::CONFIGURABLE_ROLE_CANDIDATES;
 
 /// Resolves the server's Main Agent `role_candidates.json` path (consistent with `remote.rs`).
+///
+/// Returns `None` in unit tests unless the fleet has an explicit `token_store_path` (so unit tests
+/// never read or write the host `~/.config/mini_harness/.../role_candidates.json`).
 pub(crate) fn server_role_candidates_path(
     fleet: &crate::fleet::server::FleetState,
-) -> std::path::PathBuf {
-    #[cfg(test)]
-    if let Ok(Some(p)) = TEST_ROLE_CANDIDATES_PATH.try_with(Clone::clone) {
-        return p;
-    }
+) -> Option<std::path::PathBuf> {
+    #[cfg(not(test))]
     if let Some(override_path) = std::env::var_os(harness_core::paths::ROLE_CANDIDATES_PATH_ENV)
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
     {
-        return override_path;
+        return Some(override_path);
     }
-    crate::fleet::store_util::sibling(fleet.cfg.token_store_path.as_deref(), "main_agent")
-        .map(|d| d.join(harness_core::paths::ROLE_CANDIDATES_FILE))
-        .unwrap_or_else(harness_agent::settings::default_role_candidates_path)
+    if let Some(dir) =
+        crate::fleet::store_util::sibling(fleet.cfg.token_store_path.as_deref(), "main_agent")
+    {
+        return Some(dir.join(harness_core::paths::ROLE_CANDIDATES_FILE));
+    }
+    if cfg!(test) {
+        None
+    } else {
+        Some(harness_agent::settings::default_role_candidates_path())
+    }
+}
+
+fn role_candidates_account_store() -> Option<harness_agent::accounts::AccountStore> {
+    #[cfg(test)]
+    if let Ok(Some(dir)) = TEST_ACCOUNTS_DIR.try_with(Clone::clone) {
+        return Some(harness_agent::accounts::AccountStore::open(dir));
+    }
+    if cfg!(test) {
+        None
+    } else {
+        harness_agent::accounts::AccountStore::open_default().ok()
+    }
 }
 
 fn role_candidates_json(
-    fleet: &crate::fleet::server::FleetState,
+    app: &AdminAppState,
     settings: &harness_agent::settings::HarnessSettings,
 ) -> Value {
-    let rc_path = server_role_candidates_path(fleet);
-    let loaded = harness_agent::settings::load_effective_role_candidates_with_override(
-        Some(&rc_path),
-        settings,
-    );
+    let loaded = if let Some(ref explicit_path) = app.role_candidates_path {
+        harness_agent::settings::load_role_candidates_from(Some(explicit_path), settings)
+    } else {
+        let rc_path = server_role_candidates_path(&app.core.fleet);
+        if cfg!(test) {
+            harness_agent::settings::load_role_candidates_from(rc_path.as_deref(), settings)
+        } else {
+            harness_agent::settings::load_effective_role_candidates_with_override(
+                rc_path.as_deref(),
+                settings,
+            )
+        }
+    };
+    let store = role_candidates_account_store();
     let mut candidates = BTreeMap::new();
+    let mut ranked = BTreeMap::new();
     for &role in CONFIGURABLE_ROLES {
         let entries = loaded.map.get(role).cloned().unwrap_or_default();
         candidates.insert(role.to_string(), entries);
+        let ranked_rows =
+            harness_agent::tools::roles::role_candidates_for_with_source(role, settings, &loaded)
+                .map(|pool| {
+                    harness_agent::tools::roles::rank_role_candidates(
+                        &pool,
+                        |backend, model, acct| {
+                            harness_agent::tools::roles::candidate_eval_in_store(
+                                store.as_ref(),
+                                settings,
+                                backend,
+                                model,
+                                acct,
+                            )
+                        },
+                    )
+                })
+                .unwrap_or_default();
+        ranked.insert(role.to_string(), ranked_rows);
     }
     json!({
         "roles": CONFIGURABLE_ROLES,
         "candidates": candidates,
+        "ranked": ranked,
         "source": loaded.source.short_label(),
         "source_label": loaded.source.label(),
         "warning": loaded.warning,
@@ -459,7 +515,7 @@ fn get_role_candidates(app: &AdminAppState, identity: &AdminIdentity) -> HttpRes
         );
     }
     let settings = harness_agent::settings::load_settings_from(&settings_path());
-    HttpResponse::json(200, &role_candidates_json(&app.core.fleet, &settings))
+    HttpResponse::json(200, &role_candidates_json(app, &settings))
 }
 
 #[derive(Deserialize)]
@@ -531,7 +587,13 @@ fn update_role_candidates(
         }
     }
 
-    let path = server_role_candidates_path(&app.core.fleet);
+    let Some(path) = app
+        .role_candidates_path
+        .clone()
+        .or_else(|| server_role_candidates_path(&app.core.fleet))
+    else {
+        return HttpResponse::error_json(500, "role candidates path is not configured");
+    };
     if let Err(err) = harness_agent::settings::save_role_candidates_to(&path, &normalized) {
         eprintln!("[roles] failed to save role_candidates.json: {err:#}");
         return HttpResponse::error_json(500, "failed to save role candidates");
@@ -548,7 +610,7 @@ fn update_role_candidates(
         json!({ "counts": summary }),
     );
     let settings = harness_agent::settings::load_settings_from(&settings_path());
-    HttpResponse::json(200, &role_candidates_json(&app.core.fleet, &settings))
+    HttpResponse::json(200, &role_candidates_json(app, &settings))
 }
 
 async fn usage(app: &AdminAppState, req: &HttpRequest, identity: &AdminIdentity) -> HttpResponse {
@@ -1148,12 +1210,12 @@ mod tests {
 
     #[tokio::test]
     async fn roles_get_and_put_validate_persist_audit_and_enforce_unscoped_admin() {
-        use crate::admin::api::{test_app, test_req};
+        use crate::admin::api::{test_app_with_role_candidates_path, test_req};
 
         let dir = tempfile::tempdir().unwrap();
         let settings_file = dir.path().join("settings.json");
         let rc_file = dir.path().join("main_agent/role_candidates.json");
-        let app = test_app();
+        let app = test_app_with_role_candidates_path(rc_file.clone());
         app.core
             .fleet
             .rmm
@@ -1174,121 +1236,141 @@ mod tests {
         let scoped_admin = bearer_identity(AdminLevel::Admin, "scoped-adm");
 
         TEST_SETTINGS_PATH
-            .scope(
-                Some(settings_file),
-                TEST_ROLE_CANDIDATES_PATH.scope(Some(rc_file.clone()), async {
-                    // Non-admin and scoped-admin cannot GET or PUT /api/roles.
-                    for caller in [&viewer, &scoped_admin] {
-                        let actor = AuditActor::new("admin_bearer")
-                            .token(&caller.principal.token_id, &caller.principal.token_name)
-                            .admin_level(caller.principal.level.as_str());
-                        for req in [
-                            test_req("GET", "/api/roles", Value::Null),
-                            test_req("PUT", "/api/roles", json!({ "candidates": {} })),
-                        ] {
-                            let resp = dispatch(&app, &req, caller, &actor).await.unwrap();
-                            assert_eq!(resp.status, 403, "{} {}", req.method, req.path);
-                        }
+            .scope(Some(settings_file), async {
+                // Non-admin and scoped-admin cannot GET or PUT /api/roles.
+                for caller in [&viewer, &scoped_admin] {
+                    let actor = AuditActor::new("admin_bearer")
+                        .token(&caller.principal.token_id, &caller.principal.token_name)
+                        .admin_level(caller.principal.level.as_str());
+                    for req in [
+                        test_req("GET", "/api/roles", Value::Null),
+                        test_req("PUT", "/api/roles", json!({ "candidates": {} })),
+                    ] {
+                        let resp = dispatch(&app, &req, caller, &actor).await.unwrap();
+                        assert_eq!(resp.status, 403, "{} {}", req.method, req.path);
                     }
+                }
 
-                    // Initial GET returns default source.
-                    let resp = dispatch(
-                        &app,
-                        &test_req("GET", "/api/roles", Value::Null),
-                        &admin,
-                        &admin_actor,
-                    )
-                    .await
-                    .unwrap();
-                    assert_eq!(resp.status, 200);
-                    let body: Value = serde_json::from_slice(&resp.body).unwrap();
-                    assert_eq!(body["source"], "default");
+                // Initial GET returns default source.
+                let resp = dispatch(
+                    &app,
+                    &test_req("GET", "/api/roles", Value::Null),
+                    &admin,
+                    &admin_actor,
+                )
+                .await
+                .unwrap();
+                assert_eq!(resp.status, 200);
+                let body: Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(body["source"], "default");
 
-                    // Reject unknown role and invalid candidate (and redact secrets in error text).
-                    let bad_role = dispatch(
-                        &app,
-                        &test_req(
-                            "PUT",
-                            "/api/roles",
-                            json!({ "candidates": { "custom": ["agy/sonnet-high"] } }),
-                        ),
-                        &admin,
-                        &admin_actor,
-                    )
-                    .await
-                    .unwrap();
-                    assert_eq!(bad_role.status, 400);
+                // Reject unknown role and invalid candidate (and redact secrets in error text).
+                let bad_role = dispatch(
+                    &app,
+                    &test_req(
+                        "PUT",
+                        "/api/roles",
+                        json!({ "candidates": { "custom": ["agy/sonnet-high"] } }),
+                    ),
+                    &admin,
+                    &admin_actor,
+                )
+                .await
+                .unwrap();
+                assert_eq!(bad_role.status, 400);
 
-                    let bad_cand = dispatch(
-                        &app,
-                        &test_req(
-                            "PUT",
-                            "/api/roles",
-                            json!({ "candidates": { "coder": ["mht_0123456789abcdef"] } }),
-                        ),
-                        &admin,
-                        &admin_actor,
-                    )
-                    .await
-                    .unwrap();
-                    assert_eq!(bad_cand.status, 400);
-                    let bad_txt = String::from_utf8_lossy(&bad_cand.body);
-                    assert!(!bad_txt.contains("mht_0123456789abcdef"), "{bad_txt}");
+                let bad_cand = dispatch(
+                    &app,
+                    &test_req(
+                        "PUT",
+                        "/api/roles",
+                        json!({ "candidates": { "coder": ["mht_0123456789abcdef"] } }),
+                    ),
+                    &admin,
+                    &admin_actor,
+                )
+                .await
+                .unwrap();
+                assert_eq!(bad_cand.status, 400);
+                let bad_txt = String::from_utf8_lossy(&bad_cand.body);
+                assert!(!bad_txt.contains("mht_0123456789abcdef"), "{bad_txt}");
 
-                    // Valid PUT writes role_candidates.json (including Main Agent `"main"`) and emits audit event.
-                    let ok_put = dispatch(
-                        &app,
-                        &test_req(
-                            "PUT",
-                            "/api/roles",
-                            json!({
-                                "candidates": {
-                                    "main": ["agy/gemini-4-neon-high", "claude/sonnet-high"],
-                                    "coder": ["agy/sonnet-high", "claude/sonnet-high"],
-                                    "advisor": ["agy/gemini-4-neon-high", "claude/opus-high"],
-                                    "fast": ["agy/hydrogen-low"]
-                                }
-                            }),
-                        ),
-                        &admin,
-                        &admin_actor,
-                    )
-                    .await
-                    .unwrap();
-                    assert_eq!(ok_put.status, 200);
-                    let ok_body: Value = serde_json::from_slice(&ok_put.body).unwrap();
-                    assert_eq!(ok_body["source"], "main_agent json");
-                    assert!(
-                        ok_body["roles"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|v| v == "advisor")
-                    );
-                    assert_eq!(
-                        ok_body["candidates"]["main"],
-                        json!(["agy/gemini-4-neon-high", "claude/sonnet-high"])
-                    );
-                    assert_eq!(
-                        ok_body["candidates"]["coder"],
-                        json!(["agy/sonnet-high", "claude/sonnet-high"])
-                    );
-                    assert_eq!(
-                        ok_body["candidates"]["advisor"],
-                        json!(["agy/gemini-4-neon-high", "claude/opus-high"])
-                    );
-                    assert_eq!(ok_body["candidates"]["fast"], json!(["agy/hydrogen-low"]));
+                // Valid PUT writes role_candidates.json (including Main Agent `"main"`) and emits audit event.
+                let ok_put = dispatch(
+                    &app,
+                    &test_req(
+                        "PUT",
+                        "/api/roles",
+                        json!({
+                            "candidates": {
+                                "main": ["agy/gemini-4-neon-high", "claude/sonnet-high"],
+                                "coder": ["agy/sonnet-high", "claude/sonnet-high"],
+                                "advisor": ["agy/gemini-4-neon-high", "claude/opus-high"],
+                                "fast": ["agy/hydrogen-low"]
+                            }
+                        }),
+                    ),
+                    &admin,
+                    &admin_actor,
+                )
+                .await
+                .unwrap();
+                assert_eq!(ok_put.status, 200);
+                let ok_body: Value = serde_json::from_slice(&ok_put.body).unwrap();
+                assert_eq!(ok_body["source"], "main_agent json");
+                assert!(
+                    ok_body["roles"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v == "advisor")
+                );
+                assert_eq!(
+                    ok_body["candidates"]["main"],
+                    json!(["agy/gemini-4-neon-high", "claude/sonnet-high"])
+                );
+                assert_eq!(
+                    ok_body["candidates"]["coder"],
+                    json!(["agy/sonnet-high", "claude/sonnet-high"])
+                );
+                assert_eq!(
+                    ok_body["candidates"]["advisor"],
+                    json!(["agy/gemini-4-neon-high", "claude/opus-high"])
+                );
+                assert_eq!(ok_body["candidates"]["fast"], json!(["agy/hydrogen-low"]));
 
-                    assert!(rc_file.is_file());
+                assert!(rc_file.is_file());
 
-                    let audits = app.core.audit.recent(&crate::fleet::audit::AuditQuery {
-                        limit: 20,
-                        action_prefix: Some("roles.candidates.updated".into()),
-                        ..Default::default()
-                    });
-                    assert_eq!(audits.len(), 1);
-                }),
-            )
+                let audits = app.core.audit.recent(&crate::fleet::audit::AuditQuery {
+                    limit: 20,
+                    action_prefix: Some("roles.candidates.updated".into()),
+                    ..Default::default()
+                });
+                assert_eq!(audits.len(), 1);
+            })
             .await;
+    }
+
+    #[tokio::test]
+    async fn roles_get_without_explicit_path_never_reads_host_config() {
+        use crate::admin::api::{test_app, test_req};
+
+        let app = test_app();
+        let admin = bearer_identity(AdminLevel::Admin, "adm");
+        let admin_actor = AuditActor::new("admin_bearer")
+            .token("adm", "adm")
+            .admin_level("admin");
+
+        let resp = dispatch(
+            &app,
+            &test_req("GET", "/api/roles", Value::Null),
+            &admin,
+            &admin_actor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["source"], "default");
     }
 }

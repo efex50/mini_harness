@@ -339,6 +339,7 @@ impl AcpProcess {
             let _ = child.wait().await;
         }
         self.abort_tasks();
+        self.rpc.close();
     }
 
     fn abort_tasks(&self) {

@@ -1194,11 +1194,6 @@ async fn real_main() -> anyhow::Result<()> {
                 events_tx,
                 interactive,
             };
-            let initial_session = if interactive {
-                None
-            } else {
-                Some(switcher.connect_initial(&guard).await?)
-            };
 
             let retry_policy = OneshotQuotaRetry {
                 role: None,
@@ -1208,7 +1203,6 @@ async fn real_main() -> anyhow::Result<()> {
                 explicit_reasoning: switcher.base_config.reasoning.clone(),
             };
             run_interactive_or_oneshot(
-                initial_session,
                 switcher,
                 guard,
                 events_rx,
@@ -1370,14 +1364,14 @@ async fn real_main() -> anyhow::Result<()> {
                         roles::local_backend_health,
                     )?
                 } else {
-                    resolve_root_target_with_candidates(
+                    resolve_root_target_with_eval(
                         cli.role,
                         cli.backend,
                         cli.cmd.as_deref(),
                         cli.model.as_deref(),
                         cli.reasoning.as_deref(),
                         &settings,
-                        roles::local_candidate_health,
+                        |b, m, a| roles::local_candidate_eval(&settings, b, m, a),
                     )?
                 };
                 if let Some(note) = &resolved.note {
@@ -1428,13 +1422,7 @@ async fn real_main() -> anyhow::Result<()> {
                     events_tx,
                     interactive,
                 };
-                let initial_session = if interactive {
-                    None
-                } else {
-                    Some(switcher.connect_initial(&guard).await?)
-                };
                 run_interactive_or_oneshot(
-                    initial_session,
                     switcher,
                     guard,
                     events_rx,
@@ -1728,10 +1716,8 @@ const MAX_ONESHOT_QUOTA_ATTEMPTS: usize = 4;
 #[cfg(feature = "client")]
 #[allow(clippy::too_many_arguments)]
 async fn run_oneshot_with_quota_failover(
-    initial_session: Option<AcpSession>,
-    switcher: SessionSwitcher,
+    switcher: &SessionSwitcher,
     guard: &WorkspaceGuard,
-    events: tokio::sync::mpsc::UnboundedReceiver<mini_harness::acp::callbacks::HarnessEvent>,
     prompt_text: String,
     remote_addr: Option<&str>,
     show_thoughts: bool,
@@ -1739,31 +1725,25 @@ async fn run_oneshot_with_quota_failover(
     retry: OneshotQuotaRetry,
 ) -> anyhow::Result<()> {
     let mut cfg = switcher.base_config.clone();
-    let mut current_session = initial_session;
-    let mut current_events = Some(events);
     let mut seen_accounts: Vec<String> = Vec::new();
     let mut seen_targets: Vec<(BackendPreset, Option<String>, Option<String>)> = Vec::new();
     let mut attempt = 0usize;
     let mut last_quota_err: Option<anyhow::Error> = None;
 
     loop {
-        let (mut session, ev_rx) = match (current_session.take(), current_events.take()) {
-            (Some(s), Some(rx)) => (s, rx),
-            (None, Some(rx)) => (switcher.connect_initial(guard).await?, rx),
-            _ => {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                match switcher.connect_initial_with_events(guard, &cfg, tx).await {
-                    Ok(s) => (s, rx),
-                    Err(connect_err) => {
-                        if attempt > 0
-                            && client::session::is_account_pool_exhausted_error(&connect_err)
-                            && let Some(quota_err) = last_quota_err.take()
-                        {
-                            return Err(quota_err);
-                        }
-                        return Err(connect_err);
-                    }
+        // Each one-shot attempt needs its own channel so `switcher.events_tx` never keeps `ev_rx`
+        // open after `session` drops (otherwise `run_oneshot` hangs awaiting `event_task`).
+        let (tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = match switcher.connect_initial_with_events(guard, &cfg, tx).await {
+            Ok(s) => s,
+            Err(connect_err) => {
+                if attempt > 0
+                    && client::session::is_account_pool_exhausted_error(&connect_err)
+                    && let Some(quota_err) = last_quota_err.take()
+                {
+                    return Err(quota_err);
                 }
+                return Err(connect_err);
             }
         };
         let used_account = session.account();
@@ -1828,14 +1808,14 @@ async fn run_oneshot_with_quota_failover(
             && !retry.explicit_model
         {
             let settings = load_settings();
-            if let Ok(resolved) = resolve_root_target_with_candidates(
+            if let Ok(resolved) = resolve_root_target_with_eval(
                 retry.role,
                 None,
                 None,
                 None,
                 retry.explicit_reasoning.as_deref(),
                 &settings,
-                roles::local_candidate_health,
+                |b, m, a| roles::local_candidate_eval(&settings, b, m, a),
             ) {
                 next_cfg.backend = resolved.backend;
                 next_cfg.model = resolved.model;
@@ -1884,7 +1864,6 @@ async fn run_oneshot_with_quota_failover(
 #[cfg(feature = "client")]
 #[allow(clippy::too_many_arguments)]
 async fn run_interactive_or_oneshot(
-    initial_session: Option<AcpSession>,
     switcher: SessionSwitcher,
     guard: WorkspaceGuard,
     events: tokio::sync::mpsc::UnboundedReceiver<mini_harness::acp::callbacks::HarnessEvent>,
@@ -1897,11 +1876,10 @@ async fn run_interactive_or_oneshot(
     retry: OneshotQuotaRetry,
 ) -> anyhow::Result<()> {
     if let Some(prompt_text) = prompt {
+        drop(events);
         return run_oneshot_with_quota_failover(
-            initial_session,
-            switcher,
+            &switcher,
             &guard,
-            events,
             prompt_text,
             remote_addr.as_deref(),
             show_thoughts,
@@ -1913,7 +1891,7 @@ async fn run_interactive_or_oneshot(
 
     if use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()) {
         return run_repl(
-            initial_session,
+            None,
             switcher,
             guard,
             events,
@@ -1924,6 +1902,7 @@ async fn run_interactive_or_oneshot(
         .await;
     }
 
+    drop(events);
     let mut stdin_prompt = String::new();
     io::stdin()
         .read_to_string(&mut stdin_prompt)
@@ -1932,10 +1911,8 @@ async fn run_interactive_or_oneshot(
         bail!("No prompt provided (use --prompt, --repl, pipe stdin, or run in a TTY)");
     }
     run_oneshot_with_quota_failover(
-        initial_session,
-        switcher,
+        &switcher,
         &guard,
-        events,
         stdin_prompt,
         remote_addr.as_deref(),
         show_thoughts,
@@ -2549,14 +2526,29 @@ fn run_tls_keygen(out_dir: PathBuf, sans: Vec<String>) -> anyhow::Result<()> {
 }
 
 fn run_role_cli(args: &[String]) -> anyhow::Result<()> {
-    let settings = load_settings();
+    let settings = if cfg!(test) {
+        HarnessSettings::default()
+    } else {
+        load_settings()
+    };
     if args.is_empty() {
-        let loaded = mini_harness::settings::load_effective_role_candidates(&settings);
-        let store = mini_harness::accounts::AccountStore::open_default().ok();
-        let report =
-            roles::format_role_candidates_report(&settings, &loaded, |backend, model, acct| {
-                roles::candidate_health_in_store(store.as_ref(), backend, model, acct)
-            });
+        let loaded = if cfg!(test) {
+            mini_harness::settings::load_role_candidates_from(None, &settings)
+        } else {
+            mini_harness::settings::load_effective_role_candidates(&settings)
+        };
+        let store = if cfg!(test) {
+            None
+        } else {
+            mini_harness::accounts::AccountStore::open_default().ok()
+        };
+        let report = roles::format_role_candidates_report_with_eval(
+            &settings,
+            &loaded,
+            |backend, model, acct| {
+                roles::candidate_eval_in_store(store.as_ref(), &settings, backend, model, acct)
+            },
+        );
         print!("{report}");
         return Ok(());
     }
@@ -2564,6 +2556,9 @@ fn run_role_cli(args: &[String]) -> anyhow::Result<()> {
     let is_read_only = args.len() == 2 && args[1].eq_ignore_ascii_case("list");
     if !is_read_only && mini_harness::tools::subagent::current_depth_from_env() > 0 {
         bail!("role candidate mutations are human-only; refusing inside a subagent");
+    }
+    if cfg!(test) {
+        bail!("role CLI mutations are disabled in unit tests");
     }
     if mini_harness::settings::is_role_candidate_list_subcommand(&joined) {
         let rc_path = mini_harness::settings::default_role_candidates_path();
@@ -2712,6 +2707,32 @@ where
 }
 
 #[cfg(feature = "client")]
+fn resolve_root_target_with_eval<F>(
+    role: Option<SubagentRole>,
+    backend: Option<CliBackend>,
+    cmd: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    settings: &HarnessSettings,
+    candidate_eval: F,
+) -> anyhow::Result<ResolvedCliTarget>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> mini_harness::accounts::CandidateQuotaEval,
+{
+    resolve_root_target_inner_eval(
+        role,
+        backend,
+        cmd,
+        model,
+        reasoning,
+        settings,
+        candidate_eval,
+        true,
+    )
+}
+
+#[cfg(feature = "client")]
+#[allow(dead_code)]
 fn resolve_root_target_with_candidates<F>(
     role: Option<SubagentRole>,
     backend: Option<CliBackend>,
@@ -2724,14 +2745,14 @@ fn resolve_root_target_with_candidates<F>(
 where
     F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
 {
-    resolve_root_target_inner(
+    resolve_root_target_inner_eval(
         role,
         backend,
         cmd,
         model,
         reasoning,
         settings,
-        candidate_health,
+        |b, m, a| roles::eval_from_backend_health(b, m, candidate_health(b, m, a)),
         true,
     )
 }
@@ -2750,6 +2771,33 @@ fn resolve_root_target_inner<F>(
 ) -> anyhow::Result<ResolvedCliTarget>
 where
     F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
+{
+    resolve_root_target_inner_eval(
+        role,
+        backend,
+        cmd,
+        model,
+        reasoning,
+        settings,
+        |b, m, a| roles::eval_from_backend_health(b, m, candidate_health(b, m, a)),
+        use_default_candidates,
+    )
+}
+
+#[cfg(feature = "client")]
+#[allow(clippy::too_many_arguments)]
+fn resolve_root_target_inner_eval<F>(
+    role: Option<SubagentRole>,
+    backend: Option<CliBackend>,
+    cmd: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    settings: &HarnessSettings,
+    candidate_eval: F,
+    use_default_candidates: bool,
+) -> anyhow::Result<ResolvedCliTarget>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> mini_harness::accounts::CandidateQuotaEval,
 {
     let Some(role) = role else {
         let chosen = backend.unwrap_or(CliBackend::Agy);
@@ -2770,25 +2818,38 @@ where
         });
     };
 
+    let loaded = if cfg!(test) {
+        mini_harness::settings::load_role_candidates_from(None, settings)
+    } else {
+        mini_harness::settings::load_effective_role_candidates(settings)
+    };
     let selection = if use_default_candidates {
-        roles::resolve_role_with_candidates(
+        roles::resolve_role_with_loaded_eval(
             Some(role.as_str()),
             backend.map(CliBackend::label),
             model,
             reasoning,
             cmd.is_some(),
             settings,
-            candidate_health,
+            &loaded,
+            candidate_eval,
         )?
     } else {
-        roles::resolve_role_with(
+        roles::resolve_role_with_loaded(
             Some(role.as_str()),
             backend.map(CliBackend::label),
             model,
             reasoning,
             cmd.is_some(),
             settings,
-            |b| candidate_health(b, None, None),
+            &loaded,
+            |b| match candidate_eval(b, None, None).tier {
+                mini_harness::accounts::CandidateTier::Missing => BackendHealth::Missing,
+                mini_harness::accounts::CandidateTier::Unavailable => {
+                    BackendHealth::Degraded("unavailable".to_string())
+                }
+                _ => BackendHealth::Ready,
+            },
         )?
     };
     let effective_backend = match (backend, selection.note.is_none()) {
@@ -2909,13 +2970,19 @@ where
 
     let (explicit_backend, explicit_model) = parse_explicit_advise_model(cli_backend, cli_model)?;
     let explicit_backend_str = explicit_backend.map(|b| b.to_string());
-    let selection = roles::resolve_role_with(
+    let loaded = if cfg!(test) {
+        mini_harness::settings::load_role_candidates_from(None, settings)
+    } else {
+        mini_harness::settings::load_effective_role_candidates(settings)
+    };
+    let selection = roles::resolve_role_with_loaded(
         Some(role.as_str()),
         explicit_backend_str.as_deref(),
         explicit_model.as_deref(),
         explicit_reasoning.as_deref(),
         has_custom_cmd,
         settings,
+        &loaded,
         health,
     )?;
 
@@ -4359,5 +4426,80 @@ mod sessions_tests {
             ),
             other => panic!("expected Commands::Sessions, got {other:?}"),
         }
+    }
+}
+
+#[cfg(all(test, feature = "client", unix))]
+mod oneshot_exit_tests {
+    use super::*;
+
+    const MOCK_SH_ACP: &str = r#"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case $line in
+    *'"initialize"'*) r='{"protocolVersion":1,"agentInfo":{"name":"MockSh","version":"1"}}' ;;
+    *'"session/new"'*) r='{"sessionId":"s1"}' ;;
+    *'"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+      r='{"stopReason":"end_turn"}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+    #[tokio::test]
+    async fn oneshot_flow_exits_promptly_without_hanging_on_switcher_events_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent.sh");
+        std::fs::write(&script, MOCK_SH_ACP).unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let config = HarnessConfig {
+            backend: BackendPreset::Custom,
+            custom_cmd: Some(format!("sh {}", script.display())),
+            cwd: guard.root().to_path_buf(),
+            permission: PermissionMode::AutoRead,
+            disable_mcp: true,
+            persist_history: false,
+            ..Default::default()
+        };
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let switcher = SessionSwitcher {
+            base_config: config,
+            remote_addr: None,
+            remote_token: None,
+            remote_tls: None,
+            remote_backend_override: None,
+            remote_role: None,
+            events_tx,
+            interactive: false,
+        };
+        let retry = OneshotQuotaRetry {
+            role: None,
+            explicit_backend: false,
+            explicit_model: false,
+            explicit_account: false,
+            explicit_reasoning: None,
+        };
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_interactive_or_oneshot(
+                switcher,
+                guard,
+                events_rx,
+                Some("hello".to_string()),
+                "custom".to_string(),
+                None,
+                false,
+                false,
+                OutputFilter::Final,
+                retry,
+            ),
+        )
+        .await
+        .expect("run_interactive_or_oneshot must not hang waiting on switcher.events_tx");
+        res.expect("oneshot run should succeed");
     }
 }

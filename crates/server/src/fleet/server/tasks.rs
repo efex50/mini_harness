@@ -199,6 +199,7 @@ impl FleetState {
                 owner,
                 first_slot: Some(permit),
                 acp_count: Arc::new(AtomicUsize::new(0)),
+                slot_freed: Arc::new(Notify::new()),
                 acp_kills: Vec::new(),
                 events: events_tx,
                 done: Some(done_tx),

@@ -17,14 +17,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use harness_agent::accounts::CandidateQuotaEval;
 use harness_agent::config::{BackendPreset, parse_backend_name};
 #[cfg(not(test))]
 use harness_agent::settings::default_role_candidates_path;
 use harness_agent::settings::{
-    HarnessSettings, MAIN_ROLE, ensure_main_role_candidate_persisted, load_role_candidates_from,
+    HarnessSettings, LoadedRoleCandidates, MAIN_ROLE, ensure_main_role_candidate_persisted,
+    load_role_candidates_from,
 };
 use harness_agent::skills::{SkillSession, render_index};
-use harness_agent::tools::roles::{BackendHealth, local_candidate_health, parse_role_candidate};
+use harness_agent::tools::roles::{
+    BackendHealth, eval_from_backend_health, local_candidate_eval, parse_role_candidate,
+    rank_role_candidates, role_candidates_for_with_source,
+};
 use harness_core::error::sanitize_for_boundary;
 use harness_core::fleet::redact::redact_secrets;
 use harness_core::sync::lock_or_recover;
@@ -271,71 +276,82 @@ fn resolve_main_role_candidates_path(root: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-fn live_main_candidate_health(
+fn live_main_candidate_eval(
+    settings: &HarnessSettings,
     backend: &str,
     model: Option<&str>,
     account: Option<&str>,
-) -> BackendHealth {
+) -> CandidateQuotaEval {
     if cfg!(test) {
-        return BackendHealth::Ready;
+        return eval_from_backend_health(backend, model, BackendHealth::Ready);
     }
-    local_candidate_health(backend, model, account)
+    local_candidate_eval(settings, backend, model, account)
 }
 
-/// Resolves the Main Agent's backend/account/model/reasoning from `role_candidates.json` (`"main"`),
-/// falling back to `fallback_backend` with `None` model/reasoning when `"main"` is absent or invalid.
-pub fn resolve_main_agent_target_with_health<F>(
+/// Resolves the Main Agent's backend/account/model/reasoning from `role_candidates.json` (`"main"`)
+/// or the built-in `"main"` pool using dynamic priority-tier + `cache_robin` score ranking.
+///
+/// Falls back to `fallback_backend` with `None` model/reasoning when `fallback_backend` is
+/// [`BackendPreset::Custom`] (and `"main"` is not explicitly configured) or when no candidate parses.
+pub fn resolve_main_agent_target_with_eval<F>(
     rc_path: Option<&Path>,
     settings: &HarnessSettings,
     fallback_backend: BackendPreset,
-    candidate_health: F,
+    candidate_eval: F,
 ) -> MainAgentTarget
 where
-    F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
+    F: Fn(&str, Option<&str>, Option<&str>) -> CandidateQuotaEval,
 {
     let loaded = load_role_candidates_from(rc_path, settings);
     if let Some(warn) = &loaded.warning {
         eprintln!("[main] role_candidates warning: {}", redact_secrets(warn));
     }
-    let Some(raw_entries) = loaded.for_role(MAIN_ROLE) else {
+
+    let parsed = if let Some(raw_entries) = loaded.for_role(MAIN_ROLE) {
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for raw in raw_entries {
+            match parse_role_candidate(raw) {
+                Ok(mut cand) => {
+                    if cand.reasoning.is_none() {
+                        cand.reasoning = settings
+                            .role_model(MAIN_ROLE, cand.backend)
+                            .and_then(|rm| rm.reasoning);
+                    }
+                    out.push(cand);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[main] ignoring invalid `main` candidate `{}`: {}",
+                        redact_secrets(raw),
+                        redact_secrets(&format!("{err:#}"))
+                    );
+                }
+            }
+        }
+        out
+    } else if fallback_backend == BackendPreset::Custom {
         return MainAgentTarget {
             backend: fallback_backend,
             account: None,
             model: None,
             reasoning: None,
         };
+    } else {
+        let fallback_id = match fallback_backend {
+            BackendPreset::Agy | BackendPreset::Gemini => "agy",
+            BackendPreset::Claude | BackendPreset::ClaudeAdapter => "claude",
+            BackendPreset::Codex => "codex",
+            BackendPreset::OpenCode => "opencode",
+            BackendPreset::Custom => "agy",
+        };
+        let mut effective = settings.clone();
+        effective.subagent_default_backend = Some(fallback_id.to_string());
+        let empty = LoadedRoleCandidates::default();
+        role_candidates_for_with_source(MAIN_ROLE, &effective, &empty).unwrap_or_default()
     };
 
-    let mut parsed = Vec::with_capacity(raw_entries.len());
-    for raw in raw_entries {
-        match parse_role_candidate(raw) {
-            Ok(mut cand) => {
-                if cand.reasoning.is_none() {
-                    cand.reasoning = settings
-                        .role_model(MAIN_ROLE, cand.backend)
-                        .and_then(|rm| rm.reasoning);
-                }
-                parsed.push(cand);
-            }
-            Err(err) => {
-                eprintln!(
-                    "[main] ignoring invalid `main` candidate `{}`: {}",
-                    redact_secrets(raw),
-                    redact_secrets(&format!("{err:#}"))
-                );
-            }
-        }
-    }
-
-    let picked = parsed
-        .iter()
-        .find(|c| {
-            matches!(
-                candidate_health(c.backend, Some(&c.model), c.account.as_deref()),
-                BackendHealth::Ready
-            )
-        })
-        .or_else(|| parsed.first());
+    let ranked = rank_role_candidates(&parsed, candidate_eval);
+    let picked = ranked.first().and_then(|top| parsed.get(top.pool_index));
 
     match picked.and_then(|c| parse_backend_name(c.backend).ok().map(|b| (b, c))) {
         Some((backend, cand)) => MainAgentTarget {
@@ -353,18 +369,31 @@ where
     }
 }
 
-/// Resolves the Main Agent's target using live backend & account health checks.
+/// Resolves the Main Agent's backend/account/model/reasoning from `role_candidates.json` (`"main"`),
+/// falling back to `fallback_backend` with `None` model/reasoning when `"main"` is absent or invalid.
+pub fn resolve_main_agent_target_with_health<F>(
+    rc_path: Option<&Path>,
+    settings: &HarnessSettings,
+    fallback_backend: BackendPreset,
+    candidate_health: F,
+) -> MainAgentTarget
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
+{
+    resolve_main_agent_target_with_eval(rc_path, settings, fallback_backend, |b, m, a| {
+        eval_from_backend_health(b, m, candidate_health(b, m, a))
+    })
+}
+
+/// Resolves the Main Agent's target using live backend & account quota-score ranking.
 pub fn resolve_main_agent_target(
     rc_path: Option<&Path>,
     settings: &HarnessSettings,
     fallback_backend: BackendPreset,
 ) -> MainAgentTarget {
-    resolve_main_agent_target_with_health(
-        rc_path,
-        settings,
-        fallback_backend,
-        live_main_candidate_health,
-    )
+    resolve_main_agent_target_with_eval(rc_path, settings, fallback_backend, |b, m, a| {
+        live_main_candidate_eval(settings, b, m, a)
+    })
 }
 
 /// Everything about the Main Agent that is not already in [`AdminAgentConfig`].
@@ -1077,9 +1106,13 @@ impl MainAgentHub {
     /// Compacts a conversation left idle past its TTL before the next turn builds its replay.
     /// Caller holds `self.turn` and has checked that the agent is not busy.
     async fn compact_if_stale(&self) {
-        let ttl = self
-            .compact_stale_ttl_secs
-            .unwrap_or_else(|| crate::settings::load_settings().compact_stale_ttl_secs());
+        let ttl = self.compact_stale_ttl_secs.unwrap_or_else(|| {
+            if cfg!(test) {
+                HarnessSettings::default().compact_stale_ttl_secs()
+            } else {
+                crate::settings::load_settings().compact_stale_ttl_secs()
+            }
+        });
         if ttl == 0 {
             return;
         }
@@ -2035,7 +2068,12 @@ mod tests {
             .unwrap();
             assert!(rc_path.is_file(), "role_candidates.json must be seeded");
             let saved = harness_agent::settings::load_role_candidates_file_map(&rc_path).unwrap();
-            assert_eq!(saved["main"], vec!["claude/sonnet-high"]);
+            assert_eq!(saved["main"][0], "claude/sonnet-high");
+            assert!(
+                saved["main"].len() > 1,
+                "seeded main pool must include fallback candidates for dynamic ranking: {:?}",
+                saved["main"]
+            );
             assert_eq!(hub.status().backend, "claude");
         }
 
@@ -2106,9 +2144,40 @@ mod tests {
                     reasoning: Some("high".to_string()),
                 }
             );
+
+            // 4. Dynamic score-based ranking: primary candidate #2 beats reserve candidate #1.
+            let dynamic = resolve_main_agent_target_with_eval(
+                Some(&rc_path),
+                &HarnessSettings::default(),
+                BackendPreset::Codex,
+                |backend, _, _| {
+                    if backend == "agy" {
+                        CandidateQuotaEval {
+                            tier: harness_agent::accounts::CandidateTier::Reserve,
+                            priority: Some(200),
+                            score: 0.50,
+                            quota_bucket: "agy/gemini".into(),
+                            best_account: Some("efe-gemini".into()),
+                            reason: None,
+                        }
+                    } else {
+                        CandidateQuotaEval {
+                            tier: harness_agent::accounts::CandidateTier::Primary,
+                            priority: Some(100),
+                            score: 0.85,
+                            quota_bucket: "claude".into(),
+                            best_account: Some("claude-primary".into()),
+                            reason: None,
+                        }
+                    }
+                },
+            );
+            assert_eq!(dynamic.backend, BackendPreset::Claude);
+            assert_eq!(dynamic.model.as_deref(), Some("sonnet"));
         }
 
-        // 4. Absent `"main"` falls back cleanly to configured default_backend.
+        // 5. Absent `"main"` uses the built-in `"main"` pool (with fallback_backend first as tie-breaker),
+        //    while `BackendPreset::Custom` keeps bare fallback without model/reasoning.
         let empty_dir = tempfile::tempdir().unwrap();
         let fallback = resolve_main_agent_target_with_health(
             Some(&empty_dir.path().join("role_candidates.json")),
@@ -2120,6 +2189,21 @@ mod tests {
             fallback,
             MainAgentTarget {
                 backend: BackendPreset::Codex,
+                account: None,
+                model: Some("gpt-6.3-astra".to_string()),
+                reasoning: Some("medium".to_string()),
+            }
+        );
+        let custom_fallback = resolve_main_agent_target_with_health(
+            Some(&empty_dir.path().join("role_candidates.json")),
+            &HarnessSettings::default(),
+            BackendPreset::Custom,
+            |_, _, _| BackendHealth::Ready,
+        );
+        assert_eq!(
+            custom_fallback,
+            MainAgentTarget {
+                backend: BackendPreset::Custom,
                 account: None,
                 model: None,
                 reasoning: None,

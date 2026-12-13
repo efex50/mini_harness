@@ -203,6 +203,50 @@ pub(super) fn build_task_scope(params: &RunTaskParams) -> ScopeSet {
 }
 
 #[cfg(feature = "acp")]
+struct WorkerActiveTaskCleanupGuard {
+    rt: Arc<WorkerRuntime>,
+    task_id: String,
+    disarmed: bool,
+}
+
+#[cfg(feature = "acp")]
+impl WorkerActiveTaskCleanupGuard {
+    fn new(rt: Arc<WorkerRuntime>, task_id: String) -> Self {
+        Self {
+            rt,
+            task_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+#[cfg(feature = "acp")]
+impl Drop for WorkerActiveTaskCleanupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let rt = Arc::clone(&self.rt);
+        let task_id = self.task_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(entry) = rt.active_tasks.lock().await.remove(&task_id) {
+                    entry.scope.end_task(&task_id);
+                    scope::revoke_all_grants(&entry.scope);
+                }
+                let _ = rt.running_tasks.remove(&task_id);
+                rt.end_task_leases(&task_id).await;
+                rt.tasks_finished.notify_waiters();
+            });
+        }
+    }
+}
+
+#[cfg(feature = "acp")]
 pub(super) async fn run_fleet_task(
     rt: Arc<WorkerRuntime>,
     params: RunTaskParams,
@@ -211,6 +255,7 @@ pub(super) async fn run_fleet_task(
 ) {
     let started = Instant::now();
     let task_id = params.task_id.clone();
+    let mut cleanup_guard = WorkerActiveTaskCleanupGuard::new(Arc::clone(&rt), task_id.clone());
     let mut usage = None;
     let (stop_reason, error) = execute_fleet_task(
         &rt,
@@ -240,6 +285,23 @@ pub(super) async fn run_fleet_task(
         );
     }
 
+    // Release the worker's active_tasks slot BEFORE emitting `fleet/task_done` so any immediate
+    // follow-up task or health probe observes the decremented acp_tasks count.
+    let remaining_acp_tasks = {
+        let mut tasks = rt.active_tasks.lock().await;
+        if let Some(entry) = tasks.remove(&task_id) {
+            entry.scope.end_task(&task_id);
+            scope::revoke_all_grants(&entry.scope);
+        }
+        tasks.len()
+    };
+    if let Err(err) = rt.running_tasks.remove(&task_id) {
+        wlog!(rt, warn: "failed to clear running task {task_id}: {err:#}");
+    }
+    rt.end_task_leases(&task_id).await;
+    rt.tasks_finished.notify_waiters();
+    cleanup_guard.disarm();
+
     let session_id = active_session_id.lock().ok().and_then(|g| g.clone());
     let mut payload = json!({
         "task_id": task_id,
@@ -247,6 +309,7 @@ pub(super) async fn run_fleet_task(
         "error": error,
         "duration_ms": duration_ms,
         "usage": usage,
+        "acp_tasks": remaining_acp_tasks,
     });
     if let Some(sid) = session_id {
         payload["session_id"] = json!(sid);
@@ -254,16 +317,6 @@ pub(super) async fn run_fleet_task(
     if let Err(err) = rt.rpc.notify("fleet/task_done", payload).await {
         wlog!(rt, warn: "failed to notify fleet/task_done for {task_id}: {err:#}");
     }
-
-    if let Some(entry) = rt.active_tasks.lock().await.remove(&task_id) {
-        entry.scope.end_task(&task_id);
-        scope::revoke_all_grants(&entry.scope);
-    }
-    if let Err(err) = rt.running_tasks.remove(&task_id) {
-        wlog!(rt, warn: "failed to clear running task {task_id}: {err:#}");
-    }
-    rt.end_task_leases(&task_id).await;
-    rt.tasks_finished.notify_waiters();
 }
 
 /// Limits on server-pushed skills per fleet task. They live in memory for that task only.
@@ -724,69 +777,120 @@ pub(super) async fn execute_fleet_task(
         Cancelled,
     }
 
-    let result = loop {
+    let result = 'attempt: loop {
         if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
             let secs = timeout_secs.unwrap_or(0);
-            break (
+            break 'attempt (
                 Some("timeout".to_string()),
                 Some(format!("task timed out after {secs}s")),
             );
         }
 
         // Always scoped, so a session never inherits an outer skill index, tg_reply, or knowledge sink.
-        let connect_fut = with_escalation_context(
-            Some(escalation.clone()),
-            harness_agent::tools::tg_reply::with_tg_reply(
-                tg_sink.clone(),
-                harness_agent::tools::knowledge::with_knowledge_sink(
-                    kb_sink.clone(),
-                    harness_agent::skills::with_skill_index(
-                        task_skills.clone(),
-                        AcpSession::connect_remote_target(
-                            &target,
-                            Some(backend),
-                            &hcfg,
-                            task_guard.clone(),
-                            ev_tx.clone(),
-                            interactive,
-                            0,
+        // Retry transient `busy` handshakes with short bounded backoff in case teardown of the
+        // previous ACP slot is still settling on the server during quota failover.
+        const BUSY_BACKOFF_MS: &[u64] = &[100, 200, 400, 800];
+        let mut busy_attempt = 0usize;
+        let mut session = loop {
+            let connect_fut = with_escalation_context(
+                Some(escalation.clone()),
+                harness_agent::tools::tg_reply::with_tg_reply(
+                    tg_sink.clone(),
+                    harness_agent::tools::knowledge::with_knowledge_sink(
+                        kb_sink.clone(),
+                        harness_agent::skills::with_skill_index(
+                            task_skills.clone(),
+                            AcpSession::connect_remote_target(
+                                &target,
+                                Some(backend),
+                                &hcfg,
+                                task_guard.clone(),
+                                ev_tx.clone(),
+                                interactive,
+                                0,
+                            ),
                         ),
                     ),
                 ),
-            ),
-        );
-        let connect_sleep = async {
-            match deadline {
-                Some(d) => tokio::time::sleep_until(d).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(connect_fut);
-        tokio::pin!(connect_sleep);
-        let mut session = tokio::select! {
-            res = &mut connect_fut => match res {
-                Ok(s) => s,
+            );
+            let connect_sleep = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(connect_fut);
+            tokio::pin!(connect_sleep);
+            let connect_res = tokio::select! {
+                res = &mut connect_fut => res,
+                _ = &mut connect_sleep => {
+                    let secs = timeout_secs.unwrap_or(0);
+                    break 'attempt (
+                        Some("timeout".to_string()),
+                        Some(format!("task timed out after {secs}s")),
+                    );
+                }
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    break 'attempt (
+                        Some("cancelled".to_string()),
+                        Some("task cancelled".to_string()),
+                    );
+                }
+            };
+            match connect_res {
+                Ok(s) => break s,
                 Err(err) => {
+                    if harness_agent::acp::is_transient_remote_busy_error(&err)
+                        && busy_attempt < BUSY_BACKOFF_MS.len()
+                    {
+                        let delay = Duration::from_millis(BUSY_BACKOFF_MS[busy_attempt]);
+                        busy_attempt += 1;
+                        wlog!(
+                            rt,
+                            warn: "task {} remote handshake transient busy (attempt {}/{}); backing off {}ms",
+                            params.task_id,
+                            busy_attempt,
+                            BUSY_BACKOFF_MS.len(),
+                            delay.as_millis()
+                        );
+                        let backoff_sleep = tokio::time::sleep(delay);
+                        let deadline_sleep = async {
+                            match deadline {
+                                Some(d) => tokio::time::sleep_until(d).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        };
+                        tokio::pin!(backoff_sleep);
+                        tokio::pin!(deadline_sleep);
+                        tokio::select! {
+                            _ = &mut backoff_sleep => continue,
+                            _ = &mut deadline_sleep => {
+                                let secs = timeout_secs.unwrap_or(0);
+                                break 'attempt (
+                                    Some("timeout".to_string()),
+                                    Some(format!("task timed out after {secs}s")),
+                                );
+                            }
+                            _ = wait_cancelled(&mut cancel_rx) => {
+                                break 'attempt (
+                                    Some("cancelled".to_string()),
+                                    Some("task cancelled".to_string()),
+                                );
+                            }
+                        }
+                    }
                     if quota_retries > 0
                         && let Some(prev_quota) = last_quota_err.take()
                     {
-                        break (
+                        break 'attempt (
                             None,
-                            Some(format!("{prev_quota:#} (failover reconnect failed: {err:#})")),
+                            Some(format!(
+                                "{prev_quota:#} (failover reconnect failed: {err:#})"
+                            )),
                         );
                     }
-                    break (None, Some(format!("{err:#}")));
+                    break 'attempt (None, Some(format!("{err:#}")));
                 }
-            },
-            _ = &mut connect_sleep => {
-                let secs = timeout_secs.unwrap_or(0);
-                break (
-                    Some("timeout".to_string()),
-                    Some(format!("task timed out after {secs}s")),
-                );
-            }
-            _ = wait_cancelled(&mut cancel_rx) => {
-                break (Some("cancelled".to_string()), Some("task cancelled".to_string()));
             }
         };
 

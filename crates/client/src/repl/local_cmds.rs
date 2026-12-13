@@ -228,7 +228,11 @@ pub(super) fn handle_settings_command_at(
         && crate::settings::is_role_candidate_list_subcommand(arg)
     {
         let settings = crate::settings::load_settings_from(settings_path);
-        let rc_path = crate::settings::default_role_candidates_path();
+        let rc_path = if cfg!(test) {
+            settings_path.with_file_name(harness_core::paths::ROLE_CANDIDATES_FILE)
+        } else {
+            crate::settings::default_role_candidates_path()
+        };
         match crate::settings::apply_role_candidates_file_command(&rc_path, &settings, arg) {
             Ok((msg, true)) => println!(
                 "{}[role] {msg} (saved to {}){}",

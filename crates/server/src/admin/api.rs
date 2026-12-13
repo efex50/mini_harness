@@ -80,6 +80,11 @@ pub(super) fn test_app() -> Arc<AdminAppState> {
 }
 
 #[cfg(test)]
+pub(super) fn test_app_with_role_candidates_path(path: std::path::PathBuf) -> Arc<AdminAppState> {
+    audit_helper_tests::test_app_with_role_candidates_path(path)
+}
+
+#[cfg(test)]
 pub(super) fn test_req(method: &str, path: &str, body: Value) -> HttpRequest {
     audit_helper_tests::test_req(method, path, body)
 }
@@ -428,6 +433,8 @@ pub(super) struct AdminAppState {
     scheme: &'static str,
     pub(super) fleet_addr: String,
     pub(super) fleet_tls: bool,
+    /// Optional explicit `role_candidates.json` path (injected by tests; `None` uses server path resolution).
+    pub(super) role_candidates_path: Option<std::path::PathBuf>,
 }
 
 impl AdminAppState {
@@ -564,6 +571,7 @@ pub async fn serve_admin_with_listener(
         scheme,
         fleet_addr,
         fleet_tls,
+        role_candidates_path: None,
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
     // G12: the *pre-authentication* window (TLS handshake + request read) is bound by its

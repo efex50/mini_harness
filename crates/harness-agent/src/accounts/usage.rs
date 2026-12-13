@@ -779,11 +779,36 @@ pub(super) fn fresh_quota_windows_for_model(
     now: u64,
     model_hint: Option<&str>,
 ) -> BTreeMap<String, QuotaWindows> {
+    quota_windows_for_model(store, now, model_hint, false)
+}
+
+/// Last known quota windows for role-candidate weights. Only fresh windows carry a reset
+/// timestamp for the urgency boost.
+pub(super) fn cached_quota_windows_for_model(
+    store: &AccountStore,
+    now: u64,
+    model_hint: Option<&str>,
+) -> BTreeMap<String, QuotaWindows> {
+    quota_windows_for_model(store, now, model_hint, true)
+}
+
+fn quota_windows_for_model(
+    store: &AccountStore,
+    now: u64,
+    model_hint: Option<&str>,
+    include_stale: bool,
+) -> BTreeMap<String, QuotaWindows> {
     load_quota_snapshots(store)
         .into_iter()
-        .filter(|(_, snap)| now.saturating_sub(snap.fetched_at) <= QUOTA_MAX_AGE_SECS)
         .filter_map(|(name, snap)| {
-            let windows = quota_windows(&snap.buckets, model_hint);
+            let fresh = now.saturating_sub(snap.fetched_at) <= QUOTA_MAX_AGE_SECS;
+            if !fresh && !include_stale {
+                return None;
+            }
+            let mut windows = quota_windows(&snap.buckets, model_hint);
+            if !fresh {
+                windows.reset_7d_at = None;
+            }
             (windows.q5h.is_some() || windows.q7d.is_some()).then_some((name, windows))
         })
         .collect()

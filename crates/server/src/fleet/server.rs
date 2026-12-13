@@ -12,7 +12,7 @@ use futures_util::task::AtomicWaker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::tunnels::{TunnelEvent, TunnelRequest};
@@ -245,6 +245,22 @@ impl WorkerHandle {
         }
     }
 
+    pub(super) fn sync_health_acp_tasks(&self, acp_tasks: u32) {
+        let mut g = self.health.lock().expect("health lock poisoned");
+        if let Some((ref mut h, _)) = *g {
+            h.acp_tasks = Some(acp_tasks);
+        }
+    }
+
+    pub(super) fn clamp_health_acp_tasks(&self, max_acp_tasks: u32) {
+        let mut g = self.health.lock().expect("health lock poisoned");
+        if let Some((ref mut h, _)) = *g
+            && h.acp_tasks.is_some_and(|v| v > max_acp_tasks)
+        {
+            h.acp_tasks = Some(max_acp_tasks);
+        }
+    }
+
     fn health_snapshot(&self) -> Option<(WorkerHealth, u64)> {
         self.health.lock().expect("health lock poisoned").clone()
     }
@@ -393,13 +409,17 @@ pub enum ApprovalAuthority {
 /// task slots without leaking `max_acp_per_task`.
 #[derive(Debug)]
 pub struct TicketSlotGuard {
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
     active_acp: Arc<AtomicUsize>,
+    slot_freed: Arc<Notify>,
 }
 
 impl Drop for TicketSlotGuard {
     fn drop(&mut self) {
         self.active_acp.fetch_sub(1, Ordering::AcqRel);
+        // Release the global ACP semaphore permit before waking any waiting claimer.
+        drop(self.permit.take());
+        self.slot_freed.notify_waiters();
     }
 }
 
@@ -412,6 +432,7 @@ struct TaskEntry {
     owner: TaskOwner,
     first_slot: Option<OwnedSemaphorePermit>,
     acp_count: Arc<AtomicUsize>,
+    slot_freed: Arc<Notify>,
     acp_kills: Vec<watch::Sender<bool>>,
     events: mpsc::Sender<Value>,
     done: Option<oneshot::Sender<Value>>,
@@ -425,7 +446,11 @@ struct ActiveTaskGuard {
 
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
-        self.worker.active_tasks.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.worker.active_tasks.fetch_sub(1, Ordering::SeqCst);
+        let remaining = prev.saturating_sub(1);
+        if let Ok(rem_u32) = u32::try_from(remaining) {
+            self.worker.clamp_health_acp_tasks(rem_u32);
+        }
     }
 }
 
@@ -785,8 +810,9 @@ impl FleetState {
         let (kill_tx, kill_rx) = watch::channel(false);
         entry.acp_kills.push(kill_tx);
         let guard = TicketSlotGuard {
-            _permit: permit,
+            permit: Some(permit),
             active_acp: Arc::clone(&entry.acp_count),
+            slot_freed: Arc::clone(&entry.slot_freed),
         };
         Ok((
             entry.worker_id.clone(),
@@ -795,6 +821,61 @@ impl FleetState {
             entry.token_id.clone(),
             entry.token_name.clone(),
         ))
+    }
+
+    /// Like [`Self::claim_fleet_ticket`], but waits up to `wait` for a transiently busy slot to be
+    /// released (e.g. while an aborted/previous ACP session for the same task is tearing down on
+    /// quota failover or between sequential subagent calls).
+    pub async fn claim_fleet_ticket_wait(
+        &self,
+        task_id: &str,
+        ticket: &str,
+        wait: Duration,
+    ) -> Result<
+        (
+            String,
+            TicketSlotGuard,
+            watch::Receiver<bool>,
+            String,
+            String,
+        ),
+        &'static str,
+    > {
+        if wait.is_zero() {
+            return self.claim_fleet_ticket(task_id, ticket);
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let notify = {
+                let tasks = self.tasks.lock().expect("tasks lock poisoned");
+                tasks.get(task_id).map(|e| Arc::clone(&e.slot_freed))
+            };
+            let notified = notify.as_ref().map(|n| n.notified());
+            tokio::pin!(notified);
+            if let Some(fut) = notified.as_mut().as_pin_mut() {
+                fut.enable();
+            }
+            match self.claim_fleet_ticket(task_id, ticket) {
+                Ok(claimed) => return Ok(claimed),
+                Err("busy") => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err("busy");
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let poll_slice = remaining.min(Duration::from_millis(25));
+                    match notified.as_pin_mut() {
+                        Some(fut) => {
+                            let _ = tokio::time::timeout(poll_slice, fut).await;
+                        }
+                        None => {
+                            tokio::time::sleep(poll_slice).await;
+                        }
+                    }
+                }
+                Err(other) => return Err(other),
+            }
+        }
     }
 
     /// Returns `(active, max)` global ACP slot counts.

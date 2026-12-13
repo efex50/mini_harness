@@ -2676,8 +2676,9 @@ mod tests {
     #[test]
     fn decide_handoff_retry_handles_quota_failover_stale_session_and_bounds() {
         let quota_err = Err(ProjectTaskError {
-            message: "account `mustafa-gemini` hit its quota: ⚠ Individual quota reached. Resets in 2h."
-                .into(),
+            message:
+                "account `mustafa-gemini` hit its quota: ⚠ Individual quota reached. Resets in 2h."
+                    .into(),
             partial: ProjectTaskOutput::default(),
         });
 
@@ -2716,8 +2717,9 @@ mod tests {
             HandoffRetryAction::None
         );
         let worker_reconnect_exhausted = Err(ProjectTaskError {
-            message: "account `mustafa-gemini` hit its quota (failover reconnect failed: no accounts)"
-                .into(),
+            message:
+                "account `mustafa-gemini` hit its quota (failover reconnect failed: no accounts)"
+                    .into(),
             partial: ProjectTaskOutput::default(),
         });
         assert_eq!(

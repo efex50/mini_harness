@@ -735,6 +735,7 @@ fn pairing_audit_actions_never_log_pair_code_and_step_up_is_required_for_approve
         scheme: "http",
         fleet_addr: "127.0.0.1:7878".to_string(),
         fleet_tls: false,
+        role_candidates_path: None,
     };
     let mk_req = |method: &str, path: &str| HttpRequest {
         method: method.to_string(),
@@ -751,7 +752,7 @@ fn pairing_audit_actions_never_log_pair_code_and_step_up_is_required_for_approve
     assert!(step_up_reason(&app, &mk_req("GET", "/api/pairings")).is_none());
 }
 
-pub(in crate::admin) fn test_app() -> Arc<AdminAppState> {
+fn build_test_app(role_candidates_path: Option<std::path::PathBuf>) -> Arc<AdminAppState> {
     let state = Arc::new(crate::fleet::server::FleetState::new(
         crate::fleet::proto::FleetServerConfig::default(),
         None,
@@ -782,7 +783,18 @@ pub(in crate::admin) fn test_app() -> Arc<AdminAppState> {
         scheme: "http",
         fleet_addr: "127.0.0.1:7878".to_string(),
         fleet_tls: false,
+        role_candidates_path,
     })
+}
+
+pub(in crate::admin) fn test_app() -> Arc<AdminAppState> {
+    build_test_app(None)
+}
+
+pub(in crate::admin) fn test_app_with_role_candidates_path(
+    path: std::path::PathBuf,
+) -> Arc<AdminAppState> {
+    build_test_app(Some(path))
 }
 
 pub(in crate::admin) fn test_req(method: &str, path: &str, body: Value) -> HttpRequest {

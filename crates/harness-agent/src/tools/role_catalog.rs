@@ -101,7 +101,7 @@ mod tests {
         for (role, preferred, expected) in [
             ("coder", "gpt-6.2-sol", "gpt-6-sol"),
             ("designer", "gpt-6.3-astra", "gpt-6.3-astra"),
-            ("research", "gpt-6.2-astra", "gpt-6-astra"),
+            ("research", "gpt-6.3-astra", "gpt-6.3-astra"),
             ("fast", "gpt-6-luna", "gpt-5.6-luna"),
         ] {
             let selected = select_role_model_from_catalog(

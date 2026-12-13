@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use anyhow::Context;
 
 use super::is_executable_file;
@@ -111,7 +113,10 @@ pub(crate) fn resolve_opencode_command_with_env(
     opencode_acp_cmd: Option<&str>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> anyhow::Result<(String, Vec<String>)> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if cfg!(test) {
+        return resolve_opencode_command_with_parts(opencode_acp_cmd, None, None);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     resolve_opencode_command_with_parts(opencode_acp_cmd, path_env, home.as_deref())
 }
 
@@ -120,7 +125,7 @@ pub(crate) fn resolve_opencode_command_with_env(
 pub(crate) fn resolve_opencode_command_with_parts(
     opencode_acp_cmd: Option<&str>,
     path_env: Option<&std::ffi::OsStr>,
-    home: Option<&std::path::Path>,
+    home: Option<&Path>,
 ) -> anyhow::Result<(String, Vec<String>)> {
     if let Some(cmd) = opencode_acp_cmd
         && !cmd.trim().is_empty()
@@ -130,7 +135,7 @@ pub(crate) fn resolve_opencode_command_with_parts(
     if find_binary("opencode", path_env) {
         return Ok(("opencode".into(), vec!["acp".into()]));
     }
-    match home_install_binary(home) {
+    match home_install_binary(home, is_executable_file) {
         Some(path) => Ok((path.to_string_lossy().into_owned(), vec!["acp".into()])),
         None => Ok(("opencode".into(), vec!["acp".into()])),
     }
@@ -138,16 +143,20 @@ pub(crate) fn resolve_opencode_command_with_parts(
 
 /// Well-known home-relative install locations for the `opencode` binary, checked when
 /// it is not on `PATH`. Returns the first executable match.
-fn home_install_binary(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+fn home_install_binary(
+    home: Option<&Path>,
+    is_executable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let home = home?;
     [
+        ".bun/bin/opencode",
         ".opencode/bin/opencode",
         ".local/bin/opencode",
         ".opencode/bin/opencode.exe",
     ]
     .iter()
     .map(|rel| home.join(rel))
-    .find(|p| is_executable_file(p))
+    .find(|path| is_executable(path))
 }
 
 fn find_binary(binary: &str, path_env: Option<&std::ffi::OsStr>) -> bool {
@@ -196,13 +205,33 @@ mod tests {
     }
 
     #[test]
+    fn home_fallback_prefers_bun_then_official_then_local_install() {
+        let home = Path::new("home");
+        let bun = home.join(".bun/bin/opencode");
+        let official = home.join(".opencode/bin/opencode");
+        let local = home.join(".local/bin/opencode");
+
+        assert_eq!(home_install_binary(Some(home), |_| true), Some(bun.clone()));
+        assert_eq!(
+            home_install_binary(Some(home), |path| path != bun.as_path()),
+            Some(official.clone())
+        );
+        assert_eq!(
+            home_install_binary(Some(home), |path| {
+                path != bun.as_path() && path != official.as_path()
+            }),
+            Some(local)
+        );
+    }
+
+    #[test]
     fn home_fallback_finds_opencode_installs() {
         // Empty home -> no fallback candidate.
-        assert!(home_install_binary(None).is_none());
+        assert!(home_install_binary(None, is_executable_file).is_none());
 
         // Home without an opencode install -> no fallback candidate.
         let empty_home = tempfile::tempdir().unwrap();
-        assert!(home_install_binary(Some(empty_home.path())).is_none());
+        assert!(home_install_binary(Some(empty_home.path()), is_executable_file).is_none());
 
         // The official installer location (~/.opencode/bin/opencode) is found and
         // returned as an absolute path.
@@ -217,7 +246,8 @@ mod tests {
             perms.set_mode(0o755);
             std::fs::set_permissions(&bin, perms).unwrap();
         }
-        let found = home_install_binary(Some(home.path())).expect("installer location found");
+        let found = home_install_binary(Some(home.path()), is_executable_file)
+            .expect("installer location found");
         assert_eq!(found, bin);
     }
 

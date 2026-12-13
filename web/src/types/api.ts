@@ -1607,9 +1607,29 @@ export interface AccountStrategyResponse {
   account_strategy: AccountStrategy;
 }
 
+export type CandidateTier = 'primary' | 'reserve' | 'default' | 'low' | 'unavailable' | 'missing';
+
+export interface RankedRoleCandidate {
+  rank: number;
+  pool_index: number;
+  candidate: string;
+  backend: string;
+  model: string;
+  reasoning?: string | null;
+  account?: string | null;
+  tier: CandidateTier;
+  priority?: number | null;
+  quota_bucket: string;
+  score: number;
+  best_account?: string | null;
+  status: string;
+  selected: boolean;
+}
+
 export interface RoleCandidatesResponse {
   roles: string[];
   candidates: Record<string, string[]>;
+  ranked?: Record<string, RankedRoleCandidate[]>;
   source: string;
   source_label: string;
   warning: string | null;

@@ -1594,6 +1594,14 @@ where
                     let Some(task_id) = notif.params.get("task_id").and_then(Value::as_str) else {
                         continue;
                     };
+                    if let Some(rem) = notif
+                        .params
+                        .get("acp_tasks")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                    {
+                        notif_handle.sync_health_acp_tasks(rem);
+                    }
                     let mut tasks = notif_state.tasks.lock().expect("tasks lock poisoned");
                     if let Some(entry) = tasks.get_mut(task_id)
                         && entry.worker_id == notif_worker_id
