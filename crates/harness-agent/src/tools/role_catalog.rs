@@ -47,7 +47,8 @@ pub fn select_role_model_from_catalog(
         ("research", "agy") => &[("hydrogen", None), ("neon", None)],
         ("research", "claude") => &[("sonnet", None), ("opus", None)],
         ("fast", "codex") => &[("luna", None)],
-        ("coder" | "designer" | "research", "codex") => &[("astra", None)],
+        ("coder", "codex") => &[("sol", None), ("astra", None)],
+        ("designer" | "research", "codex") => &[("astra", None)],
         (_, "opencode") => &[("free", None)],
         _ => &[],
     };
@@ -98,7 +99,8 @@ mod tests {
             model("gpt-6.3-astra", "Astra"),
         ];
         for (role, preferred, expected) in [
-            ("coder", "gpt-6.3-astra", "gpt-6.3-astra"),
+            ("coder", "gpt-6.2-sol", "gpt-6-sol"),
+            ("designer", "gpt-6.3-astra", "gpt-6.3-astra"),
             ("research", "gpt-6.2-astra", "gpt-6-astra"),
             ("fast", "gpt-6-luna", "gpt-5.6-luna"),
         ] {
