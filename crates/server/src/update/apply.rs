@@ -14,7 +14,10 @@ use harness_core::fleet::redact::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::pending::{PENDING_TTL_SECS, PendingUpdate, write_pending, write_private_atomic};
+use super::pending::{
+    PENDING_TTL_SECS, PendingUpdate, pending_path, write_failed_update, write_pending,
+    write_private_atomic,
+};
 use super::swap::{atomic_swap_binary, rollback_binary};
 use super::verify::{
     BinarySourceKind, is_sha256_hex, read_private_file, sha256_file, sha256_hex, sha256_matches,
@@ -310,6 +313,35 @@ pub async fn run_apply_job(
         &job_path.with_file_name(format!("{}.result.json", job.id)),
         done.to_string().as_bytes(),
     );
+    // If the update failed *before* swapping binaries (so no server restart or rollback trigger
+    // was written to `pending_update.json`), leave a one-shot `failed_update.json` trigger so the
+    // still-running server notifies Telegram and wakes the Main Agent with `update_completed`.
+    if let Err(err) = &result
+        && !pending_path(&job.data_dir).exists()
+    {
+        let info = build_version_info();
+        let failed = PendingUpdate {
+            id: job.id.clone(),
+            initiator: job.initiator.clone(),
+            mode: job.mode.clone(),
+            source_summary: job.mode.summary(),
+            old_version: info["version"].as_str().unwrap_or("unknown").to_string(),
+            old_git_sha: info["git_sha"].as_str().unwrap_or("unknown").to_string(),
+            expected_new_git_sha: job.expected_head.clone(),
+            expected_new_sha256: None,
+            approved_by: job.approved_by.clone(),
+            requested_at: job.created_at,
+            expires_at: now_unix() + PENDING_TTL_SECS,
+            status: "failed".into(),
+            error: Some(clip(&format!("{err:#}"))),
+        };
+        if let Err(werr) = write_failed_update(&job.data_dir, &failed) {
+            eprintln!(
+                "[update] {} failed to write failed_update trigger: {werr:#}",
+                job.id
+            );
+        }
+    }
     let _ = std::fs::rename(
         &running,
         job_path.with_file_name(format!("{}.done.json", job.id)),
@@ -392,6 +424,7 @@ async fn apply_locked(job: &UpdateJob) -> anyhow::Result<()> {
         requested_at: job.created_at,
         expires_at: now_unix() + PENDING_TTL_SECS,
         status: "pending".into(),
+        error: None,
     };
 
     let mut swapped: Vec<PathBuf> = Vec::new();
@@ -509,8 +542,25 @@ async fn run_cmd_inner(
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `explicit`, else `name` on `PATH`, else `$HOME/<home_rel>/name`, else bare `name`.
+/// `explicit`, else `$HOME/<home_rel>/name`, else `name` on `PATH`, else bare `name`.
 fn resolve_tool(explicit: Option<&str>, name: &str, home_rel: &str) -> String {
+    resolve_tool_with(
+        explicit,
+        name,
+        home_rel,
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// Pure, testable core of [`resolve_tool`].
+pub(super) fn resolve_tool_with(
+    explicit: Option<&str>,
+    name: &str,
+    home_rel: &str,
+    home: Option<&std::ffi::OsStr>,
+    path: Option<&std::ffi::OsStr>,
+) -> String {
     if let Some(e) = explicit.filter(|e| !e.trim().is_empty()) {
         return e.to_string();
     }
@@ -522,14 +572,14 @@ fn resolve_tool(explicit: Option<&str>, name: &str, home_rel: &str) -> String {
     // The user's own toolchain (`~/.bun/bin`, `~/.cargo/bin`) wins over PATH: a systemd unit's
     // PATH often reaches an older distro package first (e.g. /usr/bin/bun 1.3 cannot parse the
     // lockfile written by ~/.bun/bin/bun 1.4, so `bun install --frozen-lockfile` fails).
-    if let Some(home) = std::env::var_os("HOME") {
-        let candidate = Path::new(&home).join(home_rel).join(name);
+    if let Some(home) = home {
+        let candidate = Path::new(home).join(home_rel).join(name);
         if runnable(&candidate) {
             return candidate.to_string_lossy().into_owned();
         }
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
+    if let Some(path) = path {
+        for dir in std::env::split_paths(path) {
             let candidate = dir.join(name);
             if runnable(&candidate) {
                 return candidate.to_string_lossy().into_owned();
@@ -932,5 +982,72 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");
+    }
+
+    #[test]
+    fn resolve_tool_prefers_explicit_then_home_toolchain_then_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let home_bun_dir = fake_home.join(".bun").join("bin");
+        let sys_bin_dir = dir.path().join("usr_bin");
+        std::fs::create_dir_all(&home_bun_dir).unwrap();
+        std::fs::create_dir_all(&sys_bin_dir).unwrap();
+
+        let home_bun = home_bun_dir.join("bun");
+        let sys_bun = sys_bin_dir.join("bun");
+        for p in [&home_bun, &sys_bun] {
+            std::fs::write(p, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 1. Explicit override wins over everything.
+        assert_eq!(
+            resolve_tool_with(
+                Some("/opt/custom/bun"),
+                "bun",
+                ".bun/bin",
+                Some(fake_home.as_os_str()),
+                Some(sys_bin_dir.as_os_str()),
+            ),
+            "/opt/custom/bun"
+        );
+
+        // 2. Without explicit override, `~/.bun/bin/bun` beats `/usr/bin/bun` on PATH.
+        assert_eq!(
+            resolve_tool_with(
+                None,
+                "bun",
+                ".bun/bin",
+                Some(fake_home.as_os_str()),
+                Some(sys_bin_dir.as_os_str()),
+            ),
+            home_bun.to_string_lossy()
+        );
+
+        // 3. When `~/.bun/bin/bun` is absent, PATH fallback is used.
+        std::fs::remove_file(&home_bun).unwrap();
+        assert_eq!(
+            resolve_tool_with(
+                None,
+                "bun",
+                ".bun/bin",
+                Some(fake_home.as_os_str()),
+                Some(sys_bin_dir.as_os_str()),
+            ),
+            sys_bun.to_string_lossy()
+        );
+
+        // 4. When neither exists, bare tool name is returned.
+        std::fs::remove_file(&sys_bun).unwrap();
+        assert_eq!(
+            resolve_tool_with(
+                None,
+                "bun",
+                ".bun/bin",
+                Some(fake_home.as_os_str()),
+                Some(sys_bin_dir.as_os_str()),
+            ),
+            "bun"
+        );
     }
 }

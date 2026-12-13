@@ -58,6 +58,10 @@ pub struct HarnessSettings {
     /// Role -> backend -> model/reasoning overrides (merged over built-in defaults).
     #[serde(default)]
     pub subagent_roles: BTreeMap<String, BTreeMap<String, RoleModel>>,
+    /// Ordered per-role candidate lists (`<backend>[@<account>]/<model>[-<reasoning>]`), e.g.
+    /// `{"coder": ["agy/sonnet-high", "agy/hydrogen-xhigh", "codex/sol-high", "claude/sonnet-high"]}`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_candidates: BTreeMap<String, Vec<String>>,
     /// Idle TTL (seconds) of the subagent session pool. `0` disables pooling.
     #[serde(default)]
     pub subagent_session_ttl_secs: Option<u64>,
@@ -430,6 +434,9 @@ impl HarnessSettings {
 pub fn format_roles_setting(settings: &HarnessSettings) -> Vec<String> {
     let mut lines = Vec::new();
     for role in SUBAGENT_ROLES.iter().filter(|r| **r != "custom") {
+        if let Some(cands) = settings.role_candidates.get(*role).filter(|c| !c.is_empty()) {
+            lines.push(format!("{role} candidates = [{}]", cands.join(", ")));
+        }
         for backend in ROLE_BACKENDS {
             let Some(rm) = settings.role_model(role, backend) else {
                 continue;
@@ -460,16 +467,123 @@ fn parse_toggle(raw: &str) -> Result<bool> {
     }
 }
 
-/// Applies `/role <role> <backend> <model> [reasoning]` (also `reset`/`default` as model).
+/// Applies `/role <role> <backend> <model|default> [reasoning]` or candidate list subcommands:
+/// `/role <role> list`, `/role <role> add <backend[/model[-level]]> [--at N]`,
+/// `/role <role> remove <N|entry>`, `/role <role> move <N> <M>`, `/role <role> clear`.
 pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str = "Usage: /role <coder|designer|fast|research> <agy|claude|opencode|codex> <model|default> [reasoning]";
+    const USAGE: &str = "Usage: /role <coder|designer|fast|research> <agy|claude|opencode|codex> <model|default> [reasoning] | <list|add <entry> [--at N]|remove <N|entry>|move <N> <M>|clear>";
     let parts: Vec<&str> = args.split_whitespace().collect();
-    if parts.len() < 3 || parts.len() > 4 {
+    if parts.len() < 2 {
         anyhow::bail!(USAGE);
     }
     let role = parts[0].to_ascii_lowercase();
     if !SUBAGENT_ROLES.contains(&role.as_str()) || role == "custom" {
         anyhow::bail!("unknown or non-configurable role `{}`. {USAGE}", parts[0]);
+    }
+    match parts[1].to_ascii_lowercase().as_str() {
+        "list" => {
+            if parts.len() != 2 {
+                anyhow::bail!("Usage: /role {role} list");
+            }
+            let cands = crate::tools::roles::role_candidates_for(&role, settings)?;
+            let custom = settings
+                .role_candidates
+                .get(&role)
+                .is_some_and(|v| !v.is_empty());
+            let mut lines = vec![format!(
+                "{role} candidates ({}):",
+                if custom { "configured" } else { "default" }
+            )];
+            for (idx, c) in cands.iter().enumerate() {
+                lines.push(format!("  {}. {c}", idx + 1));
+            }
+            return Ok(lines.join("\n"));
+        }
+        "clear" => {
+            if parts.len() != 2 {
+                anyhow::bail!("Usage: /role {role} clear");
+            }
+            settings.role_candidates.remove(&role);
+            return Ok(format!("{role} candidate list cleared (using defaults)"));
+        }
+        "add" => {
+            if parts.len() != 3 && !(parts.len() == 5 && parts[3] == "--at") {
+                anyhow::bail!("Usage: /role {role} add <backend[/model[-level]]> [--at N]");
+            }
+            let parsed = crate::tools::roles::parse_role_candidate(parts[2])?;
+            let canonical = parsed.to_string();
+            let list = settings.role_candidates.entry(role.clone()).or_default();
+            if list.iter().any(|e| e.eq_ignore_ascii_case(&canonical)) {
+                anyhow::bail!("candidate `{canonical}` is already in `{role}`");
+            }
+            if parts.len() == 5 {
+                let pos: usize = parts[4]
+                    .parse()
+                    .with_context(|| format!("invalid position `{}` (expected 1..)", parts[4]))?;
+                if pos == 0 || pos > list.len() + 1 {
+                    anyhow::bail!(
+                        "position {pos} out of range (expected 1..={})",
+                        list.len() + 1
+                    );
+                }
+                list.insert(pos - 1, canonical.clone());
+                return Ok(format!("added `{canonical}` to `{role}` at position {pos}"));
+            }
+            list.push(canonical.clone());
+            return Ok(format!(
+                "added `{canonical}` to `{role}` (position {})",
+                list.len()
+            ));
+        }
+        "remove" => {
+            if parts.len() != 3 {
+                anyhow::bail!("Usage: /role {role} remove <N|entry>");
+            }
+            let Some(list) = settings.role_candidates.get_mut(&role) else {
+                anyhow::bail!("no configured candidate list for `{role}`");
+            };
+            let removed = if let Ok(pos) = parts[2].parse::<usize>() {
+                if pos == 0 || pos > list.len() {
+                    anyhow::bail!("position {pos} out of range (expected 1..={})", list.len());
+                }
+                list.remove(pos - 1)
+            } else {
+                let target = parts[2];
+                let idx = list
+                    .iter()
+                    .position(|e| e.eq_ignore_ascii_case(target))
+                    .ok_or_else(|| anyhow::anyhow!("candidate `{target}` not found in `{role}`"))?;
+                list.remove(idx)
+            };
+            if list.is_empty() {
+                settings.role_candidates.remove(&role);
+            }
+            return Ok(format!("removed `{removed}` from `{role}`"));
+        }
+        "move" => {
+            if parts.len() != 4 {
+                anyhow::bail!("Usage: /role {role} move <from> <to>");
+            }
+            let Some(list) = settings.role_candidates.get_mut(&role) else {
+                anyhow::bail!("no configured candidate list for `{role}`");
+            };
+            let from: usize = parts[2]
+                .parse()
+                .with_context(|| format!("invalid position `{}`", parts[2]))?;
+            let to: usize = parts[3]
+                .parse()
+                .with_context(|| format!("invalid position `{}`", parts[3]))?;
+            if from == 0 || from > list.len() || to == 0 || to > list.len() {
+                anyhow::bail!("positions must be in 1..={}", list.len());
+            }
+            let item = list.remove(from - 1);
+            list.insert(to - 1, item.clone());
+            return Ok(format!("moved `{item}` in `{role}` from {from} to {to}"));
+        }
+        _ => {}
+    }
+    if parts.len() < 3 || parts.len() > 4 {
+        anyhow::bail!(USAGE);
     }
     let backend = match parts[1].to_ascii_lowercase().as_str() {
         "agy" | "gemini" | "gemini-acp" => "agy",

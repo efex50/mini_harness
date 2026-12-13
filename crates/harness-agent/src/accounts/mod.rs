@@ -140,9 +140,32 @@ pub(super) struct State {
     pub(super) round_robin: BTreeMap<String, u64>,
     /// Account name to unix time at which it may be used again.
     pub(super) cooldowns: BTreeMap<String, u64>,
+    /// Per-(account, quota-group) cooldowns (`"<account>:<group>"` -> unix time), e.g. agy's
+    /// independent `gemini` and `claude/gpt` buckets.
+    #[serde(default)]
+    pub(super) model_cooldowns: BTreeMap<String, u64>,
     /// Affinity key to sticky account binding and last-used unix timestamp.
     #[serde(default)]
     pub(super) affinity: BTreeMap<String, AffinityEntry>,
+}
+
+impl State {
+    /// Active cooldown for display/summaries: max of account-wide and any per-group cooldown.
+    pub(super) fn effective_summary_cooldown(&self, account: &str, now: u64) -> Option<u64> {
+        let prefix = format!("{account}:");
+        let account_cd = self.cooldowns.get(account).copied().filter(|&u| u > now);
+        let group_cd = self
+            .model_cooldowns
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, &u)| u)
+            .filter(|&u| u > now)
+            .max();
+        match (account_cd, group_cd) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -326,6 +349,10 @@ impl AccountStore {
         remove_home(&self.home(name))?;
         let mut state: State = self.load(STATE_FILE)?;
         state.cooldowns.remove(name);
+        let group_prefix = format!("{name}:");
+        state
+            .model_cooldowns
+            .retain(|k, _| !k.starts_with(&group_prefix));
         state.affinity.retain(|_, entry| entry.account != name);
         self.save(STATE_FILE, &state)?;
         usage::forget_usage(self, name)
@@ -339,11 +366,7 @@ impl AccountStore {
             .list()?
             .into_iter()
             .map(|account| {
-                let cooldown_until = state
-                    .cooldowns
-                    .get(&account.name)
-                    .copied()
-                    .filter(|&until| until > now);
+                let cooldown_until = state.effective_summary_cooldown(&account.name, now);
                 AccountSummary {
                     name: account.name,
                     backend: account.backend,

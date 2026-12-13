@@ -6,12 +6,109 @@
 
 use anyhow::{anyhow, bail};
 
-use crate::accounts::{AccountBackend, AccountStore, FamilyHealth, family_health};
+use crate::accounts::{
+    AccountBackend, AccountStore, FamilyHealth, account_health_for_model, agy_quota_group_for_model,
+    family_health, family_health_for_model, validate_name,
+};
 use crate::config::{BackendPreset, parse_backend_name, resolve_backend_command};
 use crate::settings::{HarnessSettings, ROLE_BACKENDS, SUBAGENT_ROLES};
 
 pub const ROLE_CUSTOM: &str = "custom";
 pub const ROLE_RESEARCH: &str = "research";
+
+/// Reasoning level tokens recognized at the end of a `<backend>/<model>-<level>` candidate spec.
+pub const KNOWN_REASONING_LEVELS: &[&str] = &[
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// One parsed entry from `settings.role_candidates` (`<backend>[@<account>]/<model>[-<level>]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleCandidate {
+    /// Canonical primary backend id (`agy`, `claude`, `codex`, `opencode`).
+    pub backend: &'static str,
+    /// Optional explicit account pin (`<backend>@<account>/...`).
+    pub account: Option<String>,
+    /// Model short name or full id (resolved against the backend's live catalog when needed).
+    pub model: String,
+    /// Optional reasoning/effort level parsed from trailing `-<level>`.
+    pub reasoning: Option<String>,
+}
+
+impl std::fmt::Display for RoleCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.backend)?;
+        if let Some(acct) = &self.account {
+            write!(f, "@{acct}")?;
+        }
+        write!(f, "/{}", self.model)?;
+        if let Some(level) = &self.reasoning {
+            write!(f, "-{level}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Parses `<backend>[@<account>]/<model>[-<level>]`.
+///
+/// Accepts `chatgpt` as an alias for `codex`. A trailing `-<token>` is only split off as
+/// reasoning when `<token>` is in [`KNOWN_REASONING_LEVELS`], so hyphenated model ids such as
+/// `gpt-6.2-sol` or `claude-sonnet-4-6` stay intact.
+pub fn parse_role_candidate(raw: &str) -> anyhow::Result<RoleCandidate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("role candidate cannot be empty");
+    }
+    let Some((lhs, rhs)) = trimmed.split_once('/') else {
+        bail!(
+            "invalid role candidate `{trimmed}`: expected `<backend>/<model>[-<level>]` (e.g. `agy/sonnet-high`)"
+        );
+    };
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        bail!("invalid role candidate `{trimmed}`: both backend and model must be non-empty");
+    }
+    let (backend_raw, account) = match lhs.split_once('@') {
+        Some((b, a)) => {
+            let acct = a.trim();
+            validate_name(acct)?;
+            (b.trim(), Some(acct.to_string()))
+        }
+        None => (lhs, None),
+    };
+    let backend = if backend_raw.eq_ignore_ascii_case("chatgpt") {
+        "codex"
+    } else {
+        primary_backend_id(backend_raw)?
+    };
+    if account.is_some() && backend == "opencode" {
+        bail!("role candidate `{trimmed}`: backend `opencode` does not support account pinning");
+    }
+    let (model, reasoning) = match rhs.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && KNOWN_REASONING_LEVELS
+                    .iter()
+                    .any(|lvl| lvl.eq_ignore_ascii_case(suffix)) =>
+        {
+            (prefix.to_string(), Some(suffix.to_ascii_lowercase()))
+        }
+        _ => (rhs.to_string(), None),
+    };
+    Ok(RoleCandidate {
+        backend,
+        account,
+        model,
+        reasoning,
+    })
+}
 
 /// Typed role preset accepted by CLI `--role` (`fast`, `coder`, `designer`, `research`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +176,8 @@ pub struct RoleSelection {
     pub backend: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
+    /// Optional explicit account pin selected from `role_candidates` (`<backend>@<account>/...`).
+    pub account: Option<String>,
     /// Where `model` came from (explicit request, user role setting, or built-in default).
     pub model_source: ModelSource,
     /// Human-readable remark (fallback / ignored override), reported in the result.
@@ -134,8 +233,73 @@ pub fn local_backend_health(id: &str) -> BackendHealth {
         FamilyHealth::Cooling { reset_in_secs } => BackendHealth::Degraded(format!(
             "{id}: all accounts cooling down (reset in {reset_in_secs}s)"
         )),
+        FamilyHealth::Exhausted => BackendHealth::Degraded(format!("{id}: quota exhausted")),
         FamilyHealth::Disabled => BackendHealth::Degraded(format!("{id}: all accounts disabled")),
     }
+}
+
+/// Probes binary installation plus model- and quota-aware account health against `store`.
+///
+/// Used by both local role resolution ([`local_candidate_health`]) and server-side remote
+/// `connect --role` routing.
+pub fn candidate_health_in_store(
+    store: Option<&AccountStore>,
+    backend: &str,
+    model: Option<&str>,
+    account: Option<&str>,
+) -> BackendHealth {
+    if !backend_command_installed(backend) {
+        return BackendHealth::Missing;
+    }
+    if backend == "opencode" {
+        return if account.is_some() {
+            BackendHealth::Degraded("opencode: account pinning is not supported".to_string())
+        } else {
+            BackendHealth::Ready
+        };
+    }
+    let Some(family) = parse_backend_name(backend)
+        .ok()
+        .and_then(AccountBackend::from_preset)
+    else {
+        return BackendHealth::Ready;
+    };
+    let Some(store) = store else {
+        return BackendHealth::Ready;
+    };
+    let health = match account {
+        Some(name) => account_health_for_model(store, family, name, model),
+        None => family_health_for_model(store, family, model),
+    };
+    let label = match account {
+        Some(name) => format!("{backend}@{name}"),
+        None => backend.to_string(),
+    };
+    let model_suffix = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" for `{m}`"))
+        .unwrap_or_default();
+    match health {
+        FamilyHealth::Ready => BackendHealth::Ready,
+        FamilyHealth::Cooling { reset_in_secs } => BackendHealth::Degraded(format!(
+            "{label}: cooling down{model_suffix} (reset in {reset_in_secs}s)"
+        )),
+        FamilyHealth::Exhausted => {
+            BackendHealth::Degraded(format!("{label}: quota exhausted{model_suffix}"))
+        }
+        FamilyHealth::Disabled => BackendHealth::Degraded(format!("{label}: disabled")),
+    }
+}
+
+/// Probes local installation and model/quota-aware health using the default [`AccountStore`].
+pub fn local_candidate_health(
+    backend: &str,
+    model: Option<&str>,
+    account: Option<&str>,
+) -> BackendHealth {
+    let store = AccountStore::open_default().ok();
+    candidate_health_in_store(store.as_ref(), backend, model, account)
 }
 
 /// Constant directive for the managing role (C14); constant text keeps the prefix cacheable.
@@ -178,6 +342,71 @@ pub fn role_candidate_backends(
         .collect())
 }
 
+/// Ordered `(backend, account, model, reasoning)` candidates for `role_name`.
+///
+/// When `settings.role_candidates[role_name]` is configured and non-empty, its parsed entries are
+/// returned in order (filling missing reasoning from `settings.role_model`). Otherwise the built-in
+/// backend order ([`role_candidate_backends`]) is expanded with `settings.role_model`, and `coder`
+/// automatically pairs `agy`'s primary model with an `agy/sonnet` (Claude/GPT bucket) companion
+/// candidate so exhausted Gemini quotas fail over to `agy/sonnet` (and vice versa) before leaving
+/// `agy`.
+pub fn role_candidates_for(
+    role_name: &str,
+    settings: &HarnessSettings,
+) -> anyhow::Result<Vec<RoleCandidate>> {
+    if let Some(raw_list) = settings
+        .role_candidates
+        .get(role_name)
+        .filter(|list| !list.is_empty())
+    {
+        let mut out = Vec::with_capacity(raw_list.len());
+        for raw in raw_list {
+            let mut cand = parse_role_candidate(raw)?;
+            if cand.reasoning.is_none() {
+                cand.reasoning = settings
+                    .role_model(role_name, cand.backend)
+                    .and_then(|rm| rm.reasoning);
+            }
+            out.push(cand);
+        }
+        return Ok(out);
+    }
+
+    let backends = role_candidate_backends(role_name, settings)?;
+    let mut out = Vec::with_capacity(backends.len() + 1);
+    for backend in backends {
+        let Some(rm) = settings.role_model(role_name, backend) else {
+            continue;
+        };
+        let is_agy_coder = role_name == "coder" && backend == "agy";
+        let primary_group = is_agy_coder.then(|| agy_quota_group_for_model(Some(&rm.model)));
+        out.push(RoleCandidate {
+            backend,
+            account: None,
+            model: rm.model,
+            reasoning: rm.reasoning,
+        });
+        if is_agy_coder {
+            if primary_group == Some("gemini") {
+                out.push(RoleCandidate {
+                    backend: "agy",
+                    account: None,
+                    model: "sonnet".to_string(),
+                    reasoning: Some("high".to_string()),
+                });
+            } else {
+                out.push(RoleCandidate {
+                    backend: "agy",
+                    account: None,
+                    model: "gemini-4-hydrogen".to_string(),
+                    reasoning: Some("xhigh".to_string()),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Splits `role/backend` short form. A spec without `/` is returned as the role only.
 pub fn split_role_spec(spec: &str) -> (String, Option<String>) {
     let t = spec.trim().to_ascii_lowercase();
@@ -216,7 +445,7 @@ pub fn resolve_role(
     })
 }
 
-/// Resolves the effective role, backend, model and reasoning using a backend health probe.
+/// Resolves the effective role, backend, model and reasoning using a backend-level health probe.
 pub fn resolve_role_with<F>(
     role: Option<&str>,
     backend: Option<&str>,
@@ -228,6 +457,62 @@ pub fn resolve_role_with<F>(
 ) -> anyhow::Result<RoleSelection>
 where
     F: Fn(&str) -> BackendHealth,
+{
+    resolve_role_inner(
+        role,
+        backend,
+        model,
+        reasoning,
+        has_cmd,
+        settings,
+        |b, _, _| health(b),
+        false,
+    )
+}
+
+/// Resolves the effective role, backend, account pin, model and reasoning using a
+/// candidate-aware (`backend`, `model`, `account`) health probe.
+///
+/// Evaluates `settings.role_candidates[role]` when configured (or the built-in candidate list,
+/// including `agy/sonnet` for `coder` when `agy`'s Gemini bucket is exhausted/cooling). Explicit
+/// `backend` or `model` overrides bypass the candidate list.
+pub fn resolve_role_with_candidates<F>(
+    role: Option<&str>,
+    backend: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    has_cmd: bool,
+    settings: &HarnessSettings,
+    candidate_health: F,
+) -> anyhow::Result<RoleSelection>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
+{
+    resolve_role_inner(
+        role,
+        backend,
+        model,
+        reasoning,
+        has_cmd,
+        settings,
+        candidate_health,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_role_inner<F>(
+    role: Option<&str>,
+    backend: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    has_cmd: bool,
+    settings: &HarnessSettings,
+    candidate_health: F,
+    use_default_candidates: bool,
+) -> anyhow::Result<RoleSelection>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
 {
     let clean = |v: Option<&str>| {
         v.map(str::trim)
@@ -283,6 +568,7 @@ where
             backend: requested_backend,
             model,
             reasoning,
+            account: None,
             model_source,
             note: None,
         });
@@ -291,7 +577,77 @@ where
         bail!("`cmd` can only be used with role=custom (or no role)");
     }
 
+    let has_configured_candidates = settings
+        .role_candidates
+        .get(&role_name)
+        .is_some_and(|list| !list.is_empty());
+
+    // Candidate list path: active whenever `role_candidates[role]` is configured OR the caller
+    // opted into model-aware candidate probing, and no explicit backend/model override was given.
+    if requested_backend.is_none()
+        && model.is_none()
+        && (has_configured_candidates || use_default_candidates)
+    {
+        let candidates = role_candidates_for(&role_name, settings)?;
+        if !candidates.is_empty() {
+            let statuses: Vec<(&RoleCandidate, BackendHealth)> = candidates
+                .iter()
+                .map(|c| {
+                    (
+                        c,
+                        candidate_health(c.backend, Some(&c.model), c.account.as_deref()),
+                    )
+                })
+                .collect();
+            let picked_idx = statuses
+                .iter()
+                .position(|(_, h)| matches!(h, BackendHealth::Ready))
+                .or_else(|| {
+                    statuses
+                        .iter()
+                        .position(|(_, h)| !matches!(h, BackendHealth::Missing))
+                })
+                .unwrap_or(0);
+            let picked = &candidates[picked_idx];
+            let note = if picked_idx != 0 {
+                let first = &candidates[0];
+                Some(match &statuses[0].1 {
+                    BackendHealth::Missing => format!(
+                        "backend `{}` is not installed; fell back to `{picked}`",
+                        first.backend
+                    ),
+                    BackendHealth::Degraded(reason) => {
+                        format!("candidate `{first}` unavailable ({reason}); rerouted to `{picked}`")
+                    }
+                    BackendHealth::Ready => format!("candidate `{first}` rerouted to `{picked}`"),
+                })
+            } else {
+                None
+            };
+            let model_source = if has_configured_candidates
+                || settings
+                    .subagent_roles
+                    .get(&role_name)
+                    .is_some_and(|m| m.contains_key(picked.backend))
+            {
+                ModelSource::RoleSetting
+            } else {
+                ModelSource::RoleDefault
+            };
+            return Ok(RoleSelection {
+                role: role_name,
+                backend: Some(picked.backend.to_string()),
+                model: Some(picked.model.clone()),
+                reasoning: reasoning.or_else(|| picked.reasoning.clone()),
+                account: picked.account.clone(),
+                model_source,
+                note,
+            });
+        }
+    }
+
     let mut note = None;
+    let health = |b: &str| candidate_health(b, None, None);
     let (final_backend, model_override, reasoning_override) = if let Some(b) =
         requested_backend.as_deref()
     {
@@ -391,6 +747,7 @@ where
         backend: Some(final_backend.to_string()),
         model: model_override.or(Some(defaults.model)),
         reasoning: reasoning_override.or(defaults.reasoning),
+        account: None,
         model_source,
         note,
     })
@@ -912,5 +1269,373 @@ mod tests {
             SubagentRole::Research
         );
         assert!(SubagentRole::parse("wizard").is_err());
+    }
+
+    #[test]
+    fn parse_role_candidate_handles_backend_account_model_and_reasoning() {
+        let c = parse_role_candidate("agy/sonnet-high").unwrap();
+        assert_eq!(c.backend, "agy");
+        assert_eq!(c.account, None);
+        assert_eq!(c.model, "sonnet");
+        assert_eq!(c.reasoning.as_deref(), Some("high"));
+        assert_eq!(c.to_string(), "agy/sonnet-high");
+
+        let c2 = parse_role_candidate("agy/claude-sonnet-4-6-xhigh").unwrap();
+        assert_eq!(c2.model, "claude-sonnet-4-6");
+        assert_eq!(c2.reasoning.as_deref(), Some("xhigh"));
+
+        // Trailing `-6` is not a reasoning level, so the model id stays intact.
+        let c3 = parse_role_candidate("agy/claude-sonnet-4-6").unwrap();
+        assert_eq!(c3.model, "claude-sonnet-4-6");
+        assert_eq!(c3.reasoning, None);
+
+        // `chatgpt` is an alias for `codex`.
+        let c4 = parse_role_candidate("chatgpt/gpt-6.2-sol-high").unwrap();
+        assert_eq!(c4.backend, "codex");
+        assert_eq!(c4.model, "gpt-6.2-sol");
+        assert_eq!(c4.reasoning.as_deref(), Some("high"));
+
+        // Explicit account pin.
+        let c5 = parse_role_candidate("agy@efe/sonnet-high").unwrap();
+        assert_eq!(c5.backend, "agy");
+        assert_eq!(c5.account.as_deref(), Some("efe"));
+        assert_eq!(c5.model, "sonnet");
+        assert_eq!(c5.to_string(), "agy@efe/sonnet-high");
+
+        // OpenCode models contain `/`.
+        let c6 = parse_role_candidate("opencode/opencode/big-pickle-high").unwrap();
+        assert_eq!(c6.backend, "opencode");
+        assert_eq!(c6.model, "opencode/big-pickle");
+        assert_eq!(c6.reasoning.as_deref(), Some("high"));
+
+        assert!(parse_role_candidate("").is_err());
+        assert!(parse_role_candidate("agy").is_err());
+        assert!(parse_role_candidate("agy/").is_err());
+        assert!(parse_role_candidate("/sonnet").is_err());
+        assert!(parse_role_candidate("opencode@efe/big-pickle").is_err());
+        assert!(parse_role_candidate("agy@bad name/sonnet").is_err());
+    }
+
+    #[test]
+    fn coder_default_candidates_fall_back_to_agy_sonnet_on_exhausted_gemini_bucket() {
+        use crate::accounts::{
+            AccountBackend, AccountStore, QuotaBucket, account_health_for_model,
+            family_health_for_model, note_failure_for_model, seed_quota,
+        };
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountStore::open(dir.path().join("accounts"));
+        store
+            .add("efe-agy", AccountBackend::Agy, BTreeSet::new())
+            .unwrap();
+        store.set_enabled("efe-agy", true).unwrap();
+
+        let qb = |label: &str, pct: f64| QuotaBucket {
+            label: label.into(),
+            remaining_pct: Some(pct),
+            resets_at: None,
+            detail: None,
+            disabled: false,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Gemini bucket exhausted (0%), Claude/GPT bucket full (100%).
+        seed_quota(
+            &store,
+            "efe-agy",
+            now,
+            vec![
+                qb("Gemini 5h", 0.0),
+                qb("Gemini 7d", 80.0),
+                qb("Claude/GPT 5h", 100.0),
+                qb("Claude/GPT 7d", 95.0),
+            ],
+        );
+
+        assert_eq!(
+            family_health_for_model(&store, AccountBackend::Agy, Some("gemini-4-hydrogen")),
+            FamilyHealth::Exhausted
+        );
+        assert_eq!(
+            family_health_for_model(&store, AccountBackend::Agy, Some("hydrogen")),
+            FamilyHealth::Exhausted
+        );
+        assert_eq!(
+            family_health_for_model(&store, AccountBackend::Agy, Some("sonnet")),
+            FamilyHealth::Ready
+        );
+
+        let health = |backend: &str, model: Option<&str>, account: Option<&str>| {
+            let Some(family) = parse_backend_name(backend)
+                .ok()
+                .and_then(AccountBackend::from_preset)
+            else {
+                return BackendHealth::Ready;
+            };
+            let h = match account {
+                Some(a) => account_health_for_model(&store, family, a, model),
+                None => family_health_for_model(&store, family, model),
+            };
+            match h {
+                FamilyHealth::Ready => BackendHealth::Ready,
+                FamilyHealth::Cooling { reset_in_secs } => {
+                    BackendHealth::Degraded(format!("cooling {reset_in_secs}s"))
+                }
+                FamilyHealth::Exhausted => BackendHealth::Degraded("quota exhausted".into()),
+                FamilyHealth::Disabled => BackendHealth::Degraded("disabled".into()),
+            }
+        };
+
+        let settings = HarnessSettings::default();
+        let sel = resolve_role_with_candidates(
+            Some("coder"),
+            None,
+            None,
+            None,
+            false,
+            &settings,
+            health,
+        )
+        .unwrap();
+        assert_eq!(sel.backend.as_deref(), Some("agy"));
+        assert_eq!(sel.model.as_deref(), Some("sonnet"));
+        assert_eq!(sel.reasoning.as_deref(), Some("high"));
+        assert!(
+            sel.note
+                .as_deref()
+                .unwrap()
+                .contains("rerouted to `agy/sonnet-high`"),
+            "{:?}",
+            sel.note
+        );
+
+        // Now cool down agy's Claude/GPT bucket too -> coder fails over to claude/sonnet.
+        note_failure_for_model(
+            &store,
+            "efe-agy",
+            Some("sonnet"),
+            "⚠ Individual quota reached. Resets in 2h",
+        );
+        assert!(matches!(
+            family_health_for_model(&store, AccountBackend::Agy, Some("sonnet")),
+            FamilyHealth::Cooling { .. }
+        ));
+        let sel2 = resolve_role_with_candidates(
+            Some("coder"),
+            None,
+            None,
+            None,
+            false,
+            &settings,
+            health,
+        )
+        .unwrap();
+        assert_eq!(sel2.backend.as_deref(), Some("claude"));
+        assert_eq!(sel2.model.as_deref(), Some("sonnet"));
+    }
+
+    #[test]
+    fn coder_role_candidates_list_and_per_group_cooldown_routing() {
+        use crate::accounts::{
+            AccountBackend, AccountStore, AccountStrategy, AffinityHint, QuotaBucket,
+            account_health_for_model, family_health_for_model, note_failure_for_model, seed_quota,
+            select_with_hint,
+        };
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountStore::open(dir.path().join("accounts"));
+        for name in ["agy-a", "agy-b"] {
+            store
+                .add(name, AccountBackend::Agy, BTreeSet::new())
+                .unwrap();
+            store.set_enabled(name, true).unwrap();
+        }
+        let qb = |label: &str, pct: f64| QuotaBucket {
+            label: label.into(),
+            remaining_pct: Some(pct),
+            resets_at: None,
+            detail: None,
+            disabled: false,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // agy-a has high Claude/GPT (95%) and low Gemini (10%); agy-b is the opposite.
+        seed_quota(
+            &store,
+            "agy-a",
+            now,
+            vec![qb("Gemini 5h", 10.0), qb("Claude/GPT 5h", 95.0)],
+        );
+        seed_quota(
+            &store,
+            "agy-b",
+            now,
+            vec![qb("Gemini 5h", 90.0), qb("Claude/GPT 5h", 20.0)],
+        );
+
+        // HighestQuota must pick agy-a for sonnet and agy-b for hydrogen!
+        let sonnet_hint = AffinityHint {
+            cwd: None,
+            model: Some("sonnet".into()),
+            parent_account: None,
+        };
+        let hydro_hint = AffinityHint {
+            cwd: None,
+            model: Some("hydrogen".into()),
+            parent_account: None,
+        };
+        let pick_sonnet = select_with_hint(
+            &store,
+            BackendPreset::Agy,
+            None,
+            None,
+            AccountStrategy::HighestQuota,
+            &[],
+            Some(&sonnet_hint),
+        )
+        .unwrap();
+        assert_eq!(
+            pick_sonnet.account.as_ref().map(|a| a.name.as_str()),
+            Some("agy-a")
+        );
+        let pick_hydro = select_with_hint(
+            &store,
+            BackendPreset::Agy,
+            None,
+            None,
+            AccountStrategy::HighestQuota,
+            &[],
+            Some(&hydro_hint),
+        )
+        .unwrap();
+        assert_eq!(
+            pick_hydro.account.as_ref().map(|a| a.name.as_str()),
+            Some("agy-b")
+        );
+
+        // Configured role_candidates list: agy/sonnet-high first, then agy/hydrogen-xhigh, then codex.
+        let mut settings = HarnessSettings::default();
+        settings.role_candidates.insert(
+            "coder".into(),
+            vec![
+                "agy/sonnet-high".into(),
+                "agy/hydrogen-xhigh".into(),
+                "codex/sol-high".into(),
+                "claude/sonnet-high".into(),
+            ],
+        );
+
+        let probe = |backend: &str, model: Option<&str>, account: Option<&str>| {
+            let Some(family) = parse_backend_name(backend)
+                .ok()
+                .and_then(AccountBackend::from_preset)
+            else {
+                return BackendHealth::Ready;
+            };
+            let h = match account {
+                Some(a) => account_health_for_model(&store, family, a, model),
+                None => family_health_for_model(&store, family, model),
+            };
+            match h {
+                FamilyHealth::Ready => BackendHealth::Ready,
+                FamilyHealth::Cooling { reset_in_secs } => {
+                    BackendHealth::Degraded(format!("cooling {reset_in_secs}s"))
+                }
+                FamilyHealth::Exhausted => BackendHealth::Degraded("exhausted".into()),
+                FamilyHealth::Disabled => BackendHealth::Degraded("disabled".into()),
+            }
+        };
+
+        // Step 1: agy/sonnet-high is Ready -> chosen first.
+        let s1 = resolve_role_with_candidates(Some("coder"), None, None, None, false, &settings, probe)
+            .unwrap();
+        assert_eq!(s1.backend.as_deref(), Some("agy"));
+        assert_eq!(s1.model.as_deref(), Some("sonnet"));
+        assert_eq!(s1.reasoning.as_deref(), Some("high"));
+        assert_eq!(s1.model_source, ModelSource::RoleSetting);
+        assert!(s1.note.is_none());
+
+        // Step 2: cool down Claude/GPT group on both agy accounts -> agy/sonnet-high is skipped,
+        // agy/hydrogen-xhigh (Gemini group) is STILL Ready and chosen next!
+        for name in ["agy-a", "agy-b"] {
+            note_failure_for_model(
+                &store,
+                name,
+                Some("sonnet"),
+                "⚠ Individual quota reached. Resets in 3h",
+            );
+        }
+        let s2 = resolve_role_with_candidates(Some("coder"), None, None, None, false, &settings, probe)
+            .unwrap();
+        assert_eq!(s2.backend.as_deref(), Some("agy"));
+        assert_eq!(s2.model.as_deref(), Some("hydrogen"));
+        assert_eq!(s2.reasoning.as_deref(), Some("xhigh"));
+        assert!(s2.note.as_deref().unwrap().contains("agy/hydrogen-xhigh"));
+
+        // Step 3: cool down Gemini group on both agy accounts too -> falls over to codex/sol-high.
+        for name in ["agy-a", "agy-b"] {
+            note_failure_for_model(
+                &store,
+                name,
+                Some("hydrogen"),
+                "⚠ Individual quota reached. Resets in 3h",
+            );
+        }
+        let s3 = resolve_role_with_candidates(Some("coder"), None, None, None, false, &settings, probe)
+            .unwrap();
+        assert_eq!(s3.backend.as_deref(), Some("codex"));
+        assert_eq!(s3.model.as_deref(), Some("sol"));
+        assert_eq!(s3.reasoning.as_deref(), Some("high"));
+
+        // Step 4: explicit --backend bypasses role_candidates.
+        let s4 = resolve_role_with_candidates(
+            Some("coder"),
+            Some("claude"),
+            None,
+            None,
+            false,
+            &settings,
+            probe,
+        )
+        .unwrap();
+        assert_eq!(s4.backend.as_deref(), Some("claude"));
+        assert_eq!(s4.model.as_deref(), Some("sonnet"));
+        assert!(s4.note.is_none());
+    }
+
+    #[test]
+    fn role_candidate_cli_commands_manage_list() {
+        let mut settings = HarnessSettings::default();
+        let added = crate::settings::apply_role_command(&mut settings, "coder add agy/sonnet-high")
+            .unwrap();
+        assert!(added.contains("agy/sonnet-high"));
+        crate::settings::apply_role_command(&mut settings, "coder add claude/sonnet-high --at 1")
+            .unwrap();
+        assert_eq!(
+            settings.role_candidates["coder"],
+            vec!["claude/sonnet-high", "agy/sonnet-high"]
+        );
+        let listed = crate::settings::apply_role_command(&mut settings, "coder list").unwrap();
+        assert!(listed.contains("1. claude/sonnet-high"));
+        assert!(listed.contains("2. agy/sonnet-high"));
+
+        crate::settings::apply_role_command(&mut settings, "coder move 2 1").unwrap();
+        assert_eq!(
+            settings.role_candidates["coder"],
+            vec!["agy/sonnet-high", "claude/sonnet-high"]
+        );
+        let formatted = crate::settings::format_roles_setting(&settings).join("\n");
+        assert!(formatted.contains("coder candidates = [agy/sonnet-high, claude/sonnet-high]"));
+
+        crate::settings::apply_role_command(&mut settings, "coder remove 2").unwrap();
+        assert_eq!(settings.role_candidates["coder"], vec!["agy/sonnet-high"]);
+        crate::settings::apply_role_command(&mut settings, "coder clear").unwrap();
+        assert!(!settings.role_candidates.contains_key("coder"));
     }
 }

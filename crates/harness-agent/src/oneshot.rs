@@ -248,7 +248,12 @@ async fn run_with_runner(
                         && let Some(name) = account.as_deref()
                         && let Ok(store) = AccountStore::open_default()
                     {
-                        accounts::note_failure(&store, name, &detail);
+                        accounts::note_failure_for_model(
+                            &store,
+                            name,
+                            target.model.as_deref(),
+                            &detail,
+                        );
                     }
                     if rotating
                         && kind == FailureKind::Quota

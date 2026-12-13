@@ -25,9 +25,9 @@ use crate::fleet::tokens::Role;
 use crate::remote_slot::{ConnState, SessionState, is_heartbeat};
 use crate::settings::HarnessSettings;
 use crate::tools::HARNESS_MCP_SERVER_NAME;
-use crate::tools::roles::{self, BackendHealth, ModelSource};
+use crate::tools::roles::{self, ModelSource};
 use harness_agent::accounts::{
-    self, AccountBackend, AccountLease, AccountStore, AccountStrategy, FamilyHealth, LaunchPlan,
+    self, AccountBackend, AccountLease, AccountStore, AccountStrategy, LaunchPlan,
 };
 use harness_core::fleet::redact::{redact_secrets, redact_secrets_with_extra};
 use serde::Serialize;
@@ -140,6 +140,8 @@ struct RemoteSelection {
     role: Option<String>,
     role_fallback: Option<String>,
     role_note: Option<String>,
+    /// Operator-configured account pin from server `settings.role_candidates`, if any.
+    candidate_account: Option<String>,
 }
 
 fn clean_opt(v: Option<String>) -> Option<String> {
@@ -268,41 +270,34 @@ fn resolve_remote_selection(
     if let Some(raw_role) = role_input {
         let normalized_role = normalize_role_arg(&raw_role);
         let has_cmd = cfg.custom_cmd.is_some();
-        let health = |id: &str| -> BackendHealth {
-            if !roles::backend_command_installed(id) {
-                return BackendHealth::Missing;
-            }
-            if id == "opencode" || !cfg.remote_use_accounts {
-                return BackendHealth::Ready;
-            }
-            let Some(store) = account_store else {
-                return BackendHealth::Ready;
-            };
-            let Some(family) = parse_backend_name(id)
-                .ok()
-                .and_then(AccountBackend::from_preset)
-            else {
-                return BackendHealth::Ready;
-            };
-            match accounts::family_health(store, family) {
-                FamilyHealth::Ready => BackendHealth::Ready,
-                FamilyHealth::Cooling { reset_in_secs } => BackendHealth::Degraded(format!(
-                    "{id}: all accounts cooling down (reset in {reset_in_secs}s)"
-                )),
-                FamilyHealth::Disabled => {
-                    BackendHealth::Degraded(format!("{id}: all accounts disabled"))
-                }
-            }
+        let store_opt = cfg.remote_use_accounts.then_some(account_store).flatten();
+        let explicit_account = hello
+            .account
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let sel = if explicit_account {
+            // Explicit client `--account` pin disables candidate-list auto-routing.
+            roles::resolve_role_with(
+                Some(&normalized_role),
+                backend_str.as_deref(),
+                model_input.as_deref(),
+                reasoning_input.as_deref(),
+                has_cmd,
+                settings,
+                |id| roles::candidate_health_in_store(store_opt, id, None, None),
+            )?
+        } else {
+            roles::resolve_role_with_candidates(
+                Some(&normalized_role),
+                backend_str.as_deref(),
+                model_input.as_deref(),
+                reasoning_input.as_deref(),
+                has_cmd,
+                settings,
+                |id, model, acct| roles::candidate_health_in_store(store_opt, id, model, acct),
+            )?
         };
-        let sel = roles::resolve_role_with(
-            Some(&normalized_role),
-            backend_str.as_deref(),
-            model_input.as_deref(),
-            reasoning_input.as_deref(),
-            has_cmd,
-            settings,
-            health,
-        )?;
         let backend = match sel.backend.as_deref() {
             Some(raw) => parse_backend_name(raw)?,
             None => hello.backend.unwrap_or(cfg.default_backend),
@@ -317,6 +312,7 @@ fn resolve_remote_selection(
             role: Some(sel.role),
             role_fallback,
             role_note: sel.note,
+            candidate_account: sel.account,
         })
     } else {
         Ok(RemoteSelection {
@@ -326,6 +322,7 @@ fn resolve_remote_selection(
             role: None,
             role_fallback: None,
             role_note: None,
+            candidate_account: None,
         })
     }
 }
@@ -717,7 +714,18 @@ where
             }
             Some(pin.to_string())
         }
-        None => None,
+        None => match selection.candidate_account.as_deref() {
+            Some(pin)
+                if cfg.remote_use_accounts
+                    && cfg.custom_cmd.is_none()
+                    && effective_store.as_ref().is_some_and(|store| {
+                        accounts::validate_pinned_account(store, selection.backend, pin).is_ok()
+                    }) =>
+            {
+                Some(pin.to_string())
+            }
+            _ => None,
+        },
     };
 
     let (program, args) =
@@ -1481,7 +1489,13 @@ impl Bridge {
                 )
             {
                 if let Some(ref err_text) = ev.error_text {
-                    accounts::note_failure_capped(store, account, err_text, REMOTE_COOLDOWN_MAX);
+                    accounts::note_failure_for_model_capped(
+                        store,
+                        account,
+                        self.launch.model.as_deref(),
+                        err_text,
+                        REMOTE_COOLDOWN_MAX,
+                    );
                 } else {
                     accounts::record_turn(store, account, ev.turn_usage, ev.cost_delta_usd);
                     if AccountBackend::from_preset(self.launch.backend) == Some(AccountBackend::Agy)
@@ -1489,7 +1503,13 @@ impl Bridge {
                         && let Some(warning) =
                             accounts::in_band_quota_warning_text(&ev.assistant_text)
                     {
-                        accounts::note_failure_capped(store, account, warning, REMOTE_COOLDOWN_MAX);
+                        accounts::note_failure_for_model_capped(
+                            store,
+                            account,
+                            self.launch.model.as_deref(),
+                            warning,
+                            REMOTE_COOLDOWN_MAX,
+                        );
                     }
                 }
             }

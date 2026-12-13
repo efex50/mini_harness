@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use super::usage::{
-    QuotaWindows, exhausted_accounts, fresh_quota_scores, fresh_quota_scores_for_model,
+    QuotaWindows, agy_quota_group_for_model, exhausted_accounts, fresh_quota_scores_for_model,
     fresh_quota_windows_for_model, windows_at,
 };
 use super::weight::{
@@ -400,7 +400,58 @@ impl Drop for AccountLease {
 pub enum FamilyHealth {
     Ready,
     Cooling { reset_in_secs: u64 },
+    /// At least one enabled, non-cooling account exists, but its fresh cached quota for the
+    /// requested model bucket is exhausted (`< 1%`).
+    Exhausted,
     Disabled,
+}
+
+/// Active cooldown expiry (`> now`) for `account` under an optional `model_hint`.
+///
+/// Account-wide cooldowns apply to every model. For `agy`, per-group cooldowns (`gemini` vs
+/// `claude/gpt`) apply only to models in that group; with `model_hint == None` an `agy` account
+/// counts as cooling only when both independent groups are cooling.
+pub(super) fn active_cooldown_for_model(
+    account: &Account,
+    state: &State,
+    now: u64,
+    model_hint: Option<&str>,
+) -> Option<u64> {
+    let account_cd = state
+        .cooldowns
+        .get(&account.name)
+        .copied()
+        .filter(|&t| t > now);
+    if account.backend != AccountBackend::Agy {
+        return account_cd;
+    }
+    let group_cd = match model_hint.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => {
+            let group = agy_quota_group_for_model(Some(m));
+            let key = format!("{}:{group}", account.name);
+            state.model_cooldowns.get(&key).copied().filter(|&t| t > now)
+        }
+        None => {
+            let gem = state
+                .model_cooldowns
+                .get(&format!("{}:gemini", account.name))
+                .copied()
+                .filter(|&t| t > now);
+            let cg = state
+                .model_cooldowns
+                .get(&format!("{}:claude/gpt", account.name))
+                .copied()
+                .filter(|&t| t > now);
+            match (gem, cg) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            }
+        }
+    };
+    match (account_cd, group_cd) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 pub(super) fn is_account_usable(
@@ -409,9 +460,19 @@ pub(super) fn is_account_usable(
     now: u64,
     exclude: &[String],
 ) -> bool {
+    is_account_usable_for_model(account, state, now, exclude, None)
+}
+
+pub(super) fn is_account_usable_for_model(
+    account: &Account,
+    state: &State,
+    now: u64,
+    exclude: &[String],
+    model_hint: Option<&str>,
+) -> bool {
     account.enabled
         && !exclude.contains(&account.name)
-        && state.cooldowns.get(&account.name).is_none_or(|&t| t <= now)
+        && active_cooldown_for_model(account, state, now, model_hint).is_none()
 }
 
 /// Reports whether `family` has a usable account, is cooling down, or has all accounts disabled.
@@ -438,8 +499,7 @@ pub fn family_health(store: &AccountStore, family: AccountBackend) -> FamilyHeal
     let earliest = family_accounts
         .iter()
         .filter(|a| a.enabled)
-        .filter_map(|a| state.cooldowns.get(&a.name).copied())
-        .filter(|&t| t > now)
+        .filter_map(|a| active_cooldown_for_model(a, &state, now, None))
         .min();
     if let Some(reset) = earliest {
         return FamilyHealth::Cooling {
@@ -447,6 +507,79 @@ pub fn family_health(store: &AccountStore, family: AccountBackend) -> FamilyHeal
         };
     }
     FamilyHealth::Disabled
+}
+
+/// Model- and quota-aware health of `family`: checks enabled state, account/group cooldowns, and
+/// fresh cached quota exhaustion for `model_hint`.
+///
+/// A family with zero registered accounts returns `FamilyHealth::Ready` (host default login).
+pub fn family_health_for_model(
+    store: &AccountStore,
+    family: AccountBackend,
+    model_hint: Option<&str>,
+) -> FamilyHealth {
+    let Ok(accounts) = store.list() else {
+        return FamilyHealth::Ready;
+    };
+    let Ok(state) = store.load::<State>(STATE_FILE) else {
+        return FamilyHealth::Ready;
+    };
+    let family_accounts: Vec<&Account> = accounts.iter().filter(|a| a.backend == family).collect();
+    if family_accounts.is_empty() {
+        return FamilyHealth::Ready;
+    }
+    let now = now_secs();
+    let exhausted = exhausted_accounts(store, now, model_hint);
+    let usable: Vec<&Account> = family_accounts
+        .iter()
+        .copied()
+        .filter(|a| is_account_usable_for_model(a, &state, now, &[], model_hint))
+        .collect();
+    if usable.iter().any(|a| !exhausted.contains(&a.name)) {
+        return FamilyHealth::Ready;
+    }
+    let earliest = family_accounts
+        .iter()
+        .filter(|a| a.enabled)
+        .filter_map(|a| active_cooldown_for_model(a, &state, now, model_hint))
+        .min();
+    if !usable.is_empty() {
+        return FamilyHealth::Exhausted;
+    }
+    if let Some(reset) = earliest {
+        return FamilyHealth::Cooling {
+            reset_in_secs: reset.saturating_sub(now),
+        };
+    }
+    FamilyHealth::Disabled
+}
+
+/// Model- and quota-aware health of one pinned `account_name` in `family`.
+pub fn account_health_for_model(
+    store: &AccountStore,
+    family: AccountBackend,
+    account_name: &str,
+    model_hint: Option<&str>,
+) -> FamilyHealth {
+    let Ok(Some(account)) = store.get(account_name) else {
+        return FamilyHealth::Disabled;
+    };
+    if !account.enabled || account.backend != family {
+        return FamilyHealth::Disabled;
+    }
+    let Ok(state) = store.load::<State>(STATE_FILE) else {
+        return FamilyHealth::Ready;
+    };
+    let now = now_secs();
+    if let Some(reset) = active_cooldown_for_model(&account, &state, now, model_hint) {
+        return FamilyHealth::Cooling {
+            reset_in_secs: reset.saturating_sub(now),
+        };
+    }
+    if exhausted_accounts(store, now, model_hint).contains(account_name) {
+        return FamilyHealth::Exhausted;
+    }
+    FamilyHealth::Ready
 }
 
 /// Chosen account and, when there is one, the lease that marks it in use.
@@ -606,8 +739,9 @@ pub(super) fn select_at_with_policy(
     };
     let accounts = store.list()?;
     let state: State = store.load(STATE_FILE)?;
+    let model_hint = hint.and_then(|h| h.model.as_deref());
     // Pure file read of the cached quota snapshot; done before any lock is taken.
-    let exhausted = exhausted_accounts(store, now, hint.and_then(|h| h.model.as_deref()));
+    let exhausted = exhausted_accounts(store, now, model_hint);
     let mut rebind_exclude: Option<Vec<String>> = None;
 
     if let Some(session) = resume_session {
@@ -636,15 +770,21 @@ pub(super) fn select_at_with_policy(
             // An unpinned resume leaves a cooling or exhausted account when a healthy account
             // of the same family exists; the ACP layer replays the history onto it.
             if pinned.is_none() {
-                let cooling = state.cooldowns.get(&name).is_some_and(|&t| t > now);
+                let cooling = active_cooldown_for_model(account, &state, now, model_hint).is_some();
                 if cooling || exhausted.contains(&name) {
                     let family_all: Vec<&Account> =
                         accounts.iter().filter(|a| a.backend == family).collect();
                     let mut excluded = exclude.to_vec();
                     excluded.push(name.clone());
-                    if let Ok(alternatives) =
-                        usable_candidates(family, &family_all, &state, now, &excluded, &exhausted)
-                        && !exhausted.contains(&alternatives[0].name)
+                    if let Ok(alternatives) = usable_candidates(
+                        family,
+                        &family_all,
+                        &state,
+                        now,
+                        &excluded,
+                        &exhausted,
+                        model_hint,
+                    ) && !exhausted.contains(&alternatives[0].name)
                     {
                         rebind_exclude = Some(excluded);
                     }
@@ -691,18 +831,25 @@ pub(super) fn select_at_with_policy(
         });
     }
 
-    let candidates = usable_candidates(family, &family_accounts, &state, now, exclude, &exhausted)?;
+    let candidates = usable_candidates(
+        family,
+        &family_accounts,
+        &state,
+        now,
+        exclude,
+        &exhausted,
+        model_hint,
+    )?;
 
     // Read before taking the in-flight lock so the two locks are never nested.
     let quota_scores = match strategy {
-        AccountStrategy::HighestQuota => fresh_quota_scores(store, now),
-        AccountStrategy::CacheRobin => {
-            fresh_quota_scores_for_model(store, now, hint.and_then(|h| h.model.as_deref()))
+        AccountStrategy::HighestQuota | AccountStrategy::CacheRobin => {
+            fresh_quota_scores_for_model(store, now, model_hint)
         }
         _ => BTreeMap::new(),
     };
     let quota_windows = if strategy == AccountStrategy::CacheRobin {
-        fresh_quota_windows_for_model(store, now, hint.and_then(|h| h.model.as_deref()))
+        fresh_quota_windows_for_model(store, now, model_hint)
     } else {
         BTreeMap::new()
     };
@@ -779,11 +926,12 @@ pub(super) fn usable_candidates<'a>(
     now: u64,
     exclude: &[String],
     exhausted: &BTreeSet<String>,
+    model_hint: Option<&str>,
 ) -> anyhow::Result<Vec<&'a Account>> {
     let mut candidates: Vec<&Account> = family_accounts
         .iter()
         .copied()
-        .filter(|a| is_account_usable(a, state, now, exclude))
+        .filter(|a| is_account_usable_for_model(a, state, now, exclude, model_hint))
         .collect();
     // Every strategy follows the human-set order: priority first, then name.
     candidates.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
@@ -795,8 +943,7 @@ pub(super) fn usable_candidates<'a>(
         let earliest = family_accounts
             .iter()
             .filter(|a| a.enabled && !exclude.contains(&a.name))
-            .filter_map(|a| state.cooldowns.get(&a.name).copied())
-            .filter(|&t| t > now)
+            .filter_map(|a| active_cooldown_for_model(a, state, now, model_hint))
             .min();
         if let Some(reset) = earliest {
             bail!(
@@ -944,7 +1091,16 @@ fn select_cache_robin(
     let mut live = affinity_live();
     let _guard = store.lock()?;
     let mut fresh: State = store.load(STATE_FILE)?;
-    let candidates = usable_candidates(family, family_accounts, &fresh, now, exclude, exhausted)?;
+    let model_hint = hint.and_then(|h| h.model.as_deref());
+    let candidates = usable_candidates(
+        family,
+        family_accounts,
+        &fresh,
+        now,
+        exclude,
+        exhausted,
+        model_hint,
+    )?;
     let key = affinity_key(family, hint);
 
     // Subagent / child inheritance:

@@ -425,6 +425,34 @@ pub fn note_failure(store: &AccountStore, account: &str, detail: &str) {
 ///
 /// Existing longer cooldowns are kept.
 pub fn note_failure_capped(store: &AccountStore, account: &str, detail: &str, max: Duration) {
+    note_failure_for_model_capped(store, account, None, detail, max);
+}
+
+/// Like [`note_failure`], scoping the cooldown to the model's quota group when the account
+/// family has independent per-group quotas (e.g. `agy`'s `gemini` vs `claude/gpt` buckets).
+pub fn note_failure_for_model(
+    store: &AccountStore,
+    account: &str,
+    model: Option<&str>,
+    detail: &str,
+) {
+    note_failure_for_model_capped(
+        store,
+        account,
+        model,
+        detail,
+        Duration::from_secs(MAX_COOLDOWN_SECS),
+    );
+}
+
+/// Like [`note_failure_capped`], scoping the cooldown to the model's quota group when applicable.
+pub fn note_failure_for_model_capped(
+    store: &AccountStore,
+    account: &str,
+    model: Option<&str>,
+    detail: &str,
+    max: Duration,
+) {
     if !is_quota_error(detail) {
         return;
     }
@@ -433,7 +461,16 @@ pub fn note_failure_capped(store: &AccountStore, account: &str, detail: &str, ma
     let until = parse_reset_time(detail, now)
         .unwrap_or(now.saturating_add(DEFAULT_COOLDOWN_SECS))
         .min(now.saturating_add(max_secs));
-    if let Err(err) = set_cooldown(store, account, until) {
+    let model_trimmed = model.map(str::trim).filter(|m| !m.is_empty());
+    let agy_group = model_trimmed.and_then(|m| {
+        let acct = store.get(account).ok().flatten()?;
+        (acct.backend == AccountBackend::Agy).then(|| agy_quota_group_for_model(Some(m)))
+    });
+    let res = match agy_group {
+        Some(group) => set_model_cooldown(store, account, group, until),
+        None => set_cooldown(store, account, until),
+    };
+    if let Err(err) = res {
         tracing::warn!(account, "failed to record account cooldown: {err:#}");
     }
 }
@@ -442,6 +479,20 @@ fn set_cooldown(store: &AccountStore, account: &str, until: u64) -> anyhow::Resu
     let _guard = store.lock()?;
     let mut state: State = store.load(STATE_FILE)?;
     let current = state.cooldowns.entry(account.to_string()).or_insert(0);
+    *current = (*current).max(until);
+    store.save(STATE_FILE, &state)
+}
+
+fn set_model_cooldown(
+    store: &AccountStore,
+    account: &str,
+    group: &str,
+    until: u64,
+) -> anyhow::Result<()> {
+    let _guard = store.lock()?;
+    let mut state: State = store.load(STATE_FILE)?;
+    let key = format!("{account}:{group}");
+    let current = state.model_cooldowns.entry(key).or_insert(0);
     *current = (*current).max(until);
     store.save(STATE_FILE, &state)
 }
@@ -591,6 +642,26 @@ pub fn quota_windows(buckets: &[QuotaBucket], model_hint: Option<&str>) -> Quota
     out
 }
 
+/// Maps a model hint to its AGY quota bucket group (`"gemini"` or `"claude/gpt"`).
+///
+/// Gemini-family short names (`hydrogen`, `neon`, `flash`, `carbon`, `argon`) map to `"gemini"`
+/// alongside full `gemini-*` ids; Claude/GPT models (including `sonnet`, `opus`, `gpt-*`) and
+/// empty hints map to `"claude/gpt"`.
+pub fn agy_quota_group_for_model(model_hint: Option<&str>) -> &'static str {
+    let hint = model_hint.unwrap_or("").to_ascii_lowercase();
+    if hint.contains("gemini")
+        || hint.contains("hydrogen")
+        || hint.contains("neon")
+        || hint.contains("flash")
+        || hint.contains("carbon")
+        || hint.contains("argon")
+    {
+        "gemini"
+    } else {
+        "claude/gpt"
+    }
+}
+
 /// The 5h / 7d buckets that count for `model_hint`: Claude plain `5h` / `7d` (plus `Opus 7d` /
 /// `Sonnet 7d` when hinted) or the AGY group matching the hint.
 fn chosen_window_buckets<'a>(
@@ -625,11 +696,7 @@ fn chosen_window_buckets<'a>(
             .map(|(_, b)| b)
             .collect()
     } else {
-        let wanted = if hint.contains("gemini") {
-            "gemini"
-        } else {
-            "claude/gpt"
-        };
+        let wanted = agy_quota_group_for_model(model_hint);
         let in_group: Vec<&QuotaBucket> = grouped
             .iter()
             .filter(|(p, _)| p.starts_with(wanted))
@@ -655,11 +722,6 @@ pub(super) fn load_quota_snapshots(store: &AccountStore) -> QuotaMap {
         }
     }
     map
-}
-
-/// Quota score per account name from snapshots no older than [`QUOTA_MAX_AGE_SECS`].
-pub(super) fn fresh_quota_scores(store: &AccountStore, now: u64) -> BTreeMap<String, f64> {
-    fresh_quota_scores_for_model(store, now, None)
 }
 
 /// Quota score per account name for an optional model hint from snapshots no older than
@@ -857,11 +919,7 @@ pub async fn usage_report(
     let mut set = tokio::task::JoinSet::new();
     for (idx, account) in accounts.into_iter().enumerate() {
         let [last_5h, day, week] = windows_at(store, &account.name, now)?;
-        let cooldown_until = state
-            .cooldowns
-            .get(&account.name)
-            .copied()
-            .filter(|&until| until > now);
+        let cooldown_until = state.effective_summary_cooldown(&account.name, now);
         let cached = snapshots.get(&account.name).cloned();
         let store = store.clone();
         set.spawn(async move {

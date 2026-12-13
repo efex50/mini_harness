@@ -21,7 +21,11 @@ pub use apply::{
     spawn_detached_update, submit_update,
 };
 pub use pending::{
-    PendingUpdate, consume_pending, escape_data_close, notify_after_restart, write_pending,
+    PendingUpdate, RestartResume, RestartTriggerDecision, RestartTriggerState,
+    consume_failed_update, consume_pending, consume_restart_resume, decide_post_restart_trigger,
+    escape_data_close, failed_update_path, notify_after_restart, notify_after_restart_with_config,
+    restart_resume_path, restart_trigger_state_path, write_failed_update, write_pending,
+    write_restart_resume,
 };
 pub use swap::{atomic_swap_binary, rollback_binary};
 pub use verify::{
@@ -48,6 +52,9 @@ pub struct UpdateConfig {
     pub allowed_local_dirs: Vec<PathBuf>,
     pub build_timeout_secs: u64,
     pub max_download_bytes: u64,
+    /// Wake the Main Agent after a non-update server restart when prior session/handoff context
+    /// exists or the binary changed (protected by one-shot state and crash-loop debounce).
+    pub post_restart_trigger: bool,
 }
 
 impl Default for UpdateConfig {
@@ -69,6 +76,7 @@ impl Default for UpdateConfig {
             allowed_local_dirs: Vec::new(),
             build_timeout_secs: 1800,
             max_download_bytes: 268_435_456,
+            post_restart_trigger: true,
         }
     }
 }

@@ -1343,15 +1343,27 @@ async fn real_main() -> anyhow::Result<()> {
                 let resume_session =
                     resolve_resume_arg(cli.resume, cli.continue_last, guard.root())?;
                 let settings = load_settings();
-                let resolved = resolve_root_target_with(
-                    cli.role,
-                    cli.backend,
-                    cli.cmd.as_deref(),
-                    cli.model.as_deref(),
-                    cli.reasoning.as_deref(),
-                    &settings,
-                    roles::local_backend_health,
-                )?;
+                let resolved = if cli.account.as_deref().is_some_and(|a| !a.trim().is_empty()) {
+                    resolve_root_target_with(
+                        cli.role,
+                        cli.backend,
+                        cli.cmd.as_deref(),
+                        cli.model.as_deref(),
+                        cli.reasoning.as_deref(),
+                        &settings,
+                        roles::local_backend_health,
+                    )?
+                } else {
+                    resolve_root_target_with_candidates(
+                        cli.role,
+                        cli.backend,
+                        cli.cmd.as_deref(),
+                        cli.model.as_deref(),
+                        cli.reasoning.as_deref(),
+                        &settings,
+                        roles::local_candidate_health,
+                    )?
+                };
                 if let Some(note) = &resolved.note {
                     eprintln!("[role] {note}");
                 }
@@ -1379,7 +1391,7 @@ async fn real_main() -> anyhow::Result<()> {
                     resume_session,
                     persist_history: !cli.no_history,
                     allowed_tools: Some(allowed_tools),
-                    account: cli.account,
+                    account: cli.account.or(resolved.account),
                     role_fallback: resolved.role_fallback,
                 };
                 let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2434,6 +2446,7 @@ struct ResolvedCliTarget {
     backend_label: String,
     model: Option<String>,
     reasoning: Option<String>,
+    account: Option<String>,
     role_fallback: Option<String>,
     note: Option<String>,
 }
@@ -2451,6 +2464,58 @@ fn resolve_root_target_with<F>(
 where
     F: Fn(&str) -> BackendHealth,
 {
+    resolve_root_target_inner(
+        role,
+        backend,
+        cmd,
+        model,
+        reasoning,
+        settings,
+        |b, _, _| health(b),
+        false,
+    )
+}
+
+#[cfg(feature = "client")]
+fn resolve_root_target_with_candidates<F>(
+    role: Option<SubagentRole>,
+    backend: Option<CliBackend>,
+    cmd: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    settings: &HarnessSettings,
+    candidate_health: F,
+) -> anyhow::Result<ResolvedCliTarget>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
+{
+    resolve_root_target_inner(
+        role,
+        backend,
+        cmd,
+        model,
+        reasoning,
+        settings,
+        candidate_health,
+        true,
+    )
+}
+
+#[cfg(feature = "client")]
+#[allow(clippy::too_many_arguments)]
+fn resolve_root_target_inner<F>(
+    role: Option<SubagentRole>,
+    backend: Option<CliBackend>,
+    cmd: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    settings: &HarnessSettings,
+    candidate_health: F,
+    use_default_candidates: bool,
+) -> anyhow::Result<ResolvedCliTarget>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> BackendHealth,
+{
     let Some(role) = role else {
         let chosen = backend.unwrap_or(CliBackend::Agy);
         // A command override must still apply the Codex session mode.
@@ -2464,20 +2529,33 @@ where
             backend_label,
             model: model.map(str::to_string),
             reasoning: reasoning.map(str::to_string),
+            account: None,
             role_fallback: None,
             note: None,
         });
     };
 
-    let selection = roles::resolve_role_with(
-        Some(role.as_str()),
-        backend.map(CliBackend::label),
-        model,
-        reasoning,
-        cmd.is_some(),
-        settings,
-        health,
-    )?;
+    let selection = if use_default_candidates {
+        roles::resolve_role_with_candidates(
+            Some(role.as_str()),
+            backend.map(CliBackend::label),
+            model,
+            reasoning,
+            cmd.is_some(),
+            settings,
+            candidate_health,
+        )?
+    } else {
+        roles::resolve_role_with(
+            Some(role.as_str()),
+            backend.map(CliBackend::label),
+            model,
+            reasoning,
+            cmd.is_some(),
+            settings,
+            |b| candidate_health(b, None, None),
+        )?
+    };
     let effective_backend = match (backend, selection.note.is_none()) {
         (Some(explicit), true) => explicit.into(),
         _ => parse_backend_name(selection.backend.as_deref().unwrap_or("agy"))?,
@@ -2490,6 +2568,7 @@ where
         backend_label,
         model: selection.model,
         reasoning: selection.reasoning,
+        account: selection.account,
         role_fallback,
         note: selection.note,
     })

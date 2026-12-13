@@ -1708,7 +1708,8 @@ impl AcpSession {
             if !is_remote
                 && let (Some(name), Ok(store)) = (account.as_deref(), AccountStore::open_default())
             {
-                accounts::note_failure(&store, name, warning);
+                let active_model = self.models.read().await.current_model.clone();
+                accounts::note_failure_for_model(&store, name, active_model.as_deref(), warning);
             }
             let status_msg = match (is_remote, account.as_deref()) {
                 (true, Some(name)) => {

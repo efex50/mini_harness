@@ -149,6 +149,7 @@ pub(super) fn select_role(
 ) -> anyhow::Result<RoleSelection> {
     let settings = crate::settings::load_settings();
     let has_cmd = non_empty_opt(args.cmd.as_deref()).is_some();
+    let explicit_account = non_empty_opt(args.account.as_deref()).is_some();
     if remote_or_worker {
         roles::resolve_role_with(
             args.role.as_deref(),
@@ -159,7 +160,8 @@ pub(super) fn select_role(
             &settings,
             |_| roles::BackendHealth::Ready,
         )
-    } else {
+    } else if explicit_account {
+        // Explicit `--account` disables candidate list auto-routing.
         roles::resolve_role_with(
             args.role.as_deref(),
             args.backend.as_deref(),
@@ -168,6 +170,16 @@ pub(super) fn select_role(
             has_cmd,
             &settings,
             roles::local_backend_health,
+        )
+    } else {
+        roles::resolve_role_with_candidates(
+            args.role.as_deref(),
+            args.backend.as_deref(),
+            args.model.as_deref(),
+            args.reasoning.as_deref(),
+            has_cmd,
+            &settings,
+            roles::local_candidate_health,
         )
     }
 }
@@ -274,6 +286,7 @@ pub(super) fn prepare_run_with_allowed(
             let label = backend.to_string();
             (selection, backend, custom_cmd, None, None, label)
         };
+    let pinned_account = pinned_account.or_else(|| selection.account.clone());
     if let Some(ref pin) = pinned_account {
         validate_subagent_pinned_account(pin, is_remote_acp, backend, remote_backend_override)?;
     }
@@ -550,6 +563,7 @@ fn plan_remote_run(args: &SubagentArgs) -> anyhow::Result<RemotePlan> {
         backend: backend_override.map(|b| b.to_string()),
         model,
         reasoning,
+        account: None,
         model_source,
         note: None,
     };

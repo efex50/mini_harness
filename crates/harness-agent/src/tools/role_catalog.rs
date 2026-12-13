@@ -40,7 +40,7 @@ pub fn select_role_model_from_catalog(
     let fragments: &[(&str, Option<&str>)] = match (role_key.as_str(), backend_key) {
         ("fast", "agy") => &[("flash", None), ("hydrogen", Some("low"))],
         ("fast", "claude") => &[("haiku", None), ("sonnet", Some("low"))],
-        ("coder", "agy") => &[("hydrogen", None), ("pro", None)],
+        ("coder", "agy") => &[("hydrogen", None), ("sonnet", None), ("pro", None)],
         ("coder", "claude") => &[("sonnet", None), ("opus", None)],
         ("designer", "agy") => &[("neon", None), ("pro", None), ("hydrogen", None)],
         ("designer", "claude") => &[("opus", None), ("sonnet", None)],
@@ -254,5 +254,31 @@ mod tests {
                 .map(|(m, r)| (m.to_string(), r.map(str::to_string)));
             assert_eq!(got, expected, "case: {}", c.name);
         }
+    }
+
+    #[test]
+    fn agy_coder_sonnet_resolves_from_mixed_live_catalog() {
+        let mixed = vec![
+            model("gemini-4-neon", "Gemini 4 Neon"),
+            model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            model("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ];
+        assert_eq!(
+            select_role_model_from_catalog("coder", "agy", "sonnet", Some("high"), &mixed, None),
+            Some(("claude-sonnet-4-6".into(), Some("high".into())))
+        );
+        // When only Claude models are in agy's catalog, coder fallback still finds sonnet.
+        let sonnet_only = vec![model("claude-sonnet-4-6", "Claude Sonnet 4.6")];
+        assert_eq!(
+            select_role_model_from_catalog(
+                "coder",
+                "agy",
+                "gemini-4-hydrogen",
+                Some("xhigh"),
+                &sonnet_only,
+                None,
+            ),
+            Some(("claude-sonnet-4-6".into(), Some("xhigh".into())))
+        );
     }
 }

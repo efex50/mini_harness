@@ -893,12 +893,15 @@ pub async fn run(
         // Self-update needs a persistent `<data>` directory; a memory-only server has none.
         if let Some(data_dir) = main_root.as_deref().and_then(Path::parent) {
             let data_dir = data_dir.to_path_buf();
+            let post_restart_trigger = update.post_restart_trigger;
             main.configure_update(update, data_dir.clone());
-            // Reports the result of an update that restarted this server (consumed once).
-            tokio::spawn(crate::update::pending::notify_after_restart(
+            // Reports update results (including pre-swap failures) and handles debounced
+            // post-restart Main Agent continuation triggers.
+            tokio::spawn(crate::update::pending::notify_after_restart_with_config(
                 data_dir,
                 main,
                 tg_hub.clone(),
+                post_restart_trigger,
             ));
         }
         if server.account_health_interval_secs > 0

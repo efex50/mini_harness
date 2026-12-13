@@ -431,6 +431,7 @@ fn sample_pending(id: &str) -> PendingUpdate {
         requested_at: 100,
         expires_at: 200,
         status: "pending".into(),
+        error: None,
     }
 }
 
@@ -664,4 +665,183 @@ fn mode_validation_and_summaries() {
         Some(7)
     );
     assert_eq!(UpdateInitiator::Cli.reply_chat(), None);
+}
+
+#[test]
+fn failed_update_trigger_is_private_consumed_once_and_redacted() {
+    use super::pending::{consume_failed_update, failed_update_path, write_failed_update};
+
+    let data = tempfile::tempdir().unwrap();
+    let mut failed = sample_pending("upd-fail1");
+    failed.status = "failed".into();
+    failed.error = Some("bun install failed: token=ghp_123456789012345678901234567890123456".into());
+
+    let path = write_failed_update(data.path(), &failed).unwrap();
+    assert_eq!(path, failed_update_path(data.path()));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(resolve_outcome(&failed, "0.1.0", "aaaaaaaaaa", None), "failed");
+    let text = completion_text(&failed, "failed", "0.1.0", "aaaaaaaaaa");
+    assert!(text.starts_with("❌ mini_harness güncellemesi başarısız oldu (upd-fail1)"));
+    assert!(!text.contains("ghp_123456789012345678901234567890123456"), "{text}");
+
+    assert_eq!(consume_failed_update(data.path()), Some(failed));
+    assert!(!path.exists());
+    assert!(
+        path.with_file_name("failed_update.consumed-upd-fail1.json")
+            .exists()
+    );
+    assert_eq!(consume_failed_update(data.path()), None);
+}
+
+#[tokio::test]
+async fn run_apply_job_writes_failed_update_trigger_on_pre_swap_failure() {
+    use super::pending::consume_failed_update;
+
+    let data = tempfile::tempdir().unwrap();
+    let jobs = data.path().join("update").join("jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let job_file = jobs.join("upd-preswap.json");
+    let cfg = UpdateConfig {
+        source_repo: data.path().join("nonexistent-repo").to_string_lossy().into_owned(),
+        ..UpdateConfig::default()
+    };
+    let job = serde_json::json!({
+        "id": "upd-preswap",
+        "approved": true,
+        "mode": { "kind": "source", "pull": false, "build_web": false },
+        "initiator": { "kind": "main_agent", "reply_chat_id": 42 },
+        "approved_by": "tg:42",
+        "config": cfg,
+        "data_dir": data.path(),
+        "created_at": crate::fleet::store_util::now_unix(),
+    });
+    write(&job_file, job.to_string().as_bytes(), 0o600);
+
+    let err = run_apply_job(&job_file, None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("Cargo workspace"), "{err:#}");
+
+    // No pending_update.json (server did not restart), but failed_update.json WAS written!
+    assert!(!pending_path(data.path()).exists());
+    let failed = consume_failed_update(data.path()).expect("failed_update trigger must exist");
+    assert_eq!(failed.id, "upd-preswap");
+    assert_eq!(failed.status, "failed");
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Cargo workspace"),
+        "{:?}",
+        failed.error
+    );
+}
+
+#[test]
+fn restart_resume_marker_is_one_shot_and_post_restart_debounce_prevents_crash_loops() {
+    use super::pending::{
+        RESTART_TRIGGER_DEBOUNCE_SECS, RESTART_TRIGGER_WINDOW_SECS, RestartResume,
+        RestartTriggerDecision, RestartTriggerState, consume_restart_resume,
+        decide_post_restart_trigger, restart_resume_path, write_restart_resume,
+    };
+
+    // 1. One-shot resume file lifecycle.
+    let data = tempfile::tempdir().unwrap();
+    let resume = RestartResume {
+        id: "rst-1".into(),
+        reason: "phase2_continue".into(),
+        reply_chat_id: Some(77),
+        created_at: 1_000,
+        expires_at: 2_000,
+    };
+    let path = write_restart_resume(data.path(), &resume).unwrap();
+    assert_eq!(path, restart_resume_path(data.path()));
+    assert_eq!(consume_restart_resume(data.path()), Some(resume.clone()));
+    assert_eq!(consume_restart_resume(data.path()), None);
+
+    // 2. First boot never fires automatically.
+    let (dec, state) =
+        decide_post_restart_trigger(None, None, true, true, "0.1.0", "aaa111", 10_000);
+    assert_eq!(dec, RestartTriggerDecision::Skip("first_boot"));
+    assert_eq!(state.last_git_sha, "aaa111");
+
+    // 3. Idle restart (same binary, no active context) is skipped.
+    let (dec, _) =
+        decide_post_restart_trigger(Some(&state), None, true, false, "0.1.0", "aaa111", 10_500);
+    assert_eq!(dec, RestartTriggerDecision::Skip("idle_restart"));
+
+    // 4. Manual rebuild (changed git SHA) fires even without prior session context.
+    let (dec, state1) =
+        decide_post_restart_trigger(Some(&state), None, true, false, "0.1.0", "bbb222", 10_500);
+    assert_eq!(
+        dec,
+        RestartTriggerDecision::Fire {
+            reason: "server_restarted_new_build".into(),
+            binary_changed: true,
+            reply_chat_id: None,
+        }
+    );
+    assert_eq!(state1.last_trigger_at, Some(10_500));
+
+    // 5. Immediate crash-loop restart within debounce window is suppressed.
+    let (dec, _) = decide_post_restart_trigger(
+        Some(&state1),
+        None,
+        true,
+        true,
+        "0.1.0",
+        "bbb222",
+        10_500 + RESTART_TRIGGER_DEBOUNCE_SECS - 1,
+    );
+    assert_eq!(dec, RestartTriggerDecision::Skip("debounce"));
+
+    // 6. Rolling hourly cap stops crash loops even when spaced past debounce.
+    let mut s = state1;
+    let t2 = 10_500 + RESTART_TRIGGER_DEBOUNCE_SECS + 10;
+    let (d2, s2) = decide_post_restart_trigger(Some(&s), None, true, true, "0.1.0", "bbb222", t2);
+    assert!(matches!(d2, RestartTriggerDecision::Fire { .. }));
+    let t3 = t2 + RESTART_TRIGGER_DEBOUNCE_SECS + 10;
+    let (d3, s3) = decide_post_restart_trigger(Some(&s2), None, true, true, "0.1.0", "bbb222", t3);
+    assert!(matches!(d3, RestartTriggerDecision::Fire { .. }));
+    let t4 = t3 + RESTART_TRIGGER_DEBOUNCE_SECS + 10;
+    let (d4, _) = decide_post_restart_trigger(Some(&s3), None, true, true, "0.1.0", "bbb222", t4);
+    assert_eq!(d4, RestartTriggerDecision::Skip("crash_loop_guard"));
+
+    // 7. After rolling window passes, automatic trigger recovers.
+    let t_later = t3 + RESTART_TRIGGER_WINDOW_SECS + 10;
+    let (d_later, _) =
+        decide_post_restart_trigger(Some(&s3), None, true, true, "0.1.0", "bbb222", t_later);
+    assert!(matches!(d_later, RestartTriggerDecision::Fire { .. }));
+
+    // 8. Disabled config skips automatic triggers, but explicit unexpired one-shot resume still fires.
+    s = RestartTriggerState {
+        last_boot_at: 100,
+        last_version: "0.1.0".into(),
+        last_git_sha: "aaa111".into(),
+        last_trigger_at: None,
+        recent_triggers: Vec::new(),
+    };
+    let (d_off, _) =
+        decide_post_restart_trigger(Some(&s), None, false, true, "0.1.0", "bbb222", 1_500);
+    assert_eq!(d_off, RestartTriggerDecision::Skip("disabled"));
+
+    let (d_resume, _) = decide_post_restart_trigger(
+        Some(&s),
+        Some(&resume),
+        false,
+        false,
+        "0.1.0",
+        "aaa111",
+        1_500,
+    );
+    assert_eq!(
+        d_resume,
+        RestartTriggerDecision::Fire {
+            reason: "phase2_continue".into(),
+            binary_changed: false,
+            reply_chat_id: Some(77),
+        }
+    );
 }

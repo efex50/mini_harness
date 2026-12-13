@@ -314,7 +314,7 @@ pub fn explain_cache_robin(
         accounts.iter().filter(|a| a.backend == family).collect();
     family_accounts.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
     let candidates: Vec<&Account> =
-        usable_candidates(family, &family_accounts, &state, now, &[], &exhausted)
+        usable_candidates(family, &family_accounts, &state, now, &[], &exhausted, model_hint)
             .unwrap_or_default();
     let view = build_pool_view(&candidates, &quota_scores, &tuning);
 
