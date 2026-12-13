@@ -16,14 +16,13 @@ Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanam�
 
 - 2026-12-12: `agy/sonnet` coder adayı olsun; kota bitince önce diğer agy/sonnet adayları, **en son `claude`**.
 - 2026-12-13: Girdiler hesap adıyla değil **backend adıyla** yazılır: `claude/sonnet`, `agy/sonnet` (`efe/sonnet` değil).
-- 2026-12-13: Liste **Main Agent'ın JSON dosyasında** dursun (yerel `settings.json`'da değil): `<data>/server/main_agent/role_candidates.json`.
 - 2026-12-13: Her rol için **sıralı aday listesi**, ör. `["claude/sonnet-high", "agy/hydrogen-low", "codex/sol-high"]`; yeni aday eklemek tek satır olsun (ör. `"agy/sonnet-high"`). Aynı mekanizma **coder, designer, fast** (ve research) için.
 
 ## Tasarım Taslağı
 
 ```jsonc
-// <data>/server/main_agent/role_candidates.json  (ör. ~/.config/mini_harness/server/main_agent/)
-{
+// settings.json
+"role_candidates": {
   "coder":    ["claude/sonnet-high", "agy/sonnet-high", "agy/hydrogen-xhigh", "codex/sol-high"],
   "designer": ["agy/neon-high", "claude/opus-high", "codex/astra-high"],
   "fast":     ["agy/hydrogen-low", "claude/haiku-medium", "codex/luna-medium"]
@@ -36,7 +35,6 @@ Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanam�
   - `<seviye>` yoksa rolün varsayılan reasoning'i. Model adlarındaki `-` ile karışmaması için ayrıştırma: son `-` sonrası bilinen seviye kümesindeyse (`low|medium|high|xhigh|max|ultra|persistent|minimal`) seviye sayılır.
 - **Seçim algoritması:** liste sırayla taranır; aday atlanır eğer: hesap kapalı / girişi düşmüş / soğumada, ya da **o modelin kota grubu** bitmiş (agy'de Sonnet için `Claude/GPT` grubu, Hydrogen için `Gemini` grubu — `chosen_window_buckets` model ipucuyla zaten grup seçiyor). İlk uygun aday kazanır.
 - **Çalışma sırasında kota hatası** (agy `⚠ Individual quota reached`, çıkış 75 — `bug/006`; Claude/Codex limit hataları): o aday soğumaya alınır, **listedeki bir sonraki adaya** geçilir (aynı ailenin diğer hesapları `aile/…` girdisinde router tarafından zaten denenir).
-- **Konum:** tek doğruluk kaynağı Main Agent dizinindeki `role_candidates.json` (0600, atomik yazım, bozuk/eksikse uyarı + bugünkü varsayılanlar). Sunucu (Main Agent, Middle Manager, uzak `connect --role`) ve yerel CLI (`mini_harness --role`, aynı makinede veri dizini varsa) bu dosyayı okur. Main Agent LLM'i/subagent'lar dosyayı **değiştiremez** (`WorkspaceGuard` reddi; düzenleme yalnız insan: CLI `/role`, Telegram Admin + step-up, Web Admin + step-up).
 - **Geriye uyum:** `role_candidates` tanımlı değilse bugünkü sistem aynen çalışır; eski `subagent_roles` tek-model biçimi okunmaya devam eder. Açık `--backend` / `--model` / `--account` verilirse liste devre dışı.
 - **Görünürlük:** `mini_harness account usage -v` ve `-h agent`: her rolün listesi, her adayın durumu (uygun / kota bitti / kapalı / katalogda yok) ve seçilen aday.
 - **Komutlar:** `/role coder list`, `/role coder add <girdi> [--at N]`, `/role coder remove <N|girdi>`, `/role coder move <N> <M>`; Telegram/Web/Neovim ayar ekranları sonra.
