@@ -51,3 +51,4 @@
 - [Roblox Oyun Geliştirme Deneme Ortamı (Stud + Monitörsüz GPU Masaüstü + Video)](todo/fikir/roblox-stud-oyun-test-ortami.md)
 - [Modül Kartı + Sub-Manager Hafızası](todo/fikir/modul-karti-ve-sub-manager-hafizasi.md)
 - [Vektörel Bilgi Bankası: Bilge-embedding-1B + Karma Arama](todo/fikir/vektorel-bilgi-bankasi-bilge-embedding.md)
+- [Worker Ayar Profili: Kısıtlamasız VM Worker (root + saf bash + dnf)](todo/fikir/worker-ayar-profili-kisitlamasiz-vm-worker.md)
