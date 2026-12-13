@@ -228,32 +228,16 @@ pub(super) async fn read_limits<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     });
     write_frame(writer, &initialized).await?;
 
-    let acct_req = serde_json::json!({
-        "id": 2,
-        "method": "account/read",
-        "params": {}
-    });
-    write_frame(writer, &acct_req).await?;
-    let acct_res = read_response(reader, 2, &mut state).await?;
-    let acct_obj = match acct_res.get("account") {
-        None | Some(Value::Null) => return Err(FetchFailure::Unauthorized),
-        Some(val) => val.as_object().ok_or(FetchFailure::Parse)?,
-    };
-    let acct_type = match acct_obj.get("type") {
-        None | Some(Value::Null) => return Err(FetchFailure::Unauthorized),
-        Some(val) => val.as_str().ok_or(FetchFailure::Parse)?,
-    };
-    if acct_type != "chatgpt" {
-        return Err(FetchFailure::Unauthorized);
-    }
-
+    // `account/read` is skipped on purpose: it fetches account details remotely (~2 s) and would
+    // push the probe past its budget. `account/rateLimits/read` only succeeds for a ChatGPT login
+    // (auth failures come back as RPC errors classified as Unauthorized).
     let limits_req = serde_json::json!({
-        "id": 3,
+        "id": 2,
         "method": "account/rateLimits/read",
         "params": {}
     });
     write_frame(writer, &limits_req).await?;
-    let limits_res = read_response(reader, 3, &mut state).await?;
+    let limits_res = read_response(reader, 2, &mut state).await?;
     parse_chatgpt_limits(&limits_res)
 }
 
@@ -423,22 +407,12 @@ mod tests {
             s_reader.read_line(&mut line).await.unwrap();
             let req2: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(req2["id"], 2);
-            assert_eq!(req2["method"], "account/read");
-            sw.write_all(b"{\"id\":2,\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}\n")
-                .await
-                .unwrap();
-            sw.flush().await.unwrap();
-
-            line.clear();
-            s_reader.read_line(&mut line).await.unwrap();
-            let req3: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req3["id"], 3);
-            assert_eq!(req3["method"], "account/rateLimits/read");
+            assert_eq!(req2["method"], "account/rateLimits/read");
             // Fragmented response + interleaved notification
             sw.write_all(b"{\"method\":\"rateLimits/progress\"}\n")
                 .await
                 .unwrap();
-            sw.write_all(b"{\"id\":3,\"result\":{\"rateLimits\":")
+            sw.write_all(b"{\"id\":2,\"result\":{\"rateLimits\":")
                 .await
                 .unwrap();
             sw.flush().await.unwrap();
@@ -487,7 +461,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_limits_stops_before_limits_on_wrong_identity() {
+    async fn read_limits_maps_auth_rpc_error_to_unauthorized() {
         let (client_io, server_io) = tokio::io::duplex(8192);
         let (cr, mut cw) = tokio::io::split(client_io);
         let (sr, mut sw) = tokio::io::split(server_io);
@@ -498,20 +472,14 @@ mod tests {
             s_reader.read_line(&mut line).await.unwrap();
             sw.write_all(b"{\"id\":1,\"result\":{}}\n").await.unwrap();
             sw.flush().await.unwrap();
-
             line.clear();
             s_reader.read_line(&mut line).await.unwrap(); // initialized
             line.clear();
-            s_reader.read_line(&mut line).await.unwrap(); // account/read
-            sw.write_all(b"{\"id\":2,\"result\":{\"account\":{\"type\":\"apiKey\"}}}\n")
+            s_reader.read_line(&mut line).await.unwrap(); // account/rateLimits/read
+            sw.write_all(b"{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Not logged in\"}}\n")
                 .await
                 .unwrap();
             sw.flush().await.unwrap();
-
-            // Must NOT receive id 3 account/rateLimits/read.
-            line.clear();
-            let n = s_reader.read_line(&mut line).await.unwrap();
-            assert_eq!(n, 0, "unexpected extra request: {line}");
         });
 
         let mut reader = BufReader::new(cr);
@@ -519,8 +487,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, FetchFailure::Unauthorized);
-        drop(cw);
-        drop(reader);
         server.await.unwrap();
     }
 

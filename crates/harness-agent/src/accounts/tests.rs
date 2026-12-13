@@ -3868,6 +3868,9 @@ fn chatgpt_status_matrix_and_classify_check() {
         classify_check(Chatgpt, ok.logged_in, &ok.detail),
         (true, None)
     );
+    // Verdict on its own line among warnings (codex prints it on stderr).
+    let warned = chatgpt_status(true, "WARNING: proceeding\nLogged in using ChatGPT\n");
+    assert!(warned.logged_in);
 
     for (success, stdout) in [
         (false, "Logged in using ChatGPT"),

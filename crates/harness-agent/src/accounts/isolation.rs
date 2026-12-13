@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 
 use super::{Account, AccountBackend, AccountStore, validate_name};
 use crate::settings::{
@@ -123,8 +122,9 @@ pub async fn check(store: &AccountStore, account: &Account) -> anyhow::Result<Ch
                 vec!["login".to_string(), "status".to_string()],
             )
             .await?;
-            let (success, stdout) = run_isolated_stdout_only(&plan).await?;
-            return Ok(chatgpt_status(success, &stdout));
+            // `codex login status` prints its verdict on stderr, so read the combined output.
+            let (success, output) = run_isolated(&plan).await?;
+            return Ok(chatgpt_status(success, &output));
         }
     };
     let plan = launch_plan(store, Some(account), program.to_string(), args).await?;
@@ -137,8 +137,14 @@ pub async fn check(store: &AccountStore, account: &Account) -> anyhow::Result<Ch
 }
 
 /// Parses `codex login status` exit status and stdout into a fixed-detail [`CheckReport`].
-pub(super) fn chatgpt_status(success: bool, stdout: &str) -> CheckReport {
-    let trimmed = stdout.trim();
+pub(super) fn chatgpt_status(success: bool, output: &str) -> CheckReport {
+    // The verdict is one line (codex prints it on stderr); other lines may be warnings.
+    let verdict = |line: &str| line == "Not logged in" || line.starts_with("Logged in using ");
+    let mut verdicts = output.lines().map(str::trim).filter(|l| verdict(l));
+    let trimmed = match (verdicts.next(), verdicts.next()) {
+        (Some(only), None) => only,
+        _ => output.trim(),
+    };
     if success && trimmed == "Logged in using ChatGPT" {
         return CheckReport {
             logged_in: true,
@@ -262,43 +268,6 @@ fn build_tokio_command(plan: &LaunchPlan) -> tokio::process::Command {
         cmd.env(key, value);
     }
     cmd
-}
-
-async fn run_isolated_stdout_only(plan: &LaunchPlan) -> anyhow::Result<(bool, String)> {
-    let mut cmd = build_tokio_command(plan);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to run `{}`", plan.label_program))?;
-    let mut stdout = child.stdout.take().context("missing stdout pipe")?;
-    let run = tokio::time::timeout(COMMAND_TIMEOUT, async {
-        let mut buf = Vec::new();
-        (&mut stdout)
-            .take((MAX_DETAIL_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .await
-            .with_context(|| format!("failed to read `{}` output", plan.label_program))?;
-        if buf.len() > MAX_DETAIL_BYTES {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Ok::<_, anyhow::Error>((false, String::new()));
-        }
-        drop(stdout);
-        let status = child
-            .wait()
-            .await
-            .with_context(|| format!("failed to wait on `{}`", plan.label_program))?;
-        Ok((status.success(), String::from_utf8_lossy(&buf).into_owned()))
-    })
-    .await;
-    match run {
-        Ok(res) => res,
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            bail!("`{}` timed out", plan.label_program);
-        }
-    }
 }
 
 /// Runs a plan with a timeout and returns its raw, size-capped stdout for machine parsing.
