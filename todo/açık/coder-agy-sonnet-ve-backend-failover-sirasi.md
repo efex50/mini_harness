@@ -15,6 +15,7 @@ Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanam�
 ## İstenen (kullanıcı)
 
 - 2026-12-12: `agy/sonnet` coder adayı olsun; kota bitince önce diğer agy/sonnet adayları, **en son `claude`**.
+- 2026-12-13: Girdiler hesap adıyla değil **backend adıyla** yazılır: `claude/sonnet`, `agy/sonnet` (`efe/sonnet` değil).
 - 2026-12-13: Her rol için **sıralı aday listesi**, ör. `["efe/sonnet5.5-high", "efe-gemini/hydrogen-low", "efe-gpt/sol5.2-high"]`; yeni aday eklemek tek satır olsun (ör. `"efe-gemini/sonnet5.5-high"`). Aynı mekanizma **coder, designer, fast** (ve research) için.
 
 ## Tasarım Taslağı
@@ -22,14 +23,14 @@ Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanam�
 ```jsonc
 // settings.json
 "role_candidates": {
-  "coder":    ["efe/sonnet-high", "agy/sonnet-high", "agy/hydrogen-xhigh", "efe-gpt/sol-high"],
-  "designer": ["agy/neon-high", "efe/opus-high", "codex/astra-high"],
-  "fast":     ["agy/hydrogen-low", "efe/haiku-medium", "codex/luna-medium"]
+  "coder":    ["claude/sonnet-high", "agy/sonnet-high", "agy/hydrogen-xhigh", "codex/sol-high"],
+  "designer": ["agy/neon-high", "claude/opus-high", "codex/astra-high"],
+  "fast":     ["agy/hydrogen-low", "claude/haiku-medium", "codex/luna-medium"]
 }
 ```
 
 - **Girdi biçimi:** `<hedef>/<model>[-<seviye>]`
-  - `<hedef>` = **hesap adı** (`efe-gemini`: o hesaba sabitlenir) **veya aile/backend** (`agy`, `claude`, `chatgpt`/`codex`, `opencode`: ailedeki uygun hesabı router kotaya göre seçer → hesaplar arası dağıtım korunur). Hesap adı ile aile adı çakışırsa hesap öncelikli + uyarı (ya da `account:`/`family:` öneki — tasarımda karar).
+  - `<hedef>` = **backend/aile adı** — standart biçim (kullanıcı kararı 2026-12-13): `claude/sonnet`, `agy/sonnet`, `codex/sol`, `opencode/...` (`chatgpt` = `codex` takma adı). Ailedeki uygun hesabı router kotaya göre seçer → hesaplar arası dağıtım korunur. Hesap adı (`efe/sonnet`) standart biçim **değil**; belirli hesaba sabitleme gerekirse ayrı, açık bir sözdizimiyle (ör. `claude@efe/sonnet-high`) ileride eklenebilir — tasarımda karar.
   - `<model>` kısa ad (`sonnet`, `sol`, `luna`, `hydrogen`) → o backend'in **canlı model kataloğunda** eşleştirilir (`role_catalog`); tam kimlik de yazılabilir (`gpt-6.2-sol`, `gemini-4-hydrogen`). Katalogda yoksa aday **atlanır** (hata değil, not düşülür).
   - `<seviye>` yoksa rolün varsayılan reasoning'i. Model adlarındaki `-` ile karışmaması için ayrıştırma: son `-` sonrası bilinen seviye kümesindeyse (`low|medium|high|xhigh|max|ultra|persistent|minimal`) seviye sayılır.
 - **Seçim algoritması:** liste sırayla taranır; aday atlanır eğer: hesap kapalı / girişi düşmüş / soğumada, ya da **o modelin kota grubu** bitmiş (agy'de Sonnet için `Claude/GPT` grubu, Hydrogen için `Gemini` grubu — `chosen_window_buckets` model ipucuyla zaten grup seçiyor). İlk uygun aday kazanır.
@@ -42,10 +43,10 @@ Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanam�
 ## Yapılacaklar / Doğrulama
 
 - [ ] Tasarım danışmanlığı: Astra (`--backend codex`, advisor) — ayrıştırma kuralları, hesap/aile çakışması, router ile etkileşim, soğuma/geçiş, uzak `connect --role` yolu.
-- [ ] `settings.json` `role_candidates` + ayrıştırıcı (`RoleCandidate { target: Account|Family, model: String, reasoning: Option<String> }`) + testler.
+- [ ] `settings.json` `role_candidates` + ayrıştırıcı (`RoleCandidate { backend: Family, account_pin: Option<String>, model: String, reasoning: Option<String> }`) + testler.
 - [ ] `resolve_role_with`: liste varsa adayları sırayla değerlendir (aile sağlığı + model kota grubu + hesap durumu); seçimde `account` pin'i ve `account_policy` ile uyum.
 - [ ] Canlı katalog eşleştirme (`role_catalog::select_role_model_from_catalog`); `agy` üzerinde Sonnet kimliğini doğrula.
 - [ ] In-band kota hatasında sonraki adaya geçiş (yerel ACP, subagent, uzak `connect --role` sunucu tarafı — `todo/biten/remote-connect-role-ve-hesap-yonlendirme.md`).
 - [ ] Görünürlük (`account usage -v`, `-h agent`) ve `/role` komutları.
-- [ ] Testler: sıralı tarama, hesap/aile girdileri, kota grubu bitince atlama (agy Gemini bitmiş ama Claude/GPT dolu → `agy/sonnet` seçilir), çalışma sırasında geçiş, katalogda olmayan aday, geriye uyum, açık `--backend/--model` önceliği.
+- [ ] Testler: sıralı tarama, backend girdileri (+ varsa açık hesap sabitleme sözdizimi), kota grubu bitince atlama (agy Gemini bitmiş ama Claude/GPT dolu → `agy/sonnet` seçilir), çalışma sırasında geçiş, katalogda olmayan aday, geriye uyum, açık `--backend/--model` önceliği.
 - [ ] Dokümanlar: `crates/harness-agent/architecture.md`, `mini_harness -h agent`.
