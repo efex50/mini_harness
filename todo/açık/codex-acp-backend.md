@@ -17,7 +17,15 @@ Kullanıcı isteği (2026-12-13):
 - [x] **Dilim 1 (2026-12-13):** `--backend codex` (alias `codex-acp`) — `backends/codex.rs`, komut çözümü (`--cmd` → `CODEX_ACP_CMD` → PATH `codex-acp` → `~/.local/bin/codex-acp`), çevrimdışı katalog, `reasoning_effort` config option, izin → Codex modu (`read-only` / auto-all'da `workspace-write`; `agent*` asla), rol varsayılanları (coder/advisor `gpt-6.3-astra` medium; otomatik sırada en son), yardım/şema. Kodlayan: `gpt-6.3-astra` (medium) coder ajanı.
 - [x] Düzeltme: codex-acp `session/request_permission` yalnız `toolCallId` gönderiyor → önceki `tool_call` güncellemesinden başlık/girdi önbelleği; `rawInput = {server, tool, arguments}` biçimi tanınıyor. Canlı: auto-read okuma ✓, auto-read yazma reddi ✓, auto-all yazma ✓, `--role coder --backend codex` ✓.
 - [x] Dilim 2 (2026-12-13): `chatgpt` hesap ailesi (`CODEX_HOME=<home>/codex`, `codex login --device-auth`, `codex login status`), `codex app-server` kota istemcisi (`5h`/`7d`), sağlık + Telegram etiketleri. Tasarım: Astra (`docs/research/chatgpt-hesap-ve-dotfiles-izolasyon-tasarimi.md`); kod: `--role coder` ajanları. Canlı hesapla doğrulama insan girişini bekliyor.
-- [ ] Dilim 3: uzak/admin sunucu tarafı, Neovim/Web UI, yerel araç (Codex shell/apply_patch) kısıtlama doğrulaması.
+- [x] Dilim 3 (2026-12-14):
+  - Telegram `chatgpt`/`codex` eşlemesi;
+  - Neovim seçicileri ve `CX` rozeti;
+  - web `GPT` rozeti ve Main Agent backend listesi;
+  - dokümanlar (`970cefe`).
+- [x] Yerel araç kısıtlaması doğrulaması (2026-12-14): Codex'in yerel shell'inin tüm diski okuyabildiği bulundu (`bug/007`).
+  - Düzeltme `b2dd852`: zorunlu bwrap sandbox'ı.
+  - Kalan risk: seçili profil görünür kalıyor.
+- [x] Dinamik rol sıralaması (`29d6e5b`): codex adayları kotaya göre öne geçiyor.
 
 ## Araştırma Özeti (web, 2026-12-13 — canlı doğrulanmadı)
 
