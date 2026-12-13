@@ -875,6 +875,47 @@ fn account_usage_text_is_aligned() {
     assert_eq!(text, expected);
 }
 
+#[test]
+fn agy_quota_groups_render_as_separate_blocks() {
+    let bucket = |label: &str, pct: f64| QuotaBucket {
+        label: label.to_string(),
+        remaining_pct: Some(pct),
+        resets_at: None,
+        disabled: false,
+        detail: None,
+    };
+    let row = AccountUsage {
+        name: "g".to_string(),
+        backend: Agy,
+        enabled: true,
+        tags: BTreeSet::new(),
+        last_5h: UsageWindow::default(),
+        day: UsageWindow::default(),
+        week: UsageWindow::default(),
+        cooldown_until: None,
+        native: None,
+        quotas: vec![
+            bucket("Gemini 5h", 100.0),
+            bucket("Gemini 7d", 50.0),
+            bucket("Claude/GPT 5h", 100.0),
+            bucket("Claude/GPT 7d", 0.0),
+        ],
+        provider_label: None,
+        priority: DEFAULT_PRIORITY,
+        quota_note: None,
+    };
+    let text = format_account_usage_text(&[row], NOW, false);
+    let expected = concat!(
+        "g (agy/gemini) [enabled]\n",
+        "  Gemini 5h         [██████████] 100% left\n",
+        "  Gemini 7d         [█████░░░░░]  50% left\n",
+        "g (agy/claude) [enabled]\n",
+        "  Claude/GPT 5h     [██████████] 100% left\n",
+        "  Claude/GPT 7d     [░░░░░░░░░░]   0% left\n",
+    );
+    assert_eq!(text, expected);
+}
+
 fn deepseek_usd(is_available: bool) -> serde_json::Value {
     serde_json::json!({
         "is_available": is_available,

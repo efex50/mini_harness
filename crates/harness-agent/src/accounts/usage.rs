@@ -1634,7 +1634,33 @@ pub fn format_quota_bar(remaining_pct: f64) -> String {
     format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
 }
 
+/// Quota group of a bucket label: `Gemini 5h` → `Gemini`, `5h` → `` (ungrouped).
+fn quota_group(bucket: &QuotaBucket) -> &str {
+    if bucket.detail.is_some() {
+        return "";
+    }
+    bucket
+        .label
+        .rsplit_once(' ')
+        .filter(|(_, window)| matches!(*window, "5h" | "7d"))
+        .map(|(group, _)| group)
+        .unwrap_or("")
+}
+
+/// Short provider suffix for a quota group: `Gemini` → `gemini`, `Claude/GPT` → `claude`.
+fn quota_group_slug(group: &str) -> String {
+    group
+        .split(['/', ' '])
+        .next()
+        .unwrap_or(group)
+        .to_ascii_lowercase()
+}
+
 /// Aligned, human-readable report of accounts, their quota buckets and optional local usage.
+///
+/// Accounts whose buckets fall into several quota groups (agy: `Gemini`, `Claude/GPT`) are shown
+/// as one block per group, e.g. `efe (agy/gemini)` and `efe (agy/claude)`, because each group is
+/// a separate quota.
 pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64, show_local: bool) -> String {
     let mut out = String::new();
     for row in rows {
@@ -1644,11 +1670,7 @@ pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64, show_loca
             .as_deref()
             .unwrap_or_else(|| row.backend.label());
         let note = row.quota_note.as_deref();
-        out.push_str(&format!("{} ({provider}) [{state}]", row.name));
-        if !row.quotas.is_empty() && note.is_some_and(|s| s.starts_with("stale")) {
-            out.push_str(" (stale)");
-        }
-        out.push('\n');
+        let stale = !row.quotas.is_empty() && note.is_some_and(|s| s.starts_with("stale"));
         let display = |b: &QuotaBucket| match b.label.as_str() {
             l @ ("5h" | "7d") => format!("{l} Limit"),
             l => l.to_string(),
@@ -1661,39 +1683,67 @@ pub fn format_account_usage_text(rows: &[AccountUsage], now_unix: u64, show_loca
             .unwrap_or(0)
             .max(16)
             + 2;
+        let mut groups: Vec<(&str, Vec<&QuotaBucket>)> = Vec::new();
         for bucket in &row.quotas {
-            let label = display(bucket);
-            if let Some(detail) = bucket.detail.as_deref() {
-                let unavailable = if bucket.disabled {
-                    " (unavailable)"
-                } else {
-                    ""
-                };
-                out.push_str(&format!("  {label:<18}{detail}{unavailable}\n"));
-                continue;
+            let group = quota_group(bucket);
+            match groups.iter_mut().find(|(g, _)| *g == group) {
+                Some((_, list)) => list.push(bucket),
+                None => groups.push((group, vec![bucket])),
             }
-            let pad = " ".repeat(width.saturating_sub(label.chars().count()));
-            if bucket.disabled {
-                out.push_str(&format!("  {label}{pad}disabled\n"));
-                continue;
-            }
-            let Some(pct) = bucket.remaining_pct else {
-                out.push_str(&format!("  {label}{pad}unknown\n"));
-                continue;
+        }
+        if groups.is_empty() {
+            groups.push(("", Vec::new()));
+        }
+        let split = groups.iter().filter(|(g, _)| !g.is_empty()).count() > 1;
+        if !split {
+            // One quota (or none): keep a single block in the original bucket order.
+            groups = vec![("", row.quotas.iter().collect())];
+        }
+        for (group, buckets) in &groups {
+            let header_provider = if split && !group.is_empty() {
+                format!("{provider}/{}", quota_group_slug(group))
+            } else {
+                provider.to_string()
             };
-            out.push_str(&format!(
-                "  {label}{pad}{} {:>3}% left",
-                format_quota_bar(pct),
-                pct.round() as i64
-            ));
-            if let Some(reset) = bucket
-                .resets_at
-                .as_deref()
-                .and_then(|r| format_reset_in(r, now_unix))
-            {
-                out.push_str(&format!("  (resets in {reset})"));
+            out.push_str(&format!("{} ({header_provider}) [{state}]", row.name));
+            if stale {
+                out.push_str(" (stale)");
             }
             out.push('\n');
+            for bucket in buckets {
+                let label = display(bucket);
+                if let Some(detail) = bucket.detail.as_deref() {
+                    let unavailable = if bucket.disabled {
+                        " (unavailable)"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("  {label:<18}{detail}{unavailable}\n"));
+                    continue;
+                }
+                let pad = " ".repeat(width.saturating_sub(label.chars().count()));
+                if bucket.disabled {
+                    out.push_str(&format!("  {label}{pad}disabled\n"));
+                    continue;
+                }
+                let Some(pct) = bucket.remaining_pct else {
+                    out.push_str(&format!("  {label}{pad}unknown\n"));
+                    continue;
+                };
+                out.push_str(&format!(
+                    "  {label}{pad}{} {:>3}% left",
+                    format_quota_bar(pct),
+                    pct.round() as i64
+                ));
+                if let Some(reset) = bucket
+                    .resets_at
+                    .as_deref()
+                    .and_then(|r| format_reset_in(r, now_unix))
+                {
+                    out.push_str(&format!("  (resets in {reset})"));
+                }
+                out.push('\n');
+            }
         }
         if let Some(note) = note.filter(|_| row.quotas.is_empty()) {
             out.push_str(&format!("  quota: {note}\n"));
