@@ -1,4 +1,4 @@
-# Rol Aday Listeleri (`role_candidates`): `hesap|aile/model-seviye` Sıralı Seçim ve Kota Geçişi
+# Rol Aday Listeleri (`role_candidates`): `backend/model-seviye` Sıralı Seçim ve Kota Geçişi
 
 - **Durum:** açık
 - **Tarih:** 2026-12-12 (2026-12-13: kullanıcının liste tasarımıyla genişletildi)
@@ -16,7 +16,7 @@ Sonuç: "agy hesaplarının Claude/GPT kotasıyla Sonnet" gibi aday tanımlanam�
 
 - 2026-12-12: `agy/sonnet` coder adayı olsun; kota bitince önce diğer agy/sonnet adayları, **en son `claude`**.
 - 2026-12-13: Girdiler hesap adıyla değil **backend adıyla** yazılır: `claude/sonnet`, `agy/sonnet` (`efe/sonnet` değil).
-- 2026-12-13: Her rol için **sıralı aday listesi**, ör. `["efe/sonnet5.5-high", "efe-gemini/hydrogen-low", "efe-gpt/sol5.2-high"]`; yeni aday eklemek tek satır olsun (ör. `"efe-gemini/sonnet5.5-high"`). Aynı mekanizma **coder, designer, fast** (ve research) için.
+- 2026-12-13: Her rol için **sıralı aday listesi**, ör. `["claude/sonnet-high", "agy/hydrogen-low", "codex/sol-high"]`; yeni aday eklemek tek satır olsun (ör. `"agy/sonnet-high"`). Aynı mekanizma **coder, designer, fast** (ve research) için.
 
 ## Tasarım Taslağı
 
