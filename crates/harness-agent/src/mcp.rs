@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::rpc::RpcClient;
+use crate::tools::knowledge::{
+    KNOWLEDGE_TOOL, KnowledgeSink, run_knowledge, schema as knowledge_schema,
+};
 use crate::tools::tg_reply::{
     TELEGRAM_REPLY_TOOL, TgReplySink, run_tg_reply, schema as tg_reply_schema,
 };
@@ -14,16 +17,22 @@ use crate::tools::{
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Configuration for a local MCP server session (never serialized, defaults to no `tg_reply`).
+/// Configuration for a local MCP server session (never serialized, defaults to no `tg_reply` or `knowledge`).
 #[derive(Clone, Default)]
 pub struct McpConfig {
     pub tools: Option<Vec<String>>,
     pub tg_reply: Option<Arc<dyn TgReplySink>>,
+    pub knowledge: Option<Arc<dyn KnowledgeSink>>,
 }
 
 enum McpMode<'a> {
     /// `restrict`: only tools present in the served schema list may be called.
-    Local(&'a WorkspaceGuard, bool, Option<&'a Arc<dyn TgReplySink>>),
+    Local(
+        &'a WorkspaceGuard,
+        bool,
+        Option<&'a Arc<dyn TgReplySink>>,
+        Option<&'a Arc<dyn KnowledgeSink>>,
+    ),
     Proxy(&'a RpcClient),
 }
 
@@ -36,6 +45,9 @@ fn resolve_local_schemas(config: &McpConfig) -> anyhow::Result<(Vec<Value>, bool
     if config.tg_reply.is_some() {
         schemas.push(tg_reply_schema());
     }
+    if config.knowledge.is_some() {
+        schemas.push(knowledge_schema());
+    }
     Ok((schemas, restrict))
 }
 
@@ -45,11 +57,11 @@ fn resolve_local_schemas(config: &McpConfig) -> anyhow::Result<(Vec<Value>, bool
 /// `"notifications/initialized"`).
 pub async fn handle_mcp_request(guard: &WorkspaceGuard, msg: &Value) -> Option<Value> {
     let schemas = tool_schemas();
-    handle_mcp_request_with_schemas(guard, &schemas, false, None, msg).await
+    handle_mcp_request_with_schemas(guard, &schemas, false, None, None, msg).await
 }
 
 /// Handles a single incoming MCP JSON-RPC 2.0 request using `config` (exposing
-/// `telegram_reply` if and only if `config.tg_reply.is_some()`).
+/// `telegram_reply` / `knowledge` if and only if their respective sink is attached).
 pub async fn handle_mcp_request_with_config(
     guard: &WorkspaceGuard,
     config: &McpConfig,
@@ -62,7 +74,15 @@ pub async fn handle_mcp_request_with_config(
             return Some(rpc_error(id, -32602, &format!("{err:#}")));
         }
     };
-    handle_mcp_request_with_schemas(guard, &schemas, restrict, config.tg_reply.as_ref(), msg).await
+    handle_mcp_request_with_schemas(
+        guard,
+        &schemas,
+        restrict,
+        config.tg_reply.as_ref(),
+        config.knowledge.as_ref(),
+        msg,
+    )
+    .await
 }
 
 /// Validates a `--tools` allowlist against the built-in tools and returns the matching schemas
@@ -107,6 +127,7 @@ async fn handle_mcp_request_with_schemas(
     schemas: &[Value],
     restrict: bool,
     tg_reply: Option<&Arc<dyn TgReplySink>>,
+    knowledge: Option<&Arc<dyn KnowledgeSink>>,
     msg: &Value,
 ) -> Option<Value> {
     let (id, method, params) = extract_request_parts(msg)?;
@@ -140,6 +161,17 @@ async fn handle_mcp_request_with_schemas(
             let result = run_tg_reply(sink.as_ref(), &args).await;
             return Some(call_tool_response(id, result.output, result.is_error));
         }
+        if name == KNOWLEDGE_TOOL {
+            let Some(sink) = knowledge.filter(|_| in_schemas) else {
+                return Some(rpc_error(
+                    id,
+                    -32602,
+                    &format!("Tool `{name}` is not enabled on this MCP server"),
+                ));
+            };
+            let result = run_knowledge(sink.as_ref(), &args).await;
+            return Some(call_tool_response(id, result.output, result.is_error));
+        }
         let result: ToolResult = execute_tool(guard, name, args).await;
         return Some(call_tool_response(id, result.output, result.is_error));
     }
@@ -162,6 +194,7 @@ pub async fn run_mcp_stdio_server(
         McpConfig {
             tools,
             tg_reply: None,
+            knowledge: None,
         },
     )
     .await
@@ -174,7 +207,12 @@ pub async fn run_mcp_stdio_server_with_config(
 ) -> anyhow::Result<()> {
     let (schemas, restrict) = resolve_local_schemas(&config)?;
     run_stdio_loop(
-        McpMode::Local(&guard, restrict, config.tg_reply.as_ref()),
+        McpMode::Local(
+            &guard,
+            restrict,
+            config.tg_reply.as_ref(),
+            config.knowledge.as_ref(),
+        ),
         &schemas,
     )
     .await
@@ -275,8 +313,9 @@ where
             }
         };
         let response = match mode {
-            McpMode::Local(guard, restrict, tg_reply) => {
-                handle_mcp_request_with_schemas(guard, schemas, restrict, tg_reply, &msg).await
+            McpMode::Local(guard, restrict, tg_reply, knowledge) => {
+                handle_mcp_request_with_schemas(guard, schemas, restrict, tg_reply, knowledge, &msg)
+                    .await
             }
             McpMode::Proxy(rpc) => handle_proxy_request(rpc, schemas, &msg).await,
         };
@@ -727,7 +766,7 @@ mod tests {
         let schemas = select_tool_schemas(&["read".into()]).unwrap();
 
         let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
-        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, &list)
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, None, &list)
             .await
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
@@ -738,7 +777,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": { "name": "shell", "arguments": { "command": "echo hi" } }
         });
-        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, &blocked)
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, None, &blocked)
             .await
             .unwrap();
         assert_eq!(resp["error"]["code"], -32602);
@@ -748,7 +787,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": { "name": "read", "arguments": { "path": "a.txt" } }
         });
-        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, &allowed)
+        let resp = handle_mcp_request_with_schemas(&guard, &schemas, true, None, None, &allowed)
             .await
             .unwrap();
         assert_eq!(resp["result"]["isError"], false, "{resp}");
@@ -830,6 +869,7 @@ mod tests {
         let enabled_cfg = McpConfig {
             tools: Some(vec!["read".into()]),
             tg_reply: Some(Arc::clone(&sink) as Arc<dyn TgReplySink>),
+            knowledge: None,
         };
         let resp = handle_mcp_request_with_config(&guard, &enabled_cfg, &list)
             .await
@@ -848,5 +888,67 @@ mod tests {
         assert_eq!(ok_resp["result"]["isError"], false, "{ok_resp}");
         assert_eq!(ok_resp["result"]["content"][0]["text"], "sent");
         assert_eq!(*sink.0.lock().unwrap(), vec!["hello"]);
+    }
+
+    #[tokio::test]
+    async fn knowledge_mcp_tool_is_gated_by_sink() {
+        struct TestKbSink(std::sync::Mutex<Vec<Value>>);
+        impl KnowledgeSink for TestKbSink {
+            fn call(&self, args: Value) -> crate::tools::KnowledgeFuture<'_> {
+                self.0.lock().unwrap().push(args);
+                Box::pin(async { Ok("{\"ok\":true}".to_string()) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "knowledge", "arguments": { "action": "index" } }
+        });
+
+        let default_cfg = McpConfig {
+            tools: Some(vec!["read".into()]),
+            ..Default::default()
+        };
+        let resp = handle_mcp_request_with_config(&guard, &default_cfg, &list)
+            .await
+            .unwrap();
+        let names: Vec<&str> = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&KNOWLEDGE_TOOL));
+        let err_resp = handle_mcp_request_with_config(&guard, &default_cfg, &call)
+            .await
+            .unwrap();
+        assert_eq!(err_resp["error"]["code"], -32602);
+
+        let sink = Arc::new(TestKbSink(std::sync::Mutex::new(Vec::new())));
+        let enabled_cfg = McpConfig {
+            tools: Some(vec!["read".into()]),
+            tg_reply: None,
+            knowledge: Some(Arc::clone(&sink) as Arc<dyn KnowledgeSink>),
+        };
+        let resp = handle_mcp_request_with_config(&guard, &enabled_cfg, &list)
+            .await
+            .unwrap();
+        let names: Vec<&str> = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "knowledge"]);
+
+        let ok_resp = handle_mcp_request_with_config(&guard, &enabled_cfg, &call)
+            .await
+            .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false, "{ok_resp}");
+        assert_eq!(ok_resp["result"]["content"][0]["text"], "{\"ok\":true}");
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
     }
 }

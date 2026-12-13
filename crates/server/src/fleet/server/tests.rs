@@ -197,6 +197,7 @@ fn test_worker_hello(id: &str, nonce: &str, token: Option<&str>) -> WorkerHello 
             ed25519_auth: false,
             skills: false,
             tg_relay: false,
+            knowledge_relay: false,
             probe_subdir: false,
         },
         auth_mode: None,
@@ -4933,6 +4934,522 @@ async fn full_auto_pending_scope_grant_audits_only_after_apply_scope() {
     assert_eq!(ok_audits[0].detail["decision"], "allow");
 
     drop(task);
+    responder.abort();
+    wh.abort();
+}
+
+#[tokio::test]
+async fn worker_knowledge_call_rpc_derives_project_from_task_and_enforces_isolation() {
+    use crate::admin::agent::AdminAgentConfig;
+    use crate::main_agent::{MainAgentHub, MainAgentOptions};
+    use crate::projects::ProjectSpec;
+    use harness_core::fleet::proto::{
+        KNOWLEDGE_CALL, KnowledgeCallOutcome, KnowledgeCallParams, KnowledgeCallResult,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig {
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        },
+        MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+
+    // Seed a confidential page in `proj-b` via Main Agent.
+    main.call_tool(
+        "knowledge",
+        &json!({
+            "action": "upsert",
+            "project_id": "proj-b",
+            "slug": "secret-arch",
+            "kind": "architecture",
+            "title": "Project B Architecture",
+            "body": "CONFIDENTIAL_PROJ_B_BODY",
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Connect two workers: `w-a` (running a task for `proj-a`) and `w-b` (non-project task).
+    let spawn_mock_worker = |id: &'static str, peer_port: u16, state: Arc<FleetState>| async move {
+        let peer: SocketAddr = format!("127.0.0.1:{peer_port}").parse().unwrap();
+        let mut h = test_worker_hello(id, &format!("n-{id}"), None);
+        h.caps.subdir = true;
+        h.caps.knowledge_relay = true;
+        h.caps.max_tasks = 4;
+        let (srv, cli) = duplex(64 * 1024);
+        let (r, w) = tokio::io::split(srv);
+        let (cli_r, cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r).lines();
+        let wh = tokio::spawn(handle_worker(r, w, peer, Arc::clone(&state), h));
+        let welcome: Welcome =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome.ok);
+        while state.worker(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let handle = state.worker(id).unwrap();
+        (handle, lines, cli_w, wh)
+    };
+
+    let (worker_a, mut lines_a, mut cli_w_a, wh_a) =
+        spawn_mock_worker("w-kb-a", 50620, Arc::clone(&state)).await;
+    let (worker_b, mut lines_b, mut cli_w_b, wh_b) =
+        spawn_mock_worker("w-kb-b", 50621, Arc::clone(&state)).await;
+
+    // Capture `RunTaskParams` (ticket + knowledge_enabled) sent to each worker.
+    let (tx_a, rx_a) = tokio::sync::oneshot::channel::<RunTaskParams>();
+    let resp_a = tokio::spawn(async move {
+        let mut tx_a = Some(tx_a);
+        while let Ok(Some(line)) = lines_a.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("fleet/run_task") {
+                if let Some(tx) = tx_a.take() {
+                    let params: RunTaskParams =
+                        serde_json::from_value(msg["params"].clone()).unwrap();
+                    let _ = tx.send(params);
+                }
+                let mut out = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": { "accepted": true },
+                }))
+                .unwrap();
+                out.push('\n');
+                let _ = cli_w_a.write_all(out.as_bytes()).await;
+                let _ = cli_w_a.flush().await;
+            }
+        }
+    });
+    let (tx_b, rx_b) = tokio::sync::oneshot::channel::<RunTaskParams>();
+    let resp_b = tokio::spawn(async move {
+        let mut tx_b = Some(tx_b);
+        while let Ok(Some(line)) = lines_b.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("fleet/run_task") {
+                if let Some(tx) = tx_b.take() {
+                    let params: RunTaskParams =
+                        serde_json::from_value(msg["params"].clone()).unwrap();
+                    let _ = tx.send(params);
+                }
+                let mut out = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": { "accepted": true },
+                }))
+                .unwrap();
+                out.push('\n');
+                let _ = cli_w_b.write_all(out.as_bytes()).await;
+                let _ = cli_w_b.flush().await;
+            }
+        }
+    });
+
+    let _ = state.projects.create(
+        ProjectSpec {
+            id: "proj-a".to_string(),
+            name: "Project A".to_string(),
+            worker_id: "w-kb-a".to_string(),
+            subdir: ".".to_string(),
+            ..ProjectSpec::default()
+        },
+        "test",
+    );
+
+    let task_a = state
+        .start_prompt_with(
+            &PromptRequest {
+                selector: "w-kb-a".to_string(),
+                prompt: "work".to_string(),
+                backend: None,
+                model: None,
+                reasoning: None,
+                timeout_secs: 60,
+                queue_secs: 5,
+                show_thoughts: false,
+                advisor: None,
+                resume_session: None,
+            },
+            TaskOwner::Admin(0),
+            None,
+            None,
+            Some(TaskProject {
+                project_id: "proj-a".to_string(),
+                subdir: ".".to_string(),
+                permission: PermissionMode::Ask,
+                net_policy: Default::default(),
+                podman_policy: Default::default(),
+                git_policy: harness_core::net_policy::GitPolicy::Off,
+                podman_limits: Default::default(),
+            }),
+        )
+        .await
+        .ok()
+        .unwrap();
+    let run_a = rx_a.await.unwrap();
+    assert!(
+        run_a.knowledge_enabled,
+        "project task should enable knowledge"
+    );
+
+    let task_b = state
+        .start_prompt_with(
+            &PromptRequest {
+                selector: "w-kb-b".to_string(),
+                prompt: "work".to_string(),
+                backend: None,
+                model: None,
+                reasoning: None,
+                timeout_secs: 60,
+                queue_secs: 5,
+                show_thoughts: false,
+                advisor: None,
+                resume_session: None,
+            },
+            TaskOwner::Admin(0),
+            None,
+            None,
+            None,
+        )
+        .await
+        .ok()
+        .unwrap();
+    let run_b = rx_b.await.unwrap();
+    assert!(
+        !run_b.knowledge_enabled,
+        "non-project task must NOT enable knowledge"
+    );
+
+    // 1. Worker A upserts without `project_id` -> server derives `proj-a` and AuthorRole::Manager.
+    let res_val = state
+        .handle_knowledge_call(
+            &worker_a,
+            serde_json::to_value(KnowledgeCallParams {
+                req_id: 1,
+                task_id: run_a.task_id.clone(),
+                ticket: run_a.ticket.clone(),
+                args: json!({
+                    "action": "upsert",
+                    "slug": "notes/a",
+                    "kind": "note",
+                    "title": "A Note",
+                    "body": "Owned by proj-a",
+                }),
+            })
+            .unwrap(),
+        )
+        .await;
+    let parsed: KnowledgeCallResult = serde_json::from_value(res_val).unwrap();
+    let ok_text = match parsed.outcome {
+        KnowledgeCallOutcome::Ok { text } => text,
+        KnowledgeCallOutcome::Err { message } => panic!("expected Ok, got Err: {message}"),
+    };
+    let meta: Value = serde_json::from_str(&ok_text).unwrap();
+    assert_eq!(meta["project_id"], "proj-a");
+    assert_eq!(meta["author_role"], "manager");
+
+    // 2. Worker A reads its own project without specifying `project_id`.
+    let get_val = state
+        .handle_knowledge_call(
+            &worker_a,
+            serde_json::to_value(KnowledgeCallParams {
+                req_id: 2,
+                task_id: run_a.task_id.clone(),
+                ticket: run_a.ticket.clone(),
+                args: json!({ "action": "get", "slug": "notes/a" }),
+            })
+            .unwrap(),
+        )
+        .await;
+    let get_res: KnowledgeCallResult = serde_json::from_value(get_val).unwrap();
+    match get_res.outcome {
+        KnowledgeCallOutcome::Ok { text } => assert!(text.contains("Owned by proj-a"), "{text}"),
+        KnowledgeCallOutcome::Err { message } => panic!("expected Ok, got Err: {message}"),
+    }
+
+    // 3. Project-id isolation: Worker A CANNOT read, search, index, mutate, or cross-link `proj-b`.
+    for (req_id, args) in [
+        (
+            3,
+            json!({ "action": "get", "project_id": "proj-b", "slug": "secret-arch" }),
+        ),
+        (
+            4,
+            json!({ "action": "search", "project_id": "proj-b", "query": "CONFIDENTIAL" }),
+        ),
+        (5, json!({ "action": "index", "project_id": "proj-b" })),
+        (
+            6,
+            json!({ "action": "upsert", "project_id": "proj-b", "slug": "pwn", "kind": "note", "title": "Pwn", "body": "x" }),
+        ),
+        (
+            7,
+            json!({ "action": "delete", "project_id": "proj-b", "slug": "secret-arch" }),
+        ),
+        (
+            8,
+            json!({ "action": "link", "slug": "notes/a", "link_kind": "page", "relation": "related", "target_project_id": "proj-b", "target_slug": "secret-arch" }),
+        ),
+    ] {
+        let val = state
+            .handle_knowledge_call(
+                &worker_a,
+                serde_json::to_value(KnowledgeCallParams {
+                    req_id,
+                    task_id: run_a.task_id.clone(),
+                    ticket: run_a.ticket.clone(),
+                    args,
+                })
+                .unwrap(),
+            )
+            .await;
+        let res: KnowledgeCallResult = serde_json::from_value(val).unwrap();
+        assert!(
+            matches!(res.outcome, KnowledgeCallOutcome::Err { .. }),
+            "req {req_id} targeting proj-b should be denied, got {res:?}"
+        );
+    }
+
+    // 4. Forged ticket, cross-worker task hijack, and non-project task are all denied.
+    let bad_ticket = state
+        .handle_knowledge_call(
+            &worker_a,
+            serde_json::to_value(KnowledgeCallParams {
+                req_id: 9,
+                task_id: run_a.task_id.clone(),
+                ticket: "wrong-ticket".to_string(),
+                args: json!({ "action": "index" }),
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(matches!(
+        serde_json::from_value::<KnowledgeCallResult>(bad_ticket)
+            .unwrap()
+            .outcome,
+        KnowledgeCallOutcome::Err { .. }
+    ));
+
+    let hijack = state
+        .handle_knowledge_call(
+            &worker_b,
+            serde_json::to_value(KnowledgeCallParams {
+                req_id: 10,
+                task_id: run_a.task_id.clone(),
+                ticket: run_a.ticket.clone(),
+                args: json!({ "action": "index" }),
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(matches!(
+        serde_json::from_value::<KnowledgeCallResult>(hijack)
+            .unwrap()
+            .outcome,
+        KnowledgeCallOutcome::Err { .. }
+    ));
+
+    let non_project = state
+        .handle_knowledge_call(
+            &worker_b,
+            serde_json::to_value(KnowledgeCallParams {
+                req_id: 11,
+                task_id: run_b.task_id.clone(),
+                ticket: run_b.ticket.clone(),
+                args: json!({ "action": "index" }),
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(matches!(
+        serde_json::from_value::<KnowledgeCallResult>(non_project)
+            .unwrap()
+            .outcome,
+        KnowledgeCallOutcome::Err { .. }
+    ));
+
+    // Constant sanity check.
+    assert_eq!(KNOWLEDGE_CALL, "fleet/knowledge_call");
+
+    drop(task_a);
+    drop(task_b);
+    resp_a.abort();
+    resp_b.abort();
+    wh_a.abort();
+    wh_b.abort();
+}
+
+#[tokio::test]
+async fn knowledge_refresh_fetches_docs_from_remote_worker_via_files_rpc() {
+    use crate::admin::agent::AdminAgentConfig;
+    use crate::main_agent::{MainAgentHub, MainAgentOptions};
+    use crate::projects::ProjectSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig {
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        },
+        MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+
+    let peer: SocketAddr = "127.0.0.1:50630".parse().unwrap();
+    let mut h = test_worker_hello("w-kb-remote", "n-kb-remote", None);
+    h.cwd = "/nonexistent-remote-host/workspace".to_string();
+    h.caps.files = true;
+    let (srv, cli) = duplex(64 * 1024);
+    let (r, w) = tokio::io::split(srv);
+    let (cli_r, mut cli_w) = tokio::io::split(cli);
+    let mut lines = BufReader::new(cli_r).lines();
+    let wh = tokio::spawn(handle_worker(r, w, peer, Arc::clone(&state), h));
+    let welcome: Welcome =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(welcome.ok);
+
+    let root_md = b"# Remote Root Architecture\n\nServed over files/read.\n";
+    let crate_md = b"# Alpha Crate\n\nRemote crate doc.\n";
+    let responder = tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let id = msg["id"].clone();
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            let path = msg["params"]["path"].as_str().unwrap_or("");
+            let result = match (method, path) {
+                ("files/list", "app") => json!({
+                    "path": "app",
+                    "entries": [
+                        { "name": "crates", "kind": "dir", "size": 0, "mtime_secs": 1 },
+                        { "name": "architecture.md", "kind": "file", "size": root_md.len(), "mtime_secs": 1 },
+                    ],
+                    "truncated": false,
+                }),
+                ("files/list", "app/crates") => json!({
+                    "path": "app/crates",
+                    "entries": [
+                        { "name": "alpha", "kind": "dir", "size": 0, "mtime_secs": 1 },
+                        { "name": "evil", "kind": "symlink", "size": 0, "mtime_secs": 1 },
+                        { "name": "huge", "kind": "dir", "size": 0, "mtime_secs": 1 },
+                    ],
+                    "truncated": false,
+                }),
+                ("files/list", "app/crates/alpha") => json!({
+                    "path": "app/crates/alpha",
+                    "entries": [
+                        { "name": "architecture.md", "kind": "file", "size": crate_md.len(), "mtime_secs": 1 },
+                    ],
+                    "truncated": false,
+                }),
+                ("files/list", "app/crates/huge") => json!({
+                    "path": "app/crates/huge",
+                    "entries": [
+                        { "name": "architecture.md", "kind": "file", "size": 999_999, "mtime_secs": 1 },
+                    ],
+                    "truncated": false,
+                }),
+                ("files/read", "app/architecture.md") => json!({
+                    "b64": b64_encode(root_md),
+                    "offset": 0,
+                    "len": root_md.len(),
+                    "eof": true,
+                    "size": root_md.len(),
+                }),
+                ("files/read", "app/crates/alpha/architecture.md") => json!({
+                    "b64": b64_encode(crate_md),
+                    "offset": 0,
+                    "len": crate_md.len(),
+                    "eof": true,
+                    "size": crate_md.len(),
+                }),
+                _ => json!({ "entries": [] }),
+            };
+            let mut out = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            }))
+            .unwrap();
+            out.push('\n');
+            let _ = cli_w.write_all(out.as_bytes()).await;
+            let _ = cli_w.flush().await;
+        }
+    });
+
+    while state.worker("w-kb-remote").is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    state
+        .projects
+        .create(
+            ProjectSpec {
+                id: "proj-remote".to_string(),
+                name: "Remote Project".to_string(),
+                worker_id: "w-kb-remote".to_string(),
+                subdir: "app".to_string(),
+                ..ProjectSpec::default()
+            },
+            "test",
+        )
+        .unwrap();
+
+    // First pass ingests both remote docs and rejects the symlink dir + oversized file.
+    let first_raw = main
+        .call_tool(
+            "knowledge",
+            &json!({ "action": "refresh", "project_id": "proj-remote" }),
+            None,
+        )
+        .await
+        .unwrap();
+    let first: Value = serde_json::from_str(&first_raw).unwrap();
+    assert_eq!(first["ingested"], 2, "{first}");
+    assert_eq!(first["unchanged"], 0, "{first}");
+    assert_eq!(first["rejected_count"], 2, "{first}");
+
+    let page = main
+        .call_tool(
+            "knowledge",
+            &json!({ "action": "get", "project_id": "proj-remote", "slug": "crates/alpha/architecture" }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(page.contains("Remote crate doc."), "{page}");
+
+    // Second pass sees identical SHA-256 hashes -> unchanged.
+    let second_raw = main
+        .call_tool(
+            "knowledge",
+            &json!({ "action": "refresh", "project_id": "proj-remote" }),
+            None,
+        )
+        .await
+        .unwrap();
+    let second: Value = serde_json::from_str(&second_raw).unwrap();
+    assert_eq!(second["ingested"], 0, "{second}");
+    assert_eq!(second["unchanged"], 2, "{second}");
+
     responder.abort();
     wh.abort();
 }

@@ -1553,6 +1553,7 @@ async fn worker_rpc_sessions_and_execute_resume_validation() {
         git_policy: harness_core::net_policy::GitPolicy::Off,
         podman_limits: Default::default(),
         origin: None,
+        knowledge_enabled: false,
         allow_outside_workspace: false,
     };
     let (sr, err_msg) =
@@ -1581,6 +1582,7 @@ async fn worker_rpc_sessions_and_execute_resume_validation() {
         git_policy: harness_core::net_policy::GitPolicy::Off,
         podman_limits: Default::default(),
         origin: None,
+        knowledge_enabled: false,
         allow_outside_workspace: false,
     };
     let (sr, err_msg) = execute_fleet_task(&rt, no_hist_params, crx2, sid_slot, &mut None).await;

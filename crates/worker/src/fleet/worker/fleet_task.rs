@@ -630,21 +630,34 @@ pub(super) async fn execute_fleet_task(
                 Arc::clone(&rt.tg_next_req_id),
             )) as Arc<dyn harness_agent::tools::tg_reply::TgReplySink>
         });
-    // Always scoped, so a session never inherits an outer skill index (None = no skill_read).
+    let kb_sink: Option<Arc<dyn harness_agent::tools::knowledge::KnowledgeSink>> =
+        params.knowledge_enabled.then(|| {
+            Arc::new(knowledge_relay::WorkerKnowledgeSink::new(
+                params.task_id.clone(),
+                params.ticket.clone(),
+                rt.kb_tx.clone(),
+                Arc::clone(&rt.kb_pending),
+                Arc::clone(&rt.kb_next_req_id),
+            )) as Arc<dyn harness_agent::tools::knowledge::KnowledgeSink>
+        });
+    // Always scoped, so a session never inherits an outer skill index, tg_reply, or knowledge sink.
     let connect_fut = with_escalation_context(
         Some(escalation.clone()),
         harness_agent::tools::tg_reply::with_tg_reply(
             tg_sink,
-            harness_agent::skills::with_skill_index(
-                task_skills.clone(),
-                AcpSession::connect_remote_target(
-                    &target,
-                    Some(backend),
-                    &hcfg,
-                    task_guard.clone(),
-                    ev_tx,
-                    interactive,
-                    0,
+            harness_agent::tools::knowledge::with_knowledge_sink(
+                kb_sink,
+                harness_agent::skills::with_skill_index(
+                    task_skills.clone(),
+                    AcpSession::connect_remote_target(
+                        &target,
+                        Some(backend),
+                        &hcfg,
+                        task_guard.clone(),
+                        ev_tx,
+                        interactive,
+                        0,
+                    ),
                 ),
             ),
         ),

@@ -1321,6 +1321,7 @@ mod tests {
                     ed25519_auth: false,
                     skills: false,
                     tg_relay: false,
+                    knowledge_relay: false,
                     probe_subdir: false,
                 },
                 auth_mode: None,

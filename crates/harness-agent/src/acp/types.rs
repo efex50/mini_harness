@@ -387,6 +387,7 @@ fn canonical_harness_tool(name: &str) -> Option<&'static str> {
         crate::tools::tg_reply::TELEGRAM_REPLY_TOOL => {
             Some(crate::tools::tg_reply::TELEGRAM_REPLY_TOOL)
         }
+        crate::tools::knowledge::KNOWLEDGE_TOOL => Some(crate::tools::knowledge::KNOWLEDGE_TOOL),
         _ => None,
     }
 }

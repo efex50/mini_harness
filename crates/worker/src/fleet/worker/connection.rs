@@ -375,6 +375,7 @@ pub(super) async fn run_worker_connection(
         scope: cfg!(feature = "acp"),
         skills: cfg!(feature = "acp"),
         tg_relay: cfg!(feature = "acp"),
+        knowledge_relay: cfg!(feature = "acp"),
         probe_subdir: true,
         backends: installed_backends(),
     };
@@ -840,6 +841,10 @@ pub(super) async fn run_worker_connection(
     let mut tg_rx = runtime.tg_rx.lock().await.take();
     #[cfg(not(feature = "acp"))]
     let mut tg_rx = ();
+    #[cfg(feature = "acp")]
+    let mut kb_rx = runtime.kb_rx.lock().await.take();
+    #[cfg(not(feature = "acp"))]
+    let mut kb_rx = ();
 
     let disconnect_reason = loop {
         let elapsed = runtime.last_ping.lock().await.elapsed();
@@ -876,6 +881,19 @@ pub(super) async fn run_worker_connection(
                 }
                 #[cfg(not(feature = "acp"))]
                 match tg_params {}
+            }
+            kb_params = recv_knowledge_call(&mut kb_rx) => {
+                #[cfg(feature = "acp")]
+                {
+                    let rpc_c = rpc.clone();
+                    let pending_c = Arc::clone(&runtime.kb_pending);
+                    let log_c = log.clone();
+                    tokio::spawn(async move {
+                        knowledge_relay::dispatch_knowledge_call(&rpc_c, &pending_c, &log_c, kb_params).await;
+                    });
+                }
+                #[cfg(not(feature = "acp"))]
+                match kb_params {}
             }
             _ = tokio::time::sleep(remaining) => {
                 if runtime.last_ping.lock().await.elapsed() >= watchdog_timeout {
@@ -936,5 +954,26 @@ async fn recv_tg_send(rx: &mut Option<mpsc::UnboundedReceiver<TgSendParams>>) ->
 
 #[cfg(not(feature = "acp"))]
 async fn recv_tg_send(_rx: &mut ()) -> std::convert::Infallible {
+    std::future::pending().await
+}
+
+#[cfg(feature = "acp")]
+async fn recv_knowledge_call(
+    rx: &mut Option<mpsc::UnboundedReceiver<harness_core::fleet::proto::KnowledgeCallParams>>,
+) -> harness_core::fleet::proto::KnowledgeCallParams {
+    match rx {
+        Some(r) => match r.recv().await {
+            Some(p) => p,
+            None => {
+                *rx = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(not(feature = "acp"))]
+async fn recv_knowledge_call(_rx: &mut ()) -> std::convert::Infallible {
     std::future::pending().await
 }

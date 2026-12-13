@@ -34,6 +34,15 @@ pub struct BootstrapReport {
     pub evicted: Vec<EvictedPage>,
 }
 
+/// Pre-fetched architecture document for [`ingest_bootstrap_docs`] (used for both local scans
+/// and remote worker fetches via `files/list` + `files/read`).
+#[derive(Debug, Clone)]
+pub struct BootstrapDocInput {
+    pub base_slug: String,
+    pub rel_path: String,
+    pub raw_text: String,
+}
+
 /// Scans `architecture.md` and `crates/*/architecture.md` under `project_root` into `store`.
 pub fn bootstrap_project_docs(
     store: &KnowledgeStore,
@@ -41,6 +50,96 @@ pub fn bootstrap_project_docs(
     project_root: &Path,
 ) -> Result<BootstrapReport, KbError> {
     bootstrap_project_docs_inner(store, project_id, project_root, None)
+}
+
+/// Ingests pre-fetched architecture documents into `store`, applying the exact same sanitization,
+/// chunking, SHA-256 skip, and stale-child pruning as [`bootstrap_project_docs`].
+pub fn ingest_bootstrap_docs(
+    store: &KnowledgeStore,
+    project_id: &str,
+    docs: Vec<BootstrapDocInput>,
+    rejected: Vec<String>,
+    extra_scanned: usize,
+) -> Result<BootstrapReport, KbError> {
+    validate_project_id(project_id)?;
+    let mut report = BootstrapReport {
+        scanned: extra_scanned,
+        rejected,
+        ..Default::default()
+    };
+
+    for doc in docs.into_iter().take(MAX_BOOTSTRAP_FILES) {
+        report.scanned += 1;
+        let sanitized = sanitize_text(&doc.raw_text);
+        let title =
+            extract_heading_title(&sanitized).unwrap_or_else(|| sanitize_title(&doc.rel_path));
+        let chunks = chunk_page(&doc.base_slug, &title, &sanitized);
+
+        // Check if every chunk already matches its stored SHA-256.
+        let mut all_unchanged = true;
+        let mut keep_slugs = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            keep_slugs.push(chunk.slug.clone());
+            let want_sha = workflow_core::sha256_hex(chunk.body.as_bytes());
+            if store.get_page_sha256(project_id, &chunk.slug)? != Some(want_sha) {
+                all_unchanged = false;
+            }
+        }
+        if all_unchanged {
+            let pruned = store.prune_stale_children(project_id, &doc.base_slug, &keep_slugs)?;
+            if pruned.is_empty() {
+                report.unchanged += 1;
+                continue;
+            }
+        }
+
+        let mut doc_changed = false;
+        let child_links: Option<Vec<PageLinkInput>> = if chunks.len() > 1 {
+            Some(
+                chunks[1..]
+                    .iter()
+                    .map(|c| PageLinkInput {
+                        link_kind: LinkKind::Page,
+                        relation: LinkRelation::Child,
+                        target_project_id: Some(project_id.to_string()),
+                        target_slug: Some(c.slug.clone()),
+                        target_ref: None,
+                        label: Some(c.title.clone()),
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let outcome = store.upsert_page(UpsertPage {
+                project_id: project_id.to_string(),
+                slug: chunk.slug,
+                parent_slug: chunk.parent_slug,
+                kind: PageKind::Architecture,
+                title: chunk.title,
+                body: chunk.body,
+                source: PageSource::Bootstrap,
+                source_ref: Some(doc.rel_path.clone()),
+                actor_id: Some("system:bootstrap".to_string()),
+                actor_role: Some(AuthorRole::System),
+                links: if idx == 0 { child_links.clone() } else { None },
+            })?;
+            if !outcome.unchanged {
+                doc_changed = true;
+                report.pages.push(outcome.page);
+            }
+            report.evicted.extend(outcome.evicted);
+        }
+        let _ = store.prune_stale_children(project_id, &doc.base_slug, &keep_slugs)?;
+        if doc_changed {
+            report.ingested += 1;
+        } else {
+            report.unchanged += 1;
+        }
+    }
+
+    Ok(report)
 }
 
 fn bootstrap_project_docs_inner(
@@ -129,85 +228,24 @@ fn bootstrap_project_docs_inner(
         Err(e) => return Err(KbError::Io(e)),
     }
 
+    let mut rejected = report.rejected;
+    let mut extra_scanned = 0usize;
+    let mut docs = Vec::new();
     for (base_slug, rel_path, file_path) in candidates.into_iter().take(MAX_BOOTSTRAP_FILES) {
-        report.scanned += 1;
-        let raw_text = match read_safe_doc(&canon_root, &file_path, extra_denied_dir) {
-            Ok(text) => text,
+        match read_safe_doc(&canon_root, &file_path, extra_denied_dir) {
+            Ok(raw_text) => docs.push(BootstrapDocInput {
+                base_slug,
+                rel_path,
+                raw_text,
+            }),
             Err(err) => {
-                report.rejected.push(format!("{rel_path}: {err}"));
-                continue;
+                extra_scanned += 1;
+                rejected.push(format!("{rel_path}: {err}"));
             }
-        };
-
-        let sanitized = sanitize_text(&raw_text);
-        let title = extract_heading_title(&sanitized).unwrap_or_else(|| sanitize_title(&rel_path));
-        let chunks = chunk_page(&base_slug, &title, &sanitized);
-
-        // Check if every chunk already matches its stored SHA-256.
-        let mut all_unchanged = true;
-        let mut keep_slugs = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
-            keep_slugs.push(chunk.slug.clone());
-            let want_sha = workflow_core::sha256_hex(chunk.body.as_bytes());
-            if store.get_page_sha256(project_id, &chunk.slug)? != Some(want_sha) {
-                all_unchanged = false;
-            }
-        }
-        if all_unchanged {
-            let pruned = store.prune_stale_children(project_id, &base_slug, &keep_slugs)?;
-            if pruned.is_empty() {
-                report.unchanged += 1;
-                continue;
-            }
-        }
-
-        let mut doc_changed = false;
-        let child_links: Option<Vec<PageLinkInput>> = if chunks.len() > 1 {
-            Some(
-                chunks[1..]
-                    .iter()
-                    .map(|c| PageLinkInput {
-                        link_kind: LinkKind::Page,
-                        relation: LinkRelation::Child,
-                        target_project_id: Some(project_id.to_string()),
-                        target_slug: Some(c.slug.clone()),
-                        target_ref: None,
-                        label: Some(c.title.clone()),
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let outcome = store.upsert_page(UpsertPage {
-                project_id: project_id.to_string(),
-                slug: chunk.slug,
-                parent_slug: chunk.parent_slug,
-                kind: PageKind::Architecture,
-                title: chunk.title,
-                body: chunk.body,
-                source: PageSource::Bootstrap,
-                source_ref: Some(rel_path.clone()),
-                actor_id: Some("system:bootstrap".to_string()),
-                actor_role: Some(AuthorRole::System),
-                links: if idx == 0 { child_links.clone() } else { None },
-            })?;
-            if !outcome.unchanged {
-                doc_changed = true;
-                report.pages.push(outcome.page);
-            }
-            report.evicted.extend(outcome.evicted);
-        }
-        let _ = store.prune_stale_children(project_id, &base_slug, &keep_slugs)?;
-        if doc_changed {
-            report.ingested += 1;
-        } else {
-            report.unchanged += 1;
         }
     }
 
-    Ok(report)
+    ingest_bootstrap_docs(store, project_id, docs, rejected, extra_scanned)
 }
 
 fn path_exists_or_symlink(path: &Path) -> bool {
@@ -237,7 +275,7 @@ fn refuse_accounts_path(path: &Path, extra_denied_dir: Option<&Path>) -> Result<
     Ok(())
 }
 
-fn crate_doc_slug(crate_name: &str) -> Result<String, KbError> {
+pub fn crate_doc_slug(crate_name: &str) -> Result<String, KbError> {
     let lowered = crate_name.to_ascii_lowercase();
     let slug = format!("crates/{lowered}/architecture");
     validate_slug(&slug)?;

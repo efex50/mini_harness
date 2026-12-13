@@ -24,6 +24,7 @@ use crate::tools::browser::{BROWSER_TOOL, BrowserSlot};
 use crate::tools::container::{CONTAINER_RUN_TOOL, run_container_tool, workspace_project_id};
 use crate::tools::design::DesignCapture;
 use crate::tools::edit::{EditArgs, run_edit_skill, write_atomic, write_atomic_skill};
+use crate::tools::knowledge::{run_knowledge, with_knowledge_sink};
 use crate::tools::read::read_raw_slice;
 use crate::tools::scope::run_scope_request_for;
 use crate::tools::shell::TerminalManager;
@@ -31,9 +32,9 @@ use crate::tools::subagent_broker::{self, EscalationBinding, EscalationContext};
 use crate::tools::tg_reply::{run_tg_reply, with_tg_reply};
 use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL, run_web_tool};
 use crate::tools::{
-    AdvisorRuntime, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, RemoteSubagentTarget, SCOPE_REQUEST_TOOL,
-    SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, TgReplySink, ToolResult, WorkspaceGuard,
-    execute_tool_with_allowed,
+    AdvisorRuntime, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, KNOWLEDGE_TOOL, KnowledgeSink,
+    RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, TgReplySink,
+    ToolResult, WorkspaceGuard, execute_tool_with_allowed,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +124,7 @@ pub struct CallbackHandler {
     escalation: StdMutex<Option<EscalationBinding>>,
     design: StdMutex<Option<Arc<DesignCapture>>>,
     tg_reply: Option<Arc<dyn TgReplySink>>,
+    knowledge: Option<Arc<dyn KnowledgeSink>>,
     turn_assistant_buf: Arc<Mutex<String>>,
     history_recorder: Option<(HistoryStore, Arc<RwLock<String>>)>,
     subagent_depth: usize,
@@ -183,6 +185,7 @@ impl CallbackHandler {
             escalation: StdMutex::new(None),
             design: StdMutex::new(None),
             tg_reply: None,
+            knowledge: None,
             turn_assistant_buf,
             history_recorder,
             subagent_depth,
@@ -284,6 +287,21 @@ impl CallbackHandler {
         self.tg_reply.is_some()
     }
 
+    /// Attaches an explicit server-scoped knowledge sink (`None` disables `knowledge`).
+    pub fn with_knowledge(mut self, sink: Option<Arc<dyn KnowledgeSink>>) -> Self {
+        if sink.is_some() {
+            self.extra_tools.insert(KNOWLEDGE_TOOL);
+        } else {
+            self.extra_tools.remove(KNOWLEDGE_TOOL);
+        }
+        self.knowledge = sink;
+        self
+    }
+
+    pub fn has_knowledge(&self) -> bool {
+        self.knowledge.is_some()
+    }
+
     /// Skills `skill_read` serves; only reachable when the tool is among the extra tools.
     pub fn set_skill_index(&self, index: Arc<SkillIndex>) {
         self.skills
@@ -360,6 +378,9 @@ impl CallbackHandler {
     fn is_tool_allowed(&self, name: &str) -> bool {
         if name == TELEGRAM_REPLY_TOOL {
             return self.tg_reply.is_some() && self.extra_tools.contains(name);
+        }
+        if name == KNOWLEDGE_TOOL {
+            return self.knowledge.is_some() && self.extra_tools.contains(name);
         }
         if EXTRA_TOOL_NAMES.contains(&name) {
             return self.extra_tools.contains(name);
@@ -1238,15 +1259,18 @@ impl CallbackHandler {
                         task,
                         with_tg_reply(
                             None,
-                            Box::pin(execute_tool_with_allowed(
-                                &self.guard,
-                                &name,
-                                arguments.clone(),
-                                self.subagent_depth,
-                                remote_target,
-                                self.advisor_runtime.clone(),
-                                parent_allowed_tools,
-                            )),
+                            with_knowledge_sink(
+                                None,
+                                Box::pin(execute_tool_with_allowed(
+                                    &self.guard,
+                                    &name,
+                                    arguments.clone(),
+                                    self.subagent_depth,
+                                    remote_target,
+                                    self.advisor_runtime.clone(),
+                                    parent_allowed_tools,
+                                )),
+                            ),
                         ),
                     ),
                 ),
@@ -1415,11 +1439,37 @@ impl CallbackHandler {
         json!({ "output": res.output, "isError": res.is_error })
     }
 
+    /// `knowledge` tool routed through the Middle Manager's server-scoped sink.
+    async fn handle_knowledge(&self, name: String, arguments: &Value) -> Value {
+        let res = match &self.knowledge {
+            Some(sink) => run_knowledge(sink.as_ref(), arguments).await,
+            None => ToolResult::err("knowledge is not enabled for this session"),
+        };
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let summary = if res.is_error {
+            truncate_chars(&res.output, 120)
+        } else {
+            format!("knowledge:{action}")
+        };
+        self.emit(HarnessEvent::HarnessToolExecuted {
+            name,
+            summary,
+            is_error: res.is_error,
+        });
+        json!({ "output": res.output, "isError": res.is_error })
+    }
+
     /// The opt-in tools: `scope_request`, `container_run`, the web tools, the design tools,
-    /// `skill_read`, and `telegram_reply`.
+    /// `skill_read`, `telegram_reply`, and `knowledge`.
     async fn handle_extra_tool(&self, name: String, arguments: Value, plan_mode: bool) -> Value {
         if name == TELEGRAM_REPLY_TOOL {
             return self.handle_tg_reply(name, &arguments).await;
+        }
+        if name == KNOWLEDGE_TOOL {
+            return self.handle_knowledge(name, &arguments).await;
         }
         if name == SKILL_READ_TOOL {
             return self.handle_skill_read(name, &arguments);

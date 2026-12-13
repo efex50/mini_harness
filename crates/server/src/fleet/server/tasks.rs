@@ -260,6 +260,9 @@ impl FleetState {
                 .map(|p| p.podman_limits.clamped())
                 .unwrap_or_default(),
             origin: origin.filter(|_| worker.caps().tg_relay),
+            knowledge_enabled: project.is_some()
+                && worker.caps().knowledge_relay
+                && self.main_hub().is_some(),
             allow_outside_workspace: project.as_ref().is_some_and(|p| {
                 self.projects
                     .effective_allow_outside_workspace(&p.project_id)

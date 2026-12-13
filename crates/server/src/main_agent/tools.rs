@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
-use harness_core::fleet::proto::ProbeOutcome;
+use harness_core::fleet::proto::{FILE_CHUNK_BYTES, ProbeOutcome, b64_decode};
 use harness_core::fleet::redact::redact_secrets;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,9 +27,10 @@ use crate::fleet::audit::AuditActor;
 use crate::fleet::store_util::now_unix;
 use crate::fleet::tokens::AdminLevel;
 use crate::knowledge::{
-    AuthorRole, LinkKind, LinkRelation, PageKind, PageLinkInput, PageSource,
-    SOFT_SPLIT_WARNING_BYTES, UpsertPage, bootstrap_project_docs, escape_data_close,
-    format_knowledge_page_block, sanitize_actor_id, validate_project_id, validate_slug,
+    AuthorRole, BootstrapDocInput, LinkKind, LinkRelation, MAX_BOOTSTRAP_FILE_BYTES,
+    MAX_BOOTSTRAP_FILES, PageKind, PageLinkInput, PageSource, SOFT_SPLIT_WARNING_BYTES, UpsertPage,
+    bootstrap_project_docs, crate_doc_slug, escape_data_close, format_knowledge_page_block,
+    ingest_bootstrap_docs, sanitize_actor_id, validate_project_id, validate_slug,
 };
 use crate::projects::{ProjectSpec, ProjectStatus};
 use crate::provision::{Profile, ProvisionKind};
@@ -1193,9 +1194,9 @@ impl MainAgentHub {
             .await
     }
 
-    /// Executes a knowledge base call on behalf of a project's Middle Manager, automatically
-    /// scoping/defaulting `project_id` and recording server-derived `AuthorRole::Manager`
-    /// attribution without human approval prompts.
+    /// Executes a knowledge base call on behalf of a project's Middle Manager, strictly
+    /// isolating `project_id` (and `target_project_id`) to the server-derived project and
+    /// recording `AuthorRole::Manager` attribution without human approval prompts.
     pub async fn manager_knowledge_call(
         &self,
         project_id: &str,
@@ -1207,11 +1208,6 @@ impl MainAgentHub {
         let obj = scoped
             .as_object_mut()
             .ok_or_else(|| anyhow!("knowledge arguments must be a JSON object"))?;
-        let act = obj
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
         match obj.get("project_id") {
             None | Some(Value::Null) => {
                 obj.insert("project_id".to_string(), json!(project_id));
@@ -1220,16 +1216,24 @@ impl MainAgentHub {
                 obj.insert("project_id".to_string(), json!(project_id));
             }
             Some(Value::String(other)) if other != project_id => {
-                if matches!(
-                    act.as_str(),
-                    "upsert" | "link" | "unlink" | "delete" | "refresh"
-                ) {
-                    bail!(
-                        "manager for project `{project_id}` cannot mutate knowledge in project `{other}`"
-                    );
-                }
+                bail!(
+                    "manager for project `{project_id}` cannot access knowledge in project `{other}`"
+                );
             }
-            _ => {}
+            Some(Value::String(_)) => {}
+            Some(_) => {
+                bail!("invalid `project_id`: expected string");
+            }
+        }
+        match obj.get("target_project_id") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s.trim().is_empty() || s == project_id => {}
+            Some(Value::String(other)) => {
+                bail!("manager for project `{project_id}` cannot link across to project `{other}`");
+            }
+            Some(_) => {
+                bail!("invalid `target_project_id`: expected string");
+            }
         }
         let default_mgr = format!("manager:{project_id}");
         let actor_id = sanitize_actor_id(
@@ -1505,35 +1509,40 @@ impl MainAgentHub {
                     .projects
                     .get(&project_id)
                     .ok_or_else(|| anyhow!("unknown project `{project_id}`"))?;
-                let worker_cwd = self
+                let local_root = self
                     .core
                     .list_workers()
                     .into_iter()
                     .find(|w| w.id == project.worker_id)
                     .and_then(|w| w.cwd)
                     .filter(|c| !c.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "worker `{}` has no known local cwd for project `{project_id}`",
-                            project.worker_id
-                        )
-                    })?;
-                let project_root = if project.subdir == "." || project.subdir.is_empty() {
-                    PathBuf::from(&worker_cwd)
+                    .map(|worker_cwd| {
+                        if project.subdir == "." || project.subdir.is_empty() {
+                            PathBuf::from(&worker_cwd)
+                        } else {
+                            PathBuf::from(&worker_cwd).join(&project.subdir)
+                        }
+                    })
+                    .filter(|p| p.is_dir());
+
+                let report = if let Some(project_root) = local_root {
+                    let pid = project_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        bootstrap_project_docs(&kb, &pid, &project_root)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("knowledge refresh task failed: {e}"))??
                 } else {
-                    PathBuf::from(&worker_cwd).join(&project.subdir)
+                    let (docs, rejected, extra_scanned) = self
+                        .fetch_remote_bootstrap_docs(&project.worker_id, &project.subdir)
+                        .await?;
+                    let pid = project_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        ingest_bootstrap_docs(&kb, &pid, docs, rejected, extra_scanned)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("knowledge refresh task failed: {e}"))??
                 };
-                if !project_root.is_dir() {
-                    bail!(
-                        "project root for `{project_id}` is not accessible locally on this server"
-                    );
-                }
-                let pid = project_id.clone();
-                let report = tokio::task::spawn_blocking(move || {
-                    bootstrap_project_docs(&kb, &pid, &project_root)
-                })
-                .await
-                .map_err(|e| anyhow!("knowledge refresh task failed: {e}"))??;
                 for ev in &report.evicted {
                     self.core.audit.ok(
                         "kb.evict",
@@ -1578,6 +1587,226 @@ impl MainAgentHub {
             }
             other => bail!("unknown knowledge action `{other}`"),
         }
+    }
+
+    /// Fetches `architecture.md` and `crates/*/architecture.md` from a remote worker via its
+    /// `files/list` and `files/read` RPCs, honoring `project.subdir`, rejecting symlinks, and
+    /// enforcing [`MAX_BOOTSTRAP_FILE_BYTES`] and [`MAX_BOOTSTRAP_FILES`].
+    async fn fetch_remote_bootstrap_docs(
+        &self,
+        worker_id: &str,
+        subdir: &str,
+    ) -> anyhow::Result<(Vec<BootstrapDocInput>, Vec<String>, usize)> {
+        let base = subdir.trim().trim_matches('/');
+        let join_remote = |rel: &str| -> String {
+            if base.is_empty() || base == "." {
+                rel.to_string()
+            } else if rel.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}/{rel}")
+            }
+        };
+
+        let root_listing = self
+            .core
+            .worker_file_list(worker_id, &join_remote(""))
+            .await
+            .map_err(|(_, msg)| {
+                anyhow!(
+                    "remote knowledge refresh failed to list root on worker `{worker_id}`: {msg}"
+                )
+            })?;
+        let root_entries = root_listing
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut candidates: Vec<(String, String, String)> = Vec::new();
+        let mut rejected: Vec<String> = Vec::new();
+        let mut extra_scanned = 0usize;
+
+        if let Some(entry) = root_entries
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some("architecture.md"))
+        {
+            match entry.get("kind").and_then(Value::as_str) {
+                Some("file") => {
+                    let size = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
+                    if size > MAX_BOOTSTRAP_FILE_BYTES {
+                        extra_scanned += 1;
+                        rejected.push(format!(
+                            "architecture.md: exceeds max size ({size} > {MAX_BOOTSTRAP_FILE_BYTES} bytes)"
+                        ));
+                    } else {
+                        candidates.push((
+                            "architecture".to_string(),
+                            "architecture.md".to_string(),
+                            join_remote("architecture.md"),
+                        ));
+                    }
+                }
+                Some("symlink") => {
+                    extra_scanned += 1;
+                    rejected.push("architecture.md: refusing symlinked architecture doc".into());
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(crates_entry) = root_entries
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some("crates"))
+        {
+            match crates_entry.get("kind").and_then(Value::as_str) {
+                Some("symlink") => {
+                    rejected.push("crates: refusing symlink directory".to_string());
+                }
+                Some("dir") => {
+                    let crates_listing = self
+                        .core
+                        .worker_file_list(worker_id, &join_remote("crates"))
+                        .await
+                        .map_err(|(_, msg)| {
+                            anyhow!(
+                                "remote knowledge refresh failed to list crates/ on worker `{worker_id}`: {msg}"
+                            )
+                        })?;
+                    let mut crate_entries: Vec<(String, String)> = crates_listing
+                        .get("entries")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| {
+                            let name = e.get("name").and_then(Value::as_str)?.to_string();
+                            let kind = e.get("kind").and_then(Value::as_str)?.to_string();
+                            Some((name, kind))
+                        })
+                        .collect();
+                    crate_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+                    for (name, kind) in crate_entries {
+                        if candidates.len() >= MAX_BOOTSTRAP_FILES {
+                            break;
+                        }
+                        if kind == "symlink" {
+                            rejected.push(format!("crates/{name}: refusing symlink directory"));
+                            continue;
+                        }
+                        if kind != "dir" {
+                            continue;
+                        }
+                        let crate_rel = format!("crates/{name}");
+                        let Ok(sub_listing) = self
+                            .core
+                            .worker_file_list(worker_id, &join_remote(&crate_rel))
+                            .await
+                        else {
+                            continue;
+                        };
+                        let Some(doc_entry) = sub_listing
+                            .get("entries")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find(|e| {
+                                    e.get("name").and_then(Value::as_str) == Some("architecture.md")
+                                })
+                            })
+                        else {
+                            continue;
+                        };
+                        let rel = format!("crates/{name}/architecture.md");
+                        match doc_entry.get("kind").and_then(Value::as_str) {
+                            Some("symlink") => {
+                                extra_scanned += 1;
+                                rejected
+                                    .push(format!("{rel}: refusing symlinked architecture doc"));
+                            }
+                            Some("file") => {
+                                let size =
+                                    doc_entry.get("size").and_then(Value::as_u64).unwrap_or(0);
+                                if size > MAX_BOOTSTRAP_FILE_BYTES {
+                                    extra_scanned += 1;
+                                    rejected.push(format!(
+                                        "{rel}: exceeds max size ({size} > {MAX_BOOTSTRAP_FILE_BYTES} bytes)"
+                                    ));
+                                    continue;
+                                }
+                                match crate_doc_slug(&name) {
+                                    Ok(slug) => {
+                                        candidates.push((slug, rel.clone(), join_remote(&rel)))
+                                    }
+                                    Err(err) => rejected.push(format!("{rel}: {err}")),
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut docs = Vec::new();
+        for (base_slug, rel_path, remote_path) in candidates.into_iter().take(MAX_BOOTSTRAP_FILES) {
+            match self
+                .read_remote_bootstrap_file(worker_id, &remote_path)
+                .await
+            {
+                Ok(raw_text) => docs.push(BootstrapDocInput {
+                    base_slug,
+                    rel_path,
+                    raw_text,
+                }),
+                Err(err) => {
+                    extra_scanned += 1;
+                    rejected.push(format!("{rel_path}: {err}"));
+                }
+            }
+        }
+
+        Ok((docs, rejected, extra_scanned))
+    }
+
+    async fn read_remote_bootstrap_file(
+        &self,
+        worker_id: &str,
+        remote_path: &str,
+    ) -> anyhow::Result<String> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut offset: u64 = 0;
+        loop {
+            let remaining = (MAX_BOOTSTRAP_FILE_BYTES + 1).saturating_sub(buf.len() as u64);
+            if remaining == 0 {
+                bail!("architecture doc exceeds max size ({MAX_BOOTSTRAP_FILE_BYTES} bytes)");
+            }
+            let chunk_len = usize::try_from(remaining)
+                .unwrap_or(FILE_CHUNK_BYTES)
+                .min(FILE_CHUNK_BYTES);
+            let res = self
+                .core
+                .worker_file_read(worker_id, remote_path, offset, chunk_len)
+                .await
+                .map_err(|(_, msg)| anyhow!("files/read failed: {msg}"))?;
+            let b64 = res
+                .get("b64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing b64 in files/read response"))?;
+            let chunk =
+                b64_decode(b64).ok_or_else(|| anyhow!("invalid base64 in files/read response"))?;
+            let chunk_n = chunk.len() as u64;
+            buf.extend_from_slice(&chunk);
+            if buf.len() as u64 > MAX_BOOTSTRAP_FILE_BYTES {
+                bail!("architecture doc exceeds max size ({MAX_BOOTSTRAP_FILE_BYTES} bytes)");
+            }
+            let eof = res.get("eof").and_then(Value::as_bool).unwrap_or(false);
+            if eof || chunk_n == 0 {
+                break;
+            }
+            offset = offset.saturating_add(chunk_n);
+        }
+        String::from_utf8(buf).map_err(|_| anyhow!("architecture doc is not valid UTF-8"))
     }
 
     fn bug_report_tool(

@@ -187,15 +187,18 @@ pub(super) async fn open_advisor_session(
         advisor_target.advisor = None;
         crate::tools::tg_reply::with_tg_reply(
             None,
-            Box::pin(AcpSession::connect_remote_target(
-                &advisor_target,
-                Some(adv_backend),
-                &adv_cfg,
-                sub_guard,
-                ev_tx,
-                false,
-                current_depth + 1,
-            )),
+            crate::tools::knowledge::with_knowledge_sink(
+                None,
+                Box::pin(AcpSession::connect_remote_target(
+                    &advisor_target,
+                    Some(adv_backend),
+                    &adv_cfg,
+                    sub_guard,
+                    ev_tx,
+                    false,
+                    current_depth + 1,
+                )),
+            ),
         )
         .await
         .with_context(|| {
@@ -208,9 +211,12 @@ pub(super) async fn open_advisor_session(
         let extra_env = [(DEPTH_ENV.to_string(), (current_depth + 1).to_string())];
         crate::tools::tg_reply::with_tg_reply(
             None,
-            Box::pin(AcpSession::connect_local_with_env(
-                &adv_cfg, sub_guard, ev_tx, false, &extra_env,
-            )),
+            crate::tools::knowledge::with_knowledge_sink(
+                None,
+                Box::pin(AcpSession::connect_local_with_env(
+                    &adv_cfg, sub_guard, ev_tx, false, &extra_env,
+                )),
+            ),
         )
         .await
         .with_context(|| format!("failed to launch `{adv_backend}` advisor"))?

@@ -17,7 +17,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use bootstrap::{
-    BootstrapReport, MAX_BOOTSTRAP_FILE_BYTES, MAX_BOOTSTRAP_FILES, bootstrap_project_docs,
+    BootstrapDocInput, BootstrapReport, MAX_BOOTSTRAP_FILE_BYTES, MAX_BOOTSTRAP_FILES,
+    bootstrap_project_docs, crate_doc_slug, ingest_bootstrap_docs,
 };
 pub use chunk::{ChunkedPage, chunk_page, split_body, split_markdown};
 pub use sanitize::{

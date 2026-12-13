@@ -31,9 +31,9 @@ use crate::tools::subagent_broker;
 use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
 use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
 use crate::tools::{
-    DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, HARNESS_MCP_SERVER_NAME, MCP_EXTRA_TOOLS_ENV,
-    RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, WorkspaceGuard,
-    parse_extra_tools,
+    DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, HARNESS_MCP_SERVER_NAME, KNOWLEDGE_TOOL,
+    MCP_EXTRA_TOOLS_ENV, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL,
+    TELEGRAM_REPLY_TOOL, WorkspaceGuard, parse_extra_tools,
 };
 use crate::usage::{self, UsageKind};
 use harness_core::net_policy::{NetPolicy, PodmanPolicy};
@@ -337,14 +337,17 @@ impl AcpSession {
             let process = Arc::clone(lease.proc());
             let base = match primer {
                 Some(p) if config.resume_session.is_none() && process.can_fork() => {
-                    // The base is shared by forks of any role: it carries no skills or tg_reply.
+                    // The base is shared by forks of any role: it carries no skills, tg_reply, or knowledge.
                     crate::tools::tg_reply::with_tg_reply(
                         None,
-                        crate::skills::with_skill_index(
+                        crate::tools::knowledge::with_knowledge_sink(
                             None,
-                            Box::pin(Self::ensure_fork_base(
-                                &process, config, &guard, extra_env, p,
-                            )),
+                            crate::skills::with_skill_index(
+                                None,
+                                Box::pin(Self::ensure_fork_base(
+                                    &process, config, &guard, extra_env, p,
+                                )),
+                            ),
                         ),
                     )
                     .await
@@ -404,16 +407,19 @@ impl AcpSession {
         let warmed = async {
             let base = crate::tools::tg_reply::with_tg_reply(
                 None,
-                Box::pin(Self::open_on(
-                    process,
-                    &base_config,
-                    guard.clone(),
-                    events,
-                    false,
-                    extra_env,
+                crate::tools::knowledge::with_knowledge_sink(
                     None,
-                    None,
-                )),
+                    Box::pin(Self::open_on(
+                        process,
+                        &base_config,
+                        guard.clone(),
+                        events,
+                        false,
+                        extra_env,
+                        None,
+                        None,
+                    )),
+                ),
             )
             .await?;
             base.mark_subagent();
@@ -487,16 +493,19 @@ impl AcpSession {
         let canonical_tools = effective_allowed_tools(config);
         let context = subagent_broker::current_escalation_context();
         let tg_reply = crate::tools::tg_reply::current_tg_reply();
+        let knowledge = crate::tools::knowledge::current_knowledge_sink();
         let mut extra_tools = session_extra_tools(config, extra_env, context.is_some());
         offer_container_run(config, &mut extra_tools, &guard);
         offer_web_tools(config, extra_env, &mut extra_tools, &guard);
         offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
+        offer_knowledge(config, &mut extra_tools, knowledge.is_some());
         let skills = offer_skill_read(
             config,
             &mut extra_tools,
             crate::skills::current_skill_index(),
         );
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
+        let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
         let handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
@@ -512,6 +521,7 @@ impl AcpSession {
             .with_allowed_tools(canonical_tools.clone())
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
+            .with_knowledge(effective_knowledge)
             .with_escalation_context(context)
             .with_advisor_policy(advisor)
             .with_usage_stats(Arc::clone(&usage))
@@ -927,8 +937,10 @@ impl AcpSession {
         let canonical_tools = effective_allowed_tools(config);
         let context = subagent_broker::current_escalation_context();
         let tg_reply = crate::tools::tg_reply::current_tg_reply();
+        let knowledge = crate::tools::knowledge::current_knowledge_sink();
         let mut extra_tools = session_extra_tools(config, &[], context.is_some());
         offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
+        offer_knowledge(config, &mut extra_tools, knowledge.is_some());
         if !config.disable_mcp
             && crate::skills::current_skill_index().is_some_and(|idx| !idx.is_empty())
             && !extra_tools.contains(&crate::tools::SKILL_READ_TOOL)
@@ -936,6 +948,7 @@ impl AcpSession {
             extra_tools.push(crate::tools::SKILL_READ_TOOL);
         }
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
+        let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
         let client_cwd = guard.root().to_string_lossy().into_owned();
         let mut hello = json!({
             "type": "hello",
@@ -1060,6 +1073,7 @@ impl AcpSession {
             .with_allowed_tools(canonical_tools.clone())
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
+            .with_knowledge(effective_knowledge)
             .with_escalation_context(context)
             .with_remote_target(Some(child_remote_target))
             .with_advisor_policy(target.advisor.clone())
@@ -1302,6 +1316,11 @@ impl AcpSession {
     /// True when this session exposes `telegram_reply`.
     pub fn has_tg_reply(&self) -> bool {
         self.extra_tools.contains(&TELEGRAM_REPLY_TOOL) && self.handler.has_tg_reply()
+    }
+
+    /// True when this session exposes `knowledge`.
+    pub fn has_knowledge(&self) -> bool {
+        self.extra_tools.contains(&KNOWLEDGE_TOOL) && self.handler.has_knowledge()
     }
 
     /// Provenance: ids of the skills loaded by this session.
@@ -1878,6 +1897,8 @@ fn session_extra_tools(
         *t != CONTAINER_RUN_TOOL
             // Only `offer_tg_reply` may add it, when a TgReplySink is attached.
             && *t != TELEGRAM_REPLY_TOOL
+            // Only `offer_knowledge` may add it, when a KnowledgeSink is attached.
+            && *t != KNOWLEDGE_TOOL
             // Only `offer_web_tools` may add these, after checking the project policy.
             && !matches!(*t, WEB_SEARCH_TOOL | WEB_FETCH_TOOL | BROWSER_TOOL)
             && (*t != SCOPE_REQUEST_TOOL
@@ -1897,6 +1918,20 @@ fn offer_tg_reply(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_tg_
         .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
     if has_tg_reply && !no_mcp && !is_design {
         tools.push(TELEGRAM_REPLY_TOOL);
+    }
+}
+
+/// Adds `knowledge` only when a [`crate::tools::KnowledgeSink`] is attached to this session.
+/// Withheld when MCP is disabled, the toolset is empty, or the session is design-only.
+fn offer_knowledge(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_knowledge: bool) {
+    tools.retain(|t| *t != KNOWLEDGE_TOOL);
+    let no_mcp =
+        config.disable_mcp || matches!(effective_allowed_tools(config).as_deref(), Some([]));
+    let is_design = tools
+        .iter()
+        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
+    if has_knowledge && !no_mcp && !is_design {
+        tools.push(KNOWLEDGE_TOOL);
     }
 }
 

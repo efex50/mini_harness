@@ -308,6 +308,9 @@ pub struct WorkerCaps {
     /// Worker honors `RunTaskParams.origin` and may send [`TG_SEND`] requests.
     #[serde(default)]
     pub tg_relay: bool,
+    /// Worker honors `RunTaskParams.knowledge_enabled` and may send [`KNOWLEDGE_CALL`] requests.
+    #[serde(default)]
+    pub knowledge_relay: bool,
     /// Worker answers [`PROBE_SUBDIR`] requests.
     #[serde(default)]
     pub probe_subdir: bool,
@@ -524,6 +527,9 @@ pub struct RunTaskParams {
     /// Opaque reply handle for [`TG_SEND`]; requires `WorkerCaps.tg_relay`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<OriginRef>,
+    /// True when the worker should expose the `knowledge` MCP tool backed by [`KNOWLEDGE_CALL`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub knowledge_enabled: bool,
     /// Human-authored project escape flag; only effective when the worker also opted in with `--allow-outside-workspace`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_outside_workspace: bool,
@@ -534,6 +540,8 @@ pub const TG_RELAY_MAX_CHARS: usize = 3500;
 
 /// Worker -> server request method carrying [`TgSendParams`].
 pub const TG_SEND: &str = "fleet/tg_send";
+/// Worker -> server request method carrying [`KnowledgeCallParams`].
+pub const KNOWLEDGE_CALL: &str = "fleet/knowledge_call";
 /// Server -> worker request method carrying [`ProbeSubdirParams`].
 pub const PROBE_SUBDIR: &str = "worker/probe_subdir";
 
@@ -633,6 +641,43 @@ pub enum TgSendError {
     RateLimited { retry_after_secs: u32 },
     TooLarge,
     Unavailable,
+}
+
+/// Worker -> server [`KNOWLEDGE_CALL`] request.
+///
+/// The server derives `project_id` strictly from its active task entry for
+/// `(authenticated worker_id, conn_id, task_id, ticket)` — never from the model or worker args.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeCallParams {
+    pub req_id: u64,
+    pub task_id: String,
+    pub ticket: String,
+    pub args: serde_json::Value,
+}
+
+impl std::fmt::Debug for KnowledgeCallParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KnowledgeCallParams")
+            .field("req_id", &self.req_id)
+            .field("task_id", &self.task_id)
+            .field("ticket", &"…")
+            .field("args", &self.args)
+            .finish()
+    }
+}
+
+/// Server -> worker reply to [`KNOWLEDGE_CALL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeCallResult {
+    pub req_id: u64,
+    pub outcome: KnowledgeCallOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum KnowledgeCallOutcome {
+    Ok { text: String },
+    Err { message: String },
 }
 
 /// Server -> worker [`PROBE_SUBDIR`] request.
@@ -1905,6 +1950,29 @@ mod tests {
             create: true,
         };
         assert_eq!(roundtrip(&probe_create), probe_create);
+
+        let kb_call = KnowledgeCallParams {
+            req_id: 10,
+            task_id: "t-42".to_string(),
+            ticket: "secret_ticket_12345".to_string(),
+            args: json!({ "action": "index" }),
+        };
+        assert_eq!(roundtrip(&kb_call), kb_call);
+        assert!(!format!("{kb_call:?}").contains("secret_ticket_12345"));
+        for outcome in [
+            KnowledgeCallOutcome::Ok {
+                text: "ok".to_string(),
+            },
+            KnowledgeCallOutcome::Err {
+                message: "forbidden".to_string(),
+            },
+        ] {
+            let result = KnowledgeCallResult {
+                req_id: 10,
+                outcome,
+            };
+            assert_eq!(roundtrip(&result), result);
+        }
 
         for outcome in [
             ProbeOutcome::Ok { is_dir: true },

@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use harness_core::fleet::proto::{
-    PROBE_SUBDIR, ProbeOutcome, ProbeSubdirParams, ProbeSubdirResult, TG_RELAY_MAX_CHARS,
-    TgSendError, TgSendOutcome, TgSendParams, TgSendResult, digest_hex,
+    KnowledgeCallOutcome, KnowledgeCallParams, KnowledgeCallResult, PROBE_SUBDIR, ProbeOutcome,
+    ProbeSubdirParams, ProbeSubdirResult, TG_RELAY_MAX_CHARS, TgSendError, TgSendOutcome,
+    TgSendParams, TgSendResult, constant_time_eq, digest_hex,
 };
 use harness_core::fleet::redact::redact_secrets;
 use serde_json::{Value, json};
@@ -29,6 +30,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn encode_tg_send_result(req_id: u64, outcome: TgSendOutcome) -> Value {
     serde_json::to_value(TgSendResult { req_id, outcome }).unwrap_or(Value::Null)
+}
+
+fn encode_knowledge_result(req_id: u64, outcome: KnowledgeCallOutcome) -> Value {
+    serde_json::to_value(KnowledgeCallResult { req_id, outcome }).unwrap_or(Value::Null)
 }
 
 impl FleetState {
@@ -131,6 +136,86 @@ impl FleetState {
         }
 
         encode_tg_send_result(parsed.req_id, outcome)
+    }
+
+    /// Handles an inbound worker `fleet/knowledge_call` JSON-RPC request.
+    ///
+    /// Security contract:
+    /// - Worker identity and connection come strictly from the authenticated `worker` handle.
+    /// - `project_id` is derived exclusively from the active `TaskEntry` bound to
+    ///   `(worker.info.id, worker.conn_id, parsed.task_id, parsed.ticket)` — NEVER from the
+    ///   model or worker arguments.
+    pub(super) async fn handle_knowledge_call(
+        &self,
+        worker: &WorkerHandle,
+        params: Value,
+    ) -> Value {
+        let fallback_req_id = params.get("req_id").and_then(Value::as_u64).unwrap_or(0);
+        let Ok(parsed) = serde_json::from_value::<KnowledgeCallParams>(params) else {
+            return encode_knowledge_result(
+                fallback_req_id,
+                KnowledgeCallOutcome::Err {
+                    message: "invalid fleet/knowledge_call parameters".to_string(),
+                },
+            );
+        };
+
+        let project_id = {
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = tasks.get(&parsed.task_id) else {
+                return encode_knowledge_result(
+                    parsed.req_id,
+                    KnowledgeCallOutcome::Err {
+                        message: "knowledge call forbidden: unknown or finished task".to_string(),
+                    },
+                );
+            };
+            if entry.worker_id != worker.info.id
+                || entry.worker_conn_id != worker.conn_id
+                || !constant_time_eq(entry.ticket.as_bytes(), parsed.ticket.as_bytes())
+            {
+                return encode_knowledge_result(
+                    parsed.req_id,
+                    KnowledgeCallOutcome::Err {
+                        message: "knowledge call forbidden: invalid task credentials".to_string(),
+                    },
+                );
+            }
+            match &entry.project_id {
+                Some(pid) => pid.clone(),
+                None => {
+                    return encode_knowledge_result(
+                        parsed.req_id,
+                        KnowledgeCallOutcome::Err {
+                            message: "knowledge call forbidden: task is not bound to a project"
+                                .to_string(),
+                        },
+                    );
+                }
+            }
+        };
+
+        let Some(hub) = self.main_hub() else {
+            return encode_knowledge_result(
+                parsed.req_id,
+                KnowledgeCallOutcome::Err {
+                    message: "knowledge base is unavailable".to_string(),
+                },
+            );
+        };
+
+        match hub
+            .manager_knowledge_call(&project_id, None, &parsed.args)
+            .await
+        {
+            Ok(text) => encode_knowledge_result(parsed.req_id, KnowledgeCallOutcome::Ok { text }),
+            Err(err) => encode_knowledge_result(
+                parsed.req_id,
+                KnowledgeCallOutcome::Err {
+                    message: redact_secrets(&format!("{err:#}")),
+                },
+            ),
+        }
     }
 
     /// Probes `subdir` relative to `worker_id`'s root via `worker/probe_subdir`.

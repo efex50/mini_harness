@@ -436,15 +436,18 @@ async fn handle(
         parent_account,
         crate::tools::tg_reply::with_tg_reply(
             None,
-            runner(ForwardedRun {
-                spec,
-                workspace_root: root,
-                allow_outside: granted && params["allow_outside"].as_bool() == Some(true),
-                task_id: ticket.id(),
-                depth: ticket.depth(),
-                allowed_tools,
-                progress_tx: Some(progress_tx),
-            }),
+            crate::tools::knowledge::with_knowledge_sink(
+                None,
+                runner(ForwardedRun {
+                    spec,
+                    workspace_root: root,
+                    allow_outside: granted && params["allow_outside"].as_bool() == Some(true),
+                    task_id: ticket.id(),
+                    depth: ticket.depth(),
+                    allowed_tools,
+                    progress_tx: Some(progress_tx),
+                }),
+            ),
         ),
     );
     let cancelled = ticket.cancelled();

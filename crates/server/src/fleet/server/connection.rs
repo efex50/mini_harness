@@ -1517,8 +1517,8 @@ where
         workers.insert(hello.id.clone(), Arc::clone(&handle));
     }
 
-    // 1. Request guard: allow only `fleet/permission_request` and `fleet/tg_send` from workers;
-    // reject everything else.
+    // 1. Request guard: allow only `fleet/permission_request`, `fleet/tg_send`, and
+    // `fleet/knowledge_call` from workers; reject everything else.
     let guard_state = Arc::clone(&state);
     let guard_worker = Arc::clone(&handle);
     let req_guard_task = tokio::spawn(async move {
@@ -1535,6 +1535,13 @@ where
                 let wk = Arc::clone(&guard_worker);
                 tokio::spawn(async move {
                     let val = st.handle_tg_send(&wk, req.params).await;
+                    let _ = req.responder.ok(val).await;
+                });
+            } else if req.method == harness_core::fleet::proto::KNOWLEDGE_CALL {
+                let st = Arc::clone(&guard_state);
+                let wk = Arc::clone(&guard_worker);
+                tokio::spawn(async move {
+                    let val = st.handle_knowledge_call(&wk, req.params).await;
                     let _ = req.responder.ok(val).await;
                 });
             } else {

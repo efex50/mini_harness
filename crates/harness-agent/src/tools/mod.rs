@@ -2,6 +2,7 @@ pub mod browser;
 pub mod container;
 pub mod design;
 pub mod fleet;
+pub mod knowledge;
 pub mod role_catalog;
 pub mod roles;
 pub mod scope;
@@ -13,6 +14,7 @@ pub mod web;
 
 // The local `browser` and `web` modules deliberately shadow the core ones they wrap.
 pub use harness_core::tools::*;
+pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink};
 pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink};
 
 /// Env var on an MCP server entry naming the opt-in tools of that session. The `--tools` flag
@@ -30,6 +32,7 @@ pub const EXTRA_TOOL_NAMES: &[&str] = &[
     web::WEB_FETCH_TOOL,
     browser::BROWSER_TOOL,
     tg_reply::TELEGRAM_REPLY_TOOL,
+    knowledge::KNOWLEDGE_TOOL,
 ];
 
 /// Known names of a comma-separated [`MCP_EXTRA_TOOLS_ENV`] value, in [`EXTRA_TOOL_NAMES`] order.
@@ -52,6 +55,7 @@ pub fn extra_tool_schema(name: &str) -> Option<serde_json::Value> {
         web::WEB_FETCH_TOOL => Some(web::web_fetch_schema()),
         browser::BROWSER_TOOL => Some(browser::schema()),
         tg_reply::TELEGRAM_REPLY_TOOL => Some(tg_reply::schema()),
+        knowledge::KNOWLEDGE_TOOL => Some(knowledge::schema()),
         _ => None,
     }
 }

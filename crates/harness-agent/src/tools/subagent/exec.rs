@@ -459,15 +459,18 @@ async fn execute_admitted_once(
             target.parent_account = prepared.parent_account.clone();
             let session = crate::tools::tg_reply::with_tg_reply(
                 prepared.tg_reply.clone(),
-                Box::pin(AcpSession::connect_remote_target(
-                    &target,
-                    prepared.remote_backend_override,
-                    &prepared.config,
-                    prepared.sub_guard.clone(),
-                    sub_events_tx,
-                    false,
-                    prepared.next_depth,
-                )),
+                crate::tools::knowledge::with_knowledge_sink(
+                    None,
+                    Box::pin(AcpSession::connect_remote_target(
+                        &target,
+                        prepared.remote_backend_override,
+                        &prepared.config,
+                        prepared.sub_guard.clone(),
+                        sub_events_tx,
+                        false,
+                        prepared.next_depth,
+                    )),
+                ),
             )
             .await
             .with_context(|| {
@@ -508,18 +511,21 @@ async fn execute_admitted_once(
                     prepared.account_policy,
                     crate::tools::tg_reply::with_tg_reply(
                         prepared.tg_reply.clone(),
-                        subagent_broker::with_escalation_context(
-                            prepared.context.clone(),
-                            crate::skills::with_skill_index(
-                                prepared.skills.clone(),
-                                Box::pin(AcpSession::connect_pooled(
-                                    &prepared.config,
-                                    prepared.sub_guard.clone(),
-                                    sub_events_tx,
-                                    &extra_env,
-                                    prepared.advisor.clone(),
-                                    prepared.primer.as_ref(),
-                                )),
+                        crate::tools::knowledge::with_knowledge_sink(
+                            None,
+                            subagent_broker::with_escalation_context(
+                                prepared.context.clone(),
+                                crate::skills::with_skill_index(
+                                    prepared.skills.clone(),
+                                    Box::pin(AcpSession::connect_pooled(
+                                        &prepared.config,
+                                        prepared.sub_guard.clone(),
+                                        sub_events_tx,
+                                        &extra_env,
+                                        prepared.advisor.clone(),
+                                        prepared.primer.as_ref(),
+                                    )),
+                                ),
                             ),
                         ),
                     ),
