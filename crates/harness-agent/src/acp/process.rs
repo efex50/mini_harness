@@ -159,6 +159,40 @@ fn spawn_routed_dispatcher(
     vec![notif_task, req_task]
 }
 
+/// Applies the launch environment to `cmd`.
+///
+/// Unconfined launches inherit the parent environment, then drop `env_remove`, then add
+/// `extra_env` and `plan.env_set`. A confined Codex launch (bug 007) clears the inherited
+/// environment first and applies ONLY `plan.env_set` (the confinement allowlist), then
+/// `plan.env_remove` as a final scrub; process-level `extra_env` is deliberately not forwarded
+/// (MCP/session variables reach the adapter through the per-session MCP server env instead).
+fn apply_launch_env(
+    cmd: &mut Command,
+    plan: &crate::accounts::LaunchPlan,
+    extra_env: &[(String, String)],
+    confined_codex: bool,
+) {
+    if confined_codex {
+        cmd.env_clear();
+        for (key, val) in &plan.env_set {
+            cmd.env(key, val);
+        }
+        for key in &plan.env_remove {
+            cmd.env_remove(key);
+        }
+        return;
+    }
+    for key in &plan.env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, val) in extra_env {
+        cmd.env(key, val);
+    }
+    for (key, val) in &plan.env_set {
+        cmd.env(key, val);
+    }
+}
+
 pub struct AcpProcess {
     pub(crate) rpc: RpcClient,
     pub(crate) router: Arc<SessionRouter>,
@@ -180,12 +214,14 @@ pub struct AcpProcess {
 }
 
 impl AcpProcess {
-    /// Spawns the agent and runs `initialize`.
+    /// Spawns the agent and runs `initialize`. `confined_codex` clears the inherited
+    /// environment and applies only the confined plan's allowlist (see [`apply_launch_env`]).
     pub(crate) async fn spawn(
         plan: crate::accounts::LaunchPlan,
         cwd: &std::path::Path,
         extra_env: &[(String, String)],
         allow_agent_tools: bool,
+        confined_codex: bool,
         events: &mpsc::UnboundedSender<HarnessEvent>,
     ) -> Result<Arc<Self>> {
         let program = plan.label_program.clone();
@@ -197,15 +233,7 @@ impl AcpProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for key in &plan.env_remove {
-            cmd.env_remove(key);
-        }
-        for (key, val) in extra_env {
-            cmd.env(key, val);
-        }
-        for (key, val) in &plan.env_set {
-            cmd.env(key, val);
-        }
+        apply_launch_env(&mut cmd, &plan, extra_env, confined_codex);
 
         let mut child = cmd.spawn().with_context(|| {
             if plan.program == program {
@@ -372,5 +400,66 @@ impl Drop for AcpProcess {
     fn drop(&mut self) {
         // The child itself is `kill_on_drop`.
         self.abort_tasks();
+    }
+}
+
+#[cfg(test)]
+mod launch_env_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn plan() -> crate::accounts::LaunchPlan {
+        crate::accounts::LaunchPlan {
+            program: "bwrap".into(),
+            args: vec![],
+            label_program: "codex-acp".into(),
+            label_args: vec![],
+            env_set: vec![("HOME".into(), "/home/u".into())],
+            env_remove: vec!["OPENAI_API_KEY"],
+        }
+    }
+
+    fn envs(cmd: &Command) -> Vec<(String, Option<String>)> {
+        cmd.as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn confined_codex_clears_inherited_env_and_ignores_extra_env() {
+        let mut cmd = Command::new("bwrap");
+        cmd.env("LEAK", "1");
+        let extra = vec![("EXTRA".to_string(), "x".to_string())];
+        let mut plan = plan();
+        plan.env_set.push(("OPENAI_API_KEY".into(), "dummy".into()));
+        apply_launch_env(&mut cmd, &plan, &extra, true);
+        let envs = envs(&cmd);
+        assert!(!envs.iter().any(|(k, _)| k == "LEAK" || k == "EXTRA"));
+        assert!(envs.contains(&("HOME".into(), Some("/home/u".into()))));
+        // After env_clear, Rust can drop a scrubbed key from get_envs entirely.
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, v)| k == "OPENAI_API_KEY" && v.is_some())
+        );
+        assert!(cmd.as_std().get_program() == OsStr::new("bwrap"));
+    }
+
+    #[test]
+    fn unconfined_launch_keeps_extra_env_and_inherited_vars() {
+        let mut cmd = Command::new("agent");
+        cmd.env("KEEP", "1");
+        let extra = vec![("EXTRA".to_string(), "x".to_string())];
+        apply_launch_env(&mut cmd, &plan(), &extra, false);
+        let envs = envs(&cmd);
+        assert!(envs.contains(&("KEEP".into(), Some("1".into()))));
+        assert!(envs.contains(&("EXTRA".into(), Some("x".into()))));
+        assert!(envs.contains(&("HOME".into(), Some("/home/u".into()))));
     }
 }

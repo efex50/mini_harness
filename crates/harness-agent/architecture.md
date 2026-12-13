@@ -244,6 +244,10 @@ With `B0 = --die-with-parent --unshare-pid --bind / / --dev-bind /dev /dev --pro
 - Native-tool risk: in `dotfiles` mode (no `--tmpfs R` mask), agent built-in/native tools running as the same OS user can read other account profiles on disk. `strict` mode restores the `--tmpfs R` root mask and masks host `~/.claude` / `~/.codex`.
 - `WorkspaceGuard::check_scope` (hard-deny on `<data>/accounts`) and the `harness-core` shell tool sandbox are unchanged.
 
+#### Mandatory Codex confinement (bug 007)
+
+Every local `BackendPreset::Codex` ACP launch (direct `connect_local*` and pooled `connect_pooled`, named or unnamed account, either isolation mode, `allow_outside_workspace` regardless) is wrapped by `backends::codex::confine_codex` inside `acp::account_launch`, after account selection and before spawn. The wrapper starts from an empty bwrap root (never the `--bind / /` B0 of the table above), binds the workspace read-only (read-write only for `auto-all`) with the shared `harness-core` secret/`.git` protections, and exposes only the selected Codex profile `C`. Missing or unusable bubblewrap, unsafe path overlap or a failed mandatory mount aborts startup with a redacted `Codex confinement requires working bubblewrap ...` error; it is never retried unconfined and never reaches `note_account_failure`, so it is not treated as quota exhaustion. `AcpProcess::spawn(.., confined_codex, ..)` then clears the inherited environment and applies only the plan's `env_set` allowlist followed by the `env_remove` scrub (process-level `extra_env` is not forwarded; MCP env travels via the per-session MCP server config). Confined Codex processes are never pooled or reused (`pool_reuse_allowed`): masks and the writable bind are fixed at launch, so each session spawns a private process, and a permission change across the `auto-all` boundary requires a new session. Remote sessions and other backends are unchanged. Residual risk: the writable selected profile is visible to Codex native shell; see `docs/research/bug-007-codex-bwrap-tasarimi.md`.
+
 ## 5. Key Types & Data Flow
 
 | Type | Role |

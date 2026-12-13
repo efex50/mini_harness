@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use anyhow::{Context, bail};
 use serde::Deserialize;
 
 use super::ScopeAccess;
@@ -512,24 +513,114 @@ pub(crate) fn collect_secret_masks(
         }
     }
 
-    // Prune nested directories so `--tmpfs` mounts never target paths inside an ancestor tmpfs.
-    let mut combined_dirs: Vec<PathBuf> = existing_masked_dirs
-        .iter()
-        .cloned()
-        .chain(dirs.into_iter())
-        .collect();
-    combined_dirs.sort_by(|a, b| {
+    finish_secret_masks(dirs, files, existing_masked_dirs)
+}
+
+/// Discovers masks for a confined workspace. Every exposed directory is walked,
+/// including ignored directories, and incomplete discovery is an error.
+pub(crate) fn collect_secret_masks_checked(
+    root: &Path,
+    policy: &SecretPolicy,
+    masked_dirs: &[PathBuf],
+) -> anyhow::Result<SecretMasks> {
+    if masked_dirs.iter().any(|mask| root.starts_with(mask)) {
+        return Ok(SecretMasks::default());
+    }
+    if !std::fs::symlink_metadata(root)
+        .with_context(|| format!("inspect workspace {}", root.display()))?
+        .is_dir()
+    {
+        bail!("workspace is not a directory: {}", root.display());
+    }
+
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut visited = 0;
+    let mut stack = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MASK_WALK_MAX_DEPTH {
+            bail!("workspace secret mask scan exceeds depth limit of {MASK_WALK_MAX_DEPTH}");
+        }
+        let entries = std::fs::read_dir(&dir)
+            .with_context(|| format!("scan workspace directory {}", dir.display()))?;
+        for entry in entries {
+            let entry =
+                entry.with_context(|| format!("read workspace entry in {}", dir.display()))?;
+            if visited == MASK_WALK_MAX_ENTRIES {
+                bail!("workspace secret mask scan exceeds entry limit of {MASK_WALK_MAX_ENTRIES}");
+            }
+            visited += 1;
+            let path = entry.path();
+            if masked_dirs.iter().any(|mask| path.starts_with(mask)) {
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("inspect workspace entry {}", path.display()))?;
+            let denied = policy.is_secret(root, &path);
+            let (target, kind) = if kind.is_symlink() {
+                // The walk visits real directories. A link can require a mask on its target.
+                let target = std::fs::canonicalize(&path)
+                    .with_context(|| format!("resolve workspace link {}", path.display()))?;
+                if !target.starts_with(root)
+                    || masked_dirs.iter().any(|mask| target.starts_with(mask))
+                    || (!denied && !policy.is_secret(root, &target))
+                {
+                    continue;
+                }
+                if target == root {
+                    bail!("denied workspace link resolves to the workspace root");
+                }
+                let kind = std::fs::symlink_metadata(&target)
+                    .with_context(|| format!("inspect workspace link target {}", path.display()))?
+                    .file_type();
+                (target, kind)
+            } else if denied {
+                (path, kind)
+            } else {
+                if kind.is_dir() {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            };
+
+            if kind.is_dir() {
+                dirs.push(target);
+            } else if kind.is_file() {
+                files.push(target);
+            } else {
+                bail!("cannot mask denied workspace entry {}", target.display());
+            }
+        }
+    }
+
+    Ok(finish_secret_masks(dirs, files, masked_dirs))
+}
+
+/// Keeps only the outermost masks, in stable parent-first order.
+pub(super) fn prune_masked_dirs(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.sort_by(|a, b| {
         a.components()
             .count()
             .cmp(&b.components().count())
             .then(a.cmp(b))
     });
-    let mut kept_all_dirs: Vec<PathBuf> = Vec::new();
-    for d in combined_dirs {
-        if !kept_all_dirs.iter().any(|anc| d.starts_with(anc)) {
-            kept_all_dirs.push(d);
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if !kept.iter().any(|ancestor| dir.starts_with(ancestor)) {
+            kept.push(dir);
         }
     }
+    kept
+}
+
+fn finish_secret_masks(
+    mut dirs: Vec<PathBuf>,
+    mut files: Vec<PathBuf>,
+    existing_masked_dirs: &[PathBuf],
+) -> SecretMasks {
+    dirs.extend_from_slice(existing_masked_dirs);
+    let kept_all_dirs = prune_masked_dirs(dirs);
 
     let existing_set: HashSet<&Path> = existing_masked_dirs.iter().map(PathBuf::as_path).collect();
     let final_dirs: Vec<PathBuf> = kept_all_dirs
@@ -630,6 +721,110 @@ fn find_host_project_entry<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_masks_scan_ignored_dirs_and_use_effective_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/package/accounts")).unwrap();
+        std::fs::create_dir(root.join(".mini_harness")).unwrap();
+        std::fs::write(
+            root.join(".mini_harness/secrets.json"),
+            r#"{"deny":["custom.secret"]}"#,
+        )
+        .unwrap();
+        let host = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            host.path(),
+            r#"{"allow":["node_modules/package/example.key"]}"#,
+        )
+        .unwrap();
+        for rel in [
+            ".git/custom.secret",
+            "node_modules/package/.env",
+            "node_modules/package/example.key",
+            "node_modules/package/accounts/private.key",
+        ] {
+            std::fs::File::create(root.join(rel)).unwrap();
+        }
+
+        let policy = SecretPolicy::load_with_host_path(&root, Some(host.path()));
+        let masks = collect_secret_masks_checked(&root, &policy, &[]).unwrap();
+        assert_eq!(masks.dirs, [root.join("node_modules/package/accounts")]);
+        assert_eq!(
+            masks.files,
+            [
+                root.join(".git/custom.secret"),
+                root.join("node_modules/package/.env")
+            ]
+        );
+
+        let masks =
+            collect_secret_masks_checked(&root, &policy, &[root.join("node_modules")]).unwrap();
+        assert!(masks.dirs.is_empty());
+        assert_eq!(masks.files, [root.join(".git/custom.secret")]);
+    }
+
+    #[test]
+    fn checked_masks_fail_when_workspace_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("missing");
+        let err =
+            collect_secret_masks_checked(&root, &SecretPolicy::defaults_only(), &[]).unwrap_err();
+        assert!(err.to_string().contains("inspect workspace"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_masks_resolve_links_or_fail() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::File::create(root.join("actual")).unwrap();
+        symlink("actual", root.join(".env")).unwrap();
+
+        let policy = SecretPolicy::defaults_only();
+        let masks = collect_secret_masks_checked(&root, &policy, &[]).unwrap();
+        assert_eq!(masks.files, [root.join("actual")]);
+
+        symlink("loop", root.join("loop")).unwrap();
+        let err = collect_secret_masks_checked(&root, &policy, &[]).unwrap_err();
+        assert!(err.to_string().contains("resolve workspace link"), "{err}");
+    }
+
+    #[test]
+    fn checked_masks_fail_at_depth_limit_unless_subtree_is_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = root.join("deep");
+        let mut leaf = first.clone();
+        for _ in 0..MASK_WALK_MAX_DEPTH {
+            leaf.push("deep");
+        }
+        std::fs::create_dir_all(&leaf).unwrap();
+
+        let policy = SecretPolicy::defaults_only();
+        let err = collect_secret_masks_checked(root, &policy, &[]).unwrap_err();
+        assert!(err.to_string().contains("depth limit"), "{err}");
+        assert_eq!(
+            collect_secret_masks_checked(root, &policy, &[first]).unwrap(),
+            SecretMasks::default()
+        );
+    }
+
+    #[test]
+    fn checked_masks_fail_at_entry_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..=MASK_WALK_MAX_ENTRIES {
+            std::fs::File::create(dir.path().join(index.to_string())).unwrap();
+        }
+
+        let err = collect_secret_masks_checked(dir.path(), &SecretPolicy::defaults_only(), &[])
+            .unwrap_err();
+        assert!(err.to_string().contains("entry limit"), "{err}");
+    }
 
     #[test]
     fn default_secret_patterns_match_expected_files_and_dirs() {

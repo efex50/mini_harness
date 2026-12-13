@@ -36,3 +36,21 @@ Düzeltmeden sonra auto-read ve auto-all modlarında Codex yerel shell'i ile şu
 - `ls ~/.config/mini_harness`
 
 Hepsi başarısız olmalı. Workspace içi okuma/yazma (auto-all) çalışmaya devam etmeli.
+
+## Durum (2026-12-14)
+
+Düzeltme uygulandı: her Codex ACP başlatması zorunlu bwrap içinde.
+- **Tasarım:** `docs/research/bug-007-codex-bwrap-tasarimi.md`
+- **Kod:** `backends/codex/sandbox.rs`, `acp/{mod,process}.rs`, `harness-core` `confined_workspace_args`
+- **Ayrıntılar:**
+  - boş kök, `$HOME` tmpfs;
+  - `/usr` + Fedora CA/DNS/crypto-policies ro;
+  - workspace yalnız auto-all'da rw;
+  - yalnız seçili `CODEX_HOME` görünür;
+  - ortam temizlenir;
+  - bwrap yoksa başlamaz (fail-closed);
+  - Codex süreçleri havuzlanmaz.
+
+**Canlı doğrulama** (yerel shell): `ls ~/.ssh` ✗, accounts `registry.json` ✗, `ls ~/.config/mini_harness` ✗, workspace okuma ✓, auto-all yazma ✓, auto-read yazma ✗. Diğer hesap profilleri görünmüyor.
+
+**Kalan risk (açık):** Codex kendi seçili profilini (`CODEX_HOME`, OAuth dosyası dahil) yerel shell'den okuyabilir/değiştirebilir. Tam çözüm için kimlik bilgisi aracılığı veya yerel araçların kapatılması gerekir. Bu dosya o yüzden açık kalıyor.

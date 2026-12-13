@@ -905,7 +905,7 @@ pub(super) fn ancestors_are_dirs_or_absent(root: &Path, rel: &Path) -> bool {
 
 /// Bind-mount args that keep `.mini_harness/{,manager/}skills` read-only inside bwrap,
 /// including when absent so a sandboxed process cannot create them post-mount.
-fn protected_skill_bind_args(workspace_root: &Path) -> Vec<OsString> {
+fn protected_skill_bind_args(workspace_root: &Path, protect_absent: bool) -> Vec<OsString> {
     let mut args = Vec::new();
     let mut empty_src: Option<Option<PathBuf>> = None;
     for rel in PROTECTED_SKILL_DIRS {
@@ -914,7 +914,7 @@ fn protected_skill_bind_args(workspace_root: &Path) -> Vec<OsString> {
             args.push(OsString::from("--ro-bind"));
             args.push(protected.as_os_str().to_owned());
             args.push(protected.into_os_string());
-        } else if ancestors_are_dirs_or_absent(workspace_root, Path::new(rel)) {
+        } else if protect_absent && ancestors_are_dirs_or_absent(workspace_root, Path::new(rel)) {
             let src = empty_src
                 .get_or_insert_with(empty_ro_mount_source)
                 .clone()
@@ -1150,13 +1150,61 @@ fn build_bwrap_fs_args(
         "/proc",
         "--tmpfs",
         "/tmp",
-        "--bind",
     ]
     .iter()
     .map(OsString::from)
     .collect();
-    args.push(root.as_os_str().to_owned());
-    args.push(root.as_os_str().to_owned());
+    args.extend(workspace_bind_args(root, true));
+    args.extend(protected_skill_bind_args(root, true));
+    args.extend(protected_secret_policy_bind_args(root));
+    args.extend(worktree_git_bind_args(root));
+    args.extend(rust_toolchain_bind_args());
+    // After every other bind, so nothing re-exposes a protected path read-write.
+    args.extend(scope_bind_args(scope_binds));
+    append_mask_args(&mut args, masked_dirs, masked_files);
+    args
+}
+
+/// Builds the workspace bind and protection arguments for a confined bwrap launch.
+/// Append these after runtime mounts so the workspace masks take precedence.
+pub fn confined_workspace_args(
+    guard: &WorkspaceGuard,
+    writable: bool,
+) -> anyhow::Result<Vec<OsString>> {
+    let root = guard.root();
+    let canonical = std::fs::canonicalize(root)
+        .with_context(|| format!("resolve workspace root {}", root.display()))?;
+    if root.parent().is_none() || canonical.as_path() != root {
+        bail!("invalid confined workspace root {}", root.display());
+    }
+
+    let mut masked_dirs = confined_data_dirs(root)?;
+    let masks =
+        super::secrets::collect_secret_masks_checked(root, guard.secret_policy(), &masked_dirs)?;
+    masked_dirs.extend(masks.dirs);
+
+    validate_workspace_protection_paths(root)?;
+    let mut args = workspace_bind_args(root, writable);
+    // A read-only workspace already prevents creation of absent skill paths.
+    let skill_binds = protected_skill_bind_args(root, writable);
+    if writable && skill_binds.len() != 3 * PROTECTED_SKILL_DIRS.len() {
+        bail!("could not protect workspace skill directories");
+    }
+    args.extend(skill_binds);
+    args.extend(protected_secret_policy_bind_args(root));
+
+    let masked_dirs = super::secrets::prune_masked_dirs(masked_dirs);
+    append_mask_args(&mut args, &masked_dirs, &masks.files);
+    Ok(args)
+}
+
+fn workspace_bind_args(root: &Path, writable: bool) -> Vec<OsString> {
+    let flag = if writable { "--bind" } else { "--ro-bind" };
+    let mut args = vec![
+        OsString::from(flag),
+        root.as_os_str().to_owned(),
+        root.as_os_str().to_owned(),
+    ];
     for rel in [".git/hooks", ".git/config"] {
         let protected = root.join(rel);
         if protected.exists() {
@@ -1165,12 +1213,39 @@ fn build_bwrap_fs_args(
             args.push(protected.into_os_string());
         }
     }
-    args.extend(protected_skill_bind_args(root));
-    args.extend(protected_secret_policy_bind_args(root));
-    args.extend(worktree_git_bind_args(root));
-    args.extend(rust_toolchain_bind_args());
-    // After every other bind, so nothing re-exposes a protected path read-write.
-    args.extend(scope_bind_args(scope_binds));
+    args
+}
+
+fn validate_workspace_protection_paths(root: &Path) -> anyhow::Result<()> {
+    use std::io::ErrorKind;
+
+    for rel in PROTECTED_SKILL_DIRS {
+        if !ancestors_are_dirs_or_absent(root, Path::new(rel)) {
+            bail!(
+                "invalid workspace protection path {}",
+                root.join(rel).display()
+            );
+        }
+    }
+    let policy_path = super::secrets::PROJECT_SECRETS_REL;
+    for rel in [".git", ".git/hooks", ".git/config", policy_path] {
+        let path = root.join(rel);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() || (meta.is_dir() && rel != policy_path) => {}
+            Ok(_) => bail!("invalid workspace protection path {}", path.display()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            // A linked worktree has a regular .git file.
+            Err(err) if rel.starts_with(".git/") && err.kind() == ErrorKind::NotADirectory => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspect protection path {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_mask_args(args: &mut Vec<OsString>, masked_dirs: &[PathBuf], masked_files: &[PathBuf]) {
     for dir in masked_dirs {
         args.push(OsString::from("--tmpfs"));
         args.push(dir.as_os_str().to_owned());
@@ -1180,7 +1255,6 @@ fn build_bwrap_fs_args(
         args.push(OsString::from("/dev/null"));
         args.push(file.as_os_str().to_owned());
     }
-    args
 }
 
 fn protected_secret_policy_bind_args(root: &Path) -> Vec<OsString> {
@@ -1205,6 +1279,46 @@ fn protected_secret_policy_bind_args(root: &Path) -> Vec<OsString> {
         }
     }
     args
+}
+
+fn confined_data_dirs(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    use std::io::ErrorKind;
+
+    let candidates = [
+        crate::paths::accounts_dir(),
+        crate::paths::telegram_dir(),
+        crate::paths::config_dir(),
+    ];
+    let runtime_dirs = runtime_socket_dirs(std::env::var_os("XDG_RUNTIME_DIR"));
+    let mut dirs = Vec::new();
+    for path in candidates.into_iter().flatten().chain(runtime_dirs) {
+        let canonical = match std::fs::canonicalize(&path) {
+            Ok(path) => path,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                continue;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("resolve protected directory {}", path.display()));
+            }
+        };
+        if root.starts_with(&canonical) {
+            bail!(
+                "workspace overlaps protected directory {}",
+                canonical.display()
+            );
+        }
+        if canonical.starts_with(root) {
+            if !std::fs::symlink_metadata(&canonical)
+                .with_context(|| format!("inspect protected directory {}", canonical.display()))?
+                .is_dir()
+            {
+                bail!("invalid protected directory {}", canonical.display());
+            }
+            dirs.push(canonical);
+        }
+    }
+    Ok(dirs)
 }
 
 fn masked_data_dirs(root: &Path) -> Vec<PathBuf> {
@@ -2850,6 +2964,98 @@ mod tests {
         assert_eq!(cap_to_net_ttl(500, Some(Duration::from_secs(2))), 500);
     }
 
+    #[test]
+    fn confined_workspace_args_order_binds_and_masks_for_both_access_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            ".git/hooks",
+            ".mini_harness/skills",
+            ".mini_harness/manager/skills",
+            "accounts",
+            "target",
+        ] {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+        }
+        for rel in [
+            ".git/config",
+            ".env",
+            "accounts/private.key",
+            "target/custom.secret",
+        ] {
+            std::fs::File::create(root.join(rel)).unwrap();
+        }
+        std::fs::write(
+            root.join(".mini_harness/secrets.json"),
+            r#"{"deny":["custom.secret"]}"#,
+        )
+        .unwrap();
+        let guard = WorkspaceGuard::new(root.to_path_buf(), true).unwrap();
+        let root = guard.root();
+
+        for (writable, flag) in [(true, "--bind"), (false, "--ro-bind")] {
+            let mut expected = vec![
+                OsString::from(flag),
+                root.as_os_str().to_owned(),
+                root.as_os_str().to_owned(),
+            ];
+            for rel in [
+                ".git/hooks",
+                ".git/config",
+                ".mini_harness/skills",
+                ".mini_harness/manager/skills",
+                ".mini_harness/secrets.json",
+            ] {
+                let path = root.join(rel).into_os_string();
+                expected.extend([OsString::from("--ro-bind"), path.clone(), path]);
+            }
+            expected.extend([
+                OsString::from("--tmpfs"),
+                root.join("accounts").into_os_string(),
+            ]);
+            for rel in [".env", "target/custom.secret"] {
+                expected.extend([
+                    OsString::from("--ro-bind"),
+                    OsString::from("/dev/null"),
+                    root.join(rel).into_os_string(),
+                ]);
+            }
+            assert_eq!(confined_workspace_args(&guard, writable).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn confined_workspace_args_do_not_bind_linked_worktree_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".git"),
+            format!("gitdir: {}\n", external.path().display()),
+        )
+        .unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let root = guard.root().as_os_str().to_owned();
+        assert_eq!(
+            confined_workspace_args(&guard, false).unwrap(),
+            [OsString::from("--ro-bind"), root.clone(), root]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_workspace_args_reject_symlinked_protection_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(external.path(), dir.path().join(".git")).unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let err = confined_workspace_args(&guard, true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid workspace protection path"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn absent_protected_skill_dirs_are_ro_bound_and_unwritable_in_bwrap() {
         let dir = tempfile::tempdir().unwrap();
@@ -2860,7 +3066,7 @@ mod tests {
         assert!(!mgr_skills.exists());
 
         // Even when absent, protected_skill_bind_args emits --ro-bind for both targets.
-        let args = protected_skill_bind_args(&ws);
+        let args = protected_skill_bind_args(&ws, true);
         let ro_flag = OsString::from("--ro-bind");
         for target in [&skills, &mgr_skills] {
             assert!(

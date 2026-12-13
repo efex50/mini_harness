@@ -6,6 +6,11 @@ use anyhow::Context;
 use crate::backends::{BackendProvider, CatalogModel};
 use crate::config::{BackendPreset, split_command_line};
 
+mod sandbox;
+
+#[allow(unused_imports)]
+pub(crate) use sandbox::confine_codex;
+
 pub const CODEX_DEFAULT_MODEL: &str = "gpt-6.3-astra";
 pub const CODEX_DEFAULT_EFFORT: &str = "medium";
 pub const CODEX_REASONING_LEVELS: &[&str] = &[

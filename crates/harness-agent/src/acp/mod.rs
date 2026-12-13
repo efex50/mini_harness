@@ -220,7 +220,7 @@ impl AcpSession {
     ) -> Result<Self> {
         let (program, args) = config.resolve_agent_command()?;
         let (account_config, plan, account_lease) =
-            account_launch(config, program, args, &events).await?;
+            account_launch(config, &guard, program, args, &events).await?;
         let config = &account_config;
         let account = config.account.clone();
         let process = match AcpProcess::spawn(
@@ -228,6 +228,7 @@ impl AcpSession {
             guard.root(),
             extra_env,
             config.allow_agent_tools,
+            confines_codex(config.backend),
             &events,
         )
         .await
@@ -273,6 +274,14 @@ impl AcpSession {
         advisor: Option<crate::fleet::proto::AdvisorPolicy>,
         primer: Option<&Primer>,
     ) -> Result<Self> {
+        // Codex runs in a private, freshly confined process (bug 007): masks are computed at
+        // launch, so a warm process could carry stale secret masks or a stale writable bind.
+        if !pool_reuse_allowed(config.backend) {
+            return Self::connect_local_with_advisor(
+                config, guard, events, false, extra_env, advisor,
+            )
+            .await;
+        }
         let settings = crate::settings::load_settings();
         let (program, args) = config.resolve_agent_command()?;
         let backend = config.backend.to_string();
@@ -296,9 +305,10 @@ impl AcpSession {
             .cloned()
             .collect();
         let (account_config, plan, mut account_lease) =
-            account_launch(config, program, args, &events).await?;
+            account_launch(config, &guard, program, args, &events).await?;
         let config = &account_config;
         let account = config.account.clone();
+        // Built from the (possibly confined) plan, so the key reflects the real launch argv.
         let key = pool_key_for(
             config,
             guard.root(),
@@ -324,6 +334,7 @@ impl AcpSession {
                         guard.root(),
                         &process_env,
                         config.allow_agent_tools,
+                        confines_codex(config.backend),
                         &events,
                     )
                     .await
@@ -2045,10 +2056,36 @@ fn offer_skill_read(
     Some(index)
 }
 
+/// Codex launches are always bubblewrap-confined (bug 007).
+fn confines_codex(backend: BackendPreset) -> bool {
+    backend == BackendPreset::Codex
+}
+
+/// Whether a warm ACP process may be shared across sessions. Confined Codex processes are
+/// private: their secret masks and workspace bind (read-only vs `AutoAll` writable) are fixed
+/// at launch, so reuse could serve a stale mask set or the wrong writable boundary.
+fn pool_reuse_allowed(backend: BackendPreset) -> bool {
+    !confines_codex(backend)
+}
+
+/// Turns a confinement failure into a clear, redacted startup error. It is returned straight
+/// from `account_launch`, so it never reaches `note_account_failure` (not quota exhaustion).
+fn confinement_error(err: anyhow::Error) -> anyhow::Error {
+    const PREFIX: &str = "Codex confinement requires working bubblewrap";
+    let detail = harness_core::fleet::redact::redact_secrets(&format!("{err:#}"));
+    if detail.starts_with(PREFIX) {
+        anyhow!("{detail}")
+    } else {
+        anyhow!("{PREFIX} and a valid Codex profile/workspace: {detail}")
+    }
+}
+
 /// Chooses the account for one launch and wraps the agent command for it. Without an account
 /// store an unpinned launch runs the command unchanged; a pinned account is then an error.
+/// Codex plans are then confined under bubblewrap; failure aborts the launch (never unconfined).
 async fn account_launch(
     config: &HarnessConfig,
+    guard: &WorkspaceGuard,
     program: String,
     args: Vec<String>,
     events: &mpsc::UnboundedSender<HarnessEvent>,
@@ -2088,9 +2125,15 @@ async fn account_launch(
             let _ = events.send(HarnessEvent::Status(msg));
         }
     }
+    let mut plan = planned.plan;
+    if confines_codex(config.backend) {
+        plan = crate::backends::codex::confine_codex(plan, guard, config.permission)
+            .await
+            .map_err(confinement_error)?;
+    }
     let mut config = config.clone();
     config.account = planned.account;
-    Ok((config, planned.plan, planned.lease))
+    Ok((config, plan, planned.lease))
 }
 
 /// Records a failed launch or open against the account it was attempted with.
@@ -2653,6 +2696,52 @@ mod plan_tests {
             k_ro,
             pool_key_for(&ro_unordered, dir.path(), "agy", &[], &[])
         );
+    }
+
+    #[test]
+    fn codex_is_confined_and_never_pooled() {
+        assert!(confines_codex(BackendPreset::Codex));
+        assert!(!pool_reuse_allowed(BackendPreset::Codex));
+        for backend in [
+            BackendPreset::Claude,
+            BackendPreset::Agy,
+            BackendPreset::Custom,
+        ] {
+            assert!(!confines_codex(backend), "{backend}");
+            assert!(pool_reuse_allowed(backend), "{backend}");
+        }
+    }
+
+    #[test]
+    fn pool_key_for_splits_codex_by_writable_boundary_in_confined_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HarnessConfig {
+            cwd: dir.path().to_path_buf(),
+            backend: BackendPreset::Codex,
+            ..Default::default()
+        };
+        let ro = vec!["--ro-bind".to_string(), "/w".into(), "/w".into()];
+        let rw = vec!["--bind".to_string(), "/w".into(), "/w".into()];
+        let k_ro = pool_key_for(&cfg, dir.path(), "bwrap", &ro, &[]);
+        let k_rw = pool_key_for(&cfg, dir.path(), "bwrap", &rw, &[]);
+        assert_ne!(k_ro, k_rw);
+    }
+
+    #[test]
+    fn confinement_error_is_redacted_prefixed_and_not_a_quota_error() {
+        let bare = confinement_error(anyhow!(
+            "Codex confinement requires working bubblewrap (bwrap)"
+        ));
+        let text = format!("{bare:#}");
+        assert!(text.starts_with("Codex confinement requires working bubblewrap"));
+        assert_eq!(text.matches("requires working bubblewrap").count(), 1);
+        assert!(!accounts::is_quota_error(&text), "{text}");
+
+        let other = confinement_error(anyhow!("workspace overlaps a protected location"));
+        let text = format!("{other:#}");
+        assert!(text.starts_with("Codex confinement requires working bubblewrap"));
+        assert!(text.contains("workspace overlaps"));
+        assert!(!accounts::is_quota_error(&text), "{text}");
     }
 
     #[test]
