@@ -307,7 +307,7 @@ pub fn advisor_defaults(backend: BackendPreset) -> (Option<String>, Option<Strin
 /// Built-in role defaults for the primary backends.
 pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
     let (model, reasoning) = match (role, backend) {
-        ("fast", "codex") => ("gpt-6-luna", "low"),
+        ("fast", "codex") => ("gpt-6-luna", "medium"),
         // Sol for bulk coding; Astra stays the designer/advisor model.
         ("coder", "codex") => ("gpt-6.2-sol", "high"),
         ("designer", "codex") => (CODEX_DEFAULT_MODEL, "high"),
@@ -1609,7 +1609,7 @@ mod tests {
     fn codex_role_defaults_and_aliases() {
         let mut settings = HarnessSettings::default();
         for (role, model, effort) in [
-            ("fast", "gpt-6-luna", "low"),
+            ("fast", "gpt-6-luna", "medium"),
             ("coder", "gpt-6.2-sol", "high"),
             ("designer", "gpt-6.3-astra", "high"),
             ("research", "gpt-6.2-astra", "medium"),
