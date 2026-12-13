@@ -74,7 +74,7 @@ impl AccountBackend {
         match preset {
             BackendPreset::Claude | BackendPreset::ClaudeAdapter => Some(Self::Claude),
             BackendPreset::Agy | BackendPreset::Gemini => Some(Self::Agy),
-            BackendPreset::OpenCode | BackendPreset::Custom => None,
+            BackendPreset::OpenCode | BackendPreset::Codex | BackendPreset::Custom => None,
         }
     }
 

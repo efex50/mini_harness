@@ -12,8 +12,8 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::acp::types::{
-    PermissionOption, SessionModels, SessionUpdateEvent, UsageStats, is_harness_mcp_tool,
-    parse_session_update, parse_usage_update,
+    PermissionOption, SessionModels, SessionUpdateEvent, UsageStats, codex_harness_mcp_call,
+    is_harness_mcp_tool, parse_session_update, parse_usage_update,
 };
 use crate::config::PermissionMode;
 use crate::fleet::proto::AdvisorPolicy;
@@ -135,7 +135,21 @@ pub struct CallbackHandler {
     account: Arc<std::sync::Mutex<Option<String>>>,
     /// Broker task of the session (0 = top level).
     broker_task: std::sync::atomic::AtomicU64,
+    /// Title, input and `_meta` of recent `tool_call` updates by `toolCallId`, for agents whose
+    /// `session/request_permission` carries only the id (codex-acp). Bounded.
+    tool_call_info: StdMutex<HashMap<String, ToolCallInfo>>,
 }
+
+/// What a `tool_call` session update said about one call.
+#[derive(Debug, Clone)]
+struct ToolCallInfo {
+    title: String,
+    raw_input: Value,
+    meta: Value,
+}
+
+/// Upper bound on remembered tool calls; the map is cleared when it is reached.
+const MAX_TOOL_CALL_INFO: usize = 256;
 
 impl CallbackHandler {
     #[allow(clippy::too_many_arguments)]
@@ -178,7 +192,39 @@ impl CallbackHandler {
             usage: None,
             account: Arc::new(std::sync::Mutex::new(None)),
             broker_task: std::sync::atomic::AtomicU64::new(0),
+            tool_call_info: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// Records title/input/meta of a `tool_call` update so a later id-only permission request
+    /// can be classified.
+    fn remember_tool_call(&self, params: &Value) {
+        let Some(update) = params.get("update") else {
+            return;
+        };
+        if update.get("sessionUpdate").and_then(Value::as_str) != Some("tool_call") {
+            return;
+        }
+        let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        let info = ToolCallInfo {
+            title: update
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string(),
+            raw_input: update.get("rawInput").cloned().unwrap_or(Value::Null),
+            meta: update.get("_meta").cloned().unwrap_or(Value::Null),
+        };
+        let mut map = self
+            .tool_call_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_TOOL_CALL_INFO {
+            map.clear();
+        }
+        map.insert(id.to_string(), info);
     }
 
     pub fn with_account(self, account: Option<String>) -> Self {
@@ -433,6 +479,7 @@ impl CallbackHandler {
         if notif.method != "session/update" {
             return;
         }
+        self.remember_tool_call(&notif.params);
         if let Some(u) = parse_usage_update(&notif.params) {
             if let Some(ref stats) = self.usage {
                 stats
@@ -584,16 +631,41 @@ impl CallbackHandler {
 
     async fn handle_request_permission(&self, params: &Value) -> Result<Value, (i64, String)> {
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-        let title = tool_call
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("tool");
+        // Some agents (codex-acp) send only `toolCallId` here; the title and input were in the
+        // preceding `tool_call` session update. Fill them in from that record.
+        let cached = if tool_call.get("title").is_none() && tool_call.get("rawInput").is_none() {
+            tool_call
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .and_then(|id| {
+                    self.tool_call_info
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(id)
+                        .cloned()
+                })
+        } else {
+            None
+        };
+        let title = match &cached {
+            Some(info) => info.title.as_str(),
+            None => tool_call
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("tool"),
+        };
         let kind = tool_call
             .get("kind")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let raw_input = tool_call.get("rawInput").unwrap_or(&Value::Null);
-        let meta = tool_call.get("_meta").unwrap_or(&Value::Null);
+        let raw_input = match &cached {
+            Some(info) => &info.raw_input,
+            None => tool_call.get("rawInput").unwrap_or(&Value::Null),
+        };
+        let meta = match &cached {
+            Some(info) => &info.meta,
+            None => tool_call.get("_meta").unwrap_or(&Value::Null),
+        };
         let options: Vec<PermissionOption> = params
             .get("options")
             .cloned()
@@ -601,6 +673,11 @@ impl CallbackHandler {
             .unwrap_or_default();
 
         let matched_harness = is_harness_mcp_tool(title, raw_input, meta);
+        // Codex nests the real tool input under `rawInput.arguments`.
+        let raw_input = match codex_harness_mcp_call(raw_input, meta) {
+            Some((_, args)) => args,
+            None => raw_input,
+        };
 
         // Strict built-in tool blocking when agent built-in tools are disabled.
         if !self.allow_agent_tools && matched_harness.is_none() {
@@ -2344,6 +2421,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(shell["outcome"]["optionId"], "deny");
+        no_prompt(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn codex_id_only_permission_uses_recorded_tool_call() {
+        // codex-acp: the tool_call update carries title/rawInput/_meta; the permission request
+        // that follows carries only the id and an `is_mcp_tool_approval` marker.
+        let dir = tempfile::tempdir().unwrap();
+        let (h, mut rx) = plan_handler(dir.path());
+        let options = json!([
+            { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "cancel", "name": "Cancel", "kind": "reject_once" }
+        ]);
+        let record = |id: &str, tool: &str| {
+            h.remember_tool_call(&json!({ "update": {
+                "sessionUpdate": "tool_call", "toolCallId": id, "kind": "execute",
+                "title": format!("mini-harness: {tool}"),
+                "rawInput": { "server": "mini-harness", "tool": tool,
+                              "arguments": { "path": "a.txt" } },
+                "_meta": { "is_mcp_tool_call": true }
+            }}));
+        };
+        let ask = |id: &str| {
+            json!({
+                "toolCall": { "toolCallId": id, "kind": "execute", "status": "pending" },
+                "_meta": { "is_mcp_tool_approval": true },
+                "options": options
+            })
+        };
+        record("exec-1", "read");
+        record("exec-2", "edit");
+        let read = h.handle_request_permission(&ask("exec-1")).await.unwrap();
+        assert_eq!(read["outcome"]["optionId"], "allow_once");
+        let edit = h.handle_request_permission(&ask("exec-2")).await.unwrap();
+        assert_eq!(edit["outcome"]["optionId"], "cancel");
+        // Unknown id: treated as a built-in and rejected.
+        let unknown = h.handle_request_permission(&ask("exec-9")).await.unwrap();
+        assert_eq!(unknown["outcome"]["optionId"], "cancel");
         no_prompt(&mut rx);
     }
 

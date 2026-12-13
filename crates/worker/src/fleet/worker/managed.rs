@@ -253,7 +253,7 @@ pub(super) fn advertised_tools(cfg: &WorkerConfig) -> Vec<String> {
 /// Agent backends installed on this host.
 #[cfg(feature = "acp")]
 pub(super) fn installed_backends() -> Vec<String> {
-    ["agy", "claude", "opencode"]
+    ["agy", "claude", "opencode", "codex"]
         .into_iter()
         .filter(|id| harness_agent::tools::roles::backend_command_installed(id))
         .map(str::to_string)

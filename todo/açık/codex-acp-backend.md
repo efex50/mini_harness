@@ -12,6 +12,13 @@ Kullanıcı isteği (2026-12-13):
 2. `mini_harness account` CLI'da **`chatgpt`** hesap ailesi olsun (`account add <ad> --backend chatgpt`).
 3. Codex ACP köprüsü olmazsa **CLI olarak** yine Codex'e düşülsün.
 
+## İlerleme
+
+- [x] **Dilim 1 (2026-12-13):** `--backend codex` (alias `codex-acp`) — `backends/codex.rs`, komut çözümü (`--cmd` → `CODEX_ACP_CMD` → PATH `codex-acp` → `~/.local/bin/codex-acp`), çevrimdışı katalog, `reasoning_effort` config option, izin → Codex modu (`read-only` / auto-all'da `workspace-write`; `agent*` asla), rol varsayılanları (coder/advisor `gpt-6.3-astra` medium; otomatik sırada en son), yardım/şema. Kodlayan: `gpt-6.3-astra` (medium) coder ajanı.
+- [x] Düzeltme: codex-acp `session/request_permission` yalnız `toolCallId` gönderiyor → önceki `tool_call` güncellemesinden başlık/girdi önbelleği; `rawInput = {server, tool, arguments}` biçimi tanınıyor. Canlı: auto-read okuma ✓, auto-read yazma reddi ✓, auto-all yazma ✓, `--role coder --backend codex` ✓.
+- [ ] Dilim 2: `chatgpt` hesap ailesi + kota (`account/rateLimits/read`) — bwrap kararına bağlı (`todo/açık/hesap-bwrap-yalniz-dotfile.md`).
+- [ ] Dilim 3: uzak/admin sunucu tarafı, Neovim/Web UI, yerel araç (Codex shell/apply_patch) kısıtlama doğrulaması.
+
 ## Araştırma Özeti (web, 2026-12-13 — canlı doğrulanmadı)
 
 - **Doğrudan token yok:** Plus bir API anahtarı değildir (OpenAI API ayrı ücretli). ChatGPT OAuth token'ını çıkarıp `chatgpt.com/backend-api/...` uçlarına kendi kodumuzla gitmek resmi değil, ToS/hesap riski → **yapılmayacak**. Yalnız resmi Codex istemcileri (CLI / app-server / codex-acp) kullanılır.

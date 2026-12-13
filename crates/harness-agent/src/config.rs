@@ -15,6 +15,8 @@ pub enum BackendPreset {
     Claude,
     ClaudeAdapter,
     OpenCode,
+    #[value(name = "codex", alias = "codex-acp")]
+    Codex,
     Custom,
 }
 
@@ -26,6 +28,7 @@ impl fmt::Display for BackendPreset {
             Self::Claude => "claude",
             Self::ClaudeAdapter => "claude-adapter",
             Self::OpenCode => "opencode",
+            Self::Codex => "codex",
             Self::Custom => "custom",
         };
         f.write_str(s)
@@ -42,7 +45,7 @@ pub fn parse_backend_name(s: &str) -> anyhow::Result<BackendPreset> {
     }
     let other = trimmed.to_ascii_lowercase();
     bail!(
-        "unknown backend `{other}` (expected one of: agy, gemini, claude, claude-adapter, opencode, custom)"
+        "unknown backend `{other}` (expected one of: agy, gemini, claude, claude-adapter, opencode, codex, custom)"
     )
 }
 
@@ -166,6 +169,9 @@ fn resolve_backend_command_with_env(
         }
         BackendPreset::ClaudeAdapter => {
             crate::backends::claude::resolve_claude_adapter_command_with_path(path_env, None)
+        }
+        BackendPreset::Codex => {
+            crate::backends::codex::resolve_codex_command_with_parts(None, path_env, None)
         }
         BackendPreset::OpenCode => {
             crate::backends::opencode::resolve_opencode_command_with_parts(

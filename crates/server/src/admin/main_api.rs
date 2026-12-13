@@ -406,7 +406,7 @@ async fn main(
 }
 
 /// Allowed `subagent_default_backend` values (`default` clears the stored override).
-const SUBAGENT_BACKENDS: [&str; 5] = ["auto", "claude", "agy", "opencode", "default"];
+const SUBAGENT_BACKENDS: [&str; 6] = ["auto", "claude", "agy", "opencode", "codex", "default"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -718,7 +718,7 @@ mod tests {
             );
         }
 
-        for backend in ["auto", "claude", "agy", "opencode", "CLAUDE"] {
+        for backend in ["auto", "claude", "agy", "opencode", "codex", "CLAUDE"] {
             patch(&mut s, json!({ "subagent_default_backend": backend })).unwrap();
             assert_eq!(
                 s.subagent_default_backend.as_deref(),

@@ -44,13 +44,7 @@ pub(super) fn non_empty_opt(val: Option<&str>) -> Option<String> {
 }
 
 pub(super) fn default_advisor_model_for(backend: Option<&str>) -> Option<String> {
-    let raw = backend?;
-    match parse_backend_name(raw).ok()? {
-        BackendPreset::Claude | BackendPreset::ClaudeAdapter => Some("opus".to_string()),
-        BackendPreset::Agy | BackendPreset::Gemini => Some("gemini-4-neon".to_string()),
-        BackendPreset::OpenCode => None,
-        BackendPreset::Custom => None,
-    }
+    crate::settings::advisor_defaults(parse_backend_name(backend?).ok()?).0
 }
 
 pub fn build_advisor_policy_from_opts(
@@ -70,7 +64,10 @@ pub fn build_advisor_policy_from_opts(
     let model = non_empty_opt(advisor_model)
         .or_else(|| non_empty_opt(settings.advisor_model.as_deref()))
         .or_else(|| default_advisor_model_for(backend.as_deref()));
-    let reasoning = non_empty_opt(settings.advisor_reasoning.as_deref());
+    let reasoning = non_empty_opt(settings.advisor_reasoning.as_deref()).or_else(|| {
+        let preset = parse_backend_name(backend.as_deref()?).ok()?;
+        crate::settings::advisor_defaults(preset).1
+    });
     let max_calls = advisor_max_calls.unwrap_or(3).clamp(1, 5);
     Some(crate::fleet::proto::AdvisorPolicy {
         enabled: true,
@@ -160,6 +157,11 @@ pub(super) async fn open_advisor_session(
         BackendPreset::Agy
     };
 
+    let (model, reasoning) = if adv_backend == BackendPreset::Codex {
+        crate::settings::advisor_defaults(adv_backend)
+    } else {
+        (None, None)
+    };
     let adv_cfg = HarnessConfig {
         backend: adv_backend,
         custom_cmd: None,
@@ -169,8 +171,8 @@ pub(super) async fn open_advisor_session(
         allow_outside_workspace: guard.allow_outside(),
         show_thoughts: false,
         disable_mcp: true,
-        model: policy.model.clone(),
-        reasoning: policy.reasoning.clone(),
+        model: policy.model.clone().or(model),
+        reasoning: policy.reasoning.clone().or(reasoning),
         resume_session: None,
         persist_history: false,
         allowed_tools: None,

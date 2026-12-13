@@ -204,7 +204,7 @@ pub fn parse_session_models(val: &Value) -> SessionModels {
             item.get("category").and_then(Value::as_str) == Some("thought_level")
                 || matches!(
                     item.get("id").and_then(Value::as_str),
-                    Some("thought_level" | "effort" | "reasoning")
+                    Some("thought_level" | "effort" | "reasoning" | "reasoning_effort")
                 )
         }) {
             parsed.reasoning_config_id = reasoning_opt
@@ -450,10 +450,38 @@ fn parse_title_prefixed_harness_tool(title: &str) -> Option<&'static str> {
     })
 }
 
+/// Codex (`codex-acp`) MCP tool-call shape: `_meta.is_mcp_tool_call == true` and
+/// `rawInput = {"server": "<server>", "tool": "<tool>", "arguments": {...}}`.
+///
+/// Returns the canonical harness tool and the nested `arguments` (which carry the real tool
+/// input, e.g. `path` or `permission`) when the call targets our `mini-harness` server.
+pub fn codex_harness_mcp_call<'a>(
+    raw_input: &'a Value,
+    meta: &Value,
+) -> Option<(&'static str, &'a Value)> {
+    if meta.get("is_mcp_tool_call").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let raw = raw_input.as_object()?;
+    let server = raw.get("server").and_then(Value::as_str)?;
+    if !is_harness_server_name(server) {
+        return None;
+    }
+    let tool = raw.get("tool").and_then(Value::as_str)?;
+    if tool.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let canonical = canonical_harness_tool(tool)?;
+    Some((canonical, raw.get("arguments").unwrap_or(&Value::Null)))
+}
+
 /// Strictly determines whether an ACP tool call belongs to our `mini-harness`
 /// MCP server (`ls`, `read`, `edit`, `search`, `shell`, `subagent`, `fleet`),
 /// returning `None` for agent built-ins.
 pub fn is_harness_mcp_tool(title: &str, raw_input: &Value, meta: &Value) -> Option<&'static str> {
+    if let Some((tool, _)) = codex_harness_mcp_call(raw_input, meta) {
+        return Some(tool);
+    }
     if let Some(meta_obj) = meta.as_object() {
         if let Some(cc_obj) = meta_obj.get("claudeCode").and_then(Value::as_object)
             && let Some(val) = cc_obj
@@ -1309,6 +1337,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_mcp_tool_call_shape() {
+        let meta = json!({ "is_mcp_tool_call": true });
+        let raw = json!({ "server": "mini-harness", "tool": "read",
+                          "arguments": { "path": "a.txt" } });
+        let (tool, args) = codex_harness_mcp_call(&raw, &meta).unwrap();
+        assert_eq!(tool, "read");
+        assert_eq!(args["path"], "a.txt");
+        assert_eq!(
+            is_harness_mcp_tool("mini-harness: read", &raw, &meta),
+            Some("read")
+        );
+        // Other servers, missing marker, unknown or whitespace tools are not ours.
+        let other = json!({ "server": "graphify", "tool": "read" });
+        assert_eq!(codex_harness_mcp_call(&other, &meta), None);
+        assert_eq!(codex_harness_mcp_call(&raw, &json!({})), None);
+        let bad = json!({ "server": "mini-harness", "tool": "read now" });
+        assert_eq!(codex_harness_mcp_call(&bad, &meta), None);
+        let unknown = json!({ "server": "mini-harness", "tool": "Bash" });
+        assert_eq!(codex_harness_mcp_call(&unknown, &meta), None);
+    }
+
+    #[test]
     fn agy_mcp_tool_title_format() {
         let null = Value::Null;
         assert_eq!(
@@ -1800,6 +1850,26 @@ mod tests {
         assert!(!agent_supports_load_session(
             &json!({ "protocolVersion": 1 })
         ));
+    }
+
+    #[test]
+    fn codex_config_ids_take_precedence_over_legacy_models() {
+        let parsed = parse_session_models(&json!({
+            "configOptions": [
+                {"id": "model", "currentValue": "gpt-6.3-astra",
+                 "options": [{"value": "gpt-6.3-astra", "name": "Astra"}]},
+                {"id": "reasoning_effort", "currentValue": "medium",
+                 "options": [{"value": "medium", "name": "Medium"}]}
+            ],
+            "models": {"currentModelId": "gpt-6.3-astra[medium]"}
+        }));
+        assert_eq!(parsed.config_id.as_deref(), Some("model"));
+        assert_eq!(parsed.available[0].id, "gpt-6.3-astra");
+        assert_eq!(
+            parsed.reasoning_config_id.as_deref(),
+            Some("reasoning_effort")
+        );
+        assert_eq!(parsed.available_reasoning[0].id, "medium");
     }
 
     #[test]

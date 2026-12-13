@@ -1,5 +1,7 @@
 use anyhow::Context;
 
+use super::is_executable_file;
+
 use crate::backends::{BackendProvider, CatalogModel};
 use crate::config::{BackendPreset, split_command_line};
 
@@ -157,24 +159,6 @@ fn find_binary(binary: &str, path_env: Option<&std::ffi::OsStr>) -> bool {
         }
     }
     false
-}
-
-fn is_executable_file(path: &std::path::Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 #[cfg(test)]

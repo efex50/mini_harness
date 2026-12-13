@@ -44,9 +44,10 @@ Run a single autonomous task and exit:
 Key flags:
   --role <fast|coder|designer|research>
                                 Resolve backend/model/reasoning from role defaults & settings
-  --backend <agy|claude|claude-adapter|opencode|gemini|custom>
+  --backend <agy|claude|claude-adapter|opencode|codex|gemini|custom>
   --model <name>                Model override (or backend/model in advise)
-  --reasoning <low|medium|high> Reasoning effort (alias: --effort)
+  --reasoning <level>           Reasoning effort (alias: --effort)
+                                Codex: low, medium, high, xhigh, max, ultra, persistent
   --account <name>              Select existing provider account (select-only)
   --permission <mode>           auto-read (default) | plan | ask | auto-all
   --output-filter <mode>        raw | clean (text+errors) | final (last answer only)
@@ -67,7 +68,7 @@ Key flags:
 Inside a harness session (default MCP enabled), the agent can spawn child agents
 in parallel using the `subagent` MCP tool:
   - action="spawn":   Start a background subagent. Params: prompt, role ("fast"|"coder"|"designer"|"research"),
-                      backend ("claude"|"agy"|"opencode"), model, cwd, scope_grants,
+                      backend ("claude"|"agy"|"opencode"|"codex"), model, cwd, scope_grants,
                       account, account_policy ("auto"|"parent"|"spread").
   - action="wait":    Wait for one or more spawned subagents to finish.
   - action="status":  Inspect running/completed subagents.

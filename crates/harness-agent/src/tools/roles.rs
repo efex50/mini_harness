@@ -75,7 +75,7 @@ pub enum ModelSource {
 pub struct RoleSelection {
     /// `coder` | `designer` | `fast` | `research` | `custom`.
     pub role: String,
-    /// Backend name to launch (`agy` / `claude` / `opencode` for non-custom roles; the raw request for custom).
+    /// Backend name to launch (`agy` / `claude` / `opencode` / `codex` for non-custom roles; the raw request for custom).
     pub backend: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
@@ -94,8 +94,9 @@ fn primary_backend_id(raw: &str) -> anyhow::Result<&'static str> {
         BackendPreset::Agy | BackendPreset::Gemini => Ok("agy"),
         BackendPreset::Claude | BackendPreset::ClaudeAdapter => Ok("claude"),
         BackendPreset::OpenCode => Ok("opencode"),
+        BackendPreset::Codex => Ok("codex"),
         BackendPreset::Custom => bail!(
-            "role-based subagents need backend 'agy', 'claude' or 'opencode' (use role=custom with cmd for custom commands)"
+            "role-based subagents need backend 'agy', 'claude', 'opencode' or 'codex' (use role=custom with cmd for custom commands)"
         ),
     }
 }
@@ -164,8 +165,8 @@ pub fn role_candidate_backends(
         .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
     {
         return Ok(match role_name {
-            "fast" => vec!["agy", "claude", "opencode"],
-            _ => vec!["claude", "agy", "opencode"],
+            "fast" => vec!["agy", "claude", "opencode", "codex"],
+            _ => vec!["claude", "agy", "opencode", "codex"],
         });
     }
     let primary = match settings.subagent_default_backend.as_deref() {
@@ -778,7 +779,12 @@ mod tests {
         };
         let all_ready = |_: &str| BackendHealth::Ready;
 
-        // fast -> agy, claude, opencode
+        for role in ["fast", "coder", "designer", "research"] {
+            let order = role_candidate_backends(role, &settings).unwrap();
+            assert_eq!(order.last(), Some(&"codex"));
+        }
+
+        // fast -> agy, claude, opencode, codex
         let fast =
             resolve_role_with(Some("fast"), None, None, None, false, &settings, all_ready).unwrap();
         assert_eq!(fast.backend.as_deref(), Some("agy"));

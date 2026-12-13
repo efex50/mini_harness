@@ -526,7 +526,7 @@ fn plan_remote_run(args: &SubagentArgs) -> anyhow::Result<RemotePlan> {
         .transpose()?;
     if role_name != roles::ROLE_CUSTOM && backend_override == Some(BackendPreset::Custom) {
         bail!(
-            "role-based subagents need backend 'agy', 'claude' or 'opencode' (use role=custom with cmd for custom commands)"
+            "role-based subagents need backend 'agy', 'claude', 'opencode' or 'codex' (use role=custom with cmd for custom commands)"
         );
     }
     if backend_override == Some(BackendPreset::Custom) {

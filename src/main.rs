@@ -92,6 +92,8 @@ enum CliBackend {
     ClaudeAdapter,
     #[value(name = "opencode")]
     OpenCode,
+    #[value(name = "codex", alias = "codex-acp")]
+    Codex,
     Custom,
 }
 
@@ -104,6 +106,7 @@ impl From<CliBackend> for BackendPreset {
             CliBackend::Claude => BackendPreset::Claude,
             CliBackend::ClaudeAdapter => BackendPreset::ClaudeAdapter,
             CliBackend::OpenCode => BackendPreset::OpenCode,
+            CliBackend::Codex => BackendPreset::Codex,
             CliBackend::Custom => BackendPreset::Custom,
         }
     }
@@ -118,6 +121,7 @@ impl CliBackend {
             CliBackend::Claude => "claude",
             CliBackend::ClaudeAdapter => "claude-adapter",
             CliBackend::OpenCode => "opencode",
+            CliBackend::Codex => "codex",
             CliBackend::Custom => "custom",
         }
     }
@@ -728,7 +732,7 @@ struct AdviseArgs {
     #[arg(long, value_name = "ROLE", value_parser = SubagentRole::parse)]
     role: Option<SubagentRole>,
 
-    /// Backend preset (agy, gemini, claude, claude-adapter, opencode, custom)
+    /// Backend preset (agy, gemini, claude, claude-adapter, opencode, codex, custom)
     #[arg(short = 'b', long, value_parser = parse_backend_name)]
     backend: Option<BackendPreset>,
 
@@ -736,7 +740,7 @@ struct AdviseArgs {
     #[arg(short = 'm', long)]
     model: Option<String>,
 
-    /// Reasoning effort level (defaults to the --role reasoning, or 'high' when --role is omitted)
+    /// Reasoning effort level (defaults to role effort, otherwise medium for Codex and high for others)
     #[arg(long)]
     reasoning: Option<String>,
 
@@ -2190,11 +2194,17 @@ async fn run_fleet_command(fleet_cli: FleetCli) -> i32 {
                     }
                     None => (settings.advisor_backend, settings.advisor_model),
                 };
+                let defaults = adv_backend
+                    .as_deref()
+                    .and_then(|b| parse_backend_name(b).ok())
+                    .filter(|b| *b == BackendPreset::Codex)
+                    .map(mini_harness::settings::advisor_defaults)
+                    .unwrap_or_default();
                 Some(AdvisorPolicy {
                     enabled: true,
                     backend: adv_backend,
-                    model: adv_model,
-                    reasoning: settings.advisor_reasoning,
+                    model: adv_model.or(defaults.0),
+                    reasoning: settings.advisor_reasoning.or(defaults.1),
                     max_calls: advisor_max_calls.clamp(1, 5),
                 })
             } else {
@@ -2443,15 +2453,11 @@ where
 {
     let Some(role) = role else {
         let chosen = backend.unwrap_or(CliBackend::Agy);
-        let effective_backend = if cmd.is_some() {
-            BackendPreset::Custom
-        } else {
-            chosen.into()
-        };
-        let backend_label = if let Some(custom_cmd) = cmd {
-            format!("custom:{custom_cmd}")
-        } else {
-            chosen.label().to_string()
+        // A command override must still apply the Codex session mode.
+        let (effective_backend, backend_label) = match (chosen, cmd) {
+            (CliBackend::Codex, _) => (BackendPreset::Codex, chosen.label().to_string()),
+            (_, Some(command)) => (BackendPreset::Custom, format!("custom:{command}")),
+            (_, None) => (chosen.into(), chosen.label().to_string()),
         };
         return Ok(ResolvedCliTarget {
             backend: effective_backend,
@@ -2556,22 +2562,30 @@ where
     let Some(role) = role else {
         let primary =
             resolve_primary_advise_target(cli_backend, cli_model, has_custom_cmd, settings)?;
-        let reasoning = match cli_reasoning {
-            Some(_) => explicit_reasoning,
-            None => Some("high".to_string()),
+        let resolve = |mut target: AdviseTarget| {
+            let reasoning = if target.backend == BackendPreset::Codex {
+                let (model, effort) = mini_harness::settings::advisor_defaults(target.backend);
+                target.model = target.model.or(model);
+                explicit_reasoning
+                    .clone()
+                    .or_else(|| settings.advisor_reasoning.clone())
+                    .or(effort)
+            } else if cli_reasoning.is_some() {
+                explicit_reasoning.clone()
+            } else {
+                Some("high".to_string())
+            };
+            ResolvedAdviseTarget {
+                target,
+                reasoning,
+                role_fallback: None,
+            }
         };
         let mut targets = Vec::with_capacity(1 + cli_fallback.len());
-        targets.push(ResolvedAdviseTarget {
-            target: primary.clone(),
-            reasoning: reasoning.clone(),
-            role_fallback: None,
-        });
+        let backend = primary.backend;
+        targets.push(resolve(primary));
         for raw in cli_fallback {
-            targets.push(ResolvedAdviseTarget {
-                target: parse_fallback_target(raw, primary.backend)?,
-                reasoning: reasoning.clone(),
-                role_fallback: None,
-            });
+            targets.push(resolve(parse_fallback_target(raw, backend)?));
         }
         return Ok(ResolvedAdvisePlan {
             targets,
@@ -3632,6 +3646,47 @@ mod tests {
                 .unwrap()
                 .contains("rerouted to `agy`")
         );
+    }
+
+    #[test]
+    fn codex_command_override_keeps_preset() {
+        for backend in ["codex", "codex-acp"] {
+            let cli = Cli::try_parse_from(["mini_harness", "--backend", backend, "--cmd", "fake"])
+                .unwrap();
+            let target = resolve_root_target_with(
+                None,
+                cli.backend,
+                cli.cmd.as_deref(),
+                None,
+                None,
+                &HarnessSettings::default(),
+                |_| BackendHealth::Ready,
+            )
+            .unwrap();
+            assert_eq!(target.backend, BackendPreset::Codex);
+            assert_eq!(target.backend_label, "codex");
+        }
+    }
+
+    #[test]
+    fn codex_advise_defaults_are_per_target() {
+        let plan = resolve_advise_plan_with(
+            None,
+            Some(BackendPreset::Codex),
+            None,
+            None,
+            &["claude".into()],
+            false,
+            &HarnessSettings::default(),
+            |_| BackendHealth::Ready,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.targets[0].target.model.as_deref(),
+            Some("gpt-6.3-astra")
+        );
+        assert_eq!(plan.targets[0].reasoning.as_deref(), Some("medium"));
+        assert_eq!(plan.targets[1].reasoning.as_deref(), Some("high"));
     }
 
     #[test]

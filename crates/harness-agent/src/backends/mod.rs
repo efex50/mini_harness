@@ -1,4 +1,5 @@
 pub mod claude;
+pub mod codex;
 pub mod gemini;
 pub mod opencode;
 
@@ -36,6 +37,24 @@ pub trait BackendProvider: Send + Sync {
     fn resolve_command(&self) -> anyhow::Result<(String, Vec<String>)>;
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn all_backends() -> Vec<&'static dyn BackendProvider> {
     vec![
         &gemini::AGY_BACKEND,
@@ -43,11 +62,16 @@ pub fn all_backends() -> Vec<&'static dyn BackendProvider> {
         &claude::CLAUDE_BACKEND,
         &claude::CLAUDE_ADAPTER_BACKEND,
         &opencode::OPENCODE_BACKEND,
+        &codex::CODEX_BACKEND,
     ]
 }
 
 pub fn picker_backends() -> Vec<&'static dyn BackendProvider> {
-    vec![&gemini::AGY_BACKEND, &claude::CLAUDE_BACKEND]
+    vec![
+        &gemini::AGY_BACKEND,
+        &claude::CLAUDE_BACKEND,
+        &codex::CODEX_BACKEND,
+    ]
 }
 
 pub fn provider_for(preset: BackendPreset) -> Option<&'static dyn BackendProvider> {
@@ -57,6 +81,7 @@ pub fn provider_for(preset: BackendPreset) -> Option<&'static dyn BackendProvide
         BackendPreset::Claude => Some(&claude::CLAUDE_BACKEND),
         BackendPreset::ClaudeAdapter => Some(&claude::CLAUDE_ADAPTER_BACKEND),
         BackendPreset::OpenCode => Some(&opencode::OPENCODE_BACKEND),
+        BackendPreset::Codex => Some(&codex::CODEX_BACKEND),
         BackendPreset::Custom => None,
     }
 }
@@ -132,10 +157,10 @@ mod tests {
 
     #[test]
     fn registry_lookup_and_picker_backends() {
-        assert_eq!(all_backends().len(), 5);
+        assert_eq!(all_backends().len(), 6);
 
         let picker_ids: Vec<&str> = picker_backends().iter().map(|b| b.id()).collect();
-        assert_eq!(picker_ids, vec!["agy", "claude"]);
+        assert_eq!(picker_ids, vec!["agy", "claude", "codex"]);
 
         assert_eq!(find_backend("agy").unwrap().preset(), BackendPreset::Agy);
         assert_eq!(

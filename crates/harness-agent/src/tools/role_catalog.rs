@@ -46,6 +46,8 @@ pub fn select_role_model_from_catalog(
         ("designer", "claude") => &[("opus", None), ("sonnet", None)],
         ("research", "agy") => &[("hydrogen", None), ("neon", None)],
         ("research", "claude") => &[("sonnet", None), ("opus", None)],
+        ("fast", "codex") => &[("luna", None)],
+        ("coder" | "designer" | "research", "codex") => &[("astra", None)],
         (_, "opencode") => &[("free", None)],
         _ => &[],
     };
@@ -84,6 +86,31 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             description: None,
+        }
+    }
+
+    #[test]
+    fn codex_prefers_exact_ids_then_role_family() {
+        let available = vec![
+            model("gpt-6-sol", "Sol"),
+            model("gpt-6-astra", "Astra"),
+            model("gpt-5.6-luna", "Luna"),
+            model("gpt-6.3-astra", "Astra"),
+        ];
+        for (role, preferred, expected) in [
+            ("coder", "gpt-6.3-astra", "gpt-6.3-astra"),
+            ("research", "gpt-6.2-astra", "gpt-6-astra"),
+            ("fast", "gpt-6-luna", "gpt-5.6-luna"),
+        ] {
+            let selected = select_role_model_from_catalog(
+                role,
+                "codex-acp",
+                preferred,
+                Some("medium"),
+                &available,
+                None,
+            );
+            assert_eq!(selected, Some((expected.into(), Some("medium".into()))));
         }
     }
 

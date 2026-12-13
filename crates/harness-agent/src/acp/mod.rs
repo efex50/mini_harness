@@ -91,6 +91,14 @@ pub fn plan_prompt_prefix(was_plan: bool, now_plan: bool) -> &'static str {
     }
 }
 
+/// Select the local Codex sandbox before the first prompt, including on resume.
+pub fn codex_mode_for(permission: PermissionMode) -> &'static str {
+    match permission {
+        PermissionMode::AutoRead | PermissionMode::Plan | PermissionMode::Ask => "read-only",
+        PermissionMode::AutoAll => "workspace-write",
+    }
+}
+
 /// Picks the native ACP mode id to switch to when entering/leaving plan mode, if supported.
 pub fn native_mode_target(
     modes: &SessionModes,
@@ -769,6 +777,23 @@ impl AcpSession {
             mode_before_plan: std::sync::Mutex::new(None),
             usage,
         };
+
+        if config.backend == BackendPreset::Codex {
+            let mode = codex_mode_for(config.permission);
+            session
+                .rpc
+                .request(
+                    "session/set_mode",
+                    types::set_mode_params(&session.session_id, mode),
+                )
+                .await
+                .context("could not set Codex session mode")?;
+            session
+                .modes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current = Some(mode.into());
+        }
 
         let effective_reasoning = Box::pin(apply_requested_model(
             &mut session,
@@ -1544,7 +1569,7 @@ impl AcpSession {
         let mut prompt_text = String::new();
         let now_plan = *self.permission_mode.read().await == PermissionMode::Plan;
         let was_plan = self.was_plan.swap(now_plan, Ordering::SeqCst);
-        if was_plan != now_plan {
+        if was_plan != now_plan && self.backend != BackendPreset::Codex {
             self.sync_native_plan_mode(now_plan).await;
         }
         if self.first_turn.swap(false, Ordering::SeqCst) {
@@ -2419,6 +2444,14 @@ mod plan_tests {
                 ""
             ]
         );
+    }
+
+    #[test]
+    fn codex_permission_modes() {
+        assert_eq!(codex_mode_for(PermissionMode::AutoRead), "read-only");
+        assert_eq!(codex_mode_for(PermissionMode::Plan), "read-only");
+        assert_eq!(codex_mode_for(PermissionMode::Ask), "read-only");
+        assert_eq!(codex_mode_for(PermissionMode::AutoAll), "workspace-write");
     }
 
     #[test]
