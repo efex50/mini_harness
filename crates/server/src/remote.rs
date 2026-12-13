@@ -580,7 +580,7 @@ where
         FleetSidecar {
             task_id: String,
             scope: String,
-            permit: OwnedSemaphorePermit,
+            permit: crate::fleet::server::TicketSlotGuard,
             ticket_rx: watch::Receiver<bool>,
             token_id: String,
             token_name: String,

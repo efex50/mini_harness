@@ -57,8 +57,15 @@ Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middl
   mini_harness --backend claude --model sonnet --cwd /home/efe/projeler/mini_harness \
     --permission auto-all --output-filter clean -r <session_id> -p "<yeni görev>"
   ```
+- **Zorunlu Subagent Delegasyonu & Kota Dağıtımı (Kalıcı Kural):**
+  - Proje Yöneticisi / Middle Manager oturumları tüm inceleme, tasarım ve kodlamayı tek bir oturumda (tek hesabın 5 saatlik kotasını tüketerek) monolitik olarak yapmaz; işleri `subagent` MCP aracıyla rol bazlı alt ajanlara delege eder: `fast` (hızlı tarama/arama/özet), `designer` (mimari/şartname/prompt/UI tasarımı), `coder` (kodlama ve testler), `advisor` (kıdemli teknik inceleme/ikinci görüş/risk analizi), `research` (yerel web araştırması).
+  - Tüm rol çağrıları `role_candidates.json` + kota-ağırlıklı failover (`cache_robin`) üzerinden hesaplar arasında dağıtılır.
+  - Sıralı işler için `resume_session` ile mevcut işçi yeniden kullanılır; yalnızca paralel görevler için yeni işçi açılır.
+- **Harici CLI `-p` Kuralı (Kalıcı Kural):**
+  - Hiçbir yönetici veya ajan kendi inisiyatifiyle shell/bash üzerinden harici ajan CLI'ı `-p` ile (`agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) çalıştırmaz.
+  - Harici CLI `-p` çağrısı **yalnızca** kullanıcı/prompt açıkça istediğinde (ör. "şu ajanı şu komutla dene") yapılır; diğer tüm delegasyonlar `subagent` aracıyla yapılır.
 - **İç Subagent Çağrıları (`subagent` MCP aracı):**
-  - Middle Manager kendi oturumu içinden `subagent(action="spawn", backend="claude"|"agy"|"opencode", role="fast"|"coder"|"designer", prompt="...")` ile paralel işçi başlatıp `wait` / `status` / `message` / `cancel` ile yönetebilir; salt-okunur danışmanlık için `action="advise"` kullanılır.
+  - Middle Manager kendi oturumu içinden `subagent(role="fast"|"coder"|"designer"|"advisor"|"research", prompt="...")` ile işçi başlatıp `wait` / `status` / `cancel` ile yönetebilir; bir alt ajanın üst düzey teknik danışmana erişmesi için `advisor=true` + `action="advise"` veya doğrudan `role="advisor"` kullanılır.
   - Paralel subagent'lara **her zaman ayrık dosya kümeleri** ver (aynı dosyada edit çakışmasını önle).
   - Aynı backend'deki paralel subagent'lar havuzdaki ACP sürecini `session_cap` (`5`) sınırına kadar paylaşır.
 - **Öğrenilen Sınırlama (Önemli):** `mini_harness` içinden açılan `subagent` varsayılan `auto-read` modundaysa dosya yazma/düzenleme çağrıları reddedilebilir veya onay bekleyip takılabilir; `bwrap` sandbox `$HOME`'u çalışma dizinine yönlendirip host `~/.cargo` ve `~/.rustup`'ı salt-okunur bağlar (`CARGO_HOME` / `RUSTUP_HOME` otomatik ayarlanır, XDG dizinleri `/tmp` tmpfs'ine gider) — çevrimdışı `cargo check`/`cargo test` sandbox içinde çalışır, ancak ağ gerektiren bağımlılık indirmeleri host shell'den yapılmalıdır. Yazma yapan mekanik Haiku görevleri takılırsa dışarıdan paralel `claude -p --model haiku --allowedTools "Read,Edit,Write,Glob,Grep" -- '<prompt>'` ile devam et.

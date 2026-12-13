@@ -19,7 +19,7 @@ fn revoking_a_token_cancels_its_running_tasks_g12() {
                 ticket: "t".to_string(),
                 owner: TaskOwner::Ctl(1),
                 first_slot: None,
-                acp_count: 0,
+                acp_count: Arc::new(AtomicUsize::new(0)),
                 acp_kills: vec![kill_tx],
                 events: events_tx,
                 done: Some(done_tx),
@@ -589,7 +589,7 @@ fn ticket_validation_limits_and_permit_release() {
             ticket: "secret-ticket".to_string(),
             owner: TaskOwner::Ctl(2),
             first_slot: Some(first_permit),
-            acp_count: 0,
+            acp_count: Arc::new(AtomicUsize::new(0)),
             acp_kills: Vec::new(),
             events: events_tx,
             done: Some(done_tx),
@@ -630,6 +630,13 @@ fn ticket_validation_limits_and_permit_release() {
 
     drop(p2);
     assert_eq!(state.acp_counts(), (1, 2));
+    // Dropping a finished subagent releases its per-task slot so sequential subagents succeed.
+    let (scope3, p3, _k3, _tid3, _tname3) =
+        state.claim_fleet_ticket("t-1", "secret-ticket").unwrap();
+    assert_eq!(scope3, "w-alpha");
+    assert_eq!(state.acp_counts(), (2, 2));
+    drop(p3);
+    assert_eq!(state.acp_counts(), (1, 2));
     drop(p1);
     assert_eq!(state.acp_counts(), (0, 2));
 }
@@ -651,7 +658,7 @@ fn cancel_task_ownership_and_expected_worker_matrix() {
                 ticket: "t".to_string(),
                 owner,
                 first_slot: None,
-                acp_count: 0,
+                acp_count: Arc::new(AtomicUsize::new(0)),
                 acp_kills: vec![kill_tx],
                 events: events_tx,
                 done: Some(done_tx),
@@ -2436,7 +2443,7 @@ async fn remote_approval_clamps_timeout_to_min_and_times_out() {
             ticket: "tick".to_string(),
             owner: TaskOwner::Admin(1),
             first_slot: None,
-            acp_count: 0,
+            acp_count: Arc::new(AtomicUsize::new(0)),
             acp_kills: vec![],
             events: events_tx,
             done: Some(done_tx),

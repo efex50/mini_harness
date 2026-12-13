@@ -1245,6 +1245,7 @@ mod tests {
                                 "candidates": {
                                     "main": ["agy/gemini-4-neon-high", "claude/sonnet-high"],
                                     "coder": ["agy/sonnet-high", "claude/sonnet-high"],
+                                    "advisor": ["agy/gemini-4-neon-high", "claude/opus-high"],
                                     "fast": ["agy/hydrogen-low"]
                                 }
                             }),
@@ -1257,6 +1258,13 @@ mod tests {
                     assert_eq!(ok_put.status, 200);
                     let ok_body: Value = serde_json::from_slice(&ok_put.body).unwrap();
                     assert_eq!(ok_body["source"], "main_agent json");
+                    assert!(
+                        ok_body["roles"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|v| v == "advisor")
+                    );
                     assert_eq!(
                         ok_body["candidates"]["main"],
                         json!(["agy/gemini-4-neon-high", "claude/sonnet-high"])
@@ -1264,6 +1272,10 @@ mod tests {
                     assert_eq!(
                         ok_body["candidates"]["coder"],
                         json!(["agy/sonnet-high", "claude/sonnet-high"])
+                    );
+                    assert_eq!(
+                        ok_body["candidates"]["advisor"],
+                        json!(["agy/gemini-4-neon-high", "claude/opus-high"])
                     );
                     assert_eq!(ok_body["candidates"]["fast"], json!(["agy/hydrogen-low"]));
 

@@ -62,12 +62,13 @@ function syncPolling(isAdmin: boolean): void {
 
 watch(canEdit, syncPolling);
 
-const ROLE_NAMES = ['main', 'coder', 'designer', 'fast', 'research'] as const;
+const ROLE_NAMES = ['main', 'coder', 'designer', 'fast', 'advisor', 'research'] as const;
 const roleDraft = ref<Record<string, string[]>>({
   main: [],
   coder: [],
   designer: [],
   fast: [],
+  advisor: [],
   research: [],
 });
 const roleInputs = ref<Record<string, string>>({
@@ -75,6 +76,7 @@ const roleInputs = ref<Record<string, string>>({
   coder: '',
   designer: '',
   fast: '',
+  advisor: '',
   research: '',
 });
 const rolesDirty = ref(false);

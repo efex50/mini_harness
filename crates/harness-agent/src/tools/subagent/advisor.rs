@@ -177,7 +177,10 @@ pub(super) async fn open_advisor_session(
         persist_history: false,
         allowed_tools: None,
         account: None,
-        role_fallback: None,
+        role_fallback: policy
+            .model
+            .is_none()
+            .then(|| roles::ROLE_ADVISOR.to_string()),
     };
 
     let sub_guard = guard.clone();
@@ -185,13 +188,26 @@ pub(super) async fn open_advisor_session(
     let session = if let Some(target) = remote {
         let mut advisor_target = target.clone();
         advisor_target.advisor = None;
+        // Never inherit the parent subagent's role (e.g. `coder`/`fast`) or parent account:
+        // spread advisor runs across eligible accounts and let the server resolve `advisor`
+        // candidates when no explicit backend/model override was requested.
+        advisor_target.parent_account = None;
+        let explicit_backend = non_empty_opt(policy.backend.as_deref()).is_some();
+        let explicit_model = non_empty_opt(policy.model.as_deref()).is_some();
+        advisor_target.role =
+            (!explicit_backend && !explicit_model).then(|| roles::ROLE_ADVISOR.to_string());
+        let backend_override = if advisor_target.role.is_some() {
+            None
+        } else {
+            Some(adv_backend)
+        };
         crate::tools::tg_reply::with_tg_reply(
             None,
             crate::tools::knowledge::with_knowledge_sink(
                 None,
                 Box::pin(AcpSession::connect_remote_target(
                     &advisor_target,
-                    Some(adv_backend),
+                    backend_override,
                     &adv_cfg,
                     sub_guard,
                     ev_tx,

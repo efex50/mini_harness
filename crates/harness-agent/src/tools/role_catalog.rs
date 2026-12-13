@@ -42,13 +42,13 @@ pub fn select_role_model_from_catalog(
         ("fast", "claude") => &[("haiku", None), ("sonnet", Some("low"))],
         ("coder", "agy") => &[("hydrogen", None), ("sonnet", None), ("pro", None)],
         ("coder", "claude") => &[("sonnet", None), ("opus", None)],
-        ("designer", "agy") => &[("neon", None), ("pro", None), ("hydrogen", None)],
-        ("designer", "claude") => &[("opus", None), ("sonnet", None)],
+        ("designer" | "advisor", "agy") => &[("neon", None), ("pro", None), ("hydrogen", None)],
+        ("designer" | "advisor", "claude") => &[("opus", None), ("sonnet", None)],
         ("research", "agy") => &[("hydrogen", None), ("neon", None)],
         ("research", "claude") => &[("sonnet", None), ("opus", None)],
         ("fast", "codex") => &[("luna", None)],
         ("coder", "codex") => &[("sol", None), ("astra", None)],
-        ("designer" | "research", "codex") => &[("astra", None)],
+        ("designer" | "advisor" | "research", "codex") => &[("astra", None)],
         (_, "opencode") => &[("free", None)],
         _ => &[],
     };
@@ -279,6 +279,18 @@ mod tests {
                 None,
             ),
             Some(("claude-sonnet-4-6".into(), Some("xhigh".into())))
+        );
+        // Advisor matches neon/pro on agy and opus on claude.
+        assert_eq!(
+            select_role_model_from_catalog(
+                "advisor",
+                "agy",
+                "missing-model",
+                Some("high"),
+                &mixed,
+                None
+            ),
+            Some(("gemini-4-neon".into(), Some("high".into())))
         );
     }
 }

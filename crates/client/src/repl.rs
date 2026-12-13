@@ -58,7 +58,7 @@ pub(crate) const THINKING_EMOJIS: &[&str] = &["🤔 💭", "🧠 ✨", "💡 ⚡
 
 const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const REPL_HISTORY_LIMIT: usize = 1000;
-const SUBAGENT_USAGE: &str = "Usage: /subagent <backend|role[/backend]> [--model <id>|--model=<id>] <prompt...> (roles: coder, designer, fast, custom)";
+const SUBAGENT_USAGE: &str = "Usage: /subagent <backend|role[/backend]> [--model <id>|--model=<id>] <prompt...> (roles: coder, designer, fast, advisor, research, custom)";
 
 mod args;
 mod commands;

@@ -19,7 +19,7 @@ pub struct RemoteSubagentTarget {
     pub fleet: Option<crate::fleet::proto::FleetTicket>,
     pub tls: Option<crate::tls::TlsClientOptions>,
     pub advisor: Option<crate::fleet::proto::AdvisorPolicy>,
-    /// Raw role spec (`coder`, `fast`, `designer`, `role/backend`) sent in `hello` so the server
+    /// Raw role spec (`coder`, `fast`, `designer`, `advisor`, `role/backend`) sent in `hello` so the server
     /// resolves it against its own settings; never resolved locally for remote sessions.
     pub role: Option<String>,
     /// Account of the parent session, a non-binding `cache_robin` affinity hint for the server.
@@ -30,8 +30,8 @@ pub struct RemoteSubagentTarget {
 pub struct SubagentArgs {
     pub action: Option<String>,
     pub backend: Option<String>,
-    /// Subagent role: `coder`, `designer`, `fast`, `custom` (also `role/backend`, e.g.
-    /// `coder/claude`). Absent means `custom` (free backend/model/reasoning).
+    /// Subagent role: `coder`, `designer`, `fast`, `advisor`, `research`, `custom` (also
+    /// `role/backend`, e.g. `coder/claude`). Absent means `custom` (free backend/model/reasoning).
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
@@ -56,7 +56,7 @@ pub struct SubagentArgs {
     pub advisor_backend: Option<String>,
     #[serde(default)]
     pub advisor_model: Option<String>,
-    /// Optional role (`coder`/`designer`/`fast`) used to pick the advisor's backend/model.
+    /// Optional role (`advisor`/`coder`/`designer`/`fast`) used to pick the advisor's backend/model.
     #[serde(default)]
     pub advisor_role: Option<String>,
     #[serde(default)]

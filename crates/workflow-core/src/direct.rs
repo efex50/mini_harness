@@ -15,6 +15,13 @@ const CANONICAL_REPORT_KEYS: [&str; 5] = [
     "open_questions",
 ];
 
+pub const ORCHESTRATION_INSTRUCTIONS: &str = "\
+## Orchestration Rules
+- Act strictly as a Project Manager / Orchestrator: do NOT perform all codebase exploration, architecture design, implementation, and review monolithically in your own session (that burns a single account's 5-hour quota).
+- ALWAYS delegate work to role subagents via the `subagent` tool: `fast` (quick codebase scanning, searches, summaries, mechanical checks), `designer` (architecture, specs, prompt/UI design), `coder` (code implementation and tests), `advisor` (senior review, second opinion, hard trade-offs), and `research` (web research when available locally). Reuse a worker via `resume_session` for sequential work; spawn separate workers only for parallel tasks.
+- Do NOT run external agent CLIs via bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own. ONLY invoke an external CLI agent via shell `-p` if explicitly requested in the prompt (e.g. \"şu ajanı şu komutla dene\").
+";
+
 const REPORT_INSTRUCTIONS: &str = "\
 ## Final Report Format
 End your final message with a ```handoff_report fenced block containing a single strict JSON object.
@@ -400,6 +407,8 @@ fn envelope(id: &str, input: &DirectInput) -> String {
             out.push_str(&format!("- {item}\n"));
         }
     }
+    out.push('\n');
+    out.push_str(ORCHESTRATION_INSTRUCTIONS);
     out.push('\n');
     out.push_str(REPORT_INSTRUCTIONS);
     out
@@ -804,6 +813,21 @@ mod tests {
         }
         let example = extract_report_from_text(prompt).expect("example JSON in prompt is valid");
         assert_eq!(example.report.status, ReportStatus::Done);
+        for expected in [
+            "## Orchestration Rules",
+            "`fast`",
+            "`designer`",
+            "`coder`",
+            "`advisor`",
+            "`agy -p`",
+            "`claude -p`",
+            "`codex -p`",
+        ] {
+            assert!(
+                prompt.contains(expected),
+                "start envelope missing orchestration rule `{expected}`:\n{prompt}"
+            );
+        }
 
         let ask_steps = Direct.on_event(
             &mut state,

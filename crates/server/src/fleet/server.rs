@@ -388,6 +388,21 @@ pub enum ApprovalAuthority {
     AdminFull,
 }
 
+/// RAII guard for an ACP slot claimed via a fleet task ticket; releases both the global ACP
+/// semaphore permit and the per-task active ACP count on drop so sequential subagents can reuse
+/// task slots without leaking `max_acp_per_task`.
+#[derive(Debug)]
+pub struct TicketSlotGuard {
+    _permit: OwnedSemaphorePermit,
+    active_acp: Arc<AtomicUsize>,
+}
+
+impl Drop for TicketSlotGuard {
+    fn drop(&mut self) {
+        self.active_acp.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct TaskEntry {
     worker_id: String,
     worker_conn_id: u64,
@@ -396,7 +411,7 @@ struct TaskEntry {
     ticket: String,
     owner: TaskOwner,
     first_slot: Option<OwnedSemaphorePermit>,
-    acp_count: usize,
+    acp_count: Arc<AtomicUsize>,
     acp_kills: Vec<watch::Sender<bool>>,
     events: mpsc::Sender<Value>,
     done: Option<oneshot::Sender<Value>>,
@@ -738,7 +753,7 @@ impl FleetState {
     ) -> Result<
         (
             String,
-            OwnedSemaphorePermit,
+            TicketSlotGuard,
             watch::Receiver<bool>,
             String,
             String,
@@ -752,7 +767,7 @@ impl FleetState {
         if !constant_time_eq(entry.ticket.as_bytes(), ticket.as_bytes()) {
             return Err("invalid ticket");
         }
-        if entry.acp_count >= self.cfg.max_acp_per_task {
+        if entry.acp_count.load(Ordering::Acquire) >= self.cfg.max_acp_per_task {
             return Err("busy");
         }
 
@@ -765,12 +780,17 @@ impl FleetState {
             }
         };
 
-        entry.acp_count += 1;
+        entry.acp_count.fetch_add(1, Ordering::AcqRel);
+        entry.acp_kills.retain(|tx| !tx.is_closed());
         let (kill_tx, kill_rx) = watch::channel(false);
         entry.acp_kills.push(kill_tx);
+        let guard = TicketSlotGuard {
+            _permit: permit,
+            active_acp: Arc::clone(&entry.acp_count),
+        };
         Ok((
             entry.worker_id.clone(),
-            permit,
+            guard,
             kill_rx,
             entry.token_id.clone(),
             entry.token_name.clone(),

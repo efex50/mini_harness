@@ -279,10 +279,10 @@ pub struct RoleModel {
 /// Role name representing the server Main Agent in `role_candidates.json`.
 pub const MAIN_ROLE: &str = "main";
 /// Subagent roles understood by the `subagent` tool.
-pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "research", "custom"];
+pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "advisor", "research", "custom"];
 /// All roles configurable in `role_candidates.json` (Main Agent + subagent roles, excluding `custom`).
 pub const CONFIGURABLE_ROLE_CANDIDATES: &[&str] =
-    &["main", "coder", "designer", "fast", "research"];
+    &["main", "coder", "designer", "fast", "advisor", "research"];
 /// Backends that role tables are keyed by.
 pub const ROLE_BACKENDS: &[&str] = &["agy", "claude", "opencode", "codex"];
 pub const DEFAULT_SUBAGENT_SESSION_TTL_SECS: u64 = 300;
@@ -341,6 +341,10 @@ pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
         ("designer", "agy") => ("gemini-4-neon", "high"),
         ("designer", "claude") => ("opus", "high"),
         ("designer", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "high"),
+        ("advisor", "agy") => ("gemini-4-neon", "high"),
+        ("advisor", "claude") => ("opus", "high"),
+        ("advisor", "codex") => (CODEX_DEFAULT_MODEL, "high"),
+        ("advisor", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "high"),
         ("fast", "agy") => ("gemini-4-hydrogen", "low"),
         ("fast", "claude") => ("haiku", "medium"),
         ("fast", "opencode") => ("opencode/deepseek-v4.1-flash-free", "medium"),
@@ -500,7 +504,7 @@ fn parse_toggle(raw: &str) -> Result<bool> {
 /// `/role <role> list`, `/role <role> add <backend[/model[-level]]> [--at N]`,
 /// `/role <role> remove <N|entry>`, `/role <role> move <N> <M>`, `/role <role> clear`.
 pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str = "Usage: /role <main|coder|designer|fast|research> <agy|claude|opencode|codex> <model|default> [reasoning] | <list|add <entry> [--at N]|remove <N|entry>|move <N> <M>|clear>";
+    const USAGE: &str = "Usage: /role <main|coder|designer|fast|advisor|research> <agy|claude|opencode|codex> <model|default> [reasoning] | <list|add <entry> [--at N]|remove <N|entry>|move <N> <M>|clear>";
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.len() < 2 {
         anyhow::bail!(USAGE);
@@ -1697,11 +1701,21 @@ mod tests {
         let msg = apply_role_command(&mut s, "fast gemini gemini-x").unwrap();
         assert_eq!(msg, "fast/agy = gemini-x reasoning=low");
         let lines = format_roles_setting(&s);
-        assert_eq!(lines.len(), 16);
+        assert_eq!(lines.len(), 20);
         assert!(
             lines
                 .iter()
                 .any(|l| l == "fast/agy = gemini-x reasoning=low *")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "advisor/agy = gemini-4-neon reasoning=high")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "advisor/claude = opus reasoning=high")
         );
         assert!(
             lines

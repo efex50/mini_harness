@@ -38,7 +38,7 @@ use crate::tools::{
 use crate::usage::{self, UsageKind};
 use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 
-pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools.\n\n";
+pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools. Do NOT run external agent CLIs via shell/bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke them if explicitly requested in the prompt, and use the `subagent` tool for delegation instead.\n\n";
 
 /// Formats the first-turn strict tools directive for the active `allowed_tools` allowlist.
 pub fn strict_tools_directive(allowed_tools: Option<&[String]>) -> std::borrow::Cow<'static, str> {
@@ -53,8 +53,13 @@ pub fn strict_tools_directive(allowed_tools: Option<&[String]>) -> std::borrow::
                 .map(|t| format!("`{t}`"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let shell_policy = if tools.iter().any(|t| t == "shell") {
+                " Do NOT run external agent CLIs via shell/bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke them if explicitly requested in the prompt, and use the `subagent` tool for delegation instead."
+            } else {
+                ""
+            };
             std::borrow::Cow::Owned(format!(
-                "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the enabled `mini-harness` MCP tools ({formatted}) for all allowed operations. Do not invoke any built-in tools or tools outside this list.\n\n"
+                "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the enabled `mini-harness` MCP tools ({formatted}) for all allowed operations. Do not invoke any built-in tools or tools outside this list.{shell_policy}\n\n"
             ))
         }
     }
@@ -2573,6 +2578,17 @@ mod plan_tests {
         assert!(ro.contains("(`ls`, `read`, `search`)"), "{ro}");
         assert!(!ro.contains("`shell`"), "{ro}");
         assert!(!ro.contains("`edit`"), "{ro}");
+        assert!(!ro.contains("agy -p"), "{ro}");
+
+        let with_shell = strict_tools_directive(Some(&[
+            "ls".into(),
+            "read".into(),
+            "shell".into(),
+            "subagent".into(),
+        ]));
+        assert!(with_shell.contains("`agy -p`"), "{with_shell}");
+        assert!(with_shell.contains("`subagent`"), "{with_shell}");
+        assert!(STRICT_TOOLS_DIRECTIVE.contains("`agy -p`"));
     }
 
     #[test]

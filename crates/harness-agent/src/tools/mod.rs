@@ -67,7 +67,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
     schemas.extend(vec![
         serde_json::json!({
             "name": "subagent",
-            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default), 'claude', 'opencode' and 'codex' (alias 'codex-acp') (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Prefer choosing a 'role' (coder, designer, fast, research, custom) over raw backend/model. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session. Reuse a worker with resume_session for sequential tasks; spawn new workers only for parallel work. By default (`account_policy=\"auto\"`), a child inherits the parent account while its 5h and 7d quota remain >= 25% and spills to other accounts otherwise; pass `account_policy=\"spread\"` to always use other accounts' quota via cache_robin, `account_policy=\"parent\"` to stick to the parent account while healthy, or `account` to select a specific existing account.",
+            "description": "Delegate a task to a subagent running on an ACP backend inside the workspace with harness tools. Primary backends: 'agy' (default), 'claude', 'opencode' and 'codex' (alias 'codex-acp') (with aliases 'gemini'/'gemini-acp' -> 'agy' and 'claude-adapter'/'claude-agent-acp' -> 'claude'), or 'custom' (with cmd). Always prefer role-based delegation ('coder', 'designer', 'fast', 'advisor', 'research', 'custom') over monolithic single-session work or raw backend/model so work routes through role_candidates.json and spreads quota across accounts; never run external CLI agents via shell `-p` unless explicitly requested in the prompt. Use dry_run=true to inspect installed backends and available models, background=true to run asynchronously, or resume_session to continue a prior session. Reuse a worker with resume_session for sequential tasks; spawn new workers only for parallel work. By default (`account_policy=\"auto\"`), a child inherits the parent account while its 5h and 7d quota remain >= 25% and spills to other accounts otherwise; pass `account_policy=\"spread\"` to always use other accounts' quota via cache_robin, `account_policy=\"parent\"` to stick to the parent account while healthy, or `account` to select a specific existing account.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -99,7 +99,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     },
                     "role": {
                         "type": "string",
-                        "description": "Subagent role, resolved to a backend-specific model and reasoning level from settings. 'coder': write or fix code. 'designer': architecture, UI/UX and design decisions. 'fast': quick searches, summaries, mechanical edits. 'research': read-only web research (web_search, web_fetch, grant-gated browser). 'custom' (default when role is omitted): special needs, you choose backend/model/reasoning freely. Short form 'role/backend' (e.g. 'coder/claude', 'fast/agy') is accepted. With a role, 'backend' is optional (settings default, falls back to another backend if not installed; the result states the role, backend, model and reasoning actually used), and an explicit 'model' or 'reasoning' overrides that role's default. Unknown roles fail with an error."
+                        "description": "Subagent role, resolved to a backend-specific model and reasoning level from role_candidates.json / settings. 'coder': write or fix code and tests. 'designer': architecture, specs, UI/UX and design decisions. 'fast': quick searches, summaries, mechanical edits. 'advisor': senior technical review, second opinion and hard trade-offs. 'research': read-only web research (web_search, web_fetch, grant-gated browser; local only). 'custom' (default when role is omitted): special needs, you choose backend/model/reasoning freely. Short form 'role/backend' (e.g. 'coder/claude', 'fast/agy', 'advisor/claude') is accepted. With a role, 'backend' is optional (role_candidates.json / settings default with quota-aware failover; the result states the role, backend, model and reasoning actually used), and an explicit 'model' or 'reasoning' overrides that role's default. Unknown roles fail with an error."
                     },
                     "backend": {
                         "type": "string",
@@ -168,7 +168,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     },
                     "advisor_role": {
                         "type": "string",
-                        "description": "Optional role ('coder', 'designer', 'fast') to pick the advisor's backend, model and reasoning from the role table."
+                        "description": "Optional role ('advisor', 'coder', 'designer', 'fast') to pick the advisor's backend, model and reasoning from role_candidates.json / the role table."
                     },
                     "advisor_max_calls": {
                         "type": "integer",

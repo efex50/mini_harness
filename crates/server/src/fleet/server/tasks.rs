@@ -198,7 +198,7 @@ impl FleetState {
                 ticket: ticket.clone(),
                 owner,
                 first_slot: Some(permit),
-                acp_count: 0,
+                acp_count: Arc::new(AtomicUsize::new(0)),
                 acp_kills: Vec::new(),
                 events: events_tx,
                 done: Some(done_tx),

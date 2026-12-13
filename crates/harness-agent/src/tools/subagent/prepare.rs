@@ -99,22 +99,44 @@ pub fn resolve_remote_prompt(
     Ok((selection, policy))
 }
 
-/// Resolves `advisor_role` (if any) to advisor backend/model/reasoning.
+/// Resolves `advisor_role` (or configured `role_candidates["advisor"]` when `advisor=true`
+/// without explicit advisor backend/model overrides) to advisor backend/model/reasoning.
 pub(super) fn resolve_advisor_role(args: &SubagentArgs) -> anyhow::Result<Option<RoleSelection>> {
-    let Some(role) = non_empty_opt(args.advisor_role.as_deref()) else {
-        return Ok(None);
-    };
     let settings = crate::settings::load_settings();
-    let sel = roles::resolve_role(
-        Some(&role),
-        args.advisor_backend.as_deref(),
-        args.advisor_model.as_deref(),
-        None,
-        false,
-        &settings,
-        &roles::backend_command_installed,
-    )?;
-    Ok((sel.role != roles::ROLE_CUSTOM).then_some(sel))
+    if let Some(role) = non_empty_opt(args.advisor_role.as_deref()) {
+        let sel = roles::resolve_role_with_candidates(
+            Some(&role),
+            args.advisor_backend.as_deref(),
+            args.advisor_model.as_deref(),
+            None,
+            false,
+            &settings,
+            roles::local_candidate_health,
+        )?;
+        return Ok((sel.role != roles::ROLE_CUSTOM).then_some(sel));
+    }
+    if args.advisor == Some(true)
+        && non_empty_opt(args.advisor_backend.as_deref()).is_none()
+        && non_empty_opt(args.advisor_model.as_deref()).is_none()
+        && non_empty_opt(settings.advisor_backend.as_deref()).is_none()
+        && non_empty_opt(settings.advisor_model.as_deref()).is_none()
+    {
+        let loaded = crate::settings::load_effective_role_candidates(&settings);
+        if loaded.for_role(roles::ROLE_ADVISOR).is_some() {
+            let sel = roles::resolve_role_with_loaded_candidates(
+                Some(roles::ROLE_ADVISOR),
+                None,
+                None,
+                None,
+                false,
+                &settings,
+                &loaded,
+                roles::local_candidate_health,
+            )?;
+            return Ok(Some(sel));
+        }
+    }
+    Ok(None)
 }
 
 /// Effective upper bound for `timeout_ms`: env override, then settings, then the default.
@@ -678,6 +700,23 @@ mod remote_tests {
         .unwrap();
         assert_eq!(p3.remote_role.as_deref(), Some("fast"));
         assert_eq!(p3.remote_backend_override, None);
+
+        // `advisor` works remotely and gets the ADVISOR_DIRECTIVE prefix.
+        let p4 = prepare_run_with_allowed(
+            &guard,
+            &SubagentArgs {
+                role: Some("advisor".to_string()),
+                prompt: "review architecture".to_string(),
+                ..Default::default()
+            },
+            0,
+            Some(RemoteSubagentTarget::default()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p4.remote_role.as_deref(), Some("advisor"));
+        assert_eq!(p4.remote_backend_override, None);
+        assert!(p4.prompt.starts_with(roles::ADVISOR_DIRECTIVE));
 
         // `research` stays rejected remotely.
         for bad_role in ["research", "research/claude"] {

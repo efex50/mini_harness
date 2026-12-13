@@ -22,7 +22,7 @@ use crate::telegram::render::escape_html;
 
 const USAGE_HTML: &str = "Usage:\n\
     <code>/role [list]</code>\n\
-    <code>/role &lt;main|coder|designer|fast|research&gt; [list]</code>\n\
+    <code>/role &lt;main|coder|designer|fast|advisor|research&gt; [list]</code>\n\
     <code>/role &lt;role&gt; add &lt;backend/model[-effort]&gt; [--at N]</code>\n\
     <code>/role &lt;role&gt; remove &lt;N|entry&gt;</code>\n\
     <code>/role &lt;role&gt; move &lt;from&gt; &lt;to&gt;</code>\n\
@@ -319,6 +319,14 @@ mod tests {
             parse_role_args("main").unwrap(),
             ParsedRoleCmd::ListRole("main".into())
         );
+        assert_eq!(
+            parse_role_args("advisor").unwrap(),
+            ParsedRoleCmd::ListRole("advisor".into())
+        );
+        assert!(matches!(
+            parse_role_args("advisor add claude/opus-high --at 1").unwrap(),
+            ParsedRoleCmd::Mutate { canonical_args, .. } if canonical_args == "advisor add claude/opus-high --at 1"
+        ));
         assert!(matches!(
             parse_role_args("main add claude/sonnet-high --at 1").unwrap(),
             ParsedRoleCmd::Mutate { canonical_args, .. } if canonical_args == "main add claude/sonnet-high --at 1"

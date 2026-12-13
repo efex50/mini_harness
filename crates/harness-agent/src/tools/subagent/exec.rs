@@ -305,6 +305,9 @@ pub(super) async fn execute_admitted(
         };
         next.parent_task = prepared.parent_task;
         next.context = prepared.context.clone();
+        // Never bias a quota-failover retry back onto the parent/exhausted account.
+        next.parent_account = None;
+        next.account_policy = crate::accounts::ParentAccountPolicy::Spread;
 
         let same_backend_model =
             next.backend_label == prev_backend && next.requested_model == prev_model;

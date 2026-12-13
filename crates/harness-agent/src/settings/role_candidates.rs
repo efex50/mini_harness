@@ -23,7 +23,7 @@ use super::{
 use crate::config::BackendPreset;
 
 /// Returns `true` when `role` is a configurable key in `role_candidates.json`
-/// (`main`, `coder`, `designer`, `fast`, `research`).
+/// (`main`, `coder`, `designer`, `fast`, `advisor`, `research`).
 pub fn is_configurable_role_candidate(role: &str) -> bool {
     CONFIGURABLE_ROLE_CANDIDATES.contains(&role)
 }
@@ -394,7 +394,7 @@ pub fn apply_role_candidates_file_command(
     settings: &HarnessSettings,
     args: &str,
 ) -> Result<(String, bool)> {
-    const USAGE: &str = "Usage: role <main|coder|designer|fast|research> <list|add <entry> [--at N]|remove <N|entry>|move <from> <to>|clear> | role migrate [--force]";
+    const USAGE: &str = "Usage: role <main|coder|designer|fast|advisor|research> <list|add <entry> [--at N]|remove <N|entry>|move <from> <to>|clear> | role migrate [--force]";
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.is_empty() {
         bail!(USAGE);
@@ -842,5 +842,56 @@ mod tests {
             ensure_main_role_candidate_persisted(&corrupt, &settings, BackendPreset::Agy).is_err()
         );
         assert_eq!(std::fs::read_to_string(&corrupt).unwrap(), "{ broken");
+    }
+
+    #[test]
+    fn advisor_role_candidates_persist_and_reorder_in_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc_path = dir.path().join("main_agent/role_candidates.json");
+        let settings = HarnessSettings::default();
+
+        assert!(is_configurable_role_candidate("advisor"));
+
+        let (msg, wrote) =
+            apply_role_candidates_file_command(&rc_path, &settings, "advisor add claude/opus-high")
+                .unwrap();
+        assert!(wrote);
+        assert!(msg.contains("claude/opus-high"));
+
+        let (_, wrote) = apply_role_candidates_file_command(
+            &rc_path,
+            &settings,
+            "advisor add agy/gemini-4-neon-high --at 1",
+        )
+        .unwrap();
+        assert!(wrote);
+
+        let (listed, wrote) =
+            apply_role_candidates_file_command(&rc_path, &settings, "advisor list").unwrap();
+        assert!(!wrote);
+        assert!(listed.contains("1. agy/gemini-4-neon-high"), "{listed}");
+        assert!(listed.contains("2. claude/opus-high"), "{listed}");
+
+        let loaded = load_role_candidates_from(Some(&rc_path), &settings);
+        assert_eq!(
+            loaded.for_role("advisor"),
+            Some(
+                &[
+                    "agy/gemini-4-neon-high".to_string(),
+                    "claude/opus-high".to_string()
+                ][..]
+            )
+        );
+
+        apply_role_candidates_file_command(&rc_path, &settings, "advisor move 2 1").unwrap();
+        let map = load_role_candidates_file_map(&rc_path).unwrap();
+        assert_eq!(
+            map["advisor"],
+            vec!["claude/opus-high", "agy/gemini-4-neon-high"]
+        );
+
+        apply_role_candidates_file_command(&rc_path, &settings, "advisor clear").unwrap();
+        let map = load_role_candidates_file_map(&rc_path).unwrap();
+        assert!(!map.contains_key("advisor"));
     }
 }
