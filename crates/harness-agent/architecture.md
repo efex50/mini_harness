@@ -8,7 +8,7 @@
 
 harness-agent is the agent-facing runtime of mini_harness. It owns the pieces that talk to ACP agents and expose the harness tool surface:
 
-- backend presets and launch-command resolution (agy/gemini, claude, claude-adapter, opencode, custom);
+- backend presets and launch-command resolution (agy/gemini, claude, claude-adapter, opencode, codex, custom);
 - ACP session lifecycle, JSON-RPC dispatch, process reuse and multi-session routing;
 - the MCP tool plane (local stdio server, stdio proxy, loopback bridge, tool schemas and dispatch);
 - subagent delegation, background jobs, roles, advisor support, session/process pools and the nested-task broker;
@@ -75,6 +75,7 @@ The crate deliberately does not implement filesystem tools, shell sandboxing, RP
 | src/backends/claude.rs | Claude and Claude Adapter providers, model catalog, reasoning levels, command resolution (CLAUDE_ACP_CMD, installed adapter, npx fallback). |
 | src/backends/gemini.rs | Agy and Gemini providers, model catalog, reasoning levels, command resolution (agy acp --stdio, GEMINI_ACP_CMD). |
 | src/backends/opencode.rs | OpenCode provider, model catalog, reasoning levels, command resolution (opencode acp, PATH or ~/.opencode/bin, OPENCODE_ACP_CMD). |
+| src/backends/codex.rs | Codex provider (aliases codex/codex-acp), CODEX_MODELS (default gpt-6.3-astra), reasoning levels, command resolution (CODEX_ACP_CMD, PATH or ~/.local/bin/codex-acp). |
 | src/tools/mod.rs | Tool schema registry (core + subagent + fleet, plus opt-in EXTRA_TOOL_NAMES) and execute_tool_full dispatch to subagent, fleet, extra tools or core. |
 | src/tools/subagent.rs | subagent tool: run/advise/list/list_backends/status/wait/cancel/primer; role and advisor resolution; remote/fleet prompt path; background jobs; session cache; output formatting; recursive-depth guard. |
 | src/tools/subagent_pool.rs | Generic idle session Pool, warm AcpProcess ProcPool (Lease/Parked), pool keys and limits, occupancy JSON, StaggerGate/registry for cache warming. |
@@ -196,6 +197,7 @@ tools/fleet.rs exposes the list/exec/tool/prompt subset as the fleet MCP tool. s
 - Resume rebinding: an unpinned `-r <session>` bound to a cooling or exhausted account moves to another healthy account of the same family; `session/load` fails on the other account's home, so the ACP layer falls back to `session/new` plus jsonl history replay, and a status event names both accounts. With no healthy alternative, or with a pinned account, the binding is kept.
 - One-shot exit code: the CLI `-p` path exits with `accounts::QUOTA_EXIT_CODE` (75, `EX_TEMPFAIL`) when the run ended with an `InBandQuotaError`.
 - Shared launch helper (`accounts/launch.rs`): `plan_account_launch` / `plan_account_launch_with_store` unify local and remote server account selection, quota-cache refresh, and command wrapping; `validate_pinned_account` validates a pinned account name/family/enabled state without acquiring a lease (for early remote handshake checks).
+- Account families (`accounts/mod.rs`): `AccountBackend::{Claude, Agy, Chatgpt}`; `BackendPreset::Codex` maps to `Chatgpt`. Per-account isolation uses `CLAUDE_CONFIG_DIR`, a Gemini profile bind, or `CODEX_HOME=<account home>/codex`; ChatGPT quota is read from the `codex` app-server (`initialize` → `account/rateLimits/read`, 5h/7d, 120 s max age), and `codex login status` is parsed from combined output because its verdict goes to stderr.
 - Zero-token health probe (`accounts/usage.rs`): `probe_account_health` runs `isolation::check` on each enabled account, classifies outcomes via `classify_check` (parsing Claude `loginExpiresAt` with `iso_at` while discarding raw CLI details/PII), returns `AccountHealth`, and updates `refresh_log()` so `refresh_idle_accounts` does not double-run; `cfg!(test)` never spawns host processes.
 
 #### Weighted `cache_robin` (default strategy)
@@ -222,6 +224,7 @@ urgency_boost   = 1 + α · clamp(ratio − 1, 0, 2)         // "use it or lose 
 - Tunables: `settings.json` → `"cache_robin": { "weighted": true, "urgency_alpha_pct": 50, "urgency_reference_hours": 168, "reserve_priority": 9999 }`. All fields have serde defaults, the object is omitted when it equals the default, and old files load unchanged. The values are integers because `HarnessSettings` derives `Eq`. `CacheRobinTuning::effective()` reads them, and under `cfg!(test)` it returns defaults (no host file read). `ttl_secs` (300), `min_cap` (4), `overload_factor` (1.25) and `low_quota_pct` (10) remain code defaults.
 - Explanation: `mini_harness account usage -v` (text mode, strategy `cache_robin`) appends "Routing weights" tables from `explain_cache_robin` — split into separate `agy / gemini` and `agy / claude/gpt` tables for `agy` so displayed 5h/7d percentages and exhausted/cooling states never contradict actual routing — plus a "Role candidates" section showing the effective source (`main_agent json` / `settings.json` / `default`), per-candidate status, and active selection. It reads only `registry.json`, `state.json`, `quota.json`, and role settings, never credentials or the network. JSON output is unchanged.
 - Role candidates (`settings/role_candidates.rs`, `tools/roles.rs`): ordered per-role candidate lists (`<backend>[@<account>]/<model>[-<level>]`) resolve with precedence `<config>/server/main_agent/role_candidates.json` (or `$MINI_HARNESS_ROLE_CANDIDATES_PATH` / server `main_agent/role_candidates.json`) → `settings.json` `role_candidates` → built-in defaults (where `coder` pairs `agy`'s primary model with `agy/sonnet` across independent quota buckets). `role_candidates.json` is written atomically (`0600`, symlink-refusing), write-protected by `WorkspaceGuard`, and human-only mutable via `mini_harness role` / REPL `/role` (refused inside subagents). On `InBandQuotaError`, oneshot `-p` and non-resumed subagents re-resolve and fail over across eligible accounts/candidates (bounded).
+- Dynamic role ranking (`evaluate_account_candidate_in_store`, `accounts/weight.rs`): every candidate gets a `CandidateTier` (`primary` → `reserve` → `default` → `low` → `unavailable` → `missing`) and the winning account's `cache_robin` effective weight as `score` (`0.0` unavailable/missing, `1.0` untracked default login); healthy reserves are accounts with `priority >= reserve_priority` (default `9999`). Codex role defaults: coder `gpt-6.2-sol` (high), designer/advisor `gpt-6.3-astra` (high), fast `gpt-6-luna` (medium), research `gpt-6.3-astra` (medium).
 - Priority, like add, remove, enable, disable and tag, stays a human-only mutation. The router only reads it.
 
 #### Account isolation modes
@@ -247,6 +250,7 @@ With `B0 = --die-with-parent --unshare-pid --bind / / --dev-bind /dev /dev --pro
 |---|---|
 | HarnessConfig | Backend, command override, cwd, permission, tool policy, outside-workspace policy, model/reasoning, resume and history flags. |
 | BackendPreset / BackendProvider | Preset enum and provider registry for command and model catalog resolution. |
+| AccountBackend / CandidateTier | Account family (Claude/Agy/Chatgpt) and dynamic role candidate tier (primary/reserve/default/low/unavailable/missing) with `cache_robin` score. |
 | AcpSession | Session facade: prompt, cancel, model/reasoning/mode, resume, park/unpark, usage and history. |
 | AcpProcess / SessionRouter | One initialized agent process and its sessionId-to-handler routing. |
 | CallbackHandler / HarnessEvent | Per-session permission/tool/event handling and the front-end event stream. |

@@ -651,6 +651,8 @@ fn quota_family(acc: &AdminAccountUsage) -> Option<&'static str> {
     match acc.backend.to_ascii_lowercase().as_str() {
         "claude" => Some("C"),
         "agy" => Some("A"),
+        // Account family label is `chatgpt`; the backend preset is `codex`.
+        "chatgpt" | "codex" => Some("CX"),
         _ => None,
     }
 }
@@ -663,7 +665,10 @@ pub(super) fn compute_quota_summary(rows: &[AdminAccountUsage]) -> (String, &'st
         &'static str,
         Option<(f64, Option<&'static str>)>,
         Option<String>,
-    )> = ["C", "A", "DS"].iter().map(|f| (*f, None, None)).collect();
+    )> = ["C", "A", "CX", "DS"]
+        .iter()
+        .map(|f| (*f, None, None))
+        .collect();
     let mut worst: Option<f64> = None;
     for acc in rows.iter().filter(|a| a.enabled) {
         let Some(fam) = quota_family(acc) else {

@@ -63,6 +63,9 @@ Key flags:
                                 subcommands (`serve`, `worker`, `account`, `update`, etc.);
                                 accounts hard-deny and secret redaction remain enforced.
 
+  Codex backend defaults: coder=gpt-6.2-sol (high), designer/advisor=gpt-6.3-astra (high),
+  fast=gpt-6-luna (medium), research=gpt-6.3-astra (medium). ChatGPT accounts serve codex.
+
 2. SUBAGENT ORCHESTRATION (`subagent` MCP tool)
 -----------------------------------------------
 Inside a harness session (default MCP enabled), the agent can spawn child agents
@@ -127,7 +130,7 @@ Direct deterministic tool execution (no LLM turn):
   role     Inspect ordered role candidate lists (`coder`, `designer`, `fast`, `research`) and
            their active source (`<config>/server/main_agent/role_candidates.json` ->
            `settings.json` -> defaults):
-           mini_harness role                    # read-only candidate list & health status
+           mini_harness role                    # live ranking: tier, cache_robin score, health
            mini_harness role coder list         # read-only list for one role
            Mutations (`add`, `remove`, `move`, `clear`, `migrate`) are HUMAN-ONLY (refused
            inside subagents; `role_candidates.json` is write-protected by WorkspaceGuard).
@@ -148,6 +151,9 @@ Direct deterministic tool execution (no LLM turn):
   MINI_HARNESS_ADMIN_TOKEN     Admin HTTP token (for `ui --admin-url`)
   Account management (`mini_harness account ...` / Telegram `/accounts`) is human-only; agents must not run it.
                                Human-only commands include: `mini_harness account add|enable|disable|tag|priority <name> <n>|remove`.
+                               Provider families: claude, agy, chatgpt (serves the codex backend). Register
+                               with `mini_harness account add <name> --backend chatgpt`; the device login
+                               (`codex login --device-auth`) needs a local interactive terminal.
                                `account priority <name> <n>` sets failover order (lower runs first; default 100).
 
 Run `mini_harness --help` for full CLI flags or `mini_harness <subcommand> --help` for details.

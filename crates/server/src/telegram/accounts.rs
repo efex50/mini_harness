@@ -40,6 +40,7 @@ const MAX_TAGS: usize = 16;
 /// Login output scanned for a link is capped to this window.
 const OUTPUT_WINDOW_MAX: usize = 16 * 1024;
 const OUTPUT_WINDOW_KEEP: usize = 4 * 1024;
+const CHATGPT_LOCAL_LOGIN: &str = "chatgpt accounts require local device login. Run `mini_harness account add <name> --backend chatgpt` with the local CLI";
 const USAGE_TEXT: &str = "Usage: <code>/accounts [list]</code>\n\
     <code>/accounts check [name]</code>\n\
     <code>/accounts usage [name]</code>\n\
@@ -201,14 +202,11 @@ pub(crate) fn parse_accounts_args(args: &str, is_private: bool) -> Result<Accoun
         ("check", [name]) => Ok(AccountsCommand::Check(Some(name_of(name)?))),
         ("add", [name, backend, tags @ ..]) => {
             let name = name_of(name)?;
-            if backend.eq_ignore_ascii_case("chatgpt") {
-                return Err(
-                    "chatgpt accounts require local device login; run `mini_harness account add <name> --backend chatgpt` with the local CLI"
-                        .to_string(),
-                );
-            }
             let backend = backend_from_word(backend)
                 .ok_or_else(|| "backend must be claude or agy".to_string())?;
+            if backend == AccountBackend::Chatgpt {
+                return Err(CHATGPT_LOCAL_LOGIN.to_string());
+            }
             let tags = valid_tags(tags)?;
             Ok(AccountsCommand::Mutate(AccountAction::Add {
                 name,
@@ -862,6 +860,9 @@ async fn prepare_add(
     backend: &AccountBackend,
     tags: &[String],
 ) -> Result<harness_agent::accounts::LaunchPlan, String> {
+    if *backend == AccountBackend::Chatgpt {
+        return Err(CHATGPT_LOCAL_LOGIN.to_string());
+    }
     let store = match open_store() {
         Ok(store) => store,
         Err(err) => {
@@ -1105,6 +1106,7 @@ fn backend_from_word(word: &str) -> Option<AccountBackend> {
     match word.to_ascii_lowercase().as_str() {
         "claude" => AccountBackend::from_preset(BackendPreset::Claude),
         "agy" => AccountBackend::from_preset(BackendPreset::Agy),
+        "chatgpt" | "codex" | "codex-acp" => AccountBackend::from_preset(BackendPreset::Codex),
         _ => None,
     }
 }
@@ -1240,17 +1242,39 @@ mod tests {
             Ok(AccountsCommand::Usage(Some("work".to_string())))
         );
         assert!(cmd("add work gemini").is_err(), "unknown backend");
-        let chatgpt_err = cmd("add work chatgpt").expect_err("chatgpt rejected on telegram");
-        assert!(
-            chatgpt_err.contains("local CLI"),
-            "unexpected error: {chatgpt_err}"
-        );
-        assert_eq!(backend_label(&AccountBackend::Chatgpt), "chatgpt");
         assert!(cmd("add work").is_err(), "missing backend");
         assert!(cmd("tag work").is_err(), "tag needs at least one tag");
         assert!(cmd("enable").is_err(), "enable needs a name");
         assert!(cmd("enable ../etc").is_err(), "name must be a plain word");
         assert!(cmd("bogus").is_err());
+    }
+
+    #[test]
+    fn chatgpt_add_requires_local_device_login() {
+        for backend in ["chatgpt", "codex", "codex-acp", "CoDeX"] {
+            assert_eq!(backend_from_word(backend), Some(AccountBackend::Chatgpt));
+            let err = cmd(&format!("add work {backend}")).unwrap_err();
+            assert!(err.contains("require local device login"), "{err}");
+            assert!(err.contains("--backend chatgpt"), "{err}");
+        }
+    }
+
+    #[test]
+    fn existing_chatgpt_account_can_be_listed_and_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountStore::open(dir.path().join("accounts"));
+        store
+            .add("work", AccountBackend::Chatgpt, Default::default())
+            .unwrap();
+
+        store_set_priority(&store, "work", 25).unwrap();
+        store_set_enabled(&store, "work", true).unwrap();
+        let rows = store_list(&store).unwrap();
+        assert!(format_account_list(&rows, 0).contains("work [chatgpt] priority 25, enabled"));
+
+        store_set_enabled(&store, "work", false).unwrap();
+        let rows = store_list(&store).unwrap();
+        assert!(format_account_list(&rows, 0).contains("work [chatgpt] priority 25, disabled"));
     }
 
     #[test]

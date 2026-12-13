@@ -17,7 +17,7 @@ const MODE_LABELS: Record<MainMode, string> = {
   'auto-all': 'auto-all',
   'full-auto': "full-auto (tam otomatik — her şey onaysız, restart'ta ask'a döner)",
 };
-const BACKENDS = ['default', 'auto', 'claude', 'agy', 'opencode'] as const;
+const BACKENDS = ['default', 'auto', 'claude', 'agy', 'opencode', 'codex'] as const;
 
 function isDangerousMode(mode: string): boolean {
   return mode === 'auto-all' || mode === 'full-auto';

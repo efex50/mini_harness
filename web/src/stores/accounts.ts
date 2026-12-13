@@ -25,6 +25,8 @@ function backendCode(backend: string): string {
       return 'A';
     case 'opencode':
       return 'DS';
+    case 'chatgpt':
+      return 'GPT';
     default:
       return backend.slice(0, 2).toUpperCase() || '?';
   }

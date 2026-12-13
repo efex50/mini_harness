@@ -67,6 +67,26 @@ fn agent_config_payload_reports_per_model_reasoning_levels() {
         json!(["default", "low", "medium", "high", "xhigh", "max"])
     );
 
+    let codex = backends.iter().find(|b| b["id"] == "codex").unwrap();
+    let astra = codex["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gpt-6.3-astra")
+        .unwrap();
+    assert_eq!(
+        astra["reasoning_levels"],
+        json!([
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+        ])
+    );
+
     // Live ACP config overrides active model's reasoning levels (even if empty!).
     let live_status = AdminAgentStatus {
         busy: false,

@@ -123,6 +123,7 @@ impl TabState {
             BackendPreset::Agy,
             BackendPreset::Claude,
             BackendPreset::OpenCode,
+            BackendPreset::Codex,
         ]
         .into_iter()
         .filter_map(crate::backends::provider_for)

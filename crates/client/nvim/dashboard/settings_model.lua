@@ -25,7 +25,7 @@ end
 -- tab before `settings/get` has answered; it has no `rev`, so nothing is saved.
 M.FALLBACK_SCHEMA = {
   field('default_backend', 'Model', 'Varsayılan backend', 'Yeni oturumlarda kullanılacak backend.',
-    enum('auto', 'claude', 'agy', 'opencode'), 'auto', 'next_session'),
+    enum('auto', 'claude', 'agy', 'opencode', 'codex'), 'auto', 'next_session'),
   field('default_model', 'Model', 'Varsayılan model', 'Boş bırakılırsa backend varsayılanı kullanılır.',
     { kind = 'str', max_len = 128 }, '', 'next_session'),
   field('default_reasoning', 'Model', 'Varsayılan akıl yürütme', 'Akıl yürütme seviyesi.',

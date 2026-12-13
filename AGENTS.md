@@ -19,7 +19,7 @@ Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
 |---|---|---|
 | `crates/harness-core` | Çekirdek araçlar (`ls`, `read`, `edit`, `search`, `shell`/`bwrap`), `WorkspaceGuard`, `ScopeSet`, `TaskLease` v2, `httpc`, `redact`, `fleet/proto`, `fleet/identity`, `paths` | Ağır ACP/UI bağımlılığı yok |
 | `crates/workflow-core` | Saf Sans-IO durum makineleri (`Workflow` trait, `direct`, `design_loop/*`) | Sıfır I/O, sıfır iç crate bağımlılığı |
-| `crates/harness-agent` | ACP istemci & süreç havuzu (`acp/`), `accounts/` (izole hesaplar + usage + router), `skills/`, `oneshot`, `tools/{subagent,subagent_broker,roles,role_catalog,scope,design}`, `fleet/ctl/*` | `worker-lite` buraya **asla** bağlanmaz |
+| `crates/harness-agent` | ACP istemci & süreç havuzu (`acp/`), backend presetleri (`backends/`: agy, claude, opencode, codex), `accounts/` (izole hesaplar + usage + router; aileler claude/agy/chatgpt), `skills/`, `oneshot`, `tools/{subagent,subagent_broker,roles,role_catalog,scope,design}`, `fleet/ctl/*` | `worker-lite` buraya **asla** bağlanmaz |
 | `crates/worker` | Fleet worker düğümü (`fleet/worker/*`), PTY shell, `subdir` kısıtı, `worker --pair` | `default-features = false` (`acp` olmadan) derlenmeli |
 | `crates/worker-lite` | ACP'siz hafif/izole worker ikilisi | `skills=false`, `scope=false`, `harness-agent` yok |
 | `crates/server` | Fleet sunucusu (`fleet/server/*`, `fleet/tokens/*`, `fleet/pairing`), Admin HTTP/WS/SSE (`admin/api/*`, `admin/agent/*`, `rbac`, `totp`, `oidc`), `main_agent/*`, `telegram/*`, `projects`, `provision` | `MainAgentHub` asla `admin_events_tx`'e abone olmaz |
@@ -105,6 +105,7 @@ Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middl
 ## 4. Öğrenilmiş Teknik İpuçları & Tuzaklar (Gotchas)
 
 - **`CLAUDE_ACP_CMD`:** Birden fazla `mini_harness --backend claude` paralel başlatıldığında `npx @agentclientprotocol/claude-agent-acp` `spawn ETXTBSY` yarışına girebilir. Kurulu önbellek ikilisini `CLAUDE_ACP_CMD` env'i ile vererek anında başlat.
+- **`codex` backend & `chatgpt` hesapları:** ACP adaptörü `codex-acp`'dir; çözüm sırası `CODEX_ACP_CMD` → `PATH` → `~/.local/bin/codex-acp` (yoksa `npm i -g @agentclientprotocol/codex-acp`). Her ChatGPT hesabı `CODEX_HOME=<account home>/codex` ile ayrıştırılır. `codex login status` kararını **stderr**'e yazar (check birleşik çıktıyı okur). Kota, `codex` app-server üzerinden `initialize` + `account/rateLimits/read` ile alınır (5h/7d; `account/read` ağ maliyeti için atlanır); cihaz girişi (`codex login --device-auth`) yerel etkileşimli terminal ister.
 - **`bwrap` Sandbox & `$HOME`:** `mini_harness` shell sandbox'ı `--allow-outside-workspace` yoksa `$HOME`'u çalışma dizinine yönlendirir, host `~/.cargo` ve `~/.rustup` dizinlerini salt-okunur bağlayıp `CARGO_HOME`/`RUSTUP_HOME` ortam değişkenlerini bunlara ayarlar, ayrıca `XDG_{CACHE,CONFIG,DATA,STATE}_HOME`'u `/tmp` tmpfs'ine yönlendirir (depo kökünde dotfile çöpü oluşmaz). Çevrimdışı `cargo` komutları sandbox içinde çalışır; ağ gerektiren işlemler host shell'den çalıştırılır.
 - **`agy acp` Davranışı:**
   - `session_cap = 5` çoklu oturum ve native `session/load` destekli.

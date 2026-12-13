@@ -773,7 +773,7 @@ async fn catalog_backends_populated_and_backend_picker_switches_backend() {
     let catalog = ui.next("catalog/update", "t2").await;
     let backends = catalog["backends"].as_array().expect("backends array");
     let ids: Vec<&str> = backends.iter().filter_map(|b| b["id"].as_str()).collect();
-    assert_eq!(ids, vec!["agy", "claude", "opencode"]);
+    assert_eq!(ids, vec!["agy", "claude", "opencode", "codex"]);
     assert!(
         backends
             .iter()
@@ -792,7 +792,7 @@ async fn catalog_backends_populated_and_backend_picker_switches_backend() {
     assert_eq!(intent["command"], "backend");
     let items = intent["items"].as_array().expect("picker items");
     let item_ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
-    assert_eq!(item_ids, vec!["agy", "claude", "opencode"]);
+    assert_eq!(item_ids, vec!["agy", "claude", "opencode", "codex"]);
 
     // Picking a backend routes through ReplCore and reaches run_slash("backend", "claude").
     let pick_id = intent["pick_id"].as_u64().expect("pick_id");
@@ -1083,7 +1083,7 @@ async fn grouped_model_picker_includes_all_backends_and_switches_backend_on_pick
         .filter(|i| i["header"].as_bool() == Some(true))
         .filter_map(|i| i["backend"].as_str())
         .collect();
-    assert_eq!(headers, vec!["agy", "claude", "opencode"]);
+    assert_eq!(headers, vec!["agy", "claude", "opencode", "codex"]);
     assert!(
         items.iter().any(|i| {
             i["id"].as_str() == Some("deepseek/deepseek-flash")

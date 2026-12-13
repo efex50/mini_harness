@@ -17,10 +17,11 @@ const MAX_LABEL_CHARS: usize = 32;
 /// Older snapshots are still shown, marked as stale.
 const STALE_QUOTA_SECS: u64 = 30 * 60;
 const REFRESH_MAX_AGE: Duration = Duration::from_secs(30);
-const PICKER_BACKENDS: [BackendPreset; 3] = [
+const PICKER_BACKENDS: [BackendPreset; 4] = [
     BackendPreset::Agy,
     BackendPreset::Claude,
     BackendPreset::OpenCode,
+    BackendPreset::Codex,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

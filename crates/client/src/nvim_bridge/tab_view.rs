@@ -252,6 +252,7 @@ impl UiActor {
                         BackendPreset::Agy,
                         BackendPreset::Claude,
                         BackendPreset::OpenCode,
+                        BackendPreset::Codex,
                     ] {
                         let Some(p) = crate::backends::provider_for(preset) else {
                             continue;
@@ -460,7 +461,7 @@ impl UiActor {
                     self.tab_notice(
                         id,
                         NoticeLevel::Error,
-                        "usage: /backend <agy|claude|opencode>",
+                        "usage: /backend <agy|claude|opencode|codex>",
                     );
                     return;
                 }

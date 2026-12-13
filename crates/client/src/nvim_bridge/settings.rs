@@ -86,7 +86,7 @@ pub(super) const SETTINGS_SCHEMA: &[FieldSpec] = &[
         "Varsayılan backend",
         "Yeni oturumlarda kullanılacak backend.",
         FieldKind::Enum {
-            options: &["auto", "claude", "agy", "opencode"],
+            options: &["auto", "claude", "agy", "opencode", "codex"],
         },
         DefaultValue::Str("auto"),
         Applies::NextSession,

@@ -80,12 +80,12 @@ function M.format_reasoning_header(p)
     if item_backend and opts_backend and item_backend ~= opts_backend then
       lines[#lines + 1] = ('Backend:     %s  (switches from %s)'):format(item_backend, opts_backend)
     elseif p.opts.on_switch_backend then
-      lines[#lines + 1] = ('Backend:     %s  (<C-b> to switch: agy / claude / opencode)'):format(backend)
+      lines[#lines + 1] = ('Backend:     %s  (<C-b> to switch: agy / claude / opencode / codex)'):format(backend)
     else
       lines[#lines + 1] = ('Backend:     %s'):format(backend)
     end
   elseif p.opts.on_switch_backend then
-    lines[#lines + 1] = 'Backend:     (<C-b> to switch: agy / claude / opencode)'
+    lines[#lines + 1] = 'Backend:     (<C-b> to switch: agy / claude / opencode / codex)'
   end
   local chips = reasoning_pills(p)
   if chips then
