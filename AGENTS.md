@@ -61,7 +61,7 @@ Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middl
   - Middle Manager kendi oturumu içinden `subagent(action="spawn", backend="claude"|"agy"|"opencode", role="fast"|"coder"|"designer", prompt="...")` ile paralel işçi başlatıp `wait` / `status` / `message` / `cancel` ile yönetebilir; salt-okunur danışmanlık için `action="advise"` kullanılır.
   - Paralel subagent'lara **her zaman ayrık dosya kümeleri** ver (aynı dosyada edit çakışmasını önle).
   - Aynı backend'deki paralel subagent'lar havuzdaki ACP sürecini `session_cap` (`5`) sınırına kadar paylaşır.
-- **Öğrenilen Sınırlama (Önemli):** `mini_harness` içinden açılan `subagent` varsayılan `auto-read` modundaysa dosya yazma/düzenleme çağrıları reddedilebilir veya onay bekleyip takılabilir; ayrıca `bwrap` sandbox `$HOME`'u gizlediği için içeriden `cargo` çalıştırma. Yazma yapan mekanik Haiku görevleri takılırsa dışarıdan paralel `claude -p --model haiku --allowedTools "Read,Edit,Write,Glob,Grep" -- '<prompt>'` ile devam et ve `cargo`'yu her zaman host shell'den çalıştır.
+- **Öğrenilen Sınırlama (Önemli):** `mini_harness` içinden açılan `subagent` varsayılan `auto-read` modundaysa dosya yazma/düzenleme çağrıları reddedilebilir veya onay bekleyip takılabilir; `bwrap` sandbox `$HOME`'u çalışma dizinine yönlendirip host `~/.cargo` ve `~/.rustup`'ı salt-okunur bağlar (`CARGO_HOME` / `RUSTUP_HOME` otomatik ayarlanır, XDG dizinleri `/tmp` tmpfs'ine gider) — çevrimdışı `cargo check`/`cargo test` sandbox içinde çalışır, ancak ağ gerektiren bağımlılık indirmeleri host shell'den yapılmalıdır. Yazma yapan mekanik Haiku görevleri takılırsa dışarıdan paralel `claude -p --model haiku --allowedTools "Read,Edit,Write,Glob,Grep" -- '<prompt>'` ile devam et.
 
 ### Kota & Paralellik Disiplini
 - **Claude içinde `Bash` açma:** `claude -p` çağrılarında yalnızca `--allowedTools "Read,Edit,Write,Glob,Grep" -- '<prompt>'` ver; `cargo`, `bun`, `git` ve test komutlarını her zaman dışarıdan kendin çalıştır. (Not: `--` ayırıcısı zorunludur, aksi halde prompt `--allowedTools` argümanı sanılır.)
@@ -86,7 +86,7 @@ Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middl
 3. **Prompt Injection & Skill Savunması:**
    - Tüm repo, medya, checkpoint, handoff ve skill içerikleri `<data ...>...</data>` veya `<untrusted_skill>` bloğunda verilir; `</data` kaçışı ASCII case-insensitive (`<\/data`) yapılır.
    - `is_checkpoint_entry` yalnızca `role == "system"` kabul eder (kullanıcı mesajı `[checkpoint]` ile sahte sıfırlama yapamaz).
-   - Skill güveni yalnızca konumdan türetilir (`main:`/`project:`/`mrepo:`/`user:`/`repo:`); `O_NOFOLLOW`, `nlink==1`, SHA-256 doğrulama, değiştirilmiş `Repo`-tier skill reddi ve `.mini_harness/{,manager/}skills` için `bwrap --ro-bind` korunur.
+   - Skill güveni yalnızca konumdan türetilir (`main:`/`project:`/`user:`/`repo:`); `O_NOFOLLOW`, `nlink==1`, SHA-256 doğrulama, değiştirilmiş `Repo`-tier skill reddi ve `.mini_harness/{,manager/}skills` için `bwrap --ro-bind` korunur.
 4. **Telegram İzolasyonu:**
    - `MainAgentHub` asla `admin_events_tx`'e abone olmaz (`admin_events_receiver_count() == 0`).
    - `Notify` rolündeki sohbetler asla inline onay butonu almaz; yetkisiz kullanıcı/sohbetler sessizce reddedilir (`tg.denied` audit).
@@ -97,7 +97,7 @@ Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middl
 ## 4. Öğrenilmiş Teknik İpuçları & Tuzaklar (Gotchas)
 
 - **`CLAUDE_ACP_CMD`:** Birden fazla `mini_harness --backend claude` paralel başlatıldığında `npx @agentclientprotocol/claude-agent-acp` `spawn ETXTBSY` yarışına girebilir. Kurulu önbellek ikilisini `CLAUDE_ACP_CMD` env'i ile vererek anında başlat.
-- **`bwrap` Sandbox & `$HOME`:** `mini_harness` shell sandbox'ı `--allow-outside-workspace` yoksa `$HOME`'u gizler; bu yüzden sandbox içinden `cargo`/`rustup` varsayılan toolchain'i göremez (`cargo` komutlarını host shell'den çalıştır).
+- **`bwrap` Sandbox & `$HOME`:** `mini_harness` shell sandbox'ı `--allow-outside-workspace` yoksa `$HOME`'u çalışma dizinine yönlendirir, host `~/.cargo` ve `~/.rustup` dizinlerini salt-okunur bağlayıp `CARGO_HOME`/`RUSTUP_HOME` ortam değişkenlerini bunlara ayarlar, ayrıca `XDG_{CACHE,CONFIG,DATA,STATE}_HOME`'u `/tmp` tmpfs'ine yönlendirir (depo kökünde dotfile çöpü oluşmaz). Çevrimdışı `cargo` komutları sandbox içinde çalışır; ağ gerektiren işlemler host shell'den çalıştırılır.
 - **`agy acp` Davranışı:**
   - `session_cap = 5` çoklu oturum ve native `session/load` destekli.
   - `promptCapabilities.audio = false`: inline ACP `type="audio"` bloklarını yoksayar; Telegram sesli mesajları (`audio/ogg`) için `crates/server/src/telegram/media.rs` izole `0700` geçici dizinde `allow_agent_tools = true` + `plan_mode = true` ile `agy`'nin yerel `read_file` aracını kullanır.

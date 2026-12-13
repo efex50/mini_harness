@@ -266,6 +266,8 @@ fn sniff(bytes: &[u8], kind: &str) -> Option<&'static str> {
         || (bytes.len() > 1 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0)
     {
         "audio/mpeg"
+    } else if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        "video/webm"
     } else if bytes.get(4..8) == Some(b"ftyp".as_slice()) {
         if kind == "video_note" {
             "video/mp4"
@@ -521,6 +523,12 @@ fn no_speech_note(reader_output: &str) -> Option<&'static str> {
     matches!(reader_output.trim(), "[NO_SPEECH]" | "[UNINTELLIGIBLE]").then_some(NO_SPEECH_NOTE)
 }
 
+/// True for Telegram media kinds that take the video/animation path (native video block or
+/// preview-frame fallback; never routed to audio transcription).
+fn is_video_media_kind(kind: &str) -> bool {
+    matches!(kind, "animation" | "video" | "video_note")
+}
+
 /// Prompt note for a GIF / video: never transcribed, only its preview frame is inspected.
 fn silent_video_note(kind: &str, mime: &str, duration: Option<u32>, has_thumb: bool) -> String {
     let dur = duration.map(|d| format!(", {d}s")).unwrap_or_default();
@@ -672,8 +680,8 @@ pub async fn collect(
     let name = sanitize_filename(media.name.unwrap_or(media.kind));
     let sniffed = sniff(&bytes, media.kind);
 
-    // GIFs and videos never reach the audio reader: only the preview frame is inspected.
-    if matches!(media.kind, "animation" | "video") {
+    // GIFs, videos, and round video notes never reach the audio reader: only the preview frame is inspected.
+    if is_video_media_kind(media.kind) {
         let mime = match sniffed {
             Some(m) if m.starts_with("video/") || m.starts_with("image/") => m,
             _ if media.kind == "animation" => "video/mp4",
@@ -1044,6 +1052,19 @@ mod tests {
             Some("video/mp4")
         );
         assert_eq!(sniff(&mp4(b"isom", &[b"soun"]), "audio"), Some("audio/mp4"));
+        // EBML / WebM magic bytes (0x1A 0x45 0xDF 0xA3).
+        assert_eq!(
+            sniff(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81], "video"),
+            Some("video/webm")
+        );
+        assert_eq!(
+            sniff(&[0x1a, 0x45, 0xdf, 0xa3], "animation"),
+            Some("video/webm")
+        );
+        assert!(is_video_media_kind("animation"));
+        assert!(is_video_media_kind("video"));
+        assert!(is_video_media_kind("video_note"));
+        assert!(!is_video_media_kind("voice"));
     }
 
     #[test]

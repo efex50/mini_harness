@@ -674,7 +674,8 @@ fn failed_update_trigger_is_private_consumed_once_and_redacted() {
     let data = tempfile::tempdir().unwrap();
     let mut failed = sample_pending("upd-fail1");
     failed.status = "failed".into();
-    failed.error = Some("bun install failed: token=ghp_123456789012345678901234567890123456".into());
+    failed.error =
+        Some("bun install failed: token=ghp_123456789012345678901234567890123456".into());
 
     let path = write_failed_update(data.path(), &failed).unwrap();
     assert_eq!(path, failed_update_path(data.path()));
@@ -682,10 +683,16 @@ fn failed_update_trigger_is_private_consumed_once_and_redacted() {
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert_eq!(resolve_outcome(&failed, "0.1.0", "aaaaaaaaaa", None), "failed");
+    assert_eq!(
+        resolve_outcome(&failed, "0.1.0", "aaaaaaaaaa", None),
+        "failed"
+    );
     let text = completion_text(&failed, "failed", "0.1.0", "aaaaaaaaaa");
     assert!(text.starts_with("❌ mini_harness güncellemesi başarısız oldu (upd-fail1)"));
-    assert!(!text.contains("ghp_123456789012345678901234567890123456"), "{text}");
+    assert!(
+        !text.contains("ghp_123456789012345678901234567890123456"),
+        "{text}"
+    );
 
     assert_eq!(consume_failed_update(data.path()), Some(failed));
     assert!(!path.exists());
@@ -705,7 +712,11 @@ async fn run_apply_job_writes_failed_update_trigger_on_pre_swap_failure() {
     std::fs::create_dir_all(&jobs).unwrap();
     let job_file = jobs.join("upd-preswap.json");
     let cfg = UpdateConfig {
-        source_repo: data.path().join("nonexistent-repo").to_string_lossy().into_owned(),
+        source_repo: data
+            .path()
+            .join("nonexistent-repo")
+            .to_string_lossy()
+            .into_owned(),
         ..UpdateConfig::default()
     };
     let job = serde_json::json!({

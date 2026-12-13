@@ -399,7 +399,9 @@ impl Drop for AccountLease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FamilyHealth {
     Ready,
-    Cooling { reset_in_secs: u64 },
+    Cooling {
+        reset_in_secs: u64,
+    },
     /// At least one enabled, non-cooling account exists, but its fresh cached quota for the
     /// requested model bucket is exhausted (`< 1%`).
     Exhausted,
@@ -429,7 +431,11 @@ pub(super) fn active_cooldown_for_model(
         Some(m) => {
             let group = agy_quota_group_for_model(Some(m));
             let key = format!("{}:{group}", account.name);
-            state.model_cooldowns.get(&key).copied().filter(|&t| t > now)
+            state
+                .model_cooldowns
+                .get(&key)
+                .copied()
+                .filter(|&t| t > now)
         }
         None => {
             let gem = state

@@ -438,7 +438,12 @@ pub fn completion_text(pending: &PendingUpdate, outcome: &str, version: &str, sh
             "↩️ mini_harness güncellemesi başarısız oldu, önceki sürüme ({}) geri dönüldü",
             pending.old_version
         ),
-        "failed" => match pending.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        "failed" => match pending
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(err) => {
                 let snippet: String = err.chars().take(240).collect();
                 format!(

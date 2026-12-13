@@ -948,6 +948,40 @@ fn rust_toolchain_bind_args() -> Vec<OsString> {
     args
 }
 
+/// Environment variables pointing rustup/cargo at the read-only bound host toolchain directories
+/// when `HOME` is redirected inside bwrap.
+fn rust_toolchain_env_for_home(home: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let mut vars = Vec::new();
+    for (var, name) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+        let dir = home.join(name);
+        if dir.is_dir() {
+            vars.push((var, dir));
+        }
+    }
+    vars
+}
+
+/// Ephemeral XDG directories inside bwrap's `/tmp` tmpfs so sandboxed tools never drop
+/// `.cache/`, `.local/`, or `.config/` junk into the workspace root.
+const SANDBOX_XDG_ENV: [(&str, &str); 4] = [
+    ("XDG_CACHE_HOME", "/tmp/xdg-cache"),
+    ("XDG_CONFIG_HOME", "/tmp/xdg-config"),
+    ("XDG_DATA_HOME", "/tmp/xdg-data"),
+    ("XDG_STATE_HOME", "/tmp/xdg-state"),
+];
+
+fn apply_sandbox_toolchain_and_xdg_env(c: &mut Command, host_home: Option<&Path>) {
+    for (var, dir) in rust_toolchain_env_for_home(host_home) {
+        c.env(var, dir);
+    }
+    for (var, val) in SANDBOX_XDG_ENV {
+        c.env(var, val);
+    }
+}
+
 /// The env-only fallback cannot express path grants, so confined shells need bwrap for them.
 fn require_bwrap_for_grants(confine: bool, bwrap: bool, grants: bool) -> anyhow::Result<()> {
     if confine && grants && !bwrap {
@@ -1291,6 +1325,7 @@ async fn build_sandboxed_command(
         ));
         c.args(build_bwrap_fs_args(guard.root(), &scope_binds, &masked));
         c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
+        let host_home = std::env::var_os("HOME").map(PathBuf::from);
         match program {
             ShellProgram::Command(command) => {
                 if net == NetMode::UserNet {
@@ -1307,10 +1342,12 @@ async fn build_sandboxed_command(
                     .env("HOME", guard.root())
                     .env("LC_ALL", "C")
                     .env("LANG", "C");
+                apply_sandbox_toolchain_and_xdg_env(&mut c, host_home.as_deref());
             }
             ShellProgram::Interactive => {
                 c.args(interactive_shell_argv());
                 apply_interactive_env(&mut c, guard.root());
+                apply_sandbox_toolchain_and_xdg_env(&mut c, host_home.as_deref());
             }
         }
         let label = if net == NetMode::UserNet {
@@ -2422,6 +2459,27 @@ mod tests {
                 "missing ro-bind for {dir:?} in {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn rust_toolchain_env_sets_cargo_and_rustup_when_dirs_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(rust_toolchain_env_for_home(None).is_empty());
+        assert!(rust_toolchain_env_for_home(Some(dir.path())).is_empty());
+
+        let cargo_dir = dir.path().join(".cargo");
+        std::fs::create_dir(&cargo_dir).unwrap();
+        assert_eq!(
+            rust_toolchain_env_for_home(Some(dir.path())),
+            vec![("CARGO_HOME", cargo_dir.clone())]
+        );
+
+        let rustup_dir = dir.path().join(".rustup");
+        std::fs::create_dir(&rustup_dir).unwrap();
+        assert_eq!(
+            rust_toolchain_env_for_home(Some(dir.path())),
+            vec![("CARGO_HOME", cargo_dir), ("RUSTUP_HOME", rustup_dir)]
+        );
     }
 
     #[test]
