@@ -206,6 +206,27 @@ pub struct MainEvent {
     pub payload: Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PromptOutcome {
+    Started,
+    Queued {
+        id: u64,
+        position: usize,
+        kind: harness_core::inbox::InboxKind,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct QueuedTurnMeta {
+    principal: AdminPrincipal,
+    source: String,
+    reply_chat: Option<i64>,
+    attachments: Vec<Value>,
+}
+
+const INBOX_FILE: &str = "inbox.json";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptError {
     Busy,
@@ -238,6 +259,8 @@ pub struct MainStatus {
     pub approval_mode: MainApprovalMode,
     pub pending_approvals: Vec<PendingApprovalView>,
     pub asks: Vec<Value>,
+    pub queued: usize,
+    pub queued_items: Vec<harness_core::inbox::InboxMessage>,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +480,10 @@ pub struct MainAgentHub {
     role_candidates_path: Option<PathBuf>,
     /// Backend configured via `serve.toml` / CLI before `role_candidates.json` overrides.
     fallback_backend: BackendPreset,
+    /// Shared persistent inbox for queued/steer messages while Main Agent is busy.
+    inbox: Arc<harness_core::inbox::AgentInbox>,
+    /// In-memory per-message routing metadata (principal, source, Telegram chat, attachments).
+    inbox_meta: Mutex<HashMap<u64, QueuedTurnMeta>>,
 }
 
 impl MainAgentHub {
@@ -495,7 +522,30 @@ impl MainAgentHub {
         );
         agent_cfg.default_backend = initial_target.backend;
         let default_target = agent_cfg.default_backend.to_string();
-        let agent = AdminAgent::new(core.clone(), agent_cfg);
+        let root_for_inbox = options.root.clone();
+        let inbox = Arc::new(if persistent {
+            let path = root_for_inbox
+                .as_deref()
+                .map(|r| r.join(INBOX_FILE))
+                .unwrap_or_else(|| PathBuf::from(INBOX_FILE));
+            match harness_core::inbox::AgentInbox::load_from_file(
+                &path,
+                harness_core::inbox::InboxLimits::default(),
+            ) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    eprintln!(
+                        "[main] failed to load inbox {}: {}",
+                        path.display(),
+                        redact_secrets(&format!("{err:#}"))
+                    );
+                    harness_core::inbox::AgentInbox::with_defaults()
+                }
+            }
+        } else {
+            harness_core::inbox::AgentInbox::with_defaults()
+        });
+        let agent = AdminAgent::new_with_inbox(core.clone(), agent_cfg, Arc::clone(&inbox));
         let db = options
             .db
             .or_else(|| persistent.then(|| core.fleet.db()).flatten());
@@ -643,6 +693,8 @@ impl MainAgentHub {
             update: Mutex::new(None),
             role_candidates_path,
             fallback_backend,
+            inbox,
+            inbox_meta: Mutex::new(HashMap::new()),
         });
         hub.agent.set_main_hub(Arc::downgrade(&hub));
         hub.spawn_forwarders();
@@ -967,8 +1019,18 @@ impl MainAgentHub {
                 }
                 hub.publish(&kind, ev.payload.clone());
                 if kind == "turn_done" {
+                    let cancelled = ev
+                        .payload
+                        .get("stop_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
                     let hub = Arc::clone(&hub);
-                    tokio::spawn(async move { hub.maybe_compact().await });
+                    tokio::spawn(async move {
+                        hub.maybe_compact().await;
+                        if !cancelled {
+                            hub.drain_inbox_after_turn().await;
+                        }
+                    });
                 }
             }
         });
@@ -1133,13 +1195,64 @@ impl MainAgentHub {
         }
     }
 
-    /// Starts one turn. `source` is the frontend tag attached to anything the turn requests.
+    /// Shared inbox of the Main Agent (also attached to its `AdminAgent` for `inbox` MCP tool
+    /// reads and mid-turn steer injection).
+    pub fn inbox(&self) -> Arc<harness_core::inbox::AgentInbox> {
+        Arc::clone(&self.inbox)
+    }
+
+    pub fn queue_list(&self) -> Vec<harness_core::inbox::InboxMessage> {
+        self.inbox.peek()
+    }
+
+    pub fn queue_clear(&self) -> usize {
+        let cleared = self.inbox.clear();
+        lock_or_recover(&self.inbox_meta, "main inbox meta").clear();
+        if cleared > 0 {
+            self.on_inbox_changed();
+        }
+        cleared
+    }
+
+    pub fn queue_drop(&self, id: u64) -> Option<harness_core::inbox::InboxMessage> {
+        let removed = self.inbox.drop_by_id(id);
+        lock_or_recover(&self.inbox_meta, "main inbox meta").remove(&id);
+        if removed.is_some() {
+            self.on_inbox_changed();
+        }
+        removed
+    }
+
+    fn persist_inbox(&self) {
+        if !self.persistent {
+            return;
+        }
+        let path = self.store.root().join(INBOX_FILE);
+        if let Err(err) = self.inbox.save_to_file(&path) {
+            eprintln!(
+                "[main] failed to persist inbox {}: {}",
+                path.display(),
+                redact_secrets(&format!("{err:#}"))
+            );
+        }
+    }
+
+    pub(crate) fn on_inbox_changed(&self) {
+        self.persist_inbox();
+        let items = self.inbox.peek();
+        self.publish(
+            "queue_updated",
+            json!({ "queued": items.len(), "items": items }),
+        );
+    }
+
+    /// Starts one turn, or enqueues into the Main Agent inbox if a turn is already running.
     pub async fn prompt(
         &self,
         text: &str,
         principal: AdminPrincipal,
         source: &str,
-    ) -> Result<(), PromptError> {
+    ) -> Result<PromptOutcome, PromptError> {
         self.prompt_with(text, Vec::new(), principal, source).await
     }
 
@@ -1150,9 +1263,50 @@ impl MainAgentHub {
         attachments: Vec<Value>,
         principal: AdminPrincipal,
         source: &str,
-    ) -> Result<(), PromptError> {
-        self.start_turn(text, attachments, principal, source, None)
+    ) -> Result<PromptOutcome, PromptError> {
+        self.prompt_with_mode(
+            text,
+            attachments,
+            principal,
+            source,
+            None,
+            harness_core::inbox::InboxKind::Queued,
+        )
+        .await
+    }
+
+    /// Starts a turn or enqueues with an explicit [`InboxKind`] (`Queued` or `Steer`).
+    pub async fn prompt_with_mode(
+        &self,
+        text: &str,
+        attachments: Vec<Value>,
+        principal: AdminPrincipal,
+        source: &str,
+        reply_chat: Option<i64>,
+        kind: harness_core::inbox::InboxKind,
+    ) -> Result<PromptOutcome, PromptError> {
+        self.start_or_enqueue(text, attachments, principal, source, reply_chat, kind)
             .await
+    }
+
+    /// Immediate steer message: starts immediately if idle, or injects into the running turn
+    /// via `Steer` inbox delivery if busy.
+    pub async fn steer(
+        &self,
+        text: &str,
+        principal: AdminPrincipal,
+        source: &str,
+        reply_chat: Option<i64>,
+    ) -> Result<PromptOutcome, PromptError> {
+        self.start_or_enqueue(
+            text,
+            Vec::new(),
+            principal,
+            source,
+            reply_chat,
+            harness_core::inbox::InboxKind::Steer,
+        )
+        .await
     }
 
     /// A turn submitted from Telegram chat `chat_id`, remembered for scheduled replies.
@@ -1162,9 +1316,16 @@ impl MainAgentHub {
         attachments: Vec<Value>,
         principal: AdminPrincipal,
         chat_id: i64,
-    ) -> Result<(), PromptError> {
-        self.start_turn(text, attachments, principal, "telegram", Some(chat_id))
-            .await
+    ) -> Result<PromptOutcome, PromptError> {
+        self.start_or_enqueue(
+            text,
+            attachments,
+            principal,
+            "telegram",
+            Some(chat_id),
+            harness_core::inbox::InboxKind::Queued,
+        )
+        .await
     }
 
     /// The chat behind the active turn, only when that turn came from Telegram.
@@ -1202,14 +1363,15 @@ impl MainAgentHub {
         )
     }
 
-    async fn start_turn(
+    async fn start_or_enqueue(
         &self,
         text: &str,
         attachments: Vec<Value>,
         principal: AdminPrincipal,
         source: &str,
         reply_chat: Option<i64>,
-    ) -> Result<(), PromptError> {
+        kind: harness_core::inbox::InboxKind,
+    ) -> Result<PromptOutcome, PromptError> {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             return Err(PromptError::Invalid(
                 "prompt must be 1..=262144 bytes".into(),
@@ -1217,7 +1379,45 @@ impl MainAgentHub {
         }
         let _writer = self.turn.lock().await;
         if self.agent.status().busy {
-            return Err(PromptError::Busy);
+            let from = if principal.token_name.trim().is_empty() {
+                source.to_string()
+            } else {
+                format!("{source}:{}", principal.token_name)
+            };
+            let msg = self
+                .inbox
+                .push(from, kind, text)
+                .map_err(|e| PromptError::Invalid(e.to_string()))?;
+            let position = self.inbox.len();
+            lock_or_recover(&self.inbox_meta, "main inbox meta").insert(
+                msg.id,
+                QueuedTurnMeta {
+                    principal: principal.clone(),
+                    source: source.to_string(),
+                    reply_chat,
+                    attachments,
+                },
+            );
+            let actor = AuditActor::new("main")
+                .token(principal.token_id.clone(), principal.token_name.clone());
+            self.core.audit.ok(
+                "main.inbox.enqueue",
+                actor,
+                None,
+                json!({
+                    "id": msg.id,
+                    "source": source,
+                    "kind": kind.as_str(),
+                    "position": position,
+                    "preview": harness_core::inbox::format_redacted_preview(&msg, 80),
+                }),
+            );
+            self.on_inbox_changed();
+            return Ok(PromptOutcome::Queued {
+                id: msg.id,
+                position,
+                kind,
+            });
         }
         *lock_or_recover(&self.source, "main source") = source.to_string();
         *lock_or_recover(&self.reply_chat, "main reply chat") = reply_chat;
@@ -1256,22 +1456,110 @@ impl MainAgentHub {
             None,
             json!({ "source": source, "prompt_len": text.len() }),
         );
-        Ok(())
+        Ok(PromptOutcome::Started)
     }
 
-    /// A server-originated turn (workflow or schedule); dropped when the agent is busy.
-    /// Returns whether the turn was started.
+    /// Drains any unread inbox messages into a follow-up turn.
+    ///
+    /// MUST only be called from outside `self.turn` (e.g. a detached task spawned after
+    /// `turn_done`), preserving the non-reentrant lock invariant.
+    async fn drain_inbox_after_turn(self: &Arc<Self>) {
+        if self.agent.status().busy || self.inbox.is_empty() {
+            return;
+        }
+        let items = self.inbox.read_all();
+        if items.is_empty() {
+            return;
+        }
+        let mut reply_chat: Option<i64> = None;
+        let mut principal: Option<AdminPrincipal> = None;
+        let mut source = "queue".to_string();
+        let mut attachments: Vec<Value> = Vec::new();
+        {
+            let mut meta_map = lock_or_recover(&self.inbox_meta, "main inbox meta");
+            for item in &items {
+                if let Some(meta) = meta_map.remove(&item.id) {
+                    if meta.reply_chat.is_some() {
+                        reply_chat = meta.reply_chat;
+                    }
+                    principal = Some(meta.principal);
+                    source = meta.source;
+                    attachments.extend(meta.attachments);
+                }
+            }
+        }
+        self.on_inbox_changed();
+        let merged = harness_core::inbox::format_merged_prompt(&items);
+        if merged.trim().is_empty() {
+            return;
+        }
+        let principal = principal.unwrap_or(AdminPrincipal {
+            level: crate::fleet::tokens::AdminLevel::Operator,
+            token_id: "main-inbox".into(),
+            token_name: "queue".into(),
+        });
+        let relay_rx = reply_chat.map(|_| self.subscribe(None).1);
+        match self
+            .start_or_enqueue(
+                &merged,
+                attachments,
+                principal,
+                &source,
+                reply_chat,
+                harness_core::inbox::InboxKind::Queued,
+            )
+            .await
+        {
+            Ok(PromptOutcome::Started) => {
+                if let (Some(chat_id), Some(rx)) = (reply_chat, relay_rx) {
+                    let hub = Arc::clone(self);
+                    tokio::spawn(async move { hub.relay_reply(chat_id, rx).await });
+                }
+            }
+            Ok(PromptOutcome::Queued { .. }) => {}
+            Err(err) => {
+                eprintln!(
+                    "[main] failed to drain queued inbox turn: {}",
+                    redact_secrets(&err.to_string())
+                );
+            }
+        }
+    }
+
+    /// A server-originated turn (workflow or schedule); enqueues automatically if the agent is
+    /// busy. Returns whether the turn was started or queued.
     pub(crate) async fn prompt_internal(&self, text: String, origin: &Origin) -> bool {
+        self.prompt_internal_with_chat(text, origin, None)
+            .await
+            .is_some()
+    }
+
+    pub(crate) async fn prompt_internal_with_chat(
+        &self,
+        text: String,
+        origin: &Origin,
+        reply_chat: Option<i64>,
+    ) -> Option<PromptOutcome> {
         let principal = AdminPrincipal {
             level: origin.level,
             token_id: origin.principal_id.clone(),
-            token_name: "workflow".into(),
+            token_name: origin.frontend.clone(),
         };
-        match self.prompt(&text, principal, &origin.frontend).await {
-            Ok(()) => true,
+        match self
+            .prompt_with_mode(
+                &text,
+                Vec::new(),
+                principal,
+                &origin.frontend,
+                reply_chat,
+                harness_core::inbox::InboxKind::Queued,
+            )
+            .await
+        {
+            Ok(outcome) => Some(outcome),
             Err(err) => {
                 eprintln!("[main] internal note not delivered: {err}");
-                false
+                None
             }
         }
     }
@@ -1413,6 +1701,8 @@ impl MainAgentHub {
             approval_mode: self.approval_mode(),
             pending_approvals: agent.pending_approvals,
             asks,
+            queued: self.inbox.len(),
+            queued_items: self.inbox.peek(),
         }
     }
 }
@@ -2228,5 +2518,129 @@ mod tests {
                 "MAIN_DIRECTIVE missing `{needle}`: {MAIN_DIRECTIVE}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn main_agent_queues_persists_steers_and_schedule_enqueues_while_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let hub = MainAgentHub::new(
+            state.admin_core(),
+            AdminAgentConfig::default(),
+            MainAgentOptions {
+                root: Some(dir.path().to_path_buf()),
+                ..MainAgentOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Simulate an active running turn by marking the underlying AdminAgent busy.
+        hub.agent().set_busy_for_test(true);
+
+        let principal = AdminPrincipal {
+            level: crate::fleet::tokens::AdminLevel::Admin,
+            token_id: "tok-1".into(),
+            token_name: "efe".into(),
+        };
+
+        // 1. 3 normal prompts while busy enqueue in FIFO order instead of returning Busy.
+        for i in 1..=3 {
+            let out = hub
+                .prompt(&format!("queued msg {i}"), principal.clone(), "web")
+                .await
+                .unwrap();
+            assert_eq!(
+                out,
+                PromptOutcome::Queued {
+                    id: i as u64,
+                    position: i,
+                    kind: harness_core::inbox::InboxKind::Queued,
+                }
+            );
+        }
+        assert_eq!(hub.status().queued, 3);
+
+        // 2. Steer message while busy is tagged Steer and injected on the next non-inbox tool call.
+        let steer_out = hub
+            .steer("urgent redirect", principal.clone(), "telegram", Some(42))
+            .await
+            .unwrap();
+        assert_eq!(
+            steer_out,
+            PromptOutcome::Queued {
+                id: 4,
+                position: 4,
+                kind: harness_core::inbox::InboxKind::Steer,
+            }
+        );
+
+        let tool_res = hub
+            .agent()
+            .handle_admin_tool_call_for_test(&json!({
+                "name": "admin_tokens",
+                "arguments": { "action": "list" }
+            }))
+            .await
+            .unwrap();
+        let tool_out = tool_res["output"].as_str().unwrap();
+        assert!(tool_out.contains("<queued_messages>"), "{tool_out}");
+        assert!(tool_out.contains("urgent redirect"), "{tool_out}");
+        // The 3 queued messages remain untouched after steer drain.
+        assert_eq!(hub.status().queued, 3);
+
+        // 3. Schedule due while busy enqueues instead of being skipped.
+        hub.schedules
+            .create(
+                schedule::NewSchedule {
+                    label: "nightly".into(),
+                    prompt: "check health".into(),
+                    delay_secs: 10,
+                    interval_secs: None,
+                    created_by: "tok-1".into(),
+                    level: crate::fleet::tokens::AdminLevel::Admin,
+                    reply_chat_id: None,
+                },
+                now_unix().saturating_sub(20),
+            )
+            .unwrap();
+        hub.fire_due_schedule().await;
+        assert_eq!(hub.status().queued, 4);
+        assert!(
+            hub.queue_list()
+                .iter()
+                .any(|m| m.text.contains("[Scheduled task") && m.text.contains("check health"))
+        );
+
+        // 4. Persistence: reloading a fresh MainAgentHub from the same root preserves inbox items.
+        let state2 = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let hub2 = MainAgentHub::new(
+            state2.admin_core(),
+            AdminAgentConfig::default(),
+            MainAgentOptions {
+                root: Some(dir.path().to_path_buf()),
+                ..MainAgentOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hub2.status().queued, 4);
+        assert!(hub2.queue_drop(2).is_some());
+        assert_eq!(hub2.status().queued, 3);
+
+        // 5. `inbox(action="read")` tool consumes remaining messages cleanly.
+        let read_res = hub2
+            .agent()
+            .handle_admin_tool_call_for_test(&json!({
+                "name": "inbox",
+                "arguments": { "action": "read" }
+            }))
+            .await
+            .unwrap();
+        let read_out = read_res["output"].as_str().unwrap();
+        assert!(read_out.contains("queued msg 1"), "{read_out}");
+        assert!(read_out.contains("queued msg 3"), "{read_out}");
+        assert!(!read_out.contains("queued msg 2"), "{read_out}");
+        assert_eq!(hub2.status().queued, 0);
+
+        hub.agent().set_busy_for_test(false);
     }
 }

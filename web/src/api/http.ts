@@ -752,8 +752,23 @@ export function apiMainDesigns(): Promise<MainDesignsResponse> {
   return apiGet<MainDesignsResponse>('/api/main/designs');
 }
 
-export function apiMainPrompt(text: string): Promise<{ accepted: boolean }> {
-  return apiPost<{ accepted: boolean }>('/api/main/prompt', { text });
+export function apiMainPrompt(
+  text: string,
+  mode: 'queue' | 'steer' = 'queue'
+): Promise<MainPromptResponse> {
+  return apiPost<MainPromptResponse>('/api/main/prompt', { text, mode });
+}
+
+export function apiMainQueue(): Promise<MainQueueResponse> {
+  return apiGet<MainQueueResponse>('/api/main/queue');
+}
+
+export function apiMainQueueClear(): Promise<{ cleared: number }> {
+  return apiDelete<{ cleared: number }>('/api/main/queue');
+}
+
+export function apiMainQueueDrop(id: number): Promise<{ dropped: boolean }> {
+  return apiDelete<{ dropped: boolean }>(`/api/main/queue/${encodeURIComponent(String(id))}`);
 }
 
 export function apiMainCancel(): Promise<{ cancelled: boolean }> {

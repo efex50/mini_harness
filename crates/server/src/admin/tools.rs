@@ -8,6 +8,7 @@ pub const ADMIN_MCP_SERVER_NAME: &str = "mini-harness-admin";
 pub const ADMIN_TOOL_NAMES: &[&str] = &["admin_tokens", "admin_connections", "fleet"];
 pub const ASK_HUMAN_TOOL_NAME: &str = "ask_human";
 pub const TELEGRAM_TOOL_NAME: &str = "telegram";
+pub const INBOX_TOOL_NAME: &str = harness_agent::tools::INBOX_TOOL;
 /// Set when a Telegram bridge exists, so `admin-mcp` lists the `telegram` tool.
 pub const ADMIN_MCP_TELEGRAM_ENV: &str = "MINI_HARNESS_ADMIN_MCP_TELEGRAM";
 pub const AGENT_MAX_TOKEN_TTL_SECS: u64 = 30 * 86_400;
@@ -224,6 +225,7 @@ pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value> {
             }
         }));
     }
+    schemas.push(harness_agent::tools::inbox::schema());
     schemas
 }
 
@@ -330,6 +332,7 @@ fn canonical_admin_tool(name: &str) -> Option<&'static str> {
     match lower.as_str() {
         "ask_human" => Some(ASK_HUMAN_TOOL_NAME),
         "telegram" => Some(TELEGRAM_TOOL_NAME),
+        "inbox" => Some(INBOX_TOOL_NAME),
         _ => None,
     }
 }
@@ -520,6 +523,7 @@ pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool {
     };
     match name {
         "admin_tokens" | "admin_connections" => action == "list",
+        "inbox" => matches!(action.as_str(), "peek" | "read"),
         "telegram" => is_telegram_read_action(arguments),
         "fleet" => match action.as_str() {
             "list" => true,
@@ -591,7 +595,10 @@ mod tests {
             .iter()
             .filter_map(|s| s.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, vec!["admin_tokens", "admin_connections", "fleet"]);
+        assert_eq!(
+            names,
+            vec!["admin_tokens", "admin_connections", "fleet", "inbox"]
+        );
         for forbidden in ["shell", "edit", "read", "ls", "search", "subagent"] {
             assert!(
                 !names.contains(&forbidden),

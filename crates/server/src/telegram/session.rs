@@ -162,6 +162,34 @@ impl SessionPool {
         result
     }
 
+    /// Returns the existing pooled `AdminAgent` for `key`, if any.
+    pub fn get(&self, key: ChatKey) -> Option<Arc<AdminAgent>> {
+        self.sessions
+            .lock()
+            .expect("session pool lock poisoned")
+            .get(&key)
+            .map(|e| Arc::clone(&e.agent))
+    }
+
+    /// Enqueues a `Queued` or `Steer` message into the inbox of a busy chat session.
+    pub fn enqueue_for_busy_chat(
+        &self,
+        key: ChatKey,
+        from: &str,
+        kind: harness_core::inbox::InboxKind,
+        text: &str,
+    ) -> Result<(u64, usize), String> {
+        let agent = self
+            .get(key)
+            .ok_or_else(|| "no active session for this chat".to_string())?;
+        if !agent.status().busy {
+            return Err("session is not busy".to_string());
+        }
+        let inbox = agent.inbox();
+        let msg = inbox.push(from, kind, text).map_err(|e| e.to_string())?;
+        Ok((msg.id, inbox.len()))
+    }
+
     /// Cancels an active turn for `key`, returning `true` if a session existed.
     pub async fn cancel(&self, key: ChatKey) -> bool {
         let agent = {

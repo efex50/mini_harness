@@ -11,6 +11,8 @@ import {
   apiMainHistory,
   apiMainMemory,
   apiMainPrompt,
+  apiMainQueueClear,
+  apiMainQueueDrop,
   apiMainStatus,
 } from '@/api/http';
 import ApprovalCard from '@/components/chat/ApprovalCard.vue';
@@ -22,6 +24,7 @@ import { useSessionStore } from '@/stores/session';
 import { useToastsStore } from '@/stores/toasts';
 import type {
   ChatMessage as Message,
+  InboxMessage,
   MainDesign,
   MainEvent,
   MainHandoff,
@@ -62,6 +65,7 @@ let lastId = 0;
 let lastTs = 0;
 
 const busy = computed(() => status.value?.busy ?? false);
+const queuedItems = computed<InboxMessage[]>(() => status.value?.queued_items ?? []);
 
 const pendingProvisions = computed(() =>
   provisions.value.filter(
@@ -236,6 +240,16 @@ function handleEvent(ev: MainEvent): void {
     case 'approval_resolved':
       void loadStatus();
       break;
+    case 'queue_updated': {
+      const items = (payload as unknown as { items?: InboxMessage[] }).items;
+      if (status.value && Array.isArray(items)) {
+        status.value.queued_items = items;
+        status.value.queued = items.length;
+      } else {
+        void loadStatus();
+      }
+      break;
+    }
     case 'ask_human':
     case 'ask_resolved':
       void loadStatus();
@@ -278,13 +292,22 @@ function fail(title: string, err: unknown): void {
   toasts.pushToast(title, err instanceof Error ? err.message : title, 'error');
 }
 
-async function submitPrompt(): Promise<void> {
+async function submitPrompt(mode: 'queue' | 'steer' = 'queue'): Promise<void> {
   const text = promptText.value.trim();
-  if (!text || busy.value || sending.value) return;
+  if (!text || sending.value) return;
   sending.value = true;
   try {
-    await apiMainPrompt(text);
+    const res = await apiMainPrompt(text, mode);
     promptText.value = '';
+    if (res.queued) {
+      toasts.pushToast(
+        mode === 'steer' ? 'Steer sent' : 'Queued',
+        mode === 'steer'
+          ? `Immediate steer #${res.id ?? ''} delivered to active turn`
+          : `Queued at position #${res.position ?? ''}`,
+        'info'
+      );
+    }
     void loadStatus();
   } catch (err) {
     fail('Prompt failed', err);
@@ -293,10 +316,28 @@ async function submitPrompt(): Promise<void> {
   }
 }
 
+async function dropQueued(id: number): Promise<void> {
+  try {
+    await apiMainQueueDrop(id);
+    void loadStatus();
+  } catch (err) {
+    fail('Drop failed', err);
+  }
+}
+
+async function clearQueue(): Promise<void> {
+  try {
+    await apiMainQueueClear();
+    void loadStatus();
+  } catch (err) {
+    fail('Clear queue failed', err);
+  }
+}
+
 function handleComposerKeydown(event: KeyboardEvent): void {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    void submitPrompt();
+    void submitPrompt(event.ctrlKey || event.metaKey ? 'steer' : 'queue');
   }
 }
 

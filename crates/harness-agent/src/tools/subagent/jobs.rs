@@ -55,9 +55,20 @@ pub(super) struct BackgroundSubagentJob {
     pub(super) turns: AtomicUsize,
     /// Broker task of the run (0 until admitted).
     pub(super) task_id: AtomicU64,
+    /// Per-job inbox shared with the child `AcpSession` (or mirrored to a pooled session's inbox).
+    pub(super) inbox: std::sync::Mutex<Arc<harness_core::inbox::AgentInbox>>,
+    /// Set when this background job was forwarded to a root broker over IPC.
+    pub(super) forwarded_broker: std::sync::Mutex<Option<BrokerClient>>,
 }
 
 impl BackgroundSubagentJob {
+    pub(super) fn inbox(&self) -> Arc<harness_core::inbox::AgentInbox> {
+        Arc::clone(&lock_or_recover(&self.inbox, "subagent-job-inbox"))
+    }
+
+    pub(super) fn set_inbox(&self, inbox: Arc<harness_core::inbox::AgentInbox>) {
+        *lock_or_recover(&self.inbox, "subagent-job-inbox") = inbox;
+    }
     /// e.g. `coder/claude:sonnet-high`.
     pub(super) fn label(&self) -> String {
         let model = lock_or_recover(&self.model, "subagent-job-model").clone();
@@ -122,6 +133,8 @@ pub(super) async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::R
         live_output: Mutex::new(String::new()),
         turns: AtomicUsize::new(0),
         task_id: AtomicU64::new(0),
+        inbox: std::sync::Mutex::new(Arc::new(harness_core::inbox::AgentInbox::with_defaults())),
+        forwarded_broker: std::sync::Mutex::new(None),
     });
     let label = job.label();
     let note = prepared.selection.note.clone();
@@ -206,10 +219,11 @@ pub(super) async fn handle_background_list_jobs() -> anyhow::Result<String> {
         let label = job.label();
         let status_label = job.status.read().await.label();
         let tools_count = job.live_tools.lock().await.len();
+        let queued_count = job.inbox().len();
         let elapsed_ms = job.elapsed_ms();
         let escalations = pending_escalation_lines(&job);
         lines.push(format!(
-            "- job_id={} role={} backend={} model={}{} label={} status={} elapsed={}ms tools={} turns={}",
+            "- job_id={} role={} backend={} model={}{} label={} status={} elapsed={}ms tools={} turns={} queued={}",
             job.id,
             job.role,
             job.backend,
@@ -219,7 +233,8 @@ pub(super) async fn handle_background_list_jobs() -> anyhow::Result<String> {
             status_label,
             elapsed_ms,
             tools_count,
-            job.turns.load(Ordering::Relaxed)
+            job.turns.load(Ordering::Relaxed),
+            queued_count
         ));
         lines.extend(escalations);
     }
@@ -277,6 +292,55 @@ pub(super) async fn subagent_wait(
             _ = tokio::time::sleep(slice) => {}
         }
     }
+}
+
+pub(super) async fn subagent_message(
+    job_id: Option<&str>,
+    prompt: &str,
+    mode: Option<&str>,
+) -> anyhow::Result<String> {
+    let id = job_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("action \"message\" requires job_id"))?;
+    let text = prompt.trim();
+    if text.is_empty() {
+        bail!("action \"message\" requires a non-empty prompt");
+    }
+    let kind = harness_core::inbox::InboxKind::parse_mode(mode.unwrap_or("queue"))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let job = get_background_job(id).await?;
+    let status = job.status.read().await.clone();
+    if !matches!(status, JobStatus::Running) {
+        bail!(
+            "subagent job `{id}` is not running (status={}); cannot deliver message",
+            status.label()
+        );
+    }
+
+    let forwarded = lock_or_recover(&job.forwarded_broker, "subagent-job-broker").clone();
+    let task_id = job.task_id.load(Ordering::SeqCst);
+    let (msg_id, queued) = if let Some(client) = forwarded {
+        if task_id == 0 {
+            bail!(
+                "forwarded subagent job `{id}` has not been admitted by the broker yet; retry shortly"
+            );
+        }
+        client
+            .send_message(task_id, "parent", kind.as_str(), text)
+            .await?
+    } else {
+        let inbox = job.inbox();
+        let msg = inbox
+            .push("parent", kind, text)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        (msg.id, inbox.len())
+    };
+    job.notify.notify_waiters();
+    Ok(format!(
+        "[subagent message job_id={id} msg_id={msg_id} mode={} queued={queued}]",
+        kind.as_str()
+    ))
 }
 
 pub(super) async fn subagent_cancel(job_id: Option<&str>) -> anyhow::Result<String> {
@@ -337,8 +401,9 @@ pub(super) async fn format_single_job_status(job: &BackgroundSubagentJob) -> Str
         .unwrap_or_default();
     let label = job.label();
     let reasoning = job.reasoning.as_deref().unwrap_or("default");
+    let queued_count = job.inbox().len();
     let mut out = format!(
-        "[subagent job_id={} backend={} role={} model={} reasoning={reasoning}{account_part} label={label} status={} elapsed={}ms{session_part}]",
+        "[subagent job_id={} backend={} role={} model={} reasoning={reasoning}{account_part} label={label} status={} elapsed={}ms queued={queued_count}{session_part}]",
         job.id,
         job.backend,
         job.role,

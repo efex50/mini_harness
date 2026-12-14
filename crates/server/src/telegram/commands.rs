@@ -83,6 +83,16 @@ define_commands! {
         menu: true,
         description: "Cancel the running turn",
     },
+    Steer => {
+        name: "steer",
+        menu: true,
+        description: "Calisan tura aninda yonlendirme mesaji ilet",
+    },
+    Queue => {
+        name: "queue",
+        menu: true,
+        description: "Mesaj kuyrugunu listele, madde sil veya temizle",
+    },
     Mode => {
         name: "mode",
         menu: true,
@@ -275,7 +285,7 @@ mod tests {
     #[test]
     fn menu_commands_pass_bot_command_validation() {
         let menu = menu_commands();
-        assert_eq!(menu.len(), 18);
+        assert_eq!(menu.len(), 20);
         BotCommand::validate_list(&menu).unwrap();
 
         let names: Vec<&str> = menu.iter().map(|c| c.command.as_str()).collect();
@@ -285,6 +295,8 @@ mod tests {
                 "status",
                 "approvals",
                 "cancel",
+                "steer",
+                "queue",
                 "mode",
                 "accounts",
                 "role",

@@ -4270,3 +4270,103 @@ async fn resolved_approval_cards_auto_delete_and_handle_errors_gracefully() {
         hub.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn telegram_steer_queue_and_notify_chat_write_rejection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let payload =
+                r#"{"ok":true,"result":{"message_id":777,"chat":{"id":1111,"type":"private"}}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = crate::main_agent::MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig::default(),
+        crate::main_agent::MainAgentOptions::default(),
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+    main.agent().set_busy_for_test(true);
+
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-1234567890".into());
+    cfg.webhook_path_id = Some("testpath".into());
+    cfg.api_base = base;
+    cfg.route = crate::telegram::config::TelegramRoute::Main;
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+
+    // 1. Notify-only chat (-10099999 in sample_config) MUST be blocked from enqueuing via
+    //    plain text, /steer, or /queue.
+    for (i, text) in ["hello from notify", "/steer hijack", "/queue clear"]
+        .into_iter()
+        .enumerate()
+    {
+        let upd: Update = serde_json::from_value(json!({
+            "update_id": 500 + i as i64,
+            "message": {
+                "message_id": 500 + i as i64,
+                "chat": { "id": -10099999, "type": "supergroup" },
+                "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+                "text": text
+            }
+        }))
+        .unwrap();
+        hub.process_inbound_update(upd).await;
+    }
+    assert_eq!(
+        main.status().queued,
+        0,
+        "Notify-only chat must never enqueue into MainAgent inbox"
+    );
+
+    // 2. Authorized Admin DM `/steer` enqueues a Steer item while MainAgent is busy.
+    let steer_upd: Update = serde_json::from_value(json!({
+        "update_id": 510,
+        "message": {
+            "message_id": 510,
+            "chat": { "id": 1111, "type": "private" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/steer check tests now"
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(steer_upd).await;
+    let items = main.queue_list();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, harness_core::inbox::InboxKind::Steer);
+    assert_eq!(items[0].text, "check tests now");
+
+    // 3. `/queue clear` clears the inbox cleanly.
+    let clear_upd: Update = serde_json::from_value(json!({
+        "update_id": 511,
+        "message": {
+            "message_id": 511,
+            "chat": { "id": 1111, "type": "private" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": "/queue clear"
+        }
+    }))
+    .unwrap();
+    hub.process_inbound_update(clear_upd).await;
+    assert_eq!(main.status().queued, 0);
+
+    main.agent().set_busy_for_test(false);
+    hub.shutdown().await;
+}

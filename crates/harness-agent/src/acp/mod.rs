@@ -31,11 +31,12 @@ use crate::tools::subagent_broker;
 use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
 use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
 use crate::tools::{
-    DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, HARNESS_MCP_SERVER_NAME, KNOWLEDGE_TOOL,
-    MCP_EXTRA_TOOLS_ENV, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL,
-    TELEGRAM_REPLY_TOOL, WorkspaceGuard, parse_extra_tools,
+    DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, HARNESS_MCP_SERVER_NAME, INBOX_TOOL, KNOWLEDGE_TOOL,
+    MCP_EXTRA_TOOLS_ENV, PRE_FINISH_INBOX_DIRECTIVE, RemoteSubagentTarget, SCOPE_REQUEST_TOOL,
+    SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, WorkspaceGuard, parse_extra_tools,
 };
 use crate::usage::{self, UsageKind};
+use harness_core::inbox::{AgentInbox, format_merged_prompt};
 use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 
 pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools. Do NOT run external agent CLIs via shell/bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke them if explicitly requested in the prompt, and use the `subagent` tool for delegation instead.\n\n";
@@ -159,6 +160,10 @@ pub struct AcpSession {
     forked: bool,
     in_flight: AtomicBool,
     subagent_usage: AtomicBool,
+    /// When true (default), `prompt_with_blocks` automatically drains unread inbox messages into
+    /// continuation turn(s) before returning. Outer hosts (`MainAgentHub`, `Neovim`) disable this
+    /// when they drive post-turn draining themselves.
+    auto_drain_inbox: AtomicBool,
     history: HistoryStore,
     persist_history: bool,
     turn_assistant_buf: Arc<Mutex<String>>,
@@ -353,16 +358,19 @@ impl AcpSession {
             let process = Arc::clone(lease.proc());
             let base = match primer {
                 Some(p) if config.resume_session.is_none() && process.can_fork() => {
-                    // The base is shared by forks of any role: it carries no skills, tg_reply, or knowledge.
+                    // The base is shared by forks of any role: it carries no skills, tg_reply, knowledge, or inbox.
                     crate::tools::tg_reply::with_tg_reply(
                         None,
                         crate::tools::knowledge::with_knowledge_sink(
                             None,
-                            crate::skills::with_skill_index(
+                            crate::tools::inbox::with_inbox(
                                 None,
-                                Box::pin(Self::ensure_fork_base(
-                                    &process, config, &guard, extra_env, p,
-                                )),
+                                crate::skills::with_skill_index(
+                                    None,
+                                    Box::pin(Self::ensure_fork_base(
+                                        &process, config, &guard, extra_env, p,
+                                    )),
+                                ),
                             ),
                         ),
                     )
@@ -425,16 +433,19 @@ impl AcpSession {
                 None,
                 crate::tools::knowledge::with_knowledge_sink(
                     None,
-                    Box::pin(Self::open_on(
-                        process,
-                        &base_config,
-                        guard.clone(),
-                        events,
-                        false,
-                        extra_env,
+                    crate::tools::inbox::with_inbox(
                         None,
-                        None,
-                    )),
+                        Box::pin(Self::open_on(
+                            process,
+                            &base_config,
+                            guard.clone(),
+                            events,
+                            false,
+                            extra_env,
+                            None,
+                            None,
+                        )),
+                    ),
                 ),
             )
             .await?;
@@ -510,11 +521,13 @@ impl AcpSession {
         let context = subagent_broker::current_escalation_context();
         let tg_reply = crate::tools::tg_reply::current_tg_reply();
         let knowledge = crate::tools::knowledge::current_knowledge_sink();
+        let inbox = crate::tools::inbox::current_inbox();
         let mut extra_tools = session_extra_tools(config, extra_env, context.is_some());
         offer_container_run(config, &mut extra_tools, &guard);
         offer_web_tools(config, extra_env, &mut extra_tools, &guard);
         offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
         offer_knowledge(config, &mut extra_tools, knowledge.is_some());
+        offer_inbox(config, &mut extra_tools, inbox.is_some());
         let skills = offer_skill_read(
             config,
             &mut extra_tools,
@@ -522,6 +535,7 @@ impl AcpSession {
         );
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
+        let effective_inbox = inbox.filter(|_| extra_tools.contains(&INBOX_TOOL));
         let handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
@@ -538,6 +552,7 @@ impl AcpSession {
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
             .with_knowledge(effective_knowledge)
+            .with_inbox(effective_inbox)
             .with_escalation_context(context)
             .with_advisor_policy(advisor)
             .with_usage_stats(Arc::clone(&usage))
@@ -786,6 +801,7 @@ impl AcpSession {
             forked,
             in_flight: AtomicBool::new(false),
             subagent_usage: AtomicBool::new(false),
+            auto_drain_inbox: AtomicBool::new(true),
             history,
             persist_history: config.persist_history,
             turn_assistant_buf,
@@ -954,9 +970,11 @@ impl AcpSession {
         let context = subagent_broker::current_escalation_context();
         let tg_reply = crate::tools::tg_reply::current_tg_reply();
         let knowledge = crate::tools::knowledge::current_knowledge_sink();
+        let inbox = crate::tools::inbox::current_inbox();
         let mut extra_tools = session_extra_tools(config, &[], context.is_some());
         offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
         offer_knowledge(config, &mut extra_tools, knowledge.is_some());
+        offer_inbox(config, &mut extra_tools, inbox.is_some());
         if !config.disable_mcp
             && crate::skills::current_skill_index().is_some_and(|idx| !idx.is_empty())
             && !extra_tools.contains(&crate::tools::SKILL_READ_TOOL)
@@ -965,6 +983,7 @@ impl AcpSession {
         }
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
+        let effective_inbox = inbox.filter(|_| extra_tools.contains(&INBOX_TOOL));
         let client_cwd = guard.root().to_string_lossy().into_owned();
         let mut hello = json!({
             "type": "hello",
@@ -1090,6 +1109,7 @@ impl AcpSession {
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
             .with_knowledge(effective_knowledge)
+            .with_inbox(effective_inbox)
             .with_escalation_context(context)
             .with_remote_target(Some(child_remote_target))
             .with_advisor_policy(target.advisor.clone())
@@ -1169,6 +1189,7 @@ impl AcpSession {
             forked: false,
             in_flight: AtomicBool::new(false),
             subagent_usage: AtomicBool::new(false),
+            auto_drain_inbox: AtomicBool::new(true),
             history,
             persist_history: config.persist_history,
             turn_assistant_buf,
@@ -1337,6 +1358,22 @@ impl AcpSession {
     /// True when this session exposes `knowledge`.
     pub fn has_knowledge(&self) -> bool {
         self.extra_tools.contains(&KNOWLEDGE_TOOL) && self.handler.has_knowledge()
+    }
+
+    /// True when this session exposes `inbox` and mid-turn steer injection.
+    pub fn has_inbox(&self) -> bool {
+        self.extra_tools.contains(&INBOX_TOOL) && self.handler.has_inbox()
+    }
+
+    /// Returns the attached [`AgentInbox`], if any.
+    pub fn inbox(&self) -> Option<Arc<AgentInbox>> {
+        self.handler.inbox()
+    }
+
+    /// Controls whether `prompt_with_blocks` automatically drains unread inbox messages into
+    /// continuation turns before returning.
+    pub fn set_auto_drain_inbox(&self, enabled: bool) {
+        self.auto_drain_inbox.store(enabled, Ordering::SeqCst);
     }
 
     /// Provenance: ids of the skills loaded by this session.
@@ -1642,6 +1679,9 @@ impl AcpSession {
             ) {
                 prompt_text.push_str(directive);
             }
+            if self.has_inbox() {
+                prompt_text.push_str(PRE_FINISH_INBOX_DIRECTIVE);
+            }
         }
         prompt_text.push_str(plan_prompt_prefix(was_plan, now_plan));
         if let Some(replay) = self.pending_replay_context.lock().await.take()
@@ -1650,7 +1690,40 @@ impl AcpSession {
             prompt_text.push_str(&replay);
         }
         prompt_text.push_str(text);
-        self.send_prompt(&prompt_text, blocks).await
+        let mut stop_reason = self.send_prompt(&prompt_text, blocks).await?;
+        // Post-turn auto-drain hook: if the agent finished without reading newly arrived inbox
+        // messages, automatically run a continuation turn so no message is lost.
+        const MAX_AUTO_DRAIN_TURNS: usize = 8;
+        if self.auto_drain_inbox.load(Ordering::SeqCst)
+            && !stop_reason.eq_ignore_ascii_case("cancelled")
+            && let Some(inbox) = self.inbox()
+        {
+            for _ in 0..MAX_AUTO_DRAIN_TURNS {
+                let pending = inbox.read_all();
+                if pending.is_empty() {
+                    break;
+                }
+                let follow_up = format_merged_prompt(&pending);
+                if follow_up.trim().is_empty() {
+                    break;
+                }
+                let current_model = self.models.read().await.current_model.clone();
+                if self.persist_history {
+                    let _ = self.history.append_turn(
+                        &self.session_id,
+                        "user",
+                        &follow_up,
+                        current_model.as_deref(),
+                    );
+                }
+                *self.turn_assistant_buf.lock().await = String::new();
+                stop_reason = self.send_prompt(&follow_up, Vec::new()).await?;
+                if stop_reason.eq_ignore_ascii_case("cancelled") {
+                    break;
+                }
+            }
+        }
+        Ok(stop_reason)
     }
 
     /// Sends an agent slash command (e.g. `/compact`) byte-for-byte: nothing may precede it.
@@ -1933,6 +2006,8 @@ fn session_extra_tools(
             && *t != TELEGRAM_REPLY_TOOL
             // Only `offer_knowledge` may add it, when a KnowledgeSink is attached.
             && *t != KNOWLEDGE_TOOL
+            // Only `offer_inbox` may add it, when an AgentInbox is attached.
+            && *t != INBOX_TOOL
             // Only `offer_web_tools` may add these, after checking the project policy.
             && !matches!(*t, WEB_SEARCH_TOOL | WEB_FETCH_TOOL | BROWSER_TOOL)
             && (*t != SCOPE_REQUEST_TOOL
@@ -1966,6 +2041,20 @@ fn offer_knowledge(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_kn
         .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
     if has_knowledge && !no_mcp && !is_design {
         tools.push(KNOWLEDGE_TOOL);
+    }
+}
+
+/// Adds `inbox` only when an [`AgentInbox`] is attached to this session.
+/// Withheld when MCP is disabled, the toolset is empty, or the session is design-only.
+fn offer_inbox(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_inbox: bool) {
+    tools.retain(|t| *t != INBOX_TOOL);
+    let no_mcp =
+        config.disable_mcp || matches!(effective_allowed_tools(config).as_deref(), Some([]));
+    let is_design = tools
+        .iter()
+        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
+    if has_inbox && !no_mcp && !is_design {
+        tools.push(INBOX_TOOL);
     }
 }
 
@@ -3230,6 +3319,187 @@ mod remote_handshake_tests {
         assert_eq!(opened.session_id, "agy-same-home-sess");
         assert_eq!(opened.resumed_mode, Some("native session/load"));
         assert_eq!(opened.pending_replay, None);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn acp_session_inbox_steer_injection_and_post_turn_auto_drain() {
+        use harness_core::inbox::InboxKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "file body").unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+
+        let inbox = Arc::new(AgentInbox::with_defaults());
+        let inbox_for_server = Arc::clone(&inbox);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let (prompts_tx, prompts_rx) =
+            tokio::sync::oneshot::channel::<(Value, Vec<String>, String)>();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader);
+
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            let hello: Value = serde_json::from_str(line.trim()).unwrap();
+
+            let welcome = json!({
+                "type": "welcome",
+                "ok": true,
+                "backend": "agy",
+            });
+            writer
+                .write_all(format!("{welcome}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            let mut seen_prompts: Vec<String> = Vec::new();
+            let mut tool_output = String::new();
+            let mut turn_num = 0usize;
+
+            loop {
+                line.clear();
+                let n = lines.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "protocolVersion": 1, "agentCapabilities": {} }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/new" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "sessionId": "sess-inbox-e2e" }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/prompt" => {
+                        turn_num += 1;
+                        let prompt_text = req["params"]["prompt"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        seen_prompts.push(prompt_text);
+
+                        if turn_num == 1 {
+                            // Mid-turn: user sends 1 steer + 2 queued messages.
+                            inbox_for_server
+                                .push("user", InboxKind::Steer, "check hello.txt first")
+                                .unwrap();
+                            inbox_for_server
+                                .push("user", InboxKind::Queued, "follow-up A")
+                                .unwrap();
+                            inbox_for_server
+                                .push("user", InboxKind::Queued, "follow-up B")
+                                .unwrap();
+
+                            // Agent invokes `read` tool -> must receive steer `<queued_messages>`.
+                            let tool_req = json!({
+                                "jsonrpc": "2.0",
+                                "id": 900,
+                                "method": "harness/tool_call",
+                                "params": { "name": "read", "arguments": { "path": "hello.txt" } }
+                            });
+                            writer
+                                .write_all(format!("{tool_req}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+
+                            line.clear();
+                            lines.read_line(&mut line).await.unwrap();
+                            let tool_resp: Value = serde_json::from_str(line.trim()).unwrap();
+                            tool_output = tool_resp["result"]["output"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                        }
+
+                        let resp = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+
+                        if turn_num == 2 {
+                            let _ = prompts_tx.send((hello, seen_prompts, tool_output));
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let target = RemoteSubagentTarget {
+            server_addr: addr,
+            token: None,
+            ..Default::default()
+        };
+        let config = HarnessConfig {
+            cwd: dir.path().to_path_buf(),
+            persist_history: false,
+            ..Default::default()
+        };
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let mut session = crate::tools::inbox::with_inbox(
+            Some(Arc::clone(&inbox)),
+            AcpSession::connect_remote_target(&target, None, &config, guard, events_tx, false, 0),
+        )
+        .await
+        .unwrap();
+
+        assert!(session.has_inbox());
+        let stop = session.prompt("initial task").await.unwrap();
+        assert_eq!(stop, "end_turn");
+
+        let (hello, prompts, tool_output) = prompts_rx.await.unwrap();
+        let extra_tools: Vec<&str> = hello["extra_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(extra_tools.contains(&INBOX_TOOL), "{extra_tools:?}");
+
+        assert_eq!(prompts.len(), 2, "post-turn auto-drain must run turn 2");
+        assert!(prompts[0].contains("[Inbox protocol]"));
+        assert!(prompts[0].contains("initial task"));
+        assert!(tool_output.contains("file body"));
+        assert!(tool_output.contains("<queued_messages>"));
+        assert!(tool_output.contains("check hello.txt first"));
+        assert!(prompts[1].contains("[queued 1/2 from=user]\nfollow-up A"));
+        assert!(prompts[1].contains("[queued 2/2 from=user]\nfollow-up B"));
+        assert!(inbox.is_empty());
+
+        session.shutdown().await;
         server_task.abort();
     }
 }

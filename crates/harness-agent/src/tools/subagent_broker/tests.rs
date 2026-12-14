@@ -670,3 +670,79 @@ async fn read_capped_line_rejects_oversized_lines() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("exceeded 10 byte limit"));
 }
+
+#[tokio::test]
+async fn broker_message_rpc_delivers_to_descendant_and_blocks_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::new(budget(4, 0, 0, 4));
+    let server =
+        BrokerServer::start(Arc::clone(&broker), echo_runner(), &dir.path().join("b")).unwrap();
+
+    let parent = broker.admit(None, 0).await.unwrap();
+    let child = broker.admit(Some(parent.id()), 1).await.unwrap();
+    let sibling = broker.admit(None, 0).await.unwrap();
+
+    let child_inbox = Arc::new(harness_core::inbox::AgentInbox::with_defaults());
+    broker.bind_inbox(child.id(), Arc::clone(&child_inbox));
+
+    // Parent can send queued and steer messages to its child over broker IPC.
+    let parent_client = BrokerClient {
+        sock: server.path().to_path_buf(),
+        token: server.token().into(),
+        parent_task: Some(parent.id()),
+        depth: 1,
+    };
+    let (id1, q1) = parent_client
+        .send_message(child.id(), "parent", "queue", "remember clippy")
+        .await
+        .unwrap();
+    assert_eq!(id1, 1);
+    assert_eq!(q1, 1);
+
+    let (id2, q2) = parent_client
+        .send_message(child.id(), "parent", "steer", "pause and check tests")
+        .await
+        .unwrap();
+    assert_eq!(id2, 2);
+    assert_eq!(q2, 2);
+
+    // Also exercise loopback TCP transport for broker/message.
+    let tcp_server = BrokerServer::start_tcp(Arc::clone(&broker), echo_runner()).unwrap();
+    let tcp_client = BrokerClient {
+        sock: tcp_server.path().to_path_buf(),
+        token: tcp_server.token().into(),
+        parent_task: Some(parent.id()),
+        depth: 1,
+    };
+    let (id3, q3) = tcp_client
+        .send_message_tcp(child.id(), "parent", "queue", "tcp follow-up")
+        .await
+        .unwrap();
+    assert_eq!(id3, 3);
+    assert_eq!(q3, 3);
+
+    // Unrelated sibling is rejected as unauthorized.
+    let sibling_client = BrokerClient {
+        sock: server.path().to_path_buf(),
+        token: server.token().into(),
+        parent_task: Some(sibling.id()),
+        depth: 1,
+    };
+    let err = sibling_client
+        .send_message(child.id(), "sibling", "steer", "hijack")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unauthorized"), "{err}");
+
+    let steers = child_inbox.drain_steers();
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0].text, "pause and check tests");
+    let rest = child_inbox.read_all();
+    assert_eq!(rest.len(), 2);
+    assert_eq!(rest[0].text, "remember clippy");
+    assert_eq!(rest[1].text, "tcp follow-up");
+
+    child.finish(TokenUsage::default()).await;
+    parent.finish(TokenUsage::default()).await;
+    sibling.finish(TokenUsage::default()).await;
+}

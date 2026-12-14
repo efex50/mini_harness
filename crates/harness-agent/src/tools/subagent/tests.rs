@@ -331,6 +331,8 @@ fn background_job_elapsed_freezes_when_finished() {
         live_output: Mutex::new(String::new()),
         turns: AtomicUsize::new(0),
         task_id: AtomicU64::new(0),
+        inbox: std::sync::Mutex::new(Arc::new(harness_core::inbox::AgentInbox::with_defaults())),
+        forwarded_broker: std::sync::Mutex::new(None),
     };
 
     assert!(job.elapsed_ms() >= 50);
@@ -339,6 +341,65 @@ fn background_job_elapsed_freezes_when_finished() {
     std::thread::sleep(Duration::from_millis(20));
     let frozen_second = job.elapsed_ms();
     assert_eq!(frozen_first, frozen_second);
+}
+
+#[tokio::test]
+async fn subagent_message_enqueues_and_steers_and_shows_in_status() {
+    let id = "sub_test_msg_queue_99901".to_string();
+    let job = Arc::new(BackgroundSubagentJob {
+        id: id.clone(),
+        backend: "agy".to_string(),
+        role: "coder".to_string(),
+        reasoning: None,
+        model: std::sync::Mutex::new("default".to_string()),
+        session_id: std::sync::Mutex::new(None),
+        account: std::sync::Mutex::new(None),
+        started: Instant::now(),
+        finished: std::sync::Mutex::new(None),
+        status: RwLock::new(JobStatus::Running),
+        notify: Arc::new(Notify::new()),
+        abort_handle: std::sync::Mutex::new(None),
+        live_tools: Mutex::new(Vec::new()),
+        live_output: Mutex::new(String::new()),
+        turns: AtomicUsize::new(0),
+        task_id: AtomicU64::new(0),
+        inbox: std::sync::Mutex::new(Arc::new(harness_core::inbox::AgentInbox::with_defaults())),
+        forwarded_broker: std::sync::Mutex::new(None),
+    });
+    subagent_jobs()
+        .lock()
+        .await
+        .insert(id.clone(), Arc::clone(&job));
+
+    let q_res = subagent_message(Some(&id), "check edge cases", None)
+        .await
+        .unwrap();
+    assert!(q_res.contains("mode=queued"));
+    assert!(q_res.contains("queued=1"));
+
+    let s_res = subagent_message(Some(&id), "switch to unit test first", Some("steer"))
+        .await
+        .unwrap();
+    assert!(s_res.contains("mode=steer"));
+    assert!(s_res.contains("queued=2"));
+
+    let status = subagent_status(Some(&id)).await.unwrap();
+    assert!(status.contains("queued=2"), "{status}");
+
+    // Steers drain independently of queued messages.
+    let steers = job.inbox().drain_steers();
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0].text, "switch to unit test first");
+    assert_eq!(job.inbox().len(), 1);
+
+    // Non-running job rejects new messages.
+    *job.status.write().await = JobStatus::Completed("done".into());
+    let err = subagent_message(Some(&id), "too late", Some("queue"))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not running"));
+
+    subagent_jobs().lock().await.remove(&id);
 }
 
 #[tokio::test]

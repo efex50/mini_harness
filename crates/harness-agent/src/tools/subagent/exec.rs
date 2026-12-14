@@ -64,6 +64,9 @@ pub async fn run_subagent_with_allowed(
         "status" => subagent_status(args.job_id.as_deref()).await,
         "wait" => subagent_wait(args.job_id.as_deref(), args.timeout_ms).await,
         "cancel" => subagent_cancel(args.job_id.as_deref()).await,
+        "message" => {
+            subagent_message(args.job_id.as_deref(), &args.prompt, args.mode.as_deref()).await
+        }
         "grant" | "deny" => {
             let request_id = non_empty_opt(args.request_id.as_deref())
                 .with_context(|| format!("action \"{action}\" requires request_id"))?;
@@ -157,7 +160,7 @@ pub async fn run_subagent_with_allowed(
             execute_prepared_run(prepared, None).await
         }
         other => bail!(
-            "unknown subagent action `{other}` (expected 'run', 'advise', 'list', 'list_backends', 'status', 'wait', 'cancel', 'grant', 'deny', or 'primer')"
+            "unknown subagent action `{other}` (expected 'run', 'message', 'advise', 'list', 'list_backends', 'status', 'wait', 'cancel', 'grant', 'deny', or 'primer')"
         ),
     }
 }
@@ -194,6 +197,21 @@ pub(crate) async fn run_forwarded(
             if let Some(context) = parent.and_then(|b| b.context) {
                 prepared.context = Some(context);
             }
+            if let Some(tx) = run.progress_tx.as_ref() {
+                let _ = tx.try_send(BrokerProgress {
+                    task_id: run.task_id,
+                    depth: u32::try_from(run.depth).unwrap_or(u32::MAX),
+                    ts_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                    kind: "status".to_string(),
+                    tool: None,
+                    summary: Some("admitted".to_string()),
+                    text: None,
+                    is_error: false,
+                });
+            }
             execute_admitted(prepared, None, run.task_id, run.progress_tx, &mut used).await
         }
         Err(err) => Err(err),
@@ -208,23 +226,47 @@ pub(super) async fn execute_prepared_run(
 ) -> anyhow::Result<String> {
     if let Some(fwd) = prepared.forward.take() {
         let depth = prepared.next_depth - 1;
+        let on_progress = bg_job.as_ref().map(|job| {
+            *harness_core::sync::lock_or_recover(&job.forwarded_broker, "subagent-job-broker") =
+                Some(fwd.client.clone());
+            let (tx, mut rx) = mpsc::unbounded_channel::<BrokerProgress>();
+            let job_clone = Arc::clone(job);
+            tokio::spawn(async move {
+                while let Some(note) = rx.recv().await {
+                    if note.task_id > 0 && job_clone.task_id.load(Ordering::SeqCst) == 0 {
+                        job_clone.task_id.store(note.task_id, Ordering::SeqCst);
+                        job_clone.notify.notify_waiters();
+                    }
+                }
+            });
+            tx
+        });
         match fwd
             .client
-            .run_with_allowed(
+            .run_with_allowed_and_progress(
                 &fwd.spec,
                 &fwd.workspace_root,
                 fwd.allow_outside,
                 depth,
                 fwd.allowed_tools.as_deref(),
+                on_progress,
             )
             .await
         {
             Ok((output, _usage)) => return Ok(output),
             Err(ForwardError::Failed(err)) => return Err(err),
-            Err(ForwardError::Unreachable(err)) => eprintln!(
-                "[broker] warning: {} unreachable ({err}); running the subagent locally",
-                fwd.client.sock.display()
-            ),
+            Err(ForwardError::Unreachable(err)) => {
+                if let Some(job) = &bg_job {
+                    *harness_core::sync::lock_or_recover(
+                        &job.forwarded_broker,
+                        "subagent-job-broker",
+                    ) = None;
+                }
+                eprintln!(
+                    "[broker] warning: {} unreachable ({err}); running the subagent locally",
+                    fwd.client.sock.display()
+                );
+            }
         }
     }
     let ticket = subagent_broker::broker()
@@ -450,10 +492,23 @@ async fn execute_admitted_once(
     let from_pool = pooled.is_some();
 
     let mut backend_label = prepared.backend_label.clone();
+    let job_inbox = bg_job
+        .as_ref()
+        .map(|j| j.inbox())
+        .unwrap_or_else(|| Arc::new(harness_core::inbox::AgentInbox::with_defaults()));
     let (sub_events_tx, fresh_rx) = mpsc::unbounded_channel();
     let (mut session, mut sub_events_rx) = if let Some(p) = pooled {
+        if let Some(existing_inbox) = p.session.inbox() {
+            if let Some(job) = &bg_job {
+                job.set_inbox(Arc::clone(&existing_inbox));
+            }
+            subagent_broker::broker().bind_inbox(task_id, existing_inbox);
+        } else {
+            subagent_broker::broker().bind_inbox(task_id, Arc::clone(&job_inbox));
+        }
         (p.session, p.events)
     } else {
+        subagent_broker::broker().bind_inbox(task_id, Arc::clone(&job_inbox));
         let session = if let Some(mut target) = prepared.remote.clone()
             && prepared.config.custom_cmd.is_none()
         {
@@ -467,15 +522,18 @@ async fn execute_admitted_once(
                     prepared.tg_reply.clone(),
                     crate::tools::knowledge::with_knowledge_sink(
                         None,
-                        Box::pin(AcpSession::connect_remote_target(
-                            &target,
-                            prepared.remote_backend_override,
-                            &prepared.config,
-                            prepared.sub_guard.clone(),
-                            sub_events_tx.clone(),
-                            false,
-                            prepared.next_depth,
-                        )),
+                        crate::tools::inbox::with_inbox(
+                            Some(Arc::clone(&job_inbox)),
+                            Box::pin(AcpSession::connect_remote_target(
+                                &target,
+                                prepared.remote_backend_override,
+                                &prepared.config,
+                                prepared.sub_guard.clone(),
+                                sub_events_tx.clone(),
+                                false,
+                                prepared.next_depth,
+                            )),
+                        ),
                     ),
                 )
                 .await;
@@ -533,18 +591,21 @@ async fn execute_admitted_once(
                         prepared.tg_reply.clone(),
                         crate::tools::knowledge::with_knowledge_sink(
                             None,
-                            subagent_broker::with_escalation_context(
-                                prepared.context.clone(),
-                                crate::skills::with_skill_index(
-                                    prepared.skills.clone(),
-                                    Box::pin(AcpSession::connect_pooled(
-                                        &prepared.config,
-                                        prepared.sub_guard.clone(),
-                                        sub_events_tx,
-                                        &extra_env,
-                                        prepared.advisor.clone(),
-                                        prepared.primer.as_ref(),
-                                    )),
+                            crate::tools::inbox::with_inbox(
+                                Some(Arc::clone(&job_inbox)),
+                                subagent_broker::with_escalation_context(
+                                    prepared.context.clone(),
+                                    crate::skills::with_skill_index(
+                                        prepared.skills.clone(),
+                                        Box::pin(AcpSession::connect_pooled(
+                                            &prepared.config,
+                                            prepared.sub_guard.clone(),
+                                            sub_events_tx,
+                                            &extra_env,
+                                            prepared.advisor.clone(),
+                                            prepared.primer.as_ref(),
+                                        )),
+                                    ),
                                 ),
                             ),
                         ),

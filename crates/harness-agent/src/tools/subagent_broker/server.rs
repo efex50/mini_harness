@@ -370,13 +370,30 @@ async fn handle(
     progress_tx: tokio::sync::mpsc::Sender<BrokerProgress>,
 ) -> anyhow::Result<Value> {
     let method = msg.get("method").and_then(Value::as_str);
-    if !matches!(method, Some("broker/run" | "broker/escalate")) {
+    if !matches!(
+        method,
+        Some("broker/run" | "broker/escalate" | "broker/message")
+    ) {
         bail!("unsupported broker method");
     }
     let params = &msg["params"];
     let given = params["token"].as_str().unwrap_or_default();
     if !token_matches(&identity.token, given) {
         bail!("broker token rejected; {TOKEN_ENV} must come from the harness that set {SOCK_ENV}");
+    }
+    if method == Some("broker/message") {
+        let task_id = params["task_id"]
+            .as_u64()
+            .filter(|&id| id > 0)
+            .context("missing or invalid task_id")?;
+        let caller_task = params["caller_task"].as_u64().filter(|&id| id > 0);
+        let from = params["from"].as_str().unwrap_or("parent");
+        let mode_raw = params["mode"].as_str().unwrap_or("queue");
+        let kind =
+            harness_core::inbox::InboxKind::parse_mode(mode_raw).map_err(|e| anyhow!("{e}"))?;
+        let prompt = params["prompt"].as_str().unwrap_or("");
+        let (msg_id, queued) = broker.deliver_message(task_id, caller_task, from, kind, prompt)?;
+        return Ok(json!({ "msg_id": msg_id, "queued": queued }));
     }
     if method == Some("broker/escalate") {
         let req: EscalationRequest = serde_json::from_value(params["request"].clone())
@@ -438,15 +455,18 @@ async fn handle(
             None,
             crate::tools::knowledge::with_knowledge_sink(
                 None,
-                runner(ForwardedRun {
-                    spec,
-                    workspace_root: root,
-                    allow_outside: granted && params["allow_outside"].as_bool() == Some(true),
-                    task_id: ticket.id(),
-                    depth: ticket.depth(),
-                    allowed_tools,
-                    progress_tx: Some(progress_tx),
-                }),
+                crate::tools::inbox::with_inbox(
+                    None,
+                    runner(ForwardedRun {
+                        spec,
+                        workspace_root: root,
+                        allow_outside: granted && params["allow_outside"].as_bool() == Some(true),
+                        task_id: ticket.id(),
+                        depth: ticket.depth(),
+                        allowed_tools,
+                        progress_tx: Some(progress_tx),
+                    }),
+                ),
             ),
         ),
     );

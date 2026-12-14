@@ -216,9 +216,6 @@ impl MainAgentHub {
             );
             return;
         }
-        if self.agent().status().busy {
-            return;
-        }
         let origin = Origin {
             frontend: "schedule".into(),
             principal_id: schedule.created_by.clone(),
@@ -228,13 +225,19 @@ impl MainAgentHub {
             "[Scheduled task {} \"{}\"]\n{}",
             schedule.id, schedule.label, schedule.prompt
         );
-        // Subscribe first so the start of the turn is not missed.
+        // Subscribe first so the start of the turn is not missed if it starts immediately.
         let (_, rx) = self.subscribe(None);
-        if !self.prompt_internal(text, &origin).await {
+        let Some(outcome) = self
+            .prompt_internal_with_chat(text, &origin, schedule.reply_chat_id)
+            .await
+        else {
             return;
-        }
+        };
         self.schedules.advance(&schedule.id, now_unix());
-        if let Some(chat_id) = schedule.reply_chat_id {
+        // If queued, `drain_inbox_after_turn` will spawn `relay_reply` when the queued turn runs.
+        if matches!(outcome, super::PromptOutcome::Started)
+            && let Some(chat_id) = schedule.reply_chat_id
+        {
             let hub = Arc::clone(self);
             tokio::spawn(async move { hub.relay_reply(chat_id, rx).await });
         }

@@ -171,8 +171,22 @@ pub(super) async fn try_load_or_new_session(
 }
 
 impl AdminAgent {
-    /// Creates a new `AdminAgent` backed by `admin` and `cfg`.
+    /// Creates a new `AdminAgent` backed by `admin` and `cfg` with a fresh default inbox.
     pub fn new(admin: AdminCore, cfg: AdminAgentConfig) -> Arc<Self> {
+        Self::new_with_inbox(
+            admin,
+            cfg,
+            Arc::new(harness_core::inbox::AgentInbox::with_defaults()),
+        )
+    }
+
+    /// Creates a new `AdminAgent` sharing an explicit `inbox` (used by `MainAgentHub` for
+    /// persistent queued/steer inbox delivery).
+    pub fn new_with_inbox(
+        admin: AdminCore,
+        cfg: AdminAgentConfig,
+        inbox: Arc<harness_core::inbox::AgentInbox>,
+    ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (admin_events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let default_backend = cfg.default_backend;
@@ -209,7 +223,18 @@ impl AdminAgent {
             session_epoch: AtomicU64::new(0),
             cancel_requested: AtomicBool::new(false),
             suppress_replay: AtomicBool::new(false),
+            inbox,
         })
+    }
+
+    /// Shared inbox of this agent session (used for queued follow-ups and mid-turn steer).
+    pub fn inbox(&self) -> Arc<harness_core::inbox::AgentInbox> {
+        Arc::clone(&self.inbox)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_busy_for_test(&self, busy: bool) {
+        self.busy.store(busy, Ordering::SeqCst);
     }
 
     pub(crate) fn set_main_hub(&self, hub: Weak<MainAgentHub>) {
@@ -659,10 +684,11 @@ impl AdminAgent {
         }
 
         let note = note.unwrap_or_default();
+        let inbox_dir = harness_agent::tools::PRE_FINISH_INBOX_DIRECTIVE;
         let prompt_text = if is_first_turn {
             match self.main_hub() {
-                Some(hub) => format!("{}{note}{text}", hub.preamble()),
-                None => format!("{ADMIN_SYSTEM_DIRECTIVE}{note}{text}"),
+                Some(hub) => format!("{}{inbox_dir}{note}{text}", hub.preamble()),
+                None => format!("{ADMIN_SYSTEM_DIRECTIVE}{inbox_dir}{note}{text}"),
             }
         } else {
             format!("{note}{text}")

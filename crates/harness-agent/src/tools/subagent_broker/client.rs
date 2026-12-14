@@ -1,3 +1,5 @@
+use anyhow::Context;
+
 use super::*;
 
 /// Streaming progress notification emitted by the root broker over `broker/progress`.
@@ -358,6 +360,104 @@ impl BrokerClient {
         )
         .await
     }
+    /// Sends a queued or immediate steer message to a running forwarded subagent task on the root
+    /// broker.
+    pub async fn send_message(
+        &self,
+        task_id: u64,
+        from: &str,
+        mode: &str,
+        prompt: &str,
+    ) -> anyhow::Result<(u64, usize)> {
+        #[cfg(unix)]
+        {
+            let stream = tokio::net::UnixStream::connect(&self.sock)
+                .await
+                .with_context(|| format!("connect broker {}", self.sock.display()))?;
+            let (read, write) = stream.into_split();
+            send_message_io(read, write, self, task_id, from, mode, prompt).await
+        }
+        #[cfg(not(unix))]
+        {
+            self.send_message_tcp(task_id, from, mode, prompt).await
+        }
+    }
+
+    #[cfg_attr(all(unix, not(test)), allow(dead_code))]
+    pub(crate) async fn send_message_tcp(
+        &self,
+        task_id: u64,
+        from: &str,
+        mode: &str,
+        prompt: &str,
+    ) -> anyhow::Result<(u64, usize)> {
+        let addr_raw = self.sock.to_string_lossy();
+        let addr: std::net::SocketAddr = addr_raw
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid broker TCP address `{addr_raw}`"))?;
+        if !addr.ip().is_loopback() {
+            bail!("refusing non-loopback broker address `{addr}`");
+        }
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("connect broker {addr}"))?;
+        let _ = stream.set_nodelay(true);
+        let (read, write) = stream.into_split();
+        send_message_io(read, write, self, task_id, from, mode, prompt).await
+    }
+}
+
+pub(super) async fn send_message_io<R, W>(
+    read: R,
+    mut write: W,
+    client: &BrokerClient,
+    task_id: u64,
+    from: &str,
+    mode: &str,
+    prompt: &str,
+) -> anyhow::Result<(u64, usize)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "broker/message",
+        "params": {
+            "token": client.token,
+            "task_id": task_id,
+            "caller_task": client.parent_task,
+            "from": from,
+            "mode": mode,
+            "prompt": prompt,
+        }
+    });
+    write.write_all(format!("{request}\n").as_bytes()).await?;
+    write.flush().await?;
+    let mut reader = BufReader::new(read);
+    let mut buf = Vec::new();
+    while let Some(line) = read_capped_line(&mut reader, &mut buf, MAX_RESPONSE_LINE_BYTES).await? {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if msg.get("id").and_then(Value::as_u64) != Some(1) {
+            continue;
+        }
+        if let Some(err) = msg.get("error") {
+            bail!(
+                "{}",
+                err["message"].as_str().unwrap_or("unknown broker error")
+            );
+        }
+        let msg_id = msg["result"]["msg_id"].as_u64().unwrap_or(0);
+        let queued = msg["result"]["queued"].as_u64().unwrap_or(0) as usize;
+        return Ok((msg_id, queued));
+    }
+    bail!("subagent broker closed the connection before replying")
 }
 
 pub(super) async fn escalate_io<R, W>(

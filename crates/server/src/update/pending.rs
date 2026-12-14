@@ -801,7 +801,7 @@ async fn dispatch_unprivileged_trigger(
                 .prompt_from_telegram(&prompt, Vec::new(), principal.clone(), chat)
                 .await
             {
-                Ok(()) => true,
+                Ok(_) => true,
                 Err(crate::main_agent::PromptError::Busy) => false,
                 Err(err) => {
                     eprintln!("[{tag}] trigger turn rejected: {err}");

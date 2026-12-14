@@ -522,13 +522,38 @@ pub(super) async fn handle_ctl_main(
             }
             "main/prompt" => {
                 let text = params.get("text").and_then(Value::as_str).unwrap_or("");
-                hub.prompt(text, principal, "ctl")
-                    .await
-                    .map(|()| json!({ "accepted": true }))
-                    .map_err(|e| match e {
-                        crate::main_agent::PromptError::Busy => (ERR_WORKER_BUSY, e.to_string()),
-                        crate::main_agent::PromptError::Invalid(msg) => (ERR_INVALID_PARAMS, msg),
-                    })
+                let mode_raw = params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queue");
+                match harness_core::inbox::InboxKind::parse_mode(mode_raw) {
+                    Err(e) => Err((ERR_INVALID_PARAMS, e)),
+                    Ok(kind) => hub
+                        .prompt_with_mode(text, Vec::new(), principal, "ctl", None, kind)
+                        .await
+                        .map(|outcome| match outcome {
+                            crate::main_agent::PromptOutcome::Started => {
+                                json!({ "accepted": true, "queued": false })
+                            }
+                            crate::main_agent::PromptOutcome::Queued { id, position, kind } => {
+                                json!({
+                                    "accepted": true,
+                                    "queued": true,
+                                    "id": id,
+                                    "position": position,
+                                    "mode": kind.as_str(),
+                                })
+                            }
+                        })
+                        .map_err(|e| match e {
+                            crate::main_agent::PromptError::Busy => {
+                                (ERR_WORKER_BUSY, e.to_string())
+                            }
+                            crate::main_agent::PromptError::Invalid(msg) => {
+                                (ERR_INVALID_PARAMS, msg)
+                            }
+                        }),
+                }
             }
             "main/cancel" => Ok(json!({ "cancelled": hub.cancel().await })),
             "main/approve" => {

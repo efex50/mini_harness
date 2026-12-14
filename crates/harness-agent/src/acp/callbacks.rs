@@ -24,6 +24,7 @@ use crate::tools::browser::{BROWSER_TOOL, BrowserSlot};
 use crate::tools::container::{CONTAINER_RUN_TOOL, run_container_tool, workspace_project_id};
 use crate::tools::design::DesignCapture;
 use crate::tools::edit::{EditArgs, run_edit_skill, write_atomic, write_atomic_skill};
+use crate::tools::inbox::{run_inbox, with_inbox};
 use crate::tools::knowledge::{run_knowledge, with_knowledge_sink};
 use crate::tools::read::read_raw_slice;
 use crate::tools::scope::run_scope_request_for;
@@ -32,10 +33,11 @@ use crate::tools::subagent_broker::{self, EscalationBinding, EscalationContext};
 use crate::tools::tg_reply::{run_tg_reply, with_tg_reply};
 use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL, run_web_tool};
 use crate::tools::{
-    AdvisorRuntime, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, KNOWLEDGE_TOOL, KnowledgeSink,
-    RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, TgReplySink,
-    ToolResult, WorkspaceGuard, execute_tool_with_allowed,
+    AdvisorRuntime, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, INBOX_TOOL, KNOWLEDGE_TOOL,
+    KnowledgeSink, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL,
+    TgReplySink, ToolResult, WorkspaceGuard, execute_tool_with_allowed,
 };
+use harness_core::inbox::{AgentInbox, format_redacted_preview, format_steer_injection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
@@ -125,6 +127,7 @@ pub struct CallbackHandler {
     design: StdMutex<Option<Arc<DesignCapture>>>,
     tg_reply: Option<Arc<dyn TgReplySink>>,
     knowledge: Option<Arc<dyn KnowledgeSink>>,
+    inbox: Option<Arc<AgentInbox>>,
     turn_assistant_buf: Arc<Mutex<String>>,
     history_recorder: Option<(HistoryStore, Arc<RwLock<String>>)>,
     subagent_depth: usize,
@@ -186,6 +189,7 @@ impl CallbackHandler {
             design: StdMutex::new(None),
             tg_reply: None,
             knowledge: None,
+            inbox: None,
             turn_assistant_buf,
             history_recorder,
             subagent_depth,
@@ -302,6 +306,26 @@ impl CallbackHandler {
         self.knowledge.is_some()
     }
 
+    /// Attaches an explicit session [`AgentInbox`] (`None` disables `inbox` and mid-turn steer
+    /// injection).
+    pub fn with_inbox(mut self, inbox: Option<Arc<AgentInbox>>) -> Self {
+        if inbox.is_some() {
+            self.extra_tools.insert(INBOX_TOOL);
+        } else {
+            self.extra_tools.remove(INBOX_TOOL);
+        }
+        self.inbox = inbox;
+        self
+    }
+
+    pub fn has_inbox(&self) -> bool {
+        self.inbox.is_some()
+    }
+
+    pub fn inbox(&self) -> Option<Arc<AgentInbox>> {
+        self.inbox.clone()
+    }
+
     /// Skills `skill_read` serves; only reachable when the tool is among the extra tools.
     pub fn set_skill_index(&self, index: Arc<SkillIndex>) {
         self.skills
@@ -381,6 +405,9 @@ impl CallbackHandler {
         }
         if name == KNOWLEDGE_TOOL {
             return self.knowledge.is_some() && self.extra_tools.contains(name);
+        }
+        if name == INBOX_TOOL {
+            return self.inbox.is_some() && self.extra_tools.contains(name);
         }
         if EXTRA_TOOL_NAMES.contains(&name) {
             return self.extra_tools.contains(name);
@@ -1157,7 +1184,11 @@ impl CallbackHandler {
 
         let plan_mode = *self.permission_mode.read().await == PermissionMode::Plan;
         if EXTRA_TOOL_NAMES.contains(&name.as_str()) {
-            return Ok(self.handle_extra_tool(name, arguments, plan_mode).await);
+            let mut payload = self
+                .handle_extra_tool(name.clone(), arguments, plan_mode)
+                .await;
+            self.attach_pending_steers(&name, &mut payload);
+            return Ok(payload);
         }
         if plan_mode
             && name == "subagent"
@@ -1261,15 +1292,18 @@ impl CallbackHandler {
                             None,
                             with_knowledge_sink(
                                 None,
-                                Box::pin(execute_tool_with_allowed(
-                                    &self.guard,
-                                    &name,
-                                    arguments.clone(),
-                                    self.subagent_depth,
-                                    remote_target,
-                                    self.advisor_runtime.clone(),
-                                    parent_allowed_tools,
-                                )),
+                                with_inbox(
+                                    None,
+                                    Box::pin(execute_tool_with_allowed(
+                                        &self.guard,
+                                        &name,
+                                        arguments.clone(),
+                                        self.subagent_depth,
+                                        remote_target,
+                                        self.advisor_runtime.clone(),
+                                        parent_allowed_tools,
+                                    )),
+                                ),
                             ),
                         ),
                     ),
@@ -1297,7 +1331,7 @@ impl CallbackHandler {
             None
         };
         self.emit(HarnessEvent::HarnessToolExecuted {
-            name,
+            name: name.clone(),
             summary: exec_summary,
             is_error: res.is_error,
         });
@@ -1311,6 +1345,7 @@ impl CallbackHandler {
         {
             obj.insert("exitCode".to_string(), json!(code));
         }
+        self.attach_pending_steers(&name, &mut payload);
         Ok(payload)
     }
 }
@@ -1462,9 +1497,68 @@ impl CallbackHandler {
         json!({ "output": res.output, "isError": res.is_error })
     }
 
+    /// Appends pending `steer` inbox messages as a `<queued_messages>` block to any non-`inbox`
+    /// tool call result so mid-turn steers are delivered immediately across all ACP backends.
+    fn attach_pending_steers(&self, tool_name: &str, payload: &mut Value) {
+        if tool_name == INBOX_TOOL {
+            return;
+        }
+        let Some(inbox) = &self.inbox else {
+            return;
+        };
+        let steers = inbox.drain_steers();
+        if steers.is_empty() {
+            return;
+        }
+        for msg in &steers {
+            tracing::info!(
+                target: "mh::inbox",
+                id = msg.id,
+                from = %msg.from,
+                tool = %tool_name,
+                preview = %format_redacted_preview(msg, 80),
+                "injected steer message into tool result"
+            );
+        }
+        let injection = format_steer_injection(&steers);
+        if let Some(obj) = payload.as_object_mut() {
+            let existing = obj
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let combined = if existing.is_empty() {
+                injection
+            } else {
+                format!("{existing}\n\n{injection}")
+            };
+            obj.insert("output".to_string(), json!(combined));
+        }
+    }
+
+    /// `inbox` tool allowing the agent to peek or read pending queued/steer messages.
+    fn handle_inbox(&self, name: String, arguments: &Value) -> Value {
+        let res = match &self.inbox {
+            Some(inbox) => run_inbox(inbox.as_ref(), arguments),
+            None => ToolResult::err("inbox is not enabled for this session"),
+        };
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("read");
+        self.emit(HarnessEvent::HarnessToolExecuted {
+            name,
+            summary: format!("inbox:{action}"),
+            is_error: res.is_error,
+        });
+        json!({ "output": res.output, "isError": res.is_error })
+    }
+
     /// The opt-in tools: `scope_request`, `container_run`, the web tools, the design tools,
-    /// `skill_read`, `telegram_reply`, and `knowledge`.
+    /// `skill_read`, `telegram_reply`, `knowledge`, and `inbox`.
     async fn handle_extra_tool(&self, name: String, arguments: Value, plan_mode: bool) -> Value {
+        if name == INBOX_TOOL {
+            return self.handle_inbox(name, &arguments);
+        }
         if name == TELEGRAM_REPLY_TOOL {
             return self.handle_tg_reply(name, &arguments).await;
         }

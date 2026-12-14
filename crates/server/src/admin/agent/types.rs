@@ -188,4 +188,6 @@ pub struct AdminAgent {
     pub(super) cancel_requested: AtomicBool,
     /// Suppresses historical `session/update` replay while `session/load` is in flight.
     pub(super) suppress_replay: AtomicBool,
+    /// Shared per-agent inbox (queued + steer messages).
+    pub(super) inbox: Arc<harness_core::inbox::AgentInbox>,
 }

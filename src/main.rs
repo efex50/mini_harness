@@ -2053,6 +2053,7 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
                     scope_grants: None,
                     account: None,
                     account_policy: None,
+                    mode: None,
                 },
             )
             .await?

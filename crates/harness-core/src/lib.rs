@@ -3,6 +3,7 @@ pub mod console;
 pub mod error;
 pub mod fleet;
 pub mod httpc;
+pub mod inbox;
 pub mod inventory_detail;
 pub mod kvkk;
 pub mod lease;

@@ -33,6 +33,7 @@ pub(super) struct Node {
     pub(super) waiting_children: usize,
     pub(super) cancel: watch::Sender<bool>,
     pub(super) binding: Option<EscalationBinding>,
+    pub(super) inbox: Option<Arc<harness_core::inbox::AgentInbox>>,
 }
 
 /// Read-only view of one task.
@@ -133,6 +134,56 @@ impl Broker {
         })
     }
 
+    /// Attaches an [`AgentInbox`] to a running broker task so ancestors can deliver queued/steer
+    /// messages via `broker/message`.
+    pub fn bind_inbox(&self, id: u64, inbox: Arc<harness_core::inbox::AgentInbox>) {
+        if let Some(node) = lock(&self.tree).nodes.get_mut(&id) {
+            node.inbox = Some(inbox);
+        }
+    }
+
+    /// Delivers a queued or steer message to a running broker task.
+    ///
+    /// Authorization: `caller_task = None` is the root harness; `Some(caller)` must be an
+    /// ancestor of `task_id` in the task tree so siblings/unrelated tasks cannot inject messages.
+    pub fn deliver_message(
+        &self,
+        task_id: u64,
+        caller_task: Option<u64>,
+        from: &str,
+        kind: harness_core::inbox::InboxKind,
+        text: &str,
+    ) -> anyhow::Result<(u64, usize)> {
+        let inbox = {
+            let tree = lock(&self.tree);
+            let Some(node) = tree.nodes.get(&task_id) else {
+                bail!("unknown broker task `{task_id}`");
+            };
+            if node.finished || *node.cancel.borrow() {
+                bail!("subagent task `{task_id}` is no longer running");
+            }
+            if let Some(caller) = caller_task {
+                let mut cur = node.parent;
+                let mut is_ancestor = false;
+                while let Some(p) = cur {
+                    if p == caller {
+                        is_ancestor = true;
+                        break;
+                    }
+                    cur = tree.nodes.get(&p).and_then(|n| n.parent);
+                }
+                if !is_ancestor {
+                    bail!("unauthorized: task `{caller}` is not an ancestor of task `{task_id}`");
+                }
+            }
+            node.inbox
+                .clone()
+                .ok_or_else(|| anyhow!("subagent task `{task_id}` does not have an active inbox"))?
+        };
+        let msg = inbox.push(from, kind, text).map_err(|e| anyhow!("{e}"))?;
+        Ok((msg.id, inbox.len()))
+    }
+
     /// Checks the budget, adds a task node and waits (never fails) for an execution permit.
     /// `depth` is the depth of the caller; a known parent can only raise it.
     pub async fn admit(
@@ -213,6 +264,7 @@ impl Broker {
                 waiting_children: 0,
                 cancel,
                 binding: None,
+                inbox: None,
             },
         );
         tree.prune();

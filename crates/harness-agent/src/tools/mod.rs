@@ -2,6 +2,7 @@ pub mod browser;
 pub mod container;
 pub mod design;
 pub mod fleet;
+pub mod inbox;
 pub mod knowledge;
 pub mod role_catalog;
 pub mod roles;
@@ -14,6 +15,7 @@ pub mod web;
 
 // The local `browser` and `web` modules deliberately shadow the core ones they wrap.
 pub use harness_core::tools::*;
+pub use inbox::{INBOX_TOOL, PRE_FINISH_INBOX_DIRECTIVE, current_inbox, with_inbox};
 pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink};
 pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink};
 
@@ -33,6 +35,7 @@ pub const EXTRA_TOOL_NAMES: &[&str] = &[
     browser::BROWSER_TOOL,
     tg_reply::TELEGRAM_REPLY_TOOL,
     knowledge::KNOWLEDGE_TOOL,
+    inbox::INBOX_TOOL,
 ];
 
 /// Known names of a comma-separated [`MCP_EXTRA_TOOLS_ENV`] value, in [`EXTRA_TOOL_NAMES`] order.
@@ -56,6 +59,7 @@ pub fn extra_tool_schema(name: &str) -> Option<serde_json::Value> {
         browser::BROWSER_TOOL => Some(browser::schema()),
         tg_reply::TELEGRAM_REPLY_TOOL => Some(tg_reply::schema()),
         knowledge::KNOWLEDGE_TOOL => Some(knowledge::schema()),
+        inbox::INBOX_TOOL => Some(inbox::schema()),
         _ => None,
     }
 }
@@ -73,11 +77,16 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Subagent action: 'run' (default), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', 'cancel', 'grant' or 'deny' (answer a pending scope escalation of your background subagent), or 'primer' (project primer; prompt is 'status', 'show' or 'refresh')."
+                        "description": "Subagent action: 'run' (default), 'message' (send a queued or immediate steer message to a running background subagent), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', 'cancel', 'grant' or 'deny' (answer a pending scope escalation of your background subagent), or 'primer' (project primer; prompt is 'status', 'show' or 'refresh')."
                     },
                     "job_id": {
                         "type": "string",
-                        "description": "Background subagent job ID for 'status', 'wait', or 'cancel' actions."
+                        "description": "Background subagent job ID for 'status', 'wait', 'cancel', or 'message' actions."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["queue", "steer"],
+                        "description": "Delivery mode for action='message': 'queue' (default; delivered when the current turn ends or when the subagent calls inbox) or 'steer' (immediate; injected into the subagent's next tool result as <queued_messages>)."
                     },
                     "request_id": {
                         "type": "string",

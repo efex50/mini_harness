@@ -79,6 +79,8 @@ pub enum ParsedCommand {
     Run { worker_id: String, task: String },
     Exec { worker_id: String, command: String },
     Ask { prompt: String },
+    Steer { text: String },
+    Queue { args: String },
     Ignore,
 }
 
@@ -92,6 +94,8 @@ impl TelegramCommand for ParsedCommand {
             ParsedCommand::Approvals => CommandKind::Approvals,
             ParsedCommand::Token => CommandKind::Token,
             ParsedCommand::Cancel => CommandKind::Cancel,
+            ParsedCommand::Steer { .. } => CommandKind::Steer,
+            ParsedCommand::Queue { .. } => CommandKind::Queue,
             ParsedCommand::Mode { .. } => CommandKind::Mode,
             ParsedCommand::Accounts { .. } => CommandKind::Accounts,
             ParsedCommand::Role { .. } => CommandKind::Role,
@@ -218,7 +222,9 @@ fn required_level(cmd: &ParsedCommand) -> AdminLevel {
         ParsedCommand::Ask { .. }
         | ParsedCommand::Run { .. }
         | ParsedCommand::Exec { .. }
-        | ParsedCommand::Cancel => AdminLevel::Operator,
+        | ParsedCommand::Cancel
+        | ParsedCommand::Steer { .. }
+        | ParsedCommand::Queue { .. } => AdminLevel::Operator,
         ParsedCommand::Bugs { args } => match bugs_cmd::parse_bugs_args(args) {
             Ok(BugsCommand::Fix { .. } | BugsCommand::Close { .. } | BugsCommand::Auto { .. }) => {
                 AdminLevel::Admin
@@ -338,6 +344,12 @@ pub fn parse_message_command(
             Some(CommandKind::Approvals) => ParsedCommand::Approvals,
             Some(CommandKind::Token) => ParsedCommand::Token,
             Some(CommandKind::Cancel) => ParsedCommand::Cancel,
+            Some(CommandKind::Steer) => ParsedCommand::Steer {
+                text: rest.trim().to_string(),
+            },
+            Some(CommandKind::Queue) => ParsedCommand::Queue {
+                args: rest.trim().to_string(),
+            },
             Some(CommandKind::Mode) => ParsedCommand::Mode {
                 args: rest.trim().to_string(),
             },
@@ -759,6 +771,12 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
             let _ = hub
                 .send_html(principal.chat_id, principal.thread_id, reply_to, text, None)
                 .await;
+        }
+        ParsedCommand::Steer { text } => {
+            handle_steer(hub, &principal, &msg, reply_to, text).await;
+        }
+        ParsedCommand::Queue { args } => {
+            handle_queue(hub, &principal, reply_to, &args).await;
         }
         ParsedCommand::Mode { args } => {
             handle_mode(hub, &principal, reply_to, &args).await;
@@ -1438,6 +1456,30 @@ async fn run_agent_prompt(
     let chat_key = (principal.chat_id, principal.thread_id);
     let agent = match hub.sessions.acquire_for_turn(chat_key).await {
         Ok(a) => a,
+        Err(crate::telegram::session::SessionPoolError::ChatBusy) => {
+            let from = format!("telegram:{}", principal.user_name);
+            let reply_html = match hub.sessions.enqueue_for_busy_chat(
+                chat_key,
+                &from,
+                harness_core::inbox::InboxKind::Queued,
+                &prompt,
+            ) {
+                Ok((id, pos)) => format!(
+                    "📥 Sıraya alındı (#{pos}, id=<code>{id}</code>). Tur bitince otomatik işlenecek. Anında iletmek için <code>/steer</code>, kuyruk için <code>/queue</code>."
+                ),
+                Err(e) => format!("❌ Kuyruğa alınamadı: {}", hub.safe_html(&e)),
+            };
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    Some(reply_to_msg_id),
+                    reply_html,
+                    None,
+                )
+                .await;
+            return;
+        }
         Err(err) => {
             let cancel_nonce = InteractionStore::generate_nonce();
             let kb = InteractionStore::cancel_keyboard(&cancel_nonce);
@@ -1471,55 +1513,75 @@ async fn run_agent_prompt(
         }
     };
 
-    let kind = InteractionKind::Cancel {
-        chat_id: principal.chat_id,
-        thread_id: principal.thread_id,
-    };
-    let Some(turn) = post_placeholder(hub, &principal, reply_to_msg_id, kind).await else {
-        return;
-    };
+    let mut current_prompt = prompt;
+    const MAX_AUTO_DRAIN_TURNS: usize = 8;
+    for drain_step in 0..=MAX_AUTO_DRAIN_TURNS {
+        let kind = InteractionKind::Cancel {
+            chat_id: principal.chat_id,
+            thread_id: principal.thread_id,
+        };
+        let Some(turn) = post_placeholder(hub, &principal, reply_to_msg_id, kind).await else {
+            return;
+        };
 
-    // SECURITY INVARIANT (D4): Subscribe ONLY to redacted `events_tx` (Viewer stream),
-    // NEVER `admin_events_tx`.
-    let (_replay, events_rx) = agent.subscribe(None);
+        // SECURITY INVARIANT (D4): Subscribe ONLY to redacted `events_tx` (Viewer stream),
+        // NEVER `admin_events_tx`.
+        let (_replay, events_rx) = agent.subscribe(None);
 
-    hub.core.audit.ok(
-        "tg.agent.prompt",
-        principal.audit_actor(),
-        None,
-        json!({
-            "chat_id": principal.chat_id,
-            "prompt_len": prompt.len(),
-        }),
-    );
+        hub.core.audit.ok(
+            "tg.agent.prompt",
+            principal.audit_actor(),
+            None,
+            json!({
+                "chat_id": principal.chat_id,
+                "prompt_len": current_prompt.len(),
+                "drain_step": drain_step,
+            }),
+        );
 
-    if let Err(err) = agent
-        .prompt(prompt, None, None, None, principal.admin_principal())
-        .await
-    {
-        hub.interactions.remove_nonce(&turn.cancel_nonce);
-        let _ = hub
-            .edit_html(
-                principal.chat_id,
-                turn.message_id,
-                format!("❌ Agent error: {}", hub.safe_html(&format!("{err:#}"))),
-                Some(InlineKeyboardMarkup::empty()),
+        if let Err(err) = agent
+            .prompt(
+                current_prompt,
+                None,
+                None,
+                None,
+                principal.admin_principal(),
             )
-            .await;
-        return;
-    }
+            .await
+        {
+            hub.interactions.remove_nonce(&turn.cancel_nonce);
+            let _ = hub
+                .edit_html(
+                    principal.chat_id,
+                    turn.message_id,
+                    format!("❌ Agent error: {}", hub.safe_html(&format!("{err:#}"))),
+                    Some(InlineKeyboardMarkup::empty()),
+                )
+                .await;
+            return;
+        }
 
-    // Per-chat session: this turn owns its approval cards.
-    Box::pin(stream_turn(
-        hub,
-        &principal,
-        reply_to_msg_id,
-        agent,
-        events_rx,
-        turn,
-        true,
-    ))
-    .await;
+        // Per-chat session: this turn owns its approval cards.
+        Box::pin(stream_turn(
+            hub,
+            &principal,
+            reply_to_msg_id,
+            Arc::clone(&agent),
+            events_rx,
+            turn,
+            true,
+        ))
+        .await;
+
+        let drained = agent.inbox().read_all();
+        if drained.is_empty() {
+            break;
+        }
+        current_prompt = harness_core::inbox::format_merged_prompt(&drained);
+        if current_prompt.trim().is_empty() {
+            break;
+        }
+    }
 }
 
 /// The Main Agent, when this bridge routes natural language to it and one is running.
@@ -1603,7 +1665,7 @@ async fn run_main_prompt(
     // can raise an approval; restored below if the turn never starts.
     let prev_origin =
         hub.set_main_turn_origin(principal.chat_id, principal.thread_id, Some(msg.message_id));
-    if let Err(err) = main
+    match main
         .prompt_from_telegram(
             &text,
             input.blocks,
@@ -1612,17 +1674,47 @@ async fn run_main_prompt(
         )
         .await
     {
-        hub.restore_main_turn_origin(principal.chat_id, prev_origin);
-        let _ = hub
-            .send_html(
-                principal.chat_id,
-                principal.thread_id,
-                Some(msg.message_id),
-                format!("❌ {}", hub.safe_html(&err.to_string())),
+        Ok(crate::main_agent::PromptOutcome::Started) => {}
+        Ok(crate::main_agent::PromptOutcome::Queued { id, position, .. }) => {
+            hub.restore_main_turn_origin(principal.chat_id, prev_origin);
+            hub.core.audit.ok(
+                "tg.agent.queued",
+                principal.audit_actor(),
                 None,
-            )
-            .await;
-        return;
+                json!({
+                    "chat_id": principal.chat_id,
+                    "prompt_len": text.len(),
+                    "route": "main",
+                    "id": id,
+                    "position": position,
+                }),
+            );
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    Some(msg.message_id),
+                    format!(
+                        "📥 Sıraya alındı (#{position}, id=<code>{id}</code>). Tur bitince otomatik işlenecek. Anında iletmek için <code>/steer</code>, kuyruk için <code>/queue</code>."
+                    ),
+                    None,
+                )
+                .await;
+            return;
+        }
+        Err(err) => {
+            hub.restore_main_turn_origin(principal.chat_id, prev_origin);
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    Some(msg.message_id),
+                    format!("❌ {}", hub.safe_html(&err.to_string())),
+                    None,
+                )
+                .await;
+            return;
+        }
     }
     hub.core.audit.ok(
         "tg.agent.prompt",
@@ -1649,6 +1741,228 @@ async fn run_main_prompt(
         false,
     ))
     .await;
+}
+
+async fn handle_steer(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    msg: &Message,
+    reply_to: Option<i64>,
+    text: String,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        let _ = hub
+            .send_html(
+                principal.chat_id,
+                principal.thread_id,
+                reply_to,
+                "Usage: <code>/steer &lt;mesaj&gt;</code> — çalışan tura anında yönlendirme mesajı iletir.".to_string(),
+                None,
+            )
+            .await;
+        return;
+    }
+    if let Some(main) = routed_main(hub) {
+        let (_backlog, events_rx) = main.subscribe(None);
+        let prev_origin =
+            hub.set_main_turn_origin(principal.chat_id, principal.thread_id, Some(msg.message_id));
+        match main
+            .steer(
+                trimmed,
+                principal.admin_principal(),
+                "telegram",
+                Some(principal.chat_id),
+            )
+            .await
+        {
+            Ok(crate::main_agent::PromptOutcome::Started) => {
+                hub.core.audit.ok(
+                    "tg.agent.steer",
+                    principal.audit_actor(),
+                    None,
+                    json!({ "chat_id": principal.chat_id, "route": "main", "outcome": "started" }),
+                );
+                let Some(turn) =
+                    post_placeholder(hub, principal, msg.message_id, InteractionKind::MainCancel)
+                        .await
+                else {
+                    return;
+                };
+                let agent = Arc::clone(main.agent());
+                Box::pin(stream_turn(
+                    hub,
+                    principal,
+                    msg.message_id,
+                    agent,
+                    events_rx,
+                    turn,
+                    false,
+                ))
+                .await;
+            }
+            Ok(crate::main_agent::PromptOutcome::Queued { id, position, .. }) => {
+                hub.restore_main_turn_origin(principal.chat_id, prev_origin);
+                hub.core.audit.ok(
+                    "tg.agent.steer",
+                    principal.audit_actor(),
+                    None,
+                    json!({
+                        "chat_id": principal.chat_id,
+                        "route": "main",
+                        "outcome": "steered",
+                        "id": id,
+                        "position": position,
+                    }),
+                );
+                let _ = hub
+                    .send_html(
+                        principal.chat_id,
+                        principal.thread_id,
+                        reply_to,
+                        format!(
+                            "⚡ Anında mesaj (steer) iletildi (id=<code>{id}</code>, kuyruk: {position}). Çalışan tur sonraki araç çağrısında veya tur sonunda görecek."
+                        ),
+                        None,
+                    )
+                    .await;
+            }
+            Err(err) => {
+                hub.restore_main_turn_origin(principal.chat_id, prev_origin);
+                let _ = hub
+                    .send_html(
+                        principal.chat_id,
+                        principal.thread_id,
+                        reply_to,
+                        format!("❌ {}", hub.safe_html(&err.to_string())),
+                        None,
+                    )
+                    .await;
+            }
+        }
+        return;
+    }
+
+    let chat_key = (principal.chat_id, principal.thread_id);
+    if let Some(agent) = hub.sessions.get(chat_key)
+        && agent.status().busy
+    {
+        let from = format!("telegram:{}", principal.user_name);
+        let html = match hub.sessions.enqueue_for_busy_chat(
+            chat_key,
+            &from,
+            harness_core::inbox::InboxKind::Steer,
+            trimmed,
+        ) {
+            Ok((id, pos)) => {
+                format!("⚡ Anında mesaj (steer) iletildi (id=<code>{id}</code>, kuyruk: {pos}).")
+            }
+            Err(e) => format!("❌ Steer iletilemedi: {}", hub.safe_html(&e)),
+        };
+        let _ = hub
+            .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
+            .await;
+        return;
+    }
+
+    // Idle chat session: run immediately as a normal prompt.
+    let hub_clone = Arc::clone(hub);
+    let principal_clone = principal.clone();
+    let msg_id = msg.message_id;
+    let prompt_text = trimmed.to_string();
+    tokio::spawn(async move {
+        run_agent_prompt(&hub_clone, principal_clone, msg_id, prompt_text).await;
+    });
+}
+
+async fn handle_queue(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    reply_to: Option<i64>,
+    args: &str,
+) {
+    let mut parts = args.split_whitespace();
+    let sub = parts.next().unwrap_or("list").to_ascii_lowercase();
+    let main = routed_main(hub);
+    let chat_key = (principal.chat_id, principal.thread_id);
+
+    let html = match sub.as_str() {
+        "" | "list" | "show" => {
+            let items = if let Some(ref m) = main {
+                m.queue_list()
+            } else if let Some(agent) = hub.sessions.get(chat_key) {
+                agent.inbox().peek()
+            } else {
+                Vec::new()
+            };
+            if items.is_empty() {
+                "📭 Kuyruk boş (0 bekleyen mesaj).".to_string()
+            } else {
+                let mut lines = vec![format!("📬 <b>Kuyruk ({} mesaj)</b>", items.len())];
+                for item in &items {
+                    let badge = if item.kind == harness_core::inbox::InboxKind::Steer {
+                        "⚡ steer"
+                    } else {
+                        "📥 queued"
+                    };
+                    let preview = harness_core::inbox::format_redacted_preview(item, 80);
+                    lines.push(format!(
+                        "• <code>#{}</code> [{}] <i>{}</i>: {}",
+                        item.id,
+                        badge,
+                        hub.safe_html(&item.from),
+                        hub.safe_html(&preview)
+                    ));
+                }
+                lines.push("\n<i>Temizlemek için:</i> <code>/queue clear</code> veya <code>/queue drop &lt;id&gt;</code>".to_string());
+                lines.join("\n")
+            }
+        }
+        "clear" => {
+            let cleared = if let Some(ref m) = main {
+                m.queue_clear()
+            } else if let Some(agent) = hub.sessions.get(chat_key) {
+                agent.inbox().clear()
+            } else {
+                0
+            };
+            format!("🧹 Kuyruk temizlendi ({cleared} mesaj silindi).")
+        }
+        "drop" | "rm" | "remove" => {
+            let Some(id) = parts
+                .next()
+                .and_then(|s| s.trim_start_matches('#').parse::<u64>().ok())
+            else {
+                let _ = hub
+                    .send_html(
+                        principal.chat_id,
+                        principal.thread_id,
+                        reply_to,
+                        "Usage: <code>/queue drop &lt;id&gt;</code>".to_string(),
+                        None,
+                    )
+                    .await;
+                return;
+            };
+            let removed = if let Some(ref m) = main {
+                m.queue_drop(id).is_some()
+            } else if let Some(agent) = hub.sessions.get(chat_key) {
+                agent.inbox().drop_by_id(id).is_some()
+            } else {
+                false
+            };
+            if removed {
+                format!("🗑️ Kuyruk mesajı <code>#{id}</code> silindi.")
+            } else {
+                format!("Kuyruk mesajı <code>#{id}</code> bulunamadı.")
+            }
+        }
+        _ => "Usage: <code>/queue [list | clear | drop &lt;id&gt;]</code>".to_string(),
+    };
+
+    let _ = hub
+        .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
+        .await;
 }
 
 pub(crate) struct TurnMessage {

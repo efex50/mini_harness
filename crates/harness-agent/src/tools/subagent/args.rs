@@ -47,6 +47,9 @@ pub struct SubagentArgs {
     pub resume_session: Option<String>,
     pub background: Option<bool>,
     pub job_id: Option<String>,
+    /// Delivery mode for `action="message"`: `"queue"` (default) or `"steer"`.
+    #[serde(default)]
+    pub mode: Option<String>,
     pub dry_run: Option<bool>,
     #[serde(default)]
     pub worker: Option<String>,

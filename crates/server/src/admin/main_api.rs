@@ -21,7 +21,7 @@ use crate::admin::http::{HttpRequest, HttpResponse, write_sse_headers};
 use crate::fleet::audit::AuditActor;
 use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::skills::SkillDir;
-use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent, PromptError};
+use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent, PromptError, PromptOutcome};
 use crate::projects::ProjectSpec;
 use crate::provision::ClaimChannel;
 
@@ -286,6 +286,8 @@ fn projects(
 #[serde(deny_unknown_fields)]
 struct PromptBody {
     text: String,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -325,17 +327,54 @@ async fn main(
                 Ok(b) => b,
                 Err(resp) => return resp,
             };
+            let kind = match harness_core::inbox::InboxKind::parse_mode(
+                body.mode.as_deref().unwrap_or("queue"),
+            ) {
+                Ok(k) => k,
+                Err(msg) => return HttpResponse::error_json(400, &msg),
+            };
             match hub
-                .prompt(&body.text, identity.principal.clone(), "web")
+                .prompt_with_mode(
+                    &body.text,
+                    Vec::new(),
+                    identity.principal.clone(),
+                    "web",
+                    None,
+                    kind,
+                )
                 .await
             {
-                Ok(()) => HttpResponse::json(202, &json!({ "accepted": true })),
+                Ok(PromptOutcome::Started) => {
+                    HttpResponse::json(202, &json!({ "accepted": true, "queued": false }))
+                }
+                Ok(PromptOutcome::Queued { id, position, kind }) => HttpResponse::json(
+                    202,
+                    &json!({
+                        "accepted": true,
+                        "queued": true,
+                        "id": id,
+                        "position": position,
+                        "mode": kind.as_str(),
+                    }),
+                ),
                 Err(e @ PromptError::Busy) => HttpResponse::error_json(409, &e.to_string()),
                 Err(PromptError::Invalid(msg)) => {
                     HttpResponse::error_json(400, &redact_secrets(&msg))
                 }
             }
         }
+        ("GET", ["queue"]) => {
+            let items = hub.queue_list();
+            HttpResponse::json(200, &json!({ "queued": items.len(), "items": items }))
+        }
+        ("DELETE", ["queue"]) => {
+            let cleared = hub.queue_clear();
+            HttpResponse::json(200, &json!({ "cleared": cleared }))
+        }
+        ("DELETE", ["queue", id]) => match id.parse::<u64>() {
+            Ok(id) => HttpResponse::json(200, &json!({ "dropped": hub.queue_drop(id).is_some() })),
+            Err(_) => HttpResponse::error_json(400, "invalid queue item id"),
+        },
         ("POST", ["cancel"]) => {
             HttpResponse::json(200, &json!({ "cancelled": hub.cancel().await }))
         }

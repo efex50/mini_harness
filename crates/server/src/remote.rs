@@ -889,6 +889,7 @@ where
     let extra_tools: Vec<&'static str> = [
         harness_agent::tools::SCOPE_REQUEST_TOOL,
         harness_agent::tools::SKILL_READ_TOOL,
+        harness_agent::tools::INBOX_TOOL,
     ]
     .into_iter()
     .filter(|name| hello.extra_tools.iter().any(|t| t == name))

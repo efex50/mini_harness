@@ -106,6 +106,7 @@ pub const MAIN_TOOL_NAMES: &[&str] = &[
     "diagnostics",
     "telegram",
     "skill_read",
+    "inbox",
 ];
 
 /// Largest tool result built from worker or ledger content.
@@ -132,7 +133,7 @@ pub fn main_tool_schemas() -> Vec<Value> {
     let integer = json!({ "type": "integer", "minimum": 1 });
     let mut out: Vec<Value> = admin_tool_schemas()
         .into_iter()
-        .filter(|s| s["name"] == "fleet")
+        .filter(|s| s["name"] == "fleet" || s["name"] == "inbox")
         .collect();
     out.push(schema(
         "admin_tokens",

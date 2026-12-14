@@ -1375,12 +1375,38 @@ export interface MainPendingAsk {
   ask: MainAsk;
 }
 
+export type InboxKind = 'queued' | 'steer';
+
+export interface InboxMessage {
+  id: number;
+  from: string;
+  kind: InboxKind;
+  text: string;
+  ts: number;
+  untrusted_data?: boolean;
+}
+
 export interface MainStatusResponse {
   busy: boolean;
   backend: string;
   model: string | null;
   pending_approvals: PendingApproval[];
   asks: MainPendingAsk[];
+  queued?: number;
+  queued_items?: InboxMessage[];
+}
+
+export interface MainPromptResponse {
+  accepted: boolean;
+  queued?: boolean;
+  id?: number;
+  position?: number;
+  mode?: InboxKind;
+}
+
+export interface MainQueueResponse {
+  queued: number;
+  items: InboxMessage[];
 }
 
 /** One frame of the redacted `/api/main/stream`. */

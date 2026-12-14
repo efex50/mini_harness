@@ -27,6 +27,7 @@ impl AdminAgent {
             MAIN_TOOL_NAMES.contains(&name)
         } else {
             ADMIN_TOOL_NAMES.contains(&name)
+                || name == "inbox"
                 || is_ask_human
                 || (name == TELEGRAM_TOOL_NAME && self.admin.telegram_hub().is_some())
         };
@@ -49,7 +50,7 @@ impl AdminAgent {
             self.audit_agent_refusal(name, &summarize_admin_call(name, &args), msg);
             return Ok(json!({ "output": msg, "isError": true }));
         }
-        let orchestration = main && !matches!(name, "admin_tokens" | "fleet");
+        let orchestration = main && !matches!(name, "admin_tokens" | "fleet" | "inbox");
         // Validate arguments BEFORE any approval exists: a malformed call must never prompt a
         // human. (Orchestration tools are validated by `hub.prevalidate_tool_call` below.)
         if !orchestration && let Err(err) = validate_admin_tool_args(name, &args) {
@@ -64,7 +65,7 @@ impl AdminAgent {
         }
         let gate = if orchestration {
             crate::main_agent::tools::required_approval(name, &args)
-        } else if is_ask_human || is_admin_tool_read_only(name, &args) {
+        } else if name == "inbox" || is_ask_human || is_admin_tool_read_only(name, &args) {
             None
         } else if is_token_mutation(name, &args) || name == TELEGRAM_TOOL_NAME {
             Some(AdminLevel::Admin)
@@ -281,6 +282,17 @@ impl AdminAgent {
             "admin_tokens" => self.exec_admin_tokens(&args),
             "admin_connections" => self.exec_admin_connections(&args),
             "fleet" => self.exec_fleet(&args).await,
+            "inbox" => {
+                let res = harness_agent::tools::inbox::run_inbox(&self.inbox, &args);
+                if let Some(hub) = self.main_hub() {
+                    hub.on_inbox_changed();
+                }
+                if res.is_error {
+                    Err(anyhow!("{}", res.output))
+                } else {
+                    Ok(res.output)
+                }
+            }
             TELEGRAM_TOOL_NAME => {
                 let res = exec_telegram_tool(&self.admin, &args).await;
                 if !is_admin_tool_read_only(name, &args) {
@@ -294,11 +306,34 @@ impl AdminAgent {
             _ => Err(anyhow!("unknown admin tool: {name}")),
         };
 
-        let (output, is_error) = match exec_res {
+        let (mut output, is_error) = match exec_res {
             Ok(out) if name == "fleet" => (redact_secrets(&out), false),
             Ok(out) => (out, false),
             Err(err) => (redact_secrets(&format!("{err:#}")), true),
         };
+
+        if name != "inbox" {
+            let steers = self.inbox.drain_steers();
+            if !steers.is_empty() {
+                for msg in &steers {
+                    eprintln!(
+                        "[admin-agent] inbox steer injected: id={} from={} tool={} preview={}",
+                        msg.id,
+                        msg.from,
+                        name,
+                        harness_core::inbox::format_redacted_preview(msg, 80)
+                    );
+                }
+                if let Some(hub) = self.main_hub() {
+                    hub.on_inbox_changed();
+                }
+                let block = harness_core::inbox::format_steer_injection(&steers);
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(&block);
+            }
+        }
 
         self.emit(json!({
             "kind": "tool",
