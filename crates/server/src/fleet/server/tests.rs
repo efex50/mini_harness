@@ -5444,7 +5444,10 @@ async fn knowledge_refresh_fetches_docs_from_remote_worker_via_files_rpc() {
     assert!(welcome.ok);
 
     let root_md = b"# Remote Root Architecture\n\nServed over files/read.\n";
-    let crate_md = b"# Alpha Crate\n\nRemote crate doc.\n";
+    let legacy_md = b"# Alpha Legacy\n\nRemote legacy doc.\n";
+    let overview_md = b"# Alpha Overview\n\nRemote crate overview.\n";
+    let api_md = b"# Alpha API\n\nRemote API contract.\n";
+    let module_md = b"# Alpha Module\n\nRemote module architecture.\n";
     let responder = tokio::spawn(async move {
         while let Ok(Some(line)) = lines.next_line().await {
             let msg: Value = serde_json::from_str(&line).unwrap();
@@ -5472,31 +5475,60 @@ async fn knowledge_refresh_fetches_docs_from_remote_worker_via_files_rpc() {
                 ("files/list", "app/crates/alpha") => json!({
                     "path": "app/crates/alpha",
                     "entries": [
-                        { "name": "architecture.md", "kind": "file", "size": crate_md.len(), "mtime_secs": 1 },
+                        { "name": "src", "kind": "dir", "size": 0, "mtime_secs": 1 },
+                        { "name": "architecture.md", "kind": "file", "size": legacy_md.len(), "mtime_secs": 1 },
+                        { "name": "ARCHITECTURE.md", "kind": "file", "size": overview_md.len(), "mtime_secs": 1 },
+                        { "name": "API.md", "kind": "file", "size": api_md.len(), "mtime_secs": 1 },
+                    ],
+                    "truncated": false,
+                }),
+                ("files/list", "app/crates/alpha/src") => json!({
+                    "path": "app/crates/alpha/src",
+                    "entries": [
+                        { "name": "fleet", "kind": "dir", "size": 0, "mtime_secs": 1 },
+                        { "name": "linked", "kind": "symlink", "size": 0, "mtime_secs": 1 },
+                    ],
+                    "truncated": false,
+                }),
+                ("files/list", "app/crates/alpha/src/fleet") => json!({
+                    "path": "app/crates/alpha/src/fleet",
+                    "entries": [
+                        { "name": "ARCH.md", "kind": "symlink", "size": 0, "mtime_secs": 1 },
+                        { "name": "server", "kind": "dir", "size": 0, "mtime_secs": 1 },
+                    ],
+                    "truncated": false,
+                }),
+                ("files/list", "app/crates/alpha/src/fleet/server") => json!({
+                    "path": "app/crates/alpha/src/fleet/server",
+                    "entries": [
+                        { "name": "ARCH.md", "kind": "file", "size": module_md.len(), "mtime_secs": 1 },
                     ],
                     "truncated": false,
                 }),
                 ("files/list", "app/crates/huge") => json!({
                     "path": "app/crates/huge",
                     "entries": [
-                        { "name": "architecture.md", "kind": "file", "size": 999_999, "mtime_secs": 1 },
+                        { "name": "API.md", "kind": "file", "size": 999_999, "mtime_secs": 1 },
                     ],
                     "truncated": false,
                 }),
-                ("files/read", "app/architecture.md") => json!({
-                    "b64": b64_encode(root_md),
-                    "offset": 0,
-                    "len": root_md.len(),
-                    "eof": true,
-                    "size": root_md.len(),
-                }),
-                ("files/read", "app/crates/alpha/architecture.md") => json!({
-                    "b64": b64_encode(crate_md),
-                    "offset": 0,
-                    "len": crate_md.len(),
-                    "eof": true,
-                    "size": crate_md.len(),
-                }),
+                ("files/read", path) => {
+                    let body: &[u8] = match path {
+                        "app/architecture.md" => root_md,
+                        "app/crates/alpha/architecture.md" => legacy_md,
+                        "app/crates/alpha/ARCHITECTURE.md" => overview_md,
+                        "app/crates/alpha/API.md" => api_md,
+                        "app/crates/alpha/src/fleet/server/ARCH.md" => module_md,
+                        _ => b"# Unexpected read\n",
+                    };
+                    json!({
+                        "b64": b64_encode(body),
+                        "offset": 0,
+                        "len": body.len(),
+                        "eof": true,
+                        "size": body.len(),
+                    })
+                }
                 _ => json!({ "entries": [] }),
             };
             let mut out = serde_json::to_string(&json!({
@@ -5529,7 +5561,7 @@ async fn knowledge_refresh_fetches_docs_from_remote_worker_via_files_rpc() {
         )
         .unwrap();
 
-    // First pass ingests both remote docs and rejects the symlink dir + oversized file.
+    // First pass ingests the docs and rejects symlinks and the oversized API.
     let first_raw = main
         .call_tool(
             "knowledge",
@@ -5539,19 +5571,34 @@ async fn knowledge_refresh_fetches_docs_from_remote_worker_via_files_rpc() {
         .await
         .unwrap();
     let first: Value = serde_json::from_str(&first_raw).unwrap();
-    assert_eq!(first["ingested"], 2, "{first}");
+    assert_eq!(first["scanned"], 7, "{first}");
+    assert_eq!(first["ingested"], 5, "{first}");
     assert_eq!(first["unchanged"], 0, "{first}");
-    assert_eq!(first["rejected_count"], 2, "{first}");
+    assert_eq!(first["rejected_count"], 4, "{first}");
 
-    let page = main
-        .call_tool(
-            "knowledge",
-            &json!({ "action": "get", "project_id": "proj-remote", "slug": "crates/alpha/architecture" }),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(page.contains("Remote crate doc."), "{page}");
+    for (slug, expected) in [
+        ("architecture", "Served over files/read."),
+        ("crates/alpha/architecture", "Remote legacy doc."),
+        (
+            "crates/alpha/architecture-overview",
+            "Remote crate overview.",
+        ),
+        ("crates/alpha/api", "Remote API contract."),
+        (
+            "crates/alpha/src/fleet/server/arch",
+            "Remote module architecture.",
+        ),
+    ] {
+        let page = main
+            .call_tool(
+                "knowledge",
+                &json!({ "action": "get", "project_id": "proj-remote", "slug": slug }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(page.contains(expected), "{slug}: {page}");
+    }
 
     // Second pass sees identical SHA-256 hashes -> unchanged.
     let second_raw = main
@@ -5564,7 +5611,7 @@ async fn knowledge_refresh_fetches_docs_from_remote_worker_via_files_rpc() {
         .unwrap();
     let second: Value = serde_json::from_str(&second_raw).unwrap();
     assert_eq!(second["ingested"], 0, "{second}");
-    assert_eq!(second["unchanged"], 2, "{second}");
+    assert_eq!(second["unchanged"], 5, "{second}");
 
     responder.abort();
     wh.abort();

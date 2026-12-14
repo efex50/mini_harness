@@ -1,6 +1,6 @@
 # Architecture Plan: Telegram Bot API Integration (`crates/server`)
 
-> **Status: Historical Plan** — This architecture plan has been implemented (and extended with Markdown→HTML conversion, `AgentTextJoiner`, and immediate approval cards). See [`architecture.md`](../architecture.md) and [`crates/server/architecture.md`](../crates/server/architecture.md) for the current implementation.
+> **Status: Historical Plan** — This architecture plan has been implemented (and extended with Markdown→HTML conversion, `AgentTextJoiner`, and immediate approval cards). See [`architecture.md`](../architecture.md) and [`crates/server/ARCHITECTURE.md`](../crates/server/ARCHITECTURE.md) for the current implementation.
 
 > **Status:** 📋 **Planned** (2026-12-06). Tracked in [`TODO.md`](../TODO.md).
 > **Reviewed with:** `agy/claude-opus-5-5` (architecture, transport, RBAC/identity, approval correlation, security pitfalls) — all codebase integration seams verified against `crates/server` and `crates/harness-core`.

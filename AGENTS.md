@@ -8,7 +8,7 @@ Bu dosya, `mini_harness` deposunda çalışan tüm AI ajanları (Lead Orchestrat
 
 Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
 - **Kök Mimari:** `architecture.md`
-- **Crate Mimarileri:** `crates/<crate>/architecture.md` (`harness-core`, `harness-agent`, `workflow-core`, `repl-core`, `harness-diag`, `worker`, `worker-lite`, `server`, `client`)
+- **Crate Mimarileri:** `crates/<crate>/ARCHITECTURE.md` (genel bakış) + `crates/<crate>/API.md` (dış sözleşme) + büyük modüller için `crates/<crate>/src/<modül>/ARCH.md` (`harness-core`, `harness-agent`, `workflow-core`, `repl-core`, `harness-diag`, `worker`, `worker-lite`, `server`, `client`). Her doküman `<!-- synced_at: <sha> -->` ile başlar; kapsamındaki dosyalar o SHA'dan sonra değiştiyse bayattır. Harita: kök `architecture.md` → "Documentation Map".
 - **Açık İşler & Fikirler:** `TODO.md` ve `todo/info.md` (`todo/açık/`, `todo/biten/`, `todo/fikir/`)
 - **Bilinen Hatalar:** `bug/` klasörü (her hata ayrı `NNN-*.md`; kurallar `bug/README.md`, düzeltilip doğrulanan hatanın dosyası silinir)
 - **Detaylı Tasarım Planları:** `docs/orchestrator_architecture_plan.md`, `docs/design_loop_plan.md`, `docs/telegram_api_plan.md`

@@ -12,14 +12,14 @@ Cargo workspace: kök `mini_harness` facade paketi (birleşik CLI + `mini_harnes
 
 | Crate | Tür | Sorumluluk | Belge |
 |---|---|---|---|
-| `harness-core` | lib | NDJSON JSON-RPC, TLS, kimlik, politika, `.cast`, `WorkspaceGuard` ve temel dosya/shell tool'ları | [architecture.md](../crates/harness-core/architecture.md) |
-| `harness-diag` | lib | `tracing` tanılaması: redaksiyonlu ring buffer, log sorguları, panic hook, stdio guard | [architecture.md](../crates/harness-diag/architecture.md) |
-| `repl-core` | lib | Sans-IO REPL çekirdeği: reducer, slash komutları, onay kuyruğu, oturum kilidi, kayıt | [architecture.md](../crates/repl-core/architecture.md) |
-| `harness-agent` | lib | ACP istemcisi, backend'ler, MCP, subagent/roller, ayarlar, geçmiş | [architecture.md](../crates/harness-agent/architecture.md) |
-| `worker` | lib + bin | Tam worker daemon (ACP ve PTY opsiyonel feature) | [architecture.md](../crates/worker/architecture.md) |
-| `worker-lite` | bin | ACP ve PTY içermeyen hafif worker | [architecture.md](../crates/worker-lite/architecture.md) |
-| `server` | lib + bin | Fleet hub, uzak ACP köprüsü, admin HTTP/web paneli | [architecture.md](../crates/server/architecture.md) |
-| `client` | lib + bin | Neovim UI/bridge, terminal REPL, one-shot, fleet CLI | [architecture.md](../crates/client/architecture.md) |
+| `harness-core` | lib | NDJSON JSON-RPC, TLS, kimlik, politika, `.cast`, `WorkspaceGuard` ve temel dosya/shell tool'ları | [ARCHITECTURE.md](../crates/harness-core/ARCHITECTURE.md) |
+| `harness-diag` | lib | `tracing` tanılaması: redaksiyonlu ring buffer, log sorguları, panic hook, stdio guard | [ARCHITECTURE.md](../crates/harness-diag/ARCHITECTURE.md) |
+| `repl-core` | lib | Sans-IO REPL çekirdeği: reducer, slash komutları, onay kuyruğu, oturum kilidi, kayıt | [ARCHITECTURE.md](../crates/repl-core/ARCHITECTURE.md) |
+| `harness-agent` | lib | ACP istemcisi, backend'ler, MCP, subagent/roller, ayarlar, geçmiş | [ARCHITECTURE.md](../crates/harness-agent/ARCHITECTURE.md) |
+| `worker` | lib + bin | Tam worker daemon (ACP ve PTY opsiyonel feature) | [ARCHITECTURE.md](../crates/worker/ARCHITECTURE.md) |
+| `worker-lite` | bin | ACP ve PTY içermeyen hafif worker | [ARCHITECTURE.md](../crates/worker-lite/ARCHITECTURE.md) |
+| `server` | lib + bin | Fleet hub, uzak ACP köprüsü, admin HTTP/web paneli | [ARCHITECTURE.md](../crates/server/ARCHITECTURE.md) |
+| `client` | lib + bin | Neovim UI/bridge, terminal REPL, one-shot, fleet CLI | [ARCHITECTURE.md](../crates/client/ARCHITECTURE.md) |
 
 Bağımlılık kuralları:
 

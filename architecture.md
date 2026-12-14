@@ -1,11 +1,59 @@
 # mini_harness Workspace Architecture
 
-> Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the nine crate documents under
-> `crates/*/architecture.md`. This describes the workspace as implemented.
+> Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the per-crate documents under
+> `crates/*/ARCHITECTURE.md` (overview), `crates/*/API.md` (contract), and `crates/**/src/**/ARCH.md`
+> (large-module internals). This describes the workspace as implemented.
 >
 > Related: [docs/architecture_design.md](docs/architecture_design.md) (design summary and
 > rationale), [docs/nvim_repl_ui_plan.md](docs/nvim_repl_ui_plan.md) (Neovim UI / `repl-core`
 > design and status), [TODO.md](TODO.md) (open work).
+
+## Documentation Map
+
+Architecture docs live next to the code they describe (not under `docs/`). Each crate has:
+
+- `crates/<crate>/ARCHITECTURE.md` — overview: purpose, boundaries, layering, invariants, decisions
+  and rationale, gotchas.
+- `crates/<crate>/API.md` — external contract: public items with signatures, parameter/return
+  types, traits, error types, and preconditions.
+- `crates/<crate>/src/<module>/ARCH.md` — only for large, branching modules: internal flow, lock
+  ordering, and traps.
+
+Ownership is derived from location: a document covers its own folder and subfolders, except any
+subfolder that has its own `ARCH.md`; there is no separate path list. Every document starts with
+`<!-- synced_at: <git sha> -->`. If files under its scope changed between that SHA and `HEAD`, the
+document is stale and must be refreshed. The map below is derived from the tree, not maintained by
+hand.
+
+| Crate | Document | One-line scope |
+|---|---|---|
+| `harness-core` | [ARCHITECTURE.md](crates/harness-core/ARCHITECTURE.md) | Shared foundation: fleet wire types, NDJSON JSON-RPC, TLS, identity, policy, tools, `WorkspaceGuard`. |
+| `harness-core` | [API.md](crates/harness-core/API.md) | Public Rust surface for proto, RPC, tools, scope and leases. |
+| `harness-core` | [src/fleet/ARCH.md](crates/harness-core/src/fleet/ARCH.md) | Fleet wire internals: versioned types, capability flags, limits. |
+| `harness-core` | [src/tools/ARCH.md](crates/harness-core/src/tools/ARCH.md) | Workspace tool internals: registry, dispatch, output limits, grants. |
+| `harness-core` | [src/tools/web/ARCH.md](crates/harness-core/src/tools/web/ARCH.md) | Web tool internals: read-only fetch/search and the egress proxy. |
+| `harness-diag` | [ARCHITECTURE.md](crates/harness-diag/ARCHITECTURE.md) | Diagnostics: `tracing-subscriber` stack, redacting log layer, `LogStore`, panic hook, stdio guard. |
+| `harness-diag` | [API.md](crates/harness-diag/API.md) | Diagnostics capture/query API contract. |
+| `repl-core` | [ARCHITECTURE.md](crates/repl-core/ARCHITECTURE.md) | Sans-IO REPL core: reducer, slash registry, hash-bound approval queue. |
+| `repl-core` | [API.md](crates/repl-core/API.md) | `ReplCore`, effects, slash specs and approval queue contract. |
+| `workflow-core` | [ARCHITECTURE.md](crates/workflow-core/ARCHITECTURE.md) | Sans-IO workflow state machines (`direct`, `design_loop`). |
+| `workflow-core` | [API.md](crates/workflow-core/API.md) | `Workflow` trait, machines and registry contract. |
+| `workflow-core` | [src/design_loop/ARCH.md](crates/workflow-core/src/design_loop/ARCH.md) | Design-loop internal flow and state machine. |
+| `harness-agent` | [ARCHITECTURE.md](crates/harness-agent/ARCHITECTURE.md) | ACP client, backends, MCP, subagents/roles, settings, history. |
+| `harness-agent` | [API.md](crates/harness-agent/API.md) | Public agent-runtime surface contract. |
+| `harness-agent` | [src/accounts/ARCH.md](crates/harness-agent/src/accounts/ARCH.md) | Account registry, routing, quota, isolation and launch planning. |
+| `harness-agent` | [src/tools/subagent/ARCH.md](crates/harness-agent/src/tools/subagent/ARCH.md) | Subagent pools, background jobs, advisor and the tree-wide broker. |
+| `worker` | [ARCHITECTURE.md](crates/worker/ARCHITECTURE.md) | Full fleet daemon with optional ACP and PTY. |
+| `worker` | [API.md](crates/worker/API.md) | Worker library and CLI contract. |
+| `worker` | [src/fleet/worker/ARCH.md](crates/worker/src/fleet/worker/ARCH.md) | Worker daemon internals: request dispatch and per-concern modules. |
+| `worker-lite` | [ARCHITECTURE.md](crates/worker-lite/ARCHITECTURE.md) | Minimal daemon reusing `worker` with ACP/PTY compiled out. |
+| `worker-lite` | [API.md](crates/worker-lite/API.md) | CLI and served fleet-protocol contract. |
+| `server` | [ARCHITECTURE.md](crates/server/ARCHITECTURE.md) | Fleet hub and admin server overview. |
+| `server` | [API.md](crates/server/API.md) | Fleet/server/admin API contract. |
+| `client` | [ARCHITECTURE.md](crates/client/ARCHITECTURE.md) | Operator frontends: terminal REPL, one-shot and the Neovim UI. |
+| `client` | [API.md](crates/client/API.md) | Client library and frontend contract. |
+| `client` | [src/nvim_bridge/ARCH.md](crates/client/src/nvim_bridge/ARCH.md) | Neovim bridge and runtime: tabs, actor, orchestrator. |
+| `client` | [src/repl/ARCH.md](crates/client/src/repl/ARCH.md) | Terminal REPL internals. |
 
 ## 1. Workspace Overview & Dependency Graph
 
@@ -141,15 +189,15 @@ Global client flags cover backend selection (`--backend agy|gemini|claude|claude
 
 | Crate / type | Architecture doc | Role | Key responsibility |
 |---|---|---|---|
-| `harness-core` — lib | [crates/harness-core/architecture.md](crates/harness-core/architecture.md) | Shared foundation | Fleet wire types, NDJSON JSON-RPC, rustls TLS, `httpc`, `ScopeSet` scope grants, `ToolGroup` toolsets (opt-in `Telegram`), Ed25519 identity, policy/leases/audit, KVKK, signed updates, PROXY protocol, workspace tools and `WorkspaceGuard`, asciicast v2 (`.cast`) format; `tracing` facade only. |
-| `harness-diag` — lib | [crates/harness-diag/architecture.md](crates/harness-diag/architecture.md) | Diagnostics | `tracing-subscriber` stack, redacting `LogLayer`, bounded `LogStore` (ring + broadcast), capture filter, panic hook, Unix `stdio_guard`. |
-| `repl-core` — lib | [crates/repl-core/architecture.md](crates/repl-core/architecture.md) | Frontend-independent REPL logic | Sans-IO `ReplCore`, `TranscriptReducer`, `SlashSpec` registry/completion, hash-bound `ApprovalQueue`; separate I/O helpers `SessionLock`, `PathConfiner`, `EventRecorder`. |
-| `workflow-core` — lib | [crates/workflow-core/architecture.md](crates/workflow-core/architecture.md) | Workflow state machines | Sans-IO `Workflow` trait, `direct` and `design_loop` machines, registry; executors live in `server`, `client` and `harness-agent`. |
-| `harness-agent` — lib | [crates/harness-agent/architecture.md](crates/harness-agent/architecture.md) | Agent runtime | ACP v1 client, `agy`/`gemini`, `claude`, `opencode` and custom backend presets/catalogs, `AcpSession` and process/session pools, MCP server/proxy/bridge, subagent pool, broker and roles, settings/history, project primer, usage, `skills/`, escalation and scope requests, fleet controller client and profiles. |
-| `worker` — lib + bin `worker` (bin requires `acp`) | [crates/worker/architecture.md](crates/worker/architecture.md) | Full fleet daemon | Outbound connect/authenticate, exec/files/health/inventory/introspection, optional ACP prompt tasks and PTY shells, local policy/lease/audit/KVKK, desktop consent, tunnels, signed self-update. `fleet/worker/` is split into 14 submodules (connection, control, escalation, exec, files, fleet_task, managed, policy_gate, pty_shell, scope, sessions, state, tunnel, tests); `subdir` confinement, `ScopeSet`/`TaskLease` v2, pushed skills, auto-compact on resume. |
-| `worker-lite` — bin only | [crates/worker-lite/architecture.md](crates/worker-lite/architecture.md) | Minimal fleet daemon | Reuses `worker` with ACP and PTY compiled out: exec, files, health, inventory, introspection, policy and updates for restricted machines; advertises `skills = false`, `scope = false`. |
-| `server` — lib + bin `server` | [crates/server/architecture.md](crates/server/architecture.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, OIDC/RBAC; admin HTTP/SSE/WebSocket and embedded web UI. `fleet/server/` (admin, admin_remote, approvals, connection, ctl, ctl_ops, exec, shell, tasks, transport) and `admin/api/` (audit, handlers, helpers, `routes_*`, shell_ws, sse, tunnel_ws) are split into submodules; also `main_agent/` (workflow, schedule, tools, skills; `MainApprovalMode`), `projects.rs`, `provision.rs`, and `telegram/` (`/mode`, `media_reader`, commands). |
-| `client` — lib + bin `client` | [crates/client/architecture.md](crates/client/architecture.md) | Operator frontend | Standalone terminal REPL and one-shot prompt, Neovim Native Buffer UI v2 with multi-tab `nvim-bridge`, session switching/compaction, approvals, client-side file transfer, fleet presentation. |
+| `harness-core` — lib | [crates/harness-core/ARCHITECTURE.md](crates/harness-core/ARCHITECTURE.md) | Shared foundation | Fleet wire types, NDJSON JSON-RPC, rustls TLS, `httpc`, `ScopeSet` scope grants, `ToolGroup` toolsets (opt-in `Telegram`), Ed25519 identity, policy/leases/audit, KVKK, signed updates, PROXY protocol, workspace tools and `WorkspaceGuard`, asciicast v2 (`.cast`) format; `tracing` facade only. |
+| `harness-diag` — lib | [crates/harness-diag/ARCHITECTURE.md](crates/harness-diag/ARCHITECTURE.md) | Diagnostics | `tracing-subscriber` stack, redacting `LogLayer`, bounded `LogStore` (ring + broadcast), capture filter, panic hook, Unix `stdio_guard`. |
+| `repl-core` — lib | [crates/repl-core/ARCHITECTURE.md](crates/repl-core/ARCHITECTURE.md) | Frontend-independent REPL logic | Sans-IO `ReplCore`, `TranscriptReducer`, `SlashSpec` registry/completion, hash-bound `ApprovalQueue`; separate I/O helpers `SessionLock`, `PathConfiner`, `EventRecorder`. |
+| `workflow-core` — lib | [crates/workflow-core/ARCHITECTURE.md](crates/workflow-core/ARCHITECTURE.md) | Workflow state machines | Sans-IO `Workflow` trait, `direct` and `design_loop` machines, registry; executors live in `server`, `client` and `harness-agent`. |
+| `harness-agent` — lib | [crates/harness-agent/ARCHITECTURE.md](crates/harness-agent/ARCHITECTURE.md) | Agent runtime | ACP v1 client, `agy`/`gemini`, `claude`, `opencode` and custom backend presets/catalogs, `AcpSession` and process/session pools, MCP server/proxy/bridge, subagent pool, broker and roles, settings/history, project primer, usage, `skills/`, escalation and scope requests, fleet controller client and profiles. |
+| `worker` — lib + bin `worker` (bin requires `acp`) | [crates/worker/ARCHITECTURE.md](crates/worker/ARCHITECTURE.md) | Full fleet daemon | Outbound connect/authenticate, exec/files/health/inventory/introspection, optional ACP prompt tasks and PTY shells, local policy/lease/audit/KVKK, desktop consent, tunnels, signed self-update. `fleet/worker/` is split into 14 submodules (connection, control, escalation, exec, files, fleet_task, managed, policy_gate, pty_shell, scope, sessions, state, tunnel, tests); `subdir` confinement, `ScopeSet`/`TaskLease` v2, pushed skills, auto-compact on resume. |
+| `worker-lite` — bin only | [crates/worker-lite/ARCHITECTURE.md](crates/worker-lite/ARCHITECTURE.md) | Minimal fleet daemon | Reuses `worker` with ACP and PTY compiled out: exec, files, health, inventory, introspection, policy and updates for restricted machines; advertises `skills = false`, `scope = false`. |
+| `server` — lib + bin `server` | [crates/server/ARCHITECTURE.md](crates/server/ARCHITECTURE.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, OIDC/RBAC; admin HTTP/SSE/WebSocket and embedded web UI. `fleet/server/` (admin, admin_remote, approvals, connection, ctl, ctl_ops, exec, shell, tasks, transport) and `admin/api/` (audit, handlers, helpers, `routes_*`, shell_ws, sse, tunnel_ws) are split into submodules; also `main_agent/` (workflow, schedule, tools, skills; `MainApprovalMode`), `projects.rs`, `provision.rs`, and `telegram/` (`/mode`, `media_reader`, commands). |
+| `client` — lib + bin `client` | [crates/client/ARCHITECTURE.md](crates/client/ARCHITECTURE.md) | Operator frontend | Standalone terminal REPL and one-shot prompt, Neovim Native Buffer UI v2 with multi-tab `nvim-bridge`, session switching/compaction, approvals, client-side file transfer, fleet presentation. |
 
 The root package itself is a facade and unified CLI; its modules are described in section 2.
 
@@ -169,7 +217,7 @@ The root package itself is a facade and unified CLI; its modules are described i
 
 The client also contains `admin_http.rs`, `main_client.rs`, `design.rs` and `escalation.rs`.
 
-Known gaps are listed in [crates/client/architecture.md](crates/client/architecture.md) and
+Known gaps are listed in [crates/client/ARCHITECTURE.md](crates/client/ARCHITECTURE.md) and
 [TODO.md](TODO.md).
 
 ## 4. End-to-End System Topology
@@ -285,7 +333,7 @@ cargo test -p client
 nvim --headless -u NONE -l crates/client/nvim/tests/run.lua
 ```
 
-`worker-lite` isolation checks (from `crates/worker-lite/architecture.md`):
+`worker-lite` isolation checks (from `crates/worker-lite/ARCHITECTURE.md`):
 
 ```bash
 cargo build -p worker-lite

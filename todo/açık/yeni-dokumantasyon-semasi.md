@@ -41,13 +41,14 @@ Yalnızca dışa açılan öğelerin listesi yetmez. **Fonksiyonların ve metodl
 
 ## Yapılacaklar
 
-1. **Bu repoyu bölmek (önce bu; yalnızca doküman, kod yok):**
+1. **[Tamamlandı 2026-12-14] Bu repoyu bölmek (önce bu; yalnızca doküman, kod yok):**
    - Fast ajanlarla her `crates/*/architecture.md` dosyası `ARCHITECTURE.md` + `API.md` dosyalarına bölünür (içerik yeniden yazılmaz, taşınır ve yoğunlaştırılır).
    - Büyük alt modüller için `ARCH.md`. Aday modüller: `server/src/fleet/server`, `server/src/telegram`, `server/src/main_agent`, `harness-agent/src/accounts`, `harness-agent/src/tools/subagent`.
    - Kök `architecture.md` workspace genel bakışı ve doküman haritası olarak kalır.
    - `API.md` dosyalarında parametre ve dönüş tipleri ile trait'ler yukarıdaki şarta göre eksiksiz olmalı. Bunu koddan doğrulamak gerekir; tahmin edilmemeli.
    - `AGENTS.md` §1 doküman giriş noktaları güncellenir.
    - Paralel fast ajanlara ayrık crate'ler verilir.
+   - **Durum (2026-12-14):** Tüm crate'ler `ARCHITECTURE.md` + `API.md` (ve gereken büyük alt modüllerde `ARCH.md`) olarak bölündü; bilgi bankası (`bootstrap_project_docs`) da yeni ağacı (`ARCHITECTURE.md`, `API.md`, `**/ARCH.md`) tarayacak şekilde güncellendi.
 2. **`mini_harness docs check` (kod):** dosya boyutu, zorunlu başlıklar, `synced_at` varlığı ve bayatlık, sır taraması, kırık iç bağlantılar. Sonuç doğrulama kapılarına eklenebilir.
 3. **Bilgi bankası senkronu:** `bootstrap_project_docs` yeni ağacı tarar (`ARCHITECTURE.md`, `API.md`, `**/ARCH.md`). Uzak worker'daki projeler için `files/list` + `files/read` ile çekilir.
 4. **(Sonra, fikir dosyasında)** Sub-manager hafızası bu şemanın üstüne kurulur: tazelik protokolü, iş bitince dokümanın güncellenmesi, WriteFence, sıkıştırma promptları.

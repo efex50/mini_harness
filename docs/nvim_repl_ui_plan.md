@@ -1,6 +1,6 @@
 # Architecture Plan: `ReplCore` Abstraction, Dual Frontends (Terminal + Native Neovim Buffers) & `tracing` Diagnostics
 
-> **Status: Historical Plan** — This architecture plan has been implemented. See [`crates/repl-core/architecture.md`](../crates/repl-core/architecture.md), [`crates/client/architecture.md`](../crates/client/architecture.md), and [`crates/harness-diag/architecture.md`](../crates/harness-diag/architecture.md) for the current implementation.
+> **Status: Historical Plan** — This architecture plan has been implemented. See [`crates/repl-core/ARCHITECTURE.md`](../crates/repl-core/ARCHITECTURE.md), [`crates/client/ARCHITECTURE.md`](../crates/client/ARCHITECTURE.md), and [`crates/harness-diag/ARCHITECTURE.md`](../crates/harness-diag/ARCHITECTURE.md) for the current implementation.
 
 > **Status:** ✅ **Implemented** on `feat/nvim-repl-ui` (2026-12-03). Sections 1–8 are the original design; see the two sections below for what was added and where the code differs. Open follow-ups live in [`TODO.md`](../TODO.md).
 > **Branch:** `feat/nvim-repl-ui` (separate from `main`)
@@ -29,7 +29,7 @@ Supporting modules: `nvim/store.lua` (Mini-Elm chrome store with a 16 ms dirty-b
 - The terminal REPL (`crates/client/src/repl.rs`) does **not** run on `ReplCore` yet; only `nvim-bridge` does. There is no `CoreDriver`, no `client/src/term/` module and no I/O-count ratchet, so the "both frontends share 100%" goal and parts of the §7 migration plan are not met.
 - `nvim_bridge` is a single file (`src/nvim_bridge.rs`), not a directory.
 - Chat highlighting uses regex `syntax=markdown` rather than Treesitter.
-- The crate boundaries are as planned: [`crates/repl-core`](../crates/repl-core/architecture.md) and [`crates/harness-diag`](../crates/harness-diag/architecture.md).
+- The crate boundaries are as planned: [`crates/repl-core`](../crates/repl-core/ARCHITECTURE.md) and [`crates/harness-diag`](../crates/harness-diag/ARCHITECTURE.md).
 
 ---
 

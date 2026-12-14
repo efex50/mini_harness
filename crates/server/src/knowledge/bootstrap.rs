@@ -1,14 +1,15 @@
 //! Safe local architecture documentation scanner for bootstrapping a project's wiki.
 //!
-//! Scans `architecture.md` and `crates/*/architecture.md` under a project root using
-//! `O_NOFOLLOW`, regular-file verification, a 256 KiB per-file limit, a 64-file cap, hard
-//! refusal of `<data>/accounts`, and SHA-256 unchanged-page skipping.
+//! Scans the root `architecture.md`, crate overview and API docs (including legacy docs),
+//! and module `ARCH.md` and `API.md` files. Reads enforce `O_NOFOLLOW`, regular-file verification,
+//! a 256 KiB per-file limit, a 64-file cap, and hard refusal of `<data>/accounts`.
+//! SHA-256 hashes let refresh skip unchanged pages.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use harness_core::paths::is_account_path;
 use serde::Serialize;
@@ -18,10 +19,19 @@ use super::sanitize::{sanitize_text, sanitize_title, validate_project_id, valida
 use super::store::{EvictedPage, KnowledgeStore, PageLinkInput, UpsertPage, UpsertPageMeta};
 use super::{AuthorRole, KbError, LinkKind, LinkRelation, PageKind, PageSource};
 
-/// Maximum size of a single local architecture doc read during bootstrap (256 KiB).
+/// Maximum size of a single documentation file read during bootstrap (256 KiB).
 pub const MAX_BOOTSTRAP_FILE_BYTES: u64 = 256 * 1024;
-/// Maximum number of architecture files scanned per bootstrap pass.
+/// Maximum number of documentation files scanned per bootstrap pass.
 pub const MAX_BOOTSTRAP_FILES: usize = 64;
+
+pub(crate) const ROOT_DOC_NAME: &str = "architecture.md";
+pub(crate) const CRATE_DOC_NAMES: &[&str] = &["architecture.md", "ARCHITECTURE.md", "API.md"];
+pub(crate) const MODULE_DOC_NAME: &str = "ARCH.md";
+pub(crate) const MODULE_DOC_NAMES: &[&str] = &[MODULE_DOC_NAME, "API.md"];
+/// Maximum number of directories below a crate's `src` to descend.
+pub(crate) const MAX_MODULE_DOC_DEPTH: usize = 4;
+/// Bound directory listings even when a module tree contains few or no docs.
+pub(crate) const MAX_MODULE_DOC_DIRS: usize = 256;
 
 /// Summary of one [`bootstrap_project_docs`] pass (metadata only; never carries file contents).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -43,7 +53,7 @@ pub struct BootstrapDocInput {
     pub raw_text: String,
 }
 
-/// Scans `architecture.md` and `crates/*/architecture.md` under `project_root` into `store`.
+/// Scans root, crate, and module documentation under `project_root` into `store`.
 pub fn bootstrap_project_docs(
     store: &KnowledgeStore,
     project_id: &str,
@@ -165,61 +175,46 @@ fn bootstrap_project_docs_inner(
     let canon_root = std::fs::canonicalize(project_root)?;
     refuse_accounts_path(&canon_root, extra_denied_dir)?;
 
-    let mut report = BootstrapReport::default();
-    let mut candidates: Vec<(String, String, PathBuf)> = Vec::new();
-
-    // 1. Top-level `architecture.md`
-    let root_doc = canon_root.join("architecture.md");
-    if path_exists_or_symlink(&root_doc) {
-        candidates.push((
-            "architecture".to_string(),
-            "architecture.md".to_string(),
-            root_doc,
-        ));
+    let mut rejected = Vec::new();
+    let mut candidates = Vec::new();
+    if std::fs::symlink_metadata(canon_root.join(ROOT_DOC_NAME)).is_ok() {
+        candidates.push(ROOT_DOC_NAME.to_string());
     }
 
-    // 2. `crates/*/architecture.md`
     let crates_dir = canon_root.join("crates");
     match std::fs::symlink_metadata(&crates_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            report
-                .rejected
-                .push("crates: refusing symlink directory".to_string());
+            rejected.push("crates: refusing symlink directory".to_string());
         }
         Ok(meta) if meta.is_dir() => {
-            let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
-            for entry_res in std::fs::read_dir(&crates_dir)? {
-                let entry = entry_res?;
-                let ft = entry.file_type()?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                entries.push((name, entry.path(), ft.is_symlink()));
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for (name, crate_path, is_symlink) in entries {
+            let mut module_dirs_left = MAX_MODULE_DOC_DIRS;
+            for (name, kind) in local_bootstrap_entries(&crates_dir)? {
                 if candidates.len() >= MAX_BOOTSTRAP_FILES {
                     break;
                 }
-                if is_symlink {
-                    report
-                        .rejected
-                        .push(format!("crates/{name}: refusing symlink directory"));
+                let crate_rel = format!("crates/{name}");
+                if kind.is_symlink() {
+                    rejected.push(format!("{crate_rel}: refusing symlink directory"));
                     continue;
                 }
-                let Ok(meta) = std::fs::symlink_metadata(&crate_path) else {
+                if !kind.is_dir() || !valid_bootstrap_dir_name(&name) {
+                    continue;
+                }
+
+                let crate_path = canon_root.join(&crate_rel);
+                let Ok(entries) = local_bootstrap_entries(&crate_path) else {
                     continue;
                 };
-                if !meta.is_dir() {
-                    continue;
-                }
-                let doc_path = crate_path.join("architecture.md");
-                if !path_exists_or_symlink(&doc_path) {
-                    continue;
-                }
-                let rel = format!("crates/{name}/architecture.md");
-                match crate_doc_slug(&name) {
-                    Ok(slug) => candidates.push((slug, rel, doc_path)),
-                    Err(reason) => report.rejected.push(format!("{rel}: {reason}")),
+                collect_local_docs(&crate_rel, &entries, CRATE_DOC_NAMES, &mut candidates);
+                if entries.iter().any(|(name, _)| name == "src") {
+                    collect_local_module_docs(
+                        &canon_root,
+                        &format!("{crate_rel}/src"),
+                        0,
+                        &mut module_dirs_left,
+                        &mut candidates,
+                        &mut rejected,
+                    );
                 }
             }
         }
@@ -228,11 +223,18 @@ fn bootstrap_project_docs_inner(
         Err(e) => return Err(KbError::Io(e)),
     }
 
-    let mut rejected = report.rejected;
     let mut extra_scanned = 0usize;
     let mut docs = Vec::new();
-    for (base_slug, rel_path, file_path) in candidates.into_iter().take(MAX_BOOTSTRAP_FILES) {
-        match read_safe_doc(&canon_root, &file_path, extra_denied_dir) {
+    for rel_path in candidates {
+        let base_slug = match bootstrap_doc_slug(&rel_path) {
+            Ok(slug) => slug,
+            Err(err) => {
+                extra_scanned += 1;
+                rejected.push(format!("{rel_path}: {err}"));
+                continue;
+            }
+        };
+        match read_safe_doc(&canon_root, &canon_root.join(&rel_path), extra_denied_dir) {
             Ok(raw_text) => docs.push(BootstrapDocInput {
                 base_slug,
                 rel_path,
@@ -248,8 +250,111 @@ fn bootstrap_project_docs_inner(
     ingest_bootstrap_docs(store, project_id, docs, rejected, extra_scanned)
 }
 
-fn path_exists_or_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+fn local_bootstrap_entries(dir: &Path) -> std::io::Result<Vec<(String, std::fs::FileType)>> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other("not a regular directory"));
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().into_string() {
+            entries.push((name, entry.file_type()?));
+        }
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+fn collect_local_docs(
+    rel_dir: &str,
+    entries: &[(String, std::fs::FileType)],
+    names: &[&str],
+    candidates: &mut Vec<String>,
+) {
+    for &name in names {
+        if candidates.len() >= MAX_BOOTSTRAP_FILES {
+            break;
+        }
+        if entries
+            .iter()
+            .any(|(entry_name, _)| entry_name.as_str() == name)
+        {
+            candidates.push(format!("{rel_dir}/{name}"));
+        }
+    }
+}
+
+fn collect_local_module_docs(
+    root: &Path,
+    rel_dir: &str,
+    depth: usize,
+    dirs_left: &mut usize,
+    candidates: &mut Vec<String>,
+    rejected: &mut Vec<String>,
+) {
+    if *dirs_left == 0 || candidates.len() >= MAX_BOOTSTRAP_FILES {
+        return;
+    }
+    let dir = root.join(rel_dir);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        rejected.push(format!("{rel_dir}: refusing symlink directory"));
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+
+    *dirs_left -= 1;
+    let Ok(entries) = local_bootstrap_entries(&dir) else {
+        return;
+    };
+    collect_local_docs(rel_dir, &entries, MODULE_DOC_NAMES, candidates);
+    if depth == MAX_MODULE_DOC_DEPTH {
+        return;
+    }
+    for (name, kind) in entries {
+        if *dirs_left == 0 || candidates.len() >= MAX_BOOTSTRAP_FILES {
+            break;
+        }
+        if !MODULE_DOC_NAMES.contains(&name.as_str())
+            && (kind.is_dir() || kind.is_symlink())
+            && valid_bootstrap_dir_name(&name)
+        {
+            collect_local_module_docs(
+                root,
+                &format!("{rel_dir}/{name}"),
+                depth + 1,
+                dirs_left,
+                candidates,
+                rejected,
+            );
+        }
+    }
+}
+
+pub(crate) fn valid_bootstrap_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains('/')
+        && validate_slug(&format!("crates/{}", name.to_ascii_lowercase())).is_ok()
+}
+
+pub(crate) fn bootstrap_doc_slug(rel_path: &str) -> Result<String, KbError> {
+    let (dir, name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+    let slug = if name == "ARCHITECTURE.md" {
+        // Wiki slugs are lowercase. Give the overview its own slug alongside legacy docs.
+        format!("{}/architecture-overview", dir.to_ascii_lowercase())
+    } else {
+        rel_path
+            .strip_suffix(".md")
+            .unwrap_or(rel_path)
+            .to_ascii_lowercase()
+    };
+    validate_slug(&slug)?;
+    Ok(slug)
 }
 
 fn refuse_accounts_path(path: &Path, extra_denied_dir: Option<&Path>) -> Result<(), KbError> {
@@ -276,10 +381,7 @@ fn refuse_accounts_path(path: &Path, extra_denied_dir: Option<&Path>) -> Result<
 }
 
 pub fn crate_doc_slug(crate_name: &str) -> Result<String, KbError> {
-    let lowered = crate_name.to_ascii_lowercase();
-    let slug = format!("crates/{lowered}/architecture");
-    validate_slug(&slug)?;
-    Ok(slug)
+    bootstrap_doc_slug(&format!("crates/{crate_name}/architecture.md"))
 }
 
 fn read_safe_doc(
@@ -402,6 +504,61 @@ mod tests {
         assert_eq!(second.unchanged, 2);
     }
 
+    #[test]
+    fn scans_crate_overview_api_and_modules_to_the_depth_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("crates/server/src/a/b/c/d/e")).unwrap();
+        let fixtures = [
+            (
+                "crates/server/ARCHITECTURE.md",
+                "crates/server/architecture-overview",
+                "# Server Overview\n",
+            ),
+            (
+                "crates/server/API.md",
+                "crates/server/api",
+                "<!-- synced_at: deadbeef -->\n# Server API\n",
+            ),
+            (
+                "crates/server/src/a/b/c/d/ARCH.md",
+                "crates/server/src/a/b/c/d/arch",
+                "# Nested Module\n",
+            ),
+            (
+                "crates/server/src/a/b/c/d/API.md",
+                "crates/server/src/a/b/c/d/api",
+                "# Nested Module API\n",
+            ),
+        ];
+        for (path, _, content) in fixtures {
+            std::fs::write(root.join(path), content).unwrap();
+        }
+        for name in MODULE_DOC_NAMES {
+            std::fs::write(
+                root.join("crates/server/src/a/b/c/d/e").join(name),
+                "# Beyond Depth Limit\n",
+            )
+            .unwrap();
+        }
+
+        let store = KnowledgeStore::open_in_memory().unwrap();
+        let report = bootstrap_project_docs(&store, "proj-docs", root).unwrap();
+        assert_eq!(report.scanned, fixtures.len());
+        assert_eq!(report.ingested, fixtures.len());
+        assert!(report.rejected.is_empty());
+        for (path, slug, content) in fixtures {
+            let page = store.get_page("proj-docs", slug).unwrap().unwrap();
+            assert_eq!(page.source_ref.as_deref(), Some(path));
+            assert_eq!(page.body.trim_end(), content.trim_end());
+        }
+        let page = store
+            .get_page("proj-docs", "crates/server/api")
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.title, "Server API");
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_symlink_escape_and_accounts_dir() {
@@ -414,8 +571,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join("crates/ok")).unwrap();
-        std::fs::create_dir_all(root.join("crates/evil")).unwrap();
+        std::fs::create_dir_all(root.join("crates/evil/src/module")).unwrap();
         std::fs::write(root.join("crates/ok/architecture.md"), "# OK\nSafe doc.\n").unwrap();
+        std::fs::write(outside.path().join("ARCH.md"), "# Outside Module\n").unwrap();
+        symlink(&secret_file, root.join("crates/evil/API.md")).unwrap();
+        symlink(&secret_file, root.join("crates/evil/src/module/ARCH.md")).unwrap();
+        symlink(&secret_file, root.join("crates/evil/src/module/API.md")).unwrap();
+        symlink(outside.path(), root.join("crates/evil/src/linked")).unwrap();
+        symlink(outside.path(), root.join("crates/ok/src")).unwrap();
         symlink(&secret_file, root.join("architecture.md")).unwrap();
         symlink(&secret_file, root.join("crates/evil/architecture.md")).unwrap();
         symlink(outside.path(), root.join("crates/linked_dir")).unwrap();
@@ -423,7 +586,22 @@ mod tests {
         let store = KnowledgeStore::open_in_memory().unwrap();
         let report = bootstrap_project_docs(&store, "proj-sym", &root).unwrap();
         assert_eq!(report.ingested, 1);
-        assert!(report.rejected.len() >= 2);
+        assert_eq!(report.rejected.len(), 8);
+        for path in [
+            "crates/evil/API.md",
+            "crates/evil/src/module/ARCH.md",
+            "crates/evil/src/module/API.md",
+            "crates/evil/src/linked",
+            "crates/ok/src",
+        ] {
+            assert!(
+                report.rejected.iter().any(|reason| {
+                    reason.starts_with(&format!("{path}:")) && reason.contains("symlink")
+                }),
+                "{path}: {:?}",
+                report.rejected
+            );
+        }
         assert!(
             store
                 .get_page("proj-sym", "architecture")
@@ -459,17 +637,35 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_file() {
+    fn rejects_oversized_non_regular_and_non_utf8_docs() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("repo");
-        std::fs::create_dir_all(&root).unwrap();
-        let oversized = "a".repeat((MAX_BOOTSTRAP_FILE_BYTES as usize) + 1);
-        std::fs::write(root.join("architecture.md"), oversized).unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("crates/server/src/telegram")).unwrap();
+        let oversized = vec![b'a'; MAX_BOOTSTRAP_FILE_BYTES as usize + 1];
+        std::fs::write(root.join("architecture.md"), &oversized).unwrap();
+        std::fs::write(root.join("crates/server/API.md"), oversized).unwrap();
+        std::fs::create_dir(root.join("crates/server/ARCHITECTURE.md")).unwrap();
+        std::fs::write(root.join("crates/server/src/telegram/ARCH.md"), [0xff]).unwrap();
 
         let store = KnowledgeStore::open_in_memory().unwrap();
-        let report = bootstrap_project_docs(&store, "proj-big", &root).unwrap();
+        let report = bootstrap_project_docs(&store, "proj-big", root).unwrap();
+        assert_eq!(report.scanned, 4);
         assert_eq!(report.ingested, 0);
-        assert_eq!(report.rejected.len(), 1);
+        assert_eq!(report.rejected.len(), 4);
+        for (path, error) in [
+            ("architecture.md", "exceeds max size"),
+            ("crates/server/API.md", "exceeds max size"),
+            ("crates/server/ARCHITECTURE.md", "not a regular file"),
+            ("crates/server/src/telegram/ARCH.md", "not valid UTF-8"),
+        ] {
+            assert!(
+                report.rejected.iter().any(|reason| {
+                    reason.starts_with(&format!("{path}:")) && reason.contains(error)
+                }),
+                "{path}: {:?}",
+                report.rejected
+            );
+        }
     }
 
     #[test]

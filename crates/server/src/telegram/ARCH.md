@@ -1,0 +1,20 @@
+<!-- synced_at: 61aa028 -->
+# Telegram bridge internals
+
+[Server architecture](../../ARCHITECTURE.md) · [Telegram API](API.md#telegram)
+
+## Inbound routing and roles
+
+`TelegramHub` supports polling and webhook ingestion. Both normalize input and resolve the principal before command or conversation dispatch. Unauthorized chats and users are ignored and audited as `tg.denied`. The allowed target and role come from the bridge configuration and ACL store. Notify-role chats receive notification text without interactive approval buttons.
+
+`commands.rs` defines the built-in menu. `dispatch.rs` owns command routing and delegates account health/routing, bugs, update, yolo, ACL, projects and project policy operations. ACL commands include `/channel_token`, `/auth`, `/chats`, `/revoke_chat`, `/allow_user`, `/revoke_user` and `/users`. Operations include status, worker/task queries, approvals, cancel, modes, execution and questions. Configured chat targets route private Admin turns or project conversations. The operator's Telegram private DM and step-up protect sensitive Admin actions.
+
+## Approvals and project replies
+
+`/mode main` changes the Main Agent mode. Enabling `full-auto` is a private Admin step-up flow. `/mode <project_id> <ask|auto-read|plan|auto-all> [ttl]` changes project mode with a 30-day TTL cap. The private Admin `/project` commands list or change `net`, `podman`, `git`, `timeout`, `allow-outside-workspace` and `allow-all` policy, audited as `tg.project.policy`. Project AutoAll keeps the provisioning and account-directory boundaries and secret redaction.
+
+Worker approval cards are assembled from the current fleet approval and project task data. They show the relevant project, worker, tool and reason in addition to redacted operator notes. Text is redacted before HTML escaping. Interaction state tracks callbacks, expiry and externally resolved approvals. Middle Manager replies use a server-derived single-project opaque origin that binds the target chat. Agents do not choose the destination, and delegated subagents do not inherit the reply capability.
+
+## Media and outbound rendering
+
+Bounded downloads land in a private swept `telegram_media/` directory. Sniffed content becomes inert `<data>` text or ACP content blocks. The optional `[media_reader]` vision backend handles input the Main Agent cannot read. Session association, rate limits and bounded rendering protect the Bot API boundary. `ToolGroup::Telegram` is opt-in through an explicit `@telegram` tool spec.
