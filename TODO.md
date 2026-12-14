@@ -9,6 +9,7 @@
 ## Dizin İndeksi
 
 ### [`todo/açık/`](todo/açık/) — Aktif İşler & Canlı Doğrulama
+- [Repo Omurga Redesign: Merkezi Kayıtlar, Ortak Trait'ler, Kendiliğinden Yayılan Özellikler (SIRADAKİ İŞ)](todo/açık/repo-omurga-redesign.md)
 - [OIDC / SSO Canlı Doğrulama](todo/açık/oidc-sso-canli-dogrulama.md)
 - [Gerçek Backend Canlı Doğrulama](todo/açık/gercek-backend-canli-dogrulama.md)
 - [Ajan Mesaj Kuyruğu Revizyonu: Kuyruk + Anında Mesaj + Otomatik Okuma + Bitirmeden Önce Kontrol](todo/açık/ajan-mesaj-kuyrugu-ve-aninda-mesaj.md)

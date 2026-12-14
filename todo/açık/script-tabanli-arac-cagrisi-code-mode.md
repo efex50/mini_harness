@@ -1,6 +1,6 @@
 # Script Tabanlı Araç Çağrısı ("Code Mode") — `run_script` MCP Aracı — `ONAYSIZ BAŞLAMA`
 
-- **Durum:** fikir — `ONAYSIZ BAŞLAMA`
+- **Durum:** fikir — `ONAYSIZ BAŞLAMA` · sıra: `repo-omurga-redesign.md` bittikten sonra
 - **Tarih:** 2026-12-13
 - **İlgili:** `todo/fikir/roblox-stud-oyun-test-ortami.md` (Senaryo Betiği / `mh_desktop` — aynı mekanizma), `todo/fikir/vektorel-bilgi-bankasi-bilge-embedding.md` (`mh.kb`)
 

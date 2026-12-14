@@ -1,0 +1,146 @@
+# Repo Backbone Redesign: Central Registries, Shared Traits and Auto-Propagating Features
+
+- **Durum:** açık — **next up** (first job when quotas refresh; `script-tabanli-arac-cagrisi-code-mode.md` follows and builds on it)
+- **Tarih:** 2026-12-14
+- **Evidence:** [`docs/research/repo-backbone-audit-2026-12-14.md`](../../docs/research/repo-backbone-audit-2026-12-14.md) (read-only audit, file:line references)
+- **Related:** `todo/açık/script-tabanli-arac-cagrisi-code-mode.md` (the `mh` module tree and `help()` discovery need exactly the registry described here), `todo/biten/yeni-dokumantasyon-semasi.md` (per-crate `API.md` is where the central types are documented)
+
+> Written in English on purpose (the user allowed it: types, traits and code terms read more naturally). Talk to the user in Turkish.
+
+## 1. What the user means (problem statement)
+
+The user's request (2026-12-14, paraphrased and expanded so nothing is lost):
+
+1. **There is too much repetition in the code.** The same concept — a tool, a backend, an account family, a DTO, an event, a settings field, a file store — is declared again and again in parallel lists, `match` arms, string tables, Rust structs, TypeScript types and Lua tables. Each copy is maintained by hand.
+2. **Features do not propagate.** When a new feature is added in one place it does **not** automatically appear in the other places that should know about it. Real examples from this repo:
+   - Adding the `codex` backend needed a whole extra "slice 3" just to make Telegram, Neovim, Web and docs aware of it; the audit counts **24+ edit sites** for a backend with accounts.
+   - `mini_harness -h agent` advertises `subagent(action="spawn")` while the tool only accepts `run` (help text drifted from the dispatcher).
+   - The server sends `effective_status` / `expiring_soon` for tokens, but both the Rust client type and the Web TypeScript type silently drop them.
+   - Adding one `read`-like tool touches **9** places (12 with fleet), a Main Agent tool **6**, an admin DTO field **3 types + 2 builders**.
+3. **The backbone must be centralized.** Instead of every crate re-describing the same things, there must be **one source of truth per concept**, and every consumer (CLI, MCP, ACP, Main Agent, Telegram, Neovim, Web, docs, help text) is **derived** from it.
+4. **Generalize with trait + struct structures so almost every data type is easy to extend.** Concretely:
+   - **Inventory and centralize each crate's structs and traits.** Every crate has a clear, documented list of the types and traits it owns (its `API.md`), and nobody else redeclares them.
+   - **Localize external types.** A struct that comes from an external crate (e.g. `serde_json::Value` for known payloads, `tokio-rustls` streams, Tokio channels, ACP JSON shapes) is either put behind a **local trait** or **wrapped in a local struct/newtype** and processed through it, so the rest of the code depends on our type, not on the dependency.
+   - **Collect the most repeated traits in the core crate** (`harness-core`, or a new tiny `mh-types` crate if a dependency-free boundary is needed), so other crates implement them instead of inventing parallel ones.
+5. **Example of the desired outcome:** *every newly added CLI tool automatically shows up for the Main Agent and as an MCP tool* (and in help text, Telegram/Neovim command lists where allowed, Web, docs) — without hunting for the other lists. Adding a backend should be "write the provider + one catalog entry"; adding an API field should be "change the Rust DTO", and the TS type follows by codegen.
+
+**Non-goal / hard constraint:** "automatic" applies to **discovery and description**, never to **authority**. Registry membership grants nothing: each surface keeps its own permission policy (RBAC, approval modes incl. `FullAuto` rules, worker leases, Telegram role/origin rules, `MainAgentHub` never subscribing to `admin_events_tx`, account mutations human-only). A capability appears on a surface only if its descriptor explicitly opts in **and** the surface's policy allows it; every invocation re-checks grants.
+
+## 2. Target design
+
+> **Revised after the Astra + Neon review (§5).** Where §2.2–2.4 below and §5 disagree, **§5 "Agreed revisions" wins**: descriptors are split by execution plane, server ops carry a mandatory fail-closed approval policy, wire DTOs live in a new small crate, and external-type wrapping is limited to stable boundaries.
+
+### 2.1 Principles
+
+- **One descriptor per concept, many adapters.** Data (descriptor structs / static tables) describes *what* exists; small per-surface adapters decide *how* it is shown and *whether* it is allowed.
+- **Traits only where behavior varies.** Fixed data → structs/enums/descriptor tables. Substitutable behavior (provider, store, transport, sink) → trait. Do not create traits just to have them.
+- **Ownership by crate layer** (respects existing invariants: `workflow-core` zero I/O & zero internal deps; `worker-lite` never depends on `harness-agent`; `worker` builds with `--no-default-features`).
+- **Generated, not mirrored.** Wire types crossing into TypeScript (and Lua where practical) are generated from Rust (`ts-rs` or `schemars` → TS), with serialization fixtures pinning the JSON shape.
+- **Tests enforce the single source.** Every registry gets "inventory" tests: advertised == callable, help == schema == dispatcher, every backend in the catalog appears in every derived view, generated TS is up to date (CI diff check).
+
+### 2.2 Central registries / contracts
+
+| Concept | Single source (owner crate) | Derived consumers |
+|---|---|---|
+| **Capability / tool descriptor** (`CapabilityDescriptor { id, aliases, summary, input_schema, output_kind, access: ReadOnly/Write/Exec/Privileged, surfaces: bitset{Cli, Mcp, Acp, MainAgent, Telegram, Neovim, Web, Fleet}, approval_hint, executor binding }`) | `harness-core` for workspace tools; `harness-agent` for agent-only tools (subagent, inbox, knowledge…); `server` for privileged Main Agent/admin operations (same descriptor type, server-owned table) | clap subcommand generation or validation, MCP `tools/list`, ACP offers, Main Agent schema + dispatch + prevalidation + required approval, Telegram/Neovim command tables (opt-in), `-h agent` text, `API.md` tool section, future code-mode `mh.*` classes + `help()` |
+| **Backend catalog** (`BackendDescriptor { id, aliases, provider: &dyn BackendProvider, models, reasoning_levels, account_family, purposes/eligibility, ui: {label, badge} }`) | `harness-agent` | CLI `--backend` parse/help, role eligibility & normalization, pickers (Neovim/Web/Telegram), settings allowlists, worker probe list, admin model payload, docs |
+| **Account family contract** (`AccountFamily` trait: login plan, status check, quota reader, isolation env/mounts, DB codec) | `harness-agent` | account CLI, Telegram/Web account views, usage, router, isolation |
+| **Public wire DTOs** (admin HTTP, SSE event payloads, fleet public views) | small `admin-wire` module in `harness-core` (or new `mh-types` if needed for a dependency-free codegen boundary) | server builders, Rust client (`admin_http`, `main_client`), generated `web/src/types/*.ts`, Neovim bridge mappings |
+| **Event vocabulary** (`MainEvent` typed payload enum + `Unknown`) | `server` (public projection type in wire module) | SSE, controller JSON-RPC, Rust client parser, Web store, Neovim |
+| **Settings schema** (role defaults, settings fields with validation + UI metadata) | `harness-agent` settings + server settings | Admin HTTP, Web settings view, Neovim settings, Telegram `/settings`, docs |
+| **Shared infra primitives** | `harness-core` | atomic private file write (`write_private_atomic(path, bytes, opts)`), path precedence resolver, JSON-RPC envelope/serialization + typed method descriptor, error taxonomy + redaction at boundaries, retry/backoff delay calc, rotated-file naming |
+
+### 2.3 External-type localization policy
+
+- Keep `serde_json::Value` only where data is genuinely open-ended (tool arguments, schemas, unknown event payloads). Known shapes (tokens, workers, approvals, events) get named DTOs.
+- Dependency types that leak across crate APIs (`tokio-rustls` builders/streams via server glob re-export, Tokio channels in escalation, ACP JSON shapes) are wrapped in local newtypes or narrow traits (`TransportStream`, `ProgressReceiver`, …). Deliberate integration points (`harness-diag::build_layer` with `tracing-subscriber`) stay as they are.
+- Rule for reviews: a public item in crate A whose signature names a third-party type must either be a documented integration point or be wrapped.
+
+### 2.4 "Most repeated traits go to core"
+
+The audit found 11 `pub trait`s, each with a clear local home (`BackendProvider`, `Escalator`, `KnowledgeSink`, `TgReplySink`, `Closeable`, `Warm`, `CompletionProvider`, `Workflow`, `TelegramCommand`, `GhRunner`, `ServerStream`) — none should move wholesale. What *is* repeated is unnamed behavior: private store load/save, RPC envelopes, descriptor lookups, redact-then-serialize, "list for UI". These become the new core contracts (e.g. `Descriptor` lookup trait for catalogs, `PrivateStore<T>` for load/save with atomic write, `RpcMethod` typed descriptor, `Redacted<T>` serialize wrapper). Exact names are decided in step R0.
+
+## 3. Steps (revised order after review; each small, independently shippable, gated)
+
+Every step: `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo check -p worker --no-default-features`, `cargo check -p worker-lite` (standalone, feature unification can hide violations), affected tests (big steps: `cargo test --workspace`), Web build / headless Neovim when touched, `mini_harness docs check`. Each step updates its crate's `API.md` and inventory tests **in the same patch** (old R11/R12 folded in). Work is split for 2–3 parallel coders on disjoint files; large analysis goes to a coder middle manager with 4–5 fast subagents.
+
+- [ ] **S1 — Drift fixes + independent inventory tests (old R1, ship now, parallel to S2):** `SubagentAction` enum drives subagent schema, dispatcher and `-h agent` (fixes `spawn`→`run`); `architecture.md` backend flag list gets `codex`; Neovim `settings_model.lua` fallback gets `xhigh`. Inventory tests compare **independent expected behaviour** against actual discovery + invocation (not two lists generated from the same table).
+- [ ] **S2 — Design freeze (old R0):** freeze plane-separated descriptor types, `ApprovalPolicy`, `ExecutionTarget`, `crates/harness-wire`, `ts-rs` + `schemars` split, clap strategy (see §5 open choice), surface opt-in model; add the boundary rules to `AGENTS.md` now. Output: `docs/research/repo-backbone-design.md`; user approves.
+- [ ] **S3 — `crates/harness-wire` + `TokenView` pilot (old R2):** new tiny crate (`serde`, `serde_json`, optional `ts-rs` behind a `ts` feature; never in worker-lite's graph). Fixtures first (managed, CLI, legacy; absent vs `null`, enum spelling, unknown values), then move public `TokenView` + its value enums, replace client `AdminToken`, generate `web/src/types/generated/TokenView.ts`, byte-for-byte freshness test in `cargo test`. Restores `effective_status` / `expiring_soon` on both clients. Follow-ups: `CreateTokenRequest`, worker inventory view.
+- [ ] **S4 — Vertical `read` pilot = architectural acceptance gate (old R3 + R6a):** `WorkspaceToolDescriptor` in `harness-core`; split `CORE_WORKSPACE_TOOLS` (the 5 worker-lite-safe tools) from `subagent`/`fleet`/extra tools in `HARNESS_TOOL_NAMES`; `read` derived end-to-end in CLI, local MCP, ACP (name canonicalization + shared permission classification, Plan mode and child-session restrictions kept), `-h agent`, worker-lite tool list. **Gate:** adding a second read-like tool must need only descriptor + executor; otherwise revise the abstraction before migrating more.
+- [ ] **S5 — Main Agent reaches workspace tools through an authorized worker (old R5a + R6b — the user's headline example):** a generic server adapter exposes opted-in workspace tools to the Main Agent **only** via `ExecutionTarget::Worker` (validated worker/project, token action checks, availability, path policy, leases, approval, untrusted-output wrapping) — reusing the existing internal `fleet(action="tool")` route, which must itself enforce surface restrictions. Never executes on the server host filesystem. After this, a new workspace tool appears in CLI, MCP, ACP **and** the Main Agent with no server edit.
+- [ ] **S6 — Remaining workspace tools + agent tools (old R3 rest + R4):** `ls`, `edit`, `search`, `shell`; then `AgentToolDescriptor` for `subagent`, `inbox`, `knowledge`, `tg_reply`, `scope_request`, design, `container`/`web`/`browser` extras; conditional offers stay in `harness-agent`; ACP-only entries vanish at compile time without the `acp` feature.
+- [ ] **S7 — Server operation registry (old R5b, high scrutiny):** `ServerOpDescriptor` with mandatory `ApprovalPolicy` (no `Default`, `ByAction` for action-sensitive tools); replaces the `AutoAll` denylist and the `None`-for-unknown approval default; `prepare` returns `Result` so unknown actions / invalid args / unauthorized targets fail **before** an approval is created; execution rechecks live authority. Tests: all modes (`Ask`, `AutoSafe`, `AutoAll`, human-enabled `FullAuto` + restart → `Ask`), G11 approver-level, session-epoch, provision broker binding, human-only accounts, token-list-only access, direct hidden calls, alias collisions.
+- [ ] **S8 — Backend catalog (old R7a):** `BackendProvider` stays authoritative for provider metadata (id, aliases, models, reasoning levels, display name); the catalog adds only eligibility/purposes, account-family link and picker order. Generate `BackendPreset` lookups from one registration table (or a validated ID type); keep `Custom` distinct; role normalization (Gemini→AGY, ClaudeAdapter→Claude) stays separate from aliases. Web gets it over HTTP, Neovim over the bridge `init`/`settings/get` RPC (no generated static JSON for Lua; Lua fallback minimal). Telegram keeps its `define_commands!` macro and consumes the catalog, not generated command specs.
+- [ ] **S9 — Settings schema (new, old §2.2 had no step):** one schema with validation, defaults, reset semantics, editability, applicability and UI metadata; `default_backend` options come from S8; served to Web, Neovim, Telegram `/settings`.
+- [ ] **S10 — Typed public events (old R9):** typed `MainEvent` payloads with `Unknown` fallback and the fleet alert projection in `harness-wire`, generated TS; audience/replay tests first; `MainAgentHub` still never subscribes to `admin_events_tx`.
+- [ ] **S11 — Account family contract (old R8, last feature refactor, separate security review):** one `AccountFamily` impl per family (login plan, status, quota reader, isolation, DB codec); Codex confinement (bug 007) and pool tests must stay green.
+- [ ] **S12 — Infra primitives (old R10 + R11, independent, can run in parallel anytime):** `write_private_atomic` store by store (fleet `store_util` first; settings, tokens, pending updates separately); path precedence resolver; shared RPC envelope serialization + one typed internal namespace; retry delay helper where semantics match; localize only stable cross-crate leaks (`harness-core::tls` builders + `server::tls` glob re-export, escalation receiver handles). `PrivateStore<T>` / `Redacted<T>` only after several migrations prove a common lifecycle / a tested serialization contract.
+- [ ] **S13 — Extension recipes & coverage audit (old R12b):** `AGENTS.md` "add a tool / backend / DTO field / server op" recipes; final count of edit sites vs §4 targets.
+
+## 4. Acceptance (whole redesign)
+
+- Add a workspace tool: **≤ 2** edit sites (descriptor + executor). It is visible on CLI, local MCP, ACP, `-h agent`, docs, worker (if worker-safe) **and** the Main Agent through the authorized worker adapter — and nowhere it is not opted in or not allowed.
+- Add a server operation: one `ServerOpDescriptor` (schema + prevalidate + execute + mandatory approval policy) → Main Agent and Admin MCP; it cannot compile without an approval policy.
+- Add a backend: provider impl + **1** catalog entry (+ `AccountFamily` impl if it has accounts); no UI list edits (Web/Neovim/Telegram read the catalog).
+- Add a public API field: **1** Rust DTO change in `harness-wire`; Rust client uses the same type; Web type regenerated (freshness test fails otherwise).
+- Inventory tests turn drift into a test failure; `main_tool_schemas()` / `admin_tool_schemas()` contain zero workspace-local tools; worker-lite advertised tools ⊆ `CORE_WORKSPACE_TOOLS`.
+- No security invariant from `AGENTS.md` §3 is weakened; approval, lease, RBAC and account-isolation tests unchanged or extended.
+
+## 5. Design consultation (2026-12-14)
+
+Reviewers: **Astra** (`codex/gpt-6.3-astra`, high) and **Neon** (`agy/gemini-4-neon`, high), read-only, both checked claims against code. Verdict from both: **approve the direction, revise before freezing.**
+
+### Agreed revisions (both reviewers)
+
+1. **Discovery currently affects authorization (P0).** `main_agent/mod.rs:115–121` implements `AutoAll` as a denylist + `MAIN_TOOL_NAMES.contains()`, and `main_agent/tools.rs:395–405` returns `None` approval for unmatched `(name, action)`. An auto-registering table would silently auto-approve a new privileged op. → every server op carries a **mandatory, fail-closed `ApprovalPolicy`**; missing classification denies.
+2. **Split descriptors by execution plane (P0).** Workspace tools (local `WorkspaceGuard` or fleet worker), agent tools, and server control-plane ops are different things; `admin/tools.rs:591–607` already asserts workspace tools are never exposed on the server host. A single `surfaces` bitset lets a one-bit mistake expose `shell` on the server. → `WorkspaceToolDescriptor` (surfaces: CLI, LocalMcp, Acp, FleetWorker — **cannot express MainAgent**), `AgentToolDescriptor`, `ServerOpDescriptor` (surfaces: MainAgent, AdminMcp, CliCtl), sharing a small `ToolMeta`.
+3. **The "CLI tool → Main Agent" pipe must be reframed.** The root CLI depends on `server`, not the reverse, so `server` cannot discover descriptors declared in `src/main.rs`. The user's goal is reached instead by S5: workspace tools reach the Main Agent through an explicit `ExecutionTarget::Worker` adapter (validated target, leases, approvals), never on the server filesystem.
+4. **Same name ≠ same contract.** `knowledge` is task-bound/project-scoped in `harness-agent` but has an explicit project selector in the Main Agent. → namespaced internal IDs + surface-specific public names/argument projections; never merge by display name.
+5. **A single access enum is not a policy.** `worker/.../policy_gate.rs:278–331` enforces different things per tool (read lease vs write lease vs recursive traversal vs shell lease + deadline clamp). Access class is for docs/routing only; executable checks stay with the enforcing component. ACP's three permission paths (`callbacks.rs:893, 1299, 2236`) share classification but keep Plan mode / child-session rules.
+6. **Wire DTOs get their own tiny crate** (`crates/harness-wire`; Astra called it `admin-wire`): putting `TokenView` in `harness-core` would drag `Role`, `AdminLevel`, `TokenStatus`, `TokenScope` into worker-lite. Keep persistence types, auth methods and secret-bearing one-shot responses server-local.
+7. **Codegen:** `ts-rs` for Rust wire DTOs → `web/src/types/generated/*.ts` (exact `Option`/`skip_serializing_if` fidelity, freshness test in `cargo test`); `schemars` for tool `*Args` → MCP/ACP JSON Schema and future code-mode `help()`. `typeshare` rejected.
+8. **Backend metadata must not be duplicated again:** `BackendProvider` (`backends/mod.rs:19–38`) already owns ids/aliases/models/levels; the catalog owns only eligibility, family link, ordering.
+9. **Missing pieces added:** settings schema step (S9); `HARNESS_TOOL_NAMES` mixes `subagent`/`fleet` with the 5 workspace tools (`worker/managed.rs:249` strips them by `cfg!`) → separate canonical vocabulary from compiled availability; `container`/`web`/`browser` extras are agent tools; Neovim `settings_model.lua:26–49` and `picker/preview.lua:83–88` hard-code backends/settings (and the fallback omits `xhigh`) → Lua reads live schema from the bridge; Telegram keeps `define_commands!`.
+10. **External types:** reject the blanket "wrap every third-party type" rule. Wrap only where the wrapper enforces an invariant, stabilizes a cross-crate public contract or enables substitution (TLS builders/glob re-export, escalation receivers, named wire DTOs). Keep `serde_json::Value` for open-ended data. Keep the 11 existing domain traits with their owners; new core contracts are the shared fs/RPC primitives.
+11. **Inventory tests must be independent** (expected behaviour vs actual discovery + invocation), covering direct hidden calls, alias collisions, expired leases, revoked grants, unsupported builds and all approval modes.
+
+### Open choice for S2 (reviewers differ)
+
+- **Clap strategy.** *Neon:* put `#[derive(clap::Args, serde::Deserialize, schemars::JsonSchema)]` on the same `ReadArgs`/`LsArgs`/… structs in `harness-core` (already depends on `clap`) and `#[command(flatten)]` them in `src/main.rs` — one struct drives CLI parsing, JSON decoding and MCP `inputSchema`. *Astra:* keep clap derive for the top level but build the workspace-tool subtree dynamically from descriptors (clap builder API), with explicit argument adapters where CLI semantics differ today (`read` omits `max_line_chars`, `edit` sets `create_if_missing`, `shell` joins args and converts seconds → ms; `src/main.rs:1965–2008`). Both agree that merely *validating* the existing `ToolSubcommand` enum keeps an extra edit site and fails the acceptance target. Recommendation to evaluate in S4: Neon's shared-`Args` approach, with per-field `#[arg]`/`#[serde]` attributes covering the CLI differences, falling back to Astra's adapters where a field cannot be shared.
+- **Crate name:** `harness-wire` (Neon) vs `admin-wire` (Astra). `harness-wire` preferred because events and fleet public views will live there too.
+
+### API sketches (from the reviews, to refine in S2)
+
+```rust
+// harness-core: shared metadata
+pub struct ToolMeta { pub id: &'static str, pub aliases: &'static [&'static str],
+                      pub summary: &'static str, pub input_schema: fn() -> serde_json::Value }
+
+bitflags! { pub struct WorkspaceSurfaces: u8 { const CLI=1; const LOCAL_MCP=2; const ACP=4; const FLEET_WORKER=8; } }
+pub struct WorkspaceToolDescriptor { pub meta: ToolMeta, pub group: ToolGroup, pub access: AccessClass,
+    pub surfaces: WorkspaceSurfaces, pub clap_command: fn() -> clap::Command,
+    pub execute: fn(&WorkspaceGuard, serde_json::Value) -> BoxFuture<'_, ToolResult> }
+
+// server: control-plane ops
+bitflags! { pub struct ServerSurfaces: u8 { const MAIN_AGENT=1; const ADMIN_MCP=2; const CLI_CTL=4; } }
+pub enum ApprovalPolicy { AutoSafe, AutoAll, PrivilegedAdminOnly, ByAction(fn(&Value) -> ApprovalDecision) } // no Default
+pub struct ServerOpDescriptor { pub meta: ToolMeta, pub surfaces: ServerSurfaces, pub approval: ApprovalPolicy,
+    pub prepare: fn(&MainOpCtx, &Value) -> Result<PreparedOperation>, /* execute rechecks authority */ }
+pub struct PreparedOperation { pub target: ExecutionTarget, pub approval: ApprovalRequirement, pub invocation: ValidatedInvocation }
+pub enum ExecutionTarget { Server(ServerOperation), Worker(AuthorizedWorkerTarget) }
+pub enum ApprovalRequirement { Autonomous, Human(AdminLevel), BrokerManaged }
+
+// harness-agent: backend catalog (provider stays authoritative for its own metadata)
+pub struct BackendDescriptor { pub provider: &'static dyn BackendProvider, pub family: Option<AccountBackend>,
+    pub purposes: &'static [BackendPurpose], pub picker_order: Option<u16> }
+pub enum BackendPurpose { Direct, Role, Picker, WorkerProbe, Settings }
+```
+
+### First three patches (both reviewers agree)
+
+1. S1 — `SubagentAction` enum + drift fixes + independent inventory tests.
+2. S3 — `crates/harness-wire` + `TokenView` + `ts-rs` freshness check (restores the dropped token fields).
+3. S4 — vertical `read` pilot as the architectural gate (then S5 brings it to the Main Agent through the worker adapter).
+
+Full reviews: kept in the session scratchpad only; their substance is recorded above.
