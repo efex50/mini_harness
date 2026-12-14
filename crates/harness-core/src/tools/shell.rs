@@ -3009,17 +3009,16 @@ mod tests {
                 let path = root.join(rel).into_os_string();
                 expected.extend([OsString::from("--ro-bind"), path.clone(), path]);
             }
-            expected.extend([
-                OsString::from("--tmpfs"),
-                root.join("accounts").into_os_string(),
-            ]);
-            for rel in [".env", "target/custom.secret"] {
-                expected.extend([
-                    OsString::from("--ro-bind"),
-                    OsString::from("/dev/null"),
-                    root.join(rel).into_os_string(),
-                ]);
+            // `target` is a heavy build-output tree: it is masked entirely rather than scanned,
+            // so `target/custom.secret` needs no separate file mask.
+            for rel in ["accounts", "target"] {
+                expected.extend([OsString::from("--tmpfs"), root.join(rel).into_os_string()]);
             }
+            expected.extend([
+                OsString::from("--ro-bind"),
+                OsString::from("/dev/null"),
+                root.join(".env").into_os_string(),
+            ]);
             assert_eq!(confined_workspace_args(&guard, writable).unwrap(), expected);
         }
     }

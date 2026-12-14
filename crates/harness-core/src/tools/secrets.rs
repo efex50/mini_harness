@@ -516,12 +516,212 @@ pub(crate) fn collect_secret_masks(
     finish_secret_masks(dirs, files, existing_masked_dirs)
 }
 
-/// Discovers masks for a confined workspace. Every exposed directory is walked,
-/// including ignored directories, and incomplete discovery is an error.
+/// Maximum entries inspected inside any single non-root subtree during a checked scan. A subtree
+/// that exceeds this budget is masked entirely instead of being scanned.
+const MASK_WALK_MAX_SUBTREE_ENTRIES: usize = 10_000;
+
+/// Directory names that are masked entirely (never scanned) at any depth during a checked scan.
+///
+/// These are dependency/build-output trees that are huge, regenerable, and not meaningful for a
+/// confined agent to read. Masking (rather than skipping) guarantees that no secret hidden inside
+/// can be read, so coverage stays complete. Deliberately excluded: `dist` / `build` (often hold
+/// real sources or assets tools need to read; the per-subtree budget handles them if huge) and
+/// `.git` / `.hg` / `.svn` (VCS metadata must stay readable).
+const WHOLE_MASK_DIR_NAMES: &[&str] = &["target", "node_modules", ".venv", "venv", "__pycache__"];
+
+/// Limits for [`collect_secret_masks_checked`].
+#[derive(Debug, Clone, Copy)]
+struct MaskScanLimits {
+    max_depth: usize,
+    /// Entries scanned across the whole workspace (masked/skipped subtrees are not counted).
+    max_entries: usize,
+    /// Entries scanned within one non-root subtree before that subtree is masked entirely.
+    max_subtree_entries: usize,
+}
+
+impl Default for MaskScanLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: MASK_WALK_MAX_DEPTH,
+            max_entries: MASK_WALK_MAX_ENTRIES,
+            max_subtree_entries: MASK_WALK_MAX_SUBTREE_ENTRIES,
+        }
+    }
+}
+
+/// True for git object stores: `.git/objects` and `.git/modules/**/objects` (workspace-relative).
+///
+/// These are skipped by the checked scan (neither scanned nor masked): git needs them readable,
+/// and object stores hold content-addressed blobs/packs named by hash, so they cannot contain a
+/// plaintext secret file *by name* (the policy is name-based). Secret content committed into
+/// history is out of scope for name-based masking.
+fn is_git_object_store(rel: &[String]) -> bool {
+    match rel {
+        [git, objects] => git == ".git" && objects == "objects",
+        [git, modules, .., objects] => {
+            git == ".git" && modules == "modules" && objects == "objects"
+        }
+        _ => false,
+    }
+}
+
+/// Mutable state for the checked secret-mask walk.
+struct CheckedScan<'a> {
+    root: &'a Path,
+    policy: &'a SecretPolicy,
+    masked_dirs: &'a [PathBuf],
+    limits: MaskScanLimits,
+    dirs: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    /// Entries scanned so far (rolled back when a subtree is masked instead).
+    visited: usize,
+    /// Per-directory subtree counters; index == directory depth (root is index 0).
+    budgets: Vec<usize>,
+}
+
+impl CheckedScan<'_> {
+    /// Scans `dir` (at `depth`). Returns `Ok(Some(level))` when the subtree budget of the
+    /// directory at depth `level` was exceeded and the walk must unwind to that directory.
+    fn scan_dir(&mut self, dir: &Path, depth: usize) -> anyhow::Result<Option<usize>> {
+        if depth > self.limits.max_depth {
+            bail!(
+                "workspace secret mask scan exceeds depth limit of {}",
+                self.limits.max_depth
+            );
+        }
+        let entries = std::fs::read_dir(dir)
+            .with_context(|| format!("scan workspace directory {}", dir.display()))?;
+        for entry in entries {
+            let entry =
+                entry.with_context(|| format!("read workspace entry in {}", dir.display()))?;
+            if self.visited >= self.limits.max_entries {
+                bail!(
+                    "workspace secret mask scan exceeds entry limit of {}",
+                    self.limits.max_entries
+                );
+            }
+            self.visited += 1;
+            for counter in &mut self.budgets {
+                *counter += 1;
+            }
+            // Index 0 is the workspace root, which is bounded by the overall limit instead.
+            if let Some(level) = self
+                .budgets
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, count)| **count > self.limits.max_subtree_entries)
+                .map(|(level, _)| level)
+            {
+                return Ok(Some(level));
+            }
+
+            let path = entry.path();
+            if self.masked_dirs.iter().any(|mask| path.starts_with(mask)) {
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("inspect workspace entry {}", path.display()))?;
+            let denied = self.policy.is_secret(self.root, &path);
+            let (target, kind) = if kind.is_symlink() {
+                // The walk visits real directories. A link can require a mask on its target.
+                let target = std::fs::canonicalize(&path)
+                    .with_context(|| format!("resolve workspace link {}", path.display()))?;
+                if !target.starts_with(self.root)
+                    || self.masked_dirs.iter().any(|mask| target.starts_with(mask))
+                    || (!denied && !self.policy.is_secret(self.root, &target))
+                {
+                    continue;
+                }
+                if target == self.root {
+                    bail!("denied workspace link resolves to the workspace root");
+                }
+                let kind = std::fs::symlink_metadata(&target)
+                    .with_context(|| format!("inspect workspace link target {}", path.display()))?
+                    .file_type();
+                (target, kind)
+            } else if denied {
+                (path, kind)
+            } else {
+                if kind.is_dir() {
+                    // `Some(level)` here always refers to an ancestor that must unwind.
+                    if let Some(level) = self.visit_subdir(path, depth + 1)? {
+                        return Ok(Some(level));
+                    }
+                }
+                continue;
+            };
+
+            if kind.is_dir() {
+                self.dirs.push(target);
+            } else if kind.is_file() {
+                self.files.push(target);
+            } else {
+                bail!("cannot mask denied workspace entry {}", target.display());
+            }
+        }
+        Ok(None)
+    }
+
+    /// Handles a non-denied real directory: mask it entirely, skip it, or scan it under its own
+    /// subtree budget (masking it entirely if the budget is exceeded).
+    fn visit_subdir(&mut self, path: PathBuf, depth: usize) -> anyhow::Result<Option<usize>> {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| WHOLE_MASK_DIR_NAMES.contains(&n))
+        {
+            self.dirs.push(path);
+            return Ok(None);
+        }
+        let rel = normal_segments(path.strip_prefix(self.root).unwrap_or(&path));
+        if is_git_object_store(&rel) {
+            return Ok(None);
+        }
+
+        let dirs_len = self.dirs.len();
+        let files_len = self.files.len();
+        let visited = self.visited;
+        let budgets = self.budgets.clone();
+        self.budgets.push(0);
+        let outcome = self.scan_dir(&path, depth);
+        self.budgets.pop();
+        match outcome? {
+            Some(level) if level == depth => {
+                // Over budget: discard partial findings and hide the whole subtree instead.
+                self.dirs.truncate(dirs_len);
+                self.files.truncate(files_len);
+                self.visited = visited;
+                self.budgets = budgets;
+                self.dirs.push(path);
+                Ok(None)
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+/// Discovers masks for a confined workspace.
+///
+/// Fails closed: every exposed directory is either scanned or masked entirely. Dependency and
+/// build-output trees ([`WHOLE_MASK_DIR_NAMES`]) and any subtree that exceeds
+/// [`MASK_WALK_MAX_SUBTREE_ENTRIES`] are returned in `dirs` (to be hidden with `--tmpfs`) rather
+/// than scanned; `.git/objects` is skipped (see [`is_git_object_store`]). Traversal errors, the
+/// depth limit, and the overall entry limit (counting only scanned entries) are errors.
 pub(crate) fn collect_secret_masks_checked(
     root: &Path,
     policy: &SecretPolicy,
     masked_dirs: &[PathBuf],
+) -> anyhow::Result<SecretMasks> {
+    collect_secret_masks_checked_with_limits(root, policy, masked_dirs, MaskScanLimits::default())
+}
+
+fn collect_secret_masks_checked_with_limits(
+    root: &Path,
+    policy: &SecretPolicy,
+    masked_dirs: &[PathBuf],
+    limits: MaskScanLimits,
 ) -> anyhow::Result<SecretMasks> {
     if masked_dirs.iter().any(|mask| root.starts_with(mask)) {
         return Ok(SecretMasks::default());
@@ -533,68 +733,19 @@ pub(crate) fn collect_secret_masks_checked(
         bail!("workspace is not a directory: {}", root.display());
     }
 
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    let mut visited = 0;
-    let mut stack = vec![(root.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > MASK_WALK_MAX_DEPTH {
-            bail!("workspace secret mask scan exceeds depth limit of {MASK_WALK_MAX_DEPTH}");
-        }
-        let entries = std::fs::read_dir(&dir)
-            .with_context(|| format!("scan workspace directory {}", dir.display()))?;
-        for entry in entries {
-            let entry =
-                entry.with_context(|| format!("read workspace entry in {}", dir.display()))?;
-            if visited == MASK_WALK_MAX_ENTRIES {
-                bail!("workspace secret mask scan exceeds entry limit of {MASK_WALK_MAX_ENTRIES}");
-            }
-            visited += 1;
-            let path = entry.path();
-            if masked_dirs.iter().any(|mask| path.starts_with(mask)) {
-                continue;
-            }
-            let kind = entry
-                .file_type()
-                .with_context(|| format!("inspect workspace entry {}", path.display()))?;
-            let denied = policy.is_secret(root, &path);
-            let (target, kind) = if kind.is_symlink() {
-                // The walk visits real directories. A link can require a mask on its target.
-                let target = std::fs::canonicalize(&path)
-                    .with_context(|| format!("resolve workspace link {}", path.display()))?;
-                if !target.starts_with(root)
-                    || masked_dirs.iter().any(|mask| target.starts_with(mask))
-                    || (!denied && !policy.is_secret(root, &target))
-                {
-                    continue;
-                }
-                if target == root {
-                    bail!("denied workspace link resolves to the workspace root");
-                }
-                let kind = std::fs::symlink_metadata(&target)
-                    .with_context(|| format!("inspect workspace link target {}", path.display()))?
-                    .file_type();
-                (target, kind)
-            } else if denied {
-                (path, kind)
-            } else {
-                if kind.is_dir() {
-                    stack.push((path, depth + 1));
-                }
-                continue;
-            };
-
-            if kind.is_dir() {
-                dirs.push(target);
-            } else if kind.is_file() {
-                files.push(target);
-            } else {
-                bail!("cannot mask denied workspace entry {}", target.display());
-            }
-        }
-    }
-
-    Ok(finish_secret_masks(dirs, files, masked_dirs))
+    let mut scan = CheckedScan {
+        root,
+        policy,
+        masked_dirs,
+        limits,
+        dirs: Vec::new(),
+        files: Vec::new(),
+        visited: 0,
+        budgets: vec![0],
+    };
+    // The root has no subtree budget, so the walk can never unwind past it.
+    scan.scan_dir(root, 0)?;
+    Ok(finish_secret_masks(scan.dirs, scan.files, masked_dirs))
 }
 
 /// Keeps only the outermost masks, in stable parent-first order.
@@ -723,11 +874,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checked_masks_scan_ignored_dirs_and_use_effective_policy() {
+    fn checked_masks_scan_vcs_dirs_and_use_effective_policy() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join("node_modules/package/accounts")).unwrap();
+        std::fs::create_dir_all(root.join("vendor/package/accounts")).unwrap();
         std::fs::create_dir(root.join(".mini_harness")).unwrap();
         std::fs::write(
             root.join(".mini_harness/secrets.json"),
@@ -735,35 +886,187 @@ mod tests {
         )
         .unwrap();
         let host = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            host.path(),
-            r#"{"allow":["node_modules/package/example.key"]}"#,
-        )
-        .unwrap();
+        std::fs::write(host.path(), r#"{"allow":["vendor/package/example.key"]}"#).unwrap();
         for rel in [
             ".git/custom.secret",
-            "node_modules/package/.env",
-            "node_modules/package/example.key",
-            "node_modules/package/accounts/private.key",
+            "vendor/package/.env",
+            "vendor/package/example.key",
+            "vendor/package/accounts/private.key",
         ] {
             std::fs::File::create(root.join(rel)).unwrap();
         }
 
         let policy = SecretPolicy::load_with_host_path(&root, Some(host.path()));
         let masks = collect_secret_masks_checked(&root, &policy, &[]).unwrap();
-        assert_eq!(masks.dirs, [root.join("node_modules/package/accounts")]);
+        assert_eq!(masks.dirs, [root.join("vendor/package/accounts")]);
         assert_eq!(
             masks.files,
             [
                 root.join(".git/custom.secret"),
-                root.join("node_modules/package/.env")
+                root.join("vendor/package/.env")
             ]
         );
 
-        let masks =
-            collect_secret_masks_checked(&root, &policy, &[root.join("node_modules")]).unwrap();
+        let masks = collect_secret_masks_checked(&root, &policy, &[root.join("vendor")]).unwrap();
         assert!(masks.dirs.is_empty());
         assert_eq!(masks.files, [root.join(".git/custom.secret")]);
+    }
+
+    #[test]
+    fn checked_masks_mask_heavy_dirs_entirely_without_scanning_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for rel in [
+            "target/debug",
+            "crates/a/target",
+            "web/node_modules/pkg",
+            ".venv/lib",
+            "venv",
+            "pkg/__pycache__",
+            "src",
+        ] {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+        }
+        // A secret inside a masked tree is covered by the tree mask, not listed separately.
+        std::fs::File::create(root.join("target/debug/.env")).unwrap();
+        std::fs::File::create(root.join("src/.env")).unwrap();
+
+        // An entry limit below the number of entries inside the heavy trees proves they are not
+        // scanned (they are counted as one entry each in their parent).
+        let limits = MaskScanLimits {
+            max_entries: 12,
+            ..MaskScanLimits::default()
+        };
+        let masks = collect_secret_masks_checked_with_limits(
+            &root,
+            &SecretPolicy::defaults_only(),
+            &[],
+            limits,
+        )
+        .unwrap();
+        let mut dirs = masks.dirs.clone();
+        dirs.sort();
+        let mut expected = vec![
+            root.join(".venv"),
+            root.join("crates/a/target"),
+            root.join("pkg/__pycache__"),
+            root.join("target"),
+            root.join("venv"),
+            root.join("web/node_modules"),
+        ];
+        expected.sort();
+        assert_eq!(dirs, expected);
+        assert_eq!(masks.files, [root.join("src/.env")]);
+    }
+
+    #[test]
+    fn checked_masks_skip_git_object_store_without_masking_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git/objects/ab")).unwrap();
+        std::fs::create_dir_all(root.join(".git/modules/sub/objects/cd")).unwrap();
+        std::fs::File::create(root.join(".git/objects/ab/cdef")).unwrap();
+        std::fs::File::create(root.join(".git/modules/sub/objects/cd/ef01")).unwrap();
+        std::fs::File::create(root.join(".git/custom.key")).unwrap();
+
+        // Scanned entries: .git, objects, modules, sub, objects (5 dirs), custom.key = 6.
+        let limits = MaskScanLimits {
+            max_entries: 6,
+            ..MaskScanLimits::default()
+        };
+        let masks = collect_secret_masks_checked_with_limits(
+            &root,
+            &SecretPolicy::defaults_only(),
+            &[],
+            limits,
+        )
+        .unwrap();
+        assert!(masks.dirs.is_empty());
+        assert_eq!(masks.files, [root.join(".git/custom.key")]);
+    }
+
+    #[test]
+    fn checked_masks_mask_over_budget_subtree_and_keep_other_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("big/inner")).unwrap();
+        std::fs::create_dir_all(root.join("small")).unwrap();
+        for index in 0..10 {
+            std::fs::File::create(root.join("big/inner").join(index.to_string())).unwrap();
+        }
+        std::fs::File::create(root.join("big/inner/.env")).unwrap();
+        std::fs::File::create(root.join("small/.env")).unwrap();
+        std::fs::File::create(root.join(".env")).unwrap();
+
+        // The over-budget subtree is masked entirely and its entries do not count against the
+        // overall limit (which is smaller than the subtree).
+        let limits = MaskScanLimits {
+            max_entries: 10,
+            max_subtree_entries: 5,
+            ..MaskScanLimits::default()
+        };
+        let masks = collect_secret_masks_checked_with_limits(
+            &root,
+            &SecretPolicy::defaults_only(),
+            &[],
+            limits,
+        )
+        .unwrap();
+        assert_eq!(masks.dirs, [root.join("big")]);
+        assert_eq!(masks.files, [root.join(".env"), root.join("small/.env")]);
+
+        // Without the subtree budget the same tree exceeds the overall limit and fails closed.
+        let limits = MaskScanLimits {
+            max_entries: 10,
+            ..MaskScanLimits::default()
+        };
+        let err = collect_secret_masks_checked_with_limits(
+            &root,
+            &SecretPolicy::defaults_only(),
+            &[],
+            limits,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("entry limit"), "{err}");
+    }
+
+    #[test]
+    fn checked_masks_mask_target_over_default_entry_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("target")).unwrap();
+        for index in 0..=MASK_WALK_MAX_ENTRIES {
+            std::fs::File::create(root.join("target").join(index.to_string())).unwrap();
+        }
+        std::fs::File::create(root.join(".env")).unwrap();
+
+        let masks =
+            collect_secret_masks_checked(&root, &SecretPolicy::defaults_only(), &[]).unwrap();
+        assert_eq!(masks.dirs, [root.join("target")]);
+        assert_eq!(masks.files, [root.join(".env")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_masks_still_fail_on_unreadable_subdirectory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses permission bits, so only assert when the directory is really unreadable.
+        let unreadable = std::fs::read_dir(&locked).is_err();
+        let result = collect_secret_masks_checked(&root, &SecretPolicy::defaults_only(), &[]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unreadable {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("scan workspace directory"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
