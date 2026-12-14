@@ -33,11 +33,25 @@
   - Web Admin / SSE: kuyruk görünümü.
 - **Güvenlik:** kuyruk mesajları kullanıcı girdisi kadar güvenilir — kaynağı (`from`) korunur; subagent/worker çıktısından gelen mesajlar `<data>` içinde verilir; yetkisiz kaynak kuyruğa yazamaz; `redact_secrets` kuyruk loglarında uygulanır; Telegram `Notify` sohbetleri kuyruğa yazamaz. `MainAgentHub::turn` non-reentrant kuralı: kuyruk boşaltma `start_turn` dışından, kilit bırakıldıktan sonra tetiklenir (deadlock yok).
 
+## Kullanıcı Kararları (2026-12-14)
+
+Mevcut durum: Main Agent'ın yarım işi `stash@{0}` (`wip-phase-2b-inbox`, taban `64ca246`, 32 dosya +2176/−206 + yeni `harness-core/src/inbox.rs`, `harness-agent/src/tools/inbox.rs`). Derlenmedi/test edilmedi. İçinde: `AgentInbox` (32 mesaj / 16 KB / 64 KB, yetki + `redact_secrets`), `inbox(peek|read)` aracı, steer'in araç sonucuna `<queued_messages>` olarak eklenmesi, tur sonu kancası, Main Agent `Busy` yerine kuyruk + schedule, Telegram `/steer` `/queue`, `subagent(action="message")` + broker, Web görünümü. Neovim kısmı yok.
+
+Onaylanan değişiklikler:
+
+1. **"Bitirmeden önce `inbox` kontrol et" talimatı kaldırılır** (`PRE_FINISH_INBOX_DIRECTIVE`): her turda fazladan araç çağrısı/kota demek. Kayıp olmamasını tur sonu kancası + araç sonucuna ekleme sağlar; `inbox` aracı isteğe bağlı kalır.
+2. **Birleştirme:** tur sonunda kuyrukta birden fazla mesaj varsa hepsi tek turda gönderilir (`[queued 1/3] …`), mesaj başına ayrı tur açılmaz.
+3. **Kalıcılık yalnız Main Agent'ta:** kuyruk diske yazılır, restart sonrası geri yüklenir; subagent ve Neovim kuyrukları bellekte.
+4. **Acil steer `/steer!`** (ve `subagent(action="message", mode="interrupt")`): ajan uzun süre araç çağırmıyorsa normal steer bekler; acil modda tur `cancel` edilir, aynı oturumda (`session/load`/resume) mesajla devam edilir.
+5. **Uygulama yolu:** stash'e dokunmadan (`git stash` komutları yok) `git diff stash@{0}^1 stash@{0}` + `stash@{0}^3` dosyaları güncel `main` üzerine ayrı dalda `git apply --3way` ile uygulanır; çakışmalar (`acp/callbacks.rs`, `acp/mod.rs`, `subagent/exec.rs`, `admin/main_api.rs`, `main_agent/mod.rs`, `remote.rs`, `web/src/types/api.ts`) çözülür, derlenir. Eksikler (Neovim kuyruk + steer tuşu, testler, dokümanlar, 1–4 değişiklikleri) küçük paralel coder'lara ayrık dosyalarla verilir. Bitince stash ve `DURUM_NOTU.md` kullanıcı onayıyla kaldırılır.
+
 ## Yapılacaklar / Doğrulama
 
 - [ ] Tasarım danışmanlığı (Astra, advisor): backend başına tur-içi enjeksiyon yetenekleri, steer'in araç-sonucu iliştirme vs cancel+resume seçimi, kalıcılık, birleştirme politikası.
 - [ ] `AgentInbox` çekirdeği + birim testleri (sınırlar, sıra, birleştirme, kalıcılık).
-- [ ] `inbox` MCP aracı + "bitirmeden önce kontrol" talimatı + tur sonu otomatik devam kancası.
+- [ ] `inbox` MCP aracı (isteğe bağlı, talimatsız) + tur sonu otomatik devam kancası + çoklu mesaj birleştirme.
+- [ ] Main Agent kuyruğunun kalıcılığı (restart sonrası geri yükleme).
+- [ ] Acil steer: Telegram `/steer!`, `subagent mode="interrupt"` (cancel + aynı oturumda devam).
 - [ ] `subagent(action="message")` + broker yolu (uzak/derin subagent'lar dahil).
 - [ ] Main Agent: `Busy` reddi yerine kuyruk; Telegram `/steer`, `/queue`; schedule meşgulken kuyruğa.
 - [ ] Neovim kuyruk + steer tuşu + headless Lua testleri; Web/SSE görünümü.
