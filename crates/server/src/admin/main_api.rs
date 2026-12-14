@@ -1,6 +1,5 @@
 //! HTTP handlers for provisioning, projects and the server Main Agent.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use harness_agent::settings::{
@@ -10,18 +9,15 @@ use harness_core::fleet::redact::redact_secrets;
 use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::admin::agent::ApproveOutcome;
-use crate::admin::api::{
-    AdminAppState, SSE_KEEPALIVE_INTERVAL, SSE_REVALIDATE_INTERVAL, authorize_sse,
-};
-use crate::admin::auth::{AdminIdentity, AdminPrincipal, AuthKind};
-use crate::admin::http::{HttpRequest, HttpResponse, write_sse_headers};
+use crate::admin::api::AdminAppState;
+use crate::admin::auth::{AdminIdentity, AdminPrincipal};
+use crate::admin::http::{HttpRequest, HttpResponse};
 use crate::fleet::audit::AuditActor;
 use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::skills::SkillDir;
-use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent, PromptError, PromptOutcome};
+use crate::main_agent::{MainAgentHub, MainApprovalMode, PromptError, PromptOutcome};
 use crate::projects::ProjectSpec;
 use crate::provision::ClaimChannel;
 
@@ -101,21 +97,15 @@ fn provision(
                     *op == "approve",
                     body.params_hash.as_deref(),
                     actor.clone(),
-                    "web",
+                    "http",
                 ),
             )
         }
         ("POST", [id, "claim"]) => {
-            let channel = match identity.kind {
-                AuthKind::Bearer => ClaimChannel::AdminBearer,
-                AuthKind::Cookie { .. } => ClaimChannel::WebSession {
-                    step_up_fresh: app.auth.is_step_up_fresh(identity),
-                },
-            };
             let claimed = broker.claim(
                 &app.core,
                 id,
-                channel,
+                ClaimChannel::AdminBearer,
                 &identity.principal,
                 actor.clone(),
                 &app.fleet_addr,
@@ -147,7 +137,7 @@ struct SkillBody {
 }
 
 /// `GET [..]`, `PUT [.., name]`, `DELETE [.., name]` over one skills directory. Writes reach
-/// here only after the Admin level and step-up gates.
+/// here only after bearer authentication and the Admin role check.
 fn skills(
     app: &AdminAppState,
     req: &HttpRequest,
@@ -202,7 +192,7 @@ struct PodmanPolicyBody {
     podman_policy: PodmanPolicy,
 }
 
-/// Create/update/delete reach here only after the Admin level and step-up gates.
+/// Create/update/delete reach here only after bearer authentication and the Admin role check.
 fn projects(
     app: &AdminAppState,
     req: &HttpRequest,
@@ -338,7 +328,7 @@ async fn main(
                     &body.text,
                     Vec::new(),
                     identity.principal.clone(),
-                    "web",
+                    "http",
                     None,
                     kind,
                 )
@@ -383,7 +373,7 @@ async fn main(
                 Ok(b) => b,
                 Err(resp) => return resp,
             };
-            match hub.approve(&body.req_id, body.allow, &identity.principal, "web") {
+            match hub.approve(&body.req_id, body.allow, &identity.principal, "http") {
                 ApproveOutcome::Resolved => HttpResponse::json(200, &json!({ "resolved": true })),
                 ApproveOutcome::Unknown => HttpResponse::error_json(404, "approval not found"),
                 ApproveOutcome::Forbidden { required } => {
@@ -464,7 +454,7 @@ struct ModeBody {
 
 /// Validates and applies an approval-mode change. `auto-all` needs `confirm == "auto-all"`;
 /// `full-auto` needs `confirm == "full-auto"` and an Admin principal.
-/// Reaches here only after the Admin level and step-up gates.
+/// Reaches here only after bearer authentication and the Admin role check.
 fn apply_mode(
     hub: &MainAgentHub,
     mode: &str,
@@ -608,14 +598,6 @@ fn patch_config(hub: &MainAgentHub, req: &HttpRequest) -> HttpResponse {
         return HttpResponse::error_json(500, "failed to save settings");
     }
     HttpResponse::json(200, &config_view(hub, &settings))
-}
-
-async fn write_event<W: AsyncWrite + Unpin>(writer: &mut W, ev: &MainEvent) -> std::io::Result<()> {
-    let data = serde_json::to_string(ev).unwrap_or_default();
-    writer
-        .write_all(format!("id: {}\ndata: {data}\n\n", ev.id).as_bytes())
-        .await?;
-    writer.flush().await
 }
 
 #[cfg(test)]
@@ -848,66 +830,5 @@ mod tests {
         assert!(hub.schedules.cancel(&made.id).unwrap());
         assert!(!hub.schedules.cancel(&made.id).unwrap());
         assert!(hub.schedules.list().is_empty());
-    }
-}
-
-/// `GET /api/main/stream`: the redacted Main Agent events (operator and up).
-pub(super) async fn handle_main_sse<W: AsyncWrite + Unpin>(
-    app: &AdminAppState,
-    req: &HttpRequest,
-    peer: SocketAddr,
-    writer: &mut W,
-) {
-    let identity = match authorize_sse(app, req, peer) {
-        Ok(i) => i,
-        Err(resp) => {
-            let _ = resp.write_to(writer).await;
-            return;
-        }
-    };
-    let Some(hub): Option<Arc<MainAgentHub>> = app.core.fleet.main_hub() else {
-        let _ = HttpResponse::error_json(503, "the Main Agent is not running")
-            .write_to(writer)
-            .await;
-        return;
-    };
-    let since = req
-        .header("last-event-id")
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    let (backlog, mut rx) = hub.subscribe(since);
-    if write_sse_headers(writer).await.is_err() {
-        return;
-    }
-    for ev in &backlog {
-        if write_event(writer, ev).await.is_err() {
-            return;
-        }
-    }
-    let start = tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL;
-    let mut ping = tokio::time::interval_at(start, SSE_KEEPALIVE_INTERVAL);
-    let mut revalidate = tokio::time::interval(SSE_REVALIDATE_INTERVAL);
-    loop {
-        tokio::select! {
-            _ = revalidate.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
-                    break;
-                }
-            }
-            event = rx.recv() => match event {
-                Ok(ev) => {
-                    if !app.auth.identity_still_valid_without_touch(&identity)
-                        || write_event(writer, &ev).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            },
-            _ = ping.tick() => {
-                if writer.write_all(b": ping\n\n").await.is_err() || writer.flush().await.is_err() {
-                    break;
-                }
-            }
-        }
     }
 }

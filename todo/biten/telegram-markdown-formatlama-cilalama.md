@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Telegram Mesaj Formatlama Cilalaması (Markdown → Telegram HTML)
 
 - **Durum:** tamamlandı

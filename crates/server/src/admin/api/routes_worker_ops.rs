@@ -304,24 +304,6 @@ pub(super) async fn dispatch(
                 Err((status, msg)) => HttpResponse::error_json(status, &msg),
             }
         }
-        ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/shells") => {
-            let Some(id) = strip_segment(p, "/api/workers/", "/shells") else {
-                return Some(HttpResponse::error_json(404, "not found"));
-            };
-            if let Err(err) = validate_worker_id(id) {
-                return Some(HttpResponse::error_json(
-                    400,
-                    &format!("invalid worker id: {err}"),
-                ));
-            }
-            if app.core.fleet.worker(id).is_none() {
-                return Some(HttpResponse::error_json(
-                    404,
-                    &format!("worker `{id}` is not connected"),
-                ));
-            }
-            HttpResponse::json(200, &json!({ "shells": app.core.fleet.list_shells(id) }))
-        }
         ("GET", p) if p.starts_with("/api/workers/") && p.ends_with("/processes") => {
             let Some(id) = strip_segment(p, "/api/workers/", "/processes") else {
                 return Some(HttpResponse::error_json(404, "not found"));

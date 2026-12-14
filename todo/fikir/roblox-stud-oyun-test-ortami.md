@@ -11,7 +11,7 @@ Kullanıcı ileride uzaktan (Telegram üzerinden) bir Roblox oyunu geliştirtmek
 
 - **Kod tarafı (Linux'ta tamamen mümkün):** Rojo (dosya ↔ Roblox modeli), Rokit, Wally, StyLua, Selene; `rojo build -o game.rbxl`; Lune ile headless Luau testleri; Open Cloud Place Publishing API ile yayın (API anahtarı sır — ajanlara verilmez, sunucuda betik yayınlar).
 - **Studio / oyun istemcisi:** [Stud](https://github.com/CatPieLeaf/Stud) (AGPL-3.0, Flathub `io.github.catpieleaf.Stud`) Roblox'un **gerçek macOS istemcisini ve Roblox Studio'yu** değiştirmeden [Rosemary](https://github.com/microlift/rosemary) ile Linux'ta çalıştırır (Metal→Vulkan, SDL3, Wayland/X11). Alternatifler: Vinegar (Wine), Sober (yalnız oyuncu), TuxBlox, rustudio.
-- **Monitörsüz çalışma fikri:** rootless podman konteyneri + `/dev/dri` + GPU destekli headless compositor (`gamescope --backend headless` veya `sway` headless; Xvfb Vulkan sunumu için uygun değil) + PipeWire + `wf-recorder`/`ffmpeg` ile 30–60 fps sesli **video** kaydı + `wtype`/`ydotool` girdi + insan girişi için `wayvnc` → mevcut guacd uzak masaüstü.
+- **Monitörsüz çalışma fikri:** rootless podman konteyneri + `/dev/dri` + GPU destekli headless compositor (`gamescope --backend headless` veya `sway` headless; Xvfb Vulkan sunumu için uygun değil) + PipeWire + `wf-recorder`/`ffmpeg` ile 30–60 fps sesli **video** kaydı + `wtype`/`ydotool` girdi + insan girişi için `wayvnc` → yerel VNC istemcisiyle bağlantı (uzak worker için `fleet forward` üzerinden).
 - **Video → model:** neon / hydrogen tam video işleyebilir; 1–2 fps kare dizisi (mevcut `browser record_clip`) yetersiz. Kayıt mp4 olarak agy'ye verilir (yöntem araştırması: `docs/research/`).
 
 ## Yapılacaklar / Tasarım Notları (Yalnızca Onay Sonrası)

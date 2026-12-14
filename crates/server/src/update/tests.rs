@@ -278,7 +278,7 @@ async fn apply_refuses_a_job_that_does_not_match_job_sha256() {
     let job = serde_json::json!({
         "id": "upd-test",
         "approved": true,
-        "mode": { "kind": "source", "pull": false, "build_web": false },
+        "mode": { "kind": "source", "pull": false },
         "initiator": { "kind": "cli" },
         "approved_by": "cli",
         "config": UpdateConfig::default(),
@@ -420,7 +420,7 @@ fn sample_pending(id: &str) -> PendingUpdate {
         },
         mode: UpdateMode::Source {
             pull: true,
-            build_web: true,
+            build_web: false,
         },
         source_summary: "source build".into(),
         old_version: "0.1.0".into(),
@@ -675,7 +675,7 @@ fn failed_update_trigger_is_private_consumed_once_and_redacted() {
     let mut failed = sample_pending("upd-fail1");
     failed.status = "failed".into();
     failed.error =
-        Some("bun install failed: token=ghp_123456789012345678901234567890123456".into());
+        Some("cargo build failed: token=ghp_123456789012345678901234567890123456".into());
 
     let path = write_failed_update(data.path(), &failed).unwrap();
     assert_eq!(path, failed_update_path(data.path()));
@@ -722,7 +722,7 @@ async fn run_apply_job_writes_failed_update_trigger_on_pre_swap_failure() {
     let job = serde_json::json!({
         "id": "upd-preswap",
         "approved": true,
-        "mode": { "kind": "source", "pull": false, "build_web": false },
+        "mode": { "kind": "source", "pull": false },
         "initiator": { "kind": "main_agent", "reply_chat_id": 42 },
         "approved_by": "tg:42",
         "config": cfg,
@@ -855,4 +855,19 @@ fn restart_resume_marker_is_one_shot_and_post_restart_debounce_prevents_crash_lo
             reply_chat_id: Some(77),
         }
     );
+}
+
+#[test]
+fn legacy_source_mode_and_web_initiator_still_decode() {
+    let old: UpdateMode =
+        serde_json::from_str(r#"{ "kind": "source", "pull": true, "build_web": true }"#).unwrap();
+    let new: UpdateMode = serde_json::from_str(r#"{ "kind": "source", "pull": true }"#).unwrap();
+    assert!(matches!(old, UpdateMode::Source { pull: true, .. }));
+    assert!(matches!(new, UpdateMode::Source { pull: true, .. }));
+    // `build_web` is a retired no-op and never shows up in approval/audit summaries.
+    assert_eq!(old.summary(), "source build (pull=true)");
+    assert_eq!(old.summary(), new.summary());
+    let web: UpdateInitiator =
+        serde_json::from_str(r#"{ "kind": "web", "actor": "cli:admin" }"#).unwrap();
+    assert_eq!(web.reply_chat(), None);
 }

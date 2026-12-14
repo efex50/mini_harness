@@ -1,7 +1,7 @@
 //! Auto-update: build from the source checkout or install a verified binary, swap it in
 //! atomically, restart the user services and tell the initiator once the server is back.
 //!
-//! Only humans (CLI, Telegram private Admin DM with step-up, Web Admin) or an approved
+//! Only humans (CLI, Telegram private Admin DM with step-up, bearer Admin API) or an approved
 //! Main Agent `update_request` can start an update; the source repository path always comes
 //! from [`UpdateConfig`], never from model arguments. The heavy lifting runs in a detached
 //! `systemd-run --user` unit (`mini_harness update apply --job <file>`) so that restarting the
@@ -42,7 +42,6 @@ pub struct UpdateConfig {
     pub allow_pull: bool,
     pub require_clean_tree_for_pull: bool,
     pub cargo_bin: Option<String>,
-    pub bun_bin: Option<String>,
     /// Defaults to `~/.local/bin`.
     pub install_dir: Option<PathBuf>,
     pub services: Vec<String>,
@@ -66,7 +65,6 @@ impl Default for UpdateConfig {
             allow_pull: true,
             require_clean_tree_for_pull: true,
             cargo_bin: None,
-            bun_bin: None,
             install_dir: None,
             services: vec![
                 "mini-harness-worker.service".to_string(),
@@ -100,7 +98,15 @@ impl UpdateConfig {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UpdateMode {
     /// Build `UpdateConfig::source_repo` (optionally after a fast-forward pull).
-    Source { pull: bool, build_web: bool },
+    ///
+    /// `build_web` is a retired no-op: the browser UI no longer exists, so no frontend build
+    /// ever runs. The field is still accepted (and defaulted) so job files and requests written
+    /// by older builds keep decoding.
+    Source {
+        pull: bool,
+        #[serde(default)]
+        build_web: bool,
+    },
     /// Install a prebuilt binary after SHA-256 and ELF verification.
     Binary {
         source: String,
@@ -114,9 +120,7 @@ impl UpdateMode {
     /// One line for approval prompts and audit; never includes URL queries or fragments.
     pub fn summary(&self) -> String {
         match self {
-            Self::Source { pull, build_web } => {
-                format!("source build (pull={pull}, web={build_web})")
-            }
+            Self::Source { pull, .. } => format!("source build (pull={pull})"),
             Self::Binary {
                 source,
                 worker_lite_source,
@@ -133,6 +137,9 @@ impl UpdateMode {
 }
 
 /// Who asked for the update (decides where the completion notice goes).
+///
+/// `Web` is a legacy record from the removed browser Admin UI: it is still decoded from old
+/// job files but never created by this build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UpdateInitiator {

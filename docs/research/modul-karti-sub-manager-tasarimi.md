@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Modül Kartı ve Sub-Manager Hafızası — Mimari Tasarım Dokümanı
 
 - **Durum:** Tasarım önerisi (`ONAYSIZ BAŞLAMA`: yalnızca tasarım; kaynak kod, şema ve bağımlılık değişikliği için ayrı açık onay gerekir)

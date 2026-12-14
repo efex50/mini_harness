@@ -46,7 +46,8 @@ impl AdminAgent {
             .cloned()
             .unwrap_or_else(|| json!({}));
         if main && name == "admin_tokens" && !is_admin_tool_read_only(name, &args) {
-            let msg = "The Main Agent can only list tokens; humans manage them in the Web UI.";
+            let msg =
+                "The Main Agent can only list tokens; humans manage them through the Admin API.";
             self.audit_agent_refusal(name, &summarize_admin_call(name, &args), msg);
             return Ok(json!({ "output": msg, "isError": true }));
         }

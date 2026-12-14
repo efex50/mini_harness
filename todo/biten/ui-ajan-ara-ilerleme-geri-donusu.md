@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # UI Ajanı Ara İlerleme Geri Dönüşü ve Canlı Durum Akışı
 
 - **Durum:** tamamlandı

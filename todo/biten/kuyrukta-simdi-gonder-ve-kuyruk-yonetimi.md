@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Kuyrukta (Queue) "Şimdi Gönder" Seçeneği ve Kuyruk Yönetimi
 
 - **Durum:** tamamlandı

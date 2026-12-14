@@ -46,7 +46,6 @@ Commands:
   ./build.py build-client [args]    build slim client binary (--profile release-slim)
   ./build.py build-edge   [args]    build slim worker+client binary (--profile release-slim)
   ./build.py matrix                 run clippy across all 5 feature combinations + worker tree check
-  ./build.py web                    build the web admin frontend locally
   ./build.py run    [--release] [-- args...]
                                     build mini_harness, fetch locally, and execute it here
   ./build.py serve  [--release] [-- serve args...]
@@ -249,23 +248,6 @@ def cmd_matrix(extra):
     step("worker dependency tree is clean")
 
 
-def cmd_web(extra):
-    if extra:
-        raise Fail(f"unexpected arguments for web: {' '.join(extra)}", 2, usage=True)
-    web_dir = ROOT / "web"
-    if not web_dir.is_dir():
-        raise Fail(f"web directory not found at {web_dir}")
-    if shutil.which("bun"):
-        step("web build (bun)")
-        run_local(["bun", "install"], cwd=web_dir)
-        run_local(["bun", "run", "build"], cwd=web_dir)
-    elif shutil.which("npm"):
-        step("web build (npm)")
-        run_local(["npm", "--prefix", "web", "run", "build"], cwd=ROOT)
-    else:
-        raise Fail("neither bun nor npm found in PATH")
-
-
 def cmd_run(extra):
     if "--" in extra:
         i = extra.index("--")
@@ -336,7 +318,6 @@ COMMANDS = {
     "build-client": cmd_build_client,
     "build-edge": cmd_build_edge,
     "matrix": cmd_matrix,
-    "web": cmd_web,
     "run": cmd_run,
     "serve": cmd_serve,
 }
@@ -374,7 +355,7 @@ def main(argv):
     if sub not in COMMANDS:
         raise Fail(f"unknown command {sub!r}", 2, usage=True)
 
-    if use_remote and sub != "web":
+    if use_remote:
         try:
             Ctx.remote = remote.Remote(remote_host, dry=Ctx.dry)
         except remote.RemoteError as e:

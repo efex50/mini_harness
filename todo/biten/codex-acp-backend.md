@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Codex / ChatGPT Backend'i (`codex-acp` → `codex app-server` → `codex exec` geri düşüşü) + `chatgpt` Hesap Ailesi
 
 - **Durum:** tamamlandı

@@ -20,26 +20,6 @@ pub(super) fn map_runbook_err(err: RunbookError) -> HttpResponse {
     }
 }
 
-pub(super) fn serve_admin_html(host: &str) -> HttpResponse {
-    let nonce = match random_hex_secure(16) {
-        Ok(n) => n,
-        Err(err) => return HttpResponse::error_json(500, &format!("nonce error: {err:#}")),
-    };
-    let html = ADMIN_HTML.replace("__CSP_NONCE__", &nonce);
-    let csp = format!(
-        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' data:; connect-src 'self' ws://{host} wss://{host}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-    );
-    HttpResponse::html(200, html).header("Content-Security-Policy", csp)
-}
-
-pub(super) fn build_clear_cookie(tls_enabled: bool) -> String {
-    if tls_enabled {
-        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure")
-    } else {
-        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
-    }
-}
-
 pub(super) fn strip_segment<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
     let mid = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
     if mid.is_empty() || mid.contains('/') {

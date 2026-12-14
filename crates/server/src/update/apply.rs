@@ -178,7 +178,7 @@ fn valid_git_ref(s: &str) -> bool {
 
 /// Validates, writes an approved job and starts it detached. Returns the update id.
 ///
-/// Callers must already hold a human approval (Telegram step-up, Web step-up, CLI, or an approved
+/// Callers must already hold a human approval (Telegram step-up, CLI, or an approved
 /// Main Agent `update_request`).
 pub fn submit_update(
     cfg: &UpdateConfig,
@@ -399,9 +399,7 @@ async fn apply_locked(job: &UpdateJob) -> anyhow::Result<()> {
     }
     let info = build_version_info();
     let staged = match &job.mode {
-        UpdateMode::Source { pull, build_web } => {
-            build_source(job, *pull, *build_web, &install_dir).await?
-        }
+        UpdateMode::Source { pull, .. } => build_source(job, *pull, &install_dir).await?,
         UpdateMode::Binary { .. } => stage_binary(job, &install_dir).await?,
     };
     let main_stage = staged
@@ -484,7 +482,7 @@ async fn run_cmd(
     .await
 }
 
-/// Like [`run_cmd`] but starts from an empty environment plus [`BUILD_ENV_KEYS`] (cargo, bun).
+/// Like [`run_cmd`] but starts from an empty environment plus [`BUILD_ENV_KEYS`] (cargo).
 async fn run_build_cmd(
     program: &str,
     args: &[&str],
@@ -569,9 +567,9 @@ pub(super) fn resolve_tool_with(
             .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             .unwrap_or(false)
     };
-    // The user's own toolchain (`~/.bun/bin`, `~/.cargo/bin`) wins over PATH: a systemd unit's
-    // PATH often reaches an older distro package first (e.g. /usr/bin/bun 1.3 cannot parse the
-    // lockfile written by ~/.bun/bin/bun 1.4, so `bun install --frozen-lockfile` fails).
+    // The user's own toolchain (`~/.cargo/bin`) wins over PATH: a systemd unit's
+    // PATH often reaches an older distro package first (an old /usr/bin/cargo can be too old
+    // for the workspace's lockfile or edition).
     if let Some(home) = home {
         let candidate = Path::new(home).join(home_rel).join(name);
         if runnable(&candidate) {
@@ -627,12 +625,7 @@ impl Drop for WorktreeGuard {
     }
 }
 
-async fn build_source(
-    job: &UpdateJob,
-    pull: bool,
-    build_web: bool,
-    install_dir: &Path,
-) -> anyhow::Result<Staged> {
+async fn build_source(job: &UpdateJob, pull: bool, install_dir: &Path) -> anyhow::Result<Staged> {
     let cfg = &job.config;
     let repo = Path::new(&cfg.source_repo);
     let git_env = [("GIT_TERMINAL_PROMPT", "0")];
@@ -700,19 +693,6 @@ async fn build_source(
 
     let build_timeout =
         (cfg.build_timeout_secs > 0).then(|| Duration::from_secs(cfg.build_timeout_secs));
-    let web = wt.join("web");
-    if build_web && web.is_dir() {
-        let bun = resolve_tool(cfg.bun_bin.as_deref(), "bun", ".bun/bin");
-        run_build_cmd(
-            &bun,
-            &["install", "--frozen-lockfile"],
-            Some(&web),
-            &[],
-            build_timeout,
-        )
-        .await?;
-        run_build_cmd(&bun, &["run", "build"], Some(&web), &[], build_timeout).await?;
-    }
     let cargo = resolve_tool(cfg.cargo_bin.as_deref(), "cargo", ".cargo/bin");
     run_build_cmd(
         &cargo,
@@ -988,14 +968,14 @@ mod tests {
     fn resolve_tool_prefers_explicit_then_home_toolchain_then_path() {
         let dir = tempfile::tempdir().unwrap();
         let fake_home = dir.path().join("home");
-        let home_bun_dir = fake_home.join(".bun").join("bin");
+        let home_cargo_dir = fake_home.join(".cargo").join("bin");
         let sys_bin_dir = dir.path().join("usr_bin");
-        std::fs::create_dir_all(&home_bun_dir).unwrap();
+        std::fs::create_dir_all(&home_cargo_dir).unwrap();
         std::fs::create_dir_all(&sys_bin_dir).unwrap();
 
-        let home_bun = home_bun_dir.join("bun");
-        let sys_bun = sys_bin_dir.join("bun");
-        for p in [&home_bun, &sys_bun] {
+        let home_cargo = home_cargo_dir.join("cargo");
+        let sys_cargo = sys_bin_dir.join("cargo");
+        for p in [&home_cargo, &sys_cargo] {
             std::fs::write(p, b"#!/bin/sh\n").unwrap();
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -1003,51 +983,51 @@ mod tests {
         // 1. Explicit override wins over everything.
         assert_eq!(
             resolve_tool_with(
-                Some("/opt/custom/bun"),
-                "bun",
-                ".bun/bin",
+                Some("/opt/custom/cargo"),
+                "cargo",
+                ".cargo/bin",
                 Some(fake_home.as_os_str()),
                 Some(sys_bin_dir.as_os_str()),
             ),
-            "/opt/custom/bun"
+            "/opt/custom/cargo"
         );
 
-        // 2. Without explicit override, `~/.bun/bin/bun` beats `/usr/bin/bun` on PATH.
+        // 2. Without explicit override, `~/.cargo/bin/cargo` beats `/usr/bin/cargo` on PATH.
         assert_eq!(
             resolve_tool_with(
                 None,
-                "bun",
-                ".bun/bin",
+                "cargo",
+                ".cargo/bin",
                 Some(fake_home.as_os_str()),
                 Some(sys_bin_dir.as_os_str()),
             ),
-            home_bun.to_string_lossy()
+            home_cargo.to_string_lossy()
         );
 
-        // 3. When `~/.bun/bin/bun` is absent, PATH fallback is used.
-        std::fs::remove_file(&home_bun).unwrap();
+        // 3. When `~/.cargo/bin/cargo` is absent, PATH fallback is used.
+        std::fs::remove_file(&home_cargo).unwrap();
         assert_eq!(
             resolve_tool_with(
                 None,
-                "bun",
-                ".bun/bin",
+                "cargo",
+                ".cargo/bin",
                 Some(fake_home.as_os_str()),
                 Some(sys_bin_dir.as_os_str()),
             ),
-            sys_bun.to_string_lossy()
+            sys_cargo.to_string_lossy()
         );
 
         // 4. When neither exists, bare tool name is returned.
-        std::fs::remove_file(&sys_bun).unwrap();
+        std::fs::remove_file(&sys_cargo).unwrap();
         assert_eq!(
             resolve_tool_with(
                 None,
-                "bun",
-                ".bun/bin",
+                "cargo",
+                ".cargo/bin",
                 Some(fake_home.as_os_str()),
                 Some(sys_bin_dir.as_os_str()),
             ),
-            "bun"
+            "cargo"
         );
     }
 }

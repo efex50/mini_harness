@@ -1,10 +1,10 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 5c1165e -->
 
 ### server_settings
 
 [Source](../../src/server_settings.rs)
 
-`SettingsPatch` is sparse. Invalid combinations return `Invalid`, weakened settings may return `StepUpRequired`, and failed writes return `Persist`. Persistence precedes publication of live settings.
+`SettingsPatch` is sparse. Invalid combinations return `Invalid`, weakened settings may return `StepUpRequired`, and failed writes return `Persist`. Persistence precedes publication of live settings. The Admin HTTP handler authorizes security-lowering changes with the request’s Admin bearer principal. The `step_up_fresh` argument remains the settings store’s authorization input. `shell_recording` is retained as a legacy settings value. Server-side access to shell recordings reads the existing archive.
 
 ```rust
 pub const SETTINGS_FILE_NAME: &str;

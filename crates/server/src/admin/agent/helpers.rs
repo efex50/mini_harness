@@ -103,14 +103,10 @@ pub(super) fn validate_admin_tool_args(name: &str, args: &Value) -> Result<()> {
         "admin_tokens" => {
             let action = normalized_action(args)?;
             match action.as_str() {
-                "create" => {
-                    require_nonempty_str(args, "name", "admin_tokens create")?;
-                    require_nonempty_str(args, "role", "admin_tokens create")?;
-                }
                 "freeze" | "unfreeze" | "revoke" => {
                     require_nonempty_str(args, "id", &format!("admin_tokens {action}"))?;
                 }
-                // `list` needs nothing; `rotate` and unknown actions are rejected by the
+                // `list` needs nothing; the retired `create`/`rotate` and unknown actions are rejected by the
                 // existing guard / executor (not narrowed here).
                 _ => {}
             }

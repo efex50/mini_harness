@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Codex ACP and ChatGPT subscription accounts
 
 ## Decision and evidence

@@ -1,4 +1,4 @@
-<!-- synced_at: 91fc918 -->
+<!-- synced_at: 5c1165e -->
 # Fleet server internals
 
 [Server architecture](../../../ARCHITECTURE.md) · [Fleet API](../../../API.md#fleet-and-acp-rpc)
@@ -35,7 +35,7 @@ Pending approvals and task ownership have separate lifetimes. Task cancel/discon
 
 ## Tunnels and scheduling
 
-`fleet/tunnels.rs` relays bytes between one worker and one authenticated consumer. The worker enforces local port scope and consent. TCP uses a 256 KiB credit window and 16 KiB chunks. A worker may have up to 64 tunnels, with 15-minute idle and 8-hour lifetime watchdogs. Connection loss or credential revocation closes owned tunnels. Open/close audit includes worker, port, counters and duration. See [Admin internals](../../admin/ARCH.md) for browser ticket flows.
+`fleet/tunnels.rs` relays bytes between one worker and one authenticated consumer. The worker enforces local port scope and consent. TCP uses a 256 KiB credit window and 16 KiB chunks. A worker may have up to 64 tunnels, with 15-minute idle and 8-hour lifetime watchdogs. Connection loss or credential revocation closes owned tunnels. Open/close audit includes worker, port, counters and duration. The native `fleet forward` command opens tunnels over controller RPC. See [Admin internals](../../admin/ARCH.md) for HTTP list and close operations.
 
 `fleet/scheduler.rs` implements deployment jobs persisted in `jobs.json`:
 
@@ -62,6 +62,7 @@ Audit stores redacted actor, target, outcome and detail in owner-only JSONL with
 | `tasks.jsonl`, `tasks/<id>.log` | History and bounded task output; restart finalizes unfinished tasks as aborted |
 | `runbooks.json`, `jobs.json` | Saved parameterized commands, jobs, offline queue and delivery ledger |
 | `webhooks.json`, `usage.json` | Webhook definitions and hourly RPC/exec/bytes/prompt/cache counters |
+| `device_owners.json` | Observed and manually assigned device owners managed by the Admin device-owner store |
 | `lease-key.pk8` | Task-lease signing key |
 
 Fleet stores normally derive paths from the configured token store. In-memory fallback and owner-only atomic replacements keep state local. See the admin and Main Agent documents for their own persisted state.

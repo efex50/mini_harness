@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 5c1165e -->
 
 ### serve_cli
 
@@ -9,7 +9,7 @@ pub fn serve_has_flags(args: impl IntoIterator<Item = OsString>) -> bool;
 pub fn normalize_port_addr(raw: &str, default_port: u16) -> String;
 pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<ServePlan>;
 pub fn effective_summary(plan: &ServePlan) -> String;
-pub async fn run( mut args: ServeArgs, has_flags: bool, admin_available: bool, ) -> anyhow::Result<()>;
+pub async fn run(args: ServeArgs, has_flags: bool) -> anyhow::Result<()>;
 pub fn run_init(args: &InitArgs) -> anyhow::Result<()>;
 ```
 
@@ -39,6 +39,8 @@ pub struct InitArgs {
 ```
 
 #### ServeArgs
+
+`--admin-listen` starts the bearer-authenticated Admin HTTP/SSE listener. The hidden `--reset-totp` flag exits with a retirement diagnostic. The hidden `--guacd-addr` flag is accepted and ignored with a warning. `--shell-recording` and `--shell-record-input` are legacy inputs. Admin HTTP serves existing recordings from the archive.
 
 ```rust
 #[derive(Debug, Default, Args)]
@@ -105,7 +107,7 @@ pub struct ServeArgs {
     pub shell_record_input: Option<bool>,
     #[arg( long = "proxy-protocol-from", value_name = "CIDR", value_delimiter = ',' )]
     pub proxy_protocol_from: Vec<String>,
-    #[arg(long = "guacd-addr", value_name = "IP:PORT")]
+    #[arg(long = "guacd-addr", value_name = "IP:PORT", hide = true)]
     pub guacd_addr: Option<String>,
     #[arg( long = "manager-timeout-secs", value_name = "SECS", env = "MINI_HARNESS_MANAGER_TIMEOUT_SECS" )]
     pub manager_timeout_secs: Option<u64>,
@@ -125,7 +127,7 @@ pub struct ServeArgs {
     pub telegram_webhook_secret: Option<String>,
     #[arg(long = "telegram-webhook-path-id", value_name = "ID")]
     pub telegram_webhook_path_id: Option<String>,
-    #[arg(long = "reset-totp", value_name = "SUBJECT")]
+    #[arg(long = "reset-totp", value_name = "SUBJECT", hide = true)]
     pub reset_totp: Option<String>,
 }
 ```

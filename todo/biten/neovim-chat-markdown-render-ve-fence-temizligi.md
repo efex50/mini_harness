@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Neovim Chat: Markdown Görsel Temizliği (`**`, `---`, `#`, `` ` ``) ve Çift Fence Giderme
 
 - **Durum:** tamamlandı

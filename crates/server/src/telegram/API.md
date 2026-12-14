@@ -1,10 +1,10 @@
-<!-- synced_at: 28fec41 -->
+<!-- synced_at: 5c1165e -->
 
 ### telegram
 
 [Source](../../src/telegram/mod.rs)
 
-Authorize the principal before dispatch. Polling and webhook share inbound processing. Notify chats receive no approval buttons.
+Authorize the principal before dispatch. Polling and webhook share inbound processing. Notify chats receive no approval buttons. Sensitive Telegram Admin actions retain private-chat step-up. An Admin bearer client claims provisioning secrets after approval.
 
 ```rust
 pub const MAX_NOTIFY_TEXT_BYTES: usize;
@@ -127,6 +127,7 @@ impl TelegramHub {
 }
 ```
 
+- `attach_web_agent` and `web_agent` — Attach and retrieve the Admin HTTP assistant for approval reconciliation under the existing Rust method names.
 - `process_inbound_update` — Processes a single inbound update through the fail-closed auth gate and dispatcher.
 - `notify` — Sends an event notification to `target` respecting coalescing, chat event filters, and strict Admin-only approval button rules.
 - `update_runtime_config` — Updates non-secret runtime settings (`enabled`, `users`, `chats`, `max_sessions`, `approval_ttl_secs`) live and returns the updated `GET /api/telegram` view.
@@ -1013,7 +1014,7 @@ pub enum TakeOutcome {
 
 #### ExternalTarget
 
-External resolution target for synchronizing Web UI / backend resolutions back to Telegram.
+Target for synchronizing approval resolutions from the Admin API and fleet backend back to Telegram.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

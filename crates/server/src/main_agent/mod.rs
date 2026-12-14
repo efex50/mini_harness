@@ -1,7 +1,7 @@
 //! The server Main Agent (orchestrator plan §3): one persistent brain, many views.
 //!
 //! [`MainAgentHub`] composes an [`AdminAgent`] built with `AdminToolPolicy::main()` rather than
-//! sharing the Web admin assistant. It reads only that agent's redacted `events_tx` stream and
+//! sharing the Admin API's assistant. It reads only that agent's redacted `events_tx` stream and
 //! never subscribes to `admin_events_tx`.
 
 pub mod project_notes;

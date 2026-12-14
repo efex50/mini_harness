@@ -35,28 +35,16 @@ pub enum RateLimitDecision {
 
 /// Computes the token cost of an authenticated admin request.
 ///
-/// Exempt (`0`): `GET /api/session`, `POST /api/logout`.
-/// Heavy (`5`): `POST /api/exec`, `POST /api/tokens`, `POST /api/workers/*/exec`,
-///              `POST /api/tunnels`, `POST /api/tunnels/vnc`, `POST /api/tunnels/rdp`.
+/// Heavy (`5`): POST requests to `/api/exec`, `/api/tokens`, and `/api/workers/*/exec`.
 /// Standard (`1`): all other endpoints (including SSE connect once).
 pub fn request_cost(method: &str, path: &str) -> u32 {
-    if method == "GET" && path == "/api/session" {
-        return 0;
-    }
-    if method == "POST" && path == "/api/logout" {
-        return 0;
-    }
     if method == "POST"
         && let Some(rest) = path.strip_prefix("/api/")
     {
         let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         if matches!(
             segs.as_slice(),
-            ["exec"]
-                | ["tokens"]
-                | ["workers", _, "exec"]
-                | ["tunnels"]
-                | ["tunnels", "vnc" | "rdp"]
+            ["exec"] | ["tokens"] | ["workers", _, "exec"]
         ) {
             return COST_HEAVY;
         }
@@ -214,16 +202,11 @@ mod tests {
 
     #[test]
     fn request_costs_match_policy() {
-        assert_eq!(request_cost("GET", "/api/session"), 0);
-        assert_eq!(request_cost("POST", "/api/logout"), 0);
         assert_eq!(request_cost("GET", "/api/overview"), 1);
         assert_eq!(request_cost("GET", "/api/events"), 1);
         assert_eq!(request_cost("POST", "/api/exec"), 5);
         assert_eq!(request_cost("POST", "/api/tokens"), 5);
         assert_eq!(request_cost("POST", "/api/workers/w1/exec"), 5);
-        assert_eq!(request_cost("POST", "/api/tunnels"), 5);
-        assert_eq!(request_cost("POST", "/api/tunnels/vnc"), 5);
-        assert_eq!(request_cost("POST", "/api/tunnels/rdp"), 5);
         assert_eq!(request_cost("GET", "/api/tokens"), 1);
         assert_eq!(request_cost("GET", "/api/tunnels"), 1);
     }

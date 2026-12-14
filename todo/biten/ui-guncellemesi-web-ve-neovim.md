@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # UI Güncellemesi (Web & Neovim) — Kota Göstergeleri, Yeni Özellikler & Menü Ağacı
 
 - **Durum:** tamamlandı

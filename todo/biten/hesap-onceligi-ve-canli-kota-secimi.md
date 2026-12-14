@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Hesap Önceliği (`priority`) ve Canlı Kota Bazlı Seçim (`highest_quota`)
 
 - **Durum:** tamamlandı

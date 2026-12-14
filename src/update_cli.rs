@@ -28,8 +28,8 @@ pub enum UpdateSubcommand {
         /// Fast-forward from the configured remote before building
         #[arg(long)]
         pull: bool,
-        /// Skip building the web UI
-        #[arg(long)]
+        /// Retired no-op (the web UI no longer exists); accepted so old scripts keep working
+        #[arg(long, hide = true)]
         no_web: bool,
     },
     /// Install a prebuilt binary (SHA-256 and ELF checked)
@@ -61,7 +61,7 @@ pub enum UpdateSubcommand {
 
 pub async fn run(args: UpdateArgs) -> Result<()> {
     match args.action {
-        UpdateSubcommand::Source { pull, no_web } => {
+        UpdateSubcommand::Source { pull, no_web: _ } => {
             refuse_if_subagent()?;
             let (cfg, data_dir) = load_context()?;
             submit(
@@ -69,7 +69,7 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
                 &data_dir,
                 UpdateMode::Source {
                     pull,
-                    build_web: !no_web,
+                    build_web: false,
                 },
             )
         }

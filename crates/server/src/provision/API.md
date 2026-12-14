@@ -1,10 +1,10 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 5c1165e -->
 
 ### provision
 
 [Source](../../src/provision.rs)
 
-`ProvisionError` carries the HTTP status and a message. A claim checks the human channel and the approved request state before minting credentials. Web sessions must have fresh step-up. Claims that require the web session reject a bearer credential.
+`ProvisionError` carries the HTTP status and a message. A claim requires an Admin bearer principal and an approved, unclaimed, unexpired request. Successful claims mint a single-use worker activation token and return the secret in the HTTP response. Legacy batch records remain readable and the broker rejects batch requests and claims.
 
 ```rust
 pub const REQUEST_TTL_SECS: u64;
@@ -13,9 +13,6 @@ pub const MAX_PER_DAY: usize = 10;
 pub const MIN_TOKEN_TTL_SECS: u64 = 300;
 pub const MAX_TOKEN_TTL_SECS: u64 = 3600;
 pub const DEFAULT_TOKEN_TTL_SECS: u64 = 900;
-pub const MAX_BATCH_TTL_SECS: u64;
-pub const DEFAULT_BATCH_TTL_SECS: u64 = 86_400;
-pub const MAX_BATCH_USES: u32 = 50;
 pub const MAX_NOTE_BYTES: usize = 256;
 pub fn install_command( server: &str, tls: bool, secret: &str, style: InstallStyle, tags: &[String], ) -> String;
 ```
@@ -51,12 +48,11 @@ pub enum ProvisionKind {
 
 #### ClaimChannel
 
-Channels able to receive a secret. There is deliberately no Telegram or ctl variant.
+The Admin bearer HTTP claim channel receives the activation secret.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimChannel {
-    WebSession { step_up_fresh: bool },
     AdminBearer,
 }
 ```

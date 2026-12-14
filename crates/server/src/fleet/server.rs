@@ -163,7 +163,7 @@ pub struct FleetState {
     probe_seq: AtomicU64,
 }
 
-/// Unified administrative facade shared by the TCP fleet server and HTTP web admin panel.
+/// Unified administrative facade shared by the TCP fleet server and HTTP Admin API.
 #[derive(Clone)]
 pub struct AdminCore {
     pub fleet: Arc<FleetState>,

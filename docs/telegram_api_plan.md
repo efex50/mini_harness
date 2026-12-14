@@ -2,7 +2,7 @@
 
 > **Status: Historical Plan** — This architecture plan has been implemented (and extended with Markdown→HTML conversion, `AgentTextJoiner`, and immediate approval cards). See [`architecture.md`](../architecture.md) and [`crates/server/ARCHITECTURE.md`](../crates/server/ARCHITECTURE.md) for the current implementation.
 
-> **Status:** 📋 **Planned** (2026-12-06). Tracked in [`TODO.md`](../TODO.md).
+> **Original plan date:** 2026-12-06. Tracked in [`TODO.md`](../TODO.md).
 > **Reviewed with:** `agy/claude-opus-5-5` (architecture, transport, RBAC/identity, approval correlation, security pitfalls) — all codebase integration seams verified against `crates/server` and `crates/harness-core`.
 > **Target:** Zero new heavy HTTP dependencies — built directly on `crates/server/src/fleet/httpc.rs` (`tokio` + `rustls` + `webpki-roots`), integrated with `AdminCore`, `AdminAgent`, `Toolset`, `ScopeRule`, and `AuditLog`.
 
@@ -20,8 +20,8 @@ Add a first-class, security-hardened **Telegram Bot API bridge** inside `crates/
 3. **Supports interactive request/response flows for authorized `Admin` chats:**
    - Inbound requests: slash commands (`/status`, `/workers`, `/tasks`, `/exec`, `/run`, `/approvals`, `/ask`, `/cancel`) and DM / `@bot` / reply-to-bot prompts with reply-threading, throttled edit-in-place progress streaming, safe HTML chunking, and cancellation.
    - Outbound programmatic request/response (`TelegramHub::ask` & future `ask_human` MCP tool) so agents or server flows can send a question/prompt to an authorized `Admin` `chat_id` and await an answer with TTL.
-4. **Resolves all three server approval queues via inline buttons** (`AdminAgent` `apr_*`, remote worker `ap-*`, unknown worker enrollment) with atomic anti-replay nonces and live Web UI synchronization.
-5. **Never leaks secrets to Telegram:** The bridge never subscribes to `admin_events_tx`, forbids token creation/rotation from Telegram, and redacts bot tokens and `mh_…` secrets from all outbound text and logs.
+4. **Resolves server approval queues via inline buttons** (`AdminAgent` `apr_*`, remote worker `ap-*`, unknown worker enrollment) with atomic anti-replay nonces and reconciliation when another operator resolves a request.
+5. **Keeps secrets out of Telegram:** The bridge consumes redacted events, leaves `admin_events_tx` unsubscribed in its agent sessions, and redacts bot tokens and fleet credentials from outbound text and logs.
 
 ---
 
@@ -30,9 +30,9 @@ Add a first-class, security-hardened **Telegram Bot API bridge** inside `crates/
 | # | Decision | Rationale |
 |---|---|---|
 | **D1** | **Transport: Long-polling (`getUpdates`) by default** across all profiles; optional **Webhook** mode in Phase 4 (`internet` profile). | Works behind NAT/firewalls with zero exposed inbound ports and no `AdminAuth` bypass on day 1. |
-| **D2** | **Dedicated Telegram Agent Session Pool** (`max_sessions = 2`, 15 min idle TTL), isolated from the Web UI's `AdminAgent`. | Verified: `AdminAgent::new(admin, cfg)` (`crates/server/src/admin/agent.rs:157`) is fully self-contained per instance. Isolating Telegram sessions prevents blocking the Web UI and ensures Telegram sessions never hold secret-creating tools. Busy chats get an explicit `"busy"` reply with a cancel/retry option (no hidden unbounded queueing). |
+| **D2** | **Dedicated Telegram Agent Session Pool** (`max_sessions = 2`, 15 min idle TTL), isolated from the Admin HTTP agent sessions. | Each `AdminAgent` instance owns its session. Busy chats get an explicit `"busy"` reply with a cancel/retry option. |
 | **D3** | **Formatting: `parse_mode=HTML`** (escape only `& < >`). Never use MarkdownV2. | MarkdownV2 escaping is brittle on code/paths/output; HTML escaping is trivial and predictable across chunk boundaries. |
-| **D4** | **Strict Secret Isolation:** Telegram bridge **never** subscribes to `admin_events_tx`. | `AdminAgent::deliver_created_token_for_agent` auto-revokes tokens if `admin_events_tx.send()` has zero receivers. Holding a receiver in Telegram would falsely satisfy that check and risk leaking secrets. The bridge only ever receives redacted `events_tx` (enforced by a unit test asserting `admin_events_tx.receiver_count()` is unchanged). |
+| **D4** | **Strict Secret Isolation:** Telegram agent sessions never subscribe to `admin_events_tx`. | The bridge consumes redacted `events_tx` and fleet events. Provisioning secrets go only to the Admin bearer claim response. |
 | **D5** | **Off by default in all profiles** (`dev`, `lan`, `internet`) until explicitly enabled + token provided. | Fail-closed default; avoids accidental outbound network traffic or polling conflicts. |
 | **D6** | **Audit attribution via existing `AuditActor` struct** (`crates/server/src/fleet/audit.rs:50`). | Verified: `AuditActor` is a struct, not an enum — populate via `AuditActor::new("telegram").token(format!("tg:{user_id}"), user_name).peer_str(format!("tg:chat:{chat_id}")).admin_level(level.as_str())` with zero `audit.jsonl` schema breakage. |
 
@@ -89,7 +89,7 @@ approvals = false
 ```
 
 * **Token precedence:** `MINI_HARNESS_TELEGRAM_BOT_TOKEN` env > `--telegram-bot-token-file` CLI flag > `bot_token_file` in `serve.toml`. Startup refuses token files that are group- or world-readable. Token is **never** written to `settings.json`.
-* **`settings.json` (`SettingsStore`):** Stores only non-secret config (`enabled`, `users`, `chats`, event filters) editable at runtime from the Web UI. `GET /api/telegram` returns `{"token_configured": true, "source": "env", "bot_username": "@..."}` and never returns the token.
+* **`settings.json` (`SettingsStore`):** Stores non-secret runtime configuration. Admin bearer clients read status and metrics through `GET /api/telegram` and update runtime settings through `PUT /api/telegram`.
 * Standard precedence applies: CLI/env > `settings.json` > `serve.toml` > `ProfileDefaults`.
 
 ### 4.2 Core Identity Types (`telegram/config.rs`, `telegram/auth.rs`)
@@ -128,10 +128,10 @@ pub struct TgPrincipal {
 3. Look up `TelegramUserRule` by `from.id`. Reject immediately if not listed.
    - In a **group/supergroup**, `from.id` **must** also appear in `chat.users` (prevents unvetted members in an allowlisted group from tapping inline approval buttons or invoking commands/tools).
    - In a **private chat (DM)**, require `chat.id == from.id`.
-4. Authorized `Admin` principals receive `AdminLevel::Admin` and the Telegram-safe `Toolset::Admin` (**excluding** `admin_tokens create/rotate` and any secret-returning tool). *(Granular `Viewer`/`Operator`/`Requester` tiers and `ScopeRule` group narrowing can be layered cleanly on top in a future release without changing the fail-closed gate.)*
+4. Authorized `Admin` principals receive `AdminLevel::Admin` and the Telegram-safe `Toolset::Admin`, which excludes secret-returning tools.
 
 ### 4.4 Secret Hygiene & Step-Up Confirmation
-* Telegram agent sessions **exclude** `admin_tokens create/rotate` and any secret-returning action regardless of `AdminLevel`. A `/token` command replies `"Use the Web UI."`
+* The agent tool `admin_tokens` has no create or rotate action. For approved machine provisioning, Telegram directs the operator to `/provision claim <id>` in a native Admin bearer client.
 * **Step-up confirmation:** Mutating commands (`/exec`, `/run`, enrollment approval, task cancellation) post the full action summary with `[Confirm] [Abort]` buttons (`60s` TTL). Only the originating `from.id` can confirm.
 * All outbound text passes through `harness_core::fleet::redact::redact_secrets` (`crates/harness-core/src/fleet/redact.rs:29`) plus a `mht_…` / `mh_…` pattern scrubber before transmission.
 
@@ -201,7 +201,7 @@ pub enum InteractionKind {
 
 * **`callback_data`:** Always `"<nonce>:<choice_index>"` (≤ 24 bytes, well under Telegram's 64-byte limit; zero raw args embedded).
 * **Resolution:** Under mutex, perform atomic `remove(nonce)` (second tap immediately gets `"Already handled"`). Verify `chat.id`, `message.message_id`, `from.id` authorization + `min_level`, and expiry. Invoke the target resolver (`agent.approve`, `FleetState::resolve_approval`, `AdminCore::approve_worker`/`reject_worker`), and **always** call `answerCallbackQuery` within 10s.
-* **Web UI race handling:** If the backend returns `"already resolved / not found"`, edit the Telegram message to `"Resolved elsewhere"`. Conversely, when an approval resolves in the Web UI, the bridge subscribes to redacted resolution events, removes the stale nonce, and edits the Telegram message to `"✅ Approved by <user> (web)"`.
+* **Concurrent approvals:** When another client resolves an approval, the bridge reconciles against the redacted resolution event and clears the stale card. A callback against a resolved request shows that it was resolved elsewhere.
 * **Expiry sweeper:** Runs every 10s, removes expired entries, edits messages to `"⌛ Expired"`, and strips inline keyboards.
 
 ### 5.4 Programmatic Request / Response API (`TelegramHub`)
@@ -261,14 +261,14 @@ Introduce an internal broadcast `FleetEvent` alongside `WebhookStore::emit` (`cr
 * **Group spoofing / button hijacking:** Unit tests verify `from.id` not in `chat.users`, `sender_chat`, `is_bot`, `forward_origin`, and `via_bot` are all dropped and audited.
 * **Anti-replay & 64-byte callback limit:** Unit tests verify nonce length < 64 bytes, atomic single-use take, `message_id` mismatch rejection, and expiry.
 * **HTML & chunking:** Unit tests cover `& < >` escaping on untrusted worker names/command output, emoji/UTF-8 boundaries, `<pre>` split/reopen, and the 4,096-char ceiling.
-* **Integration test:** Localhost mock Telegram HTTP server (using `httpc`'s `http://` support) scripting `getUpdates`, `409 Conflict`, `429 retry_after`, Web UI approval race, and crash-replay idempotency.
+* **Integration test:** Localhost mock Telegram HTTP server (using `httpc`'s `http://` support) scripting `getUpdates`, `409 Conflict`, `429 retry_after`, concurrent approvals, and crash-replay idempotency.
 
 ---
 
 ## 9. Phased Delivery Plan
 
 1. **Phase 1 — Outbound Alerts:** `httpc::request_with_timeout` + path-redacted errors, `BotToken`, `client.rs`, `ratelimit.rs`, `render.rs`, `FleetEvent` broadcast, `notify` chats, `POST /api/telegram/test`, CLI/TOML/env config.
-2. **Phase 2 — Inbound Long-Polling & Approvals:** Poller + `update_id` persistence + `flock`, `auth.rs` (chat+user RBAC), read-only commands (`/status`, `/workers`, `/tasks`, `/approvals`), `interact.rs` inline buttons for `apr_*`, `ap-*`, and enrollment, Web UI race sync, audit.
+2. **Phase 2 — Inbound Long-Polling & Approvals:** Poller + `update_id` persistence + `flock`, `auth.rs` (chat+user RBAC), read-only commands (`/status`, `/workers`, `/tasks`, `/approvals`), `interact.rs` inline buttons for `apr_*`, `ap-*`, and enrollment, concurrent-approval reconciliation, audit.
 3. **Phase 3 — Request/Response & Agent Bridge:** Isolated Telegram session pool, `/ask` + DM/mention routing, throttled `editMessageText` streaming + `typing`, `/cancel`, chunking + `sendDocument`, step-up confirmation for `/run` and `/exec`, `TelegramHub::ask` & `ask_human` tool.
-4. **Phase 4 — Web UI Management & Webhook Mode:** Admin Web UI panel for managing Telegram users/chats/events, optional `POST /telegram/webhook/<id>` with `X-Telegram-Bot-Api-Secret-Token`, `--telegram-reset-webhook`, metrics.
+4. **Phase 4 — Admin HTTP Management & Webhook Mode:** Admin bearer endpoints for Telegram settings, optional `POST /telegram/webhook/<id>` with `X-Telegram-Bot-Api-Secret-Token`, `--telegram-reset-webhook`, metrics.
 5. **Phase 5 — Hardening:** Fuzzing `types.rs` & `render.rs`, chaos tests (429/409/network flaps/crash replay), security review checklist, operator docs.

@@ -9,7 +9,7 @@ use server::tls::generate_self_signed_cert;
 #[command(
     name = "server",
     version,
-    about = "Fleet/ACP bridge server with admin web UI"
+    about = "Fleet/ACP bridge server with the bearer-authenticated Admin API"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -18,7 +18,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Start the fleet/ACP bridge server (optionally with the admin web UI)
+    /// Start the fleet/ACP bridge server (optionally with the Admin API listener)
     Serve(Box<ServeArgs>),
     /// Generate a self-signed TLS certificate and key
     TlsKeygen {
@@ -53,9 +53,7 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Command::Serve(args) => {
-            serve_cli::run(*args, serve_has_flags(std::env::args_os()), true).await
-        }
+        Command::Serve(args) => serve_cli::run(*args, serve_has_flags(std::env::args_os())).await,
         Command::AdminMcp {
             connect,
             telegram_safe,

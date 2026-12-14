@@ -264,7 +264,7 @@ impl UiActor {
                 Err((
                     ERR_DENIED,
                     format!(
-                        "{op:?} is not available over the fleet ctl channel; use the Workers page of the admin web UI (start the server with --admin-listen)"
+                        "{op:?} is not available over the fleet ctl channel; use the Admin API worker-control operation (start the server with --admin-listen)"
                     ),
                 ))
             }

@@ -92,7 +92,6 @@ pub struct ServeConfig {
     pub shell_recording: Option<ShellRecording>,
     pub shell_record_input: Option<bool>,
     pub proxy_protocol_from: Vec<String>,
-    pub guacd_addr: Option<String>,
     pub telegram: TelegramFileConfig,
     /// `[design.panels.*]` and `[custom_backends.*]`; operator configuration only.
     pub design: DesignConfig,
@@ -206,6 +205,9 @@ impl ServeConfig {
                         section = TableSection::TelegramChat;
                         pending_chat = Some(PendingChat::default());
                     }
+                    t if t == "[oidc]" || t.starts_with("[oidc.") => bail!(
+                        "line {number}: the `[oidc]` table is no longer supported: browser SSO was removed with the web UI; use bearer tokens for the Admin API"
+                    ),
                     _ => bail!(
                         "line {number}: unknown table `{text}` (supported: [server], [telegram], [update], [[telegram.users]], [[telegram.chats]])"
                     ),
@@ -445,7 +447,9 @@ impl ServeConfig {
             "allow_pull" => u.allow_pull = boolean(value)?,
             "require_clean_tree_for_pull" => u.require_clean_tree_for_pull = boolean(value)?,
             "cargo_bin" => u.cargo_bin = Some(string(value)?),
-            "bun_bin" => u.bun_bin = Some(string(value)?),
+            // Retired with the web UI: accepted for one release so existing files keep
+            // loading; the value is never read or printed.
+            "bun_bin" => warn_retired_key("[update] bun_bin"),
             "install_dir" => u.install_dir = Some(PathBuf::from(string(value)?)),
             "services" => u.services = list(value)?,
             "allowed_url_prefixes" => u.allowed_url_prefixes = list(value)?,
@@ -568,15 +572,17 @@ impl ServeConfig {
             }
             "shell_record_input" => self.shell_record_input = Some(boolean(value)?),
             "proxy_protocol_from" => self.proxy_protocol_from = list(value)?,
-            "guacd_addr" => {
-                let s = string(value)?;
-                crate::admin::rdp::parse_guacd_addr(&s)?;
-                self.guacd_addr = Some(s);
-            }
+            // Retired with browser RDP: accepted for one release; the value is never read.
+            "guacd_addr" => warn_retired_key("guacd_addr"),
             _ => bail!("unknown key"),
         }
         Ok(())
     }
+}
+
+/// Notes on stderr that a config key was retired (key name only; the value is never echoed).
+fn warn_retired_key(key: &str) {
+    eprintln!("[config] WARNING: `{key}` is retired (the web UI was removed) and is ignored");
 }
 
 /// `{ a = 1, b = "x" }` into raw key/value pairs (no nesting, no commas inside strings).
@@ -892,10 +898,16 @@ vision = "claude/opus"
     }
 
     #[test]
-    fn guacd_addr_is_validated() {
-        let cfg = ServeConfig::parse("guacd_addr = \"127.0.0.1:4822\"").unwrap();
-        assert_eq!(cfg.guacd_addr.as_deref(), Some("127.0.0.1:4822"));
-        assert!(ServeConfig::parse("guacd_addr = \"192.0.2.1:4822\"").is_err());
+    fn retired_keys_warn_and_are_ignored_and_oidc_table_is_rejected() {
+        // Legacy browser-only settings still load (value is not validated or kept).
+        ServeConfig::parse("guacd_addr = \"192.0.2.1:4822\"").unwrap();
+        ServeConfig::parse("[update]\nbun_bin = \"/opt/bun\"").unwrap();
+        // The retired SSO table gets an explicit diagnostic that never echoes config values.
+        let err = ServeConfig::parse("[oidc]\nclient_secret = \"s3cr3t-value\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[oidc]") && err.contains("bearer"), "{err}");
+        assert!(!err.contains("s3cr3t-value"), "{err}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 5c1165e -->
 
 ### update module
 
@@ -26,7 +26,6 @@ pub struct UpdateConfig {
     pub allow_pull: bool,
     pub require_clean_tree_for_pull: bool,
     pub cargo_bin: Option<String>,
-    pub bun_bin: Option<String>,
     pub install_dir: Option<PathBuf>,
     pub services: Vec<String>,
     pub allowed_url_prefixes: Vec<String>,
@@ -51,6 +50,8 @@ impl UpdateConfig {
 
 #### UpdateMode
 
+Source jobs build the Rust binaries directly. The Vue/Bun build step and `build.py web` command were removed. `build_web` in serialized requests, Telegram's `noweb` argument and the CLI's `--no-web` flag are transition no-ops.
+
 What to install.
 
 ```rust
@@ -69,6 +70,8 @@ impl UpdateMode {
 ```
 
 #### UpdateInitiator
+
+`Web` is the legacy origin of existing job files. New updates originate from the CLI, Telegram, or the Main Agent.
 
 Who asked for the update (decides where the completion notice goes).
 
@@ -106,7 +109,7 @@ pub async fn run_apply_job( job_path: &Path, expected_job_sha256: Option<&str>, 
 ```
 
 - `validate_mode` — Checks everything that can be checked before a human is asked (and again before running).
-- `submit_update` — Validates, writes an approved job and starts it detached. Returns the update id.  Callers must already hold a human approval (Telegram step-up, Web step-up, CLI, or an approved Main Agent `update_request`).
+- `submit_update` — Validates, writes an approved job and starts it detached. Returns the update id.  Callers must already hold a human approval (Telegram step-up, an operator CLI invocation, or an authorized Main Agent `update_request`).
 - `run_apply_job` — Executes an approved job file. Used by `mini_harness update apply --job`.  When `expected_job_sha256` is given (always, for `systemd-run` launches) the bytes that are about to be parsed must hash to it, so a job file swapped after approval is refused.
 
 #### UpdateJob

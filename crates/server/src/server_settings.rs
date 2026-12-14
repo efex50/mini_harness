@@ -40,7 +40,9 @@ pub struct ServerSettings {
     pub disable_legacy_worker_token: bool,
     pub admin_agent_autoapprove: bool,
     pub max_acp: usize,
-    /// `0` disables step-up re-authentication.
+    /// `0` disables step-up re-authentication. Browser sessions are gone (bearer requests are
+    /// always fresh), but the setting and its Internet-profile floor are kept as a policy
+    /// invariant and for settings-file compatibility.
     pub step_up_ttl_secs: u64,
     pub shell_recording: ShellRecording,
     /// Rotated audit files older than this are deleted (`0` = size rotation only).
@@ -165,7 +167,7 @@ impl SettingsPatch {
     }
 }
 
-/// Profile invariants that neither the CLI, the config file nor the panel may weaken.
+/// Profile invariants that neither the CLI, the config file nor the Admin API may weaken.
 pub fn check_profile_invariants(s: &ServerSettings) -> anyhow::Result<()> {
     if s.profile != Some(SecurityProfile::Internet) {
         return Ok(());

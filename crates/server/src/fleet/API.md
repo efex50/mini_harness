@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 5c1165e -->
 
 ### fleet
 
@@ -545,7 +545,7 @@ impl PairingView {
 
 #### PairingPublicView
 
-HTTP/Web view of a pending pairing: like `PairingView` but without the plaintext `pair_code` (only `pair_code_hint`). Never add the full code here.
+Admin HTTP view of a pending pairing: like `PairingView` but without the plaintext `pair_code` (only `pair_code_hint`). Never add the full code here.
 
 ```rust
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -911,10 +911,6 @@ pub struct Rmm {
     pub groups: GroupStore,
     pub device_owners: DeviceOwnerStore,
     pub health: HealthHistory,
-    pub oidc: Option<OidcConfig>,
-    pub oidc_flows: FlowStore,
-    pub oidc_discovery: tokio::sync::OnceCell<crate::admin::oidc::Discovery>,
-    pub totp: Arc<TotpStore>,
 }
 ```
 
@@ -927,9 +923,9 @@ impl Rmm {
 }
 ```
 
-- `open` — Stores live next to the token store; without one everything is memory-only.
+- `open` — Stores live next to the token store. Without one, everything is memory-only. Device ownership persists in `device_owners.json` via the Admin device-owner store.
 
-Related server types — [`DetailedInventoryStore`](#detailedinventorystore), [`DeviceOwnerStore`](../admin/API.md#deviceownerstore), [`Discovery`](../admin/API.md#discovery), [`FlowStore`](../admin/API.md#flowstore), [`GroupStore`](../admin/API.md#groupstore), [`HealthHistory`](#healthhistory), [`JobStore`](#jobstore), [`OidcConfig`](../admin/API.md#oidcconfig), [`TaskRecord`](#taskrecord), [`TotpStore`](../admin/API.md#totpstore), [`UsageStore`](#usagestore), [`WebhookStore`](#webhookstore).
+Related server types — [`DetailedInventoryStore`](#detailedinventorystore), [`DeviceOwnerStore`](../admin/API.md#deviceownerstore), [`GroupStore`](../admin/API.md#groupstore), [`HealthHistory`](#healthhistory), [`JobStore`](#jobstore), [`TaskRecord`](#taskrecord), [`UsageStore`](#usagestore), [`WebhookStore`](#webhookstore).
 
 ### fleet::runbooks
 
@@ -1386,7 +1382,7 @@ impl FleetState {
 
 #### AdminCore
 
-Unified administrative facade shared by the TCP fleet server and HTTP web admin panel.
+Unified administrative facade shared by the TCP fleet server and bearer Admin HTTP API.
 
 ```rust
 #[derive(Clone)]
@@ -1612,7 +1608,7 @@ pub struct PromptStartAudit {
 
 #### TaskOwner
 
-Who started a fleet prompt task.  Controller disconnect cleanup only cancels `Ctl(conn_id)` tasks of that connection; tasks started from the admin panel (`Admin`) survive the short-lived HTTP request that created them.
+Who started a fleet prompt task.  Controller disconnect cleanup only cancels `Ctl(conn_id)` tasks of that connection; tasks started from the Admin API (`Admin`) survive the short-lived HTTP request that created them.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -2064,7 +2060,7 @@ impl FromStr for Role {
 
 #### AdminLevel
 
-Privilege level of an admin-panel credential (`viewer < operator < admin`).
+Privilege level of an Admin bearer credential (`viewer < operator < admin`).
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

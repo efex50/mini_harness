@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Neovim Chat İçi Tıklanabilir Dosya Linkleri & Salt-Okunur Sekme Görüntüleme
 
 - **Durum:** tamamlandı

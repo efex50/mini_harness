@@ -1,27 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
-use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast};
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::{Role as WsRole, WebSocketConfig};
 
 use crate::admin::agent::{
     AdminAgent, AdminAgentConfig, AdminAgentEvent, AdminAgentStatus, ApproveOutcome,
 };
-use crate::admin::auth::{
-    AdminAuth, AdminIdentity, AdminPrincipal, AuthFailure, AuthKind, LoginError, ReauthError,
-    SESSION_COOKIE_NAME, extract_bearer_token, extract_session_cookie,
-};
+use crate::admin::auth::{AdminAuth, AdminIdentity, AuthFailure};
 use crate::admin::bulk::{BulkExecBody, BulkExecManager, BulkStreamEvent};
 use crate::admin::http::{
     HttpRequest, HttpResponse, ParseError, format_sse_event, format_sse_event_str,
@@ -30,20 +23,8 @@ use crate::admin::http::{
 use crate::admin::main_api;
 use crate::admin::ratelimit::{COST_STANDARD, RateLimitDecision, TokenRateLimiter, request_cost};
 use crate::admin::rbac::required_level;
-use crate::admin::rdp::{RDP_PORT, run_rdp_session};
-use crate::admin::recording::{
-    RecordingStore, ShellRecording, default_recordings_dir_for, is_safe_recording_id,
-};
+use crate::admin::recording::{RecordingStore, default_recordings_dir_for, is_safe_recording_id};
 use crate::admin::rmm_api;
-use crate::admin::shell::{
-    DEFAULT_SHELL_COLS, DEFAULT_SHELL_ROWS, MAX_WS_FRAME_BYTES, ShellTicketMode, ShellTicketStore,
-    TicketGrant, TicketIssueError, clamp_shell_dim, clamp_shell_dim_u64, compute_websocket_accept,
-    is_valid_shell_id, validate_ws_upgrade_headers,
-};
-use crate::admin::totp::TotpError;
-use crate::admin::vnc::{
-    TicketTarget, TunnelGrant, TunnelRecorder, TunnelTicketStore, relay_binary_ws,
-};
 use crate::admin::workers::{
     AdminWorkerHub, WorkerCancelBody, WorkerExecBody, WorkerPromptBody, WorkerStreamEvent,
     map_fleet_error,
@@ -54,16 +35,14 @@ use crate::fleet::audit::{AuditActor, AuditOutcome, AuditQuery, truncate_detail}
 use crate::fleet::events::FleetEvent;
 use crate::fleet::proto::{
     ControlAction, ERR_DENIED, FileWriteParams, SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX,
-    is_desktop_port, random_hex_secure, validate_session_id, validate_worker_id,
+    validate_session_id, validate_worker_id,
 };
 use crate::fleet::registry::ConnEvent;
 use crate::fleet::runbooks::{RunbookError, RunbookInput};
-use crate::fleet::server::{ApprovalAuthority, CancelAuthority, ShellEvent, ShellHandle};
-use crate::fleet::store_util::now_unix;
+use crate::fleet::server::{ApprovalAuthority, CancelAuthority};
 use crate::fleet::task_history::{TaskActor, TaskKind, TaskQuery, truncate_chars};
 use crate::fleet::tokens::{ActivationTokenOpts, AdminLevel, CreateTokenOpts, Role, TokenScope};
-use crate::fleet::tunnels::TunnelRequest;
-use crate::profile::{ProfileDefaults, SecurityProfile};
+use crate::profile::ProfileDefaults;
 use crate::provision::{InstallStyle, install_command};
 use crate::server_settings::{SettingsError, SettingsPatch};
 use crate::telegram::{TelegramRuntimePatch, WebhookIngestResult, disabled_status_view};
@@ -94,11 +73,9 @@ mod routes_admin;
 mod routes_jobs;
 mod routes_worker_ops;
 mod routes_workers;
-mod shell_ws;
 mod sse;
 #[cfg(test)]
 mod tests;
-mod tunnel_ws;
 
 #[allow(unused_imports)]
 use audit::*;
@@ -107,74 +84,27 @@ use handlers::*;
 #[allow(unused_imports)]
 use helpers::*;
 #[allow(unused_imports)]
-use shell_ws::*;
-pub(in crate::admin) use sse::authorize_sse;
-#[allow(unused_imports)]
 use sse::*;
-#[allow(unused_imports)]
-use tunnel_ws::*;
 
-const ADMIN_HTML: &str = include_str!("../../../../web/dist/index.html");
 pub(super) const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// How often an open SSE stream re-validates the credential behind it.
 pub(super) const SSE_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_HTTP_CONNS: usize = 256;
 /// G12: separate (smaller) cap for connections that have not authenticated yet.
 const MAX_PREAUTH_HTTP_CONNS: usize = 64;
-const MAX_CONCURRENT_SHELL_WS: usize = 16;
-const SHELL_REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_CONCURRENT_TUNNEL_WS: usize = 64;
 /// Placeholder written instead of command/output text in Viewer-level responses (G9).
 const REDACTED_MARKER: &str = "[redacted: viewer]";
 
 #[derive(Debug, Clone)]
 pub struct AdminServerConfig {
     pub listen: String,
-    /// Local `guacd` for browser RDP (R3); `None` disables it.
-    pub guacd_addr: Option<SocketAddr>,
     pub admin_token: Option<String>,
     pub extra_hosts: Vec<String>,
     pub tls: Option<TlsServerOptions>,
     pub insecure_non_loopback: bool,
-    /// Step-up re-auth window override (`None` = the `step_up_ttl_secs` server setting).
-    pub step_up_window: Option<Duration>,
     pub agent_cfg: AdminAgentConfig,
-    pub shell_recording: ShellRecording,
-    pub shell_record_input: bool,
     /// Per-token authenticated API rate limit in requests/min (`None` = default 120; `Some(0)` = disabled).
     pub rate_limit_rpm: Option<u32>,
-}
-
-#[derive(Deserialize)]
-struct LoginBody {
-    token: String,
-}
-
-#[derive(Deserialize)]
-struct ReauthBody {
-    #[serde(default)]
-    token: String,
-    #[serde(default)]
-    totp_code: Option<String>,
-    #[serde(default)]
-    recovery_code: Option<String>,
-    /// Keep step-up valid for the rest of this cookie session (not on the internet profile,
-    /// and forced false when TOTP is enrolled).
-    #[serde(default)]
-    remember_session: bool,
-}
-
-#[derive(Deserialize)]
-struct TotpConfirmBody {
-    code: String,
-}
-
-#[derive(Default, Deserialize)]
-struct TotpDisableBody {
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    recovery_code: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -331,20 +261,6 @@ struct RunRunbookBody {
     selector: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-struct ShellTicketBody {
-    #[serde(default)]
-    cols: Option<u16>,
-    #[serde(default)]
-    rows: Option<u16>,
-    #[serde(default)]
-    record: Option<bool>,
-    #[serde(default)]
-    reattach: Option<String>,
-    #[serde(default)]
-    shadow: Option<String>,
-}
-
 #[derive(Deserialize)]
 struct PatchWorkerBody {
     #[serde(default)]
@@ -423,29 +339,12 @@ pub(super) struct AdminAppState {
     pub(super) bulk: Arc<BulkExecManager>,
     pub(super) auth: AdminAuth,
     pub(super) rate_limiter: TokenRateLimiter,
-    shell_tickets: ShellTicketStore,
-    shell_limit: Arc<Semaphore>,
-    tunnel_tickets: TunnelTicketStore,
-    tunnel_limit: Arc<Semaphore>,
-    guacd_addr: Option<SocketAddr>,
-    recordings: Arc<RecordingStore>,
-    pub(super) tls_enabled: bool,
+    recordings: RecordingStore,
     scheme: &'static str,
     pub(super) fleet_addr: String,
     pub(super) fleet_tls: bool,
     /// Optional explicit `role_candidates.json` path (injected by tests; `None` uses server path resolution).
     pub(super) role_candidates_path: Option<std::path::PathBuf>,
-}
-
-impl AdminAppState {
-    fn shell_recording(&self) -> ShellRecording {
-        self.core.fleet.settings.get().shell_recording
-    }
-}
-
-/// `0` disables step-up.
-fn step_up_window_from_secs(secs: u64) -> Option<Duration> {
-    (secs > 0).then(|| Duration::from_secs(secs))
 }
 
 /// Binds to `cfg.listen` and serves the admin HTTP/HTTPS + SSE server.
@@ -494,25 +393,15 @@ pub async fn serve_admin_with_listener(
         cfg.admin_token.as_deref(),
         &cfg.extra_hosts,
     )?;
-    core.fleet
-        .settings
-        .seed(|s| s.shell_recording = cfg.shell_recording);
-    let settings = core.fleet.settings.get();
-    let profile = ProfileDefaults::of(settings.profile);
+    let profile = ProfileDefaults::of(core.fleet.settings.get().profile);
     let auth = auth
         .with_tokens(Arc::clone(&core.tokens))
-        .with_totp(Arc::clone(&core.fleet.rmm.totp))
-        .with_rate_limit(profile.auth_max_failures, profile.auth_window)
-        .with_remember_allowed(settings.profile != Some(SecurityProfile::Internet));
-    auth.set_step_up_window(
-        cfg.step_up_window
-            .or_else(|| step_up_window_from_secs(settings.step_up_ttl_secs)),
-    );
+        .with_rate_limit(profile.auth_max_failures, profile.auth_window);
 
     let tls_enabled = acceptor.is_some();
     let scheme = if tls_enabled { "https" } else { "http" };
     eprintln!(
-        "mini_harness admin UI listening on {scheme}://{bound_addr} (tls={})",
+        "mini_harness Admin API listening on {scheme}://{bound_addr} (tls={})",
         if tls_enabled { "on" } else { "off" }
     );
     if let Some(ref tok) = generated_token {
@@ -546,7 +435,7 @@ pub async fn serve_admin_with_listener(
         .token_store_path
         .as_deref()
         .map(default_recordings_dir_for);
-    let recordings = RecordingStore::open(recordings_dir, cfg.shell_record_input);
+    let recordings = RecordingStore::open(recordings_dir);
     if let Some(hub) = core.telegram_hub() {
         hub.attach_web_agent(Arc::clone(&agent));
         if let Some(main) = core.fleet.main_hub() {
@@ -561,13 +450,7 @@ pub async fn serve_admin_with_listener(
         bulk,
         auth,
         rate_limiter,
-        shell_tickets: ShellTicketStore::new(),
-        shell_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_WS)),
-        tunnel_tickets: TunnelTicketStore::new(),
-        tunnel_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNEL_WS)),
-        guacd_addr: cfg.guacd_addr,
         recordings,
-        tls_enabled,
         scheme,
         fleet_addr,
         fleet_tls,
@@ -648,10 +531,6 @@ pub async fn serve_admin_with_listener(
                 handle_agent_sse(&app_clone, &req, peer, &mut writer_half).await;
                 return;
             }
-            if req.method == "GET" && req.path == "/api/main/stream" {
-                main_api::handle_main_sse(&app_clone, &req, peer, &mut writer_half).await;
-                return;
-            }
             if req.method == "GET"
                 && let Some(worker_id) = strip_segment(&req.path, "/api/workers/", "/stream")
             {
@@ -664,18 +543,6 @@ pub async fn serve_admin_with_listener(
                 handle_bulk_sse(&app_clone, &req, peer, bulk_id, &mut writer_half).await;
                 return;
             }
-            if req.method == "GET"
-                && let Some(worker_id) = strip_segment(&req.path, "/api/workers/", "/shell")
-            {
-                handle_worker_shell(&app_clone, &req, peer, worker_id, reader, writer_half).await;
-                return;
-            }
-
-            if req.method == "GET" && matches!(req.path.as_str(), "/ws/tunnel" | "/ws/rdp") {
-                handle_tunnel_ws(&app_clone, &req, peer, reader, writer_half).await;
-                return;
-            }
-
             let resp = dispatch_request(&app_clone, &req, peer).await;
             let _ = resp.write_to(&mut writer_half).await;
         });
@@ -697,48 +564,8 @@ async fn dispatch_request(
     let method = req.method.as_str();
     let path = req.path.as_str();
 
-    // Public endpoints.
     if method == "GET" && path == "/" {
-        let host = req.header("host").unwrap_or("").trim();
-        return serve_admin_html(host);
-    }
-    if method == "GET" && path == "/api/session" {
-        let (principal, csrf) = app.auth.session_status(req, peer);
-        let step_up_remaining_secs = if principal.is_some() {
-            app.auth
-                .authenticate_request(req, app.scheme, peer)
-                .map(|ident| app.auth.step_up_remaining(&ident))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let totp_enrolled = principal
-            .as_ref()
-            .is_some_and(|p| app.auth.totp().is_enrolled(&p.token_id));
-        let is_sso = app.auth.session_is_sso(req);
-        return HttpResponse::json(
-            200,
-            &json!({
-                "authenticated": principal.is_some(),
-                "step_up_remaining_secs": step_up_remaining_secs,
-                "csrf": csrf,
-                "level": principal.as_ref().map(|p| p.level),
-                "token_name": principal.as_ref().map(|p| p.token_name.clone()),
-                "shell_recording": app.shell_recording().as_str(),
-                "sso_enabled": rmm_api::has_sso(app),
-                "totp_enrolled": totp_enrolled,
-                "is_sso": is_sso,
-            }),
-        );
-    }
-    if method == "GET" && path == "/auth/oidc/login" {
-        return rmm_api::oidc_login(app).await;
-    }
-    if method == "GET" && path == "/auth/oidc/callback" {
-        return rmm_api::oidc_callback(app, req, peer).await;
-    }
-    if method == "POST" && path == "/api/login" {
-        return handle_login(app, req, peer);
+        return HttpResponse::error_json(404, "not found");
     }
     if method == "POST"
         && let Some(path_id) = path
@@ -762,7 +589,7 @@ async fn dispatch_request(
 
     // Per-token authenticated rate limiting (called strictly AFTER authentication succeeds).
     let rl_cost = request_cost(method, path);
-    let rate_remaining = if rl_cost > 0 && app.rate_limiter.is_enabled() {
+    let rate_remaining = if app.rate_limiter.is_enabled() {
         match app
             .rate_limiter
             .check(&identity.principal.token_id, rl_cost)
@@ -819,7 +646,7 @@ async fn dispatch_request(
         return with_rl(resp);
     }
 
-    // R10: group-bound principals only reach workers in their scope. Session routes skip it.
+    // R10: group-bound principals only reach workers in their scope.
     let identity = match rmm_api::scope_gate(app, req, identity) {
         Ok(identity) => identity,
         Err(resp) => {
@@ -830,27 +657,6 @@ async fn dispatch_request(
 
     if method == "GET" && path == "/api/audit" {
         return with_rl(handle_audit_query(app, req, &identity));
-    }
-
-    if method == "POST" && path == "/api/reauth" {
-        let resp = handle_reauth(app, req, &identity, peer);
-        audit_admin_request(app, req, actor, &resp);
-        return with_rl(resp);
-    }
-
-    // Step-up (F5): sensitive actions need a re-authentication within the last 5 minutes.
-    if let Some(reason) = step_up_reason(app, req)
-        && !app.auth.is_step_up_fresh(&identity)
-    {
-        let resp = HttpResponse::json(
-            403,
-            &json!({
-                "error": format!("step-up re-authentication required ({reason})"),
-                "step_up_required": true,
-            }),
-        );
-        audit_admin_request(app, req, actor, &resp);
-        return with_rl(resp);
     }
 
     let resp = dispatch_authenticated(app, req, peer, &identity, &actor).await;
@@ -867,20 +673,6 @@ async fn dispatch_authenticated(
     identity: &AdminIdentity,
     actor: &AuditActor,
 ) -> HttpResponse {
-    let auth_kind = &identity.kind;
-    let method = req.method.as_str();
-    let path = req.path.as_str();
-
-    if method == "POST" && path == "/api/logout" {
-        if let AuthKind::Cookie { sid, .. } = auth_kind {
-            app.auth.logout(sid);
-        } else if let Some(sid) = extract_session_cookie(req) {
-            app.auth.logout(sid);
-        }
-        return HttpResponse::json(200, &json!({ "ok": true }))
-            .header("Set-Cookie", build_clear_cookie(app.tls_enabled));
-    }
-
     if let Some(resp) = rmm_api::dispatch(app, req, identity, actor).await {
         return resp;
     }
@@ -888,7 +680,7 @@ async fn dispatch_authenticated(
         return resp;
     }
 
-    if let Some(resp) = routes_access::dispatch(app, req, peer, identity, actor).await {
+    if let Some(resp) = routes_access::dispatch(app, req) {
         return resp;
     }
     if let Some(resp) = routes_workers::dispatch(app, req, peer, identity, actor).await {
@@ -918,12 +710,4 @@ pub(super) fn query_param(query: Option<&str>, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-pub(super) fn build_session_cookie(sid: &str, tls_enabled: bool) -> String {
-    if tls_enabled {
-        format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/; Secure")
-    } else {
-        format!("{SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/")
-    }
 }

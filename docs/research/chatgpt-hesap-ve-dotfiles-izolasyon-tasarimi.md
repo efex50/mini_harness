@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # ChatGPT accounts and dotfiles isolation
 
 Slice 2 builds on the merged Codex ACP preset. These decisions supersede the mount and timeout proposals in the earlier plan and TODOs. No new backend, OAuth client or model prompts.

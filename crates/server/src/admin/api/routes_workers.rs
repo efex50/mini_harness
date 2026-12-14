@@ -3,7 +3,7 @@ use super::*;
 pub(super) async fn dispatch(
     app: &Arc<AdminAppState>,
     req: &HttpRequest,
-    peer: SocketAddr,
+    _peer: SocketAddr,
     identity: &AdminIdentity,
     actor: &AuditActor,
 ) -> Option<HttpResponse> {
@@ -301,12 +301,6 @@ pub(super) async fn dispatch(
                 Ok(None) => HttpResponse::error_json(404, "worker not found"),
                 Err(err) => HttpResponse::error_json(400, &format!("{err:#}")),
             }
-        }
-        ("POST", p) if p.starts_with("/api/workers/") && p.ends_with("/shell/ticket") => {
-            let Some(id) = strip_segment(p, "/api/workers/", "/shell/ticket") else {
-                return Some(HttpResponse::error_json(404, "not found"));
-            };
-            handle_shell_ticket(app, req, peer, id, identity)
         }
         _ => return None,
     })

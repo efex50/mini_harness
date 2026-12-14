@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Rol Aday Listeleri (`role_candidates`): `backend/model-seviye` Sıralı Seçim ve Kota Geçişi
 
 - **Durum:** tamamlandı *(kod ve otomatik testler yeşil; ağ gerektiren canlı smoke kontrolü [`gercek-backend-canli-dogrulama.md`](../açık/gercek-backend-canli-dogrulama.md) içine taşındı)*

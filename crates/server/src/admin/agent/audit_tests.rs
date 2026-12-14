@@ -2,6 +2,7 @@ use super::*;
 use crate::fleet::audit::AuditQuery;
 use crate::fleet::proto::FleetServerConfig;
 use crate::fleet::server::FleetState;
+use crate::fleet::tokens::CreateTokenOpts;
 
 #[test]
 fn untrusted_worker_report_is_bannered_and_capped_g11() {
@@ -155,35 +156,24 @@ async fn agent_mutations_are_audited_without_secrets() {
     let (state, agent) = agent(true);
     set_principal(&agent, AdminLevel::Admin);
 
-    // No operator UI is connected: create fails, token is auto-revoked, secret never logged.
-    // Token mutations need approval even with autoapprove on.
-    let out = call_approved(
-        &agent,
-        "admin_tokens",
-        json!({ "action": "create", "name": "box", "role": "worker", "ttl_secs": 3600 }),
-    )
-    .await;
+    // Agent-driven token creation is retired: it is refused before any approval exists and
+    // never mints a credential (nor writes a `token.create` record).
+    let out = agent
+        .handle_admin_tool_call(&json!({
+            "name": "admin_tokens",
+            "arguments": { "action": "create", "name": "box", "role": "worker", "ttl_secs": 3600 }
+        }))
+        .await
+        .unwrap();
     assert_eq!(out["isError"], true);
-    let create = records(&state, "token.create");
-    assert_eq!(create.len(), 1);
-    assert_eq!(create[0].actor.role.as_deref(), Some("admin_agent"));
-    assert_eq!(
-        create[0].actor.token_id.as_deref(),
-        Some("internal:admin-agent")
-    );
-    assert_eq!(create[0].detail["name"], "box");
-    assert_eq!(create[0].detail["on_behalf_of"]["level"], "admin");
-    assert_eq!(create[0].detail["on_behalf_of"]["token_id"], "tk_admin");
-    assert!(
-        create[0]
-            .target
-            .as_deref()
-            .is_some_and(|t| t.starts_with("tk_")),
-        "{:?}",
-        create[0]
-    );
-    assert_eq!(create[0].outcome, AuditOutcome::Error);
-    assert!(!serde_json::to_string(&create).unwrap().contains("mht_"));
+    assert!(agent.pending_approvals.lock().unwrap().is_empty());
+    assert!(records(&state, "token.create").is_empty());
+    assert!(state.admin_core().list_tokens().is_empty());
+    let refused = records(&state, "admin_agent.refused");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].detail["on_behalf_of"]["level"], "admin");
+    assert_eq!(refused[0].detail["on_behalf_of"]["token_id"], "tk_admin");
+    assert!(!serde_json::to_string(&refused).unwrap().contains("mht_"));
 
     let out = call_approved(
         &agent,
@@ -452,138 +442,29 @@ async fn agent_never_touches_admin_panel_tokens() {
 }
 
 #[tokio::test]
-async fn g1_secret_only_delivered_to_admin_subscribers_never_viewer_or_operator() {
-    let (state, agent) = agent(false);
+async fn agent_token_create_and_rotate_are_retired_and_never_emit_secrets() {
+    let (state, agent) = agent(true);
     set_principal(&agent, AdminLevel::Admin);
 
     let (_vr, mut viewer_rx) = agent.subscribe_for(AdminLevel::Viewer, None);
     let (_or, mut operator_rx) = agent.subscribe_for(AdminLevel::Operator, None);
     let (_ar, mut admin_rx) = agent.subscribe_for(AdminLevel::Admin, None);
-    // Default subscribe() must also be fail-safe (Viewer).
     let (_dr, mut default_rx) = agent.subscribe(None);
 
-    let out = call_approved(
-        &agent,
-        "admin_tokens",
-        json!({ "action": "create", "name": "scoped-w", "role": "worker", "ttl_secs": 3600 }),
-    )
-    .await;
-    assert_eq!(out["isError"], false, "{out}");
-
-    let mut admin_secret_ev = None;
-    while let Ok(ev) = admin_rx.try_recv() {
-        if ev.payload["kind"] == "token_secret" {
-            admin_secret_ev = Some(ev);
-            break;
-        }
-    }
-    let admin_ev = admin_secret_ev.expect("admin must receive token_secret");
-    let secret = admin_ev.payload["secret"].as_str().unwrap();
-    assert!(secret.starts_with("mht_"));
-
-    for (label, rx) in [
-        ("viewer", &mut viewer_rx),
-        ("operator", &mut operator_rx),
-        ("default", &mut default_rx),
-    ] {
-        let mut found = None;
-        while let Ok(ev) = rx.try_recv() {
-            if ev.payload["kind"] == "token_secret" {
-                found = Some(ev);
-                break;
-            }
-        }
-        let ev = found.unwrap_or_else(|| panic!("{label} must receive redacted event"));
-        assert_eq!(ev.id, admin_ev.id);
-        assert_eq!(ev.payload["redacted"], true);
-        assert!(ev.payload.get("secret").is_none());
-        let raw = serde_json::to_string(&ev).unwrap();
-        assert!(
-            !raw.contains("mht_"),
-            "{label} received plaintext secret: {raw}"
-        );
-    }
-    assert!(
-        state
-            .admin_core()
-            .list_tokens()
-            .iter()
-            .any(|t| t.name == "scoped-w" && t.status == crate::fleet::tokens::TokenStatus::Active)
-    );
-}
-
-#[tokio::test]
-async fn g1_viewer_and_operator_only_subscribers_cause_auto_revoke() {
-    let (state, agent) = agent(false);
-    set_principal(&agent, AdminLevel::Admin);
-
-    let (_vr, mut viewer_rx) = agent.subscribe_for(AdminLevel::Viewer, None);
-    let (_or, mut operator_rx) = agent.subscribe_for(AdminLevel::Operator, None);
-
-    let out = call_approved(
-        &agent,
-        "admin_tokens",
-        json!({ "action": "create", "name": "no-admin-sub", "role": "worker", "ttl_secs": 3600 }),
-    )
-    .await;
-    assert_eq!(out["isError"], true, "{out}");
-    assert!(
-        out["output"]
-            .as_str()
-            .unwrap()
-            .contains("automatically revoked")
-    );
-
-    for (label, rx) in [("viewer", &mut viewer_rx), ("operator", &mut operator_rx)] {
-        while let Ok(ev) = rx.try_recv() {
-            let raw = serde_json::to_string(&ev).unwrap();
-            assert!(
-                !raw.contains("mht_"),
-                "{label} must never see secret: {raw}"
-            );
-            if ev.payload["kind"] == "token_secret" {
-                assert_eq!(ev.payload["redacted"], true);
-                assert!(ev.payload.get("secret").is_none());
-            }
-        }
-    }
-
-    let tok = state
-        .admin_core()
-        .list_tokens()
-        .into_iter()
-        .find(|t| t.name == "no-admin-sub")
-        .expect("expected auto-revoked token record");
-    assert_eq!(tok.status, crate::fleet::tokens::TokenStatus::Revoked);
-}
-
-#[tokio::test]
-async fn g16_agent_cannot_create_never_expiring_or_unscoped_tokens() {
-    let (state, agent) = agent(true);
-    set_principal(&agent, AdminLevel::Admin);
-    let (_ar, _admin_rx) = agent.subscribe_for(AdminLevel::Admin, None);
-
     let refused_cases = [
-        // Missing ttl_secs
+        json!({ "action": "create", "name": "scoped-w", "role": "worker", "ttl_secs": 3600 }),
         json!({ "action": "create", "name": "forever", "role": "worker" }),
-        // Null ttl_secs
-        json!({ "action": "create", "name": "forever-null", "role": "worker", "ttl_secs": null }),
-        // ttl_secs > 30 days
-        json!({ "action": "create", "name": "too-long", "role": "worker", "ttl_secs": AGENT_MAX_TOKEN_TTL_SECS + 1 }),
-        // ttl_secs < 60
-        json!({ "action": "create", "name": "too-short", "role": "worker", "ttl_secs": 59 }),
-        // debug_unlimited: true
         json!({ "action": "create", "name": "dbg", "role": "worker", "ttl_secs": 3600, "debug_unlimited": true }),
-        // ctl without scope
         json!({ "action": "create", "name": "unscoped-ctl", "role": "ctl", "ttl_secs": 3600 }),
-        // ctl with empty scope.actions
-        json!({ "action": "create", "name": "empty-actions", "role": "ctl", "ttl_secs": 3600, "scope": { "actions": [] } }),
-        // ctl with workers only and no actions
-        json!({ "action": "create", "name": "workers-only", "role": "ctl", "ttl_secs": 3600, "scope": { "workers": ["w-1"] } }),
-        // max_uses null / 0 / > 100
-        json!({ "action": "create", "name": "unlim-uses-null", "role": "worker", "ttl_secs": 3600, "max_uses": null }),
-        json!({ "action": "create", "name": "unlim-uses-zero", "role": "worker", "ttl_secs": 3600, "max_uses": 0 }),
-        json!({ "action": "create", "name": "too-many-uses", "role": "worker", "ttl_secs": 3600, "max_uses": 101 }),
+        json!({
+            "action": "create",
+            "name": "scoped-ctl",
+            "role": "ctl",
+            "ttl_secs": 3600,
+            "scope": { "actions": ["list"] }
+        }),
+        json!({ "action": "create" }),
+        json!({ "action": "rotate", "id": "tk_1" }),
     ];
 
     for args in &refused_cases {
@@ -592,39 +473,38 @@ async fn g16_agent_cannot_create_never_expiring_or_unscoped_tokens() {
             .await
             .unwrap();
         assert_eq!(out["isError"], true, "expected refusal for {args}");
+        assert!(
+            out["output"]
+                .as_str()
+                .unwrap()
+                .contains("cannot create or rotate tokens"),
+            "{out}"
+        );
     }
     assert!(agent.pending_approvals.lock().unwrap().is_empty());
     assert!(state.admin_core().list_tokens().is_empty());
+    assert!(records(&state, "token.create").is_empty());
     assert_eq!(
         records(&state, "admin_agent.refused").len(),
         refused_cases.len()
     );
 
-    // Valid scoped ctl token with finite ttl_secs succeeds once Admin approves.
-    let ok_out = call_approved(
-        &agent,
-        "admin_tokens",
-        json!({
-            "action": "create",
-            "name": "scoped-ctl",
-            "role": "ctl",
-            "ttl_secs": 3600,
-            "scope": { "actions": ["list"] }
-        }),
-    )
-    .await;
-    assert_eq!(ok_out["isError"], false, "{ok_out}");
-    let tok = state
-        .admin_core()
-        .list_tokens()
-        .into_iter()
-        .find(|t| t.name == "scoped-ctl")
-        .expect("expected created scoped ctl token");
-    assert!(tok.expires_at.is_some());
-    assert_eq!(
-        tok.scope.as_ref().map(|s| s.actions.clone()),
-        Some(vec!["list".to_string()])
-    );
+    // No subscriber at any level ever sees a `token_secret` event or a plaintext secret.
+    for (label, rx) in [
+        ("viewer", &mut viewer_rx),
+        ("operator", &mut operator_rx),
+        ("admin", &mut admin_rx),
+        ("default", &mut default_rx),
+    ] {
+        while let Ok(ev) = rx.try_recv() {
+            let raw = serde_json::to_string(&ev).unwrap();
+            assert!(
+                ev.payload["kind"] != "token_secret",
+                "{label} saw token_secret: {raw}"
+            );
+            assert!(!raw.contains("mht_"), "{label} saw a secret: {raw}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1027,16 +907,8 @@ fn validate_admin_tool_args_matrix() {
     validate_ok("admin_connections", json!({ "action": "list" }));
 
     // admin_tokens
-    assert!(
-        validate_err(
-            "admin_tokens",
-            json!({ "action": "create", "role": "worker" })
-        )
-        .contains("'name'")
-    );
-    assert!(
-        validate_err("admin_tokens", json!({ "action": "create", "name": "x" })).contains("'role'")
-    );
+    // `create`/`rotate` are retired: the validator leaves them to the guard, which refuses them.
+    validate_ok("admin_tokens", json!({ "action": "create" }));
     assert!(validate_err("admin_tokens", json!({ "action": "freeze" })).contains("'id'"));
     validate_ok("admin_tokens", json!({ "action": "list" }));
     validate_ok("admin_tokens", json!({}));
@@ -1367,7 +1239,7 @@ async fn full_auto_caps_human_prompts_at_prompter_level_and_uses_enabler_only_wi
         .unwrap();
     assert!(hub.agent().pending_approvals.lock().unwrap().is_empty());
 
-    // Web Admin Agent (`main_tools == false`) NEVER auto-approves even on the same FleetState
+    // Admin API Agent (`main_tools == false`) NEVER auto-approves even on the same FleetState
     // while MainAgentHub is in FullAuto, and mints `internal:admin-agent` rather than `internal:main-agent`.
     let web_agent = AdminAgent::new(state.admin_core(), AdminAgentConfig::default());
     let tg_agent = AdminAgent::new_for_telegram(state.admin_core(), AdminAgentConfig::default());

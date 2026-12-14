@@ -387,7 +387,7 @@ impl TelegramHub {
             }));
         }
 
-        // 3. FleetEvent subscriber (alerts + approval buttons + Web UI sync).
+        // 3. FleetEvent subscriber (alerts + approval buttons + Admin API sync).
         {
             let hub_ev = Arc::clone(&hub);
             let mut fleet_rx = core.subscribe_fleet_events();
@@ -424,7 +424,7 @@ impl TelegramHub {
             }));
         }
 
-        // 4. Web AdminAgent redacted `events_tx` subscriber ONLY for approval sync (NEVER `admin_events_tx`).
+        // 4. HTTP-facing AdminAgent redacted `events_tx` subscriber ONLY for approval sync (NEVER `admin_events_tx`).
         if let Some(wa) = web_agent {
             let hub_wa = Arc::clone(&hub);
             spawned.push(hub_wa.spawn_web_agent_sync_task(wa, shutdown_rx.clone()));
@@ -544,7 +544,7 @@ impl TelegramHub {
         })
     }
 
-    /// Attaches the web UI's `AdminAgent` after construction so `/approvals` and approval sync
+    /// Attaches the Admin API's `AdminAgent` after construction so `/approvals` and approval sync
     /// observe its redacted `events_tx` stream (never `admin_events_tx`).
     pub fn attach_web_agent(self: &Arc<Self>, web_agent: Arc<AdminAgent>) {
         let mut slot = self.web_agent.write().expect("web_agent lock poisoned");
@@ -1406,7 +1406,7 @@ impl TelegramHub {
         Ok(sent_to)
     }
 
-    /// Synchronizes an external approval/enrollment resolution (e.g. from Web UI) by removing
+    /// Synchronizes an external approval/enrollment resolution (e.g. from the Admin API) by removing
     /// stale nonces and editing the corresponding Telegram message(s).
     pub async fn sync_external_resolution(
         &self,

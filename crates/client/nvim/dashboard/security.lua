@@ -71,7 +71,7 @@ function M.build_security_sections(inner_w, state, ctx)
       lines = function()
         return {
           { { '' } },
-          { { 'Read-only summary. Secrets are never shown here; manage via Web Admin / CLI.', 'CommentFg' } },
+          { { 'Read-only summary. Secrets are never shown here; manage via the Admin API / CLI.', 'CommentFg' } },
         }
       end,
     },

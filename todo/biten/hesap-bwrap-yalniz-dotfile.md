@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Hesap İzolasyonu: `bwrap` Varsayılan Olarak Yalnız Dotfile Yönlendirmesi (tmpfs Yok)
 
 - **Durum:** uygulandı 2026-12-13 (varsayılan `dotfiles`, `settings.json` `"account_isolation": "strict"` ile eski davranış) — taşınabilir: `todo/biten/`

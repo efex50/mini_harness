@@ -74,16 +74,11 @@ pub fn scope_rule<'a>(method: &str, path: &'a str) -> ScopeRule<'a> {
     };
     let segs: Vec<&'a str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     match (method, segs.as_slice()) {
-        ("GET", ["session"]) | ("POST", ["login" | "logout" | "reauth"]) => ScopeRule::Open,
-        ("GET", ["totp", "status"]) | ("POST", ["totp", "enroll" | "confirm" | "disable"]) => {
-            ScopeRule::Open
-        }
         ("GET", ["runbooks"] | ["runbooks", _]) => ScopeRule::Open,
         ("GET", ["workers"] | ["inventory"] | ["usage"] | ["device-owners"]) => ScopeRule::Filtered,
         ("POST", ["exec"] | ["runbooks", _, "run"]) => ScopeRule::Filtered,
         ("GET", ["workers", "install-command"]) => ScopeRule::Deny,
         (_, ["workers", id, ..]) => ScopeRule::Worker(id),
-        ("POST", ["tunnels"] | ["tunnels", "vnc" | "rdp"]) => ScopeRule::BodyWorker("worker"),
         ("POST", ["device-owners"]) => ScopeRule::BodyWorker("worker_id"),
         ("POST", ["files", "copy"]) => ScopeRule::CopyBoth,
         ("GET", ["exec", id] | ["exec", id, "stream"]) | ("POST", ["exec", id, "cancel"]) => {
@@ -110,24 +105,17 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         .collect();
     match (method, segs.as_slice()) {
         // Explicit allowlist of known read routes.
-        ("GET" | "HEAD" | "OPTIONS", _) if path == "/" => AdminLevel::Viewer,
         (
             "GET" | "HEAD" | "OPTIONS",
             [
-                "session" | "overview" | "connections" | "tokens" | "audit" | "events" | "workers"
-                | "tasks" | "runbooks" | "stats" | "settings" | "inventory" | "usage"
-                | "device-owners",
+                "overview" | "connections" | "tokens" | "audit" | "events" | "workers" | "tasks"
+                | "runbooks" | "stats" | "settings" | "inventory" | "usage" | "device-owners",
             ]
             | ["tokens", "presets"]
-            | ["totp", "status"]
             | ["tasks", _]
             | ["runbooks", _]
             | ["agent", "config" | "stream"],
         ) if path.starts_with("/api/") => AdminLevel::Viewer,
-        ("POST", ["logout"] | ["reauth"] | ["totp", "enroll" | "confirm" | "disable"]) => {
-            AdminLevel::Viewer
-        }
-        ("DELETE", ["totp", _]) => AdminLevel::Admin,
         ("POST", ["agent", "prompt" | "cancel" | "reset" | "approve"]) => AdminLevel::Operator,
         ("POST", ["connections", _, "disconnect"]) => AdminLevel::Operator,
         // Worker inventory: tag/notes editing and lifecycle actions are operator; shutdown and
@@ -165,11 +153,8 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
         // R8: jobs run commands, so even listing them is operator.
         ("GET", ["jobs"]) | ("POST", ["jobs"]) | ("DELETE", ["jobs", _]) => AdminLevel::Operator,
         ("POST", ["workers", _, "inventory"]) => AdminLevel::Operator,
-        // R1: raw tunnels are operator (desktop ports are raised to admin in the handler); the
-        // browser VNC/RDP tickets fall through to admin.
-        ("GET", ["tunnels"]) | ("POST", ["tunnels"]) | ("DELETE", ["tunnels", _]) => {
-            AdminLevel::Operator
-        }
+        // Manage tunnels opened through native fleet forwarding.
+        ("GET", ["tunnels"]) | ("DELETE", ["tunnels", _]) => AdminLevel::Operator,
         ("DELETE", ["workers", _]) => AdminLevel::Admin,
         ("POST", ["workers", _, "leases"]) | ("DELETE", ["workers", _, "leases", _]) => {
             AdminLevel::Admin
@@ -185,11 +170,8 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
                 "freeze" | "unfreeze" | "revoke" | "reactivate",
             ],
         ) => AdminLevel::Admin,
-        ("POST", ["workers", _, "shell", "ticket"]) => AdminLevel::Admin,
         ("POST", ["workers", _, "files", "upload"]) => AdminLevel::Admin,
         ("POST", ["files", "copy"]) => AdminLevel::Admin,
-        ("GET", ["workers", _, "shell"]) => AdminLevel::Admin,
-        ("GET" | "HEAD" | "OPTIONS", ["workers", _, "shells"]) => AdminLevel::Admin,
         ("GET" | "HEAD" | "OPTIONS", ["recordings"] | ["recordings", _]) => AdminLevel::Admin,
         ("POST", ["tokens"] | ["tokens", _, "freeze" | "unfreeze" | "revoke" | "renew"]) => {
             AdminLevel::Admin
@@ -200,7 +182,7 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             "GET",
             [
                 "main",
-                "prompt" | "history" | "memory" | "handoffs" | "designs" | "stream",
+                "prompt" | "history" | "memory" | "handoffs" | "designs",
             ]
             | ["provision"]
             | ["projects"]
@@ -294,8 +276,6 @@ mod tests {
             ("POST", "/api/jobs"),
             ("POST", "/api/enroll"),
             ("POST", "/api/tasks/t/rerun"),
-            ("DELETE", "/api/totp/cli:admin"),
-            ("DELETE", "/api/totp/cli%3Aadmin"),
             ("GET", "/api/brand-new"),
         ] {
             assert_eq!(scope_rule(m, p), ScopeRule::Deny, "{m} {p}");
@@ -317,20 +297,10 @@ mod tests {
             ("GET", "/api/agent/config", Viewer),
             ("GET", "/api/events", Viewer),
             ("GET", "/api/agent/stream", Viewer),
-            ("GET", "/", Viewer),
-            ("GET", "/api/session", Viewer),
             ("GET", "/api/unknown/future", Admin),
             ("GET", "/overview", Admin),
             ("GET", "/api/tokens/extra", Admin),
             ("GET", "/api/agent/secret", Admin),
-            ("POST", "/api/logout", Viewer),
-            ("POST", "/api/reauth", Viewer),
-            ("GET", "/api/totp/status", Viewer),
-            ("POST", "/api/totp/enroll", Viewer),
-            ("POST", "/api/totp/confirm", Viewer),
-            ("POST", "/api/totp/disable", Viewer),
-            ("DELETE", "/api/totp/cli%3Aadmin", Admin),
-            ("POST", "/api/totp/other", Admin),
             ("POST", "/api/agent/prompt", Operator),
             ("POST", "/api/agent/cancel", Operator),
             ("POST", "/api/agent/reset", Operator),
@@ -391,10 +361,6 @@ mod tests {
             ("POST", "/api/workers/w1/revoke", Admin),
             ("POST", "/api/workers/w1/reactivate", Admin),
             ("GET", "/api/workers/w1/freeze", Admin),
-            ("POST", "/api/workers/w1/shell/ticket", Admin),
-            ("GET", "/api/workers/w1/shell", Admin),
-            ("GET", "/api/workers/w1/shells", Admin),
-            ("POST", "/api/workers/w1/shells", Admin),
             ("GET", "/api/recordings", Admin),
             ("GET", "/api/recordings/s-1-1700000000000", Admin),
             ("POST", "/api/recordings", Admin),
@@ -425,10 +391,7 @@ mod tests {
             ("DELETE", "/api/approvals/ap-1", Admin),
             ("POST", "/api/approvals/ap-1/x", Admin),
             ("GET", "/api/tunnels", Operator),
-            ("POST", "/api/tunnels", Operator),
             ("DELETE", "/api/tunnels/tn-1", Operator),
-            ("POST", "/api/tunnels/vnc", Admin),
-            ("POST", "/api/tunnels/rdp", Admin),
             ("PUT", "/api/tunnels/tn-1", Admin),
             ("GET", "/api/inventory", Viewer),
             ("GET", "/api/usage", Viewer),
@@ -474,7 +437,6 @@ mod tests {
             ("POST", "/api/main/schedules", Admin),
             ("GET", "/api/main/prompt", Operator),
             // Unknown mutating routes fail closed to admin.
-            ("POST", "/api/shell", Admin),
             ("DELETE", "/api/tokens/tk_ab", Admin),
             ("PUT", "/api/agent/prompt", Admin),
         ];
@@ -485,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn accounts_and_main_config_routes_are_admin_and_deny_scoped_sessions() {
+    fn accounts_and_main_config_routes_are_admin_and_deny_scoped_principals() {
         for (m, p) in [
             ("GET", "/api/accounts"),
             ("PATCH", "/api/accounts/strategy"),
@@ -500,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn project_policy_routes_are_admin_and_deny_scoped_sessions() {
+    fn project_policy_routes_are_admin_and_deny_scoped_principals() {
         for p in [
             "/api/projects/p/escape/net_policy",
             "/api/projects/p/escape/podman_policy",
@@ -511,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn pairing_and_enroll_routes_deny_scoped_sessions() {
+    fn pairing_and_enroll_routes_deny_scoped_principals() {
         for (m, p) in [
             ("GET", "/api/enroll"),
             ("POST", "/api/enroll"),

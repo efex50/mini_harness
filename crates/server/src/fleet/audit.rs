@@ -48,12 +48,13 @@ pub enum AuditOutcome {
 /// Who performed an audited action.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditActor {
-    /// Token id (`tok_…`, `cli:…`, `internal:…`) or `admin-web` for cookie sessions.
+    /// Token id (`tok_…`, `cli:…`, `internal:…`); old records may carry the historical
+    /// `admin-web` label from retired cookie sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_name: Option<String>,
-    /// Role / channel: `worker`, `client`, `ctl`, `admin_web`, `admin_agent`, `system`.
+    /// Role / channel: `worker`, `client`, `ctl`, `admin_web` (Admin HTTP API requests; legacy label), `admin_agent`, `system`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

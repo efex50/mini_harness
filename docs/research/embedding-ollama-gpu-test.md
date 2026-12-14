@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Ollama + iGPU üzerinde Bilge-embedding-1B gömme testi
 
 Tarih: 2026-12-12. Ortam: Ollama 0.34.2, AMD Radeon 680M (gfx1035, RADV REMBRANDT), Vulkan.

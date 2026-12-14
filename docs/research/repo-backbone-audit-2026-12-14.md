@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Repo Backbone Audit (2026-12-14)
 
 > Read-only audit by a coder middle manager (codex gpt-6.2-sol) with 5 parallel fast subagents (Claude Haiku, AGY Gemini Hydrogen, Codex). Feeds `todo/açık/repo-omurga-redesign.md`. Line numbers refer to commit `8d4d6c3`.

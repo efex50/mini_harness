@@ -291,7 +291,7 @@ function M.build_projects_sections(inner_w, state, ctx)
         for _, l in ipairs(ui.table(tbl, inner_w, 'ExBlue')) do
           lines[#lines + 1] = l
         end
-        lines[#lines + 1] = { { 'Read-only here; change via Web Admin or the /settings slash command.', 'CommentFg' } }
+        lines[#lines + 1] = { { 'Read-only here; change via the /settings slash command or the Admin API.', 'CommentFg' } }
         return lines
       end,
     },

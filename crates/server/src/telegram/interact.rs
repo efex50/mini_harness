@@ -169,7 +169,7 @@ pub enum TakeOutcome {
     InvalidData,
 }
 
-/// External resolution target for synchronizing Web UI / backend resolutions back to Telegram.
+/// External resolution target for synchronizing Admin API / backend resolutions back to Telegram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalTarget<'a> {
     WorkerApproval(&'a str),
@@ -426,7 +426,7 @@ impl InteractionStore {
         out
     }
 
-    /// Removes all pending entries matching `target` (e.g. when resolved in the Web UI),
+    /// Removes all pending entries matching `target` (e.g. when resolved through the Admin API),
     /// returning `(chat_id, message_id, base_html)` for each message to edit.
     pub fn remove_by_external(&self, target: ExternalTarget<'_>) -> Vec<(i64, i64, String)> {
         self.mark_resolved(target);

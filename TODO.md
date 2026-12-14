@@ -1,8 +1,8 @@
 # TODO
 
-> Son güncelleme: 2026-12-11 (`main`). Tüm işler tekil dosyalar hâlinde [`todo/`](todo/info.md) dizinine taşınmıştır. Kurallar, adlandırma ve dosya şablonu için **[`todo/info.md`](todo/info.md)** dosyasını oku.
+> Son güncelleme: 2026-12-14 (`main`). Tüm işler tekil dosyalar hâlinde [`todo/`](todo/info.md) dizinine taşınmıştır. Kurallar, adlandırma ve dosya şablonu için **[`todo/info.md`](todo/info.md)** dosyasını oku.
 >
-> **Tamamlanan ana fazlar (arşivden düşüldü):** Orchestrator Faz 1–7 (`ScopeSet`, Subagent Escalation, Worker→Server→Human Escalation, `MainAgent`, `ProvisionBroker`, Projects/Middle Manager, İzole Skill Sistemi Faz 5b, Workflow Core + Design Loop Faz 6/6b), Telegram Bot API Faz 1–7 (`ToolGroup::Telegram`, medya deposu, `agy` izole geçici dizin ses transkripti, `/mode` + `MainApprovalMode`, event-driven handoff completion trigger, `schedule`), Neovim Admin TUI, Web Envanter/Usage/TOTP 2FA, 1. Dalga Godfile bölmesi (`server.rs`, `nvim_bridge.rs`, `worker.rs`, `api.rs`, `repl.rs`), `architecture.md` güncellemesi ve `mini_harness -h agent`.
+> **Tamamlanan ana fazlar (arşivden düşüldü):** Orchestrator Faz 1–7 (`ScopeSet`, Subagent Escalation, Worker→Server→Human Escalation, `MainAgent`, `ProvisionBroker`, Projects/Middle Manager, İzole Skill Sistemi Faz 5b, Workflow Core + Design Loop Faz 6/6b), Telegram Bot API Faz 1–7 (`ToolGroup::Telegram`, medya deposu, `agy` izole geçici dizin ses transkripti, `/mode` + `MainApprovalMode`, event-driven handoff completion trigger, `schedule`), Neovim Admin TUI, Web UI’nin kaldırılması (2026-12-14, kaynak `web` dalında), bearer kimlik doğrulamalı Admin HTTP/SSE API, 1. Dalga Godfile bölmesi (`server.rs`, `nvim_bridge.rs`, `worker.rs`, `api.rs`, `repl.rs`), `architecture.md` güncellemesi ve `mini_harness -h agent`.
 
 ---
 
@@ -10,7 +10,6 @@
 
 ### [`todo/açık/`](todo/açık/) — Aktif İşler & Canlı Doğrulama
 - [Repo Omurga Redesign: Merkezi Kayıtlar, Ortak Trait'ler, Kendiliğinden Yayılan Özellikler (SIRADAKİ İŞ)](todo/açık/repo-omurga-redesign.md)
-- [OIDC / SSO Canlı Doğrulama](todo/açık/oidc-sso-canli-dogrulama.md)
 - [Gerçek Backend Canlı Doğrulama](todo/açık/gercek-backend-canli-dogrulama.md)
 - [Ajan Mesaj Kuyruğu Revizyonu: Kuyruk + Anında Mesaj + Otomatik Okuma + Bitirmeden Önce Kontrol](todo/açık/ajan-mesaj-kuyrugu-ve-aninda-mesaj.md)
 - [Script Tabanlı Araç Çağrısı ("Code Mode") — `run_script`](todo/açık/script-tabanli-arac-cagrisi-code-mode.md)
@@ -37,7 +36,8 @@
 - [Web Araştırma & Tarayıcı Subagent'ı](todo/biten/web-arastirma-tarayici-subagent.md)
 - [Telegram Middle Manager Kanalı, Proje Yöneticisi Mesaj Yetkisi & `/projects` Yönetimi](todo/biten/telegram-middle-manager-kanali-ve-projects.md)
 - [Hesap Önceliği (`priority`) ve Canlı Kota Bazlı Seçim (`highest_quota`)](todo/biten/hesap-onceligi-ve-canli-kota-secimi.md)
-- [UI Güncellemesi (Web & Neovim)](todo/biten/ui-guncellemesi-web-ve-neovim.md)
+- [UI Güncellemesi (Web & Neovim)](todo/biten/ui-guncellemesi-web-ve-neovim.md) *(Web UI sonradan kaldırıldı; tarihsel kayıt)*
+- [OIDC / SSO Canlı Doğrulama (iptal: özellik kaldırıldı)](todo/biten/oidc-sso-canli-dogrulama.md)
 - [Auto-Compact İyileştirmesi](todo/biten/auto-compact-iyilestirmesi.md)
 - [Çoklu Hesap Profilleri & Kota Failover](todo/biten/coklu-hesap-profilleri-ve-kota-failover.md)
 - [Dinamik Rol & Backend Oto-Seçici](todo/biten/dinamik-rol-ve-backend-oto-secici.md)

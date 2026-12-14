@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Faz 4d — Eşleştirme Kodu (`worker --pair`)
 
 - **Durum:** tamamlandı

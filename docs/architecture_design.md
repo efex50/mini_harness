@@ -1,8 +1,8 @@
 # `mini_harness` — Mimari Tasarım Özeti
 
-> Güncelleme: 2026-12-03. Bu belge üst düzey tasarımı ve gerekçeleri özetler. Ayrıntılar için [`../architecture.md`](../architecture.md) ve aşağıdaki crate belgelerine bakın.
+> Güncelleme: 2026-12-14. Bu belge üst düzey tasarımı ve gerekçeleri özetler. Ayrıntılar için [`../architecture.md`](../architecture.md) ve aşağıdaki crate belgelerine bakın.
 
-`mini_harness`, **Agent Client Protocol (ACP v1)** üzerinden AI ajanlarıyla (`agy`/Gemini, Claude, OpenCode, özel komut) konuşan ve onlara **MCP stdio** üzerinden ortak tool'lar sunan bir Rust harness'ıdır. Aynı kod tabanı bir **Fleet/RMM** sistemi (merkezi sunucu, worker daemon'ları, web paneli) içerir.
+`mini_harness`, **Agent Client Protocol (ACP v1)** üzerinden AI ajanlarıyla (`agy`/Gemini, Claude, OpenCode, özel komut) konuşan ve onlara **MCP stdio** üzerinden ortak tool'lar sunan bir Rust harness'ıdır. Aynı kod tabanı bir **Fleet/RMM** sistemi (merkezi sunucu, worker daemon'ları, bearer kimlik doğrulamalı Admin HTTP/SSE API) içerir.
 
 ---
 
@@ -18,7 +18,7 @@ Cargo workspace: kök `mini_harness` facade paketi (birleşik CLI + `mini_harnes
 | `harness-agent` | lib | ACP istemcisi, backend'ler, MCP, subagent/roller, ayarlar, geçmiş | [ARCHITECTURE.md](../crates/harness-agent/ARCHITECTURE.md) |
 | `worker` | lib + bin | Tam worker daemon (ACP ve PTY opsiyonel feature) | [ARCHITECTURE.md](../crates/worker/ARCHITECTURE.md) |
 | `worker-lite` | bin | ACP ve PTY içermeyen hafif worker | [ARCHITECTURE.md](../crates/worker-lite/ARCHITECTURE.md) |
-| `server` | lib + bin | Fleet hub, uzak ACP köprüsü, admin HTTP/web paneli | [ARCHITECTURE.md](../crates/server/ARCHITECTURE.md) |
+| `server` | lib + bin | Fleet hub, uzak ACP köprüsü, bearer kimlik doğrulamalı Admin HTTP/SSE | [ARCHITECTURE.md](../crates/server/ARCHITECTURE.md) |
 | `client` | lib + bin | Neovim UI/bridge, terminal REPL, one-shot, fleet CLI | [ARCHITECTURE.md](../crates/client/ARCHITECTURE.md) |
 
 Bağımlılık kuralları:
@@ -69,7 +69,7 @@ Tasarım ve uygulama durumu: [`nvim_repl_ui_plan.md`](nvim_repl_ui_plan.md). `ra
 ```mermaid
 flowchart LR
     Ctl["fleet CLI (ctl)"] --> Server
-    Web["Web paneli"] --> Server["server (fleet hub)"]
+    Admin["Neovim ve betikler (Admin HTTP/SSE)"] --> Server["server (fleet hub)"]
     W["worker"] -->|dışa bağlantı| Server
     WL["worker-lite"] -->|dışa bağlantı| Server
 ```
@@ -88,8 +88,8 @@ Hedef, kullanılabilir varsayılanlar ve değişmeyen bir taban güvenliktir; s�
 Taban kurallar:
 
 - Sırlar hash'li saklanır ve log'a yazılmaz.
-- Admin paneli varsayılan olarak loopback dinler; loopback dışında TLS gerekir.
-- Admin agent süresiz veya sınırsız kullanımlı token açamaz.
+- Admin HTTP dinleyicisi varsayılan olarak loopback’e bağlanır. API, bearer kimlik doğrulaması, RBAC ve grup kapsamı uygular.
+- Admin Agent’ın `admin_tokens` aracı token oluşturma veya döndürme işlemi sunmaz. Onaylı tek makinelik provisioning isteğinin aktivasyon sırrını bir Admin bearer istemcisi teslim alır.
 - Audit log açıktır.
 
 Sınır bazında mekanizmalar için [`../architecture.md`](../architecture.md) belgesine bakın.

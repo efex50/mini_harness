@@ -137,7 +137,7 @@ pub fn main_tool_schemas() -> Vec<Value> {
         .collect();
     out.push(schema(
         "admin_tokens",
-        "List authentication tokens (read-only); `effective_status` says whether a token still works. Tokens are managed by humans in the Web UI.",
+        "List authentication tokens (read-only); `effective_status` says whether a token still works. Tokens are managed by humans through the Admin API.",
         &["list"],
         json!({}),
     ));
@@ -161,11 +161,10 @@ pub fn main_tool_schemas() -> Vec<Value> {
         &["request", "status", "cancel"],
         json!({
             "id": string,
-            "kind": { "type": "string", "enum": ["worker", "worker_batch", "reactivate"] },
+            "kind": { "type": "string", "enum": ["worker", "reactivate"] },
             "name": string,
             "profile": { "type": "string", "enum": ["restricted", "full"] },
             "tags": strings,
-            "max_uses": integer,
             "worker_id": string,
             "ttl_secs": integer,
             "note": string
@@ -182,7 +181,6 @@ pub fn main_tool_schemas() -> Vec<Value> {
         json!({
             "mode": { "type": "string", "enum": ["source", "binary"] },
             "pull": { "type": "boolean" },
-            "build_web": { "type": "boolean" },
             "source": string,
             "sha256": string,
             "worker_lite_source": string,
@@ -191,7 +189,7 @@ pub fn main_tool_schemas() -> Vec<Value> {
     ));
     out.push(schema(
         "project",
-        "Inspect and manage projects. Permissions and escape rules are set only by a human in the Web UI. `approvals_list` shows pending approvals with their IDs; `annotate` adds your recommendation to a pending worker approval (`ap-*`); you cannot approve it.",
+        "Inspect and manage projects. Permissions and escape rules are set only by a human through the Admin API. `approvals_list` shows pending approvals with their IDs; `annotate` adds your recommendation to a pending worker approval (`ap-*`); you cannot approve it.",
         &["list", "show", "create", "pause", "archive", "annotate", "approvals_list"],
         json!({
             "id": string,
@@ -416,7 +414,6 @@ struct ProvisionArgs {
     profile: Profile,
     #[serde(default)]
     tags: Vec<String>,
-    max_uses: Option<u32>,
     worker_id: Option<String>,
     ttl_secs: Option<u64>,
     #[serde(default)]
@@ -432,6 +429,9 @@ struct UpdateArgs {
     mode: Option<String>,
     #[serde(default)]
     pull: bool,
+    /// Retired no-op, still accepted so stale prompts do not fail `deny_unknown_fields`.
+    #[serde(default)]
+    #[allow(dead_code)]
     build_web: Option<bool>,
     source: Option<String>,
     sha256: Option<String>,
@@ -448,7 +448,7 @@ impl UpdateArgs {
         match self.mode.as_deref() {
             Some("source") => Ok(UpdateMode::Source {
                 pull: self.pull,
-                build_web: self.build_web.unwrap_or(true),
+                build_web: false,
             }),
             Some("binary") => Ok(UpdateMode::Binary {
                 source: need(&self.source, "source")?.to_string(),
@@ -600,18 +600,11 @@ impl MainAgentHub {
                         profile: a.profile,
                         tags: a.tags,
                     },
-                    "worker_batch" => ProvisionKind::WorkerBatch {
-                        profile: a.profile,
-                        tags: a.tags,
-                        max_uses: a
-                            .max_uses
-                            .ok_or_else(|| anyhow!("`max_uses` is required"))?,
-                    },
                     "reactivate" => ProvisionKind::Reactivate {
                         worker_id: need(&a.worker_id, "worker_id")?.to_string(),
                     },
                     other => bail!(
-                        "unknown provision kind `{other}`; ctl, client and admin tokens are created in the Tokens UI"
+                        "unknown provision kind `{other}`; worker batches are retired; ctl, client and admin tokens are created by a human through the Admin API"
                     ),
                 };
                 broker

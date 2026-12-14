@@ -253,7 +253,7 @@ pub fn is_addressed_to_bot(msg: &Message, bot_id: Option<i64>, bot_username: Opt
     reply_to_bot || bot_username.is_some_and(|bn| !mention_ranges(raw, bn).is_empty())
 }
 
-/// Lowest level that may run `cmd`; mirrors the Web API's role table.
+/// Lowest level that may run `cmd`; mirrors the Admin API's role table.
 fn required_level(cmd: &ParsedCommand) -> AdminLevel {
     match cmd {
         ParsedCommand::Ignore
@@ -802,7 +802,7 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                     principal.chat_id,
                     principal.thread_id,
                     reply_to,
-                    "Use the Web UI.".to_string(),
+                    "Manage tokens in Neovim or through the Admin API.".to_string(),
                     None,
                 )
                 .await;
@@ -3028,12 +3028,12 @@ async fn resolve_taken_interaction(
                     let _ = hub
                         .answer_callback(callback_id, Some(verb.to_string()), false)
                         .await;
-                    // The secret is only ever claimed from the Web UI or an admin client.
+                    // The secret is only ever claimed by an Admin bearer client (e.g. Neovim).
                     let next = if approve {
                         let id = hub.safe_html(&id);
                         format!(
-                            "\nApproved. Claim at <code>&lt;web&gt;/provision/{id}</code> or \
-                             <code>/provision claim {id}</code> within 15 min."
+                            "\nApproved. Claim with <code>/provision claim {id}</code> in \
+                             Neovim within 15 min."
                         )
                     } else {
                         String::new()

@@ -11,18 +11,18 @@ pub const TELEGRAM_TOOL_NAME: &str = "telegram";
 pub const INBOX_TOOL_NAME: &str = harness_agent::tools::INBOX_TOOL;
 /// Set when a Telegram bridge exists, so `admin-mcp` lists the `telegram` tool.
 pub const ADMIN_MCP_TELEGRAM_ENV: &str = "MINI_HARNESS_ADMIN_MCP_TELEGRAM";
-pub const AGENT_MAX_TOKEN_TTL_SECS: u64 = 30 * 86_400;
 
 /// Options controlling which tools and actions are exposed by `admin-mcp`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdminMcpOptions {
-    /// When true, omits secret-creating/rotating actions (`create`, `rotate`) from `admin_tokens`.
+    /// Retained for `admin-mcp --telegram-safe` compatibility: `admin_tokens` never exposes
+    /// secret-creating/rotating actions (`create`, `rotate`) to any agent, so this is a no-op.
     pub telegram_safe: bool,
     /// When true, exposes the `ask_human` tool backed by `TelegramHub::ask`.
     pub with_ask_human: bool,
 }
 
-/// Returns the JSON schemas for the web-only Server Main Agent MCP tools.
+/// Returns the JSON schemas for the Server Main Agent MCP tools.
 ///
 /// Intentionally excludes any server shell or server filesystem read/write tools.
 pub fn admin_tool_schemas() -> Vec<Value> {
@@ -31,78 +31,21 @@ pub fn admin_tool_schemas() -> Vec<Value> {
 
 /// Returns the JSON schemas for the Server Main Agent MCP tools according to `opts`.
 pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value> {
-    let token_actions: Value = if opts.telegram_safe {
-        json!(["list", "freeze", "unfreeze", "revoke"])
-    } else {
-        json!(["list", "create", "freeze", "unfreeze", "revoke"])
-    };
-    let token_desc = if opts.telegram_safe {
-        "Manage mini_harness authentication tokens: list tokens, freeze, unfreeze, or revoke an existing token. Token creation and rotation are disabled in Telegram sessions; direct operators to the Web UI."
-    } else {
-        "Manage mini_harness authentication tokens: list tokens, create a new managed token, freeze, unfreeze, or revoke an existing token. Note: when action='create', the plaintext secret is delivered directly to the operator web UI and is NOT returned to the model."
-    };
     let mut schemas = vec![
         json!({
             "name": "admin_tokens",
-            "description": token_desc,
+            "description": "Manage mini_harness authentication tokens: list tokens, freeze, unfreeze, or revoke an existing token. Agents cannot create or rotate tokens; a human admin creates them through the bearer Admin API.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": token_actions,
-                        "description": if opts.telegram_safe {
-                            "Token action: 'list' (default), 'freeze', 'unfreeze', or 'revoke'."
-                        } else {
-                            "Token action: 'list' (default), 'create', 'freeze', 'unfreeze', or 'revoke'."
-                        }
+                        "enum": ["list", "freeze", "unfreeze", "revoke"],
+                        "description": "Token action: 'list' (default), 'freeze', 'unfreeze', or 'revoke'."
                     },
                     "id": {
                         "type": "string",
                         "description": "Token ID (e.g. 'tk_...' or 'cli:worker') required for 'freeze', 'unfreeze', and 'revoke'."
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "Human-readable token label (1..=64 chars) required for 'create'."
-                    },
-                    "role": {
-                        "type": "string",
-                        "enum": ["worker", "client", "ctl"],
-                        "description": "Token role ('worker', 'client', or 'ctl') required for 'create'."
-                    },
-                    "ttl_secs": {
-                        "type": "integer",
-                        "minimum": 60,
-                        "maximum": AGENT_MAX_TOKEN_TTL_SECS,
-                        "description": "REQUIRED lifetime in seconds for 'create' (60..=2592000, max 30 days). Never-expiring/unlimited tokens can only be created by a human admin in the Tokens panel with the debug confirmation."
-                    },
-                    "max_uses": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "description": "Optional finite use limit (1..=100) for worker activation tokens, default 1. Unlimited-use tokens are forbidden for the agent."
-                    },
-                    "scope": {
-                        "type": "object",
-                        "description": "Scope for 'create' (ctl tokens only). scope.actions (non-empty) is REQUIRED when role='ctl' (agent cannot create unscoped allow-all ctl tokens).",
-                        "properties": {
-                            "workers": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "Worker selector terms the token may target, e.g. 'w-1' or 'tag:web'."
-                            },
-                            "actions": {
-                                "type": "array",
-                                "items": { "type": "string", "enum": ["list", "exec", "tool", "prompt", "cancel", "files", "files.write"] },
-                                "description": "Permitted fleet actions. NOTE: 'prompt' lets the worker's agent use shell/edit tools, so it effectively implies exec-level power."
-                            },
-                            "tools": {
-                                "type": "array",
-                                "items": { "type": "string", "enum": ["ls", "read", "edit", "shell", "search", "subagent", "fleet"] },
-                                "description": "Optional allowlist of harness tools usable via fleet/tool. Empty = all tools the actions allow. 'shell' via fleet/tool additionally requires the 'exec' action."
-                            }
-                        },
-                        "additionalProperties": false
                     }
                 },
                 "additionalProperties": false
@@ -607,8 +550,8 @@ mod tests {
         }
 
         let tokens_desc = schemas[0]["description"].as_str().unwrap().to_lowercase();
-        assert!(tokens_desc.contains("not returned to the model"));
-        assert!(tokens_desc.contains("operator"));
+        assert!(tokens_desc.contains("cannot create or rotate"));
+        assert!(!tokens_desc.contains("web ui"));
     }
 
     #[test]

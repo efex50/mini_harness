@@ -2,19 +2,8 @@ use super::*;
 
 /// Audit actor for an authenticated admin request: channel, token id/name and admin level.
 pub(super) fn admin_actor(identity: &AdminIdentity, peer: SocketAddr) -> AuditActor {
-    let role = match identity.kind {
-        AuthKind::Bearer => "admin_bearer",
-        AuthKind::Cookie { .. } => "admin_web",
-    };
-    principal_actor(role, &identity.principal, peer)
-}
-
-pub(super) fn principal_actor(
-    role: &str,
-    principal: &AdminPrincipal,
-    peer: SocketAddr,
-) -> AuditActor {
-    AuditActor::new(role)
+    let principal = &identity.principal;
+    AuditActor::new("admin_bearer")
         .token(principal.token_id.clone(), principal.token_name.clone())
         .admin_level(principal.level.as_str())
         .peer(peer)
@@ -28,10 +17,6 @@ pub(super) fn admin_audit_action(method: &str, path: &str) -> (String, Option<St
         .filter(|s| !s.is_empty())
         .collect();
     match segs.as_slice() {
-        ["tunnels"] if method == "POST" => ("tunnel.request".to_string(), None),
-        ["tunnels", kind @ ("vnc" | "rdp")] if method == "POST" => {
-            (format!("tunnel.{kind}.ticket"), None)
-        }
         ["tunnels", id] if method == "DELETE" => {
             ("tunnel.kill".to_string(), Some((*id).to_string()))
         }
@@ -49,9 +34,6 @@ pub(super) fn admin_audit_action(method: &str, path: &str) -> (String, Option<St
         }
         ["tokens", id, op] => (format!("token.{op}"), Some((*id).to_string())),
         ["connections", id, op] => (format!("conn.{op}"), Some(format!("conn:{id}"))),
-        ["workers", id, "shell", "ticket"] if method == "POST" => {
-            ("shell.ticket".to_string(), Some((*id).to_string()))
-        }
         ["workers", id, "files", "upload"] if method == "POST" => {
             ("file.upload".to_string(), Some((*id).to_string()))
         }
@@ -169,15 +151,6 @@ pub(super) fn admin_audit_action(method: &str, path: &str) -> (String, Option<St
         ["projects", id] if method == "DELETE" => {
             ("project.delete".to_string(), Some((*id).to_string()))
         }
-        ["logout"] => ("admin.logout".to_string(), None),
-        ["reauth"] => ("admin.reauth".to_string(), None),
-        ["totp", "enroll"] if method == "POST" => ("totp.enroll.start".to_string(), None),
-        ["totp", "confirm"] if method == "POST" => ("totp.enroll".to_string(), None),
-        ["totp", "disable"] if method == "POST" => ("totp.disable".to_string(), None),
-        ["totp", subject] if method == "DELETE" => (
-            "totp.admin_reset".to_string(),
-            Some(percent_decode(subject)),
-        ),
         _ => (
             format!("admin.{}", segs.join("."))
                 .trim_end_matches('.')

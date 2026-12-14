@@ -262,7 +262,7 @@ impl AdminAgent {
             .unwrap_or(Value::Null))
     }
 
-    /// Creates a Telegram-isolated `AdminAgent` with secret creation disabled,
+    /// Creates a Telegram-isolated `AdminAgent`,
     /// `seed_autoapprove_setting: false`, `autoapprove: false`, and `ask_human` enabled.
     pub fn new_for_telegram(admin: AdminCore, mut cfg: AdminAgentConfig) -> Arc<Self> {
         cfg.autoapprove = false;
@@ -270,7 +270,7 @@ impl AdminAgent {
         Self::new(admin, cfg)
     }
 
-    /// Number of active subscribers on the privileged `admin_events_tx` secret stream.
+    /// Number of active subscribers on the privileged `admin_events_tx` stream (Admin-level).
     pub fn admin_events_receiver_count(&self) -> usize {
         self.admin_events_tx.receiver_count()
     }
@@ -289,35 +289,10 @@ impl AdminAgent {
         let _ = self.admin_events_tx.send(ev);
     }
 
-    pub(super) fn emit_secret(&self, full: Value, redacted: Value) -> bool {
-        if !self.cfg.policy.allow_token_create {
-            return false;
-        }
-        let mut buf = lock_or_recover(&self.events_buf, "events_buf");
-        let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
-        let ts_ms = now_ms();
-        let turn = self.current_turn.load(Ordering::SeqCst);
-        let full_ev = AdminAgentEvent {
-            id,
-            ts_ms,
-            turn,
-            payload: full,
-        };
-        let redacted_ev = AdminAgentEvent {
-            id,
-            ts_ms,
-            turn,
-            payload: redacted,
-        };
-        push_ring_event(&mut buf, redacted_ev.clone());
-        let _ = self.events_tx.send(redacted_ev);
-        self.admin_events_tx.send(full_ev).is_ok()
-    }
-
     /// Subscribes to the live SSE event stream for `level`, returning buffered events after `last_event_id`.
     ///
-    /// Only `AdminLevel::Admin` receives plaintext `token_secret` events; `Viewer` and
-    /// `Operator` receive redacted events.
+    /// Only `AdminLevel::Admin` subscribes to the privileged stream; `Viewer` and `Operator`
+    /// receive the redacted stream. No agent action emits plaintext secrets any more.
     pub fn subscribe_for(
         &self,
         level: AdminLevel,
@@ -854,9 +829,6 @@ impl AdminAgent {
             "--connect".to_string(),
             bridge_addr,
         ];
-        if !self.cfg.policy.allow_token_create {
-            mcp_args.push("--telegram-safe".to_string());
-        }
         if self.cfg.policy.enable_ask_human {
             mcp_args.push("--with-ask-human".to_string());
         }

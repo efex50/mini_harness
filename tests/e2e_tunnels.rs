@@ -1,4 +1,4 @@
-//! R1/R2/R3 end to end: ctl forward, admin tunnel API, VNC WebSocket bridge and guacd adapter.
+//! Native TCP forwarding, bearer-authenticated tunnel control, and ctl scope enforcement.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -6,24 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use mini_harness::admin::agent::{AdminAgent, AdminAgentConfig};
-use mini_harness::admin::{AdminServerConfig, ShellRecording, serve_admin_with_listener};
+use mini_harness::admin::{AdminServerConfig, serve_admin_with_listener};
 use mini_harness::config::BackendPreset;
 use mini_harness::fleet::ctl::{connect_ctl, forward_connections};
-use mini_harness::fleet::proto::{
-    FLEET_PROTO_VERSION, FleetServerConfig, Welcome, WorkerCaps, WorkerHello,
-};
+use mini_harness::fleet::proto::FleetServerConfig;
 use mini_harness::fleet::server::FleetState;
 use mini_harness::fleet::worker::run_worker;
 use mini_harness::remote::{ServerConfig, serve_with_listener};
-use mini_harness::rpc::RpcClient;
 use mini_harness::worker_cli::WorkerArgs;
 
 const ADMIN: &str = "tunnel-admin-secret";
@@ -47,7 +41,7 @@ impl Drop for Harness {
     }
 }
 
-async fn harness(guacd: Option<SocketAddr>) -> Harness {
+async fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let fleet_cfg = FleetServerConfig {
         worker_token: Some(WORKER_TOKEN.into()),
@@ -80,13 +74,11 @@ async fn harness(guacd: Option<SocketAddr>) -> Harness {
     let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin = admin_listener.local_addr().unwrap();
     let cfg = AdminServerConfig {
-        guacd_addr: guacd,
         listen: admin.to_string(),
         admin_token: Some(ADMIN.into()),
         extra_hosts: Vec::new(),
         tls: None,
         insecure_non_loopback: false,
-        step_up_window: None,
         agent_cfg: AdminAgentConfig {
             default_backend: BackendPreset::Custom,
             custom_cmd: Some("cat".into()),
@@ -95,8 +87,6 @@ async fn harness(guacd: Option<SocketAddr>) -> Harness {
             autoapprove: false,
             ..AdminAgentConfig::default()
         },
-        shell_recording: ShellRecording::Off,
-        shell_record_input: false,
         rate_limit_rpm: None,
     };
     let core = state.admin_core();
@@ -197,31 +187,6 @@ async fn http(h: &Harness, method: &str, path: &str, body: Option<Value>) -> (u1
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<TcpStream>;
-
-async fn ws_connect(h: &Harness, path: &str, origin: &str) -> Result<Ws, String> {
-    let mut request = format!("ws://{}{path}", h.admin)
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("Origin", origin.parse().unwrap());
-    let stream = TcpStream::connect(h.admin).await.unwrap();
-    tokio::time::timeout(WAIT, tokio_tungstenite::client_async(request, stream))
-        .await
-        .unwrap()
-        .map(|(ws, _)| ws)
-        .map_err(|e| e.to_string())
-}
-
-async fn next_message(ws: &mut Ws) -> Message {
-    tokio::time::timeout(WAIT, ws.next())
-        .await
-        .expect("ws timeout")
-        .expect("ws closed")
-        .expect("ws error")
-}
-
 async fn roundtrip(addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
     let (mut r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
     let data = payload.to_vec();
@@ -240,7 +205,7 @@ async fn roundtrip(addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn fleet_forward_relays_enforces_allowlist_and_admin_can_close() {
-    let h = harness(None).await;
+    let h = harness().await;
     let echo = echo_server().await;
     let allowed = echo.port().to_string();
     let log = start_worker(&h, "w-fwd", &["--allow-port-forward", &allowed]).await;
@@ -326,216 +291,12 @@ fn read_access_log(path: &std::path::Path) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn vnc_ticket_is_single_use_origin_bound_and_relays_binary_frames() {
-    let h = harness(None).await;
-    let echo = echo_server().await;
-    let allowed = echo.port().to_string();
-    start_worker(&h, "w-vnc", &["--allow-port-forward", &allowed]).await;
-    let origin = format!("http://{}", h.admin);
-    let request = json!({ "worker": "w-vnc", "port": echo.port() });
-
-    let (status, body) = http(&h, "POST", "/api/tunnels/vnc", Some(request.clone())).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["expires_in"], 30);
-    let path = body["ws_path"].as_str().unwrap().to_string();
-    assert!(path.starts_with("/ws/tunnel?t="));
-    let mut ws = ws_connect(&h, &path, &origin).await.unwrap();
-    let payload: Vec<u8> = (0..60_000u32).map(|i| (i % 253) as u8).collect();
-    for _ in 0..8 {
-        ws.send(Message::Binary(payload.clone().into()))
-            .await
-            .unwrap();
-        let mut got = Vec::new();
-        while got.len() < payload.len() {
-            match next_message(&mut ws).await {
-                Message::Binary(data) => got.extend_from_slice(&data),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-        assert!(got == payload);
-    }
-    assert!(ws_connect(&h, &path, &origin).await.is_err(), "replay");
-    drop(ws);
-    wait_for(|| h.state.list_tunnels().is_empty()).await;
-
-    // A foreign Origin is refused.
-    let (_, body) = http(&h, "POST", "/api/tunnels/vnc", Some(request.clone())).await;
-    let path = body["ws_path"].as_str().unwrap().to_string();
-    assert!(ws_connect(&h, &path, "http://evil.example").await.is_err());
-    // A VNC ticket cannot be used on the RDP endpoint.
-    let (_, body) = http(&h, "POST", "/api/tunnels/vnc", Some(request.clone())).await;
-    let rdp_path = body["ws_path"]
-        .as_str()
-        .unwrap()
-        .replace("/ws/tunnel", "/ws/rdp");
-    assert!(ws_connect(&h, &rdp_path, &origin).await.is_err());
-
-    // Recording is refused by the worker's default KVKK policy.
-    let record = json!({ "worker": "w-vnc", "port": echo.port(), "record": true });
-    let (_, body) = http(&h, "POST", "/api/tunnels/vnc", Some(record)).await;
-    let path = body["ws_path"].as_str().unwrap().to_string();
-    assert!(ws_connect(&h, &path, &origin).await.is_err());
-
-    // POST /api/tunnels opens immediately and hands out an attach ticket.
-    let (status, body) = http(&h, "POST", "/api/tunnels", Some(request)).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(h.state.list_tunnels().len(), 1);
-    let path = body["ws_path"].as_str().unwrap().to_string();
-    let mut ws = ws_connect(&h, &path, &origin).await.unwrap();
-    ws.send(Message::Binary(b"abc".to_vec().into()))
-        .await
-        .unwrap();
-    assert_eq!(
-        next_message(&mut ws).await,
-        Message::Binary(b"abc".to_vec().into())
-    );
-
-    // RDP is off without --guacd-addr.
-    let (status, _) = http(
-        &h,
-        "POST",
-        "/api/tunnels/rdp",
-        Some(json!({ "worker": "w-vnc" })),
-    )
-    .await;
-    assert_eq!(status, 409);
-}
-
-/// A worker that accepts any tunnel and echoes its data, standing in for an RDP server.
-async fn echo_worker(h: &Harness, id: &str) {
-    let stream = TcpStream::connect(h.fleet).await.unwrap();
-    let (read, mut write) = stream.into_split();
-    let hello = WorkerHello {
-        msg_type: "worker_hello".into(),
-        proto: FLEET_PROTO_VERSION,
-        token: Some(WORKER_TOKEN.into()),
-        id: id.into(),
-        nonce: "n".into(),
-        version: "0".into(),
-        os: "linux".into(),
-        arch: "x86_64".into(),
-        hostname: "h".into(),
-        cwd: "/tmp".into(),
-        tags: Vec::new(),
-        permission: "auto-read".into(),
-        allow_outside_workspace: false,
-        caps: WorkerCaps::default(),
-        auth_mode: None,
-        pubkey: None,
-        new_pubkey: None,
-        worker_name: None,
-    };
-    let line = format!("{}\n", serde_json::to_string(&hello).unwrap());
-    write.write_all(line.as_bytes()).await.unwrap();
-    let mut reader = BufReader::new(read);
-    let mut welcome = String::new();
-    tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut welcome)
-        .await
-        .unwrap();
-    assert!(serde_json::from_str::<Welcome>(&welcome).unwrap().ok);
-    let (rpc, mut requests, mut notifications) = RpcClient::spawn(reader, write);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                Some(req) = requests.recv() => {
-                    if req.method == "tunnel/open" {
-                        assert_eq!(req.params["port"], 3389);
-                    }
-                    let _ = req.responder.ok(json!({})).await;
-                }
-                Some(n) = notifications.recv() => {
-                    if n.method == "tunnel/data" {
-                        let _ = rpc.notify("tunnel/data", n.params).await;
-                    }
-                }
-                else => break,
-            }
-        }
-    });
-    wait_for(|| h.state.worker(id).is_some()).await;
-}
-
-#[tokio::test]
-async fn rdp_adapter_splices_guacd_through_a_one_shot_loopback_listener() {
-    let guacd = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let guacd_addr = guacd.local_addr().unwrap();
-    let fake = tokio::spawn(async move {
-        let (mut client, _) = guacd.accept().await.unwrap();
-        let mut seen = String::new();
-        let mut buf = [0u8; 4096];
-        let mut read_until = async |client: &mut TcpStream, seen: &mut String, what: &str| {
-            while !(seen.contains(what) && seen.ends_with(';')) {
-                let n = client.read(&mut buf).await.unwrap();
-                assert!(n > 0, "guacd peer closed");
-                seen.push_str(std::str::from_utf8(&buf[..n]).unwrap());
-            }
-        };
-        read_until(&mut client, &mut seen, "6.select,3.rdp;").await;
-        client
-            .write_all(b"4.args,8.hostname,4.port,8.username,8.password;")
-            .await
-            .unwrap();
-        read_until(&mut client, &mut seen, "7.connect,").await;
-        client.write_all(b"5.ready,2.id;").await.unwrap();
-        let connect = &seen[seen.find("7.connect,").unwrap()..];
-        let args: Vec<&str> = connect
-            .trim_end_matches(';')
-            .split(',')
-            .map(|e| e.split_once('.').unwrap().1)
-            .collect();
-        assert_eq!(
-            (args[1], args[3], args[4]),
-            ("127.0.0.1", "alice", "pw-secret")
-        );
-        let splice: SocketAddr = format!("{}:{}", args[1], args[2]).parse().unwrap();
-        let mut rdp = TcpStream::connect(splice).await.unwrap();
-        rdp.write_all(b"x224").await.unwrap();
-        let mut echoed = [0u8; 4];
-        rdp.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"x224");
-        assert!(
-            TcpStream::connect(splice).await.is_err(),
-            "one connection only"
-        );
-        client.write_all(b"4.sync,1.1;").await.unwrap();
-        let _ = client.read(&mut [0u8; 64]).await;
-    });
-
-    let h = harness(Some(guacd_addr)).await;
-    echo_worker(&h, "w-rdp").await;
-    let origin = format!("http://{}", h.admin);
-    let (status, body) = http(
-        &h,
-        "POST",
-        "/api/tunnels/rdp",
-        Some(json!({ "worker": "w-rdp" })),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let mut ws = ws_connect(&h, body["ws_path"].as_str().unwrap(), &origin)
-        .await
-        .unwrap();
-    let connect = json!({ "username": "alice", "password": "pw-secret" }).to_string();
-    ws.send(Message::Text(connect.into())).await.unwrap();
-    let mut received = String::new();
-    while !received.contains("4.sync,1.1;") {
-        match next_message(&mut ws).await {
-            Message::Text(text) => received.push_str(&text),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    drop(ws);
-    tokio::time::timeout(WAIT, fake).await.unwrap().unwrap();
-    wait_for(|| h.state.list_tunnels().is_empty()).await;
-    let (_, audit) = http(&h, "GET", "/api/audit?limit=50", None).await;
-    assert!(!audit.to_string().contains("pw-secret"));
-}
-
-#[tokio::test]
 async fn ctl_token_scope_without_tunnel_action_is_denied() {
     use mini_harness::fleet::tokens::{CreateTokenOpts, Role, TokenScope};
-    let h = harness(None).await;
-    echo_worker(&h, "w-scope").await;
+    let h = harness().await;
+    let echo = echo_server().await;
+    let allowed = echo.port().to_string();
+    start_worker(&h, "w-scope", &["--allow-port-forward", &allowed]).await;
     let created = h
         .state
         .admin_core()
@@ -556,7 +317,10 @@ async fn ctl_token_scope_without_tunnel_action_is_denied() {
             .await
             .unwrap();
     let err = rpc
-        .request("tunnel/open", json!({ "worker": "w-scope", "port": 3389 }))
+        .request(
+            "tunnel/open",
+            json!({ "worker": "w-scope", "port": echo.port() }),
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("action `tunnel`"), "{err}");

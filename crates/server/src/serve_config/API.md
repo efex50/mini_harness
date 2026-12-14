@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 5c1165e -->
 
 ### serve_config
 
@@ -11,7 +11,7 @@ pub fn toml_string(s: &str) -> String;
 
 #### ServeConfig
 
-Contents of `serve.toml`. Relative paths are resolved against the file's directory.
+Contents of `serve.toml`. Relative paths resolve against the file's directory. Admin HTTP uses bearer authentication. The loader rejects a retired `[oidc]` table with a diagnostic. It accepts and ignores legacy `guacd_addr` and `[update].bun_bin` keys with warnings. Recording settings remain accepted for compatibility. The server exposes read-only archive access.
 
 ```rust
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -45,7 +45,6 @@ pub struct ServeConfig {
     pub shell_recording: Option<ShellRecording>,
     pub shell_record_input: Option<bool>,
     pub proxy_protocol_from: Vec<String>,
-    pub guacd_addr: Option<String>,
     pub telegram: TelegramFileConfig,
     pub design: DesignConfig,
     pub media_vision: Option<String>,

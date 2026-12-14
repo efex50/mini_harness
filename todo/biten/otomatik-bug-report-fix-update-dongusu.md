@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Otomatik Bug Report → Bug-Fix → Self-Update Döngüsü (`bug_report` + `/bugs`)
 
 - **Durum:** tamamlandı

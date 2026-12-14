@@ -1,4 +1,6 @@
-//! HTTP wiring of the RMM routes: group scope, step-up-free bearer access, audit and RBAC.
+//! HTTP wiring of the RMM routes: bearer access, group scope, audit, and RBAC.
+
+#![cfg(feature = "server")]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -8,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use mini_harness::admin::agent::{AdminAgent, AdminAgentConfig};
-use mini_harness::admin::{AdminServerConfig, ShellRecording, serve_admin_with_listener};
+use mini_harness::admin::{AdminServerConfig, serve_admin_with_listener};
 use mini_harness::config::BackendPreset;
 use mini_harness::fleet::proto::{FleetServerConfig, WorkerHello, WorkerInfo};
 use mini_harness::fleet::server::FleetState;
@@ -68,13 +70,11 @@ async fn rmm_routes_and_group_scope_are_enforced() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cfg = AdminServerConfig {
-        guacd_addr: None,
         listen: addr.to_string(),
         admin_token: Some(ROOT.to_string()),
         extra_hosts: Vec::new(),
         tls: None,
         insecure_non_loopback: false,
-        step_up_window: None,
         agent_cfg: AdminAgentConfig {
             default_backend: BackendPreset::Custom,
             custom_cmd: Some("cat".to_string()),
@@ -83,8 +83,6 @@ async fn rmm_routes_and_group_scope_are_enforced() {
             autoapprove: false,
             ..AdminAgentConfig::default()
         },
-        shell_recording: ShellRecording::Optional,
-        shell_record_input: false,
         rate_limit_rpm: None,
     };
     let agent = AdminAgent::new(core.clone(), cfg.agent_cfg.clone());
@@ -190,10 +188,6 @@ async fn rmm_routes_and_group_scope_are_enforced() {
     let (status, body) = call(addr, ROOT, "POST", "/api/webhooks", Some(hook)).await;
     assert_eq!(status, 400);
     assert!(body.contains("non-public"), "{body}");
-    assert_eq!(
-        call(addr, ROOT, "GET", "/auth/oidc/login", None).await.0,
-        404
-    );
 
     let (_, audit) = call(addr, ROOT, "GET", "/api/audit?limit=100", None).await;
     for action in ["group.create", "job.create", "job.delete", "webhook.create"] {

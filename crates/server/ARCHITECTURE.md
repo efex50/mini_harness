@@ -1,11 +1,11 @@
-<!-- synced_at: 91fc918 -->
+<!-- synced_at: 5c1165e -->
 # server crate architecture
 
-`server` hosts the fleet and legacy ACP bridge, the embedded admin UI, and the Server Main Agent. The library supports the root `mini_harness` binary and workspace integration tests. The standalone `server` binary exposes `serve` and `tls-keygen`. Most operations are authorized and relayed to workers. The web admin assistant and Main Agent are server-side ACP sessions with bounded MCP surfaces.
+`server` hosts the fleet and legacy ACP bridge, the bearer-only Admin HTTP/SSE API, and the Server Main Agent. The library supports the root `mini_harness` binary and workspace integration tests. The standalone `server` binary exposes `serve` and `tls-keygen`. Most operations are authorized and relayed to workers. The Admin API assistant and Main Agent are server-side ACP sessions with bounded MCP surfaces.
 
 - [Public API, CLI and wire contracts](API.md)
 - [Fleet hub and persistence](src/fleet/server/ARCH.md)
-- [Admin listener, auth and remote consoles](src/admin/ARCH.md)
+- [Admin listener, auth and streams](src/admin/ARCH.md)
 - [Main Agent, projects and knowledge](src/main_agent/ARCH.md)
 - [Telegram dispatch, ACL and media](src/telegram/ARCH.md)
 
@@ -16,10 +16,10 @@
 | Startup | `serve_cli` resolves flags/env, sparse settings, `serve.toml` and profile defaults, then starts the listeners and account-health monitor on Tokio. Relative config paths resolve against the config file. |
 | Transport | `tls` applies the trusted PROXY policy before optional TLS. `remote` reads the fleet hello and dispatches to worker, controller or legacy ACP handlers. |
 | Fleet | `FleetState` owns connections, tokens, inventory, task/exec/shell/tunnel state and ACP capacity. `AdminCore` exposes the same state to the admin listener and agents. The RMM loop handles inventory, due jobs, usage, expiry and notifications. |
-| Access | The admin listener serves the web bundle, authenticated JSON, SSE and WebSockets. Telegram verifies the principal before dispatch and relays to authorized projects. |
+| Access | The admin listener serves bearer-authenticated JSON and four SSE streams. Telegram verifies the principal before dispatch and relays to authorized projects. |
 | Orchestration | `main_agent` composes `AdminAgent` with the Main policy, drives Sans-IO workflows, and owns handoffs, design state, schedules and skills. `projects` owns the human-authored policy, `provision` brokers worker enrollment, `knowledge` owns the FTS5 wiki, `bugs` tracks reports and GitHub sync, and `update` verifies and applies staged server updates. |
 
-`harness-core` owns protocol types, JSON-RPC framing, PROXY/TLS plumbing, HTTP client and asciicast v2 format. `harness-agent` owns ACP, provider routing and the agent tool registry. `workflow-core` owns the pure workflow state machines. Workers and clients communicate over the wire. The admin listener embeds `web/dist/index.html` at build time.
+`harness-core` owns protocol types, JSON-RPC framing, PROXY/TLS plumbing, HTTP client and asciicast v2 format. `harness-agent` owns ACP, provider routing and the agent tool registry. `workflow-core` owns the pure workflow state machines. Workers and clients communicate over the wire.
 
 ## Listeners and legacy ACP slots
 
@@ -34,9 +34,9 @@ Remote account routing uses server configuration and can allow explicit pins. Ac
 ## Security and state
 
 - Worker, controller, client and admin credentials are distinct. Ed25519 worker identity and TLS-only pairing bind activation to proof of possession. The server never accepts a legacy worker credential for an ID bound to an Ed25519 identity.
-- Admin access uses a bearer credential or an authenticated cookie with Origin/Host and CSRF enforcement. The RBAC table and server-side tags constrain group scope. Sensitive changes require step-up. Audit and output boundaries redact secrets, cap payloads and coalesce repeated unauthenticated denials.
-- `MainAgentHub` reads its own redacted event stream. It never subscribes to the web assistant's `admin_events_tx`. Project permission and escape policy are human-owned. The worker's own constraints and the account-directory deny rule still apply when a human enables outside-workspace access.
-- Provisioning secrets are minted at human claim time. Admin assistants and Middle Managers never receive the claim secret. Telegram reply origins and knowledge attribution come from server-owned state. Prompt, handoff, wiki and media content remain untrusted data.
+- Admin HTTP checks a bearer credential, Host and Origin, then enforces RBAC and group scope. Audit and output boundaries redact secrets, cap payloads and coalesce repeated unauthenticated denials. Telegram retains step-up for sensitive bot actions.
+- `MainAgentHub` reads its own redacted event stream and never subscribes to `admin_events_tx`. Admins enable `full-auto` through Telegram private Admin step-up or bearer `PUT /api/main/mode` with `"confirm": "full-auto"`. Project policy remains human-owned and subject to worker constraints.
+- An Admin bearer caller claims one-worker provisioning secrets after approval. The API reads existing recording archives and lists or closes native `fleet forward` tunnels. The device ownership store remains in `device_owners.json` and is implemented by `admin/device_owners.rs`.
 - File-backed stores generally derive paths from the token store and use owner-only atomic replacements. Audit and task history use append-only logs. SQLite is used by the knowledge and bug stores, and `db` provides shared SQLite migrations and legacy import. Task history marks interrupted running records as aborted after restart.
 
 ## Profile defaults
@@ -51,8 +51,8 @@ Remote account routing uses server configuration and can allow explicit pins. Ac
 | Auth failures per window | 5 / 60 s | 5 / 60 s | 5 / 60 s | 5 / 15 min |
 | Enrollment per minute | 30 | 30 | 30 | 10 |
 
-Runtime updates revalidate the active and next-start profile constraints. The internet profile requires worker approval, legacy worker token blocking and step-up, and disallows `--admin-insecure` and remembered step-up. Changing a bind to `dev` requires loopback. Security-lowering settings changes are audited.
+Runtime updates revalidate active and next-start profile constraints. The internet profile requires worker approval, legacy worker token blocking and a positive configured step-up TTL, and disallows `--admin-insecure`. Admin bearer authorization permits security-lowering settings changes, which are audited.
 
 ## Verification map
 
-`listener_tests.rs` exercises real fleet/admin listeners, PROXY policy, settings step-up and token lifecycles. `remote/idle_release_tests.rs` uses a scripted ACP agent to cover release, load or replay, and the zero-timeout setting. Workspace end-to-end suites cover admin HTTP and agents, RMM, token auth, ACP, fleet, file transfer, TLS and tunnels.
+`listener_tests.rs` exercises real fleet/admin listeners, PROXY policy, runtime settings and token lifecycles. `remote/idle_release_tests.rs` uses a scripted ACP agent to cover release, load or replay, and the zero-timeout setting. Workspace end-to-end suites cover admin HTTP and agents, RMM, token auth, ACP, fleet, file transfer, TLS and tunnels.

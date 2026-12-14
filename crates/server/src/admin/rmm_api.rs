@@ -1,7 +1,6 @@
 //! HTTP handlers for the RMM routes (R7, R8, R10, R11, F20, F22) and the R10 scope gate.
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::SocketAddr;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -9,11 +8,10 @@ use harness_core::fleet::redact::redact_secrets;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::admin::api::{AdminAppState, build_session_cookie, query_param};
-use crate::admin::auth::{AdminIdentity, AdminPrincipal, SSO_TOKEN_ID_PREFIX};
+use crate::admin::api::{AdminAppState, query_param};
+use crate::admin::auth::AdminIdentity;
 use crate::admin::groups::GroupBinding;
 use crate::admin::http::{HttpRequest, HttpResponse};
-use crate::admin::oidc;
 use crate::admin::rbac::{self, ScopeRule, required_level, scope_role, scope_rule};
 use crate::fleet::audit::AuditActor;
 use crate::fleet::inventory::inventory_csv;
@@ -23,8 +21,6 @@ use crate::fleet::store_util::now_unix;
 use crate::fleet::tokens::AdminLevel;
 use crate::fleet::usage::{Counters, GroupBy};
 use crate::fleet::webhooks::WebhookInput;
-
-const OIDC_STATE_COOKIE: &str = "mh_oidc_state";
 
 // ---------------------------------------------------------------- R10 scope
 
@@ -788,127 +784,6 @@ pub(super) async fn dispatch(
     Some(resp)
 }
 
-// ---------------------------------------------------------------- R11 SSO routes
-
-fn state_cookie(value: &str, max_age: u32, tls: bool) -> String {
-    // Lax: the callback is a top-level navigation coming from the identity provider.
-    let secure = if tls { "; Secure" } else { "" };
-    format!(
-        "{OIDC_STATE_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/auth/oidc; Max-Age={max_age}{secure}"
-    )
-}
-
-fn cookie_value<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
-    req.headers_all("cookie")
-        .into_iter()
-        .flat_map(|h| h.split(';'))
-        .find_map(|part| part.trim().strip_prefix(name)?.strip_prefix('='))
-}
-
-async fn discovery(app: &AdminAppState, cfg: &oidc::OidcConfig) -> Result<oidc::Discovery, String> {
-    app.core
-        .fleet
-        .rmm
-        .oidc_discovery
-        .get_or_try_init(|| oidc::discover(cfg))
-        .await
-        .cloned()
-}
-
-pub(super) async fn oidc_login(app: &AdminAppState) -> HttpResponse {
-    let rmm = &app.core.fleet.rmm;
-    let Some(cfg) = &rmm.oidc else {
-        return HttpResponse::error_json(404, "SSO is not configured (add oidc.json)");
-    };
-    let endpoint = match discovery(app, cfg).await {
-        Ok(d) => d.authorization_endpoint,
-        Err(msg) => return HttpResponse::error_json(502, &msg),
-    };
-    match rmm.oidc_flows.begin(cfg, &endpoint, now_unix()) {
-        Ok((state, url)) => HttpResponse::new(302)
-            .header("Location", url)
-            .header("Set-Cookie", state_cookie(&state, 600, app.tls_enabled)),
-        Err(err) => HttpResponse::error_json(500, &format!("{err:#}")),
-    }
-}
-
-async fn finish_login(app: &AdminAppState, req: &HttpRequest) -> Result<oidc::OidcUser, String> {
-    let rmm = &app.core.fleet.rmm;
-    let cfg = rmm.oidc.as_ref().ok_or("SSO is not configured")?;
-    let query = req.query.as_deref();
-    let state = query_param(query, "state").unwrap_or_default();
-    let code = query_param(query, "code").ok_or("identity provider returned no code")?;
-    let cookie = cookie_value(req, OIDC_STATE_COOKIE).unwrap_or_default();
-    let flow = rmm
-        .oidc_flows
-        .take(&state, cookie, now_unix())
-        .ok_or("login attempt expired or does not belong to this browser; try again")?;
-    let endpoints = discovery(app, cfg).await?;
-    let id_token =
-        oidc::exchange_code(cfg, &endpoints.token_endpoint, &code, &flow.verifier).await?;
-    oidc::validate_claims(cfg, &id_token, &flow.nonce, now_unix())
-}
-
-pub(super) async fn oidc_callback(
-    app: &AdminAppState,
-    req: &HttpRequest,
-    peer: SocketAddr,
-) -> HttpResponse {
-    if app.core.fleet.rmm.oidc.is_none() {
-        return HttpResponse::error_json(404, "SSO is not configured (add oidc.json)");
-    }
-    let actor = AuditActor::new("admin_sso").peer(peer);
-    let result = match finish_login(app, req).await {
-        Ok(user) => {
-            let principal = AdminPrincipal {
-                level: user.level,
-                token_id: format!("{SSO_TOKEN_ID_PREFIX}{}", user.sub),
-                token_name: user.upn.clone(),
-            };
-            app.auth
-                .sso_login(principal, user.groups.clone())
-                .map(|sid| (sid, user))
-                .map_err(|e| format!("{e:#}"))
-        }
-        Err(msg) => Err(msg),
-    };
-    match result {
-        Ok((sid, user)) => {
-            app.core
-                .fleet
-                .rmm
-                .device_owners
-                .note_user(&user.sub, &user.upn);
-            app.core.audit.ok(
-                "admin.sso_login",
-                actor,
-                Some(user.upn),
-                json!({ "sub": user.sub, "level": user.level.as_str() }),
-            );
-            // A same-site page load so the SameSite=Strict session cookie is sent.
-            let page = "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=/\">\
-                        <a href=\"/\">Continue</a>";
-            HttpResponse::html(200, page)
-                .header("Set-Cookie", build_session_cookie(&sid, app.tls_enabled))
-                .header("Set-Cookie", state_cookie("", 0, app.tls_enabled))
-        }
-        Err(msg) => {
-            app.core.audit.denied_coalesced(
-                "admin.sso_login",
-                actor,
-                peer.ip(),
-                json!({ "reason": msg }),
-                "SSO login failed".to_string(),
-            );
-            HttpResponse::error_json(401, &msg)
-        }
-    }
-}
-
-pub(super) fn has_sso(app: &AdminAppState) -> bool {
-    app.core.fleet.rmm.oidc.is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1002,9 +877,8 @@ mod tests {
     }
 
     fn bearer_identity(level: AdminLevel, name: &str) -> AdminIdentity {
-        use crate::admin::auth::{AdminPrincipal, AuthKind};
+        use crate::admin::auth::AdminPrincipal;
         AdminIdentity {
-            kind: AuthKind::Bearer,
             principal: AdminPrincipal {
                 level,
                 token_id: format!("tk_{name}"),

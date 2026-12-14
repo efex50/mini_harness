@@ -1,5 +1,3 @@
-use harness_core::fleet::redact::redact_secrets;
-
 use super::*;
 
 impl AdminAgent {
@@ -175,9 +173,9 @@ impl AdminAgent {
             .expect("active_principal lock poisoned") = Some(principal);
     }
 
-    /// Pre-flight checks for `admin_tokens` mutations: the prompting principal must be admin
-    /// level, admin-panel tokens are never touched by the agent, and created tokens must be
-    /// bounded (finite TTL <= 30 days, scoped ctl actions, finite max_uses).
+    /// Pre-flight checks for `admin_tokens` mutations: agents can never create or rotate
+    /// tokens (a human admin does that through the bearer Admin API), the prompting principal
+    /// must be admin level, and admin-panel tokens are never touched by the agent.
     pub(super) fn guard_token_mutation(&self, args: &Value) -> Result<()> {
         if self.prompting_level() != Some(AdminLevel::Admin) {
             bail!(
@@ -185,70 +183,8 @@ impl AdminAgent {
             );
         }
         let action = normalized_action(args).unwrap_or_default();
-        if !self.cfg.policy.allow_token_create && matches!(action.as_str(), "create" | "rotate") {
-            bail!("token creation and rotation are disabled in Telegram sessions; use the Web UI.");
-        }
-        if action == "create" {
-            if args.get("debug_unlimited").and_then(Value::as_bool) == Some(true) {
-                bail!("admin agent can never create unlimited/debug tokens");
-            }
-            match args.get("ttl_secs") {
-                None | Some(Value::Null) => {
-                    bail!(
-                        "never-expiring tokens are forbidden for the admin agent: 'ttl_secs' is required (60..={AGENT_MAX_TOKEN_TTL_SECS}); only a human admin can create debug unlimited tokens in the Tokens panel"
-                    );
-                }
-                Some(v) => {
-                    let Some(ttl) = v.as_u64() else {
-                        bail!(
-                            "'ttl_secs' must be an integer in 60..={AGENT_MAX_TOKEN_TTL_SECS} (max 30 days)"
-                        );
-                    };
-                    if !(60..=AGENT_MAX_TOKEN_TTL_SECS).contains(&ttl) {
-                        bail!(
-                            "'ttl_secs' must be in 60..={AGENT_MAX_TOKEN_TTL_SECS} (max 30 days), got {ttl}"
-                        );
-                    }
-                }
-            }
-            if args
-                .get("role")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r.trim().eq_ignore_ascii_case("ctl"))
-            {
-                let Some(scope_val) = args.get("scope").filter(|v| !v.is_null()) else {
-                    bail!(
-                        "admin agent cannot create unscoped/allow-all ctl tokens: 'scope' with non-empty 'scope.actions' is required"
-                    );
-                };
-                if !scope_val.is_object() {
-                    bail!("'scope' must be an object with non-empty 'actions' for ctl tokens");
-                }
-                let parsed: TokenScope = serde_json::from_value(scope_val.clone())
-                    .map_err(|e| anyhow!("invalid scope: {e}"))?;
-                let normalized = parsed
-                    .normalized()?
-                    .filter(|s| !s.actions.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "admin agent cannot create unscoped/allow-all ctl tokens: 'scope.actions' must be non-empty"
-                        )
-                    })?;
-                let _ = normalized;
-            }
-            if let Some(mu) = args.get("max_uses") {
-                let Some(n) = mu.as_u64() else {
-                    bail!(
-                        "unlimited-use tokens are forbidden for the admin agent: 'max_uses' must be an integer in 1..=100"
-                    );
-                };
-                if !(1..=100).contains(&n) {
-                    bail!(
-                        "unlimited-use tokens are forbidden for the admin agent: 'max_uses' must be in 1..=100"
-                    );
-                }
-                // max_uses validated here; wired to CreateTokenOpts in G13
-            }
+        if matches!(action.as_str(), "create" | "rotate") {
+            bail!(TOKEN_CREATE_RETIRED_MSG);
         }
         if matches!(action.as_str(), "freeze" | "unfreeze" | "revoke")
             && let Some(id) = args.get("id").and_then(Value::as_str).map(str::trim)
@@ -260,7 +196,7 @@ impl AdminAgent {
                     .any(|t| t.id == id && t.role == Role::Admin))
         {
             bail!(
-                "the admin agent cannot freeze, unfreeze or revoke admin-panel tokens; an admin must do that in the Tokens view"
+                "the admin agent cannot freeze, unfreeze or revoke admin-panel tokens; an admin must do that through the Admin API"
             );
         }
         Ok(())
@@ -305,90 +241,8 @@ impl AdminAgent {
         }
     }
 
-    /// Creates a token, hands the secret to the operator UI and audits the action (no secret).
-    fn create_token_for_agent(
-        &self,
-        name: &str,
-        role: Role,
-        opts: CreateTokenOpts,
-    ) -> Result<String> {
-        let mut base = json!({ "name": name, "role": role.to_string() });
-        if let Some(ttl) = opts.ttl_secs {
-            base["ttl_secs"] = json!(ttl);
-        }
-        if let Some(scope) = &opts.scope {
-            base["scope"] = json!(scope);
-        }
-        let res = self.admin.create_token_with(name, role, opts);
-        self.deliver_created_token_for_agent(base, res)
-    }
-
-    pub(super) fn deliver_created_token_for_agent(
-        &self,
-        base: Value,
-        created_res: Result<crate::fleet::tokens::CreatedToken>,
-    ) -> Result<String> {
-        let created = match created_res {
-            Ok(c) => c,
-            Err(e) => {
-                self.audit_mutation::<()>("token.create", None, base, &Err(anyhow!("{e:#}")));
-                return Err(e);
-            }
-        };
-        let id = created.view.id.clone();
-        let delivered = self.emit_secret(
-            json!({
-                "kind": "token_secret",
-                "id": created.view.id,
-                "name": created.view.name,
-                "role": created.view.role,
-                "secret": created.secret,
-            }),
-            json!({
-                "kind": "token_secret",
-                "id": created.view.id,
-                "name": created.view.name,
-                "role": created.view.role,
-                "redacted": true,
-            }),
-        );
-        if !delivered {
-            let revoked = self.admin.revoke_token(&id);
-            let err = match &revoked {
-                Ok(_) => anyhow!(
-                    "No operator web UI is currently connected to receive the one-time token secret; the token was automatically revoked for safety."
-                ),
-                Err(e) => {
-                    let reason = redact_secrets(&format!("{e:#}"));
-                    eprintln!(
-                        "[admin-agent] failed to auto-revoke undelivered token {id}: {reason}"
-                    );
-                    anyhow!(
-                        "The one-time token secret could not be delivered and revoking token {id} FAILED; an admin must revoke it in the Tokens view."
-                    )
-                }
-            };
-            let mut detail = base;
-            detail["delivered"] = json!(false);
-            detail["auto_revoked"] = json!(revoked.is_ok());
-            self.audit_mutation::<()>("token.create", Some(id), detail, &Err(anyhow!("{err}")));
-            return Err(err);
-        }
-        let mut detail = base;
-        detail["delivered"] = json!(true);
-        detail["expires_at"] = json!(created.view.expires_at);
-        self.audit_mutation("token.create", Some(id.clone()), detail, &Ok(()));
-        Ok(format!(
-            "Created token {} (name={}, role={}). Secret delivered directly to operator web UI.",
-            created.view.id, created.view.name, created.view.role
-        ))
-    }
-
     pub(super) fn exec_admin_tokens(&self, args: &Value) -> Result<String> {
         let action = normalized_action(args)?;
-        if !self.cfg.policy.allow_token_create && matches!(action.as_str(), "create" | "rotate") {
-            bail!("token creation and rotation are disabled in Telegram sessions; use the Web UI.");
-        }
         if action != "list" {
             // Defence in depth: re-check right before executing (after any approval wait).
             self.guard_token_mutation(args)?;
@@ -397,74 +251,6 @@ impl AdminAgent {
             "list" => {
                 let tokens = self.admin.list_tokens();
                 Ok(serde_json::to_string_pretty(&tokens)?)
-            }
-            "create" => {
-                let name = require_nonempty_str(args, "name", "admin_tokens create")?;
-                let role_str = require_nonempty_str(args, "role", "admin_tokens create")?;
-                let role: Role = role_str.parse()?;
-                if role == Role::Admin {
-                    bail!(
-                        "the admin agent cannot create admin-panel tokens; an admin must create them in the Tokens view"
-                    );
-                }
-                let ttl_secs = match args.get("ttl_secs") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(
-                        v.as_u64()
-                            .ok_or_else(|| anyhow!("ttl_secs must be a positive integer"))?,
-                    ),
-                };
-                let max_uses = match args.get("max_uses") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(
-                        u32::try_from(
-                            v.as_u64()
-                                .ok_or_else(|| anyhow!("max_uses must be an integer in 1..=100"))?,
-                        )
-                        .map_err(|_| anyhow!("max_uses out of range"))?,
-                    ),
-                };
-                let scope = match args.get("scope") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(
-                        serde_json::from_value::<TokenScope>(v.clone())
-                            .map_err(|e| anyhow!("invalid scope: {e}"))?,
-                    ),
-                };
-                if role == Role::Worker {
-                    let ttl = ttl_secs.ok_or_else(|| anyhow!("ttl_secs is required"))?;
-                    let uses = max_uses.unwrap_or(1);
-                    let base = json!({
-                        "name": name,
-                        "role": role.to_string(),
-                        "ttl_secs": ttl,
-                        "max_uses": uses,
-                        "activation": true,
-                    });
-                    let res = self.admin.create_activation_token(
-                        name,
-                        crate::fleet::tokens::ActivationTokenOpts {
-                            ttl_secs: Some(ttl),
-                            max_uses: Some(uses),
-                            debug_unlimited: false,
-                            allowed_tags: Vec::new(),
-                            reactivate_worker_id: None,
-                            require_approval: None,
-                            enroll_compat: false,
-                        },
-                    );
-                    return self.deliver_created_token_for_agent(base, res);
-                }
-                self.create_token_for_agent(
-                    name,
-                    role,
-                    CreateTokenOpts {
-                        ttl_secs,
-                        scope,
-                        admin_level: None,
-                        enroll: false,
-                    },
-                )
             }
             "freeze" => {
                 let id = require_nonempty_str(args, "id", "admin_tokens freeze")?;
@@ -513,7 +299,7 @@ impl AdminAgent {
                 ))
             }
             other => bail!(
-                "unknown admin_tokens action `{other}`; expected 'list', 'create', 'freeze', 'unfreeze', or 'revoke'"
+                "unknown admin_tokens action `{other}`; expected 'list', 'freeze', 'unfreeze', or 'revoke'"
             ),
         }
     }

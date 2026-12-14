@@ -3,7 +3,6 @@ use super::*;
 /// Policy governing tool exposure and secret isolation for an [`AdminAgent`] instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminToolPolicy {
-    pub allow_token_create: bool,
     pub enable_ask_human: bool,
     pub seed_autoapprove_setting: bool,
     pub source_tag: &'static str,
@@ -14,7 +13,6 @@ pub struct AdminToolPolicy {
 impl Default for AdminToolPolicy {
     fn default() -> Self {
         Self {
-            allow_token_create: true,
             enable_ask_human: false,
             seed_autoapprove_setting: true,
             source_tag: "web",
@@ -25,10 +23,9 @@ impl Default for AdminToolPolicy {
 
 impl AdminToolPolicy {
     /// Strict policy for isolated Telegram agent sessions:
-    /// no token creation/rotation, `ask_human` enabled, never mutates global autoapprove setting.
+    /// `ask_human` enabled, never mutates global autoapprove setting.
     pub fn telegram() -> Self {
         Self {
-            allow_token_create: false,
             enable_ask_human: true,
             seed_autoapprove_setting: false,
             source_tag: "telegram",
@@ -39,7 +36,6 @@ impl AdminToolPolicy {
     /// Policy of the [`crate::main_agent::MainAgentHub`] agent.
     pub fn main() -> Self {
         Self {
-            allow_token_create: false,
             enable_ask_human: true,
             seed_autoapprove_setting: false,
             source_tag: "main",
@@ -157,7 +153,7 @@ impl ActiveAdminSession {
     }
 }
 
-/// Web-only Server Main Agent managing tokens, live connections, and fleet orchestration
+/// Server Main Agent (Admin API / Telegram) managing tokens, live connections, and fleet orchestration
 /// via an authenticated loopback MCP bridge with built-in tool blocking.
 pub struct AdminAgent {
     pub(super) admin: AdminCore,

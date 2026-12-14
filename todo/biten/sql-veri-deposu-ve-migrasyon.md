@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # SQL Veri Deposu ve Şema Migrasyon Sistemi (SQLite / Turso)
 
 - **Durum:** tamamlandı

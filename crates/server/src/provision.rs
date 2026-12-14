@@ -24,9 +24,6 @@ pub const MAX_PER_DAY: usize = 10;
 pub const MIN_TOKEN_TTL_SECS: u64 = 300;
 pub const MAX_TOKEN_TTL_SECS: u64 = 3600;
 pub const DEFAULT_TOKEN_TTL_SECS: u64 = 900;
-pub const MAX_BATCH_TTL_SECS: u64 = 90 * 86_400;
-pub const DEFAULT_BATCH_TTL_SECS: u64 = 86_400;
-pub const MAX_BATCH_USES: u32 = 50;
 pub const MAX_NOTE_BYTES: usize = 256;
 const MAX_KEPT: usize = 200;
 const MAX_TAGS: usize = 32;
@@ -49,6 +46,8 @@ pub enum ProvisionKind {
         profile: Profile,
         tags: Vec<String>,
     },
+    /// Retired browser-only batch. Kept so historical `provision.json` records still decode;
+    /// new batch requests are rejected and existing ones can never be claimed (fail closed).
     WorkerBatch {
         profile: Profile,
         tags: Vec<String>,
@@ -59,10 +58,10 @@ pub enum ProvisionKind {
     },
 }
 
-/// Channels able to receive a secret. There is deliberately no Telegram or ctl variant.
+/// Channels able to receive a secret. There is deliberately no Telegram or ctl variant, and the
+/// browser session channel is gone: only an Admin bearer request can claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimChannel {
-    WebSession { step_up_fresh: bool },
     AdminBearer,
 }
 
@@ -114,7 +113,7 @@ impl ProvisionRequest {
         matches!(self.kind, ProvisionKind::WorkerBatch { .. })
     }
 
-    /// Whether a batch still blocks the creation of another one.
+    /// Whether a (legacy) batch still has a live token that `cancel` must be able to revoke.
     fn batch_active(&self, now: u64) -> bool {
         let ProvisionKind::WorkerBatch { max_uses, .. } = self.kind else {
             return false;
@@ -270,16 +269,11 @@ impl ProvisionBroker {
                     .unwrap_or(DEFAULT_TOKEN_TTL_SECS)
                     .clamp(MIN_TOKEN_TTL_SECS, MAX_TOKEN_TTL_SECS)
             }
-            ProvisionKind::WorkerBatch { tags, max_uses, .. } => {
-                check_tags(tags)?;
-                if !(1..=MAX_BATCH_USES).contains(max_uses) {
-                    return Err((400, format!("max_uses must be 1..={MAX_BATCH_USES}")));
-                }
-                let ttl = ttl_secs.unwrap_or(DEFAULT_BATCH_TTL_SECS);
-                if ttl > MAX_BATCH_TTL_SECS {
-                    return Err((400, "ttl_secs must be at most 90 days".into()));
-                }
-                ttl.max(MIN_TOKEN_TTL_SECS)
+            ProvisionKind::WorkerBatch { .. } => {
+                return Err((
+                    400,
+                    "worker batches are retired; request individual workers instead".into(),
+                ));
             }
         };
 
@@ -297,11 +291,6 @@ impl ProvisionBroker {
         }
         if state.recent.len() >= MAX_PER_DAY {
             return Err((429, format!("at most {MAX_PER_DAY} requests per day")));
-        }
-        if matches!(kind, ProvisionKind::WorkerBatch { .. })
-            && state.requests.iter().any(|r| r.batch_active(now))
-        {
-            return Err((409, "another worker batch is still active".into()));
         }
         state.seq += 1;
         let request = ProvisionRequest {
@@ -452,7 +441,7 @@ impl ProvisionBroker {
         &self,
         core: &AdminCore,
         id: &str,
-        channel: ClaimChannel,
+        _channel: ClaimChannel,
         claimer: &AdminPrincipal,
         actor: AuditActor,
         server: &str,
@@ -461,24 +450,14 @@ impl ProvisionBroker {
         if claimer.level != AdminLevel::Admin {
             return Err((403, "claiming requires an admin".into()));
         }
-        if channel
-            == (ClaimChannel::WebSession {
-                step_up_fresh: false,
-            })
-        {
-            return Err((401, "claiming requires a fresh re-authentication".into()));
-        }
         let mut state = self.lock();
         let req = find_mut(&mut state, id)?;
-        if req.is_batch()
-            && channel
-                != (ClaimChannel::WebSession {
-                    step_up_fresh: true,
-                })
-        {
+        // Legacy batch requests (persisted before the browser claim channel was retired) fail
+        // closed: no remaining channel may mint a multi-use batch token.
+        if req.is_batch() {
             return Err((
                 403,
-                "a worker batch can only be claimed in the Web UI".into(),
+                "worker batches are retired and can no longer be claimed".into(),
             ));
         }
         if req.status != ProvisionStatus::Approved {
@@ -487,7 +466,9 @@ impl ProvisionBroker {
                 format!("request `{id}` is not approved or already claimed"),
             ));
         }
-        let remote = req.origin.frontend != "web";
+        // Historical `web` origins and the current `http` (Admin API) origin are the local
+        // operator frontends; every other origin (Telegram, agents) forces enrollment approval.
+        let remote = !matches!(req.origin.frontend.as_str(), "web" | "http");
         let (allowed_tags, max_uses, reactivate, require_approval, style) = match &req.kind {
             ProvisionKind::Worker { profile, tags } => (
                 tags.clone(),
@@ -498,19 +479,12 @@ impl ProvisionBroker {
                     full: *profile == Profile::Full,
                 },
             ),
-            ProvisionKind::WorkerBatch {
-                profile,
-                tags,
-                max_uses,
-            } => (
-                tags.clone(),
-                *max_uses,
-                None,
-                Some(true),
-                InstallStyle::Service {
-                    full: *profile == Profile::Full,
-                },
-            ),
+            ProvisionKind::WorkerBatch { .. } => {
+                return Err((
+                    403,
+                    "worker batches are retired and can no longer be claimed".into(),
+                ));
+            }
             ProvisionKind::Reactivate { worker_id } => (
                 Vec::new(),
                 1,
@@ -643,10 +617,6 @@ mod tests {
         }
     }
 
-    const FRESH: ClaimChannel = ClaimChannel::WebSession {
-        step_up_fresh: true,
-    };
-
     #[test]
     fn request_approve_claim_bind_once() {
         let core = core();
@@ -664,7 +634,7 @@ mod tests {
         assert_eq!(req.ttl_secs, MIN_TOKEN_TTL_SECS);
         let actor = || AuditActor::new("t");
         let claim = |ch| broker.claim(&core, &req.id, ch, &admin(), actor(), "h:1", true);
-        assert_eq!(claim(FRESH).err().unwrap().0, 409);
+        assert_eq!(claim(ClaimChannel::AdminBearer).err().unwrap().0, 409);
         assert!(
             broker
                 .decide(&core, &req.id, true, Some("bad"), actor(), "web")
@@ -673,19 +643,10 @@ mod tests {
         broker
             .decide(&core, &req.id, true, Some(&req.params_hash), actor(), "web")
             .unwrap();
-        assert_eq!(
-            claim(ClaimChannel::WebSession {
-                step_up_fresh: false
-            })
-            .err()
-            .unwrap()
-            .0,
-            401
-        );
         let claimed = claim(ClaimChannel::AdminBearer).unwrap();
         assert!(claimed.command.contains(&claimed.secret));
         assert_eq!(claimed.max_uses, Some(1));
-        assert_eq!(claim(FRESH).err().unwrap().0, 409);
+        assert_eq!(claim(ClaimChannel::AdminBearer).err().unwrap().0, 409);
         broker.bind(&core, &claimed.token_id, "w-1");
         let stored = broker.get(&req.id).unwrap();
         assert!(matches!(stored.status, ProvisionStatus::Bound { .. }));
@@ -694,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_is_web_only_and_single() {
+    fn new_batches_are_rejected_and_legacy_batches_fail_closed() {
         let core = core();
         let broker = ProvisionBroker::open(None).unwrap();
         let batch = |uses| ProvisionKind::WorkerBatch {
@@ -702,29 +663,53 @@ mod tests {
             tags: Vec::new(),
             max_uses: uses,
         };
-        let ask = |kind, ttl| broker.request(&core, kind, "fleet", ttl, "", origin("web"));
-        assert!(ask(batch(51), None).is_err());
-        assert!(ask(batch(2), Some(MAX_BATCH_TTL_SECS + 1)).is_err());
-        let req = ask(batch(2), None).unwrap();
-        assert_eq!(ask(batch(2), None).err().unwrap().0, 409);
-        broker
-            .decide(&core, &req.id, true, None, AuditActor::new("t"), "web")
+        // New batch requests are refused outright.
+        let err = broker
+            .request(&core, batch(2), "fleet", None, "", origin("http"))
+            .err()
             .unwrap();
-        let claim = |ch| {
+        assert_eq!(err.0, 400);
+        assert!(broker.list().is_empty());
+
+        // A legacy approved batch (persisted before retirement) can never be claimed.
+        let now = now_unix();
+        broker
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .push(ProvisionRequest {
+                id: "prov_legacy".into(),
+                kind: batch(2),
+                name: "fleet".into(),
+                ttl_secs: 3600,
+                origin: origin("web"),
+                note: String::new(),
+                params_hash: "h".into(),
+                status: ProvisionStatus::Approved,
+                created_at: now,
+                expires_at: now + REQUEST_TTL_SECS,
+                token_id: None,
+                token_expires_at: None,
+                bound_workers: Vec::new(),
+            });
+        let claim = || {
             broker.claim(
                 &core,
-                &req.id,
-                ch,
+                "prov_legacy",
+                ClaimChannel::AdminBearer,
                 &admin(),
                 AuditActor::new("t"),
                 "h:1",
                 false,
             )
         };
-        assert_eq!(claim(ClaimChannel::AdminBearer).err().unwrap().0, 403);
-        assert_eq!(claim(FRESH).unwrap().max_uses, Some(2));
-        broker.cancel(&core, &req.id, AuditActor::new("t")).unwrap();
-        assert!(ask(batch(2), None).is_ok());
+        assert_eq!(claim().err().unwrap().0, 403);
+        assert!(core.list_tokens().is_empty());
+        // It can still be withdrawn.
+        broker
+            .cancel(&core, "prov_legacy", AuditActor::new("t"))
+            .unwrap();
     }
 
     #[test]

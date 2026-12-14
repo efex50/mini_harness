@@ -1,6 +1,6 @@
 //! `serve` / `serve init` command line, shared by the `server` and `mini_harness` binaries.
 //!
-//! Precedence: CLI flags (and their env vars) > `settings.json` (web panel changes, for the
+//! Precedence: CLI flags (and their env vars) > `settings.json` (Admin API settings changes, for the
 //! settings it covers) > `serve.toml` > profile defaults.
 
 use std::ffi::OsString;
@@ -142,7 +142,7 @@ pub struct ServeArgs {
     )]
     pub admin_listen: Option<String>,
 
-    /// Static admin token for the web UI (auto-generated if omitted)
+    /// Static Admin API bearer token (auto-generated if omitted)
     #[arg(
         long = "admin-token",
         value_name = "TOKEN",
@@ -218,8 +218,8 @@ pub struct ServeArgs {
     )]
     pub proxy_protocol_from: Vec<String>,
 
-    /// Local guacd for browser RDP, e.g. 127.0.0.1:4822 (loopback only; default: off)
-    #[arg(long = "guacd-addr", value_name = "IP:PORT")]
+    /// Retired (browser RDP was removed): accepted and ignored with a warning
+    #[arg(long = "guacd-addr", value_name = "IP:PORT", hide = true)]
     pub guacd_addr: Option<String>,
 
     /// Default timeout in seconds for Middle Manager handoffs and direct project turns (0 = unlimited)
@@ -273,8 +273,8 @@ pub struct ServeArgs {
     #[arg(long = "telegram-webhook-path-id", value_name = "ID")]
     pub telegram_webhook_path_id: Option<String>,
 
-    /// Reset enrolled TOTP 2FA for a subject (e.g. cli:admin, tk_..., oidc:...) in totp.json and exit
-    #[arg(long = "reset-totp", value_name = "SUBJECT")]
+    /// Retired (the TOTP store was removed with the web UI): exits with an explanation
+    #[arg(long = "reset-totp", value_name = "SUBJECT", hide = true)]
     pub reset_totp: Option<String>,
 }
 
@@ -409,14 +409,14 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
         .or(overrides.disable_legacy_worker_token)
         .or(file.disable_legacy_worker_token);
     let disable_legacy = explicit_disable.unwrap_or(defaults.disable_legacy_worker_token);
-    // Disabling from the web panel must not make the next start fail: the configured token is
-    // then simply rejected at handshake time.
+    // Disabling through the Admin API settings must not make the next start fail: the configured
+    // token is then simply rejected at handshake time.
     let disabled_by_panel = args.disable_legacy_worker_token.is_none()
         && overrides.disable_legacy_worker_token == Some(true);
     if worker_token.is_some() && disable_legacy {
         if disabled_by_panel {
             eprintln!(
-                "[fleet] WARNING: --worker-token is ignored: legacy worker tokens were disabled in the web panel settings"
+                "[fleet] WARNING: --worker-token is ignored: legacy worker tokens were disabled in the Admin API settings"
             );
         } else if explicit_disable.is_some() {
             bail!("cannot pass both --worker-token and --disable-legacy-worker-token");
@@ -460,7 +460,7 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
     };
     check_profile_invariants(&settings).with_context(|| match &settings_path {
         Some(p) => format!(
-            "invalid settings; check flags, serve.toml and web panel overrides in {}",
+            "invalid settings; check flags, serve.toml and Admin API overrides in {}",
             p.display()
         ),
         None => "invalid settings; check flags and serve.toml".to_string(),
@@ -577,12 +577,11 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
     } else {
         args.admin_host
     };
-    let guacd_addr = args
-        .guacd_addr
-        .or(file.guacd_addr)
-        .map(|raw| crate::admin::rdp::parse_guacd_addr(&raw))
-        .transpose()
-        .context("invalid --guacd-addr")?;
+    if args.guacd_addr.is_some() {
+        eprintln!(
+            "[config] WARNING: --guacd-addr is retired (browser RDP was removed) and is ignored"
+        );
+    }
     let (tg_token, tg_token_source) = match (
         args.telegram_bot_token
             .as_deref()
@@ -693,13 +692,11 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
     }
 
     let admin = admin_listen.map(|admin_listen| AdminServerConfig {
-        guacd_addr,
         listen: admin_listen,
         admin_token,
         extra_hosts: admin_host,
         tls: server.tls.clone(),
         insecure_non_loopback: admin_insecure,
-        step_up_window: None,
         agent_cfg: AdminAgentConfig {
             default_backend: server.default_backend,
             custom_cmd: server.custom_cmd.clone(),
@@ -713,11 +710,6 @@ pub fn resolve(args: ServeArgs, auto_dir: Option<&Path>) -> anyhow::Result<Serve
             autoapprove: settings.admin_agent_autoapprove,
             ..AdminAgentConfig::default()
         },
-        shell_recording: settings.shell_recording,
-        shell_record_input: args
-            .shell_record_input
-            .or(file.shell_record_input)
-            .unwrap_or(false),
         rate_limit_rpm: None,
     });
 
@@ -765,42 +757,17 @@ pub fn effective_summary(plan: &ServePlan) -> String {
 }
 
 /// Runs `serve` or `serve init`. `has_flags` suppresses `./serve.toml` auto-detection.
-pub async fn run(
-    mut args: ServeArgs,
-    has_flags: bool,
-    admin_available: bool,
-) -> anyhow::Result<()> {
+pub async fn run(mut args: ServeArgs, has_flags: bool) -> anyhow::Result<()> {
     if let Some(ServeCommand::Init(init)) = args.command.take() {
         return run_init(&init);
     }
     let auto_dir = (!has_flags).then_some(Path::new("."));
-    if let Some(subject) = args.reset_totp.take() {
-        let subject = subject.trim().to_string();
-        if subject.is_empty() {
-            bail!("--reset-totp requires a non-empty subject");
-        }
-        let file = load_config(args.config.as_deref(), auto_dir)?.unwrap_or_default();
-        let token_store = args
-            .token_store
-            .or(file.token_store)
-            .unwrap_or_else(TokenStore::default_token_store_path);
-        let totp_path = crate::fleet::store_util::sibling(Some(&token_store), "totp.json");
-        let store = crate::admin::totp::TotpStore::open(totp_path.clone())?;
-        let display_path = totp_path
-            .as_deref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "totp.json".to_string());
-        if store.admin_reset(&subject)? {
-            println!("reset TOTP 2FA for `{subject}` in {display_path}");
-        } else {
-            println!("no TOTP 2FA enrollment found for `{subject}` in {display_path}");
-        }
-        return Ok(());
+    if args.reset_totp.take().is_some() {
+        bail!(
+            "--reset-totp is retired: TOTP 2FA, OIDC SSO and cookie sessions were removed with the web UI; the Admin API uses bearer tokens only. A leftover totp.json can be archived or deleted"
+        );
     }
     let plan = resolve(args, auto_dir)?;
-    if plan.admin.is_some() && !admin_available {
-        bail!("--admin-listen requires the `admin-web` feature");
-    }
     if plan.server.fleet.worker_token.is_some() {
         eprintln!(
             "[fleet] WARNING: --worker-token is a legacy shared static token; prefer per-worker activation tokens (or pass --disable-legacy-worker-token)."
@@ -814,7 +781,7 @@ pub async fn run(
         && let Some(path) = &plan.settings_path
     {
         eprintln!(
-            "applying web panel overrides from {} (CLI flags take precedence)",
+            "applying Admin API settings overrides from {} (CLI flags take precedence)",
             path.display()
         );
     }
@@ -1199,31 +1166,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reset_totp_cli_flag_removes_record_and_exits_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let token_store = dir.path().join("tokens.json");
-        let totp_path = dir.path().join("totp.json");
-        let store = crate::admin::totp::TotpStore::open(Some(totp_path.clone())).unwrap();
-        let ch = store
-            .start_enroll("cli:admin", "admin", 1_700_000_000)
-            .unwrap();
-        let sec = crate::admin::totp::base32_decode(&ch.secret_b32).unwrap();
-        let code = crate::admin::totp::totp_at_time(&sec, 1_700_000_000);
-        store
-            .confirm_enroll("cli:admin", &code, 1_700_000_000)
-            .unwrap();
-        assert!(store.is_enrolled("cli:admin"));
-
-        let args = parse(&[
-            "--token-store",
-            token_store.to_str().unwrap(),
-            "--reset-totp",
-            "cli:admin",
-        ]);
-        run(args, true, true).await.unwrap();
-
-        let reopened = crate::admin::totp::TotpStore::open(Some(totp_path)).unwrap();
-        assert!(!reopened.is_enrolled("cli:admin"));
+    async fn reset_totp_cli_flag_is_retired_with_a_diagnostic() {
+        let args = parse(&["--reset-totp", "cli:admin"]);
+        let err = run(args, true).await.unwrap_err().to_string();
+        assert!(err.contains("--reset-totp is retired"), "{err}");
+        assert!(err.contains("bearer"), "{err}");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 Çalışan bir ajana tur sürerken mesaj iletmenin ortak bir mimarisi yok; her yüzey kendince davranıyor:
 
-- **Main Agent** (`crates/server/src/main_agent/mod.rs` `start_turn`): ajan meşgulse yeni prompt `PromptError::Busy` ile **reddedilir** (Telegram/Web kullanıcısı tekrar göndermek zorunda). `schedule.rs` de meşgulse atlar.
+- **Main Agent** (`crates/server/src/main_agent/mod.rs` `start_turn`): ajan meşgulse yeni prompt `PromptError::Busy` ile **reddedilir** (Telegram/Admin API kullanıcısı tekrar göndermek zorunda). `schedule.rs` de meşgulse atlar.
 - **Neovim UI** (`crates/client/src/nvim_bridge/tab_session.rs`): sekme başına **tek** `pending_prompt` yuvası; yalnız bağlantı/compaction beklerken kullanılıyor, ikinci mesaj öncekinin üstüne yazar. Tur sürerken gönderilen mesaj sıraya değil yeni tura gider.
 - **Subagent** (`tools/subagent/exec.rs`): aksiyonlar `run/status/wait/cancel/list/advise/grant/deny`; çalışan bir subagent'a **mesaj gönderme yolu yok** (AGENTS.md `message` aksiyonundan söz ediyor ama uygulanmamış). Yön değiştirmek için cancel + yeniden spawn gerekiyor.
 - **Middle Manager / Telegram oturum havuzu** (`telegram/session.rs`): tüm oturumlar meşgulse "please wait" ile reddediyor.
@@ -30,12 +30,12 @@
 - **Yüzeyler:**
   - Main Agent: `Busy` yerine kuyruğa al + "sıraya alındı (n)" bildirimi; Telegram'da `/steer <metin>` (veya mesaja yanıtla) anında mod; `/queue` listele/temizle.
   - Neovim: tek yuva yerine kuyruk; gönderirken kuyruk/anında seçimi (ör. `<CR>` kuyruk, `<C-CR>` steer); durum satırında `queued_items` (alan zaten var) gerçek kuyruktan beslenir.
-  - Web Admin / SSE: kuyruk görünümü.
+  - Admin SSE / Neovim: kuyruk görünümü.
 - **Güvenlik:** kuyruk mesajları kullanıcı girdisi kadar güvenilir — kaynağı (`from`) korunur; subagent/worker çıktısından gelen mesajlar `<data>` içinde verilir; yetkisiz kaynak kuyruğa yazamaz; `redact_secrets` kuyruk loglarında uygulanır; Telegram `Notify` sohbetleri kuyruğa yazamaz. `MainAgentHub::turn` non-reentrant kuralı: kuyruk boşaltma `start_turn` dışından, kilit bırakıldıktan sonra tetiklenir (deadlock yok).
 
 ## Kullanıcı Kararları (2026-12-14)
 
-Mevcut durum: Main Agent'ın yarım işi `stash@{0}` (`wip-phase-2b-inbox`, taban `64ca246`, 32 dosya +2176/−206 + yeni `harness-core/src/inbox.rs`, `harness-agent/src/tools/inbox.rs`). Derlenmedi/test edilmedi. İçinde: `AgentInbox` (32 mesaj / 16 KB / 64 KB, yetki + `redact_secrets`), `inbox(peek|read)` aracı, steer'in araç sonucuna `<queued_messages>` olarak eklenmesi, tur sonu kancası, Main Agent `Busy` yerine kuyruk + schedule, Telegram `/steer` `/queue`, `subagent(action="message")` + broker, Web görünümü. Neovim kısmı yok.
+Mevcut durum: Main Agent'ın yarım işi `stash@{0}` (`wip-phase-2b-inbox`, taban `64ca246`, 32 dosya +2176/−206 + yeni `harness-core/src/inbox.rs`, `harness-agent/src/tools/inbox.rs`). Derlenmedi/test edilmedi. İçinde: `AgentInbox` (32 mesaj / 16 KB / 64 KB, yetki + `redact_secrets`), `inbox(peek|read)` aracı, steer'in araç sonucuna `<queued_messages>` olarak eklenmesi, tur sonu kancası, Main Agent `Busy` yerine kuyruk + schedule, Telegram `/steer` `/queue`, `subagent(action="message")` + broker, Web görünümü *(Web UI sonradan kaldırıldı; stash tarihsel not)*. Neovim kısmı yok.
 
 Onaylanan değişiklikler:
 
@@ -43,7 +43,7 @@ Onaylanan değişiklikler:
 2. **Birleştirme:** tur sonunda kuyrukta birden fazla mesaj varsa hepsi tek turda gönderilir (`[queued 1/3] …`), mesaj başına ayrı tur açılmaz.
 3. **Kalıcılık yalnız Main Agent'ta:** kuyruk diske yazılır, restart sonrası geri yüklenir; subagent ve Neovim kuyrukları bellekte.
 4. **Acil steer `/steer!`** (ve `subagent(action="message", mode="interrupt")`): ajan uzun süre araç çağırmıyorsa normal steer bekler; acil modda tur `cancel` edilir, aynı oturumda (`session/load`/resume) mesajla devam edilir.
-5. **Uygulama yolu:** stash'e dokunmadan (`git stash` komutları yok) `git diff stash@{0}^1 stash@{0}` + `stash@{0}^3` dosyaları güncel `main` üzerine ayrı dalda `git apply --3way` ile uygulanır; çakışmalar (`acp/callbacks.rs`, `acp/mod.rs`, `subagent/exec.rs`, `admin/main_api.rs`, `main_agent/mod.rs`, `remote.rs`, `web/src/types/api.ts`) çözülür, derlenir. Eksikler (Neovim kuyruk + steer tuşu, testler, dokümanlar, 1–4 değişiklikleri) küçük paralel coder'lara ayrık dosyalarla verilir. Bitince stash ve `DURUM_NOTU.md` kullanıcı onayıyla kaldırılır.
+5. **Uygulama yolu:** stash'e dokunmadan (`git stash` komutları yok) `git diff stash@{0}^1 stash@{0}` + `stash@{0}^3` dosyaları güncel `main` üzerine ayrı dalda `git apply --3way` ile uygulanır; çakışmalar (`acp/callbacks.rs`, `acp/mod.rs`, `subagent/exec.rs`, `admin/main_api.rs`, `main_agent/mod.rs`, `remote.rs`) çözülür, derlenir. Eksikler (Neovim kuyruk + steer tuşu, testler, dokümanlar, 1–4 değişiklikleri) küçük paralel coder'lara ayrık dosyalarla verilir. Bitince stash ve `DURUM_NOTU.md` kullanıcı onayıyla kaldırılır.
 
 ## Yapılacaklar / Doğrulama
 
@@ -54,7 +54,7 @@ Onaylanan değişiklikler:
 - [x] Acil steer: Telegram `/steer!`, `subagent mode="interrupt"` (cancel + aynı oturumda devam).
 - [x] `subagent(action="message")` + broker yolu (uzak/derin subagent'lar dahil).
 - [x] Main Agent: `Busy` reddi yerine kuyruk; Telegram `/steer`, `/queue`; schedule meşgulken kuyruğa.
-- [x] Neovim kuyruk + steer tuşu + headless Lua testleri; Web/SSE görünümü.
+- [x] Neovim kuyruk + steer tuşu + headless Lua testleri; Admin SSE görünümü.
 - [x] Testler: meşgulken 3 mesaj → sırayla işlenir; steer çalışan turda görülür; ajan bitirmeden `inbox` okur; tur sonu kancası okunmamış mesajı kaçırmaz; deadlock yok; yetkisiz kaynak reddi.
 - [x] Dokümanlar: `architecture.md`, ilgili crate mimarileri, `mini_harness -h agent`, AGENTS.md'deki `message` aksiyonu açıklaması.
 

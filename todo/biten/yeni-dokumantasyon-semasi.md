@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Yeni Dokümantasyon Şeması: Kodun Yanında `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`
 
 - **Durum:** tamamlandı (2026-12-14; 4. adım fikir dosyasında)

@@ -30,15 +30,6 @@ impl HttpRequest {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
-
-    /// Returns all header values matching `name` (case-insensitive).
-    pub fn headers_all(&self, name: &str) -> Vec<&str> {
-        self.headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-            .collect()
-    }
 }
 
 #[derive(Debug)]
@@ -335,12 +326,6 @@ impl HttpResponse {
             .body(body.into().into_bytes())
     }
 
-    pub fn html(status: u16, body: impl Into<String>) -> Self {
-        Self::new(status)
-            .header("Content-Type", "text/html; charset=utf-8")
-            .body(body.into().into_bytes())
-    }
-
     pub fn json<T: Serialize>(status: u16, value: &T) -> Self {
         match serde_json::to_vec(value) {
             Ok(bytes) => Self::new(status)
@@ -498,13 +483,13 @@ mod tests {
 
     #[tokio::test]
     async fn parses_valid_request_and_case_insensitive_headers() {
-        let raw = b"POST /api/tokens?dry=1#frag HTTP/1.1\r\nHost: 127.0.0.1:7879\r\ncontent-type: application/json\r\nX-MH-CSRF: abc123\r\nContent-Length: 13\r\n\r\n{\"name\":\"w1\"}";
+        let raw = b"POST /api/tokens?dry=1#frag HTTP/1.1\r\nHost: 127.0.0.1:7879\r\ncontent-type: application/json\r\nAuthorization: Bearer test-token\r\nContent-Length: 13\r\n\r\n{\"name\":\"w1\"}";
         let req = parse_raw(raw).await.expect("valid request");
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/api/tokens");
         assert_eq!(req.query.as_deref(), Some("dry=1"));
         assert_eq!(req.header("HOST"), Some("127.0.0.1:7879"));
-        assert_eq!(req.header("x-mh-csrf"), Some("abc123"));
+        assert_eq!(req.header("authorization"), Some("Bearer test-token"));
         assert_eq!(req.body, br#"{"name":"w1"}"#);
     }
 
@@ -547,7 +532,7 @@ mod tests {
         assert!(matches!(err_hdr, ParseError::Http { status: 431, .. }));
 
         let raw_body = format!(
-            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:7879\r\nContent-Length: {}\r\n\r\n",
+            "POST /api/tokens HTTP/1.1\r\nHost: 127.0.0.1:7879\r\nContent-Length: {}\r\n\r\n",
             MAX_BODY_BYTES + 1
         );
         let err_body = parse_raw(raw_body.as_bytes()).await.unwrap_err();
@@ -556,7 +541,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_conflicting_content_lengths() {
-        let raw = b"POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:7879\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello";
+        let raw = b"POST /api/tokens HTTP/1.1\r\nHost: 127.0.0.1:7879\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello";
         let err = parse_raw(raw).await.unwrap_err();
         assert!(matches!(err, ParseError::Http { status: 400, .. }));
     }

@@ -20,16 +20,12 @@ use mini_harness::fleet::tokens::AdminLevel;
 use mini_harness::main_agent::tools::main_tool_schemas;
 use mini_harness::main_agent::{MainAgentHub, MainAgentOptions, MainEvent};
 use mini_harness::provision::{
-    ClaimChannel, DEFAULT_TOKEN_TTL_SECS, MAX_BATCH_TTL_SECS, MAX_BATCH_USES, MAX_TOKEN_TTL_SECS,
-    MIN_TOKEN_TTL_SECS, Origin, Profile, ProvisionBroker, ProvisionKind, ProvisionStatus,
+    ClaimChannel, DEFAULT_TOKEN_TTL_SECS, MAX_TOKEN_TTL_SECS, MIN_TOKEN_TTL_SECS, Origin, Profile,
+    ProvisionBroker, ProvisionKind, ProvisionStatus,
 };
 
-const FRESH: ClaimChannel = ClaimChannel::WebSession {
-    step_up_fresh: true,
-};
-const STALE: ClaimChannel = ClaimChannel::WebSession {
-    step_up_fresh: false,
-};
+/// The only claim channel left: an Admin bearer request.
+const BEARER: ClaimChannel = ClaimChannel::AdminBearer;
 
 fn principal(level: AdminLevel) -> AdminPrincipal {
     AdminPrincipal {
@@ -86,7 +82,7 @@ fn new_state() -> Arc<FleetState> {
 // -------------------------------------------------------------------------------------------
 
 #[test]
-fn single_worker_ttl_is_clamped_and_non_web_forces_approval() {
+fn single_worker_ttl_is_clamped_and_remote_origin_forces_approval() {
     let state = new_state();
     let core = state.admin_core();
     let broker = ProvisionBroker::open(None).unwrap();
@@ -110,7 +106,7 @@ fn single_worker_ttl_is_clamped_and_non_web_forces_approval() {
             .decide(&core, &r.id, true, Some(&r.params_hash), actor(), "web")
             .unwrap();
     }
-    // Web origin: no forced approval, exactly one use.
+    // Local (`web`/`http`) origin: no forced approval, exactly one use.
     let claimed = broker
         .claim(
             &core,
@@ -134,14 +130,14 @@ fn single_worker_ttl_is_clamped_and_non_web_forces_approval() {
     assert!(!info.debug_unlimited);
     assert!(claimed.command.contains(&claimed.secret));
 
-    // Non-web origins (Telegram, ctl) always force a worker approval.
+    // Remote origins (Telegram, ctl, main) always force a worker approval.
     for frontend in ["telegram", "ctl", "main"] {
         let r = req(None, frontend, &format!("remote-{frontend}"));
         broker
             .decide(&core, &r.id, true, Some(&r.params_hash), actor(), "web")
             .unwrap();
         let c = broker
-            .claim(&core, &r.id, FRESH, &admin(), actor(), "h:1", false)
+            .claim(&core, &r.id, BEARER, &admin(), actor(), "h:1", false)
             .unwrap();
         let info = core.tokens.verify_activation_token(&c.secret).unwrap();
         assert_eq!(info.require_approval, Some(true), "{frontend}");
@@ -150,7 +146,7 @@ fn single_worker_ttl_is_clamped_and_non_web_forces_approval() {
 }
 
 #[test]
-fn claim_requires_admin_fresh_step_up_and_is_single_shot() {
+fn claim_requires_admin_bearer_and_is_single_shot() {
     let state = new_state();
     let core = state.admin_core();
     let broker = ProvisionBroker::open(None).unwrap();
@@ -164,7 +160,7 @@ fn claim_requires_admin_fresh_step_up_and_is_single_shot() {
             .map(|e| e.0)
     };
 
-    assert_eq!(claim(FRESH, &admin()), Some(409), "not approved yet");
+    assert_eq!(claim(BEARER, &admin()), Some(409), "not approved yet");
     assert_eq!(
         broker
             .decide(&core, &req.id, true, Some("tampered"), actor(), "web")
@@ -177,19 +173,17 @@ fn claim_requires_admin_fresh_step_up_and_is_single_shot() {
         .decide(&core, &req.id, true, Some(&req.params_hash), actor(), "web")
         .unwrap();
 
-    assert_eq!(claim(FRESH, &principal(AdminLevel::Operator)), Some(403));
-    assert_eq!(claim(FRESH, &principal(AdminLevel::Viewer)), Some(403));
-    assert_eq!(claim(STALE, &admin()), Some(401), "needs fresh step-up");
+    assert_eq!(claim(BEARER, &principal(AdminLevel::Operator)), Some(403));
+    assert_eq!(claim(BEARER, &principal(AdminLevel::Viewer)), Some(403));
     assert_eq!(
         broker.get(&req.id).unwrap().status,
         ProvisionStatus::Approved
     );
 
     let claimed = broker
-        .claim(&core, &req.id, FRESH, &admin(), actor(), "h:1", true)
+        .claim(&core, &req.id, BEARER, &admin(), actor(), "h:1", true)
         .unwrap();
-    assert_eq!(claim(FRESH, &admin()), Some(409), "anti-replay");
-    assert_eq!(claim(ClaimChannel::AdminBearer, &admin()), Some(409));
+    assert_eq!(claim(BEARER, &admin()), Some(409), "anti-replay");
     assert_eq!(
         broker
             .decide(&core, &req.id, false, None, actor(), "web")
@@ -200,7 +194,7 @@ fn claim_requires_admin_fresh_step_up_and_is_single_shot() {
     );
     assert_eq!(
         broker
-            .claim(&core, "prov_404", FRESH, &admin(), actor(), "h:1", true)
+            .claim(&core, "prov_404", BEARER, &admin(), actor(), "h:1", true)
             .err()
             .unwrap()
             .0,
@@ -234,93 +228,68 @@ fn claim_requires_admin_fresh_step_up_and_is_single_shot() {
 }
 
 #[test]
-fn worker_batch_rules() {
+fn new_worker_batches_are_rejected_and_legacy_batches_fail_closed() {
     let state = new_state();
     let core = state.admin_core();
-    let broker = ProvisionBroker::open(None).unwrap();
-    let ask = |kind, ttl| broker.request(&core, kind, "rack", ttl, "", origin("web"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("provision.json");
 
-    assert_eq!(ask(batch_kind(0), None).unwrap_err().0, 400);
-    assert_eq!(
-        ask(batch_kind(MAX_BATCH_USES + 1), None).unwrap_err().0,
-        400
-    );
-    assert_eq!(
-        ask(batch_kind(15), Some(MAX_BATCH_TTL_SECS + 1))
-            .unwrap_err()
-            .0,
-        400,
-        "ttl <= 90 days"
-    );
-    let req = ask(batch_kind(15), Some(MAX_BATCH_TTL_SECS)).unwrap();
-    assert_eq!(req.ttl_secs, 90 * 86_400);
-    assert_eq!(
-        ask(batch_kind(2), None).unwrap_err().0,
-        409,
-        "at most one active batch"
-    );
+    // New batch requests are refused for every origin and parameter set.
+    let broker = ProvisionBroker::open(Some(path.clone())).unwrap();
+    for (uses, frontend) in [(0, "web"), (2, "http"), (15, "telegram"), (50, "main")] {
+        assert_eq!(
+            broker
+                .request(&core, batch_kind(uses), "rack", None, "", origin(frontend))
+                .unwrap_err()
+                .0,
+            400,
+            "{frontend}/{uses}"
+        );
+    }
+    assert!(broker.list().is_empty());
 
+    // A batch persisted before the retirement still decodes but can never be claimed.
+    let req = broker
+        .request(&core, worker_kind(), "legacy", None, "", origin("web"))
+        .unwrap();
     broker
         .decide(&core, &req.id, true, Some(&req.params_hash), actor(), "web")
         .unwrap();
-    let claim = |ch: ClaimChannel, who: &AdminPrincipal| {
-        broker.claim(&core, &req.id, ch, who, actor(), "h:1", true)
-    };
-    assert_eq!(
-        claim(ClaimChannel::AdminBearer, &admin()).err().unwrap().0,
-        403,
-        "batches are Web-UI only"
-    );
-    assert_eq!(claim(STALE, &admin()).err().unwrap().0, 401);
-    assert_eq!(
-        claim(FRESH, &principal(AdminLevel::Operator))
-            .err()
-            .unwrap()
-            .0,
-        403
-    );
-    let claimed = claim(FRESH, &admin()).unwrap();
-    assert_eq!(claimed.max_uses, Some(15));
-    assert!(claimed.expires_at.unwrap() <= now_unix() + MAX_BATCH_TTL_SECS + 5);
-    let info = core
-        .tokens
-        .verify_activation_token(&claimed.secret)
-        .unwrap();
-    assert_eq!(
-        info.require_approval,
-        Some(true),
-        "batches always force approval, even from the Web"
-    );
-    assert_eq!(info.remaining_uses, Some(15));
-    assert_eq!(claim(FRESH, &admin()).err().unwrap().0, 409, "anti-replay");
+    drop(broker);
+    let mut persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    persisted["requests"][0]["kind"] =
+        json!({ "kind": "worker_batch", "profile": "full", "tags": [], "max_uses": 15 });
+    fs::write(&path, serde_json::to_vec(&persisted).unwrap()).unwrap();
 
-    // Still active while claimed and not exhausted.
-    assert_eq!(ask(batch_kind(2), None).unwrap_err().0, 409);
-    broker.bind(&core, &claimed.token_id, "w-1");
-    broker.bind(&core, &claimed.token_id, "w-2");
-    broker.bind(&core, &claimed.token_id, "w-2");
+    let broker = ProvisionBroker::open(Some(path)).unwrap();
     let stored = broker.get(&req.id).unwrap();
-    assert_eq!(
-        stored.status,
-        ProvisionStatus::Bound {
-            worker_id: "w-2".into()
-        }
-    );
-    assert_eq!(stored.bound_workers.len(), 2);
-    assert_eq!(ask(batch_kind(2), None).unwrap_err().0, 409);
-
-    // Cancelling revokes the batch token and frees the slot.
-    broker.cancel(&core, &req.id, actor()).unwrap();
+    assert!(matches!(stored.kind, ProvisionKind::WorkerBatch { .. }));
+    assert_eq!(stored.status, ProvisionStatus::Approved);
+    for who in [admin(), principal(AdminLevel::Operator)] {
+        assert_eq!(
+            broker
+                .claim(&core, &req.id, BEARER, &who, actor(), "h:1", true)
+                .err()
+                .unwrap()
+                .0,
+            403
+        );
+    }
     assert!(
-        core.tokens
-            .verify_activation_token(&claimed.secret)
-            .is_err()
+        core.list_tokens().is_empty(),
+        "a retired batch must never mint a credential"
     );
+    assert_eq!(
+        broker.get(&req.id).unwrap().status,
+        ProvisionStatus::Approved
+    );
+
+    // It can still be withdrawn.
+    broker.cancel(&core, &req.id, actor()).unwrap();
     assert_eq!(
         broker.get(&req.id).unwrap().status,
         ProvisionStatus::Cancelled
     );
-    assert!(ask(batch_kind(2), None).is_ok());
 }
 
 #[test]
@@ -350,7 +319,7 @@ fn approved_request_expires_and_cannot_be_claimed() {
     );
     assert_eq!(
         broker
-            .claim(&core, &req.id, FRESH, &admin(), actor(), "h:1", true)
+            .claim(&core, &req.id, BEARER, &admin(), actor(), "h:1", true)
             .err()
             .unwrap()
             .0,
@@ -366,7 +335,7 @@ fn approved_request_expires_and_cannot_be_claimed() {
         .decide(&core, &fresh.id, true, None, actor(), "web")
         .unwrap();
     let claimed = broker
-        .claim(&core, &fresh.id, FRESH, &admin(), actor(), "h:1", true)
+        .claim(&core, &fresh.id, BEARER, &admin(), actor(), "h:1", true)
         .unwrap();
     let on_disk = fs::read_to_string(&path).unwrap();
     assert!(!on_disk.contains(&claimed.secret));
@@ -375,7 +344,6 @@ fn approved_request_expires_and_cannot_be_claimed() {
 #[test]
 fn main_policy_is_token_read_only() {
     let policy = AdminToolPolicy::main();
-    assert!(!policy.allow_token_create);
     assert!(policy.main_tools);
     assert!(!policy.seed_autoapprove_setting);
     let tokens = main_tool_schemas()
@@ -386,10 +354,27 @@ fn main_policy_is_token_read_only() {
         tokens["inputSchema"]["properties"]["action"]["enum"],
         json!(["list"])
     );
+    // No agent profile exposes token creation or rotation any more.
+    for profile in [AdminToolPolicy::default(), AdminToolPolicy::telegram()] {
+        assert!(!profile.main_tools);
+    }
+    let admin_tokens = mini_harness::admin::tools::admin_tool_schemas()
+        .into_iter()
+        .find(|s| s["name"] == "admin_tokens")
+        .expect("admin_tokens schema");
+    assert_eq!(
+        admin_tokens["inputSchema"]["properties"]["action"]["enum"],
+        json!(["list", "freeze", "unfreeze", "revoke"])
+    );
     let provision = main_tool_schemas()
         .into_iter()
         .find(|s| s["name"] == "provision")
         .expect("provision schema");
+    assert_eq!(
+        provision["inputSchema"]["properties"]["kind"]["enum"],
+        json!(["worker", "reactivate"]),
+        "worker_batch is retired"
+    );
     assert_eq!(
         provision["inputSchema"]["additionalProperties"],
         json!(false)
@@ -484,11 +469,7 @@ while True:
                 "tags": ["web"], "ttl_secs": 999999, "note": "for the web tier",
             })
             results["batch"] = call("provision", {
-                "action": "request", "kind": "worker_batch", "name": "rack-1",
-                "max_uses": 15, "ttl_secs": 7776000,
-            })
-            results["batch_again"] = call("provision", {
-                "action": "request", "kind": "worker_batch", "name": "rack-2", "max_uses": 2,
+                "action": "request", "kind": "worker_batch", "name": "rack-1", "ttl_secs": 7776000,
             })
             results["ctl"] = call("provision", {"action": "request", "kind": "ctl", "name": "x"})
             results["spoof_origin"] = call("provision", {
@@ -620,21 +601,23 @@ async fn main_agent_provision_is_secret_blind_end_to_end() {
     }
 
     // provision: requests succeed and return only ids and statuses.
-    for k in ["worker", "batch", "status"] {
+    for k in ["worker", "status"] {
         assert_eq!(r(k)["isError"], false, "{k}: {}", r(k));
     }
     let worker: Value = serde_json::from_str(r("worker")["output"].as_str().unwrap()).unwrap();
     assert_eq!(worker["status"]["state"], "pending_human");
     assert!(worker["token_id"].is_null());
     assert!(worker.get("secret").is_none());
-    assert_eq!(r("batch_again")["isError"], true);
+    assert_eq!(r("batch")["isError"], true, "worker batches are retired");
     assert!(
-        r("batch_again")["output"]
+        r("batch")["output"]
             .as_str()
             .unwrap()
-            .contains("another worker batch")
+            .contains("worker batches are retired"),
+        "{}",
+        r("batch")
     );
-    assert_eq!(r("ctl")["isError"], true, "ctl tokens are UI-only");
+    assert_eq!(r("ctl")["isError"], true, "ctl tokens are human-only");
     assert_eq!(
         r("spoof_origin")["isError"],
         true,
@@ -658,7 +641,7 @@ async fn main_agent_provision_is_secret_blind_end_to_end() {
     // The broker holds the requests, attributed to the Telegram frontend by the server.
     let broker = &core.fleet.provision;
     let requests = broker.list();
-    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(requests.iter().all(|q| q.origin.frontend == "telegram"));
     assert!(requests.iter().all(|q| q.origin.principal_id == "cli:e2e"));
     let worker_req = requests
@@ -666,20 +649,19 @@ async fn main_agent_provision_is_secret_blind_end_to_end() {
         .find(|q| matches!(q.kind, ProvisionKind::Worker { .. }))
         .unwrap()
         .clone();
-    let batch_req = requests
-        .iter()
-        .find(|q| matches!(q.kind, ProvisionKind::WorkerBatch { max_uses: 15, .. }))
-        .unwrap()
-        .clone();
     assert_eq!(worker_req.ttl_secs, MAX_TOKEN_TTL_SECS);
-    assert_eq!(batch_req.ttl_secs, MAX_BATCH_TTL_SECS);
 
     // Humans approve and claim; the Main Agent never sees the result.
-    for q in [&worker_req, &batch_req] {
-        broker
-            .decide(&core, &q.id, true, Some(&q.params_hash), actor(), "web")
-            .unwrap();
-    }
+    broker
+        .decide(
+            &core,
+            &worker_req.id,
+            true,
+            Some(&worker_req.params_hash),
+            actor(),
+            "web",
+        )
+        .unwrap();
     let worker_claim = broker
         .claim(
             &core,
@@ -707,38 +689,13 @@ async fn main_agent_provision_is_secret_blind_end_to_end() {
         broker
             .claim(
                 &core,
-                &batch_req.id,
-                ClaimChannel::AdminBearer,
+                &worker_req.id,
+                BEARER,
                 &admin(),
                 actor(),
                 "h:1",
                 true
             )
-            .err()
-            .unwrap()
-            .0,
-        403
-    );
-    assert_eq!(
-        broker
-            .claim(&core, &batch_req.id, STALE, &admin(), actor(), "h:1", true)
-            .err()
-            .unwrap()
-            .0,
-        401
-    );
-    let batch_claim = broker
-        .claim(&core, &batch_req.id, FRESH, &admin(), actor(), "h:1", true)
-        .unwrap();
-    assert_eq!(batch_claim.max_uses, Some(15));
-    let info = core
-        .tokens
-        .verify_activation_token(&batch_claim.secret)
-        .unwrap();
-    assert_eq!(info.require_approval, Some(true));
-    assert_eq!(
-        broker
-            .claim(&core, &worker_req.id, FRESH, &admin(), actor(), "h:1", true)
             .err()
             .unwrap()
             .0,
@@ -762,7 +719,7 @@ async fn main_agent_provision_is_secret_blind_end_to_end() {
             .iter()
             .filter(|e| e.kind == "provision_card")
             .count();
-        if cards >= 2 || tokio::time::Instant::now() >= deadline {
+        if cards >= 1 || tokio::time::Instant::now() >= deadline {
             break backlog;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -772,7 +729,7 @@ async fn main_agent_provision_is_secret_blind_end_to_end() {
             .iter()
             .filter(|e| e.kind == "provision_card")
             .count()
-            >= 2,
+            >= 1,
         "provision cards were published"
     );
     let everything = serde_json::to_string(&json!({
@@ -781,7 +738,7 @@ async fn main_agent_provision_is_secret_blind_end_to_end() {
         "agent": payloads,
     }))
     .unwrap();
-    for secret in [&worker_claim.secret, &batch_claim.secret] {
+    for secret in [&worker_claim.secret] {
         assert!(
             !everything.contains(secret.as_str()),
             "secret reached a view"

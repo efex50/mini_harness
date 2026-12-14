@@ -1,4 +1,4 @@
-<!-- synced_at: 91fc918 -->
+<!-- synced_at: 5c1165e -->
 # server API
 
 [Architecture](ARCHITECTURE.md) · [CLI](#cli) · [Admin HTTP](#admin-http) · [Fleet and ACP RPC](#fleet-and-acp-rpc) · [MCP](#mcp) · [Rust library](#rust-library)
@@ -11,7 +11,7 @@ From [the server binary](src/main.rs) and [serve_cli](src/serve_cli.rs):
 
 - `server serve` starts the fleet listener and the optional admin listener. The root binary also exposes `mini_harness serve`. See [ServeArgs](src/serve_cli/API.md#serveargs) for flag types, Clap options, environment bindings and conflicts.
 - Listener and ACP flags include `--config`, `--profile dev|lan|internet`, `-l/--listen`, `--backend`, `--cmd`, `--token`, `--worker-token`, `--ctl-token`, `--max-acp`, `--remote-idle-release-secs`, `--remote-use-accounts`, `--remote-allow-account-pin`, `--account-health-interval-secs` and `--allow-agent-tools`. The heartbeat override is hidden.
-- Admin and trust flags include `--tls-cert`, `--tls-key`, `--admin-listen`, `--admin-token`, `--admin-host`, `--admin-insecure`, `--token-store`, `--audit-log`, `--no-audit-log`, `--admin-agent-autoapprove`, `--require-worker-approval`, `--disable-legacy-worker-token`, `--shell-recording`, `--shell-record-input`, `--proxy-protocol-from`, `--guacd-addr`, `--manager-timeout-secs` and `--reset-totp`. Optional Boolean switches with `require_equals` accept a bare flag (true) or `--flag=false`.
+- Admin and trust flags include `--tls-cert`, `--tls-key`, `--admin-listen`, `--admin-token`, `--admin-host`, `--admin-insecure`, `--token-store`, `--audit-log`, `--no-audit-log`, `--admin-agent-autoapprove`, `--require-worker-approval`, `--disable-legacy-worker-token`, `--proxy-protocol-from` and `--manager-timeout-secs`. Legacy flags are described in [ServeArgs](src/serve_cli/API.md#serveargs). `serve --reset-totp` exits with a retirement diagnostic.
 - Telegram flags include `--telegram-enabled`, `--telegram-mode poll|webhook`, `--telegram-bot-token-file`, `--telegram-bot-token`, `--telegram-reset-webhook`, `--telegram-webhook-secret-file`, `--telegram-webhook-secret` and `--telegram-webhook-path-id`.
 - `server serve init [--dir PATH] [--profile PROFILE] [--tls] [--san NAME]…` generates configuration. Defaults are `.` and `dev`. The internet profile implies TLS.
 - `server tls-keygen [--out-dir PATH] [--san NAME]…` writes `server.crt` and `server.key` (default directory `./certs`). Use both PEM paths together. Startup rejects incompatible profile, bind and TLS combinations.
@@ -19,22 +19,22 @@ From [the server binary](src/main.rs) and [serve_cli](src/serve_cli.rs):
 
 ## Admin HTTP
 
-[Admin router](src/admin/api.rs) · [Role and scope table](src/admin/rbac.rs). Cookie mutations require CSRF and Host/Origin checks. Authenticated routes also enforce the minimum level, group scope and action-specific step-up. Error bodies use `error`; a stale step-up returns 403 with `step_up_required`. Invalid input normally returns 400, failed authentication 401, forbidden operations 403, missing resources 404, conflicting state 409 and exhausted request budgets 429 (authenticated limits include `Retry-After`). SSE and WebSocket handlers perform their own authentication and ticket checks.
+[Admin router](src/admin/api.rs) · [Role and scope table](src/admin/rbac.rs). Admin requests use `Authorization: Bearer <token>` and are subject to Host/Origin checks, RBAC, and group scope. JSON errors use `error`. Invalid input normally returns 400, failed authentication 401, forbidden operations 403, missing resources 404, conflicting state 409, and exhausted budgets 429. Authenticated rate limits include `Retry-After`.
 
 | Area | Methods and paths (relative to `/api` unless shown otherwise) |
 |---|---|
-| Public and session | `GET /` (HTML, absolute), `GET /session`, `POST /login`, `POST /logout`, `POST /reauth`. Absolute `GET /auth/oidc/login`, `GET /auth/oidc/callback` and `POST /telegram/webhook/{path_id}` when enabled and configured. |
-| Access | `GET /totp/status`, `POST /totp/enroll`, `POST /totp/confirm`, `POST /totp/disable`, `DELETE /totp/{subject}`; `GET /tokens`, `GET /tokens/presets`, `POST /tokens`, `POST /tokens/{id}/{renew,freeze,unfreeze,revoke}`; `GET /enroll`, `POST /enroll`; `GET /pairings`, `POST /pairings/approve`, `POST /pairings/{id}/{approve,deny}`. Pairing approval binds the code to the fingerprint. |
+| Public | Absolute `GET /` returns JSON 404. When configured, `POST /telegram/webhook/{path_id}` accepts Telegram ingress using the Telegram webhook secret. |
+| Access | `GET /tokens`, `GET /tokens/presets`, `POST /tokens`, `POST /tokens/{id}/{renew,freeze,unfreeze,revoke}`; `GET /enroll`, `POST /enroll`; `GET /pairings`, `POST /pairings/approve`, `POST /pairings/{id}/{approve,deny}`. Pairing approval binds the code to the fingerprint. |
 | Fleet and workers | `GET /overview`, `GET /stats`, `GET /connections`, `POST /connections/{id}/disconnect`; `GET /workers`, `GET /workers/install-command`, `PATCH /workers/{id}`, `DELETE /workers/{id}`, `PATCH /workers/{id}/config`, `POST /workers/{id}/{approve,reject,freeze,unfreeze,revoke,reactivate}`, `POST /workers/{id}/leases`, `DELETE /workers/{id}/leases/{lease_id}`. |
 | Worker operations | `POST /workers/{id}/{prompt,exec,cancel,control}`; `GET /workers/{id}/{sessions,logs,processes,shells,files}`, `GET /workers/{id}/sessions/{session_id}`, `POST /workers/{id}/sessions/{session_id}/{resume,terminate}`, `POST /workers/{id}/processes/kill`, `GET /workers/{id}/files/download`, `POST /workers/{id}/files/upload`, `POST /files/copy`. File scope applies to both sides of a copy. |
 | Exec, tasks and runbooks | `GET /exec`, `POST /exec`, `GET /exec/{id}`, `POST /exec/{id}/cancel`; `GET /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/output`, `POST /tasks/{id}/rerun`; `GET /runbooks`, `POST /runbooks`, `GET /runbooks/{id}`, `PUT /runbooks/{id}`, `DELETE /runbooks/{id}`, `POST /runbooks/{id}/run`. |
 | Inventory and RMM | `GET /inventory`, `POST /workers/{id}/inventory`, `GET /usage`, `GET /accounts`, `PATCH /accounts/strategy`, `GET /roles`, `PUT /roles`; `GET /jobs`, `POST /jobs`, `DELETE /jobs/{id}`; `GET /groups`, `POST /groups`, `DELETE /groups/{id}`; `GET /webhooks`, `POST /webhooks`, `DELETE /webhooks/{id}`; `GET /device-owners`, `POST /device-owners`. |
 | Admin assistant and settings | `GET /agent/config`, `POST /agent/{prompt,cancel,reset,approve}`, `GET /approvals`, `POST /approvals/{id}`; `GET /audit`, `GET /settings`, `PATCH /settings` ([SettingsPatch](src/server_settings/API.md#settingspatch)); `GET /telegram`, `PUT /telegram`, `POST /telegram/test`, `GET /telegram/commands`, `PUT /telegram/commands`. |
-| Projects and provision | `GET /provision`, `POST /provision/{id}/{approve,deny,claim}`. The claim response alone carries the newly minted secret. `GET /projects`, `POST /projects`, `GET /projects/{id}`, `PUT /projects/{id}`, `DELETE /projects/{id}`, `PUT /projects/{id}/escape/{net_policy,podman_policy}`. Project create/update takes [ProjectSpec](src/projects/API.md#projectspec). |
-| Main Agent | `GET /main/{prompt,config,schedules,history,memory,handoffs,designs}`, `POST /main/{prompt,cancel,approve}`, `POST /main/ask/{id}`, `PATCH /main/config`, `PUT /main/mode`, `DELETE /main/schedules/{id}`. Mode changes require step-up. `auto-all` and `full-auto` require the matching `confirm` string. `full-auto` also requires an Admin. |
+| Projects and provision | `GET /provision`, `POST /provision/{id}/{approve,deny,claim}`. Only an Admin bearer caller can claim an approved, single-worker request. Only the claim response carries the newly minted secret. `GET /projects`, `POST /projects`, `GET /projects/{id}`, `PUT /projects/{id}`, `DELETE /projects/{id}`, `PUT /projects/{id}/escape/{net_policy,podman_policy}`. Project create/update takes [ProjectSpec](src/projects/API.md#projectspec). |
+| Main Agent | `GET /main/{prompt,config,schedules,history,memory,handoffs,designs}`, `POST /main/{prompt,cancel,approve}`, `POST /main/ask/{id}`, `GET /main/queue`, `DELETE /main/queue`, `DELETE /main/queue/{id}`, `PATCH /main/config`, `PUT /main/mode`, `DELETE /main/schedules/{id}`. An Admin bearer sets the mode. For `auto-all` or `full-auto`, send the matching `confirm` string. Native Main Agent clients receive live events over controller RPC (`main/event`). |
 | Skills | `GET /main/skills`, `GET /projects/{id}/skills`; `PUT` and `DELETE` on `/main/skills/{name}` and `/projects/{id}/skills/{name}`. |
-| SSE | `GET /events`, `GET /agent/stream`, `GET /main/stream`, `GET /workers/{id}/stream`, `GET /exec/{id}/stream`. |
-| Tickets and WebSockets | `POST /workers/{id}/shell/ticket` → `GET /workers/{id}/shell`; `GET /tunnels`, `POST /tunnels`, `DELETE /tunnels/{id}`; `POST /tunnels/vnc` → absolute `GET /ws/tunnel`, `POST /tunnels/rdp` → absolute `GET /ws/rdp`. `GET /recordings`, `GET /recordings/{id}`. |
+| SSE | `GET /events`, `GET /agent/stream`, `GET /workers/{id}/stream`, `GET /exec/{id}/stream`. |
+| Tunnels and archives | `GET /tunnels` and `DELETE /tunnels/{id}` list and close native `fleet forward` tunnels. An Admin bearer can list existing shell recordings with `GET /recordings` or download a cast with `GET /recordings/{id}`. |
 
 ## Fleet and ACP RPC
 
@@ -66,12 +66,12 @@ The worker request dispatcher also accepts `fleet/tg_send` and `fleet/knowledge_
 
 | Tool | Actions and input fields |
 |---|---|
-| `admin_tokens` | Web: `list`, `create`, `freeze`, `unfreeze`, `revoke`. Telegram-safe omits `create`. Main exposes `list` only. Mutations take `id` or creation fields `name`, `role` (worker/client/ctl), `ttl_secs` (integer 60–2592000), optional `max_uses` (integer 1–100), `scope` (object with string arrays `workers`, `actions`, `tools`). Schema actions are `list,exec,tool,prompt,cancel,files,files.write` and tools are `ls,read,edit,shell,search,subagent,fleet`. Ctl creation requires a nonempty action scope. Creation delivers plaintext to the operator channel. |
-| `admin_connections` | Web: `list` or `disconnect`, which requires `conn_id` (integer ≥1). |
+| `admin_tokens` | `list` (default), `freeze`, `unfreeze`, `revoke`. Mutations take `id`. Main exposes `list` only. Token creation and renewal are human-operated Admin HTTP operations. |
+| `admin_connections` | `list` or `disconnect`, which requires `conn_id` (integer ≥1). |
 | `fleet` | `list`, `exec`, `tool`, `prompt`. Fields `selector,command,tool_name,prompt,backend,model,reasoning,cwd`; `tool_args` (object), `timeout_ms` (integer ≥0), `parallel` (integer 1–128). |
-| `ask_human` | Main and optional web tool. Requires `question` and `options` (1–8 strings). Optional `timeout_secs` (integer 5–3600). The web schema also allows `chat_id` (integer, approved Admin chat). |
-| `provision` | `request,status,cancel`; `id,kind,name,profile,worker_id,note`, `tags` (string array), `max_uses,ttl_secs` (positive integers). Kind `worker,worker_batch,reactivate`, profile `restricted,full`. |
-| `update_request` | `request`; `mode` (`source,binary`), `pull,build_web` (booleans), `source,sha256,worker_lite_source,worker_lite_sha256`. Source path and binary sources are operator-controlled. |
+| `ask_human` | Main and optionally enabled for the Admin agent. Requires `question` and `options` (1–8 strings). Optional `timeout_secs` (integer 5–3600). The Admin agent schema also allows `chat_id` (integer, approved Admin chat). |
+| `provision` | `request,status,cancel`. Fields `id,kind,name,profile,worker_id,note`, `tags` (string array), and `ttl_secs` (positive integer). Kind `worker,reactivate`, profile `restricted,full`. |
+| `update_request` | `request`. Fields `mode` (`source,binary`), `pull` (boolean), `source,sha256,worker_lite_source,worker_lite_sha256`. The handler accepts an older `build_web` input as a no-op. Source paths and binary sources are operator-controlled. |
 | `project` | `list,show,create,pause,archive,annotate,approvals_list`; `id,name,worker_id,subdir,approval_id,note`. Human-owned permission and escape policy are enforced by the registry. |
 | `handoff` | `list,start,status,cancel,reply,transcript`; `id,project_id,title,spec,workflow,panel,text`, `acceptance` (string array), `limit` (integer 1–200), `timeout_secs` (integer ≥0). Workflow `direct,design_loop`. |
 | `main_memory` | `list,read,write,delete`; `name,content`. |
@@ -88,7 +88,7 @@ The worker request dispatcher also accepts `fleet/tg_send` and `fleet/knowledge_
 
 ### Modules
 
-Each module's API reference lives next to its source. Module sections were moved verbatim out of this index; anchors below resolve to the owning file.
+Each module's API reference lives next to its source. Anchors below resolve to the owning file.
 
 | Module | API reference |
 |---|---|

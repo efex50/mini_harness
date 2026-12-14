@@ -12,7 +12,7 @@ use mini_harness::admin::tools::{ADMIN_BRIDGE_SECRET_ENV, ADMIN_MCP_SERVER_NAME}
 use mini_harness::config::BackendPreset;
 use mini_harness::fleet::proto::FleetServerConfig;
 use mini_harness::fleet::server::FleetState;
-use mini_harness::fleet::tokens::{AdminLevel, Role, TokenStatus};
+use mini_harness::fleet::tokens::AdminLevel;
 
 fn admin_principal() -> AdminPrincipal {
     AdminPrincipal {
@@ -182,9 +182,14 @@ while True:
                 {"action": "create", "name": "too-long", "role": "worker", "ttl_secs": 31 * 86400},
                 {"action": "create", "name": "unscoped-ctl", "role": "ctl", "ttl_secs": 3600},
                 {"action": "create", "name": "empty-actions", "role": "ctl", "ttl_secs": 3600, "scope": {"actions": []}},
+                {"action": "create", "name": "bounded-worker", "role": "worker", "ttl_secs": 3600},
+                {"action": "create", "name": "bounded-ctl", "role": "ctl", "ttl_secs": 3600, "scope": {"actions": ["list"]}},
+                {"action": "rotate", "id": "tk_1"},
             ]:
                 resp = call_admin_bridge(bridge_addr, env_secret, "admin_tokens", bad_args)
                 assert resp["result"]["isError"] is True, f"expected refusal for {bad_args}, got {resp}"
+                assert "cannot create or rotate tokens" in resp["result"]["output"], f"unexpected refusal text: {resp}"
+                assert "mht_" not in resp["result"]["output"], f"secret leaked in refusal: {resp}"
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -193,33 +198,6 @@ while True:
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
                         "content": {"type": "text", "text": "unbounded refused ok"},
-                    },
-                },
-            })
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
-
-        elif "MODE_TOKEN_CREATE_NO_SUB" in prompt_text:
-            srv = mcp_servers[0]
-            bridge_addr = srv["args"][2]
-            env_secret = os.environ.get("MINI_HARNESS_ADMIN_BRIDGE_SECRET", "")
-            tool_resp = call_admin_bridge(bridge_addr, env_secret, "admin_tokens", {
-                "action": "create",
-                "name": "no-sub-worker",
-                "role": "worker",
-                "ttl_secs": 3600,
-            })
-            output_text = tool_resp["result"]["output"]
-            assert tool_resp["result"]["isError"] is True, f"expected error with no live sub: {tool_resp}"
-            assert "automatically revoked" in output_text, f"unexpected error text: {output_text}"
-            assert "mht_" not in output_text, f"secret leaked in error output: {output_text}"
-            send({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": session_id,
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": output_text},
                     },
                 },
             })
@@ -262,7 +240,8 @@ while True:
                 "ttl_secs": 3600,
             })
             output_text = tool_resp["result"]["output"]
-            assert tool_resp["result"]["isError"] is False, f"tool failed: {tool_resp}"
+            assert tool_resp["result"]["isError"] is True, f"retired create must be refused: {tool_resp}"
+            assert "cannot create or rotate tokens" in output_text, f"unexpected refusal text: {output_text}"
             assert "mht_" not in output_text, f"secret leaked to model output: {output_text}"
 
             send({
@@ -415,7 +394,7 @@ async fn admin_agent_blocks_builtins_and_streams_events() {
 }
 
 #[tokio::test]
-async fn admin_agent_token_create_approval_hides_secret_and_enforces_bridge_auth() {
+async fn admin_agent_token_create_is_retired_hides_secret_and_enforces_bridge_auth() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_mock_script(dir.path());
     let (state, agent) = make_agent(&script, false);
@@ -434,41 +413,23 @@ async fn admin_agent_token_create_approval_hides_secret_and_enforces_bridge_auth
         .await
         .unwrap();
 
-    let events = collect_until_turn_done(&mut rx, &agent, true).await;
+    // The retired action is refused before any approval exists, so there is nothing to approve.
+    let events = collect_until_turn_done(&mut rx, &agent, false).await;
     let viewer_events = collect_until_turn_done(&mut viewer_rx, &agent, false).await;
-    let viewer_secret = viewer_events
-        .iter()
-        .find(|e| e.payload["kind"] == "token_secret")
-        .expect("expected redacted token_secret for viewer subscriber");
-    assert_eq!(viewer_secret.payload["redacted"], true);
-    assert!(viewer_secret.payload.get("secret").is_none());
-    assert!(
-        !serde_json::to_string(&viewer_events)
-            .unwrap()
-            .contains("mht_"),
-        "viewer stream must NEVER contain plaintext secret"
-    );
-
-    assert!(
-        events
-            .iter()
-            .any(|e| e.payload["kind"] == "approval_request")
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| e.payload["kind"] == "approval_resolved" && e.payload["allowed"] == true)
-    );
-
-    let secret_ev = events
-        .iter()
-        .find(|e| e.payload["kind"] == "token_secret")
-        .expect("expected token_secret SSE event");
-    assert_eq!(secret_ev.payload["name"], "e2e-worker");
-    assert_eq!(secret_ev.payload["role"], "worker");
-    assert!(secret_ev.turn > 0 && secret_ev.ts_ms > 0);
-    let secret = secret_ev.payload["secret"].as_str().unwrap();
-    assert!(secret.starts_with("mht_"));
+    for (label, evs) in [("admin", &events), ("viewer", &viewer_events)] {
+        assert!(
+            evs.iter().all(|e| e.payload["kind"] != "token_secret"),
+            "{label} stream must never carry a token_secret event: {evs:?}"
+        );
+        assert!(
+            !serde_json::to_string(evs).unwrap().contains("mht_"),
+            "{label} stream must NEVER contain a plaintext secret"
+        );
+        assert!(
+            evs.iter().all(|e| e.payload["kind"] != "approval_request"),
+            "{label} stream: a retired token create must not prompt for approval"
+        );
+    }
 
     let agent_text: String = events
         .iter()
@@ -476,7 +437,7 @@ async fn admin_agent_token_create_approval_hides_secret_and_enforces_bridge_auth
         .filter_map(|e| e.payload["text"].as_str())
         .collect();
     assert!(
-        agent_text.contains("Secret delivered directly to operator web UI"),
+        agent_text.contains("cannot create or rotate tokens"),
         "unexpected agent text: {agent_text}"
     );
     assert!(
@@ -484,109 +445,20 @@ async fn admin_agent_token_create_approval_hides_secret_and_enforces_bridge_auth
         "plaintext token secret must NEVER be returned to the model: {agent_text}"
     );
 
-    // Replay / second subscriber must see persisted `user` and ONLY redacted `token_secret`.
+    // Replay / second subscriber must see the persisted `user` event and no secret events.
     let (replay, _rx2) = agent.subscribe(None);
     let replay_user = replay
         .iter()
         .find(|e| e.payload["kind"] == "user")
         .expect("expected persisted user event in replay");
     assert_eq!(replay_user.payload["text"], "MODE_TOKEN_CREATE test");
-    assert_eq!(replay_user.turn, secret_ev.turn);
     assert!(replay_user.ts_ms > 0);
+    assert!(replay.iter().all(|e| e.payload["kind"] != "token_secret"));
 
-    let replay_secret = replay
-        .iter()
-        .find(|e| e.payload["kind"] == "token_secret")
-        .expect("expected redacted token_secret in replay");
-    assert_eq!(replay_secret.id, secret_ev.id);
-    assert_eq!(replay_secret.turn, secret_ev.turn);
-    assert_eq!(replay_secret.ts_ms, secret_ev.ts_ms);
-    assert_eq!(replay_secret.payload["name"], "e2e-worker");
-    assert_eq!(replay_secret.payload["role"], "worker");
-    assert_eq!(replay_secret.payload["redacted"], true);
-    assert!(
-        replay_secret.payload.get("secret").is_none(),
-        "replay must never contain plaintext secret: {replay_secret:?}"
-    );
-
-    let tokens = admin.list_tokens();
-    assert!(tokens.iter().any(|t| t.name == "e2e-worker"));
-    let auth = state
-        .tokens
-        .authenticate(
-            Role::Worker,
-            Some(secret),
-            "127.0.0.1:5555".parse().unwrap(),
-        )
-        .unwrap();
-    assert_eq!(auth.token_name, "e2e-worker");
+    // No credential was minted.
+    assert!(admin.list_tokens().is_empty());
     assert_eq!(ADMIN_MCP_SERVER_NAME, "mini-harness-admin");
     assert_eq!(ADMIN_BRIDGE_SECRET_ENV, "MINI_HARNESS_ADMIN_BRIDGE_SECRET");
-}
-
-#[tokio::test]
-async fn admin_agent_auto_revokes_token_when_no_live_subscribers() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = write_mock_script(dir.path());
-    let (state, agent) = make_agent(&script, true);
-    let admin = state.admin_core();
-
-    // Intentionally do NOT call subscribe() before or during the turn.
-    agent
-        .prompt(
-            "MODE_TOKEN_CREATE_NO_SUB test",
-            None,
-            None,
-            None,
-            admin_principal(),
-        )
-        .await
-        .unwrap();
-    // Token creation always needs approval, even with autoapprove; approve it by polling.
-    let approver = Arc::clone(&agent);
-    tokio::spawn(async move {
-        loop {
-            for p in approver.status().pending_approvals {
-                approver.approve(&p.req_id, true, &admin_principal());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while agent.status().busy {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for turn with no subscribers"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let (replay, _rx) = agent.subscribe(None);
-    assert!(
-        replay
-            .iter()
-            .any(|e| e.payload["kind"] == "user" && e.turn > 0 && e.ts_ms > 0)
-    );
-    let replay_secret = replay
-        .iter()
-        .find(|e| e.payload["kind"] == "token_secret")
-        .expect("expected redacted token_secret in replay");
-    assert_eq!(replay_secret.payload["redacted"], true);
-    assert!(replay_secret.payload.get("secret").is_none());
-
-    assert!(
-        replay
-            .iter()
-            .any(|e| e.payload["kind"] == "tool" && e.payload["is_error"] == true)
-    );
-
-    let tokens = admin.list_tokens();
-    let tok = tokens
-        .iter()
-        .find(|t| t.name == "no-sub-worker")
-        .expect("expected created-then-revoked token record");
-    assert_eq!(tok.status, TokenStatus::Revoked);
 }
 
 #[tokio::test]
@@ -655,7 +527,7 @@ async fn admin_agent_cancel_and_reset_cleanup() {
 }
 
 #[tokio::test]
-async fn admin_agent_refuses_unbounded_tokens_over_bridge_even_with_autoapprove() {
+async fn admin_agent_refuses_all_token_creation_over_bridge_even_with_autoapprove() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_mock_script(dir.path());
     let (state, agent) = make_agent(&script, true);

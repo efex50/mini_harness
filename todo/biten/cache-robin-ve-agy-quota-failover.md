@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # `cache_robin` Hesap Seçim Stratejisi & `agy` In-Band Kota Failover
 
 - **Durum:** tamamlandı

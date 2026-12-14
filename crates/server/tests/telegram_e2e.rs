@@ -11,7 +11,6 @@ use tokio::net::{TcpListener, TcpStream};
 
 use server::admin::agent::{AdminAgent, AdminAgentConfig};
 use server::admin::api::{AdminServerConfig, serve_admin_with_listener};
-use server::admin::recording::ShellRecording;
 use server::config::BackendPreset;
 use server::fleet::audit::AuditQuery;
 use server::fleet::events::FleetEvent;
@@ -409,7 +408,7 @@ async fn poller_409_429_crash_replay_and_commands_e2e() {
         }) && sends.iter().any(|c| {
             c.body["text"]
                 .as_str()
-                .is_some_and(|t| t.contains("Use the Web UI."))
+                .is_some_and(|t| t.contains("Manage tokens in Neovim or through the Admin API."))
         })
     })
     .await;
@@ -490,7 +489,7 @@ async fn poller_409_429_crash_replay_and_commands_e2e() {
 }
 
 #[tokio::test]
-async fn web_ui_approval_race_sync_and_ask_human_roundtrip() {
+async fn admin_api_approval_race_sync_and_ask_human_roundtrip() {
     let mock = MockTelegram::start().await;
     let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
     let core = state.admin_core();
@@ -550,7 +549,7 @@ async fn web_ui_approval_race_sync_and_ask_human_roundtrip() {
         "Notify chat must NEVER receive inline approval buttons"
     );
 
-    // Web UI resolves the enrollment first!
+    // The Admin API resolves the enrollment first!
     let (_view, was_pending) = core.approve_worker_by("w-race", "web-alice").unwrap();
     assert!(was_pending);
     // Second concurrent approve detects already-approved cleanly.
@@ -567,7 +566,10 @@ async fn web_ui_approval_race_sync_and_ask_human_roundtrip() {
         })
     })
     .await;
-    assert!(edited, "expected Telegram message edit on Web UI approval");
+    assert!(
+        edited,
+        "expected Telegram message edit on Admin API approval"
+    );
     assert_eq!(hub.metrics_snapshot().pending_interactions, 0);
 
     // Test TelegramHub::ask round-trip!
@@ -669,15 +671,11 @@ async fn admin_http_telegram_endpoints_and_webhook_secret_auth() {
     let admin_addr = listener.local_addr().unwrap();
     let admin_cfg = AdminServerConfig {
         listen: admin_addr.to_string(),
-        guacd_addr: None,
         admin_token: Some(ADMIN_TOKEN.to_string()),
         extra_hosts: Vec::new(),
         tls: None,
         insecure_non_loopback: false,
-        step_up_window: None,
         agent_cfg: test_agent_cfg(),
-        shell_recording: ShellRecording::Off,
-        shell_record_input: false,
         rate_limit_rpm: None,
     };
     let web_agent = AdminAgent::new(core.clone(), admin_cfg.agent_cfg.clone());
@@ -800,9 +798,9 @@ async fn admin_http_telegram_endpoints_and_webhook_secret_auth() {
     let replied = wait_for(Duration::from_secs(3), || {
         mock.calls().iter().any(|c| {
             c.method == "sendMessage"
-                && c.body["text"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("Use the Web UI."))
+                && c.body["text"].as_str().is_some_and(|t| {
+                    t.contains("Manage tokens in Neovim or through the Admin API.")
+                })
         })
     })
     .await;

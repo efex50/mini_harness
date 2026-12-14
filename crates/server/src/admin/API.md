@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 5c1165e -->
 
 ### admin
 
@@ -19,7 +19,6 @@ Policy governing tool exposure and secret isolation for an `AdminAgent` instance
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminToolPolicy {
-    pub allow_token_create: bool,
     pub enable_ask_human: bool,
     pub seed_autoapprove_setting: bool,
     pub source_tag: &'static str,
@@ -123,7 +122,7 @@ pub struct AdminAgentStatus {
 
 #### AdminAgent
 
-Web-only Server Main Agent managing tokens, live connections, and fleet orchestration via an authenticated loopback MCP bridge with built-in tool blocking.
+Server-side ACP assistant for the bearer Admin API, with separate policies for Main Agent and Telegram sessions. It uses an authenticated loopback MCP bridge with built-in tool blocking.
 
 ```rust
 pub struct AdminAgent { /* opaque */ }
@@ -144,9 +143,9 @@ impl AdminAgent {
 }
 ```
 
-- `subscribe_for` — Subscribes to the live SSE event stream for `level`, returning buffered events after `last_event_id`.  Only `AdminLevel::Admin` receives plaintext `token_secret` events; `Viewer` and `Operator` receive redacted events.
+- `subscribe_for` — Returns redacted buffered events after `last_event_id` and a live receiver for the authorized level.
 - `subscribe` — Subscribes to the live SSE event stream (fail-safe `Viewer` stream), returning buffered events after `last_event_id`.
-- `status` — Returns a point-in-time status snapshot for the admin UI.
+- `status` — Returns a point-in-time status snapshot for the Admin API.
 - `cancel` — Requests cancellation of the currently active ACP turn and rejects pending approvals.
 
 ```rust
@@ -158,13 +157,15 @@ impl AdminAgent {
 ```
 
 - `is_approval_pending` — Returns `true` when `req_id` is still awaiting an operator approval decision.
-- `approve` — Resolves a pending operator approval gate by `req_id`. Returns `false` if unknown/expired.  The approver's level must satisfy the entry's `required_level` (token mutations need admin); otherwise the entry is left pending and `Forbidden` is returned.
+- `approve` — Resolves a pending operator approval gate by `req_id`. Returns `Unknown` if unknown or expired.  The approver's level must satisfy the entry's `required_level` (token mutations need admin); otherwise the entry is left pending and `Forbidden` is returned.
 
 Related server types — [`AdminCore`](../fleet/API.md#admincore), [`AdminLevel`](../fleet/API.md#adminlevel), [`AdminPrincipal`](#adminprincipal).
 
 Workspace types → [crates/harness-agent/API.md#BackendPreset](../../../harness-agent/API.md#backendpreset), [crates/harness-agent/API.md#ModelInfo](../../../harness-agent/API.md#acptypes), [crates/harness-core/API.md#TlsClientOptions](../../../harness-core/API.md#tlsclientoptions).
 
 ### admin::api
+
+See the [Admin HTTP route contract](../../API.md#admin-http) for the bearer API, SSE streams and provisioning claims.
 
 [Source](../../src/admin/api.rs)
 
@@ -179,20 +180,16 @@ pub async fn serve_admin_with_listener( listener: TcpListener, cfg: AdminServerC
 #[derive(Debug, Clone)]
 pub struct AdminServerConfig {
     pub listen: String,
-    pub guacd_addr: Option<SocketAddr>,
     pub admin_token: Option<String>,
     pub extra_hosts: Vec<String>,
     pub tls: Option<TlsServerOptions>,
     pub insecure_non_loopback: bool,
-    pub step_up_window: Option<Duration>,
     pub agent_cfg: AdminAgentConfig,
-    pub shell_recording: ShellRecording,
-    pub shell_record_input: bool,
     pub rate_limit_rpm: Option<u32>,
 }
 ```
 
-Related server types — [`AdminAgent`](#adminagent), [`AdminAgentConfig`](#adminagentconfig), [`AdminCore`](../fleet/API.md#admincore), [`ShellRecording`](#shellrecording).
+Related server types — [`AdminAgent`](#adminagent), [`AdminAgentConfig`](#adminagentconfig), [`AdminCore`](../fleet/API.md#admincore).
 
 Workspace types → [crates/harness-core/API.md#TlsServerOptions](../../../harness-core/API.md#tlsserveroptions).
 
@@ -201,19 +198,10 @@ Workspace types → [crates/harness-core/API.md#TlsServerOptions](../../../harne
 [Source](../../src/admin/auth.rs)
 
 ```rust
-pub const SESSION_COOKIE_NAME: &str;
-pub const STEP_UP_WINDOW: Duration;
-pub const SSO_TOKEN_ID_PREFIX: &str;
-pub const CLI_ADMIN_TOKEN_ID: &str;
-pub fn extract_session_cookie(req: &HttpRequest) -> Option<&str>;
-pub fn extract_bearer_token(req: &HttpRequest) -> Option<&str>;
+pub const CLI_ADMIN_TOKEN_ID: &str = "cli:admin";
 ```
 
-- `STEP_UP_WINDOW` — Sensitive actions require a (re-)authentication of the cookie session within this window.
-
 #### AdminPrincipal
-
-Who is behind an authenticated admin request / session.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,23 +214,12 @@ pub struct AdminPrincipal {
 
 #### AdminIdentity
 
-An authenticated admin request: transport kind plus the caller's principal.
+The principal behind an authenticated bearer request.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminIdentity {
-    pub kind: AuthKind,
     pub principal: AdminPrincipal,
-}
-```
-
-#### AuthKind
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthKind {
-    Bearer,
-    Cookie { sid: String, csrf_token: String },
 }
 ```
 
@@ -257,85 +234,27 @@ pub enum AuthFailure {
 }
 ```
 
-#### LoginError
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoginError {
-    RateLimited,
-    InvalidToken,
-}
-```
-
-#### ReauthError
-
-Result of `AdminAuth::reauthenticate`.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReauthError {
-    RateLimited,
-    InvalidToken,
-    TotpRequired,
-    InvalidTotp,
-    NotASession,
-    SessionGone,
-}
-```
-
 #### AdminAuth
 
 ```rust
 pub struct AdminAuth { /* opaque */ }
-```
 
-```rust
 impl AdminAuth {
-    pub fn new( bound_addr: SocketAddr, configured_listen: &str, provided_token: Option<&str>, extra_hosts: &[String], ) -> anyhow::Result<(Self, Option<String>)>;
-    pub fn with_step_up_window(self, window: Duration) -> Self;
-    pub fn set_step_up_window(&self, window: Option<Duration>);
-    pub fn with_remember_allowed(mut self, allowed: bool) -> Self;
-    pub fn with_rate_limit(mut self, max_failures: u32, window: Duration) -> Self;
-    pub fn remember_step_up(&self, identity: &AdminIdentity) -> bool;
-    pub fn refresh_reauth(&self, identity: &AdminIdentity);
-    pub fn with_tokens(mut self, tokens: Arc<TokenStore>) -> Self;
-    pub fn with_totp(mut self, totp: Arc<TotpStore>) -> Self;
-    pub fn totp(&self) -> &Arc<TotpStore>;
-    pub fn is_totp_rate_limited(&self, ip: IpAddr) -> bool;
-    pub fn note_totp_failure(&self, ip: IpAddr);
-    pub fn clear_totp_failures(&self, ip: IpAddr);
-    pub fn session_is_sso(&self, req: &HttpRequest) -> bool;
+    pub fn new(bound_addr: SocketAddr, configured_listen: &str, provided_token: Option<&str>, extra_hosts: &[String]) -> anyhow::Result<(Self, Option<String>)>;
+    pub fn with_rate_limit(self, max_failures: u32, window: Duration) -> Self;
+    pub fn with_tokens(self, tokens: Arc<TokenStore>) -> Self;
     pub fn check_host(&self, host_header: Option<&str>) -> bool;
-    pub fn check_origin( &self, origin_header: Option<&str>, expected_scheme: &str, host: &str, ) -> bool;
-    pub fn login( &self, peer: SocketAddr, candidate_token: &str, ) -> Result<(String, String, AdminPrincipal), LoginError>;
-    pub fn sso_login( &self, principal: AdminPrincipal, groups: Vec<String>, ) -> anyhow::Result<String>;
+    pub fn check_origin(&self, origin_header: Option<&str>, expected_scheme: &str, host: &str) -> bool;
     pub fn subjects(&self, identity: &AdminIdentity) -> Vec<String>;
-    pub fn reauthenticate( &self, identity: &AdminIdentity, peer: SocketAddr, candidate_token: &str, totp_code: Option<&str>, recovery_code: Option<&str>, ) -> Result<(), ReauthError>;
-    pub fn step_up_remaining(&self, identity: &AdminIdentity) -> u64;
-    pub fn is_step_up_fresh(&self, identity: &AdminIdentity) -> bool;
-    pub fn logout(&self, sid: &str);
-    pub fn session_status( &self, req: &HttpRequest, peer: SocketAddr, ) -> (Option<AdminPrincipal>, Option<String>);
-    pub fn authenticate_request( &self, req: &HttpRequest, expected_scheme: &str, peer: SocketAddr, ) -> Result<AdminIdentity, AuthFailure>;
+    pub fn authenticate_request(&self, req: &HttpRequest, expected_scheme: &str, peer: SocketAddr) -> Result<AdminIdentity, AuthFailure>;
     pub fn identity_still_valid(&self, identity: &AdminIdentity) -> bool;
-    pub fn identity_still_valid_without_touch(&self, identity: &AdminIdentity) -> bool;
-    pub fn session_principal(&self, sid: &str) -> Option<AdminPrincipal>;
     pub fn is_token_id_active(&self, token_id: &str) -> bool;
 }
 ```
 
-- `new` — Creates `AdminAuth` with a SHA-256 hashed admin token and strict `Host` allowlist.  When `provided_token` is `None`, generates a 24-byte random hex token and returns it once.
-- `remember_step_up` — Keeps step-up valid for the rest of this cookie session; `false` if not allowed or when TOTP 2FA is enrolled for this subject. Call only right after a successful `Self::reauthenticate`.
-- `session_is_sso` — Returns `true` when `req` is backed by an active SSO cookie session (`sso_groups.is_some()`).
-- `login` — Checks login attempt rate limit and verifies the presented admin token.  On success, resets the per-IP failure counter and returns `(session_id, csrf_token)`.
-- `sso_login` — Opens a session for an identity-provider-verified user; returns the session id.
-- `reauthenticate` — Step-up re-authentication (F5): - Token cookie sessions (`sso_groups.is_none()`): verify `candidate_token` matches the session's principal; when TOTP is enrolled for this subject, also require a valid `totp_code` or single-use `recovery_code`. - SSO cookie sessions (`sso_groups.is_some()`): when TOTP is enrolled, verify a valid `totp_code` or `recovery_code` without requiring a fleet token. - Rate limiting wraps both token and TOTP/recovery failures. - On …
-- `session_status` — Returns the principal and CSRF token (cookie sessions only) for `/api/session` without issuing 401.
-- `authenticate_request` — Authenticates an `/api/*` request via `Authorization: Bearer` or `Cookie: mh_admin=...`.  Cookie-authenticated mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) MUST also supply a matching `Origin` header and valid `X-MH-CSRF` header.
-- `identity_still_valid_without_touch` — Like `Self::identity_still_valid` but does *not* refresh the cookie session's idle timer (G12): SSE keepalive pings must not keep an otherwise idle session alive forever. Cookie sessions expire on their idle TTL even while an SSE stream is open.
-- `session_principal` — Returns the active principal for cookie session `sid`, refreshing `last_seen`.
-- `is_token_id_active` — Returns `true` if `token_id` is the CLI `--admin-token` or an active managed admin token.
+`authenticate_request` checks a bearer credential and validates Origin when provided. `subjects` provides the token identifiers used for group bindings. SSE handlers revalidate the bearer identity while streaming.
 
-Related server types — [`AdminLevel`](../fleet/API.md#adminlevel), [`HttpRequest`](#httprequest), [`TokenStore`](../fleet/API.md#tokenstore), [`TotpStore`](#totpstore).
+Related server types — [`AdminLevel`](../fleet/API.md#adminlevel), [`HttpRequest`](#httprequest), [`TokenStore`](../fleet/API.md#tokenstore).
 
 ### admin::bulk
 
@@ -570,99 +489,11 @@ impl HttpResponse {
 }
 ```
 
-### admin::oidc
+### admin::device_owners
 
-[Source](../../src/admin/oidc.rs)
+[Source](../../src/admin/device_owners.rs)
 
-```rust
-pub fn pkce_challenge(verifier: &str) -> String;
-pub fn validate_claims( cfg: &OidcConfig, id_token: &str, nonce: &str, now: u64, ) -> Result<OidcUser, String>;
-pub async fn discover(cfg: &OidcConfig) -> Result<Discovery, String>;
-pub async fn exchange_code( cfg: &OidcConfig, token_endpoint: &str, code: &str, verifier: &str, ) -> Result<String, String>;
-```
-
-- `exchange_code` — Exchanges the authorization code and returns the raw id_token.
-
-#### OidcConfig
-
-```rust
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OidcConfig {
-    pub issuer: String,
-    pub client_id: String,
-    #[serde(default)]
-    pub client_secret: String,
-    pub redirect_uri: String,
-    #[serde(default = "default_scopes")]
-    pub scopes: Vec<String>,
-    #[serde(default = "default_group_claim")]
-    pub group_claim: String,
-    #[serde(default)]
-    pub group_role_map: HashMap<String, AdminLevel>,
-    #[serde(default)]
-    pub ca_cert: Option<PathBuf>,
-}
-```
-
-```rust
-impl OidcConfig {
-    pub fn load(path: Option<&std::path::Path>) -> anyhow::Result<Option<Self>>;
-    pub fn validate(&self) -> Result<(), String>;
-}
-```
-
-#### Flow
-
-```rust
-#[derive(Debug, Clone)]
-pub struct Flow {
-    pub verifier: String,
-    pub nonce: String,
-}
-```
-
-#### FlowStore
-
-Outstanding login attempts keyed by `state`.
-
-```rust
-#[derive(Default)]
-pub struct FlowStore { /* opaque */ }
-```
-
-```rust
-impl FlowStore {
-    pub fn begin( &self, cfg: &OidcConfig, authorization_endpoint: &str, now: u64, ) -> anyhow::Result<(String, String)>;
-    pub fn take(&self, state: &str, cookie_state: &str, now: u64) -> Option<Flow>;
-}
-```
-
-- `begin` — Returns `(state, authorization URL)`.
-
-#### OidcUser
-
-The validated identity from an id_token.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OidcUser {
-    pub sub: String,
-    pub upn: String,
-    pub groups: Vec<String>,
-    pub level: AdminLevel,
-}
-```
-
-#### Discovery
-
-```rust
-#[derive(Debug, Clone, Deserialize)]
-pub struct Discovery {
-    pub issuer: String,
-    pub authorization_endpoint: String,
-    pub token_endpoint: String,
-}
-```
+Manual and observed ownership records persist in `device_owners.json` beside the token store. Ownership is informational and grants no access.
 
 #### OwnerSource
 
@@ -696,7 +527,6 @@ pub struct DeviceOwnerStore { /* opaque */ }
 impl DeviceOwnerStore {
     pub fn open(path: Option<PathBuf>) -> anyhow::Result<Self>;
     pub fn list(&self) -> Vec<DeviceOwner>;
-    pub fn note_user(&self, sub: &str, upn: &str);
     pub fn set_manual(&self, worker_id: &str, user_sub: &str, now: u64);
     pub fn observe(&self, worker_id: &str, logged_in: &[String], now: u64);
 }
@@ -786,34 +616,6 @@ pub enum ScopeRule<'a> {
 
 Related server types — [`AdminLevel`](../fleet/API.md#adminlevel), [`GroupBinding`](#groupbinding).
 
-### admin::rdp
-
-[Source](../../src/admin/rdp.rs)
-
-```rust
-pub const RDP_PORT: u16 = 3389;
-pub fn parse_guacd_addr(raw: &str) -> anyhow::Result<SocketAddr>;
-pub fn encode_instruction<S: AsRef<str>>(elements: &[S]) -> String;
-pub fn parse_instruction(buf: &[u8]) -> Result<Option<(Vec<String>, usize)>, &'static str>;
-pub async fn accept_one_from( listener: TcpListener, allowed: IpAddr, timeout: Duration, ) -> std::io::Result<TcpStream>;
-pub async fn splice_tunnel(mut tunnel: TunnelHandle, stream: TcpStream) -> String;
-pub async fn run_rdp_session<S>( ws: &mut WebSocketStream<S>, tunnel: TunnelHandle, guacd_addr: SocketAddr, still_valid: impl Fn() -> bool, ) -> String where S: AsyncRead + AsyncWrite + Unpin,;
-```
-
-- `parse_guacd_addr` — `guacd` must be local: its protocol is plaintext and carries the RDP password, and the one-shot splice listener is only bound on loopback.
-- `run_rdp_session` — Runs one RDP session over `ws`. Returns why it ended.
-
-#### RdpConnect
-
-First WebSocket message from the browser. Deliberately not `Debug` or `Serialize`.
-
-```rust
-#[derive(Deserialize)]
-pub struct RdpConnect { /* opaque */ }
-```
-
-Related server types — [`TunnelHandle`](../fleet/API.md#tunnelhandle).
-
 ### admin::recording
 
 [Source](../../src/admin/recording.rs)
@@ -821,11 +623,6 @@ Related server types — [`TunnelHandle`](../fleet/API.md#tunnelhandle).
 → [crates/harness-core/API.md#cast](../../../harness-core/API.md#cast)
 
 ```rust
-pub const MAX_RECORDING_BYTES: u64;
-pub const MAX_RECORDINGS_COUNT: usize = 500;
-pub const MAX_RECORDINGS_TOTAL_BYTES: u64;
-pub const RECORDING_CHANNEL_BOUND: usize = 256;
-pub const RECORDING_FLUSH_INTERVAL: Duration;
 pub const MAX_RECORDING_ID_LEN: usize = 128;
 pub fn default_recordings_dir_for(token_store: &Path) -> PathBuf;
 pub fn is_safe_recording_id(id: &str) -> bool;
@@ -835,7 +632,7 @@ pub fn is_safe_recording_id(id: &str) -> bool;
 
 #### ShellRecording
 
-Server-side policy controlling remote shell session recording.
+Legacy configuration values for shell recording creation. The current server reads existing archives.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -879,7 +676,7 @@ pub struct RecordingRecord {
 
 #### RecordingStore
 
-Persistent store managing `.cast` recording files, retention limits, and `index.jsonl`.
+Read-only index of existing `.cast` files in `recordings/index.jsonl`.
 
 ```rust
 pub struct RecordingStore { /* opaque */ }
@@ -887,130 +684,12 @@ pub struct RecordingStore { /* opaque */ }
 
 ```rust
 impl RecordingStore {
-    pub fn open(dir: Option<PathBuf>, record_input: bool) -> Arc<Self>;
-    pub fn record_input_enabled(&self) -> bool;
-    pub fn start_recording( self: &Arc<Self>, shell_id: &str, worker: &str, actor: &str, width: u16, height: u16, ) -> anyhow::Result<RecordingHandle>;
+    pub fn open(dir: Option<PathBuf>) -> Self;
     pub fn list(&self, worker: Option<&str>, limit: usize) -> Vec<RecordingRecord>;
     pub fn read_cast(&self, id: &str) -> Option<Vec<u8>>;
-    pub fn get(&self, id: &str) -> Option<RecordingRecord>;
 }
 ```
 
-- `get` — Returns a metadata record by ID if present.
-
-#### RecordingHandle
-
-Non-blocking handle used by the WebSocket shell loop to feed events to the writer task.
-
-```rust
-pub struct RecordingHandle { /* opaque */ }
-```
-
-```rust
-impl RecordingHandle {
-    pub fn id(&self) -> &str;
-    pub fn dropped_events(&self) -> u64;
-    pub fn record_output(&self, data: &[u8]);
-    pub fn record_input(&self, data: &[u8]);
-    pub fn record_resize(&self, cols: u16, rows: u16);
-    pub async fn finish(mut self) -> Option<RecordingRecord>;
-}
-```
-
-- `finish` — Signals completion, waits for the writer task to flush and append the index record, and returns the finished `RecordingRecord`.
-
-### admin::shell
-
-[Source](../../src/admin/shell.rs)
-
-```rust
-pub const DEFAULT_TICKET_TTL: Duration;
-pub const MAX_OUTSTANDING_TICKETS: usize = 64;
-pub const TICKET_SECRET_BYTES: usize = 32;
-pub const DEFAULT_SHELL_COLS: u16 = 80;
-pub const DEFAULT_SHELL_ROWS: u16 = 24;
-pub const MAX_SHELL_DIM: u16 = 1000;
-pub const MAX_WS_FRAME_BYTES: usize;
-pub fn clamp_shell_dim(val: u16) -> u16;
-pub fn clamp_shell_dim_u64(val: u64) -> u16;
-pub fn is_valid_shell_id(id: &str) -> bool;
-pub fn validate_ws_upgrade_headers(req: &HttpRequest) -> Result<String, &'static str>;
-pub fn compute_websocket_accept(key: &str) -> String;
-```
-
-- `validate_ws_upgrade_headers` — Validates RFC 6455 WebSocket upgrade request headers and returns the trimmed `Sec-WebSocket-Key`.
-
-#### ShellTicketMode
-
-Operation requested by a single-use WebSocket shell ticket.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShellTicketMode {
-    Open,
-    Reattach(String),
-    Shadow(String),
-}
-```
-
-#### TicketGrant
-
-Authorization grant returned when redeeming a single-use WebSocket shell ticket.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TicketGrant {
-    pub worker_id: String,
-    pub principal_token_id: String,
-    pub principal_token_name: String,
-    pub principal_level: AdminLevel,
-    pub session_sid: Option<String>,
-    pub peer_ip: IpAddr,
-    pub cols: u16,
-    pub rows: u16,
-    pub record: bool,
-    pub mode: ShellTicketMode,
-}
-```
-
-#### TicketIssueError
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TicketIssueError {
-    CapacityReached,
-    RandomFailed(String),
-}
-```
-
-#### ShellTicketStore
-
-In-memory store of short-lived, single-use WebSocket shell tickets.
-
-```rust
-pub struct ShellTicketStore { /* opaque */ }
-```
-
-```rust
-impl Default for ShellTicketStore {
-    fn default() -> Self;
-}
-```
-
-```rust
-impl ShellTicketStore {
-    pub fn new() -> Self;
-    pub fn with_ttl(ttl: Duration) -> Self;
-    pub fn with_limits(ttl: Duration, max_outstanding: usize) -> Self;
-    pub fn ttl_secs(&self) -> u64;
-    pub fn issue( &self, worker_id: &str, principal: &AdminPrincipal, session_sid: Option<String>, peer_ip: IpAddr, cols: u16, rows: u16, record: bool, mode: ShellTicketMode, ) -> Result<String, TicketIssueError>;
-    pub fn redeem(&self, ticket: &str, worker_id: &str) -> Option<TicketGrant>;
-}
-```
-
-- `issue` — Issues a single-use ticket bound to `worker_id` and the caller's principal/session.  Evicts expired entries first; returns `TicketIssueError::CapacityReached` if still full.
-
-Related server types — [`AdminLevel`](../fleet/API.md#adminlevel), [`AdminPrincipal`](#adminprincipal), [`HttpRequest`](#httprequest).
 
 ### admin::tools
 
@@ -1024,7 +703,6 @@ pub const ADMIN_TOOL_NAMES: &[&str];
 pub const ASK_HUMAN_TOOL_NAME: &str;
 pub const TELEGRAM_TOOL_NAME: &str;
 pub const ADMIN_MCP_TELEGRAM_ENV: &str;
-pub const AGENT_MAX_TOKEN_TTL_SECS: u64;
 pub fn admin_tool_schemas() -> Vec<Value>;
 pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value>;
 pub fn telegram_tool_schema() -> Value;
@@ -1034,7 +712,7 @@ pub async fn run_admin_mcp_stdio(connect_addr: &str) -> anyhow::Result<()>;
 pub async fn run_admin_mcp_stdio_with_opts( connect_addr: &str, opts: AdminMcpOptions, ) -> anyhow::Result<()>;
 ```
 
-- `admin_tool_schemas` — Returns the JSON schemas for the web-only Server Main Agent MCP tools.  Intentionally excludes any server shell or server filesystem read/write tools.
+- `admin_tool_schemas` — Returns the JSON schemas for the Admin assistant MCP tools.  Intentionally excludes any server shell or server filesystem read/write tools.
 - `admin_tool_schemas_with_opts` — Returns the JSON schemas for the Server Main Agent MCP tools according to `opts`.
 - `is_admin_tool_read_only` — Returns `true` iff invoking `name` with `arguments` is strictly read-only.
 - `run_admin_mcp_stdio` — Runs the authenticated admin MCP stdio proxy (`mini_harness admin-mcp --connect <addr>`).  Fails fast if `MINI_HARNESS_ADMIN_BRIDGE_SECRET` is missing or empty.
@@ -1050,193 +728,6 @@ pub struct AdminMcpOptions {
     pub with_ask_human: bool,
 }
 ```
-
-### admin::totp
-
-[Source](../../src/admin/totp.rs)
-
-```rust
-pub const TOTP_PERIOD_SECS: u64 = 30;
-pub const TOTP_SECRET_BYTES: usize = 20;
-pub const PENDING_TTL_SECS: u64;
-pub const RECOVERY_CODE_COUNT: usize = 8;
-pub const RECOVERY_CODE_LEN: usize = 12;
-pub fn base32_encode(data: &[u8]) -> String;
-pub fn base32_decode(input: &str) -> Result<Vec<u8>, String>;
-pub fn totp_at_step(secret: &[u8], step: u64) -> String;
-pub fn totp_at_time(secret: &[u8], now_unix: u64) -> String;
-pub fn verify_totp_window(secret: &[u8], candidate: &str, now_unix: u64) -> Option<u64>;
-pub fn build_otpauth_uri(issuer: &str, account: &str, secret_b32: &str) -> String;
-```
-
-- `PENDING_TTL_SECS` — Pending enrollment lifetime before confirmation (10 minutes).
-- `verify_totp_window` — Evaluates offsets `[-1, 0, +1]` around `now_unix / 30` in constant time (no early return) and returns the matching step if any candidate matched.
-
-#### TotpRecord
-
-Persistent TOTP enrollment record stored per subject (`token_id`) in `totp.json`.
-
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TotpRecord {
-    pub secret_b32: String,
-    pub created_at: u64,
-    #[serde(default)]
-    pub last_used_step: Option<u64>,
-    #[serde(default)]
-    pub recovery_hashes: Vec<String>,
-}
-```
-
-#### TotpStatus
-
-Public status summary for `GET /api/totp/status`.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TotpStatus {
-    pub enrolled: bool,
-    pub created_at: Option<u64>,
-    pub recovery_remaining: usize,
-}
-```
-
-#### TotpEnrollChallenge
-
-Returned by `POST /api/totp/enroll` for QR / authenticator setup.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TotpEnrollChallenge {
-    pub secret_b32: String,
-    pub otpauth_uri: String,
-}
-```
-
-#### TotpError
-
-Errors produced by TOTP enrollment/confirmation/disable operations.
-
-```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TotpError {
-    AlreadyEnrolled,
-    NotEnrolled,
-    NoPendingEnrollment,
-    InvalidCode,
-    MissingCode,
-    Internal(String),
-}
-```
-
-```rust
-impl std::fmt::Display for TotpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
-}
-```
-
-#### TotpStore
-
-Persistent TOTP enrollment store (`<data>/totp.json`) + in-memory pending challenges.
-
-```rust
-pub struct TotpStore { /* opaque */ }
-```
-
-```rust
-impl TotpStore {
-    pub fn open(path: Option<PathBuf>) -> anyhow::Result<Self>;
-    pub fn is_enrolled(&self, subject: &str) -> bool;
-    pub fn status(&self, subject: &str) -> TotpStatus;
-    pub fn start_enroll( &self, subject: &str, account_label: &str, now_unix: u64, ) -> Result<TotpEnrollChallenge, TotpError>;
-    pub fn confirm_enroll( &self, subject: &str, code: &str, now_unix: u64, ) -> Result<Vec<String>, TotpError>;
-    pub fn verify_code(&self, subject: &str, code: &str, now_unix: u64) -> bool;
-    pub fn verify_recovery_code(&self, subject: &str, recovery_code: &str) -> bool;
-    pub fn verify_code_or_recovery( &self, subject: &str, totp_code: Option<&str>, recovery_code: Option<&str>, now_unix: u64, ) -> bool;
-    pub fn disable( &self, subject: &str, totp_code: Option<&str>, recovery_code: Option<&str>, now_unix: u64, ) -> Result<(), TotpError>;
-    pub fn admin_reset(&self, subject: &str) -> anyhow::Result<bool>;
-}
-```
-
-- `open` — Opens `<data>/totp.json` (or memory-only when `path` is `None`).
-- `confirm_enroll` — Confirms a pending TOTP enrollment, persists `TotpRecord` to `totp.json`, and returns the 8 plaintext single-use recovery codes once.
-- `admin_reset` — Administrative reset: removes `subject` from `totp.json` and pending enrollments. Returns `true` if an enrolled record existed and was removed.
-
-### admin::vnc
-
-[Source](../../src/admin/vnc.rs)
-
-```rust
-pub const TUNNEL_TICKET_TTL: Duration;
-pub async fn relay_binary_ws<S>( ws: &mut WebSocketStream<S>, tunnel: &mut TunnelHandle, mut recorder: Option<TunnelRecorder>, still_valid: impl Fn() -> bool, ) -> String where S: AsyncRead + AsyncWrite + Unpin,;
-```
-
-- `relay_binary_ws` — Relays binary WebSocket frames <-> tunnel data until either side ends. Returns the reason.
-
-#### TicketTarget
-
-```rust
-pub enum TicketTarget {
-    Attach(Box<TunnelHandle>),
-    Vnc { record: bool, },
-    Rdp,
-}
-```
-
-#### TunnelGrant
-
-```rust
-pub struct TunnelGrant {
-    pub principal: AdminPrincipal,
-    pub session_sid: Option<String>,
-    pub peer_ip: IpAddr,
-    pub worker_id: String,
-    pub port: u16,
-    pub origin: String,
-    pub target: TicketTarget,
-}
-```
-
-#### TunnelTicketStore
-
-Short-lived, single-use tickets bound to (user, worker, port, Origin).
-
-```rust
-pub struct TunnelTicketStore { /* opaque */ }
-```
-
-```rust
-impl TunnelTicketStore {
-    pub fn new() -> Self;
-    pub fn with_ttl(ttl: Duration) -> Self;
-    pub fn ttl(&self) -> Duration;
-    pub fn expire(&self);
-    pub fn issue(&self, grant: TunnelGrant) -> Result<String, TicketIssueError>;
-    pub fn redeem(&self, ticket: &str, origin: &str) -> Option<TunnelGrant>;
-}
-```
-
-```rust
-impl Default for TunnelTicketStore {
-    fn default() -> Self;
-}
-```
-
-#### TunnelRecorder
-
-Optional raw RFB recording: records of `[direction u8][millis u64][len u32][bytes]` (big endian). Only the screen stream (direction 0) is stored, never viewer input.
-
-```rust
-pub struct TunnelRecorder { /* opaque */ }
-```
-
-```rust
-impl TunnelRecorder {
-    pub fn start(dir: &Path, tunnel_id: &str) -> std::io::Result<Self>;
-}
-```
-
-Related server types — [`AdminPrincipal`](#adminprincipal), [`TicketIssueError`](#ticketissueerror), [`TunnelHandle`](../fleet/API.md#tunnelhandle).
 
 ### admin::workers
 

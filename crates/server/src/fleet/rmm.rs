@@ -1,4 +1,4 @@
-//! RMM state bundle (inventory, jobs, webhooks, usage, groups, SSO) and its background loop.
+//! RMM state bundle (inventory, jobs, webhooks, usage, groups, device owners) and its background loop.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::admin::device_owners::DeviceOwnerStore;
 use crate::admin::groups::GroupStore;
-use crate::admin::oidc::{DeviceOwnerStore, FlowStore, OidcConfig};
-use crate::admin::totp::TotpStore;
 use crate::fleet::AdminCore;
 use crate::fleet::audit::AuditActor;
 use crate::fleet::events::FleetEvent;
@@ -39,10 +38,6 @@ pub struct Rmm {
     pub groups: GroupStore,
     pub device_owners: DeviceOwnerStore,
     pub health: HealthHistory,
-    pub oidc: Option<OidcConfig>,
-    pub oidc_flows: FlowStore,
-    pub oidc_discovery: tokio::sync::OnceCell<crate::admin::oidc::Discovery>,
-    pub totp: Arc<TotpStore>,
 }
 
 impl Rmm {
@@ -60,10 +55,6 @@ impl Rmm {
             groups: GroupStore::open(at("groups.json"))?,
             device_owners: DeviceOwnerStore::open(at("device_owners.json"))?,
             health: HealthHistory::default(),
-            oidc: OidcConfig::load(at("oidc.json").as_deref())?,
-            oidc_flows: FlowStore::default(),
-            oidc_discovery: Default::default(),
-            totp: Arc::new(TotpStore::open(at("totp.json"))?),
         })
     }
 

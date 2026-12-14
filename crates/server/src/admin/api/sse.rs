@@ -1,7 +1,8 @@
 use super::*;
+use harness_core::fleet::redact::redact_secrets;
 
 /// Authenticates an SSE request, charges 1 token on connect, and enforces the RBAC table.
-pub(in crate::admin) fn authorize_sse(
+fn authorize_sse(
     app: &AdminAppState,
     req: &HttpRequest,
     peer: SocketAddr,
@@ -51,12 +52,12 @@ pub(in crate::admin) fn authorize_sse(
     rmm_api::scope_gate(app, req, identity)
 }
 
-/// Maps a [`FleetEvent`] to a strictly sanitized SSE `alert` JSON payload for browser
+/// Maps a [`FleetEvent`] to a strictly sanitized SSE `alert` JSON payload for fleet
 /// notifications: `{ kind, title, body, tag, worker_id?, ts_ms }`.
 ///
 /// Contains NO command strings, file paths, stdout/stderr, prompt text, token secrets, or
 /// peer IPs. Enforces worker scope (`allowed_workers`) and drops `token.expiring` /
-/// `enrollment.pending` for scoped or non-Admin sessions.
+/// `enrollment.pending` for scoped or non-Admin principals.
 pub(super) fn sanitize_fleet_alert(
     ev: &FleetEvent,
     allowed: Option<&HashSet<String>>,
@@ -336,7 +337,7 @@ pub(super) async fn handle_fleet_sse<W: AsyncWrite + Unpin>(
                 match recv_res {
                     Ok(ev) => {
                         if matches!(ev, ConnEvent::TokenChanged { .. })
-                            && !app.auth.identity_still_valid_without_touch(&identity)
+                            && !app.auth.identity_still_valid(&identity)
                         {
                             break;
                         }
@@ -383,12 +384,12 @@ pub(super) async fn handle_fleet_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = auth_tick.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
+                if !app.auth.identity_still_valid(&identity) {
                     break;
                 }
             }
             _ = ping_tick.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
+                if !app.auth.identity_still_valid(&identity) {
                     break;
                 }
                 if writer.write_all(b": ping\n\n").await.is_err() {
@@ -452,7 +453,7 @@ pub(super) async fn handle_agent_sse<W: AsyncWrite + Unpin>(
                 match fleet_ev {
                     Ok(ConnEvent::TokenChanged { .. })
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !app.auth.identity_still_valid_without_touch(&identity) {
+                        if !app.auth.identity_still_valid(&identity) {
                             break;
                         }
                     }
@@ -461,7 +462,7 @@ pub(super) async fn handle_agent_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = auth_tick.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
+                if !app.auth.identity_still_valid(&identity) {
                     break;
                 }
             }
@@ -483,7 +484,7 @@ pub(super) async fn handle_agent_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = ping_tick.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
+                if !app.auth.identity_still_valid(&identity) {
                     break;
                 }
                 if writer.write_all(b": ping\n\n").await.is_err() {
@@ -503,9 +504,8 @@ pub(super) async fn write_agent_sse_event<W: AsyncWrite + Unpin>(
     level: AdminLevel,
 ) -> std::io::Result<()> {
     let mut payload = ev.payload.clone();
-    // G1: the plaintext token secret is admin-only.
-    if level < AdminLevel::Admin
-        && payload.get("kind").and_then(Value::as_str) == Some("token_secret")
+    // G1: redact any legacy token-secret event for every subscriber.
+    if payload.get("kind").and_then(Value::as_str) == Some("token_secret")
         && let Some(obj) = payload.as_object_mut()
     {
         obj.remove("secret");
@@ -538,6 +538,7 @@ pub(super) async fn write_agent_sse_event<W: AsyncWrite + Unpin>(
             }
         }
     }
+    redact_payload(&mut payload);
     let redacted_ev = AdminAgentEvent {
         id: ev.id,
         ts_ms: ev.ts_ms,
@@ -547,6 +548,15 @@ pub(super) async fn write_agent_sse_event<W: AsyncWrite + Unpin>(
     let data = serde_json::to_string(&redacted_ev).unwrap_or_else(|_| "{}".to_string());
     let frame = format_sse_event(Some(ev.id), None, &data);
     writer.write_all(frame.as_bytes()).await
+}
+
+fn redact_payload(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redact_secrets(text),
+        Value::Array(items) => items.iter_mut().for_each(redact_payload),
+        Value::Object(fields) => fields.values_mut().for_each(redact_payload),
+        _ => {}
+    }
 }
 
 pub(super) fn parse_worker_last_event_id(s: &str) -> Option<(u64, u64)> {
@@ -607,7 +617,7 @@ pub(super) async fn handle_worker_sse<W: AsyncWrite + Unpin>(
                 match fleet_ev {
                     Ok(ConnEvent::TokenChanged { .. })
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !app.auth.identity_still_valid_without_touch(&identity) {
+                        if !app.auth.identity_still_valid(&identity) {
                             break;
                         }
                     }
@@ -616,7 +626,7 @@ pub(super) async fn handle_worker_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = auth_tick.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
+                if !app.auth.identity_still_valid(&identity) {
                     break;
                 }
             }
@@ -635,7 +645,7 @@ pub(super) async fn handle_worker_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = ping_tick.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
+                if !app.auth.identity_still_valid(&identity) {
                     break;
                 }
                 if writer.write_all(b": ping\n\n").await.is_err() {
@@ -710,7 +720,7 @@ pub(super) async fn handle_bulk_sse<W: AsyncWrite + Unpin>(
                 match fleet_ev {
                     Ok(ConnEvent::TokenChanged { .. })
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !app.auth.identity_still_valid_without_touch(&identity) {
+                        if !app.auth.identity_still_valid(&identity) {
                             break;
                         }
                     }
@@ -719,7 +729,7 @@ pub(super) async fn handle_bulk_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = auth_tick.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
+                if !app.auth.identity_still_valid(&identity) {
                     break;
                 }
             }
@@ -738,7 +748,7 @@ pub(super) async fn handle_bulk_sse<W: AsyncWrite + Unpin>(
                 }
             }
             _ = ping_tick.tick() => {
-                if !app.auth.identity_still_valid_without_touch(&identity) {
+                if !app.auth.identity_still_valid(&identity) {
                     break;
                 }
                 if writer.write_all(b": ping\n\n").await.is_err() {

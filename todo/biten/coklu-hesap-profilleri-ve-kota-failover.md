@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Çoklu Hesap Profilleri (`claude@acc` / `agy@acc`), Yönetim, Usage & Kota Failover
 
 - **Durum:** tamamlandı

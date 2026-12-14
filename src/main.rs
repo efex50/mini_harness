@@ -600,8 +600,8 @@ enum Commands {
         tools: Option<Vec<String>>,
     },
 
-    /// Internal MCP stdio server for the web admin agent
-    #[cfg(feature = "admin-web")]
+    /// Internal MCP stdio server for the Admin agent
+    #[cfg(feature = "server")]
     #[command(name = "admin-mcp", hide = true)]
     AdminMcp {
         #[arg(long)]
@@ -1119,12 +1119,7 @@ async fn real_main() -> anyhow::Result<()> {
     match cli.command {
         #[cfg(feature = "server")]
         Some(Commands::Serve(ServeCli::Server(args))) => {
-            serve_cli::run(
-                *args,
-                serve_has_flags(std::env::args_os()),
-                cfg!(feature = "admin-web"),
-            )
-            .await
+            serve_cli::run(*args, serve_has_flags(std::env::args_os())).await
         }
         #[cfg(feature = "server")]
         Some(Commands::Serve(ServeCli::Skills(args))) => skills_cli::run(*args),
@@ -1282,7 +1277,7 @@ async fn real_main() -> anyhow::Result<()> {
             let tools = expand_mcp_tools(tools)?;
             run_mcp_proxy_stdio_with_tools(&connect, tools).await
         }
-        #[cfg(feature = "admin-web")]
+        #[cfg(feature = "server")]
         Some(Commands::AdminMcp {
             connect,
             telegram_safe,

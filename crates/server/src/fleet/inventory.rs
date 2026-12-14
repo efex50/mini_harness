@@ -608,7 +608,7 @@ impl WorkerInventory {
     /// Approves a worker record, returning `(record, was_pending)`.
     ///
     /// When the worker was already approved, `was_pending` is `false` and the file is not rewritten,
-    /// allowing concurrent Web UI and Telegram approvals to detect already-resolved enrollments.
+    /// allowing concurrent Admin API and Telegram approvals to detect already-resolved enrollments.
     pub fn approve_pending(&self, id: &str) -> Option<(WorkerRecord, bool)> {
         let mut inner = self.lock();
         let rec = inner.records.get_mut(id)?;

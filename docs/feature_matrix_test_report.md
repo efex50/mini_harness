@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # `mini_harness` Kapsamlı Özellik Envanteri ve Canlı QA Test Raporu
 
 - **Test Tarihi:** 2026-12-08 (yerel sistem saati; `efeserver` üzerinde canlı)

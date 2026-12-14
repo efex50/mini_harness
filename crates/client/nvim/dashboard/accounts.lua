@@ -132,7 +132,7 @@ function M.build_accounts_sections(inner_w, state, ctx)
         return {
           { { '' } },
           { { 'r refresh quotas · Accounts are managed by humans only:', 'CommentFg' } },
-          { { '  CLI: mini_harness account … · Telegram admin DM · Web Admin (step-up)', 'CommentFg' } },
+          { { '  CLI: mini_harness account … · Telegram admin DM (step-up)', 'CommentFg' } },
         }
       end,
     },

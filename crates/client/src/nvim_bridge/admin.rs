@@ -621,7 +621,7 @@ impl UiActor {
 
 // ----- Quota digest ---------------------------------------------------------
 
-/// Thresholds mirror the Web UI bars: `< 20` crit, `< 50` warn.
+/// Thresholds mirror the quota-bar levels used across clients: `< 20` crit, `< 50` warn.
 const QUOTA_CRIT_BELOW: f64 = 20.0;
 const QUOTA_WARN_BELOW: f64 = 50.0;
 

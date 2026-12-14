@@ -25,10 +25,6 @@ fn admin_audit_action_maps_paths() {
         ("worker.approve".to_string(), Some("w1".to_string()))
     );
     assert_eq!(
-        admin_audit_action("POST", "/api/workers/w1/shell/ticket"),
-        ("shell.ticket".to_string(), Some("w1".to_string()))
-    );
-    assert_eq!(
         admin_audit_action("POST", "/api/workers/w1/reject"),
         ("worker.reject".to_string(), Some("w1".to_string()))
     );
@@ -65,10 +61,6 @@ fn admin_audit_action_maps_paths() {
     assert_eq!(
         admin_audit_action("POST", "/api/agent/prompt"),
         ("admin_agent.prompt".to_string(), None)
-    );
-    assert_eq!(
-        admin_audit_action("POST", "/api/logout"),
-        ("admin.logout".to_string(), None)
     );
     assert_eq!(
         admin_audit_action("POST", "/api/workers/w1/prompt"),
@@ -182,46 +174,6 @@ fn audit_admin_request_for_enroll_never_logs_secret_or_command() {
 }
 
 #[test]
-fn audit_admin_request_for_shell_ticket_never_logs_ticket_or_ws_path() {
-    let audit = crate::fleet::audit::AuditLog::memory();
-    let req = HttpRequest {
-        method: "POST".to_string(),
-        raw_target: "/api/workers/w1/shell/ticket".to_string(),
-        path: "/api/workers/w1/shell/ticket".to_string(),
-        query: None,
-        version: "HTTP/1.1".to_string(),
-        headers: Vec::new(),
-        body: serde_json::to_vec(&json!({ "cols": 100, "rows": 30 })).unwrap(),
-    };
-    let secret_ticket = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef";
-    let resp = HttpResponse::json(
-        200,
-        &json!({
-            "ticket": secret_ticket,
-            "expires_in": 30,
-            "ws_path": format!("/api/workers/w1/shell?ticket={secret_ticket}"),
-        }),
-    );
-    let actor = AuditActor::new("admin_web");
-    record_admin_audit(&audit, &req, actor, &resp);
-
-    let recs = audit.recent(&AuditQuery::default());
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].action, "shell.ticket");
-    assert_eq!(recs[0].target.as_deref(), Some("w1"));
-    let serialized = serde_json::to_string(&recs[0]).unwrap();
-    assert!(
-        !serialized.contains(secret_ticket),
-        "audit record leaked shell ticket: {serialized}"
-    );
-    assert!(
-        recs[0].detail.get("ticket").is_none() && recs[0].detail.get("ws_path").is_none(),
-        "detail should not contain ticket or ws_path: {}",
-        recs[0].detail
-    );
-}
-
-#[test]
 fn audit_admin_request_records_session_id_for_session_actions() {
     let audit = crate::fleet::audit::AuditLog::memory();
     let req = HttpRequest {
@@ -234,7 +186,7 @@ fn audit_admin_request_records_session_id_for_session_actions() {
         body: serde_json::to_vec(&json!({ "text": "continue" })).unwrap(),
     };
     let resp = HttpResponse::json(202, &json!({ "task_id": "t-9" }));
-    record_admin_audit(&audit, &req, AuditActor::new("admin_web"), &resp);
+    record_admin_audit(&audit, &req, AuditActor::new("admin_bearer"), &resp);
 
     let recs = audit.recent(&AuditQuery::default());
     assert_eq!(recs.len(), 1);
@@ -267,7 +219,7 @@ fn audit_admin_request_file_upload_skips_intermediate_ok_and_never_logs_b64() {
         .unwrap(),
     };
     let mid_resp = HttpResponse::json(200, &json!({ "ok": true, "offset": 10 }));
-    record_admin_audit(&audit, &mid_req, AuditActor::new("admin_web"), &mid_resp);
+    record_admin_audit(&audit, &mid_req, AuditActor::new("admin_bearer"), &mid_resp);
     assert!(audit.recent(&AuditQuery::default()).is_empty());
 
     let final_req = HttpRequest {
@@ -291,7 +243,7 @@ fn audit_admin_request_file_upload_skips_intermediate_ok_and_never_logs_b64() {
     record_admin_audit(
         &audit,
         &final_req,
-        AuditActor::new("admin_web"),
+        AuditActor::new("admin_bearer"),
         &final_resp,
     );
     let recs = audit.recent(&AuditQuery::default());
@@ -310,7 +262,7 @@ fn audit_admin_request_file_upload_skips_intermediate_ok_and_never_logs_b64() {
 
     // Failed intermediate chunk IS audited.
     let err_resp = HttpResponse::error_json(400, "unexpected offset");
-    record_admin_audit(&audit, &mid_req, AuditActor::new("admin_web"), &err_resp);
+    record_admin_audit(&audit, &mid_req, AuditActor::new("admin_bearer"), &err_resp);
     assert_eq!(audit.recent(&AuditQuery::default()).len(), 2);
 }
 
@@ -363,7 +315,7 @@ fn audit_admin_request_for_reactivate_never_logs_secret_or_command() {
 }
 
 #[tokio::test]
-async fn write_agent_sse_event_redacts_token_secret_for_non_admin() {
+async fn write_agent_sse_event_redacts_token_secret_for_every_role() {
     let ev = AdminAgentEvent {
         id: 7,
         turn: 1,
@@ -377,28 +329,13 @@ async fn write_agent_sse_event_redacts_token_secret_for_non_admin() {
         }),
     };
 
-    let mut viewer_buf = Vec::new();
-    write_agent_sse_event(&mut viewer_buf, &ev, AdminLevel::Viewer)
-        .await
-        .unwrap();
-    let viewer_txt = String::from_utf8(viewer_buf).unwrap();
-    assert!(!viewer_txt.contains("mht_"));
-    assert!(viewer_txt.contains("\"redacted\":true"));
-
-    let mut op_buf = Vec::new();
-    write_agent_sse_event(&mut op_buf, &ev, AdminLevel::Operator)
-        .await
-        .unwrap();
-    let op_txt = String::from_utf8(op_buf).unwrap();
-    assert!(!op_txt.contains("mht_"));
-    assert!(op_txt.contains("\"redacted\":true"));
-
-    let mut admin_buf = Vec::new();
-    write_agent_sse_event(&mut admin_buf, &ev, AdminLevel::Admin)
-        .await
-        .unwrap();
-    let admin_txt = String::from_utf8(admin_buf).unwrap();
-    assert!(admin_txt.contains("mht_tk_12345678_secretvalue"));
+    for level in [AdminLevel::Viewer, AdminLevel::Operator, AdminLevel::Admin] {
+        let mut buf = Vec::new();
+        write_agent_sse_event(&mut buf, &ev, level).await.unwrap();
+        let frame = String::from_utf8(buf).unwrap();
+        assert!(!frame.contains("mht_"));
+        assert!(frame.contains("\"redacted\":true"));
+    }
 }
 
 #[tokio::test]
@@ -458,24 +395,6 @@ async fn write_agent_sse_event_redacts_content_keys_for_viewer_g9() {
         .unwrap();
     let op_txt = String::from_utf8(op_buf).unwrap();
     assert!(op_txt.contains("cargo build"), "{op_txt}");
-}
-
-#[test]
-fn websocket_access_line_strips_the_ticket() {
-    let req = HttpRequest {
-        method: "GET".to_string(),
-        raw_target: "/ws/tunnel?t=SECRET".to_string(),
-        path: "/ws/tunnel".to_string(),
-        query: Some("t=SECRET".to_string()),
-        version: "HTTP/1.1".to_string(),
-        headers: Vec::new(),
-        body: Vec::new(),
-    };
-    let line = ws_access_line(&req, "127.0.0.1:1".parse().unwrap(), "101");
-    assert!(
-        line.contains("/ws/tunnel") && !line.contains("SECRET"),
-        "{line}"
-    );
 }
 
 #[test]
@@ -562,50 +481,6 @@ fn sanitize_fleet_alert_strips_sensitive_data_and_enforces_scope() {
 }
 
 #[test]
-fn totp_audit_actions_never_log_secrets_or_codes() {
-    assert_eq!(
-        admin_audit_action("POST", "/api/totp/confirm"),
-        ("totp.enroll".to_string(), None)
-    );
-    assert_eq!(
-        admin_audit_action("POST", "/api/totp/disable"),
-        ("totp.disable".to_string(), None)
-    );
-    assert_eq!(
-        admin_audit_action("DELETE", "/api/totp/oidc%3Aalice"),
-        (
-            "totp.admin_reset".to_string(),
-            Some("oidc:alice".to_string())
-        )
-    );
-
-    let audit = crate::fleet::audit::AuditLog::memory();
-    let req = HttpRequest {
-        method: "POST".to_string(),
-        raw_target: "/api/totp/confirm".to_string(),
-        path: "/api/totp/confirm".to_string(),
-        query: None,
-        version: "HTTP/1.1".to_string(),
-        headers: Vec::new(),
-        body: serde_json::to_vec(&json!({ "code": "654321" })).unwrap(),
-    };
-    let resp = HttpResponse::json(
-        200,
-        &json!({
-            "enrolled": true,
-            "recovery_codes": ["SECRETRECOV1", "SECRETRECOV2"],
-        }),
-    );
-    record_admin_audit(&audit, &req, AuditActor::new("admin_web"), &resp);
-    let recs = audit.recent(&AuditQuery::default());
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].action, "totp.enroll");
-    let serialized = serde_json::to_string(&recs[0]).unwrap();
-    assert!(!serialized.contains("654321"));
-    assert!(!serialized.contains("SECRETRECOV1"));
-}
-
-#[test]
 fn pairing_sse_alert_is_admin_unscoped_only_and_omits_peer_and_pair_code() {
     let allowed: HashSet<String> = ["w-in".to_string()].into_iter().collect();
     let pending = FleetEvent::PairingPending {
@@ -643,13 +518,13 @@ fn pairing_sse_alert_is_admin_unscoped_only_and_omits_peer_and_pair_code() {
         worker_id: Some("w-paired".into()),
         approved: true,
         by: "admin".into(),
-        source: "web".into(),
+        source: "http".into(),
     };
     assert!(sanitize_fleet_alert(&resolved, None, AdminLevel::Admin).is_none());
 }
 
 #[test]
-fn pairing_audit_actions_never_log_pair_code_and_step_up_is_required_for_approve() {
+fn pairing_audit_actions_never_log_pair_code() {
     assert_eq!(
         admin_audit_action("POST", "/api/pairings/approve"),
         ("worker.pair.approve".to_string(), None)
@@ -693,7 +568,7 @@ fn pairing_audit_actions_never_log_pair_code_and_step_up_is_required_for_approve
             "worker": { "id": "w-new" },
         }),
     );
-    record_admin_audit(&audit, &req, AuditActor::new("admin_web"), &resp);
+    record_admin_audit(&audit, &req, AuditActor::new("admin_bearer"), &resp);
     let recs = audit.recent(&AuditQuery::default());
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].action, "worker.pair.approve");
@@ -703,53 +578,6 @@ fn pairing_audit_actions_never_log_pair_code_and_step_up_is_required_for_approve
         !serialized.contains("ZXCV-BNMK"),
         "audit record leaked pair_code: {serialized}"
     );
-
-    // Step-up is required for pairing approve endpoints, not for list or deny.
-    let state = Arc::new(crate::fleet::server::FleetState::new(
-        crate::fleet::proto::FleetServerConfig::default(),
-        None,
-    ));
-    let core = state.admin_core();
-    let (auth, _) = AdminAuth::new(
-        "127.0.0.1:0".parse().unwrap(),
-        "127.0.0.1:0",
-        Some("test-admin-token-0123456789abcdef"),
-        &[],
-    )
-    .unwrap();
-    let agent = AdminAgent::new(core.clone(), AdminAgentConfig::default());
-    let app = AdminAppState {
-        core: core.clone(),
-        agent,
-        workers: AdminWorkerHub::new(core.clone()),
-        bulk: BulkExecManager::new(core),
-        auth,
-        rate_limiter: TokenRateLimiter::from_rpm(Some(0)),
-        shell_tickets: ShellTicketStore::new(),
-        shell_limit: Arc::new(Semaphore::new(1)),
-        tunnel_tickets: TunnelTicketStore::new(),
-        tunnel_limit: Arc::new(Semaphore::new(1)),
-        guacd_addr: None,
-        recordings: RecordingStore::open(None, false),
-        tls_enabled: false,
-        scheme: "http",
-        fleet_addr: "127.0.0.1:7878".to_string(),
-        fleet_tls: false,
-        role_candidates_path: None,
-    };
-    let mk_req = |method: &str, path: &str| HttpRequest {
-        method: method.to_string(),
-        raw_target: path.to_string(),
-        path: path.to_string(),
-        query: None,
-        version: "HTTP/1.1".to_string(),
-        headers: Vec::new(),
-        body: Vec::new(),
-    };
-    assert!(step_up_reason(&app, &mk_req("POST", "/api/pairings/approve")).is_some());
-    assert!(step_up_reason(&app, &mk_req("POST", "/api/pairings/pr_deadbeef/approve")).is_some());
-    assert!(step_up_reason(&app, &mk_req("POST", "/api/pairings/pr_deadbeef/deny")).is_none());
-    assert!(step_up_reason(&app, &mk_req("GET", "/api/pairings")).is_none());
 }
 
 fn build_test_app(role_candidates_path: Option<std::path::PathBuf>) -> Arc<AdminAppState> {
@@ -773,13 +601,8 @@ fn build_test_app(role_candidates_path: Option<std::path::PathBuf>) -> Arc<Admin
         bulk: BulkExecManager::new(core),
         auth,
         rate_limiter: TokenRateLimiter::from_rpm(Some(0)),
-        shell_tickets: ShellTicketStore::new(),
-        shell_limit: Arc::new(Semaphore::new(1)),
-        tunnel_tickets: TunnelTicketStore::new(),
-        tunnel_limit: Arc::new(Semaphore::new(1)),
-        guacd_addr: None,
-        recordings: RecordingStore::open(None, false),
-        tls_enabled: false,
+
+        recordings: RecordingStore::open(None),
         scheme: "http",
         fleet_addr: "127.0.0.1:7878".to_string(),
         fleet_tls: false,
@@ -814,12 +637,9 @@ pub(in crate::admin) fn test_req(method: &str, path: &str, body: Value) -> HttpR
 }
 
 #[test]
-fn project_policy_routes_need_step_up_and_audit_names() {
-    let app = test_app();
+fn project_policy_routes_have_audit_names() {
     for field in ["net_policy", "podman_policy"] {
         let path = format!("/api/projects/proj-a/escape/{field}");
-        let req = test_req("PUT", &path, Value::Null);
-        assert!(step_up_reason(&app, &req).is_some(), "{path}");
         assert_eq!(
             admin_audit_action("PUT", &path),
             (format!("project.{field}.set"), Some("proj-a".to_string()))
@@ -829,7 +649,7 @@ fn project_policy_routes_need_step_up_and_audit_names() {
 
 #[tokio::test]
 async fn pairing_http_list_masks_pair_code_and_by_id_approve_requires_code() {
-    use crate::admin::auth::{AdminIdentity, AdminPrincipal, AuthKind};
+    use crate::admin::auth::AdminPrincipal;
     use crate::fleet::pairing::CreatePairingParams;
 
     let app = test_app();
@@ -855,14 +675,13 @@ async fn pairing_http_list_masks_pair_code_and_by_id_approve_requires_code() {
     let id = created.view.id.clone();
     let code = created.view.pair_code.clone();
     let identity = AdminIdentity {
-        kind: AuthKind::Bearer,
         principal: AdminPrincipal {
             level: AdminLevel::Admin,
             token_id: "tk_test".into(),
             token_name: "test".into(),
         },
     };
-    let actor = AuditActor::new("admin_web");
+    let actor = AuditActor::new("admin_bearer");
     let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let call = |method: &str, path: String, body: Value| {
         let req = test_req(method, &path, body);
@@ -908,22 +727,7 @@ async fn pairing_http_list_masks_pair_code_and_by_id_approve_requires_code() {
 }
 
 #[test]
-fn main_mode_config_and_schedule_routes_need_step_up_and_audit_names() {
-    let app = test_app();
-    let mk = |m: &str, p: &str| test_req(m, p, Value::Null);
-    assert!(step_up_reason(&app, &mk("PUT", "/api/main/mode")).is_some());
-    assert!(step_up_reason(&app, &mk("PATCH", "/api/main/config")).is_some());
-    assert!(step_up_reason(&app, &mk("PATCH", "/api/accounts/strategy")).is_some());
-    assert!(step_up_reason(&app, &mk("PUT", "/api/roles")).is_some());
-    assert!(step_up_reason(&app, &mk("DELETE", "/api/main/schedules/sch-1")).is_some());
-    assert!(step_up_reason(&app, &mk("GET", "/api/main/config")).is_none());
-    assert!(step_up_reason(&app, &mk("GET", "/api/main/schedules")).is_none());
-    assert!(step_up_reason(&app, &mk("GET", "/api/accounts")).is_none());
-    assert!(step_up_reason(&app, &mk("GET", "/api/roles")).is_none());
-    // Existing rules are unchanged.
-    assert!(step_up_reason(&app, &mk("PATCH", "/api/workers/w1/config")).is_some());
-    assert!(step_up_reason(&app, &mk("PATCH", "/api/settings")).is_none());
-
+fn main_mode_config_and_schedule_routes_have_audit_names() {
     assert_eq!(
         admin_audit_action("PUT", "/api/main/mode"),
         ("main.mode".to_string(), None)

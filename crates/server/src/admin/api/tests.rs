@@ -2,15 +2,6 @@ use super::*;
 use crate::acp::types::ModelInfo;
 
 #[test]
-fn admin_html_contains_csp_nonce_placeholders() {
-    let count = ADMIN_HTML.matches("__CSP_NONCE__").count();
-    assert!(
-        count >= 2,
-        "expected at least 2 __CSP_NONCE__ placeholders in embedded Vue SPA, found {count}"
-    );
-}
-
-#[test]
 fn agent_config_payload_reports_per_model_reasoning_levels() {
     let status = AdminAgentStatus {
         busy: false,

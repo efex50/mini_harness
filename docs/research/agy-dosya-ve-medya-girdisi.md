@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # `agy` (`gemini-4-neon` / `gemini-4-hydrogen`) ve Diğer Backend'lere Dosya ve Medya Girdisi Araştırması
 
 Bu rapor, `mini_harness` üzerinden `agy` ajanlarına (`gemini-4-neon` / `gemini-4-hydrogen`) ve diğer ACP backend'lerine görsel, GIF, ses, video, PDF ve genel dosyaların nasıl ulaştığını kaynak kod kanıtlarıyla (`path:line`) belgeler.

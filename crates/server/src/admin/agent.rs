@@ -24,8 +24,8 @@ use crate::acp::types::{
 use crate::admin::auth::AdminPrincipal;
 use crate::admin::tools::{
     ADMIN_BRIDGE_SECRET_ENV, ADMIN_MCP_PROFILE_ENV, ADMIN_MCP_SERVER_NAME, ADMIN_MCP_TELEGRAM_ENV,
-    ADMIN_TOOL_NAMES, AGENT_MAX_TOKEN_TTL_SECS, ASK_HUMAN_TOOL_NAME, TELEGRAM_TOOL_NAME,
-    exec_telegram_tool, is_admin_mcp_tool, is_admin_tool_read_only,
+    ADMIN_TOOL_NAMES, ASK_HUMAN_TOOL_NAME, TELEGRAM_TOOL_NAME, exec_telegram_tool,
+    is_admin_mcp_tool, is_admin_tool_read_only,
 };
 use crate::config::{BackendPreset, resolve_backend_command};
 use crate::fleet::ctl::{
@@ -36,8 +36,7 @@ use crate::fleet::proto::{constant_time_eq, random_hex_secure, read_line_capped}
 use crate::fleet::registry::{ConnEntry, ConnGuard, ConnKind};
 use crate::fleet::server::AdminCore;
 use crate::fleet::tokens::{
-    AdminLevel, CreateTokenOpts, INTERNAL_ADMIN_AGENT_TOKEN_ID, INTERNAL_MAIN_AGENT_TOKEN_ID, Role,
-    TokenScope,
+    AdminLevel, INTERNAL_ADMIN_AGENT_TOKEN_ID, INTERNAL_MAIN_AGENT_TOKEN_ID, Role,
 };
 use crate::main_agent::MainAgentHub;
 use crate::main_agent::tools::MAIN_TOOL_NAMES;
@@ -75,7 +74,11 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// G11: max worker-sourced output bytes fed to the admin agent LLM (exec + tool alike).
 const ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES: usize = 32 * 1024;
 
-const ADMIN_SYSTEM_DIRECTIVE: &str = "You are the mini_harness Server Main Agent (accessible ONLY via the web admin panel). Use ONLY your mini-harness-admin MCP tools (admin_tokens, admin_connections, fleet). Never attempt built-in tools.\n\n";
+/// Refusal for the retired agent-driven `admin_tokens` create/rotate actions: agents never mint
+/// or rotate credentials; a human admin creates tokens through the bearer Admin API.
+const TOKEN_CREATE_RETIRED_MSG: &str = "agents cannot create or rotate tokens (the action is retired); a human admin creates tokens through the Admin API.";
+
+const ADMIN_SYSTEM_DIRECTIVE: &str = "You are the mini_harness Server Main Agent (reachable only through authenticated Admin API clients such as Neovim, and Telegram admins). Use ONLY your mini-harness-admin MCP tools (admin_tokens, admin_connections, fleet). Never attempt built-in tools.\n\n";
 
 #[cfg(test)]
 mod audit_tests;

@@ -1,5 +1,5 @@
 //! Listener-level tests: PROXY protocol on the real fleet and admin listeners (U11) and the
-//! settings / step-up / token helper HTTP API (U2, U9, U10).
+//! bearer-authenticated settings and token helper HTTP API (U2, U9, U10).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::admin::AdminServerConfig;
 use crate::admin::agent::{AdminAgent, AdminAgentConfig};
 use crate::admin::api::serve_admin_with_listener;
-use crate::admin::{AdminServerConfig, ShellRecording};
 use crate::config::BackendPreset;
 use crate::fleet::audit::AuditQuery;
 use crate::fleet::proto::{FLEET_PROTO_VERSION, FleetServerConfig};
@@ -169,16 +169,12 @@ async fn spawn_admin(trusted: &[&str]) -> Admin {
         ..AdminAgentConfig::default()
     };
     let cfg = AdminServerConfig {
-        guacd_addr: None,
         listen: addr.to_string(),
         admin_token: Some(ADMIN_TOKEN.to_string()),
         extra_hosts: Vec::new(),
         tls: None,
         insecure_non_loopback: false,
-        step_up_window: None,
         agent_cfg: agent_cfg.clone(),
-        shell_recording: ShellRecording::Optional,
-        shell_record_input: false,
         rate_limit_rpm: None,
     };
     let core = state.admin_core();
@@ -189,7 +185,6 @@ async fn spawn_admin(trusted: &[&str]) -> Admin {
 
 struct Reply {
     status: u16,
-    head: String,
     body: Value,
 }
 
@@ -219,51 +214,29 @@ impl Admin {
                 .nth(1)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
-            head: head.to_string(),
             body: serde_json::from_str(body).unwrap_or(Value::Null),
         }
     }
 
-    /// Logs in and returns the headers of an authenticated cookie session.
-    async fn login(&self) -> String {
-        let body = json!({ "token": ADMIN_TOKEN }).to_string();
-        let origin = format!("Origin: http://{}\r\n", self.addr);
-        let r = self
-            .send(&self.request("POST", "/api/login", &origin, &body))
-            .await;
-        assert_eq!(r.status, 200, "{}", r.body);
-        let cookie = r
-            .head
-            .lines()
-            .find_map(|l| l.strip_prefix("Set-Cookie: "))
-            .and_then(|c| c.split(';').next())
-            .unwrap()
-            .to_string();
-        format!(
-            "{origin}Cookie: {cookie}\r\nX-MH-CSRF: {}\r\n",
-            r.body["csrf"].as_str().unwrap()
-        )
-    }
-
-    async fn call(&self, session: &str, method: &str, path: &str, body: Value) -> Reply {
+    async fn call(&self, method: &str, path: &str, body: Value) -> Reply {
         let body = if body.is_null() {
             String::new()
         } else {
             body.to_string()
         };
-        self.send(&self.request(method, path, session, &body)).await
+        let bearer = format!("Authorization: Bearer {ADMIN_TOKEN}\r\n");
+        self.send(&self.request(method, path, &bearer, &body)).await
     }
 }
 
 #[tokio::test]
 async fn admin_listener_applies_proxy_protocol_before_http() {
     let admin = spawn_admin(&["127.0.0.1/32"]).await;
-    let origin = format!("Origin: http://{}\r\n", admin.addr);
-    let body = json!({ "token": ADMIN_TOKEN }).to_string();
-    let login = admin.request("POST", "/api/login", &origin, &body);
+    let bearer = format!("Authorization: Bearer {ADMIN_TOKEN}\r\n");
+    let patch = admin.request("PATCH", "/api/settings", &bearer, "{}");
 
     for header in [v1("203.0.113.7"), v2([198, 51, 100, 9])] {
-        let r = admin.send(&[header, login.clone()].concat()).await;
+        let r = admin.send(&[header, patch.clone()].concat()).await;
         assert_eq!(r.status, 200, "{}", r.body);
     }
     let peers = audit_peers(&admin.state);
@@ -274,10 +247,15 @@ async fn admin_listener_applies_proxy_protocol_before_http() {
     );
 
     // Missing header from a trusted source: dropped without a response.
-    assert_eq!(exchange(admin.addr, &login).await, "");
+    assert_eq!(exchange(admin.addr, &patch).await, "");
 
-    // The login limiter is keyed on the forwarded address.
-    let wrong = admin.request("POST", "/api/login", &origin, "{\"token\":\"no\"}");
+    // Bearer authentication failures are limited by the forwarded address.
+    let wrong = admin.request(
+        "GET",
+        "/api/settings",
+        "Authorization: Bearer wrong\r\n",
+        "",
+    );
     let from = |ip: &str| [v1(ip), wrong.clone()].concat();
     for _ in 0..5 {
         assert_eq!(admin.send(&from("192.0.2.1")).await.status, 401);
@@ -286,122 +264,96 @@ async fn admin_listener_applies_proxy_protocol_before_http() {
     assert_eq!(admin.send(&from("192.0.2.2")).await.status, 401);
 
     let untrusted = spawn_admin(&["10.0.0.0/8"]).await;
-    let spoof = [v1("203.0.113.7"), login].concat();
+    let spoof = [v1("203.0.113.7"), patch].concat();
     assert_eq!(exchange(untrusted.addr, &spoof).await, "");
 }
 
 #[tokio::test]
-async fn settings_api_step_up_remember_and_audit() {
+async fn admin_listener_root_returns_json_not_found() {
     let admin = spawn_admin(&[]).await;
-    let session = admin.login().await;
-    let patch = |body: Value| admin.call(&session, "PATCH", "/api/settings", body);
-    let reauth = |remember: bool| {
-        admin.call(
-            &session,
-            "POST",
-            "/api/reauth",
-            json!({ "token": ADMIN_TOKEN, "remember_session": remember }),
-        )
-    };
+    let request = admin.request("GET", "/", "", "");
+    let reply = admin.send(&request).await;
+    assert_eq!(reply.status, 404);
+    assert_eq!(reply.body, json!({ "error": "not found" }));
+}
 
-    let r = admin
-        .call(&session, "GET", "/api/settings", Value::Null)
-        .await;
+#[tokio::test]
+async fn bearer_settings_patch_and_security_lowering_audit() {
+    let admin = spawn_admin(&[]).await;
+    let patch = |body| admin.call("PATCH", "/api/settings", body);
+
+    let r = admin.call("GET", "/api/settings", Value::Null).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.body["settings"]["step_up_ttl_secs"], 300);
+    assert_eq!(r.body["settings"]["require_worker_approval"], false);
     assert_eq!(r.body["fields"]["max_acp"]["restart_required"], true);
 
-    // Raising security works; a 1s window then expires.
-    let r = patch(json!({ "require_worker_approval": true, "step_up_ttl_secs": 1 })).await;
+    let r = patch(json!({ "require_worker_approval": true, "shell_recording": "required" })).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(admin.state.settings.get().require_worker_approval);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-
-    let r = patch(json!({ "require_worker_approval": false })).await;
-    assert_eq!(r.status, 403, "{}", r.body);
-    assert_eq!(r.body["step_up_required"], true);
-    assert!(admin.state.settings.get().require_worker_approval);
-    // Raising still needs no step-up.
-    assert_eq!(
-        patch(json!({ "shell_recording": "required" })).await.status,
-        200
-    );
+    assert_eq!(r.body["lowered"], json!([]));
     assert_eq!(patch(json!({ "unknown_key": 1 })).await.status, 400);
 
-    let r = reauth(true).await;
-    assert_eq!(r.body["remember_session"], true, "{}", r.body);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    // Remembered: no re-prompt, repeatedly.
     let r = patch(json!({ "require_worker_approval": false })).await;
     assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!admin.state.settings.get().require_worker_approval);
     assert_eq!(r.body["lowered"], json!(["require_worker_approval"]));
-    assert_eq!(
-        patch(json!({ "disable_legacy_worker_token": false }))
-            .await
-            .status,
-        200
-    );
-    let audited = admin.state.audit.recent(&AuditQuery {
-        limit: 100,
-        action_prefix: Some("settings.security_lowered".to_string()),
-        ..AuditQuery::default()
-    });
-    assert_eq!(audited.len(), 1);
 
-    // Disabling step-up takes effect at once.
-    assert_eq!(patch(json!({ "step_up_ttl_secs": 0 })).await.status, 200);
     let r = admin
         .call(
-            &session,
-            "POST",
-            "/api/tokens",
-            json!({ "name": "a", "role": "ctl", "ttl_secs": 60 }),
+            "GET",
+            "/api/audit?action=settings.security_lowered",
+            Value::Null,
         )
         .await;
-    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let records = r.body["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["action"], "settings.security_lowered");
+    assert_eq!(record["actor"]["role"], "admin_bearer");
+    assert_eq!(record["outcome"], "ok");
+    assert_eq!(
+        record["detail"]["fields"],
+        json!(["require_worker_approval"])
+    );
+    assert!(!r.body.to_string().contains(ADMIN_TOKEN));
 }
 
 #[tokio::test]
 async fn token_presets_default_ttl_expiry_flag_and_renew() {
     let admin = spawn_admin(&[]).await;
-    let session = admin.login().await;
-    let r = admin
-        .call(&session, "GET", "/api/tokens/presets", Value::Null)
-        .await;
+    let r = admin.call("GET", "/api/tokens/presets", Value::Null).await;
+    assert_eq!(r.status, 200, "{}", r.body);
     let presets = r.body["presets"].as_array().unwrap().clone();
     let ids: Vec<_> = presets.iter().map(|p| p["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["readonly-ctl", "full-ctl-24h", "ci-exec-tag"]);
     for preset in &presets {
         let r = admin
-            .call(&session, "POST", "/api/tokens", preset["request"].clone())
+            .call("POST", "/api/tokens", preset["request"].clone())
             .await;
         assert_eq!(r.status, 201, "{}", r.body);
     }
 
     // A TTL is mandatory until a default is configured.
     let no_ttl = json!({ "name": "d", "role": "ctl" });
-    let r = admin
-        .call(&session, "POST", "/api/tokens", no_ttl.clone())
-        .await;
+    let r = admin.call("POST", "/api/tokens", no_ttl.clone()).await;
     assert_eq!(r.status, 400, "{}", r.body);
     let r = admin
         .call(
-            &session,
             "PATCH",
             "/api/settings",
             json!({ "default_token_ttl_secs": 3600 }),
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    let created = admin.call(&session, "POST", "/api/tokens", no_ttl).await;
+    let created = admin.call("POST", "/api/tokens", no_ttl).await;
     assert_eq!(created.status, 201, "{}", created.body);
     assert_eq!(created.body["token"]["expiring_soon"], true);
     let id = created.body["token"]["id"].as_str().unwrap().to_string();
     let old_secret = created.body["secret"].as_str().unwrap().to_string();
 
-    let list = admin
-        .call(&session, "GET", "/api/tokens", Value::Null)
-        .await;
+    let list = admin.call("GET", "/api/tokens", Value::Null).await;
+    assert_eq!(list.status, 200, "{}", list.body);
     let soon = |name: &str| {
         list.body["tokens"]
             .as_array()
@@ -416,7 +368,7 @@ async fn token_presets_default_ttl_expiry_flag_and_renew() {
 
     let path = format!("/api/tokens/{id}/renew");
     let renewed = admin
-        .call(&session, "POST", &path, json!({ "ttl_secs": 30 * 86_400 }))
+        .call("POST", &path, json!({ "ttl_secs": 30 * 86_400 }))
         .await;
     assert_eq!(renewed.status, 200, "{}", renewed.body);
     assert_eq!(renewed.body["token"]["expiring_soon"], false);
@@ -440,19 +392,7 @@ async fn token_presets_default_ttl_expiry_flag_and_renew() {
     assert_eq!(audit.len(), 1);
     assert!(!serde_json::to_string(&audit).unwrap().contains(new_secret));
 
-    // Renew is step-up protected, and revoked tokens stay dead.
-    let r = admin
-        .call(
-            &session,
-            "PATCH",
-            "/api/settings",
-            json!({ "step_up_ttl_secs": 1 }),
-        )
-        .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let r = admin.call(&session, "POST", &path, Value::Null).await;
-    assert_eq!(r.body["step_up_required"], true, "{}", r.body);
+    // Revoked tokens cannot be renewed.
     admin
         .state
         .tokens

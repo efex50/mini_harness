@@ -19,7 +19,7 @@ Why this replaces raw append-only multi-agent chat + concatenated final summarie
 - **Exact approved output:** `final/ARCHITECTURAL_PLAN.md` is the **exact approved Release Candidate draft verbatim** plus a **deterministically generated Design Record appendix** — never an un-voted LLM summary concatenation.
 
 ### Initiator / Chair Role (`MainAgent` vs `Middle Manager`) & Session Isolation
-- **`MainAgent`** primarily acts as the **user-facing assistant** across Telegram / Web / REPL / Neovim (routing requests, surfacing `AskHuman` decision cards, reporting progress, holding user-level preferences/memory).
+- **`MainAgent`** primarily acts as the **user-facing assistant** across Telegram, REPL, and Neovim (routing requests, surfacing `AskHuman` decision cards, reporting progress, holding user-level preferences/memory).
 - **`chair = "initiator"` (default in Path 1, always non-voting — `chair_votes = false`):**
   - When a project's **Middle Manager** initiates a design loop for its project, **that Middle Manager acts as the non-voting Chair/Editor**, bringing its project memory (`<subdir>/.mini_harness/manager/MEMORY.md`) and project context directly into the loop.
   - **Chair session isolation (no context pollution):** The Design Loop opens an **isolated Chair session** seeded with a read-only snapshot of `.mini_harness/manager/MEMORY.md` + project primer (or `session/fork` when supported), leaving the live `project.manager_session_id` and `MEMORY.md` **completely untouched** during rounds 1..R. If aborted/saved-only, zero pollution enters the Middle Manager's main thread. On human `adopt`, the hub writes `docs/ARCHITECTURAL_PLAN.md` (with the Design Record appendix) and sends **one clean `direct` handoff** to `project.manager_session_id` so the Middle Manager resumes clean and reads only the approved plan.
@@ -145,7 +145,7 @@ converged(state) :=
   - **Prompt-injection framing:** All repo content, peer issues, and project memory are wrapped in `<data ...>` blocks; reviewer output is **never** written directly into `MEMORY.md` (only a redacted pointer is recorded after human adoption).
 - **No hardcoded model names & named custom backends:**
   - Add operator-authored `[custom_backends.<name>]` (`cmd`, `args`) in `settings.json` (Path 2) / `serve.toml` (Path 1), referenced as `custom:<name>/<model>` (e.g., `custom:astra/gpt-astra`).
-  - Panel definitions (`[design.panels.<name>]`) live **exclusively** in operator config (admin API with step-up / local settings). `MainAgent`, `Middle Manager`, and Telegram can only reference configured panel names — never supply raw `cmd` or arbitrary targets.
+  - Panel definitions (`[design.panels.<name>]`) live **exclusively** in operator-owned `serve.toml`. `MainAgent`, `Middle Manager`, and Telegram can only reference configured panel names — never supply raw `cmd` or arbitrary targets.
 
 ```toml
 [custom_backends.astra]

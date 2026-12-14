@@ -85,7 +85,7 @@ Sonuç: Asıl kazanç vektör vs kelime aramasında; Bilge, bge-m3'ün biraz ön
     # api_key_file = "..."         # uzak API gerekirse: yalnız dosya yolu, değer asla config/log'a yazılmaz
     ```
   - Hazır ön ayarlar (`preset = "bilge" | "bge-m3" | "embeddinggemma"`) prefix'leri otomatik doldurur; elle verilen alanlar ön ayarı ezer.
-  - CLI: `mini_harness kb embed show` · `mini_harness kb embed set --url … --model … [--api openai] [--preset …]` · `mini_harness kb embed test` (boyut + örnek benzerlik + gecikme) · `mini_harness kb reindex [--project …]`. Değişiklik restart gerektirmeden canlı uygulanır (Admin HTTP / Telegram Admin + step-up ile de; LLM/MainAgent değiştiremez — dışarı veri gönderen uç değişimi insan-only).
+  - CLI: `mini_harness kb embed show` · `mini_harness kb embed set --url … --model … [--api openai] [--preset …]` · `mini_harness kb embed test` (boyut + örnek benzerlik + gecikme) · `mini_harness kb reindex [--project …]`. Değişiklik restart gerektirmeden canlı uygulanır (Admin bearer HTTP veya step-up onaylı Telegram Admin üzerinden de; LLM/MainAgent değiştiremez — dışarı veri gönderen uç değişimi insan-only).
   - Her vektör satırı `(api, model, dim, prefix_hash)` kimliği taşır; aktif kimlikle uyuşmayan vektörler aramada yok sayılır ve arka planda yeniden indekslenir (model değişince karışık uzay oluşmaz). Boyut ilk `test`/istekte otomatik öğrenilir.
   - Güvenlik: varsayılan yalnız loopback; loopback dışı URL için açık onay bayrağı (`allow_remote = true`) çünkü KB metni o uca gider. Tüm metin `redact_secrets` sonrası gönderilir; anahtar değerleri asla audit/SSE/log'a yazılmaz.
 - **Parçalama:** Markdown başlıklarına göre (mevcut `chunk.rs` / `split_markdown`), ~512–1024 token, başlık yolu parçaya önek.

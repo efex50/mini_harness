@@ -6,7 +6,7 @@ pub enum Role {
     Worker,
     Client,
     Ctl,
-    /// Admin web panel / admin API credential; carries an [`AdminLevel`]. Never valid on the
+    /// Admin API (bearer) credential; carries an [`AdminLevel`]. Never valid on the
     /// fleet worker/client/ctl handshakes (and vice versa).
     Admin,
 }
@@ -114,7 +114,7 @@ pub const AGENT_MAX_TOKEN_TTL_SECS: u64 = 30 * 86_400;
 pub const DEFAULT_ENROLL_TTL_SECS: u64 = 900;
 pub const MIN_ENROLL_TTL_SECS: u64 = 60;
 pub const MAX_ENROLL_TTL_SECS: u64 = 86_400;
-/// Ephemeral loopback ctl token ID for non-main AdminAgent instances (Web UI, Telegram).
+/// Ephemeral loopback ctl token ID for non-main AdminAgent instances (Admin HTTP API, Telegram).
 pub const INTERNAL_ADMIN_AGENT_TOKEN_ID: &str = "internal:admin-agent";
 /// Ephemeral loopback ctl token ID for the server Main Agent (`main_tools == true`).
 pub const INTERNAL_MAIN_AGENT_TOKEN_ID: &str = "internal:main-agent";
@@ -559,7 +559,7 @@ pub(super) struct TokenStoreInner {
     pub(super) cli_legacy: Option<CliTokenEntry>,
     pub(super) cli_worker: Option<CliTokenEntry>,
     pub(super) cli_ctl: Option<CliTokenEntry>,
-    /// Every live non-Main internal agent (Web Admin Agent, Telegram pool) keeps its own
+    /// Every live non-Main internal agent (Admin API Agent, Telegram pool) keeps its own
     /// token; bounded FIFO so one agent minting never invalidates another's.
     pub(super) internal_ctl_hashes: Vec<String>,
     pub(super) internal_main_ctl_hash: Option<String>,

@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # Web Araştırma & Tarayıcı Subagent'ı (`web_search` / `web_fetch` / `browser` + `research` rolü)
 
 - **Durum:** tamamlandı

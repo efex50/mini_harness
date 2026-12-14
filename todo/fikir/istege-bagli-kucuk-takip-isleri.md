@@ -11,5 +11,5 @@ Düşük öncelikli isteğe bağlı takip işleri ve küçük entegrasyon fikirl
 
 ## Yapılacaklar / Tasarım Notları (Yalnızca Onay Sonrası)
 
-- [ ] **Skill UI Kısayolları:** Web `SkillsView.vue`, REPL/nvim `/skills` ve `serve skills` CLI alt komutları *(HTTP API `GET/PUT/DELETE /api/main/skills` ve `/api/projects/:id/skills` aktif)*.
+- [ ] **Skill UI Kısayolları:** REPL/nvim `/skills` ve `serve skills` CLI alt komutları *(HTTP API `GET/PUT/DELETE /api/main/skills` ve `/api/projects/:id/skills` aktif)*.
 - [ ] **Google Drive Köprüsü (`ToolGroup::Drive`):** Tek `folder_id` kilitli yükleme/okuma, `redact_secrets`, herkese açık link için zorunlu insan onayı.

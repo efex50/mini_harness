@@ -15,7 +15,7 @@ use crate::update::verify::is_sha256_hex;
 use crate::update::{UpdateInitiator, UpdateMode, build_version_info, submit_update};
 
 pub(crate) const USAGE: &str = "<code>/update</code>\n\
-    <code>/update source [pull] [noweb]</code>\n\
+    <code>/update source [pull]</code>\n\
     <code>/update binary &lt;https-url|file&gt; &lt;sha256&gt; [&lt;worker-lite-src&gt; &lt;worker-lite-sha256&gt;]</code>";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,17 +30,18 @@ pub(crate) fn parse_update_args(args: &str) -> Result<UpdateCommand, String> {
     match parts.as_slice() {
         [] => Ok(UpdateCommand::Status),
         ["source", flags @ ..] => {
-            let (mut pull, mut build_web) = (false, true);
+            let mut pull = false;
             for flag in flags {
                 match *flag {
                     "pull" => pull = true,
-                    "noweb" => build_web = false,
+                    // Retired no-op: the web UI is gone, so there is no frontend build to skip.
+                    "noweb" => {}
                     other => return Err(format!("Unknown option: {other}")),
                 }
             }
             Ok(UpdateCommand::Request(UpdateMode::Source {
                 pull,
-                build_web,
+                build_web: false,
             }))
         }
         ["binary", source, sha256] => binary(source, sha256, None),
@@ -250,9 +251,10 @@ mod tests {
             parse_update_args("source"),
             Ok(UpdateCommand::Request(UpdateMode::Source {
                 pull: false,
-                build_web: true
+                build_web: false
             }))
         );
+        // `noweb` is a transition no-op and parses like plain `source pull`.
         assert_eq!(
             parse_update_args("source pull noweb"),
             Ok(UpdateCommand::Request(UpdateMode::Source {

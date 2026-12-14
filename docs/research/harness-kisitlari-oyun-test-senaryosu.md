@@ -1,3 +1,5 @@
+> Historical: the Web UI was removed on 2026-12-14 (see branch `web`).
+
 # `mini_harness` Kısıtları ve "Uzaktan Oyun Geliştirme + Görsel Test" Senaryosu Analizi
 
 - **Tarih:** 2026-12-12
