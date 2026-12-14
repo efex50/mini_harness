@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 28fec41 -->
 # harness-core API
 
 The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Types show public fields and variant payloads. Method signatures appear under their owning types. The crate declares no feature flags or workspace-crate dependencies. Platform gates are called out where they affect the contract. HTTP server endpoints are owned by consuming crates. Core supplies the HTTP client, Fleet payloads and local tool APIs.
@@ -8,6 +8,7 @@ The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Typ
 - [error](#error)
 - [fleet](#fleet)
 - [httpc](#httpc)
+- [inbox](#inbox)
 - [inventory_detail](#inventory_detail)
 - [kvkk](#kvkk)
 - [lease](#lease)
@@ -1637,6 +1638,142 @@ Public methods
 ```rust
 pub fn header(&self, name: &str) -> Option<&str>;
 ```
+
+## inbox
+
+Sans-IO bounded FIFO inbox shared by agent sessions, subagents, the Main Agent, Telegram pools and the Neovim bridge. Defaults are 32 items, 64 KiB total and 16 KiB per message. `Queued` messages run automatically at turn end; `Steer` messages are injected into the next tool result as `<queued_messages>` and are also visible through the `inbox` tool. Sender names are sanitized to 64 characters (control characters and `"`, `<`, `>` stripped). Empty, oversized, full, byte-limit and unauthorized-source pushes fail with [`InboxError`]. Untrusted messages are rendered inside `<data from="...">` with `</data>` escaped. Snapshots persist atomically (temp file + rename, mode 0600 on Unix).
+
+[Source](src/inbox.rs)
+
+Public constants
+
+```rust
+pub const DEFAULT_MAX_ITEMS: usize = 32;
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024;
+pub const DEFAULT_MAX_ITEM_BYTES: usize = 16 * 1024;
+```
+
+Free functions
+
+```rust
+pub fn render_message_body(msg: &InboxMessage) -> String;
+pub fn format_merged_prompt(items: &[InboxMessage]) -> String;
+pub fn format_steer_injection(steers: &[InboxMessage]) -> String;
+pub fn format_inbox_tool_output(items: &[InboxMessage], consumed: bool) -> String;
+pub fn format_redacted_preview(msg: &InboxMessage, max_chars: usize) -> String;
+```
+
+`format_merged_prompt` coalesces multiple messages with `[queued i/n from=...]` / `[steer i/n from=...]` headers; `format_redacted_preview` scrubs secrets and collapses newlines for logs, Telegram `/queue` and UI previews.
+
+### InboxKind
+
+Implements `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`, `Serialize`, `Deserialize`, `Display` (snake_case).
+
+```rust
+pub enum InboxKind {
+    Queued,
+    Steer,
+}
+```
+
+Public methods
+
+```rust
+pub fn as_str(self) -> &'static str;
+pub fn parse_mode(raw: &str) -> Result<Self, String>;
+```
+
+`parse_mode` accepts `queue`/`queued` (or empty) and `steer`/`immediate`, ASCII case-insensitive.
+
+### InboxMessage
+
+Implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`.
+
+```rust
+pub struct InboxMessage {
+    pub id: u64,
+    pub from: String,
+    pub kind: InboxKind,
+    pub text: String,
+    pub ts: u64,
+    #[serde(default)]
+    pub untrusted_data: bool,
+}
+```
+
+### InboxLimits
+
+Implements `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`, `Default`.
+
+```rust
+pub struct InboxLimits {
+    pub max_items: usize,
+    pub max_total_bytes: usize,
+    pub max_item_bytes: usize,
+}
+```
+
+### InboxError
+
+Implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Display`, `std::error::Error`.
+
+```rust
+pub enum InboxError {
+    Empty,
+    ItemTooLarge { bytes: usize, max: usize },
+    QueueFull { max_items: usize },
+    TotalBytesExceeded { bytes: usize, max_total_bytes: usize },
+    UnauthorizedSource(String),
+}
+```
+
+### InboxSnapshot
+
+Implements `Debug`, `Clone`, `Default`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`.
+
+```rust
+pub struct InboxSnapshot {
+    pub next_id: u64,
+    pub items: Vec<InboxMessage>,
+}
+```
+
+### AgentInbox
+
+Implements `Debug`, `Default`.
+
+```rust
+pub struct AgentInbox { /* private */ }
+```
+
+Public methods
+
+```rust
+pub fn with_defaults() -> Self;
+pub fn new(limits: InboxLimits) -> Self;
+pub fn limits(&self) -> InboxLimits;
+pub fn push(&self, from: impl Into<String>, kind: InboxKind, text: impl Into<String>) -> Result<InboxMessage, InboxError>;
+pub fn push_untrusted(&self, from: impl Into<String>, kind: InboxKind, text: impl Into<String>) -> Result<InboxMessage, InboxError>;
+pub fn push_authorized(&self, from: impl Into<String>, kind: InboxKind, text: impl Into<String>, untrusted_data: bool, allowed_prefixes: &[&str]) -> Result<InboxMessage, InboxError>;
+pub fn peek(&self) -> Vec<InboxMessage>;
+pub fn read_all(&self) -> Vec<InboxMessage>;
+pub fn drain_steers(&self) -> Vec<InboxMessage>;
+pub fn pop_front(&self) -> Option<InboxMessage>;
+pub fn drop_by_id(&self, id: u64) -> Option<InboxMessage>;
+pub fn promote_to_front(&self, id: u64) -> bool;
+pub fn clear(&self) -> usize;
+pub fn len(&self) -> usize;
+pub fn is_empty(&self) -> bool;
+pub fn steer_len(&self) -> usize;
+pub fn queued_len(&self) -> usize;
+pub fn total_bytes(&self) -> usize;
+pub fn snapshot(&self) -> InboxSnapshot;
+pub fn from_snapshot(limits: InboxLimits, snap: InboxSnapshot) -> Self;
+pub fn save_to_file(&self, path: &Path) -> anyhow::Result<()>;
+pub fn load_from_file(path: &Path, limits: InboxLimits) -> anyhow::Result<Self>;
+```
+
+`read_all` drains both kinds in FIFO order; `drain_steers` removes only `Steer` items; `from_snapshot` enforces `limits` and drops excess items when limits tightened; `load_from_file` returns an empty inbox when the file is missing or blank.
 
 ## inventory_detail
 

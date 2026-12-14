@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 28fec41 -->
 # Telegram bridge internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Telegram API](API.md#telegram)
@@ -7,7 +7,7 @@
 
 `TelegramHub` supports polling and webhook ingestion. Both normalize input and resolve the principal before command or conversation dispatch. Unauthorized chats and users are ignored and audited as `tg.denied`. The allowed target and role come from the bridge configuration and ACL store. Notify-role chats receive notification text without interactive approval buttons.
 
-`commands.rs` defines the built-in menu. `dispatch.rs` owns command routing and delegates account health/routing, bugs, update, yolo, ACL, projects and project policy operations. ACL commands include `/channel_token`, `/auth`, `/chats`, `/revoke_chat`, `/allow_user`, `/revoke_user` and `/users`. Operations include status, worker/task queries, approvals, cancel, modes, execution and questions. Configured chat targets route private Admin turns or project conversations. The operator's Telegram private DM and step-up protect sensitive Admin actions.
+`commands.rs` defines the built-in menu. `dispatch.rs` owns command routing and delegates account health/routing, bugs, update, yolo, ACL, projects and project policy operations. ACL commands include `/channel_token`, `/auth`, `/chats`, `/revoke_chat`, `/allow_user`, `/revoke_user` and `/users`. Operations include status, worker/task queries, approvals, cancel, modes, execution and questions. Queue controls route to the Main Agent (or busy chat session) inbox: `/steer <text>` queues a `Steer` item for mid-turn injection, `/steer! <text>` (also `/interrupt <text>`, parsed from raw text because Telegram command names cannot contain `!`) cancels the running turn and processes the message next, and `/queue [list | clear | drop <id>]` inspects or edits the queue. Busy prompts enqueue instead of rejecting and auto-drain at turn end; Notify-role chats are silently denied queue/steer writes (`tg.denied` audit). Configured chat targets route private Admin turns or project conversations. The operator's Telegram private DM and step-up protect sensitive Admin actions.
 
 ## Approvals and project replies
 

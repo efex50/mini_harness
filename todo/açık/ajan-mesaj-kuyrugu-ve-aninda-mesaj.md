@@ -1,6 +1,6 @@
 # Ajan Mesaj Kuyruğu Revizyonu: Kuyruk + Anında Mesaj + Otomatik Okuma + Bitirmeden Önce Kontrol
 
-- **Durum:** açık
+- **Durum:** tamamlandı (canlı smoke bekliyor: Telegram `/steer!` ve Neovim steer'i elle denemek)
 - **Tarih:** 2026-12-13
 
 ## Bağlam (bugünkü durum)
@@ -47,13 +47,15 @@ Onaylanan değişiklikler:
 
 ## Yapılacaklar / Doğrulama
 
-- [ ] Tasarım danışmanlığı (Astra, advisor): backend başına tur-içi enjeksiyon yetenekleri, steer'in araç-sonucu iliştirme vs cancel+resume seçimi, kalıcılık, birleştirme politikası.
-- [ ] `AgentInbox` çekirdeği + birim testleri (sınırlar, sıra, birleştirme, kalıcılık).
-- [ ] `inbox` MCP aracı (isteğe bağlı, talimatsız) + tur sonu otomatik devam kancası + çoklu mesaj birleştirme.
-- [ ] Main Agent kuyruğunun kalıcılığı (restart sonrası geri yükleme).
-- [ ] Acil steer: Telegram `/steer!`, `subagent mode="interrupt"` (cancel + aynı oturumda devam).
-- [ ] `subagent(action="message")` + broker yolu (uzak/derin subagent'lar dahil).
-- [ ] Main Agent: `Busy` reddi yerine kuyruk; Telegram `/steer`, `/queue`; schedule meşgulken kuyruğa.
-- [ ] Neovim kuyruk + steer tuşu + headless Lua testleri; Web/SSE görünümü.
-- [ ] Testler: meşgulken 3 mesaj → sırayla işlenir; steer çalışan turda görülür; ajan bitirmeden `inbox` okur; tur sonu kancası okunmamış mesajı kaçırmaz; deadlock yok; yetkisiz kaynak reddi.
-- [ ] Dokümanlar: `architecture.md`, ilgili crate mimarileri, `mini_harness -h agent`, AGENTS.md'deki `message` aksiyonu açıklaması.
+- [x] Tasarım danışmanlığı (Astra, advisor): backend başına tur-içi enjeksiyon yetenekleri, steer'in araç-sonucu iliştirme vs cancel+resume seçimi, kalıcılık, birleştirme politikası.
+- [x] `AgentInbox` çekirdeği + birim testleri (sınırlar, sıra, birleştirme, kalıcılık).
+- [x] `inbox` MCP aracı (isteğe bağlı, talimatsız) + tur sonu otomatik devam kancası + çoklu mesaj birleştirme.
+- [x] Main Agent kuyruğunun kalıcılığı (restart sonrası geri yükleme).
+- [x] Acil steer: Telegram `/steer!`, `subagent mode="interrupt"` (cancel + aynı oturumda devam).
+- [x] `subagent(action="message")` + broker yolu (uzak/derin subagent'lar dahil).
+- [x] Main Agent: `Busy` reddi yerine kuyruk; Telegram `/steer`, `/queue`; schedule meşgulken kuyruğa.
+- [x] Neovim kuyruk + steer tuşu + headless Lua testleri; Web/SSE görünümü.
+- [x] Testler: meşgulken 3 mesaj → sırayla işlenir; steer çalışan turda görülür; ajan bitirmeden `inbox` okur; tur sonu kancası okunmamış mesajı kaçırmaz; deadlock yok; yetkisiz kaynak reddi.
+- [x] Dokümanlar: `architecture.md`, ilgili crate mimarileri, `mini_harness -h agent`, AGENTS.md'deki `message` aksiyonu açıklaması.
+
+> Not: Mevcut `stash@{0}` (`wip-phase-2b-inbox`) ve `DURUM_NOTU.md` dosyasının kaldırılması kullanıcı onayını bekliyor.

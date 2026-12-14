@@ -75,7 +75,9 @@ in parallel using the `subagent` MCP tool:
                       account, account_policy ("auto"|"parent"|"spread").
   - action="wait":    Wait for one or more spawned subagents to finish.
   - action="status":  Inspect running/completed subagents.
-  - action="message": Send a follow-up message to an existing subagent.
+  - action="message": Send a message to a running background subagent. Params: job_id, prompt,
+                      mode ("queue" default; "steer" next tool result; "interrupt" cancel turn and
+                      continue in the same session, or queue if idle).
   - action="cancel":  Cancel a running subagent.
   - action="advise":  Read-only senior advisor consultation (no file edits).
 
@@ -90,6 +92,7 @@ Tips:
 ------------------------------------
 MCP tools exposed to the agent by default:
   ls, read, edit, search, shell, subagent (+ scope_request, skill_read, design_review)
+  Optional per-session inbox tool: inbox(action="peek"|"read") inspects or drains queued/steer messages.
 
 Restrict capabilities per run:
   --toolset <read-only|worker|cli|interactive|all>

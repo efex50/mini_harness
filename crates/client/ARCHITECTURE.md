@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 28fec41 -->
 # Client architecture
 
 The `client` library and binary are the operator-facing frontends for the ACP harness. They provide a terminal REPL, one-shot prompting, and an isolated multi-tab Neovim UI. The crate also provides connection switching, compaction, file-transfer helpers, cast playback, diagnostics, an Admin HTTP client, and clients for the server-hosted Main Agent and the local design loop. The workspace binary exposes these frontends through its `client` feature.
@@ -17,7 +17,7 @@ The crate has no dependency on `server` or `worker`. [API.md](API.md) records th
 
 ## Connection and execution
 
-The standalone REPL and one-shot CLI require a server address. Neovim uses a local ACP backend by default and can opt into a remote ACP server or attach a Main Agent tab. `SessionSwitcher` creates either local or remote sessions from the same base configuration. A regular switch overlays backend, model, reasoning, permission and history settings. Compaction first tries the configured native route, then can use an ephemeral summarizer with auto-read, history off and MCP disabled before seeding a replacement session. Local subagent and scope escalations use approvals with allow-once and deny, a canonical scope path where applicable, and a binding hash.
+The standalone REPL and one-shot CLI require a server address. Neovim uses a local ACP backend by default and can opt into a remote ACP server or attach a Main Agent tab. `SessionSwitcher` creates either local or remote sessions from the same base configuration. A regular switch overlays backend, model, reasoning, permission and history settings. Compaction first tries the configured native route, then can use an ephemeral summarizer with auto-read, history off and MCP disabled before seeding a replacement session. Local subagent and scope escalations use approvals with allow-once and deny, a canonical scope path where applicable, and a binding hash. Neovim tabs keep queued prompts in a bounded per-tab queue/session inbox (32 items): `<CR>`/`<M-CR>`/`<C-s>` queue, `<C-CR>` and `:MhSteer` steer the running turn, `<M-S-CR>` sends now, `:MhQueue` and `:MhQueueClear` manage entries, and the statusline shows `Q:n`; turn end auto-drains and merges pending messages.
 
 One-shot runs drain the event channel while the turn is running, reject permission prompts, and cancel on Ctrl+C. Output filtering affects presentation. The quota-aware entry point bounds retries and checks for in-band quota errors. File-transfer helpers require a caller-controlled approval gate before I/O. Uploads are confined, size-limited and hashed. Downloads use a temporary file in the workspace, verify size and SHA-256, fsync and publish to a destination selected to avoid overwriting existing files.
 

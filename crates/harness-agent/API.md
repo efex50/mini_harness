@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 28fec41 -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.
@@ -234,6 +234,9 @@ impl CallbackHandler {
     pub fn with_advisor_policy(mut self, policy: Option<AdvisorPolicy>) -> Self;
     pub fn with_allowed_tools(mut self, tools: Option<Vec<String>>) -> Self;
     pub fn with_extra_tools(mut self, tools: &[&'static str]) -> Self;
+    pub fn with_inbox(self, inbox: Option<Arc<AgentInbox>>) -> Self;
+    pub fn has_inbox(&self) -> bool;
+    pub fn inbox(&self) -> Option<Arc<AgentInbox>>;
     pub fn with_tg_reply(mut self, sink: Option<Arc<dyn TgReplySink>>) -> Self;
     pub fn has_tg_reply(&self) -> bool;
     pub fn with_knowledge(mut self, sink: Option<Arc<dyn KnowledgeSink>>) -> Self;
@@ -262,7 +265,7 @@ pub fn spawn_local_mcp_bridge(handler: Arc<CallbackHandler>) -> LocalBridgeFutur
 pub fn is_skill_file_path(path: &Path, workspace_root: &Path) -> bool;
 pub fn event_to_json(ev: &HarnessEvent) -> Option<Value>;
 ```
-`CallbackHandler` is `Send + Sync` behind `Arc`. It emits `HarnessEvent`; permission prompts are only issued when `interactive` is true.
+`CallbackHandler` is `Send + Sync` behind `Arc`. It emits `HarnessEvent`; permission prompts are only issued when `interactive` is true. With an inbox attached it offers the opt-in `inbox` tool, appends pending `Steer` messages as a `<queued_messages>` block to non-`inbox` tool results, and drains unread messages into turn-end follow-ups (upstream interrupt delivery cancels the running prompt via the session).
 
 ### acp::process
 `pub struct AcpProcess` — opaque public handle (all fields/methods `pub(crate)`), used behind `Arc` by the pool. Not suitable for external construction.
@@ -317,6 +320,9 @@ pub fn set_skill_index(&self, index: Arc<SkillIndex>, block: String);
 pub fn has_skill_read(&self) -> bool;
 pub fn has_tg_reply(&self) -> bool;
 pub fn has_knowledge(&self) -> bool;
+pub fn has_inbox(&self) -> bool;
+pub fn inbox(&self) -> Option<Arc<AgentInbox>>;
+pub fn set_auto_drain_inbox(&self, enabled: bool);
 pub fn skills_read(&self) -> Vec<String>;
 pub fn forked(&self) -> bool;
 pub fn set_broker_task(&self, id: u64);
@@ -339,6 +345,7 @@ pub async fn cancel(&self) -> Result<()>;
 pub async fn shutdown_advisor(&self);
 pub async fn shutdown(&mut self);
 ```
+`prompt_with_blocks` runs up to 8 automatic continuation turns after the main prompt when unread inbox messages remain (`set_auto_drain_inbox(false)` disables); multiple messages are merged with `[queued i/n from=...]` headers. Attached inboxes enable the `inbox` tool and mid-turn steer injection; `inbox()` returns the shared `AgentInbox`.
 
 ## mcp (`crate::mcp`)
 
@@ -891,7 +898,7 @@ Skill text is reference only and never grants tools. Parsing refuses BOM, NUL, b
 
 ## tools (`crate::tools`)
 
-`pub use harness_core::tools::*;` (so core tool fns/types are also available here). `pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink}; pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink}; pub use crate::skills::SKILL_READ_TOOL; pub use subagent::{AdvisorRuntime, RemoteSubagentTarget};`
+`pub use harness_core::tools::*;` (so core tool fns/types are also available here). `pub use inbox::{INBOX_TOOL, current_inbox, with_inbox}; pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink}; pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink}; pub use crate::skills::SKILL_READ_TOOL; pub use subagent::{AdvisorRuntime, RemoteSubagentTarget};`
 
 ### tools (mod)
 ```rust
@@ -900,6 +907,7 @@ pub const EXTRA_TOOL_NAMES: &[&str] = &[
     SCOPE_REQUEST_TOOL, DESIGN_REVIEW_TOOL, DESIGN_EDIT_TOOL, SKILL_READ_TOOL,
     container::CONTAINER_RUN_TOOL, web::WEB_SEARCH_TOOL, web::WEB_FETCH_TOOL,
     browser::BROWSER_TOOL, tg_reply::TELEGRAM_REPLY_TOOL, knowledge::KNOWLEDGE_TOOL,
+    inbox::INBOX_TOOL,
 ];
 pub fn parse_extra_tools(raw: &str) -> Vec<&'static str>;
 pub fn extra_tool_schema(name: &str) -> Option<serde_json::Value>;
@@ -910,7 +918,7 @@ pub async fn execute_tool_with_context(guard, name, args, subagent_depth: usize,
 pub async fn execute_tool_full(guard, name, args, subagent_depth: usize, remote: Option<RemoteSubagentTarget>, advisor_runtime: Option<Arc<AdvisorRuntime>>) -> ToolResult;
 pub async fn execute_tool_with_allowed(guard, name, args, subagent_depth: usize, remote, advisor_runtime, parent_allowed_tools: Option<Vec<String>>) -> ToolResult;
 ```
-Tool contract: `tool_schemas()` returns core + `subagent` + `fleet`; opt-in tools are only in `EXTRA_TOOL_NAMES`. `execute_tool_full` parses `SubagentArgs`/`FleetToolArgs`; invalid JSON returns `ToolResult::err`.
+Tool contract: `tool_schemas()` returns core + `subagent` + `fleet`; opt-in tools are only in `EXTRA_TOOL_NAMES`. `execute_tool_full` parses `SubagentArgs`/`FleetToolArgs`; invalid JSON returns `ToolResult::err`. `inbox` is offered only when a session opened under `tools::inbox::with_inbox` attaches an inbox.
 
 ### tools::roles
 ```rust
@@ -994,6 +1002,7 @@ pub struct SubagentArgs {
     pub advisor_model: Option<String>, pub advisor_role: Option<String>, pub advisor_max_calls: Option<usize>,
     pub request_id: Option<String>, pub scope_grants: Option<Vec<ScopeGrantSpec>>,
     pub account: Option<String>, pub account_policy: Option<String>,
+    pub mode: Option<String>,
 } // Default + Serialize/Deserialize
 
 pub fn current_depth_from_env() -> usize;
@@ -1014,7 +1023,7 @@ pub fn resolve_remote_prompt(
 ) -> anyhow::Result<(RoleSelection, Option<AdvisorPolicy>)>;
 pub fn effective_max_timeout_ms() -> u64; // env → settings → default; 0 = unlimited
 ```
-Max spawn grants: 16. `account_policy` accepts `auto|parent|spread`.
+Max spawn grants: 16. `account_policy` accepts `auto|parent|spread`. `action="message"` requires a running background `job_id` and a non-empty `prompt`; `mode` is `queue` (default; drained at turn end or via `inbox` read), `steer` (injected into the next tool result as `<queued_messages>`), or `interrupt` (cancels the running turn and follows up in the same session, or queues when idle). `status` includes `queued=N`. Subagent jobs keep their inbox in memory.
 
 ### tools::subagent_pool
 ```rust
@@ -1099,6 +1108,7 @@ pub struct Broker { /* private */ }
 impl Broker {
     pub fn new(budget: Budget) -> Arc<Self>;
     pub async fn admit(self: &Arc<Self>, parent: Option<u64>, depth: usize) -> anyhow::Result<Ticket>;
+    pub fn deliver_message(&self, task_id: u64, caller_task: Option<u64>, from: &str, kind: InboxKind, text: &str) -> anyhow::Result<(u64, usize)>;
     pub fn cancel(&self, id: u64);
     pub fn task(&self, id: u64) -> Option<TaskSnapshot>;
     pub fn tokens_used(&self) -> u64;
@@ -1144,6 +1154,8 @@ pub fn current_escalation_context() -> Option<EscalationContext>;
 // Broker/BrokerServer add: set_root_context, root_context, set_l1_timeout, bind_task, task_binding, pending_escalations, decide, escalate_with_origin
 ```
 
+Broker message delivery: `Broker::deliver_message` / `BrokerClient::send_message` use the `broker/message` NDJSON method with `task_id`, optional `caller_task`, `from`, `mode` (`queue|steer|interrupt`) and `prompt`; the server returns `msg_id`, `queued` and effective `mode`. A caller task must be an ancestor of `task_id` (`None` is the root harness); the target task must still be running and have an active inbox. Interrupt mode promotes the message to the front and notifies the running session to cancel and follow up in the same session; idle interrupt degrades to `queue`.
+
 Broker client:
 ```rust
 pub struct ForwardedRun { pub spec: SubagentArgs, pub workspace_root: PathBuf, pub allow_outside: bool, pub task_id: u64, pub depth: usize, pub allowed_tools: Option<Vec<String>>, pub progress_tx: Option<tokio::sync::mpsc::Sender<BrokerProgress>> }
@@ -1153,6 +1165,7 @@ pub struct BrokerClient { pub sock: PathBuf, pub token: String, pub parent_task:
 impl BrokerClient {
     pub fn from_env() -> Option<Self>;
     pub async fn escalate(&self, req: &EscalationRequest) -> anyhow::Result<EscalationDecision>;
+    pub async fn send_message(&self, task_id: u64, from: &str, mode: &str, prompt: &str) -> anyhow::Result<(u64, usize)>;
     pub async fn run(&self, spec: &SubagentArgs, workspace_root: &Path, allow_outside: bool, depth: usize) -> Result<(String, TokenUsage), ForwardError>;
     pub async fn run_with_allowed(&self, spec: &SubagentArgs, workspace_root: &Path, allow_outside: bool, depth: usize, allowed_tools: Option<&[String]>) -> Result<(String, TokenUsage), ForwardError>;
     pub async fn run_with_allowed_and_progress(&self, spec: &SubagentArgs, workspace_root: &Path, allow_outside: bool, depth: usize, allowed_tools: Option<&[String]>, on_progress: Option<tokio::sync::mpsc::UnboundedSender<BrokerProgress>>) -> Result<(String, TokenUsage), ForwardError>;
@@ -1160,6 +1173,16 @@ impl BrokerClient {
 pub enum ForwardError { Unreachable(std::io::Error), Failed(anyhow::Error) }
 ```
 `BrokerServer::start(broker: Arc<Broker>, runner: Runner, dir: &Path) -> anyhow::Result<Self>`; `path()`, `token()`, `allow_root(&Path, bool)`; `shutdown_root_broker()`.
+
+### tools::inbox
+```rust
+pub const INBOX_TOOL: &str = "inbox";
+pub async fn with_inbox<F: Future>(inbox: Option<Arc<AgentInbox>>, fut: F) -> F::Output;
+pub fn current_inbox() -> Option<Arc<AgentInbox>>;
+pub fn schema() -> Value; // action: peek|read
+pub fn run_inbox(inbox: &AgentInbox, args: &Value) -> ToolResult;
+```
+`with_inbox` scopes the inbox for sessions opened inside `fut`; child subagents, fork bases and advisors scope their own inbox or `None`. `peek` is non-destructive; `read` drains all pending queued and steer messages. The tool is opt-in and not required for delivery (turn-end auto-drain and tool-result steer injection keep messages from being lost).
 
 ### tools::scope
 ```rust

@@ -1,4 +1,4 @@
-<!-- synced_at: 91fc918 -->
+<!-- synced_at: 28fec41 -->
 # Main Agent internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Main Agent API](API.md#main_agent)
@@ -6,6 +6,10 @@
 ## Turn and approval flow
 
 `MainAgentHub` composes one persistent `AdminAgent` with `AdminToolPolicy::main()`. It broadcasts its own redacted events and has zero subscribers on the web assistant's `admin_events_tx`. The turn mutex is non-reentrant. Pre-turn checks belong in `start_turn`, so an internal turn never reacquires that lock through a public prompt entry point. RAII finalization clears busy state. Clean RPC or policy errors preserve the live ACP session when the connection is healthy.
+
+## Queue, steer and interrupts
+
+Busy prompts are no longer rejected: `prompt`/`prompt_with_mode` enqueue into the shared `AgentInbox` (persisted to `inbox.json` under the store root when a root is configured and reloaded on startup; memory-only servers stay in memory) and return `PromptOutcome::Queued { id, position, kind }`. Per-message routing metadata (principal, source, reply chat, attachments) stays in memory. After `turn_done`, a detached task outside the turn mutex drains the inbox: multiple messages merge with `[queued i/n from=...]` headers and one continuation turn runs; cancelled turns skip draining unless `interrupt()` set `interrupt_pending`. `steer()` enqueues a `Steer` item that is injected as `<queued_messages>` into the next tool result (and read by the `inbox` tool); `interrupt()` promotes the message to the front as `Queued` with an `[interrupt ...]` header and cancels the running turn so the post-turn drain starts it in the same session. Every inbox change persists, updates `MainStatus { queued, queued_items }` and publishes a `queue_updated` event `{ queued, items }`. `queue_list`, `queue_clear` and `queue_drop` back the HTTP `/api/main/queue` endpoints. Notify Telegram chats never reach the inbox.
 
 Modes are `ask`, `auto-safe`, `auto-all` and `full-auto`. A live mode change rechecks outstanding approvals and emits `mode_changed`. The resolver must meet the approval's required level. Ordinary auto-all keeps human gates on protected operations including provision, update requests and token operations. Full-auto is a human Admin step-up action and can automatically resolve Main Agent and Middle Manager tool and worker approvals, including scope requests. Restart drops `auto-all` and `full-auto` to `ask`. A dropped agent session also downgrades these modes.
 

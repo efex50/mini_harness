@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 28fec41 -->
 # tools/subagent — Internal ARCH
 
 Subagent delegation, its pools, background jobs, advisor and the tree-wide broker. Public contract: [`../../../API.md`](../../../API.md). Details moved from the old crate overview.
@@ -11,7 +11,7 @@ Subagent delegation, its pools, background jobs, advisor and the tree-wide broke
 | `args.rs` | `SubagentArgs`, `RemoteSubagentTarget`, env constants, spawn-grant attenuation, permission/account-policy parsing. |
 | `prepare.rs` | Role/backend/model resolution, sub-workspace guard, primer, account policy, timeout caps, remote prompt preparation. |
 | `exec.rs` | Admission, remote/pooled/fresh connection choice, event collection, output formatting, recursive-depth guard. |
-| `jobs.rs` | Background jobs: status/wait/cancel, live output/tool snapshot, escalation grant/deny. |
+| `jobs.rs` | Background jobs: status/wait/cancel, message delivery (`queue`/`steer`/`interrupt`), live output/tool snapshot, `queued=N`, escalation grant/deny. |
 | `advisor.rs` | Lazy advisor session shared per subagent run, policy building, call cap. |
 | `collect.rs` / `format.rs` / `progress.rs` | Event snapshot, header/usage formatting, progress plumbing. |
 | `subagent_pool.rs` | Idle session `Pool`, warm `ProcPool`, leases/parking, occupancy, `StaggerGate`. |
@@ -26,7 +26,7 @@ Subagent delegation, its pools, background jobs, advisor and the tree-wide broke
 4. primer selection, advisor policy and the parent broker task id;
 5. spawn-time `scope_grants` are canonicalized and attenuated to the caller's own scope (max 16).
 
-`execute_admitted` connects to a remote target, a pooled local process with child broker env, or a fresh session. Events are collected into a snapshot; the result header shows backend/role/model/session/stop/elapsed plus tools, blocked built-ins and errors; it returns worker turns and usage. Background jobs add `status`/`wait`/`cancel`. Advisor runs are lazy, shared for one run and capped by policy; subagent/advisor/fork-base/forwarded sessions deliberately clear the `knowledge` and `telegram_reply` task-locals.
+`execute_admitted` connects to a remote target, a pooled local process with child broker env, or a fresh session. Events are collected into a snapshot; the result header shows backend/role/model/session/stop/elapsed plus tools, blocked built-ins and errors; it returns worker turns and usage. Background jobs add `status`/`wait`/`cancel` and `message` (`mode=queue|steer|interrupt`; local, broker, or forwarded-broker path; rejects non-running jobs and never applies to completed jobs). Advisor runs are lazy, shared for one run and capped by policy; subagent/advisor/fork-base/forwarded sessions deliberately clear the `knowledge` and `telegram_reply` task-locals.
 
 ## Pools
 

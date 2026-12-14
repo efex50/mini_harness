@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 28fec41 -->
 
 ### telegram
 
@@ -832,7 +832,7 @@ pub async fn handle_authorized_update( hub: &Arc<TelegramHub>, update: Update, p
 ```
 
 - `is_addressed_to_bot` — Whether a message is meant for the bot. Always true in private chats. In groups it takes a mention, a reply to one of the bot's messages or a command not aimed at another bot. This only ever filters: it grants nothing.
-- `parse_message_command` — Parses an inbound message according to DM vs group routing rules.  In groups (`chat.id < 0`), privacy mode stays ON: only `/cmd` (optionally `/cmd@botname`), `@botname` mentions, and replies to bot messages are processed.
+- `parse_message_command` — Parses an inbound message according to DM vs group routing rules.  In groups (`chat.id < 0`), privacy mode stays ON: only `/cmd` (optionally `/cmd@botname`), `@botname` mentions, and replies to bot messages are processed. `/steer! <text>` is recognized from raw text (Telegram command names cannot contain `!`) and parses to `Interrupt`; `/interrupt`, `/steer` and `/queue` parse through the command table.
 
 #### ParsedCommand
 
@@ -848,6 +848,15 @@ pub enum ParsedCommand {
     Approvals,
     Token,
     Cancel,
+    Steer {
+        text: String,
+    },
+    Interrupt {
+        text: String,
+    },
+    Queue {
+        args: String,
+    },
     Mode { args: String },
     Accounts { args: String },
     Role { args: String },
@@ -1331,6 +1340,8 @@ impl SessionPool {
     pub fn max_sessions(&self) -> usize;
     pub fn active_count(&self) -> usize;
     pub async fn acquire_for_turn( &self, key: ChatKey, ) -> Result<Arc<AdminAgent>, SessionPoolError>;
+    pub fn get(&self, key: ChatKey) -> Option<Arc<AdminAgent>>;
+    pub fn enqueue_for_busy_chat( &self, key: ChatKey, from: &str, kind: harness_core::inbox::InboxKind, text: &str, ) -> Result<(u64, usize), String>;
     pub async fn cancel(&self, key: ChatKey) -> bool;
     pub fn agents(&self) -> Vec<Arc<AdminAgent>>;
     pub async fn shutdown(&self);
@@ -1338,6 +1349,7 @@ impl SessionPool {
 ```
 
 - `acquire_for_turn` — Returns the existing session for `key` or allocates a new Telegram-safe `AdminAgent`. Evicts idle sessions older than `idle_ttl` (or LRU idle session when full).
+- `enqueue_for_busy_chat` — Pushes a `Queued` or `Steer` item into the inbox of an existing busy chat session and returns `(id, len)`; rejects when no session exists or it is idle.
 - `agents` — Returns all currently pooled `AdminAgent` instances.
 
 Related server types — [`AdminAgent`](../admin/API.md#adminagent), [`AdminAgentConfig`](../admin/API.md#adminagentconfig), [`AdminCore`](../fleet/API.md#admincore).

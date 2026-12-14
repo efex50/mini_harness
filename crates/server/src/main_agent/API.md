@@ -1,10 +1,10 @@
-<!-- synced_at: 91fc918 -->
+<!-- synced_at: 28fec41 -->
 
 ### main_agent
 
 [Source](../../src/main_agent/mod.rs)
 
-`MainAgentHub` serializes turn start on a non-reentrant Tokio mutex. Prompt admission can fail with `Busy` or `Invalid`. Main events remain isolated from web-agent events. `FullAuto` resets to `Ask` on restart.
+`MainAgentHub` serializes turn start on a non-reentrant Tokio mutex. Prompt admission returns `PromptOutcome` (`Started` or `Queued` when a turn is already running) and can fail with `Invalid`; the retained `Busy` error variant is no longer produced by admission. The shared inbox persists to `inbox.json` under `MainAgentOptions.root` when configured (memory-only otherwise). Main events remain isolated from web-agent events. `FullAuto` resets to `Ask` on restart.
 
 `pub use store::{MainAgentStore, PersistedAcpSession, valid_slug}`
 
@@ -63,6 +63,23 @@ impl TurnEvent for MainEvent {
 }
 ```
 
+#### PromptOutcome
+
+Admission result for `prompt*`, `steer` and `interrupt`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PromptOutcome {
+    Started,
+    Queued {
+        id: u64,
+        position: usize,
+        kind: harness_core::inbox::InboxKind,
+    },
+}
+```
+
 #### PromptError
 
 ```rust
@@ -102,6 +119,8 @@ pub struct MainStatus {
     pub approval_mode: MainApprovalMode,
     pub pending_approvals: Vec<PendingApprovalView>,
     pub asks: Vec<Value>,
+    pub queued: usize,
+    pub queued_items: Vec<harness_core::inbox::InboxMessage>,
 }
 ```
 
@@ -168,8 +187,15 @@ impl MainAgentHub {
     pub fn subscribe( &self, since: Option<u64>, ) -> (Vec<MainEvent>, broadcast::Receiver<MainEvent>);
     pub fn history(&self, limit: usize) -> Vec<HistoryEntry>;
     pub fn skill_dir(&self) -> skills::SkillDir;
-    pub async fn prompt( &self, text: &str, principal: AdminPrincipal, source: &str, ) -> Result<(), PromptError>;
-    pub async fn prompt_with( &self, text: &str, attachments: Vec<Value>, principal: AdminPrincipal, source: &str, ) -> Result<(), PromptError>;
+    pub fn inbox(&self) -> Arc<harness_core::inbox::AgentInbox>;
+    pub fn queue_list(&self) -> Vec<harness_core::inbox::InboxMessage>;
+    pub fn queue_clear(&self) -> usize;
+    pub fn queue_drop(&self, id: u64) -> Option<harness_core::inbox::InboxMessage>;
+    pub async fn prompt( &self, text: &str, principal: AdminPrincipal, source: &str, ) -> Result<PromptOutcome, PromptError>;
+    pub async fn prompt_with( &self, text: &str, attachments: Vec<Value>, principal: AdminPrincipal, source: &str, ) -> Result<PromptOutcome, PromptError>;
+    pub async fn prompt_with_mode( &self, text: &str, attachments: Vec<Value>, principal: AdminPrincipal, source: &str, reply_chat: Option<i64>, kind: harness_core::inbox::InboxKind, ) -> Result<PromptOutcome, PromptError>;
+    pub async fn steer( &self, text: &str, principal: AdminPrincipal, source: &str, reply_chat: Option<i64>, ) -> Result<PromptOutcome, PromptError>;
+    pub async fn interrupt( self: &Arc<Self>, text: &str, principal: AdminPrincipal, source: &str, reply_chat: Option<i64>, ) -> Result<PromptOutcome, PromptError>;
     pub fn resolve_main_target(&self) -> MainAgentTarget;
     pub async fn cancel(&self) -> bool;
     pub fn approve( &self, req_id: &str, allow: bool, approver: &AdminPrincipal, source: &str, ) -> ApproveOutcome;
@@ -181,7 +207,10 @@ impl MainAgentHub {
 - `new` — Must be called inside a tokio runtime.
 - `set_approval_mode` — Persists first; the active mode only changes when the write succeeded. Rejects `MainApprovalMode::FullAuto`: use `Self::set_approval_mode_by` with an Admin principal.
 - `set_approval_mode_by` — Persists first; the active mode only changes when the write succeeded. Enabling `MainApprovalMode::FullAuto` requires an Admin-level human principal.
-
+- `prompt` / `prompt_with` / `prompt_with_mode` — Start a turn when idle or enqueue a `Queued` (or explicit `Steer`) inbox item when busy. `prompt_with_mode` accepts the delivery `InboxKind`.
+- `steer` — Immediate guidance: starts a turn when idle; when busy enqueues a `Steer` item injected into the next tool result as `<queued_messages>` (or drained at turn end).
+- `interrupt` — Urgent steer: starts a turn when idle; when busy promotes a `Queued` item to the front, marks it `[interrupt ...]`, cancels the running turn and lets the post-turn inbox drain start the follow-up in the same session.
+- `queue_list` / `queue_clear` / `queue_drop` — Inspect, clear or remove pending inbox items and emit/persist `queue_updated`.
 ```rust
 impl MainAgentHub {
     pub fn list_handoffs(&self) -> Vec<Handoff>;
