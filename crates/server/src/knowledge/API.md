@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 91fc918 -->
 
 ### knowledge
 
@@ -219,6 +219,8 @@ Workspace types → [crates/workflow-core/API.md#Decision](../../../workflow-cor
 ### knowledge::bootstrap
 
 [Source](../../src/knowledge/bootstrap.rs)
+
+Scans the root `architecture.md`, each crate's `ARCHITECTURE.md`, `API.md` and legacy `architecture.md`, and `src/**/ARCH.md` / `src/**/API.md` up to depth 4 (local disk, or remote via fleet `files/list` + `files/read`). Every file passes the regular-file / no-symlink-escape / size / UTF-8 checks; at most `MAX_BOOTSTRAP_FILES` documents.
 
 ```rust
 pub const MAX_BOOTSTRAP_FILE_BYTES: u64;

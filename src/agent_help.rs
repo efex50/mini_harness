@@ -116,6 +116,9 @@ Direct deterministic tool execution (no LLM turn):
   design   Multi-model architectural review loop (`design_loop`):
            mini_harness design --help
 
+  docs check  Validate documentation freshness (`--root <path>`, `--strict`):
+           mini_harness docs check
+
   fleet    Control remote worker nodes (requires server + ctl token):
            mini_harness fleet -s HOST:7878 --tls --tls-ca cert.pem list
            mini_harness fleet -s HOST:7878 exec tag:linux -- uname -a

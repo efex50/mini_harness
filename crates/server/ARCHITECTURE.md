@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 91fc918 -->
 # server crate architecture
 
 `server` hosts the fleet and legacy ACP bridge, the embedded admin UI, and the Server Main Agent. The library supports the root `mini_harness` binary and workspace integration tests. The standalone `server` binary exposes `serve` and `tls-keygen`. Most operations are authorized and relayed to workers. The web admin assistant and Main Agent are server-side ACP sessions with bounded MCP surfaces.

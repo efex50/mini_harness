@@ -10,7 +10,7 @@ Cross-crate types are linked, not redefined:
 `TlsClientOptions` → [harness-core API](../harness-core/API.md#TlsClientOptions);
 `AdvisorPolicy`, `FleetTicket`, `WorkerView`, `PredefinedSelector`/`Selector`, `TgSendError`, `TG_RELAY_MAX_CHARS` → [harness-core API](../harness-core/API.md#fleet);
 `NetPolicy`, `PodmanPolicy`, `BrowserGrant`, `NetGrant`, `ContainerRunRequest` → [harness-core API](../harness-core/API.md#net_policy);
-`DesignReviewPayload`, `DesignEditPayload` → [workflow-core API](../workflow-core/API.md#design_loop).
+`DesignReviewPayload`, `DesignEditPayload` → [workflow-core API](../workflow-core/API.md#module-design_loop-srcdesign_looprs-re-exported).
 
 ## config (`crate::config`)
 

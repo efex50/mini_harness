@@ -136,6 +136,7 @@ cargo test -p <etkilenen-crate> --quiet   # büyük değişikliklerde: cargo tes
 ```
 - **Web UI değişikliği varsa:** `cd web && bun run build` (`web/dist/index.html` güncellenir).
 - **Neovim UI değişikliği varsa:** Headless Lua testleri (`crates/client/nvim/tests/run.lua`) ve gerekirse PTY + `mini_harness ui --debug-cinema=<path> -- -S <driver.lua>` etkileşimli smoke testi.
+- **Doc değişikliği varsa:** `mini_harness docs check`.
 - **Canlı `efeserver` kurulumu (atomik binary değişimi):**
   ```bash
   cargo build --release -p mini_harness -p worker-lite

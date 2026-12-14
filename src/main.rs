@@ -1,6 +1,7 @@
 #[cfg(any(feature = "client", feature = "server"))]
 mod account_cli;
 mod agent_help;
+mod docs_cli;
 mod sessions_cli;
 #[cfg(feature = "server")]
 mod skills_cli;
@@ -661,6 +662,12 @@ enum Commands {
         action: sessions_cli::SessionsCommand,
     },
 
+    /// Validate documentation (e.g. `docs check` for stale docs)
+    Docs {
+        #[command(subcommand)]
+        action: DocsCommand,
+    },
+
     /// Self-update the installed binaries (human-only; refused inside subagents)
     #[cfg(feature = "server")]
     Update(update_cli::UpdateArgs),
@@ -785,6 +792,19 @@ struct AdviseArgs {
 
     /// Trailing positional prompt words (joined with spaces if -p is omitted)
     prompt_words: Vec<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum DocsCommand {
+    /// Check documentation freshness and report exit code
+    Check {
+        /// Workspace root to scan (defaults to the current directory)
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Treat stale docs as failures
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1327,6 +1347,16 @@ async fn real_main() -> anyhow::Result<()> {
         #[cfg(any(feature = "client", feature = "server"))]
         Some(Commands::Account { action }) => account_cli::run(action).await,
         Some(Commands::Sessions { action }) => sessions_cli::run(action),
+        Some(Commands::Docs { action }) => {
+            let code = match action {
+                DocsCommand::Check { root, strict } => docs_cli::run_docs_check(&root, strict)?,
+            };
+            if code != 0 {
+                mini_harness::tools::subagent_pool::shutdown_session_pool().await;
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         #[cfg(feature = "server")]
         Some(Commands::Update(args)) => update_cli::run(args).await,
         #[cfg(feature = "server")]
@@ -4390,6 +4420,47 @@ mod serve_skills_tests {
                 );
             }
             other => panic!("expected ServeCli::Skills(Delete), got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod docs_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn docs_check_subcommand_parses() {
+        Cli::command().debug_assert();
+
+        let parsed = Cli::try_parse_from([
+            "mini_harness",
+            "docs",
+            "check",
+            "--root",
+            "/tmp/repo",
+            "--strict",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Commands::Docs { action }) => match action {
+                DocsCommand::Check { root, strict } => {
+                    assert_eq!(root, PathBuf::from("/tmp/repo"));
+                    assert!(strict);
+                }
+            },
+            other => panic!("expected Commands::Docs, got {other:?}"),
+        }
+
+        let defaults = Cli::try_parse_from(["mini_harness", "docs", "check"]).unwrap();
+        match defaults.command {
+            Some(Commands::Docs { action }) => match action {
+                DocsCommand::Check { root, strict } => {
+                    assert_eq!(root, PathBuf::from("."));
+                    assert!(!strict);
+                }
+            },
+            other => panic!("expected Commands::Docs, got {other:?}"),
         }
     }
 }

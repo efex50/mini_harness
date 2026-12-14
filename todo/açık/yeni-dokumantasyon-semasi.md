@@ -49,7 +49,7 @@ Yalnızca dışa açılan öğelerin listesi yetmez. **Fonksiyonların ve metodl
    - `AGENTS.md` §1 doküman giriş noktaları güncellenir.
    - Paralel fast ajanlara ayrık crate'ler verilir.
    - **Durum (2026-12-14):** Tüm crate'ler `ARCHITECTURE.md` + `API.md` (ve gereken büyük alt modüllerde `ARCH.md`) olarak bölündü; bilgi bankası (`bootstrap_project_docs`) da yeni ağacı (`ARCHITECTURE.md`, `API.md`, `**/ARCH.md`) tarayacak şekilde güncellendi.
-2. **`mini_harness docs check` (kod):** dosya boyutu, zorunlu başlıklar, `synced_at` varlığı ve bayatlık, sır taraması, kırık iç bağlantılar. Sonuç doğrulama kapılarına eklenebilir.
+2. **[Tamamlandı 2026-12-14] `mini_harness docs check` (kod):** dosya boyutu, zorunlu başlıklar, `synced_at` varlığı ve bayatlık, sır taraması, kırık iç bağlantılar. Sonuç doğrulama kapılarına eklenebilir.
 3. **Bilgi bankası senkronu:** `bootstrap_project_docs` yeni ağacı tarar (`ARCHITECTURE.md`, `API.md`, `**/ARCH.md`). Uzak worker'daki projeler için `files/list` + `files/read` ile çekilir.
 4. **(Sonra, fikir dosyasında)** Sub-manager hafızası bu şemanın üstüne kurulur: tazelik protokolü, iş bitince dokümanın güncellenmesi, WriteFence, sıkıştırma promptları.
 
