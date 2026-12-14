@@ -388,12 +388,12 @@ async fn handle(
             .context("missing or invalid task_id")?;
         let caller_task = params["caller_task"].as_u64().filter(|&id| id > 0);
         let from = params["from"].as_str().unwrap_or("parent");
-        let mode_raw = params["mode"].as_str().unwrap_or("queue");
-        let kind =
-            harness_core::inbox::InboxKind::parse_mode(mode_raw).map_err(|e| anyhow!("{e}"))?;
+        let mode =
+            crate::tools::inbox::MessageMode::parse(params["mode"].as_str().unwrap_or("queue"))?;
         let prompt = params["prompt"].as_str().unwrap_or("");
-        let (msg_id, queued) = broker.deliver_message(task_id, caller_task, from, kind, prompt)?;
-        return Ok(json!({ "msg_id": msg_id, "queued": queued }));
+        let (msg_id, queued, delivered) =
+            broker.deliver_inbox_message(task_id, caller_task, from, mode, prompt)?;
+        return Ok(json!({ "msg_id": msg_id, "queued": queued, "mode": delivered.as_str() }));
     }
     if method == Some("broker/escalate") {
         let req: EscalationRequest = serde_json::from_value(params["request"].clone())

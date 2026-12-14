@@ -197,21 +197,6 @@ pub(crate) async fn run_forwarded(
             if let Some(context) = parent.and_then(|b| b.context) {
                 prepared.context = Some(context);
             }
-            if let Some(tx) = run.progress_tx.as_ref() {
-                let _ = tx.try_send(BrokerProgress {
-                    task_id: run.task_id,
-                    depth: u32::try_from(run.depth).unwrap_or(u32::MAX),
-                    ts_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0),
-                    kind: "status".to_string(),
-                    tool: None,
-                    summary: Some("admitted".to_string()),
-                    text: None,
-                    is_error: false,
-                });
-            }
             execute_admitted(prepared, None, run.task_id, run.progress_tx, &mut used).await
         }
         Err(err) => Err(err),
@@ -294,6 +279,10 @@ pub(super) async fn execute_admitted(
     let mut seen_accounts: Vec<String> = Vec::new();
     let mut seen_candidates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut attempt = 0usize;
+    let job_inbox = bg_job
+        .as_ref()
+        .map(|job| job.inbox())
+        .unwrap_or_else(|| Arc::new(harness_core::inbox::AgentInbox::with_defaults()));
 
     loop {
         let prev_backend = prepared.backend_label.clone();
@@ -306,6 +295,7 @@ pub(super) async fn execute_admitted(
             task_id,
             progress_tx.clone(),
             &mut attempt_used,
+            &job_inbox,
         )
         .await;
         used.add(&attempt_used);
@@ -416,6 +406,7 @@ async fn execute_admitted_once(
     task_id: u64,
     progress_tx: Option<mpsc::Sender<BrokerProgress>>,
     used: &mut crate::acp::TokenUsage,
+    job_inbox: &Arc<harness_core::inbox::AgentInbox>,
 ) -> anyhow::Result<String> {
     // Releases followers of a stagger gate when this run produced output, ended or was aborted.
     let stagger_gate = prepared.stagger_leader.clone();
@@ -492,23 +483,27 @@ async fn execute_admitted_once(
     let from_pool = pooled.is_some();
 
     let mut backend_label = prepared.backend_label.clone();
-    let job_inbox = bg_job
-        .as_ref()
-        .map(|j| j.inbox())
-        .unwrap_or_else(|| Arc::new(harness_core::inbox::AgentInbox::with_defaults()));
+    let active_inbox = if let Some(existing) = pooled.as_ref().and_then(|p| p.session.inbox()) {
+        if let Some(job) = &bg_job {
+            job.adopt_inbox(Arc::clone(&existing))?;
+        }
+        existing
+    } else {
+        Arc::clone(job_inbox)
+    };
+    subagent_broker::broker().bind_inbox(task_id, active_inbox);
+    let progress = progress_tx
+        .clone()
+        .map(|tx| ProgressEmitter::new(tx, task_id, prepared.next_depth.saturating_sub(1)));
+    if let Some(progress) = &progress {
+        // Announce the task only once its inbox is ready, including during session startup.
+        progress.emit("status", None, Some("admitted".to_string()), None, false);
+    }
+
     let (sub_events_tx, fresh_rx) = mpsc::unbounded_channel();
     let (mut session, mut sub_events_rx) = if let Some(p) = pooled {
-        if let Some(existing_inbox) = p.session.inbox() {
-            if let Some(job) = &bg_job {
-                job.set_inbox(Arc::clone(&existing_inbox));
-            }
-            subagent_broker::broker().bind_inbox(task_id, existing_inbox);
-        } else {
-            subagent_broker::broker().bind_inbox(task_id, Arc::clone(&job_inbox));
-        }
         (p.session, p.events)
     } else {
-        subagent_broker::broker().bind_inbox(task_id, Arc::clone(&job_inbox));
         let session = if let Some(mut target) = prepared.remote.clone()
             && prepared.config.custom_cmd.is_none()
         {
@@ -523,7 +518,7 @@ async fn execute_admitted_once(
                     crate::tools::knowledge::with_knowledge_sink(
                         None,
                         crate::tools::inbox::with_inbox(
-                            Some(Arc::clone(&job_inbox)),
+                            Some(Arc::clone(job_inbox)),
                             Box::pin(AcpSession::connect_remote_target(
                                 &target,
                                 prepared.remote_backend_override,
@@ -592,7 +587,7 @@ async fn execute_admitted_once(
                         crate::tools::knowledge::with_knowledge_sink(
                             None,
                             crate::tools::inbox::with_inbox(
-                                Some(Arc::clone(&job_inbox)),
+                                Some(Arc::clone(job_inbox)),
                                 subagent_broker::with_escalation_context(
                                     prepared.context.clone(),
                                     crate::skills::with_skill_index(
@@ -659,6 +654,7 @@ async fn execute_admitted_once(
 
     session.mark_subagent();
     session.set_broker_task(task_id);
+    session.bind_broker_inbox(task_id, &subagent_broker::broker());
     // Only a background parent is free to answer; a foreground one is blocked on this run.
     let parent_decider = bg_job.as_ref().map(|job| {
         job.task_id.store(task_id, Ordering::SeqCst);
@@ -783,8 +779,6 @@ async fn execute_admitted_once(
     while sub_events_rx.try_recv().is_ok() {}
 
     let collected = Arc::new(Mutex::new(CollectedSubagentEvents::default()));
-    let progress = progress_tx
-        .map(|tx| ProgressEmitter::new(tx, task_id, prepared.next_depth.saturating_sub(1)));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let collector_task = tokio::spawn(collect_events(
         sub_events_rx,

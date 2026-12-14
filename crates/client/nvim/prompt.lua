@@ -11,9 +11,9 @@ if not safe then
 end
 
 local states = {}
-local config = { submit_on_enter = false, on_submit = nil, on_submit_now = nil }
+local config = { submit_on_enter = false, on_submit = nil, on_submit_now = nil, on_steer = nil }
 local catalog = { commands = {}, args = {} }
-local WINBAR = '❯ Prompt · <C-CR>/<M-CR> send · <CR> newline · <Tab> complete'
+local WINBAR = '❯ Prompt · <CR>/<M-CR> queue · <C-CR> steer · <Tab> complete'
 
 local function state_by_buf(buf)
   for _, st in pairs(states) do
@@ -27,7 +27,7 @@ local function winbar_for(buf)
   local st = buf and state_by_buf(buf) or nil
   local q = st and tonumber(st.queue_count) or 0
   if q > 0 then
-    return ('❯ Prompt · Queue: %d (<Space>q) · <C-CR> queue · <M-S-CR> send now'):format(q)
+    return ('❯ Prompt · Queue: %d (<Space>q) · <CR> queue · <C-CR> steer · <M-S-CR> send now'):format(q)
   end
   return WINBAR
 end
@@ -118,10 +118,14 @@ local function get_state(tab, create)
     M.submit_now(buf)
   end
 
-  vim.keymap.set('i', '<C-CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
-  vim.keymap.set('i', '<M-CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
-  vim.keymap.set('i', '<C-s>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
-  vim.keymap.set('n', '<CR>', submit, { buffer = buf, silent = true, desc = 'send prompt' })
+  local function submit_steer()
+    M.submit_steer(buf)
+  end
+
+  vim.keymap.set({ 'i', 'n' }, '<C-CR>', submit_steer, { buffer = buf, silent = true, desc = 'steer prompt (immediate)' })
+  vim.keymap.set('i', '<M-CR>', submit, { buffer = buf, silent = true, desc = 'queue prompt' })
+  vim.keymap.set('i', '<C-s>', submit, { buffer = buf, silent = true, desc = 'queue prompt' })
+  vim.keymap.set('n', '<CR>', submit, { buffer = buf, silent = true, desc = 'queue prompt' })
   vim.keymap.set({ 'i', 'n' }, '<M-S-CR>', submit_now, { buffer = buf, silent = true, desc = 'send prompt now (interrupt)' })
   vim.keymap.set({ 'i', 'n' }, '<C-S-CR>', submit_now, { buffer = buf, silent = true, desc = 'send prompt now (interrupt)' })
   vim.keymap.set('i', '<CR>', function()
@@ -158,6 +162,9 @@ function M.setup(opts)
   end
   if opts.on_submit_now ~= nil then
     config.on_submit_now = opts.on_submit_now
+  end
+  if opts.on_steer ~= nil then
+    config.on_steer = opts.on_steer
   end
   if opts.submit_on_enter ~= nil then
     config.submit_on_enter = opts.submit_on_enter
@@ -273,6 +280,25 @@ function M.submit_now(buf)
     local ok, err = pcall(handler, st.tab, text)
     if not ok then
       notify('prompt submit_now failed: ' .. tostring(err), vim.log.levels.ERROR)
+    end
+  end
+  M.reset_history(st.buf)
+  M.set_text(st.buf, '')
+  return true, text
+end
+
+function M.submit_steer(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  local st = state_by_buf(buf) or get_state(vim.api.nvim_get_current_tabpage(), true)
+  local text = M.text(st.buf)
+  if vim.trim(text) == '' then
+    return false
+  end
+  local handler = config.on_steer or config.on_submit
+  if handler then
+    local ok, err = pcall(handler, st.tab, text)
+    if not ok then
+      notify('prompt steer failed: ' .. tostring(err), vim.log.levels.ERROR)
     end
   end
   M.reset_history(st.buf)

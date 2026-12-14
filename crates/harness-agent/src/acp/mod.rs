@@ -32,11 +32,11 @@ use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
 use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
 use crate::tools::{
     DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, HARNESS_MCP_SERVER_NAME, INBOX_TOOL, KNOWLEDGE_TOOL,
-    MCP_EXTRA_TOOLS_ENV, PRE_FINISH_INBOX_DIRECTIVE, RemoteSubagentTarget, SCOPE_REQUEST_TOOL,
-    SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, WorkspaceGuard, parse_extra_tools,
+    MCP_EXTRA_TOOLS_ENV, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL,
+    TELEGRAM_REPLY_TOOL, WorkspaceGuard, parse_extra_tools,
 };
 use crate::usage::{self, UsageKind};
-use harness_core::inbox::{AgentInbox, format_merged_prompt};
+use harness_core::inbox::AgentInbox;
 use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 
 pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools. Do NOT run external agent CLIs via shell/bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke them if explicitly requested in the prompt, and use the `subagent` tool for delegation instead.\n\n";
@@ -535,7 +535,8 @@ impl AcpSession {
         );
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
-        let effective_inbox = inbox.filter(|_| extra_tools.contains(&INBOX_TOOL));
+        let inbox_tool = extra_tools.contains(&INBOX_TOOL);
+        let effective_inbox = inbox.filter(|_| subagent_depth > 0 || inbox_tool);
         let handler = Arc::new(
             CallbackHandler::new(
                 guard.clone(),
@@ -552,7 +553,7 @@ impl AcpSession {
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
             .with_knowledge(effective_knowledge)
-            .with_inbox(effective_inbox)
+            .with_session_inbox(effective_inbox, inbox_tool)
             .with_escalation_context(context)
             .with_advisor_policy(advisor)
             .with_usage_stats(Arc::clone(&usage))
@@ -983,7 +984,8 @@ impl AcpSession {
         }
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
-        let effective_inbox = inbox.filter(|_| extra_tools.contains(&INBOX_TOOL));
+        let inbox_tool = extra_tools.contains(&INBOX_TOOL);
+        let effective_inbox = inbox.filter(|_| subagent_depth > 0 || inbox_tool);
         let client_cwd = guard.root().to_string_lossy().into_owned();
         let mut hello = json!({
             "type": "hello",
@@ -1109,7 +1111,7 @@ impl AcpSession {
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
             .with_knowledge(effective_knowledge)
-            .with_inbox(effective_inbox)
+            .with_session_inbox(effective_inbox, inbox_tool)
             .with_escalation_context(context)
             .with_remote_target(Some(child_remote_target))
             .with_advisor_policy(target.advisor.clone())
@@ -1389,6 +1391,12 @@ impl AcpSession {
     /// Attributes subagent calls made by this session to broker task `id` (C13).
     pub fn set_broker_task(&self, id: u64) {
         self.handler.set_broker_task(id);
+    }
+
+    pub(crate) fn bind_broker_inbox(&self, task_id: u64, broker: &subagent_broker::Broker) {
+        if let Some(inbox) = self.inbox() {
+            broker.bind_session_inbox(task_id, inbox, Arc::downgrade(&self.handler));
+        }
     }
 
     /// Workspace guard this session's tools run under.
@@ -1679,9 +1687,6 @@ impl AcpSession {
             ) {
                 prompt_text.push_str(directive);
             }
-            if self.has_inbox() {
-                prompt_text.push_str(PRE_FINISH_INBOX_DIRECTIVE);
-            }
         }
         prompt_text.push_str(plan_prompt_prefix(was_plan, now_plan));
         if let Some(replay) = self.pending_replay_context.lock().await.take()
@@ -1694,19 +1699,12 @@ impl AcpSession {
         // Post-turn auto-drain hook: if the agent finished without reading newly arrived inbox
         // messages, automatically run a continuation turn so no message is lost.
         const MAX_AUTO_DRAIN_TURNS: usize = 8;
-        if self.auto_drain_inbox.load(Ordering::SeqCst)
-            && !stop_reason.eq_ignore_ascii_case("cancelled")
-            && let Some(inbox) = self.inbox()
-        {
-            for _ in 0..MAX_AUTO_DRAIN_TURNS {
-                let pending = inbox.read_all();
-                if pending.is_empty() {
-                    break;
-                }
-                let follow_up = format_merged_prompt(&pending);
-                if follow_up.trim().is_empty() {
-                    break;
-                }
+        if self.auto_drain_inbox.load(Ordering::SeqCst) {
+            let mut drained = 0;
+            while let Some(follow_up) = self.handler.take_inbox_follow_up(
+                drained < MAX_AUTO_DRAIN_TURNS && !stop_reason.eq_ignore_ascii_case("cancelled"),
+            ) {
+                drained += 1;
                 let current_model = self.models.read().await.current_model.clone();
                 if self.persist_history {
                     let _ = self.history.append_turn(
@@ -1718,9 +1716,6 @@ impl AcpSession {
                 }
                 *self.turn_assistant_buf.lock().await = String::new();
                 stop_reason = self.send_prompt(&follow_up, Vec::new()).await?;
-                if stop_reason.eq_ignore_ascii_case("cancelled") {
-                    break;
-                }
             }
         }
         Ok(stop_reason)
@@ -1743,7 +1738,21 @@ impl AcpSession {
         if let Some(prompt) = params.get_mut("prompt").and_then(Value::as_array_mut) {
             prompt.extend(blocks);
         }
-        let rpc_res = self.rpc.request("session/prompt", params).await;
+        let request = self.rpc.request("session/prompt", params);
+        let rpc_res = if let Some(interrupt) = self.handler.open_inbox_turn() {
+            tokio::pin!(request);
+            tokio::select! {
+                // Poll the prompt first so a concurrent interrupt cannot send cancel ahead of it.
+                biased;
+                result = &mut request => result,
+                () = interrupt.notified() => match self.cancel().await {
+                    Ok(()) => request.await,
+                    Err(err) => Err(err),
+                },
+            }
+        } else {
+            request.await
+        };
         self.in_flight.store(false, Ordering::SeqCst);
 
         let assistant_text = self.turn_assistant_buf.lock().await.clone();
@@ -3323,7 +3332,8 @@ mod remote_handshake_tests {
     }
 
     #[tokio::test]
-    async fn acp_session_inbox_steer_injection_and_post_turn_auto_drain() {
+    async fn acp_session_inbox_steer_and_interrupt_deliver_follow_up_turns() {
+        use crate::tools::inbox::MessageMode;
         use harness_core::inbox::InboxKind;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3338,6 +3348,8 @@ mod remote_handshake_tests {
 
         let (prompts_tx, prompts_rx) =
             tokio::sync::oneshot::channel::<(Value, Vec<String>, String)>();
+        let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+        let mut busy_tx = Some(busy_tx);
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
@@ -3402,7 +3414,9 @@ mod remote_handshake_tests {
                             .as_str()
                             .unwrap_or("")
                             .to_string();
+                        assert_eq!(req["params"]["sessionId"], "sess-inbox-e2e");
                         seen_prompts.push(prompt_text);
+                        let mut stop_reason = "end_turn";
 
                         if turn_num == 1 {
                             // Mid-turn: user sends 1 steer + 2 queued messages.
@@ -3436,11 +3450,20 @@ mod remote_handshake_tests {
                                 .as_str()
                                 .unwrap_or("")
                                 .to_string();
+                        } else if turn_num == 2 {
+                            busy_tx.take().unwrap().send(()).unwrap();
+                            line.clear();
+                            assert_ne!(lines.read_line(&mut line).await.unwrap(), 0);
+                            let cancel: Value = serde_json::from_str(line.trim()).unwrap();
+                            assert_eq!(cancel["method"], "session/cancel");
+                            assert_eq!(cancel["params"]["sessionId"], "sess-inbox-e2e");
+                            assert!(cancel.get("id").is_none());
+                            stop_reason = "cancelled";
                         }
 
                         let resp = json!({
                             "jsonrpc": "2.0", "id": id,
-                            "result": { "stopReason": "end_turn" }
+                            "result": { "stopReason": stop_reason }
                         });
                         writer
                             .write_all(format!("{resp}\n").as_bytes())
@@ -3448,7 +3471,7 @@ mod remote_handshake_tests {
                             .unwrap();
                         writer.flush().await.unwrap();
 
-                        if turn_num == 2 {
+                        if turn_num == 3 {
                             let _ = prompts_tx.send((hello, seen_prompts, tool_output));
                             break;
                         }
@@ -3477,8 +3500,49 @@ mod remote_handshake_tests {
         .unwrap();
 
         assert!(session.has_inbox());
-        let stop = session.prompt("initial task").await.unwrap();
-        assert_eq!(stop, "end_turn");
+        let broker = subagent_broker::Broker::new(subagent_broker::Budget {
+            max_depth: 1,
+            max_tasks: 0,
+            max_tokens: 0,
+            max_concurrent: 1,
+        });
+        let ticket = broker.admit(None, 0).await.unwrap();
+        let task_id = ticket.id();
+        session.set_broker_task(task_id);
+        session.bind_broker_inbox(task_id, &broker);
+
+        let deliver = async {
+            busy_rx.await.unwrap();
+            broker
+                .deliver_inbox_message(
+                    task_id,
+                    None,
+                    "parent",
+                    MessageMode::Normal(InboxKind::Queued),
+                    "later",
+                )
+                .unwrap();
+            let (id, queued, mode) = broker
+                .deliver_inbox_message(
+                    task_id,
+                    None,
+                    "parent",
+                    MessageMode::Interrupt,
+                    "change direction",
+                )
+                .unwrap();
+            assert_eq!(mode.as_str(), "interrupt");
+            assert_eq!(queued, 2);
+            let pending = inbox.peek();
+            assert_eq!(pending[0].id, id);
+            assert_eq!(pending[0].kind, InboxKind::Steer);
+        };
+        let (stop, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(session.prompt("initial task"), deliver)
+        })
+        .await
+        .expect("interrupt should cancel the busy prompt and run its follow-up");
+        assert_eq!(stop.unwrap(), "end_turn");
 
         let (hello, prompts, tool_output) = prompts_rx.await.unwrap();
         let extra_tools: Vec<&str> = hello["extra_tools"]
@@ -3489,16 +3553,21 @@ mod remote_handshake_tests {
             .collect();
         assert!(extra_tools.contains(&INBOX_TOOL), "{extra_tools:?}");
 
-        assert_eq!(prompts.len(), 2, "post-turn auto-drain must run turn 2");
-        assert!(prompts[0].contains("[Inbox protocol]"));
+        assert_eq!(prompts.len(), 3);
+        assert!(!prompts[0].contains("[Inbox protocol]"));
         assert!(prompts[0].contains("initial task"));
         assert!(tool_output.contains("file body"));
         assert!(tool_output.contains("<queued_messages>"));
         assert!(tool_output.contains("check hello.txt first"));
         assert!(prompts[1].contains("[queued 1/2 from=user]\nfollow-up A"));
         assert!(prompts[1].contains("[queued 2/2 from=user]\nfollow-up B"));
+        assert_eq!(
+            prompts[2],
+            "[interrupt from=parent]\nchange direction\n\n[queued from=parent]\nlater"
+        );
         assert!(inbox.is_empty());
 
+        ticket.finish(TokenUsage::default()).await;
         session.shutdown().await;
         server_task.abort();
     }

@@ -6,14 +6,53 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use harness_core::inbox::{AgentInbox, format_inbox_tool_output};
+use harness_core::inbox::{AgentInbox, InboxKind, format_inbox_tool_output};
 use harness_core::tools::ToolResult;
 use serde_json::{Value, json};
 
 pub const INBOX_TOOL: &str = "inbox";
 
-/// System instruction prepended on turn 1 when the session has an attached [`AgentInbox`].
-pub const PRE_FINISH_INBOX_DIRECTIVE: &str = "[Inbox protocol] While working on multi-step tasks and BEFORE concluding your final answer, call `inbox(action=\"read\")` (or `action=\"peek\"`) to check for queued or immediate steer messages sent while you were running. If any messages are returned, address them before finishing.\n\n";
+#[derive(Clone, Copy)]
+pub(crate) enum MessageMode {
+    Normal(InboxKind),
+    Interrupt,
+}
+
+impl MessageMode {
+    pub(crate) fn parse(raw: &str) -> anyhow::Result<Self> {
+        if raw.trim().eq_ignore_ascii_case("interrupt") {
+            return Ok(Self::Interrupt);
+        }
+        InboxKind::parse_mode(raw).map(Self::Normal).map_err(|_| {
+            anyhow::anyhow!(
+                "invalid inbox mode `{}` (expected 'queue', 'steer', or 'interrupt')",
+                raw.trim()
+            )
+        })
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal(kind) => kind.as_str(),
+            Self::Interrupt => "interrupt",
+        }
+    }
+
+    pub(crate) fn enqueue(
+        self,
+        inbox: &AgentInbox,
+        from: &str,
+        text: &str,
+    ) -> anyhow::Result<(u64, usize, Self)> {
+        // With no active turn to cancel, an interrupt is an ordinary queued message.
+        let kind = match self {
+            Self::Normal(kind) => kind,
+            Self::Interrupt => InboxKind::Queued,
+        };
+        let msg = inbox.push(from, kind, text)?;
+        Ok((msg.id, inbox.len(), Self::Normal(kind)))
+    }
+}
 
 tokio::task_local! {
     static OPENING_INBOX: Option<Arc<AgentInbox>>;
@@ -35,7 +74,7 @@ pub fn current_inbox() -> Option<Arc<AgentInbox>> {
 pub fn schema() -> Value {
     json!({
         "name": INBOX_TOOL,
-        "description": "Inspect or read pending queued/steer messages sent to this session while you are working. Call with action=\"read\" before finishing your response so no newly arrived instructions are missed.",
+        "description": "Inspect or read pending queued/steer messages sent to this session while you are working.",
         "inputSchema": {
             "type": "object",
             "properties": {

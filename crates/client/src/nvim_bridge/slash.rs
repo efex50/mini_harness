@@ -646,6 +646,7 @@ impl UiActor {
             interactive: true,
         };
         let guard = spec.guard;
+        let inbox = Arc::clone(&tab.inbox);
         let inbound = self.inbound.clone();
         let tab_id = id.to_string();
         let settings_path = self.settings_path();
@@ -664,6 +665,7 @@ impl UiActor {
                     );
                 }
                 let compact = compact_active_session(&session, &switcher, &guard, &turns, focus);
+                let compact = crate::tools::with_inbox(Some(inbox), compact);
                 match with_escalation_context(Some(escalation), compact).await {
                     Ok(done) => {
                         let info = session_info(&done.new_session).await;
@@ -713,7 +715,6 @@ impl UiActor {
             return;
         }
         tab.compacting = false;
-        let queued = tab.pending_prompt.take();
         match result {
             Ok(None) => {
                 let message = format!(
@@ -748,9 +749,8 @@ impl UiActor {
             }
             Err(err) => self.tab_notice(id, NoticeLevel::Error, format!("compact failed: {err}")),
         }
-        if let Some(text) = queued {
-            self.start_tab_turn(id, text);
-        }
+        self.start_pending_front(id);
+        self.sync_queue_status(id);
     }
 
     /// Why the tab's session cannot be replaced right now, if it cannot.
@@ -780,7 +780,8 @@ impl UiActor {
         };
         tab.generation += 1;
         tab.compacting = false;
-        tab.pending_prompt = None;
+        tab.pending_queue.clear();
+        tab.inbox.clear();
         tab.done_tx = None;
         tab.lock = lock;
         match tab.session.take() {
@@ -807,6 +808,7 @@ impl UiActor {
         };
         self.feed(id, CoreInput::Cmd(ReplCommand::Clear));
         self.sync_tab(id);
+        self.emit_queue_status(id);
         self.connect_tab(id);
     }
 

@@ -383,14 +383,22 @@ async fn subagent_message_enqueues_and_steers_and_shows_in_status() {
     assert!(s_res.contains("mode=steer"));
     assert!(s_res.contains("queued=2"));
 
+    let idle_res = subagent_message(Some(&id), "idle follow-up", Some("interrupt"))
+        .await
+        .unwrap();
+    assert!(idle_res.contains("mode=queued"));
+
     let status = subagent_status(Some(&id)).await.unwrap();
-    assert!(status.contains("queued=2"), "{status}");
+    assert!(status.contains("queued=3"), "{status}");
 
     // Steers drain independently of queued messages.
     let steers = job.inbox().drain_steers();
     assert_eq!(steers.len(), 1);
     assert_eq!(steers[0].text, "switch to unit test first");
-    assert_eq!(job.inbox().len(), 1);
+    let queued = job.inbox().read_all();
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[1].kind, harness_core::inbox::InboxKind::Queued);
+    assert_eq!(queued[1].text, "idle follow-up");
 
     // Non-running job rejects new messages.
     *job.status.write().await = JobStatus::Completed("done".into());

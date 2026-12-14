@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueTarget {
+    Core(u64),
+    Pending(usize),
+    Inbox(u64),
+}
+
 impl UiActor {
     // ----- tab methods ------------------------------------------------------
 
@@ -64,6 +71,11 @@ impl UiActor {
                 if let Some(tab) = self.state.tabs.get_mut(&id) {
                     tab.slash_alias = text.split_whitespace().next().map(str::to_string);
                 }
+                let trimmed = text.trim();
+                let is_command = trimmed.starts_with('/') || trimmed.starts_with('!');
+                if !now && !is_command && self.intercept_tab_prompt(&id, text.to_string(), false) {
+                    return Ok(json!({"accepted": true}));
+                }
                 let cmd = if now {
                     ReplCommand::SubmitNow(text.to_string())
                 } else {
@@ -72,14 +84,41 @@ impl UiActor {
                 self.feed(&id, CoreInput::Cmd(cmd));
                 Ok(json!({"accepted": true}))
             }
+            "repl/steer" => {
+                let text = req_str(params, "text")?;
+                if text.trim().is_empty() {
+                    return Err(invalid_params("prompt is empty"));
+                }
+                if text.len() > MAX_PROMPT_BYTES {
+                    return Err(invalid_params("prompt exceeds 64 KiB; split it"));
+                }
+                if let Some(result) = self.orchestrator_submit(&id, text) {
+                    return result;
+                }
+                if let Some(tab) = self.state.tabs.get_mut(&id) {
+                    tab.slash_alias = text.split_whitespace().next().map(str::to_string);
+                }
+                let trimmed = text.trim();
+                let is_command = trimmed.starts_with('/') || trimmed.starts_with('!');
+                if !is_command && self.intercept_tab_prompt(&id, text.to_string(), true) {
+                    return Ok(json!({"accepted": true}));
+                }
+                self.feed(&id, CoreInput::Cmd(ReplCommand::Submit(text.to_string())));
+                Ok(json!({"accepted": true}))
+            }
             "repl/queue_send_now" => {
                 if self.is_main_tab(&id) {
                     return Err(invalid_params(
                         "queue controls are not supported on the main tab",
                     ));
                 }
-                let qid = self.resolve_queue_item_id(&id, params)?;
-                self.feed(&id, CoreInput::Cmd(ReplCommand::SendQueuedNow(qid)));
+                match self.resolve_queue_target(&id, params)? {
+                    QueueTarget::Core(qid) => {
+                        self.feed(&id, CoreInput::Cmd(ReplCommand::SendQueuedNow(qid)));
+                    }
+                    QueueTarget::Pending(idx) => self.send_pending_now(&id, idx)?,
+                    QueueTarget::Inbox(msg_id) => self.send_inbox_now(&id, msg_id)?,
+                }
                 Ok(json!({"ok": true}))
             }
             "repl/queue_drop" => {
@@ -88,16 +127,103 @@ impl UiActor {
                         "queue controls are not supported on the main tab",
                     ));
                 }
-                let qid = self.resolve_queue_item_id(&id, params)?;
-                self.feed(&id, CoreInput::Cmd(ReplCommand::DropQueued(qid)));
+                match self.resolve_queue_target(&id, params)? {
+                    QueueTarget::Core(qid) => {
+                        self.feed(&id, CoreInput::Cmd(ReplCommand::DropQueued(qid)));
+                    }
+                    QueueTarget::Pending(idx) => {
+                        if let Some(tab) = self.state.tabs.get_mut(&id)
+                            && idx < tab.pending_queue.len()
+                        {
+                            let _ = tab.pending_queue.remove(idx);
+                        }
+                        self.emit_queue_status(&id);
+                    }
+                    QueueTarget::Inbox(msg_id) => {
+                        if let Some(tab) = self.state.tabs.get(&id)
+                            && let Some(inbox) = tab.session.as_ref().and_then(|s| s.inbox())
+                        {
+                            let _ = inbox.drop_by_id(msg_id);
+                        }
+                        self.emit_queue_status(&id);
+                    }
+                }
                 Ok(json!({"ok": true}))
+            }
+            "repl/queue_clear" => {
+                if self.is_main_tab(&id) {
+                    return Err(invalid_params(
+                        "queue controls are not supported on the main tab",
+                    ));
+                }
+                let core_ids: Vec<u64> = self
+                    .state
+                    .tabs
+                    .get(&id)
+                    .map(|tab| {
+                        tab.core
+                            .snapshot()
+                            .status
+                            .queued_items
+                            .into_iter()
+                            .map(|q| q.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let core_count = core_ids.len();
+                for qid in core_ids {
+                    self.feed(&id, CoreInput::Cmd(ReplCommand::DropQueued(qid)));
+                }
+                let other = if let Some(tab) = self.state.tabs.get_mut(&id) {
+                    let pending = tab.pending_queue.len();
+                    tab.pending_queue.clear();
+                    let mut inbox = tab
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.inbox())
+                        .map_or(0, |i| i.clear());
+                    inbox += tab.inbox.clear();
+                    pending + inbox
+                } else {
+                    0
+                };
+                self.emit_queue_status(&id);
+                Ok(json!({"ok": true, "cleared": core_count + other}))
             }
             "repl/cancel" => {
                 if self.is_main_tab(&id) {
                     self.main_cancel(&id);
                     return Ok(json!({"ok": true}));
                 }
+                let idle = self
+                    .state
+                    .tabs
+                    .get(&id)
+                    .is_some_and(|t| t.core.state() == CoreState::Idle);
+                if idle {
+                    if let Some(tab) = self.state.tabs.get_mut(&id) {
+                        tab.pending_queue.clear();
+                        tab.inbox.clear();
+                        if let Some(session) = &tab.session
+                            && let Some(inbox) = session.inbox()
+                        {
+                            inbox.clear();
+                        }
+                    }
+                    self.emit_queue_status(&id);
+                    return Ok(json!({"ok": true}));
+                }
                 self.feed(&id, CoreInput::Cmd(ReplCommand::Cancel));
+                if let Some(tab) = self.state.tabs.get_mut(&id) {
+                    tab.pending_queue.clear();
+                    tab.inbox.clear();
+                    if let Some(session) = &tab.session
+                        && let Some(inbox) = session.inbox()
+                    {
+                        inbox.clear();
+                    }
+                }
+                self.sync_queue_status(&id);
                 Ok(json!({"ok": true}))
             }
             "repl/complete" => {
@@ -180,18 +306,98 @@ impl UiActor {
     }
 
     /// Resolves a queued item by stable `id`, or falls back to a 0-based `index`.
-    fn resolve_queue_item_id(&self, tab_id: &str, params: &Value) -> Result<u64, RpcError> {
+    fn resolve_queue_target(&self, tab_id: &str, params: &Value) -> Result<QueueTarget, RpcError> {
         if let Some(id) = u64_param(params, &["id", "item_id"]) {
-            return Ok(id);
+            return Ok(Self::classify_queue_id(id));
         }
         if let Some(index) = u64_param(params, &["index"])
             && let Ok(idx) = usize::try_from(index)
             && let Some(tab) = self.state.tabs.get(tab_id)
-            && let Some(item) = tab.core.snapshot().status.queued_items.get(idx)
         {
-            return Ok(item.id);
+            let (_, items) = tab.effective_queue_json();
+            if let Some(id) = items
+                .get(idx)
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_u64)
+            {
+                return Ok(Self::classify_queue_id(id));
+            }
         }
         Err(invalid_params("missing or unknown queued item `id`"))
+    }
+
+    fn classify_queue_id(id: u64) -> QueueTarget {
+        if let Some(idx) = id
+            .checked_sub(PENDING_QUEUE_ID_BASE)
+            .and_then(|v| usize::try_from(v).ok())
+        {
+            return QueueTarget::Pending(idx);
+        }
+        if let Some(msg_id) = id.checked_sub(INBOX_QUEUE_ID_BASE) {
+            return QueueTarget::Inbox(msg_id);
+        }
+        QueueTarget::Core(id)
+    }
+
+    fn send_pending_now(&mut self, id: &str, idx: usize) -> Result<(), RpcError> {
+        let text = {
+            let Some(tab) = self.state.tabs.get_mut(id) else {
+                return Err(invalid_params("unknown tab"));
+            };
+            if idx >= tab.pending_queue.len() {
+                return Err(invalid_params("queued item is no longer present"));
+            }
+            tab.pending_queue.remove(idx).unwrap_or_default()
+        };
+        let ready_idle = self.state.tabs.get(id).is_some_and(|tab| {
+            tab.core.state() == CoreState::Idle
+                && !tab.connecting
+                && !tab.compacting
+                && tab.session.is_some()
+        });
+        if ready_idle {
+            self.feed(id, CoreInput::Cmd(ReplCommand::Submit(text)));
+        } else if let Some(inbox) = self
+            .state
+            .tabs
+            .get(id)
+            .and_then(|tab| tab.session.as_ref())
+            .and_then(|session| session.inbox())
+        {
+            let _ = inbox.push("user", InboxKind::Steer, text);
+        } else if let Some(tab) = self.state.tabs.get_mut(id) {
+            tab.pending_queue.push_front(text);
+        }
+        self.emit_queue_status(id);
+        Ok(())
+    }
+
+    fn send_inbox_now(&mut self, id: &str, msg_id: u64) -> Result<(), RpcError> {
+        let (msg, inbox) = {
+            let Some(tab) = self.state.tabs.get(id) else {
+                return Err(invalid_params("unknown tab"));
+            };
+            let Some(inbox) = tab.session.as_ref().and_then(|s| s.inbox()) else {
+                return Err(invalid_params("session inbox is not available"));
+            };
+            let Some(msg) = inbox.drop_by_id(msg_id) else {
+                return Err(invalid_params("queued item is no longer present"));
+            };
+            (msg, inbox)
+        };
+        let ready_idle = self.state.tabs.get(id).is_some_and(|tab| {
+            tab.core.state() == CoreState::Idle
+                && !tab.connecting
+                && !tab.compacting
+                && tab.session.is_some()
+        });
+        if ready_idle {
+            self.feed(id, CoreInput::Cmd(ReplCommand::Submit(msg.text)));
+        } else {
+            let _ = inbox.push(msg.from, InboxKind::Steer, msg.text);
+        }
+        self.emit_queue_status(id);
+        Ok(())
     }
 
     /// Builds the session settings of a new tab from `tab/open` parameters.

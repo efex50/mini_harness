@@ -332,6 +332,13 @@ local function quota_segment(info)
   return ('%%#%s#%s%%* │ '):format(group, (esc(summary)))
 end
 
+local function queued_count(info)
+  if type(info.queued_items) == 'table' then
+    return #info.queued_items
+  end
+  return tonumber(info.queued) or 0
+end
+
 function _G.MhStatusline()
   local st = store.get()
   local info = info_for(current_tab())
@@ -341,12 +348,14 @@ function _G.MhStatusline()
   elseif type(info.workers) == 'table' then
     workers = #info.workers
   end
+  local queued = queued_count(info)
+  local queued_segment = queued > 0 and ('Q:%d │ '):format(queued) or ''
   return (' %s │ W:%d │ E:%d W:%d │ '):format(
     mode_name(),
     tonumber(workers) or 0,
     tonumber(st.log_stats.error) or 0,
     tonumber(st.log_stats.warn) or 0
-  ) .. quota_segment(info) .. '<Space>? help · /exit ' .. '%='
+  ) .. queued_segment .. quota_segment(info) .. '<Space>? help · /exit ' .. '%='
 end
 
 vim.o.tabline = '%!v:lua.MhTabline()'
@@ -1342,6 +1351,21 @@ prompt.setup({
       end
     end)
   end),
+  on_steer = logger.wrap('prompt steer', function(tab, text)
+    local id = tab_id(tab)
+    local is_slash = vim.trim(text):sub(1, 1) == '/'
+    if not is_slash then
+      store.dispatch({ type = 'tab_optimistic_busy', tab = tab })
+    end
+    rpc.repl_steer(id, text, function(err)
+      if err then
+        if not is_slash then
+          store.dispatch({ type = 'tab_status', tab = tab, status = { busy = false } })
+        end
+        notify(err.message or tostring(err), vim.log.levels.ERROR)
+      end
+    end)
+  end),
 })
 
 diff.setup({
@@ -1657,6 +1681,22 @@ end
 pcall(vim.api.nvim_create_user_command, 'MhDesign', logger.wrap('command :MhDesign', function(opts)
   design_ui.command(opts.args)
 end), { nargs = '*', desc = 'mini-harness: start a design or answer its question' })
+
+pcall(vim.api.nvim_create_user_command, 'MhSteer', logger.wrap('command :MhSteer', function(opts)
+  local text = vim.trim((opts and opts.args) or '')
+  if text == '' then
+    notify('usage: :MhSteer <text>', vim.log.levels.WARN)
+    return
+  end
+  local tab = current_tab()
+  store.dispatch({ type = 'tab_optimistic_busy', tab = tab })
+  rpc.repl_steer(tab_id(tab), text, function(err)
+    if err then
+      store.dispatch({ type = 'tab_status', tab = tab, status = { busy = false } })
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+    end
+  end)
+end), { nargs = '*', desc = 'mini-harness: steer the running turn immediately' })
 
 local function toggle_sidebar()
   local tab = current_tab()
@@ -1983,8 +2023,10 @@ local HELP_LINES = {
   '  <Space>t  :MhTerm        floating terminal (hide keeps it running)',
   '  <Space>c  :MhPalette     command palette (<C-e> edit in prompt)',
   '  <Space>h  :MhSessions    saved sessions (<CR> resume, <C-t> new tab)',
-  '  <Space>q  :MhQueue       queued prompts (<CR>/s send now, d drop)',
-  '  <C-CR> / <M-CR> / <CR>   send prompt (Insert: <C-CR>/<M-CR>/<C-s>, Normal: <CR>)',
+  '  <Space>q  :MhQueue       queued prompts (<CR>/s send now, d drop, C clear)',
+  '  <CR> / <M-CR> / <C-s>    queue prompt (Normal: <CR>, Insert: <M-CR>/<C-s>)',
+  '  <C-CR> / :MhSteer <text> steer the running turn immediately',
+  '  :MhQueueClear            clear queued prompts',
   '            :MhQuit / :qa  quit mini-harness UI (/exit, /quit, :MhExit)',
   '',
   '  <Space>1  :MhWorkers     workers panel (again to close)',
@@ -2004,7 +2046,7 @@ local HELP_LINES = {
   '  <Space>r     refresh view and logs',
   '  gt / gT      next / previous tab',
   '',
-  '  prompt: <C-CR>/<M-CR>/<C-s> send (Insert) / <CR> (Normal), <Tab> complete, <C-p>/<C-n> history',
+  '  prompt: <CR> queue / <C-CR> steer, <M-CR>/<C-s> queue (Insert), <Tab> complete, <C-p>/<C-n> history',
   '  diff:   a allow once, s session, e edited, r deny, q close',
   '  chat:   i/a/o write in prompt, <CR>/za toggle fold, <CR>/gf/click open link',
   '  file:   e / :MhEditFile enable edit (with confirm), q close readonly tab',
@@ -2205,7 +2247,7 @@ local function render_queue_popup(pop)
       border = 'rounded',
       title = (' Queue (%d) '):format(#items),
       title_pos = 'center',
-      footer = ' <CR>/s Şimdi Gönder · d Sil · q Kapat ',
+      footer = ' <CR>/s Şimdi Gönder · d Sil · C Temizle · q Kapat ',
       footer_pos = 'center',
     })
   end
@@ -2245,7 +2287,7 @@ local function open_queue(tab)
     border = 'rounded',
     title = (' Queue (%d) '):format(#items),
     title_pos = 'center',
-    footer = ' <CR>/s Şimdi Gönder · d Sil · q Kapat ',
+    footer = ' <CR>/s Şimdi Gönder · d Sil · C Temizle · q Kapat ',
     footer_pos = 'center',
   })
   vim.wo[win][0].cursorline = true
@@ -2288,6 +2330,18 @@ local function open_queue(tab)
     end)
   end
 
+  local function clear_items()
+    local tid = tab_id(tab)
+    close_queue_popup()
+    rpc.repl_queue_clear(tid, {}, function(err)
+      if err then
+        notify(err.message or tostring(err), vim.log.levels.ERROR)
+      else
+        notify('Queue cleared', vim.log.levels.INFO)
+      end
+    end)
+  end
+
   local function dismiss()
     close_queue_popup()
     focus_prompt_window()
@@ -2299,10 +2353,23 @@ local function open_queue(tab)
   for _, lhs in ipairs({ 'd', 'x' }) do
     vim.keymap.set('n', lhs, logger.wrap('queue drop', drop_item), { buffer = buf, silent = true, nowait = true })
   end
+  vim.keymap.set('n', 'C', logger.wrap('queue clear', clear_items), { buffer = buf, silent = true, nowait = true })
   for _, lhs in ipairs({ 'q', '<Esc>', '<Space>q' }) do
     vim.keymap.set('n', lhs, logger.wrap('queue close', dismiss), { buffer = buf, silent = true, nowait = true })
   end
   return true
+end
+
+local function clear_queue()
+  local tab = current_tab()
+  rpc.repl_queue_clear(tab_id(tab), {}, function(err)
+    if err then
+      notify(err.message or tostring(err), vim.log.levels.ERROR)
+    else
+      close_queue_popup()
+      notify('Queue cleared', vim.log.levels.INFO)
+    end
+  end)
 end
 
 map('<Space>h', open_sessions, 'saved sessions')
@@ -2390,6 +2457,7 @@ command('MhTerm', toggle_terminal, 'toggle the floating terminal')
 command('MhPalette', open_palette, 'open the command palette')
 command('MhSessions', open_sessions, 'browse saved sessions')
 command('MhQueue', open_queue, 'manage queued prompts (send now or drop)')
+command('MhQueueClear', clear_queue, 'clear queued prompts')
 command('MhUiLog', show_ui_log, 'show the Neovim UI log')
 command('MhClose', close_active, 'close the sidebar, menu, help or log')
 command('MhExit', quit_ui, 'quit the mini-harness UI')
@@ -2468,6 +2536,7 @@ _G.mini_harness = {
   palette = palette,
   open_sessions = open_sessions,
   open_queue = open_queue,
+  clear_queue = clear_queue,
   open_dashboard = open_dashboard,
   layout = ensure_layout,
   layouts = layouts,

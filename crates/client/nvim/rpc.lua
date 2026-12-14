@@ -269,6 +269,13 @@ function M.repl_submit_now(tab, text, cb)
   return M.request_tab('repl/submit', tab, { text = text or '', now = true }, cb)
 end
 
+function M.repl_steer(tab, text, cb)
+  if type(text) == 'table' then
+    return M.request_tab('repl/steer', tab, text, cb)
+  end
+  return M.request_tab('repl/steer', tab, { text = text or '' }, cb)
+end
+
 function M.repl_queue_send_now(tab, id, cb)
   local params = type(id) == 'table' and id or { id = id }
   return M.request_tab('repl/queue_send_now', tab, params, cb)
@@ -277,6 +284,10 @@ end
 function M.repl_queue_drop(tab, id, cb)
   local params = type(id) == 'table' and id or { id = id }
   return M.request_tab('repl/queue_drop', tab, params, cb)
+end
+
+function M.repl_queue_clear(tab, params, cb)
+  return M.request_tab('repl/queue_clear', tab, params or {}, cb)
 end
 
 function M.repl_cancel(tab, params, cb)
@@ -543,8 +554,10 @@ M.methods = {
   ['tab/close'] = M.tab_close,
   ['tab/focus'] = M.tab_focus,
   ['repl/submit'] = M.repl_submit,
+  ['repl/steer'] = M.repl_steer,
   ['repl/queue_send_now'] = M.repl_queue_send_now,
   ['repl/queue_drop'] = M.repl_queue_drop,
+  ['repl/queue_clear'] = M.repl_queue_clear,
   ['repl/cancel'] = M.repl_cancel,
   ['repl/complete'] = M.repl_complete,
   ['approval/decide'] = M.approval_decide,

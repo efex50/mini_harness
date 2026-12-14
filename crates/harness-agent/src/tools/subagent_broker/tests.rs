@@ -714,12 +714,13 @@ async fn broker_message_rpc_delivers_to_descendant_and_blocks_sibling() {
         parent_task: Some(parent.id()),
         depth: 1,
     };
-    let (id3, q3) = tcp_client
-        .send_message_tcp(child.id(), "parent", "queue", "tcp follow-up")
+    let (id3, q3, mode) = tcp_client
+        .send_message_tcp(child.id(), "parent", "interrupt", "tcp follow-up")
         .await
         .unwrap();
     assert_eq!(id3, 3);
     assert_eq!(q3, 3);
+    assert_eq!(mode.as_deref(), Some("queued"));
 
     // Unrelated sibling is rejected as unauthorized.
     let sibling_client = BrokerClient {
@@ -729,7 +730,7 @@ async fn broker_message_rpc_delivers_to_descendant_and_blocks_sibling() {
         depth: 1,
     };
     let err = sibling_client
-        .send_message(child.id(), "sibling", "steer", "hijack")
+        .send_message(child.id(), "sibling", "interrupt", "hijack")
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unauthorized"), "{err}");

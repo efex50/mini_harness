@@ -184,12 +184,18 @@ impl UiActor {
             self.main_event(id, MainEvent::ApprovalRequest(approval));
         }
         self.tab_notice(id, NoticeLevel::Info, "attached to the main agent");
-        let pending = self
+        let pending: Vec<String> = self
             .state
             .tabs
             .get_mut(id)
-            .and_then(|t| t.pending_prompt.take());
-        if let Some(text) = pending {
+            .map(|t| t.drain_pending_prompts())
+            .unwrap_or_default();
+        if !pending.is_empty() {
+            let text = if pending.len() == 1 {
+                pending[0].clone()
+            } else {
+                format_queued_prompts(&pending)
+            };
             self.main_send_prompt(id, text);
         }
         self.main_status(id, None);
@@ -421,43 +427,61 @@ impl UiActor {
     fn main_send_prompt(&mut self, id: &str, text: String) {
         let inbound = self.inbound.clone();
         let tab_id = id.to_string();
-        let Some(tab) = self.state.tabs.get_mut(id) else {
-            return;
-        };
-        match tab.main.as_ref().and_then(|m| m.client.clone()) {
-            Some(client) => {
-                tab.tasks.retain(|t| !t.is_finished());
-                tab.tasks.push(tokio::spawn(async move {
-                    if let Err(err) = client.prompt(&text).await {
-                        let event = TabEvent::Output {
-                            label: "main/prompt".into(),
-                            lang: "",
-                            result: Err(redact_secrets(&format!("{err:#}"))),
-                        };
-                        let _ = inbound
-                            .send(Inbound::event(Event::Tab { tab: tab_id, event }))
-                            .await;
-                    }
-                }));
+        let pushed = {
+            let Some(tab) = self.state.tabs.get_mut(id) else {
+                return;
+            };
+            match tab.main.as_ref().and_then(|m| m.client.clone()) {
+                Some(client) => {
+                    tab.tasks.retain(|t| !t.is_finished());
+                    tab.tasks.push(tokio::spawn(async move {
+                        if let Err(err) = client.prompt(&text).await {
+                            let event = TabEvent::Output {
+                                label: "main/prompt".into(),
+                                lang: "",
+                                result: Err(redact_secrets(&format!("{err:#}"))),
+                            };
+                            let _ = inbound
+                                .send(Inbound::event(Event::Tab { tab: tab_id, event }))
+                                .await;
+                        }
+                    }));
+                    None
+                }
+                None => Some(tab.pending_queue_push(text)),
             }
-            None => {
-                tab.pending_prompt = Some(text);
-                self.connect_main(id);
+        };
+        if let Some(result) = pushed {
+            match result {
+                Ok(_) => {
+                    self.connect_main(id);
+                    self.emit_queue_status(id);
+                }
+                Err(msg) => self.tab_notice(id, NoticeLevel::Warn, msg),
             }
         }
     }
 
     pub(super) fn main_cancel(&mut self, id: &str) {
-        let Some(tab) = self.state.tabs.get_mut(id) else {
-            return;
+        let client = {
+            let Some(tab) = self.state.tabs.get_mut(id) else {
+                return;
+            };
+            tab.pending_queue.clear();
+            tab.main.as_ref().and_then(|m| m.client.clone())
         };
-        tab.pending_prompt = None;
-        if let Some(client) = tab.main.as_ref().and_then(|m| m.client.clone()) {
-            tab.tasks.push(tokio::spawn(async move {
+        self.sync_queue_status(id);
+        if let Some(client) = client {
+            let task = tokio::spawn(async move {
                 if let Err(err) = client.cancel().await {
                     tracing::warn!(target: "mh::bridge", "main/cancel failed: {err:#}");
                 }
-            }));
+            });
+            if let Some(tab) = self.state.tabs.get_mut(id) {
+                tab.tasks.push(task);
+            } else {
+                task.abort();
+            }
         }
     }
 

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use clap::Parser;
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::inbox::{AgentInbox, InboxKind, InboxMessage, format_merged_prompt};
 use harness_core::net_policy::NetPolicy;
 use harness_diag::{CaptureHandle, Diag, LogStore};
 use repl_core::{
@@ -102,7 +103,7 @@ const DEFAULT_SESSION_LIMIT: usize = 50;
 const MAX_SESSION_LIMIT: usize = 200;
 /// Background quota polling cadence (admin connected only). The server caches for 60 s too.
 const QUOTA_POLL_INTERVAL: Duration = Duration::from_secs(120);
-const TAB_METHODS: [&str; 56] = [
+const TAB_METHODS: [&str; 58] = [
     "settings/get",
     "settings/update",
     "accounts/usage",
@@ -113,8 +114,10 @@ const TAB_METHODS: [&str; 56] = [
     "tab/close",
     "tab/focus",
     "repl/submit",
+    "repl/steer",
     "repl/queue_send_now",
     "repl/queue_drop",
+    "repl/queue_clear",
     "repl/cancel",
     "repl/complete",
     "approval/decide",
@@ -162,6 +165,11 @@ const TAB_METHODS: [&str; 56] = [
 ];
 
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
+/// Maximum queued prompts (session inbox + pending bridge queue) per tab.
+const MAX_PENDING_QUEUE: usize = 32;
+/// Synthetic queue ids used by the UI to address bridge-local and inbox items.
+const INBOX_QUEUE_ID_BASE: u64 = 1_000_000_000_000;
+const PENDING_QUEUE_ID_BASE: u64 = 2_000_000_000_000;
 const MAX_REASON_BYTES: usize = 1024;
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 const MAX_APPROVALS: usize = 64;
@@ -575,7 +583,12 @@ struct TabState {
     /// Ordinal of the latest `SendPrompt`, as the core counts turns.
     turn: u64,
     turn_started_at: Option<Instant>,
-    pending_prompt: Option<String>,
+    /// Prompt queued while the tab is connecting, compacting or busy without a session inbox.
+    pending_queue: VecDeque<String>,
+    /// Session inbox shared with every AcpSession opened for this tab.
+    inbox: Arc<AgentInbox>,
+    /// Last queue length reported in status/update, to notice auto-drain changes.
+    last_queue_len: usize,
     done_tx: Option<mpsc::UnboundedSender<(u64, Result<String, String>)>>,
     tasks: Vec<JoinHandle<()>>,
     approvals: BTreeMap<u64, TabApproval>,

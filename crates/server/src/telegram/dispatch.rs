@@ -56,31 +56,75 @@ const MODE_USAGE: &str = "<code>/mode main &lt;ask|auto-safe|auto-all|full-auto&
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedCommand {
     Status,
-    Workers { group: Option<String> },
+    Workers {
+        group: Option<String>,
+    },
     Tasks,
-    Task { id: String },
+    Task {
+        id: String,
+    },
     Approvals,
     Token,
     Cancel,
-    Mode { args: String },
-    Accounts { args: String },
-    Role { args: String },
-    Update { args: String },
-    Bugs { args: String },
-    Project { args: String },
-    Projects { args: String },
-    Yolo { args: String },
-    ChannelToken { args: String },
+    Mode {
+        args: String,
+    },
+    Accounts {
+        args: String,
+    },
+    Role {
+        args: String,
+    },
+    Update {
+        args: String,
+    },
+    Bugs {
+        args: String,
+    },
+    Project {
+        args: String,
+    },
+    Projects {
+        args: String,
+    },
+    Yolo {
+        args: String,
+    },
+    ChannelToken {
+        args: String,
+    },
     Chats,
-    RevokeChat { args: String },
-    AllowUser { args: String },
-    RevokeUser { args: String },
+    RevokeChat {
+        args: String,
+    },
+    AllowUser {
+        args: String,
+    },
+    RevokeUser {
+        args: String,
+    },
     Users,
-    Run { worker_id: String, task: String },
-    Exec { worker_id: String, command: String },
-    Ask { prompt: String },
-    Steer { text: String },
-    Queue { args: String },
+    Run {
+        worker_id: String,
+        task: String,
+    },
+    Exec {
+        worker_id: String,
+        command: String,
+    },
+    Ask {
+        prompt: String,
+    },
+    Steer {
+        text: String,
+    },
+    /// Urgent steer (`/steer! <text>` or `/interrupt <text>`): cancels a busy Main Agent turn.
+    Interrupt {
+        text: String,
+    },
+    Queue {
+        args: String,
+    },
     Ignore,
 }
 
@@ -95,6 +139,7 @@ impl TelegramCommand for ParsedCommand {
             ParsedCommand::Token => CommandKind::Token,
             ParsedCommand::Cancel => CommandKind::Cancel,
             ParsedCommand::Steer { .. } => CommandKind::Steer,
+            ParsedCommand::Interrupt { .. } => CommandKind::Interrupt,
             ParsedCommand::Queue { .. } => CommandKind::Queue,
             ParsedCommand::Mode { .. } => CommandKind::Mode,
             ParsedCommand::Accounts { .. } => CommandKind::Accounts,
@@ -224,6 +269,7 @@ fn required_level(cmd: &ParsedCommand) -> AdminLevel {
         | ParsedCommand::Exec { .. }
         | ParsedCommand::Cancel
         | ParsedCommand::Steer { .. }
+        | ParsedCommand::Interrupt { .. }
         | ParsedCommand::Queue { .. } => AdminLevel::Operator,
         ParsedCommand::Bugs { args } => match bugs_cmd::parse_bugs_args(args) {
             Ok(BugsCommand::Fix { .. } | BugsCommand::Close { .. } | BugsCommand::Auto { .. }) => {
@@ -318,6 +364,15 @@ pub fn parse_message_command(
         .strip_prefix('/')
         .filter(|rest| !has_own_media || rest.starts_with("ask"))
     {
+        // Telegram command names cannot contain `!`, so `/steer! <text>` never reaches the
+        // command table: recognise it from the raw text.
+        if let Some(head) = after_slash.get(..6)
+            && head.eq_ignore_ascii_case("steer!")
+        {
+            return ParsedCommand::Interrupt {
+                text: after_slash[6..].trim().to_string(),
+            };
+        }
         let mut split = after_slash.splitn(2, char::is_whitespace);
         let head = split.next().unwrap_or("");
         let rest = split.next().unwrap_or("").trim();
@@ -345,6 +400,9 @@ pub fn parse_message_command(
             Some(CommandKind::Token) => ParsedCommand::Token,
             Some(CommandKind::Cancel) => ParsedCommand::Cancel,
             Some(CommandKind::Steer) => ParsedCommand::Steer {
+                text: rest.trim().to_string(),
+            },
+            Some(CommandKind::Interrupt) => ParsedCommand::Interrupt {
                 text: rest.trim().to_string(),
             },
             Some(CommandKind::Queue) => ParsedCommand::Queue {
@@ -774,6 +832,9 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
         }
         ParsedCommand::Steer { text } => {
             handle_steer(hub, &principal, &msg, reply_to, text).await;
+        }
+        ParsedCommand::Interrupt { text } => {
+            handle_interrupt(hub, &principal, &msg, reply_to, text).await;
         }
         ParsedCommand::Queue { args } => {
             handle_queue(hub, &principal, reply_to, &args).await;
@@ -1873,6 +1934,114 @@ async fn handle_steer(
     tokio::spawn(async move {
         run_agent_prompt(&hub_clone, principal_clone, msg_id, prompt_text).await;
     });
+}
+
+/// `/steer! <text>` / `/interrupt <text>`: stop the Main Agent's running turn and process the
+/// message next. Idle: behaves like a normal prompt.
+async fn handle_interrupt(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    msg: &Message,
+    reply_to: Option<i64>,
+    text: String,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        let _ = hub
+            .send_html(
+                principal.chat_id,
+                principal.thread_id,
+                reply_to,
+                "Usage: <code>/steer! &lt;mesaj&gt;</code> veya <code>/interrupt &lt;mesaj&gt;</code> — mevcut turu durdurur ve mesaji hemen isler.".to_string(),
+                None,
+            )
+            .await;
+        return;
+    }
+    let Some(main) = routed_main(hub) else {
+        let _ = hub
+            .send_html(
+                principal.chat_id,
+                principal.thread_id,
+                reply_to,
+                "❌ Interrupt yalnizca Main Agent rotasinda kullanilabilir.".to_string(),
+                None,
+            )
+            .await;
+        return;
+    };
+    let (_backlog, events_rx) = main.subscribe(None);
+    let prev_origin =
+        hub.set_main_turn_origin(principal.chat_id, principal.thread_id, Some(msg.message_id));
+    match main
+        .interrupt(
+            trimmed,
+            principal.admin_principal(),
+            "telegram",
+            Some(principal.chat_id),
+        )
+        .await
+    {
+        Ok(crate::main_agent::PromptOutcome::Started) => {
+            hub.core.audit.ok(
+                "tg.agent.interrupt",
+                principal.audit_actor(),
+                None,
+                json!({ "chat_id": principal.chat_id, "route": "main", "outcome": "started" }),
+            );
+            let Some(turn) =
+                post_placeholder(hub, principal, msg.message_id, InteractionKind::MainCancel).await
+            else {
+                return;
+            };
+            let agent = Arc::clone(main.agent());
+            Box::pin(stream_turn(
+                hub,
+                principal,
+                msg.message_id,
+                agent,
+                events_rx,
+                turn,
+                false,
+            ))
+            .await;
+        }
+        Ok(crate::main_agent::PromptOutcome::Queued { id, .. }) => {
+            hub.restore_main_turn_origin(principal.chat_id, prev_origin);
+            hub.core.audit.ok(
+                "tg.agent.interrupt",
+                principal.audit_actor(),
+                None,
+                json!({
+                    "chat_id": principal.chat_id,
+                    "route": "main",
+                    "outcome": "interrupted",
+                    "id": id,
+                }),
+            );
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    reply_to,
+                    "⚡ mesaj en öne alındı, çalışan tur durduruluyor".to_string(),
+                    None,
+                )
+                .await;
+        }
+        Err(err) => {
+            hub.restore_main_turn_origin(principal.chat_id, prev_origin);
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    reply_to,
+                    format!("❌ {}", hub.safe_html(&err.to_string())),
+                    None,
+                )
+                .await;
+        }
+    }
 }
 
 async fn handle_queue(

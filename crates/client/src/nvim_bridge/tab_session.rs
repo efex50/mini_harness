@@ -62,6 +62,7 @@ impl UiActor {
         };
         let inbound = self.inbound.clone();
         let tab_id = id.to_string();
+        let inbox = Arc::clone(&tab.inbox);
         tab.tasks.push(tokio::spawn(async move {
             let usable = pinned.map_or(Ok(()), |(name, family)| {
                 accounts::check_account(store.as_ref(), family, &name)
@@ -69,7 +70,10 @@ impl UiActor {
             let event = match usable {
                 Err(err) => TabEvent::Failed(err),
                 Ok(()) => {
-                    let connect = switcher.connect_initial(&spec.guard);
+                    let connect = crate::tools::with_inbox(
+                        Some(inbox),
+                        switcher.connect_initial(&spec.guard),
+                    );
                     match with_escalation_context(Some(escalation), connect).await {
                         Ok(session) => {
                             let info = session_info(&session).await;
@@ -123,38 +127,288 @@ impl UiActor {
     }
 
     pub(super) fn send_tab_prompt(&mut self, id: &str, text: String) -> Option<SessionEvent> {
-        let tab = self.state.tabs.get_mut(id)?;
-        tab.turn += 1;
-        if tab.spec.is_none() {
-            return Some(SessionEvent::Error {
-                turn: tab.turn,
-                message: "no agent session; restart `ui` without --no-connect".into(),
-            });
+        enum SendAction {
+            Start(String),
+            Queued { connect: bool, len: usize },
+            Full,
         }
-        if tab.compacting {
-            // Sent once the compaction has finished.
-            tab.pending_prompt = Some(text);
-        } else if tab.session.is_some() {
-            self.start_tab_turn(id, text);
-        } else {
-            tab.pending_prompt = Some(text);
-            self.connect_tab(id);
+        let action = {
+            let tab = self.state.tabs.get_mut(id)?;
+            tab.turn += 1;
+            if tab.spec.is_none() {
+                return Some(SessionEvent::Error {
+                    turn: tab.turn,
+                    message: "no agent session; restart `ui` without --no-connect".into(),
+                });
+            }
+            if tab.compacting || tab.connecting || tab.session.is_none() {
+                if tab.pending_queue.len() >= MAX_PENDING_QUEUE {
+                    SendAction::Full
+                } else {
+                    tab.pending_queue.push_back(text);
+                    SendAction::Queued {
+                        connect: tab.session.is_none() && !tab.connecting,
+                        len: tab.pending_queue.len(),
+                    }
+                }
+            } else {
+                SendAction::Start(text)
+            }
+        };
+        match action {
+            SendAction::Start(text) => {
+                self.start_tab_turn(id, text);
+            }
+            SendAction::Queued { connect, len } => {
+                if len > 1 {
+                    self.tab_notice(
+                        id,
+                        NoticeLevel::Info,
+                        format!("Queued ({len}/{MAX_PENDING_QUEUE})"),
+                    );
+                }
+                if connect {
+                    self.connect_tab(id);
+                }
+                self.sync_queue_status(id);
+            }
+            SendAction::Full => {
+                self.tab_notice(
+                    id,
+                    NoticeLevel::Warn,
+                    format!(
+                        "Queue is full ({MAX_PENDING_QUEUE}); wait for the turn to end or clear it with :MhQueueClear"
+                    ),
+                );
+            }
         }
         None
     }
 
     pub(super) fn cancel_tab_turn(&mut self, id: &str) -> Option<SessionEvent> {
-        let tab = self.state.tabs.get_mut(id)?;
-        // A prompt still waiting for the connection was never sent.
-        if tab.pending_prompt.take().is_some() {
-            return Some(SessionEvent::Interrupted { turn: tab.turn });
+        let (interrupted, session) = {
+            let Some(tab) = self.state.tabs.get_mut(id) else {
+                return None;
+            };
+            // A prompt still waiting for the connection was never sent.
+            let unsent = tab.session.is_none() || tab.turn_started_at.is_none();
+            let mut interrupted = None;
+            if unsent {
+                let had = !tab.pending_queue.is_empty();
+                tab.pending_queue.clear();
+                if let Some(session) = &tab.session
+                    && let Some(inbox) = session.inbox()
+                {
+                    inbox.clear();
+                }
+                if had {
+                    interrupted = Some(tab.turn);
+                }
+            }
+            let session = if interrupted.is_some() {
+                None
+            } else {
+                tab.session.clone()
+            };
+            (interrupted, session)
+        };
+        if let Some(turn) = interrupted {
+            self.sync_queue_status(id);
+            return Some(SessionEvent::Interrupted { turn });
         }
-        if let Some(session) = tab.session.clone() {
-            tab.tasks.push(tokio::spawn(async move {
+        if let Some(session) = session {
+            let task = tokio::spawn(async move {
                 let _ = session.cancel().await;
-            }));
+            });
+            if let Some(tab) = self.state.tabs.get_mut(id) {
+                tab.tasks.push(task);
+            } else {
+                task.abort();
+            }
         }
         None
+    }
+
+    /// Queues or steers a prompt while the core is busy (or falls back to the bridge queue).
+    /// Returns `false` when the prompt should start a regular turn through the core.
+    pub(super) fn intercept_tab_prompt(&mut self, id: &str, text: String, steer: bool) -> bool {
+        enum Route {
+            Inbox(Arc<AgentInbox>),
+            Pending,
+            Full,
+        }
+        let route = {
+            let Some(tab) = self.state.tabs.get_mut(id) else {
+                return false;
+            };
+            let core_busy = tab.core.state() != CoreState::Idle;
+            if tab.spec.is_none() || (!core_busy && tab.pending_queue.is_empty()) {
+                return false;
+            }
+            if tab.effective_queue_len() >= MAX_PENDING_QUEUE {
+                Route::Full
+            } else if core_busy
+                && tab.pending_queue.is_empty()
+                && !tab.compacting
+                && !tab.connecting
+                && let Some(inbox) = tab.session.as_ref().and_then(|s| s.inbox())
+            {
+                Route::Inbox(inbox)
+            } else {
+                Route::Pending
+            }
+        };
+        match route {
+            Route::Full => {
+                self.tab_notice(
+                    id,
+                    NoticeLevel::Warn,
+                    format!(
+                        "Queue is full ({MAX_PENDING_QUEUE}); wait for the turn to end or clear it with :MhQueueClear"
+                    ),
+                );
+                true
+            }
+            Route::Inbox(inbox) => {
+                let kind = if steer {
+                    InboxKind::Steer
+                } else {
+                    InboxKind::Queued
+                };
+                match inbox.push("user", kind, text.clone()) {
+                    Ok(_) => {
+                        let len = self
+                            .state
+                            .tabs
+                            .get(id)
+                            .map_or(0, TabState::effective_queue_len);
+                        self.emit(id, ReplEvent::HistoryAppend(text));
+                        self.tab_notice(
+                            id,
+                            NoticeLevel::Info,
+                            if steer {
+                                "Steer queued".to_string()
+                            } else {
+                                format!("Queued ({len}/{MAX_PENDING_QUEUE})")
+                            },
+                        );
+                        self.emit_queue_status(id);
+                        true
+                    }
+                    Err(err) => {
+                        let msg = redact_secrets(&err.to_string());
+                        self.tab_notice(id, NoticeLevel::Warn, msg);
+                        true
+                    }
+                }
+            }
+            Route::Pending => {
+                let pushed = self
+                    .state
+                    .tabs
+                    .get_mut(id)
+                    .map(|tab| tab.pending_queue_push(text.clone()));
+                match pushed {
+                    Some(Ok(_)) => {
+                        let len = self
+                            .state
+                            .tabs
+                            .get(id)
+                            .map_or(0, TabState::effective_queue_len);
+                        self.emit(id, ReplEvent::HistoryAppend(text));
+                        self.tab_notice(
+                            id,
+                            NoticeLevel::Info,
+                            if steer {
+                                "Steer queued".to_string()
+                            } else {
+                                format!("Queued ({len}/{MAX_PENDING_QUEUE})")
+                            },
+                        );
+                        self.emit_queue_status(id);
+                        true
+                    }
+                    Some(Err(msg)) => {
+                        self.tab_notice(id, NoticeLevel::Warn, msg);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// Drains messages left in the session inbox or bridge queue after a turn ended.
+    pub(super) fn after_tab_turn(&mut self, id: &str) {
+        let Some(tab) = self.state.tabs.get(id) else {
+            return;
+        };
+        let skip = tab.main.is_some() || tab.core.state() != CoreState::Idle;
+        if skip {
+            self.sync_queue_status(id);
+            return;
+        }
+        let (pending_texts, inbox_msgs) = {
+            let Some(tab) = self.state.tabs.get_mut(id) else {
+                return;
+            };
+            let pending = tab.drain_pending_prompts();
+            let inbox = tab
+                .session
+                .as_ref()
+                .and_then(|s| s.inbox())
+                .map(|inbox| inbox.read_all())
+                .unwrap_or_default();
+            (pending, inbox)
+        };
+        let merged = if inbox_msgs.is_empty() {
+            (!pending_texts.is_empty()).then(|| format_queued_prompts(&pending_texts))
+        } else {
+            let mut all: Vec<InboxMessage> = pending_texts
+                .into_iter()
+                .enumerate()
+                .map(|(idx, text)| InboxMessage {
+                    id: idx as u64 + 1,
+                    from: "user".to_string(),
+                    kind: InboxKind::Queued,
+                    text,
+                    ts: 0,
+                    untrusted_data: false,
+                })
+                .collect();
+            let start_id = all.len() as u64 + 1;
+            let max_inbox_id = inbox_msgs.iter().map(|m| m.id).max().unwrap_or(0);
+            let offset = (start_id + max_inbox_id).max(start_id);
+            for mut msg in inbox_msgs {
+                msg.id = msg.id.saturating_add(offset);
+                all.push(msg);
+            }
+            Some(format_merged_prompt(&all))
+        };
+        if let Some(merged) = merged {
+            self.feed(id, CoreInput::Cmd(ReplCommand::Submit(merged)));
+        }
+        self.sync_queue_status(id);
+    }
+
+    /// Starts the oldest queued prompt once the tab is ready; the rest wait for turn end.
+    pub(super) fn start_pending_front(&mut self, id: &str) {
+        let next = {
+            let Some(tab) = self.state.tabs.get_mut(id) else {
+                return;
+            };
+            let Some(text) = tab.take_pending_front() else {
+                return;
+            };
+            (tab.core.state() == CoreState::Idle, text)
+        };
+        let (core_idle, text) = next;
+        if core_idle {
+            self.feed(id, CoreInput::Cmd(ReplCommand::Submit(text)));
+        } else {
+            self.start_tab_turn(id, text);
+        }
+        self.sync_queue_status(id);
     }
 
     /// Mirrors each tab's permission mode into its session, including during a turn.
@@ -232,7 +486,6 @@ impl UiActor {
                 tab.session = Some(session);
                 tab.info = info;
                 let prev_status = tab.status.clone();
-                let queued = tab.pending_prompt.take();
                 self.sync_tab(id);
                 if self
                     .state
@@ -249,13 +502,13 @@ impl UiActor {
                 if let Some(mode) = resumed {
                     self.replay_resumed(id, mode);
                 }
-                if let Some(text) = queued {
-                    self.start_tab_turn(id, text);
-                }
+                self.start_pending_front(id);
+                self.sync_queue_status(id);
             }
             TabEvent::Failed(err) => {
                 tab.connecting = false;
-                tab.pending_prompt = None;
+                tab.pending_queue.clear();
+                tab.inbox.clear();
                 let prev_status = tab.status.clone();
                 tracing::error!(
                     target: "mh::bridge",
@@ -330,6 +583,7 @@ impl UiActor {
                 }
                 self.update_tab_activity(id, Some(None), Some(None), true);
                 self.feed(id, CoreInput::Session(event));
+                self.after_tab_turn(id);
             }
             TabEvent::Info(Ok(info)) => {
                 tab.info = info;
@@ -482,6 +736,7 @@ impl UiActor {
         if activity_tool_update.is_some() || activity_plan_update.is_some() {
             self.update_tab_activity(id, activity_tool_update, activity_plan_update, false);
         }
+        self.sync_queue_status(id);
     }
 
     pub(super) fn update_tab_activity(

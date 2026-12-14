@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::acp::types::{
@@ -24,7 +24,7 @@ use crate::tools::browser::{BROWSER_TOOL, BrowserSlot};
 use crate::tools::container::{CONTAINER_RUN_TOOL, run_container_tool, workspace_project_id};
 use crate::tools::design::DesignCapture;
 use crate::tools::edit::{EditArgs, run_edit_skill, write_atomic, write_atomic_skill};
-use crate::tools::inbox::{run_inbox, with_inbox};
+use crate::tools::inbox::{MessageMode, run_inbox, with_inbox};
 use crate::tools::knowledge::{run_knowledge, with_knowledge_sink};
 use crate::tools::read::read_raw_slice;
 use crate::tools::scope::run_scope_request_for;
@@ -37,7 +37,11 @@ use crate::tools::{
     KnowledgeSink, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL,
     TgReplySink, ToolResult, WorkspaceGuard, execute_tool_with_allowed,
 };
-use harness_core::inbox::{AgentInbox, format_redacted_preview, format_steer_injection};
+use harness_core::inbox::{
+    AgentInbox, InboxKind, format_merged_prompt, format_redacted_preview, format_steer_injection,
+    render_message_body,
+};
+use harness_core::sync::lock_or_recover;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
@@ -103,6 +107,12 @@ const STRICT_BLOCKED_CLIENT_METHODS: &[&str] = &[
     "terminal/release",
 ];
 
+#[derive(Default)]
+struct InboxTurn {
+    interrupt: Weak<Notify>,
+    pending_interrupts: Vec<u64>,
+}
+
 pub struct CallbackHandler {
     guard: WorkspaceGuard,
     terminals: Arc<TerminalManager>,
@@ -128,6 +138,7 @@ pub struct CallbackHandler {
     tg_reply: Option<Arc<dyn TgReplySink>>,
     knowledge: Option<Arc<dyn KnowledgeSink>>,
     inbox: Option<Arc<AgentInbox>>,
+    inbox_turn: StdMutex<InboxTurn>,
     turn_assistant_buf: Arc<Mutex<String>>,
     history_recorder: Option<(HistoryStore, Arc<RwLock<String>>)>,
     subagent_depth: usize,
@@ -190,6 +201,7 @@ impl CallbackHandler {
             tg_reply: None,
             knowledge: None,
             inbox: None,
+            inbox_turn: StdMutex::default(),
             turn_assistant_buf,
             history_recorder,
             subagent_depth,
@@ -308,8 +320,16 @@ impl CallbackHandler {
 
     /// Attaches an explicit session [`AgentInbox`] (`None` disables `inbox` and mid-turn steer
     /// injection).
-    pub fn with_inbox(mut self, inbox: Option<Arc<AgentInbox>>) -> Self {
-        if inbox.is_some() {
+    pub fn with_inbox(self, inbox: Option<Arc<AgentInbox>>) -> Self {
+        self.with_session_inbox(inbox, true)
+    }
+
+    pub(super) fn with_session_inbox(
+        mut self,
+        inbox: Option<Arc<AgentInbox>>,
+        offer_tool: bool,
+    ) -> Self {
+        if inbox.is_some() && offer_tool {
             self.extra_tools.insert(INBOX_TOOL);
         } else {
             self.extra_tools.remove(INBOX_TOOL);
@@ -324,6 +344,81 @@ impl CallbackHandler {
 
     pub fn inbox(&self) -> Option<Arc<AgentInbox>> {
         self.inbox.clone()
+    }
+
+    pub(super) fn open_inbox_turn(&self) -> Option<Arc<Notify>> {
+        if self.inbox.is_none() || self.broker_task.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let interrupt = Arc::new(Notify::new());
+        lock_or_recover(&self.inbox_turn, "acp-inbox-turn").interrupt = Arc::downgrade(&interrupt);
+        Some(interrupt)
+    }
+
+    pub(crate) fn deliver_inbox_message(
+        &self,
+        task_id: u64,
+        mode: MessageMode,
+        from: &str,
+        text: &str,
+    ) -> anyhow::Result<(u64, usize, MessageMode)> {
+        let mut turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
+        if self.broker_task.load(Ordering::SeqCst) != task_id {
+            anyhow::bail!("subagent task `{task_id}` no longer owns this session");
+        }
+        let inbox = self
+            .inbox
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("session inbox is disabled"))?;
+        if let MessageMode::Interrupt = mode
+            && let Some(interrupt) = turn.interrupt.upgrade()
+        {
+            let msg = inbox.push(from, InboxKind::Steer, text)?;
+            inbox.promote_to_front(msg.id);
+            turn.pending_interrupts.push(msg.id);
+            if turn.pending_interrupts.len() == 1 {
+                interrupt.notify_one();
+            }
+            return Ok((msg.id, inbox.len(), mode));
+        }
+        mode.enqueue(inbox, from, text)
+    }
+
+    pub(super) fn take_inbox_follow_up(&self, allow_queued: bool) -> Option<String> {
+        let inbox = self.inbox.as_deref()?;
+        let (items, interrupts) = {
+            let mut turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
+            if !allow_queued && turn.pending_interrupts.is_empty() {
+                return None;
+            }
+            (
+                inbox.read_all(),
+                std::mem::take(&mut turn.pending_interrupts),
+            )
+        };
+        if items.is_empty() {
+            return None;
+        }
+        if interrupts.is_empty() {
+            return Some(format_merged_prompt(&items));
+        }
+        let (urgent, queued): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|msg| interrupts.contains(&msg.id));
+        let mut parts: Vec<_> = urgent
+            .iter()
+            .map(|msg| {
+                format!(
+                    "[interrupt from={}]\n{}",
+                    msg.from,
+                    render_message_body(msg)
+                )
+            })
+            .collect();
+        if !queued.is_empty() {
+            parts.push(format_merged_prompt(&queued));
+        }
+        Some(parts.join("\n\n"))
     }
 
     /// Skills `skill_read` serves; only reachable when the tool is among the extra tools.
@@ -434,6 +529,8 @@ impl CallbackHandler {
     }
 
     pub fn set_broker_task(&self, id: u64) {
+        let mut turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
+        turn.interrupt = Weak::new();
         self.broker_task.store(id, Ordering::SeqCst);
     }
 
@@ -1500,13 +1597,19 @@ impl CallbackHandler {
     /// Appends pending `steer` inbox messages as a `<queued_messages>` block to any non-`inbox`
     /// tool call result so mid-turn steers are delivered immediately across all ACP backends.
     fn attach_pending_steers(&self, tool_name: &str, payload: &mut Value) {
-        if tool_name == INBOX_TOOL {
+        if tool_name == INBOX_TOOL || !self.extra_tools.contains(INBOX_TOOL) {
             return;
         }
         let Some(inbox) = &self.inbox else {
             return;
         };
-        let steers = inbox.drain_steers();
+        let steers = {
+            let turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
+            if !turn.pending_interrupts.is_empty() {
+                return;
+            }
+            inbox.drain_steers()
+        };
         if steers.is_empty() {
             return;
         }
@@ -1537,9 +1640,15 @@ impl CallbackHandler {
 
     /// `inbox` tool allowing the agent to peek or read pending queued/steer messages.
     fn handle_inbox(&self, name: String, arguments: &Value) -> Value {
-        let res = match &self.inbox {
-            Some(inbox) => run_inbox(inbox.as_ref(), arguments),
-            None => ToolResult::err("inbox is not enabled for this session"),
+        let res = {
+            let turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
+            match &self.inbox {
+                Some(_) if !turn.pending_interrupts.is_empty() => {
+                    ToolResult::ok("Pending messages will be delivered in the next turn.")
+                }
+                Some(inbox) => run_inbox(inbox.as_ref(), arguments),
+                None => ToolResult::err("inbox is not enabled for this session"),
+            }
         };
         let action = arguments
             .get("action")

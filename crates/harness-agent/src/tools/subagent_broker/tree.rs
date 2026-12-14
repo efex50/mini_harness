@@ -1,4 +1,6 @@
 use super::*;
+use crate::acp::callbacks::CallbackHandler;
+use crate::tools::inbox::MessageMode;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
@@ -34,6 +36,7 @@ pub(super) struct Node {
     pub(super) cancel: watch::Sender<bool>,
     pub(super) binding: Option<EscalationBinding>,
     pub(super) inbox: Option<Arc<harness_core::inbox::AgentInbox>>,
+    inbox_session: std::sync::Weak<CallbackHandler>,
 }
 
 /// Read-only view of one task.
@@ -139,6 +142,19 @@ impl Broker {
     pub fn bind_inbox(&self, id: u64, inbox: Arc<harness_core::inbox::AgentInbox>) {
         if let Some(node) = lock(&self.tree).nodes.get_mut(&id) {
             node.inbox = Some(inbox);
+            node.inbox_session = std::sync::Weak::new();
+        }
+    }
+
+    pub(crate) fn bind_session_inbox(
+        &self,
+        id: u64,
+        inbox: Arc<harness_core::inbox::AgentInbox>,
+        session: std::sync::Weak<CallbackHandler>,
+    ) {
+        if let Some(node) = lock(&self.tree).nodes.get_mut(&id) {
+            node.inbox = Some(inbox);
+            node.inbox_session = session;
         }
     }
 
@@ -154,7 +170,25 @@ impl Broker {
         kind: harness_core::inbox::InboxKind,
         text: &str,
     ) -> anyhow::Result<(u64, usize)> {
-        let inbox = {
+        let (id, queued, _) = self.deliver_inbox_message(
+            task_id,
+            caller_task,
+            from,
+            MessageMode::Normal(kind),
+            text,
+        )?;
+        Ok((id, queued))
+    }
+
+    pub(crate) fn deliver_inbox_message(
+        &self,
+        task_id: u64,
+        caller_task: Option<u64>,
+        from: &str,
+        mode: MessageMode,
+        text: &str,
+    ) -> anyhow::Result<(u64, usize, MessageMode)> {
+        let (inbox, session) = {
             let tree = lock(&self.tree);
             let Some(node) = tree.nodes.get(&task_id) else {
                 bail!("unknown broker task `{task_id}`");
@@ -176,12 +210,15 @@ impl Broker {
                     bail!("unauthorized: task `{caller}` is not an ancestor of task `{task_id}`");
                 }
             }
-            node.inbox
-                .clone()
-                .ok_or_else(|| anyhow!("subagent task `{task_id}` does not have an active inbox"))?
+            let inbox = node.inbox.clone().ok_or_else(|| {
+                anyhow!("subagent task `{task_id}` does not have an active inbox")
+            })?;
+            (inbox, node.inbox_session.upgrade())
         };
-        let msg = inbox.push(from, kind, text).map_err(|e| anyhow!("{e}"))?;
-        Ok((msg.id, inbox.len()))
+        match session {
+            Some(session) => session.deliver_inbox_message(task_id, mode, from, text),
+            None => mode.enqueue(&inbox, from, text),
+        }
     }
 
     /// Checks the budget, adds a task node and waits (never fails) for an execution permit.
@@ -265,6 +302,7 @@ impl Broker {
                 cancel,
                 binding: None,
                 inbox: None,
+                inbox_session: std::sync::Weak::new(),
             },
         );
         tree.prune();

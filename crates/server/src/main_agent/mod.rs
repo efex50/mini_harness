@@ -484,6 +484,11 @@ pub struct MainAgentHub {
     inbox: Arc<harness_core::inbox::AgentInbox>,
     /// In-memory per-message routing metadata (principal, source, Telegram chat, attachments).
     inbox_meta: Mutex<HashMap<u64, QueuedTurnMeta>>,
+    /// Inbox ids pushed by [`MainAgentHub::interrupt`]; rendered with an `[interrupt ...]` header.
+    interrupt_ids: Mutex<HashSet<u64>>,
+    /// Set by `interrupt` right before it cancels the running turn so the cancelled turn's
+    /// `turn_done` still triggers `drain_inbox_after_turn` (normally skipped on cancel).
+    interrupt_pending: std::sync::atomic::AtomicBool,
 }
 
 impl MainAgentHub {
@@ -695,6 +700,8 @@ impl MainAgentHub {
             fallback_backend,
             inbox,
             inbox_meta: Mutex::new(HashMap::new()),
+            interrupt_ids: Mutex::new(HashSet::new()),
+            interrupt_pending: std::sync::atomic::AtomicBool::new(false),
         });
         hub.agent.set_main_hub(Arc::downgrade(&hub));
         hub.spawn_forwarders();
@@ -1025,9 +1032,11 @@ impl MainAgentHub {
                         .and_then(Value::as_str)
                         .is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
                     let hub = Arc::clone(&hub);
+                    // An urgent interrupt cancels the turn on purpose: its message must still run.
+                    let interrupted = hub.interrupt_pending.swap(false, Ordering::SeqCst);
                     tokio::spawn(async move {
                         hub.maybe_compact().await;
-                        if !cancelled {
+                        if !cancelled || interrupted {
                             hub.drain_inbox_after_turn().await;
                         }
                     });
@@ -1208,6 +1217,7 @@ impl MainAgentHub {
     pub fn queue_clear(&self) -> usize {
         let cleared = self.inbox.clear();
         lock_or_recover(&self.inbox_meta, "main inbox meta").clear();
+        lock_or_recover(&self.interrupt_ids, "main interrupt ids").clear();
         if cleared > 0 {
             self.on_inbox_changed();
         }
@@ -1217,6 +1227,7 @@ impl MainAgentHub {
     pub fn queue_drop(&self, id: u64) -> Option<harness_core::inbox::InboxMessage> {
         let removed = self.inbox.drop_by_id(id);
         lock_or_recover(&self.inbox_meta, "main inbox meta").remove(&id);
+        lock_or_recover(&self.interrupt_ids, "main interrupt ids").remove(&id);
         if removed.is_some() {
             self.on_inbox_changed();
         }
@@ -1307,6 +1318,93 @@ impl MainAgentHub {
             harness_core::inbox::InboxKind::Steer,
         )
         .await
+    }
+
+    /// Urgent steer: if idle, starts a normal turn. If busy, puts the message at the *front*
+    /// of the inbox, cancels the running turn, and lets the post-turn drain start a new turn
+    /// with it (header `[interrupt from=...]`).
+    ///
+    /// Returns [`PromptOutcome::Started`] when idle, or [`PromptOutcome::Queued`] when the
+    /// running turn was interrupted. Never calls `start_or_enqueue` while holding `turn`.
+    pub async fn interrupt(
+        self: &Arc<Self>,
+        text: &str,
+        principal: AdminPrincipal,
+        source: &str,
+        reply_chat: Option<i64>,
+    ) -> Result<PromptOutcome, PromptError> {
+        if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
+            return Err(PromptError::Invalid(
+                "prompt must be 1..=262144 bytes".into(),
+            ));
+        }
+        let queued = {
+            let _writer = self.turn.lock().await;
+            if self.agent.status().busy {
+                let from = if principal.token_name.trim().is_empty() {
+                    source.to_string()
+                } else {
+                    format!("{source}:{}", principal.token_name)
+                };
+                // `Queued` (not `Steer`) so the dying turn's mid-turn injection cannot swallow it.
+                let msg = self
+                    .inbox
+                    .push(from, harness_core::inbox::InboxKind::Queued, text)
+                    .map_err(|e| PromptError::Invalid(e.to_string()))?;
+                self.inbox.promote_to_front(msg.id);
+                lock_or_recover(&self.interrupt_ids, "main interrupt ids").insert(msg.id);
+                lock_or_recover(&self.inbox_meta, "main inbox meta").insert(
+                    msg.id,
+                    QueuedTurnMeta {
+                        principal: principal.clone(),
+                        source: source.to_string(),
+                        reply_chat,
+                        attachments: Vec::new(),
+                    },
+                );
+                let actor = AuditActor::new("main")
+                    .token(principal.token_id.clone(), principal.token_name.clone());
+                self.core.audit.ok(
+                    "main.inbox.interrupt",
+                    actor,
+                    None,
+                    json!({
+                        "id": msg.id,
+                        "source": source,
+                        "preview": harness_core::inbox::format_redacted_preview(&msg, 80),
+                    }),
+                );
+                self.interrupt_pending.store(true, Ordering::SeqCst);
+                self.on_inbox_changed();
+                Some(msg.id)
+            } else {
+                None
+            }
+        };
+        let Some(id) = queued else {
+            return self
+                .start_or_enqueue(
+                    text,
+                    Vec::new(),
+                    principal,
+                    source,
+                    reply_chat,
+                    harness_core::inbox::InboxKind::Queued,
+                )
+                .await;
+        };
+        // `turn` is released here: cancel, then let the turn_done drain start the new turn.
+        let cancelled = self.cancel().await;
+        if !cancelled {
+            self.interrupt_pending.store(false, Ordering::SeqCst);
+            // The turn may have ended just before the cancel; make sure the message still runs.
+            self.drain_inbox_after_turn().await;
+        }
+        Ok(PromptOutcome::Queued {
+            id,
+            position: 1,
+            kind: harness_core::inbox::InboxKind::Queued,
+        })
     }
 
     /// A turn submitted from Telegram chat `chat_id`, remembered for scheduled replies.
@@ -1489,7 +1587,29 @@ impl MainAgentHub {
             }
         }
         self.on_inbox_changed();
-        let merged = harness_core::inbox::format_merged_prompt(&items);
+        let interrupt_ids: HashSet<u64> = {
+            let mut ids = lock_or_recover(&self.interrupt_ids, "main interrupt ids");
+            items
+                .iter()
+                .filter(|m| ids.remove(&m.id))
+                .map(|m| m.id)
+                .collect()
+        };
+        let merged = if interrupt_ids.is_empty() {
+            harness_core::inbox::format_merged_prompt(&items)
+        } else {
+            items
+                .iter()
+                .map(|m| {
+                    if interrupt_ids.contains(&m.id) {
+                        format!("[interrupt from={}]\n{}", m.from, m.text)
+                    } else {
+                        harness_core::inbox::format_merged_prompt(std::slice::from_ref(m))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
         if merged.trim().is_empty() {
             return;
         }

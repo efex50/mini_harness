@@ -360,8 +360,7 @@ impl BrokerClient {
         )
         .await
     }
-    /// Sends a queued or immediate steer message to a running forwarded subagent task on the root
-    /// broker.
+    /// Sends a queued, steer, or interrupt message to a forwarded subagent task on the root broker.
     pub async fn send_message(
         &self,
         task_id: u64,
@@ -369,6 +368,19 @@ impl BrokerClient {
         mode: &str,
         prompt: &str,
     ) -> anyhow::Result<(u64, usize)> {
+        let (id, queued, _) = self
+            .send_message_with_mode(task_id, from, mode, prompt)
+            .await?;
+        Ok((id, queued))
+    }
+
+    pub(crate) async fn send_message_with_mode(
+        &self,
+        task_id: u64,
+        from: &str,
+        mode: &str,
+        prompt: &str,
+    ) -> anyhow::Result<(u64, usize, Option<String>)> {
         #[cfg(unix)]
         {
             let stream = tokio::net::UnixStream::connect(&self.sock)
@@ -390,7 +402,7 @@ impl BrokerClient {
         from: &str,
         mode: &str,
         prompt: &str,
-    ) -> anyhow::Result<(u64, usize)> {
+    ) -> anyhow::Result<(u64, usize, Option<String>)> {
         let addr_raw = self.sock.to_string_lossy();
         let addr: std::net::SocketAddr = addr_raw
             .trim()
@@ -416,7 +428,7 @@ pub(super) async fn send_message_io<R, W>(
     from: &str,
     mode: &str,
     prompt: &str,
-) -> anyhow::Result<(u64, usize)>
+) -> anyhow::Result<(u64, usize, Option<String>)>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -455,7 +467,8 @@ where
         }
         let msg_id = msg["result"]["msg_id"].as_u64().unwrap_or(0);
         let queued = msg["result"]["queued"].as_u64().unwrap_or(0) as usize;
-        return Ok((msg_id, queued));
+        let delivered = msg["result"]["mode"].as_str().map(str::to_owned);
+        return Ok((msg_id, queued, delivered));
     }
     bail!("subagent broker closed the connection before replying")
 }

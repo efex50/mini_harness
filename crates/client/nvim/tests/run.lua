@@ -1106,7 +1106,7 @@ local function assert_only_chat_and_prompt()
   eq(vim.api.nvim_win_get_width(cwin), vim.o.columns)
   eq(vim.api.nvim_win_get_width(pwin), vim.o.columns)
   ok(vim.api.nvim_win_get_position(cwin)[1] < vim.api.nvim_win_get_position(pwin)[1])
-  ok(find(vim.wo[pwin].winbar, '❯ Prompt · <C-CR>/<M-CR> send'), vim.wo[pwin].winbar)
+  ok(find(vim.wo[pwin].winbar, '❯ Prompt · <CR>/<M-CR> queue'), vim.wo[pwin].winbar)
   ok(find(vim.wo[cwin].winbar, 'MhWinbar'), vim.wo[cwin].winbar)
   assert_chat_window(cwin)
 end
@@ -3862,13 +3862,15 @@ end)
 test('init & prompt: queue popup (<Space>q) sends now or drops item, and prompt winbar reflects queue count', function()
   local mh, tab, _, pwin = layout()
   local tid = mh.tab_id(tab)
-  local sent_now, dropped, submitted_now = {}, {}, {}
+  local sent_now, dropped, submitted_now, cleared = {}, {}, {}, {}
   local old_send = mh.rpc.repl_queue_send_now
   local old_drop = mh.rpc.repl_queue_drop
   local old_submit_now = mh.rpc.repl_submit_now
+  local old_clear = mh.rpc.repl_queue_clear
   mh.rpc.repl_queue_send_now = function(t, id) sent_now[#sent_now + 1] = { tab = t, id = id } end
   mh.rpc.repl_queue_drop = function(t, id) dropped[#dropped + 1] = { tab = t, id = id } end
   mh.rpc.repl_submit_now = function(t, text) submitted_now[#submitted_now + 1] = { tab = t, text = text } end
+  mh.rpc.repl_queue_clear = function(t) cleared[#cleared + 1] = { tab = t } end
 
   local ok_run, err = pcall(function()
     mh.handlers['status/update']({
@@ -3884,6 +3886,7 @@ test('init & prompt: queue popup (<Space>q) sends now or drops item, and prompt 
     })
     mh.store.flush_now()
     ok(find(vim.wo[pwin][0].winbar, 'Queue: 2'), vim.wo[pwin][0].winbar)
+    ok(find(_G.MhStatusline(), 'Q:2'), _G.MhStatusline())
 
     -- Open queue popup, move to 2nd item, press <CR> to send now.
     ok(mh.open_queue(tab), 'open_queue should open popup')
@@ -3899,6 +3902,12 @@ test('init & prompt: queue popup (<Space>q) sends now or drops item, and prompt 
     eq(dropped[1].id, 11)
     press('q')
 
+    -- :MhQueueClear clears the real queue through repl/queue_clear.
+    ok(vim.api.nvim_get_commands({}).MhQueueClear ~= nil, 'missing :MhQueueClear')
+    vim.cmd('MhQueueClear')
+    eq(#cleared, 1)
+    eq(cleared[1].tab, tid)
+
     -- Direct prompt submit_now calls repl_submit_now.
     local pbuf = mh.prompt.get(tab)
     mh.prompt.set_text(pbuf, 'urgent fix')
@@ -3910,11 +3919,44 @@ test('init & prompt: queue popup (<Space>q) sends now or drops item, and prompt 
     mh.handlers['status/update']({ tab = tid, status = { busy = false, queued = 0, queued_items = {} } })
     mh.store.flush_now()
     eq(find(vim.wo[pwin][0].winbar, 'Queue:'), false)
+    eq(find(_G.MhStatusline(), 'Q:'), false)
   end)
 
   mh.rpc.repl_queue_send_now = old_send
   mh.rpc.repl_queue_drop = old_drop
   mh.rpc.repl_submit_now = old_submit_now
+  mh.rpc.repl_queue_clear = old_clear
+  ok(ok_run, err)
+end)
+
+test('init: :MhSteer and <C-CR> steer the running turn', function()
+  local mh, tab, _, pwin = layout()
+  local tid = mh.tab_id(tab)
+  ok(vim.api.nvim_get_commands({}).MhSteer ~= nil, 'missing :MhSteer')
+  local steered = {}
+  local old_steer = mh.rpc.repl_steer
+  mh.rpc.repl_steer = function(t, text)
+    steered[#steered + 1] = { tab = t, text = text }
+  end
+
+  local ok_run, err = pcall(function()
+    vim.cmd('MhSteer stop now')
+    eq(#steered, 1)
+    eq(steered[1].tab, tid)
+    eq(steered[1].text, 'stop now')
+
+    ok(vim.fn.maparg('<C-CR>', 'i') ~= '', 'missing insert <C-CR> steer keymap')
+    ok(vim.fn.maparg('<CR>', 'n') ~= '', 'missing normal <CR> queue keymap')
+    local pbuf = mh.prompt.get(tab)
+    mh.prompt.set_text(pbuf, 'steer me')
+    ok(mh.prompt.submit_steer(pbuf))
+    eq(#steered, 2)
+    eq(steered[2].tab, tid)
+    eq(steered[2].text, 'steer me')
+  end)
+
+  mh.rpc.repl_steer = old_steer
+  vim.api.nvim_set_current_win(pwin)
   ok(ok_run, err)
 end)
 

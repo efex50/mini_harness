@@ -50,6 +50,27 @@ impl UiActor {
         }
     }
 
+    /// Emits status when the effective queue length changed (e.g. inbox auto-drain).
+    pub(super) fn sync_queue_status(&mut self, id: &str) {
+        let Some(tab) = self.state.tabs.get_mut(id) else {
+            return;
+        };
+        let len = tab.effective_queue_len();
+        if tab.last_queue_len == len {
+            return;
+        }
+        tab.last_queue_len = len;
+        self.emit_tab_status(id);
+    }
+
+    /// Forces a status update with the latest queue snapshot.
+    pub(super) fn emit_queue_status(&mut self, id: &str) {
+        if let Some(tab) = self.state.tabs.get_mut(id) {
+            tab.last_queue_len = tab.effective_queue_len();
+        }
+        self.emit_tab_status(id);
+    }
+
     /// Sends a tab's status, catalog and pending approvals.
     pub(super) fn announce_tab(&mut self, id: &str) {
         let Some(tab) = self.state.tabs.get(id) else {
@@ -422,6 +443,8 @@ impl UiActor {
         tab.done_tx = None;
         tab.generation += 1;
         tab.compacting = false;
+        tab.pending_queue.clear();
+        tab.inbox.clear();
         if let Some(spec) = tab.spec.as_mut() {
             spec.config.resume_session = None;
         }
@@ -445,6 +468,7 @@ impl UiActor {
             ..SessionInfo::default()
         };
         self.sync_tab(id);
+        self.emit_queue_status(id);
         self.tab_notice(id, NoticeLevel::Info, notice);
         self.connect_tab(id);
     }

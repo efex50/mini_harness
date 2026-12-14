@@ -88,6 +88,11 @@ define_commands! {
         menu: true,
         description: "Calisan tura aninda yonlendirme mesaji ilet",
     },
+    Interrupt => {
+        name: "interrupt",
+        menu: true,
+        description: "Calisan turu durdur ve mesaji hemen isle (/steer! ile ayni)",
+    },
     Queue => {
         name: "queue",
         menu: true,
@@ -285,7 +290,7 @@ mod tests {
     #[test]
     fn menu_commands_pass_bot_command_validation() {
         let menu = menu_commands();
-        assert_eq!(menu.len(), 20);
+        assert_eq!(menu.len(), 21);
         BotCommand::validate_list(&menu).unwrap();
 
         let names: Vec<&str> = menu.iter().map(|c| c.command.as_str()).collect();
@@ -296,6 +301,7 @@ mod tests {
                 "approvals",
                 "cancel",
                 "steer",
+                "interrupt",
                 "queue",
                 "mode",
                 "accounts",

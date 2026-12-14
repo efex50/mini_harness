@@ -3091,12 +3091,16 @@ async fn bridge_queue_send_now_drop_tool_title_and_activity_updates() {
             &json!({"tab": DEFAULT_TAB, "text": "queued-two"}),
         )
         .unwrap();
-    let items = actor.state.tabs[DEFAULT_TAB]
-        .core
-        .snapshot()
-        .status
-        .queued_items;
-    assert_eq!(items.len(), 2);
+    let tab = &actor.state.tabs[DEFAULT_TAB];
+    assert_eq!(tab.pending_queue.len(), 3);
+    let status = tab.status_json_with_settings(&actor.state.settings_data);
+    let items = status["queued_items"]
+        .as_array()
+        .expect("queued_items")
+        .clone();
+    assert_eq!(items.len(), 3);
+    assert_eq!(status["queued"], 3);
+    assert!(tab.core.snapshot().queued.is_empty());
 
     // ToolCall + ToolUpdate(title) + Plan emit prefenced begin, title op, and activity/update.
     actor.outbox.clear();
@@ -3165,29 +3169,100 @@ async fn bridge_queue_send_now_drop_tool_title_and_activity_updates() {
                 .is_some_and(|p| p.contains("1/2 patch ui"))
     }));
 
-    // Drop queued-one by stable id, then send queued-two now.
+    // Drop queued-one by stable id, then promote queued-two to the front.
     actor
         .tab_method(
             "repl/queue_drop",
-            &json!({"tab": DEFAULT_TAB, "id": items[0].id}),
+            &json!({"tab": DEFAULT_TAB, "id": items[1]["id"].clone()}),
         )
         .unwrap();
-    assert_eq!(
-        actor.state.tabs[DEFAULT_TAB].core.snapshot().queued,
-        vec!["queued-two"]
-    );
+    {
+        let tab = &actor.state.tabs[DEFAULT_TAB];
+        assert_eq!(
+            tab.pending_queue.iter().cloned().collect::<Vec<_>>(),
+            vec!["first", "queued-two"]
+        );
+        assert!(tab.core.snapshot().queued.is_empty());
+    }
+    let fresh = actor.state.tabs[DEFAULT_TAB].status_json_with_settings(&actor.state.settings_data);
+    let fresh_items = fresh["queued_items"].as_array().expect("queued_items");
+    assert_eq!(fresh_items.len(), 2);
     actor
         .tab_method(
             "repl/queue_send_now",
-            &json!({"tab": DEFAULT_TAB, "id": items[1].id}),
+            &json!({"tab": DEFAULT_TAB, "id": fresh_items[1]["id"].clone()}),
         )
         .unwrap();
-    // Turn 1 was still pending connection, so cancel settled synchronously and immediately
-    // started queued-two as turn 2.
+    {
+        let tab = &actor.state.tabs[DEFAULT_TAB];
+        assert_eq!(tab.core.state(), repl_core::CoreState::Streaming);
+        assert_eq!(
+            tab.pending_queue.front().map(String::as_str),
+            Some("queued-two")
+        );
+    }
+    actor
+        .tab_method("repl/queue_clear", &json!({"tab": DEFAULT_TAB}))
+        .unwrap();
     let tab = &actor.state.tabs[DEFAULT_TAB];
-    assert_eq!(tab.core.state(), repl_core::CoreState::Streaming);
-    assert_eq!(tab.pending_prompt.as_deref(), Some("queued-two"));
-    assert!(tab.core.snapshot().queued.is_empty());
+    assert!(tab.pending_queue.is_empty());
+    let cleared = tab.status_json_with_settings(&actor.state.settings_data);
+    assert_eq!(cleared["queued"], 0);
+    assert_eq!(cleared["queued_items"], json!([]));
+}
+
+#[test]
+fn queued_prompts_merge_with_inbox_headers() {
+    let merged = format_queued_prompts(&["alpha".to_string(), "beta".to_string()]);
+    assert!(merged.contains("[queued 1/2 from=user]\nalpha"), "{merged}");
+    assert!(merged.contains("[queued 2/2 from=user]\nbeta"), "{merged}");
+    let single = format_queued_prompts(&["only".to_string()]);
+    assert!(single.contains("[queued from=user]\nonly"), "{single}");
+}
+
+#[tokio::test]
+async fn tab_steer_and_queue_cap_while_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _rx) = claude_actor(dir.path());
+    actor.state.initialized = true;
+    actor
+        .tab_method("repl/submit", &json!({"tab": DEFAULT_TAB, "text": "work"}))
+        .unwrap();
+    // A steer while a local session is unavailable falls back to the pending queue.
+    actor
+        .tab_method(
+            "repl/steer",
+            &json!({"tab": DEFAULT_TAB, "text": "change course"}),
+        )
+        .unwrap();
+    {
+        let tab = &actor.state.tabs[DEFAULT_TAB];
+        assert_eq!(
+            tab.pending_queue.iter().cloned().collect::<Vec<_>>(),
+            vec!["work", "change course"]
+        );
+        let status = tab.status_json_with_settings(&actor.state.settings_data);
+        assert_eq!(status["queued"], 2);
+    }
+    for i in 0..MAX_PENDING_QUEUE {
+        let text = format!("extra-{i}");
+        actor
+            .tab_method("repl/submit", &json!({"tab": DEFAULT_TAB, "text": text}))
+            .unwrap();
+    }
+    let tab = &actor.state.tabs[DEFAULT_TAB];
+    assert_eq!(tab.pending_queue.len(), MAX_PENDING_QUEUE);
+    assert!(
+        actor.outbox.iter().any(|m| m["method"] == "notify"
+            && m["params"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("Queue is full"))),
+        "missing queue-full notice"
+    );
+    actor
+        .tab_method("repl/queue_clear", &json!({"tab": DEFAULT_TAB}))
+        .unwrap();
+    assert!(actor.state.tabs[DEFAULT_TAB].pending_queue.is_empty());
 }
 
 #[tokio::test]

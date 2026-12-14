@@ -1,4 +1,5 @@
 use super::*;
+use crate::tools::inbox::MessageMode;
 use harness_core::sync::lock_or_recover;
 
 pub(super) type SessionTurns = Vec<(String, String)>;
@@ -66,8 +67,30 @@ impl BackgroundSubagentJob {
         Arc::clone(&lock_or_recover(&self.inbox, "subagent-job-inbox"))
     }
 
-    pub(super) fn set_inbox(&self, inbox: Arc<harness_core::inbox::AgentInbox>) {
-        *lock_or_recover(&self.inbox, "subagent-job-inbox") = inbox;
+    pub(super) fn adopt_inbox(
+        &self,
+        inbox: Arc<harness_core::inbox::AgentInbox>,
+    ) -> anyhow::Result<()> {
+        let mut current = lock_or_recover(&self.inbox, "subagent-job-inbox");
+        if Arc::ptr_eq(&current, &inbox) {
+            return Ok(());
+        }
+        // Messages can arrive before this job claims its pooled session.
+        let mut inserted = Vec::new();
+        for msg in current.peek() {
+            match inbox.push(msg.from, msg.kind, msg.text) {
+                Ok(msg) => inserted.push(msg.id),
+                Err(err) => {
+                    for id in inserted {
+                        let _ = inbox.drop_by_id(id);
+                    }
+                    return Err(err)
+                        .context("could not transfer startup messages to the resumed inbox");
+                }
+            }
+        }
+        *current = inbox;
+        Ok(())
     }
     /// e.g. `coder/claude:sonnet-high`.
     pub(super) fn label(&self) -> String {
@@ -307,8 +330,7 @@ pub(super) async fn subagent_message(
     if text.is_empty() {
         bail!("action \"message\" requires a non-empty prompt");
     }
-    let kind = harness_core::inbox::InboxKind::parse_mode(mode.unwrap_or("queue"))
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mode = MessageMode::parse(mode.unwrap_or("queue"))?;
     let job = get_background_job(id).await?;
     let status = job.status.read().await.clone();
     if !matches!(status, JobStatus::Running) {
@@ -320,26 +342,32 @@ pub(super) async fn subagent_message(
 
     let forwarded = lock_or_recover(&job.forwarded_broker, "subagent-job-broker").clone();
     let task_id = job.task_id.load(Ordering::SeqCst);
-    let (msg_id, queued) = if let Some(client) = forwarded {
+    let (msg_id, queued, delivered) = if let Some(client) = forwarded {
         if task_id == 0 {
             bail!(
                 "forwarded subagent job `{id}` has not been admitted by the broker yet; retry shortly"
             );
         }
-        client
-            .send_message(task_id, "parent", kind.as_str(), text)
-            .await?
+        let (id, queued, delivered) = client
+            .send_message_with_mode(task_id, "parent", mode.as_str(), text)
+            .await?;
+        (
+            id,
+            queued,
+            delivered.unwrap_or_else(|| mode.as_str().to_owned()),
+        )
     } else {
-        let inbox = job.inbox();
-        let msg = inbox
-            .push("parent", kind, text)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        (msg.id, inbox.len())
+        let (id, queued, delivered) = if task_id == 0 {
+            let inbox = lock_or_recover(&job.inbox, "subagent-job-inbox");
+            mode.enqueue(&inbox, "parent", text)?
+        } else {
+            subagent_broker::broker().deliver_inbox_message(task_id, None, "parent", mode, text)?
+        };
+        (id, queued, delivered.as_str().to_owned())
     };
     job.notify.notify_waiters();
     Ok(format!(
-        "[subagent message job_id={id} msg_id={msg_id} mode={} queued={queued}]",
-        kind.as_str()
+        "[subagent message job_id={id} msg_id={msg_id} mode={delivered} queued={queued}]"
     ))
 }
 

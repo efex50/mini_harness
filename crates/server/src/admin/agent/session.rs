@@ -684,11 +684,10 @@ impl AdminAgent {
         }
 
         let note = note.unwrap_or_default();
-        let inbox_dir = harness_agent::tools::PRE_FINISH_INBOX_DIRECTIVE;
         let prompt_text = if is_first_turn {
             match self.main_hub() {
-                Some(hub) => format!("{}{inbox_dir}{note}{text}", hub.preamble()),
-                None => format!("{ADMIN_SYSTEM_DIRECTIVE}{inbox_dir}{note}{text}"),
+                Some(hub) => format!("{}{note}{text}", hub.preamble()),
+                None => format!("{ADMIN_SYSTEM_DIRECTIVE}{note}{text}"),
             }
         } else {
             format!("{note}{text}")

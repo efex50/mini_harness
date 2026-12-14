@@ -15,7 +15,7 @@ pub mod web;
 
 // The local `browser` and `web` modules deliberately shadow the core ones they wrap.
 pub use harness_core::tools::*;
-pub use inbox::{INBOX_TOOL, PRE_FINISH_INBOX_DIRECTIVE, current_inbox, with_inbox};
+pub use inbox::{INBOX_TOOL, current_inbox, with_inbox};
 pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink};
 pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink};
 
@@ -77,7 +77,7 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Subagent action: 'run' (default), 'message' (send a queued or immediate steer message to a running background subagent), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', 'cancel', 'grant' or 'deny' (answer a pending scope escalation of your background subagent), or 'primer' (project primer; prompt is 'status', 'show' or 'refresh')."
+                        "description": "Subagent action: 'run' (default), 'message' (send a queued, steer, or interrupt message to a background subagent), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', 'cancel', 'grant' or 'deny' (answer a pending scope escalation of your background subagent), or 'primer' (project primer; prompt is 'status', 'show' or 'refresh')."
                     },
                     "job_id": {
                         "type": "string",
@@ -85,8 +85,8 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["queue", "steer"],
-                        "description": "Delivery mode for action='message': 'queue' (default; delivered when the current turn ends or when the subagent calls inbox) or 'steer' (immediate; injected into the subagent's next tool result as <queued_messages>)."
+                        "enum": ["queue", "steer", "interrupt"],
+                        "description": "Delivery mode for action='message': 'queue' (default; delivered when the current turn ends or when the subagent calls inbox), 'steer' (injected into the subagent's next tool result as <queued_messages>), or 'interrupt' (cancel the current turn and start a follow-up in the same session, or queue if idle)."
                     },
                     "request_id": {
                         "type": "string",

@@ -4370,3 +4370,184 @@ async fn telegram_steer_queue_and_notify_chat_write_rejection() {
     main.agent().set_busy_for_test(false);
     hub.shutdown().await;
 }
+
+fn interrupt_test_update(update_id: i64, chat: Value, text: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": update_id,
+            "chat": chat,
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": text
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn steer_bang_and_interrupt_parse_to_interrupt_command() {
+    for (text, expected) in [
+        ("/steer! stop now", "stop now"),
+        ("/STEER!stop now", "stop now"),
+        ("/steer!   ", ""),
+        ("/interrupt do this first", "do this first"),
+    ] {
+        let msg: Message = serde_json::from_value(json!({
+            "message_id": 1,
+            "chat": { "id": 1111, "type": "private" },
+            "from": { "id": 1111, "is_bot": false, "first_name": "Alice" },
+            "text": text
+        }))
+        .unwrap();
+        match parse_message_command(&msg, None, None) {
+            ParsedCommand::Interrupt { text } => assert_eq!(text, expected, "{msg:?}"),
+            other => panic!("`{text}` parsed as {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn telegram_interrupt_busy_cancels_and_delivers_first() {
+    let (base, calls) = start_recording_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = crate::main_agent::MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig::default(),
+        crate::main_agent::MainAgentOptions::default(),
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+    main.agent().set_busy_for_test(true);
+
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-1234567890".into());
+    cfg.webhook_path_id = Some("testpath".into());
+    cfg.api_base = base;
+    cfg.route = crate::telegram::config::TelegramRoute::Main;
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+
+    // An older queued message must end up *behind* the interrupt.
+    let earlier = main
+        .prompt(
+            "earlier queued",
+            crate::admin::auth::AdminPrincipal {
+                level: AdminLevel::Operator,
+                token_id: "t".into(),
+                token_name: "web".into(),
+            },
+            "web",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        earlier,
+        crate::main_agent::PromptOutcome::Queued { .. }
+    ));
+
+    for (i, text) in ["/steer! stop now", "/interrupt second urgent"]
+        .into_iter()
+        .enumerate()
+    {
+        hub.process_inbound_update(interrupt_test_update(
+            600 + i as i64,
+            json!({ "id": 1111, "type": "private" }),
+            text,
+        ))
+        .await;
+    }
+    let items = main.queue_list();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert_eq!(items[0].text, "second urgent");
+    assert_eq!(items[1].text, "stop now");
+    assert_eq!(items[2].text, "earlier queued");
+    assert!(
+        calls.lock().unwrap().iter().any(|(m, body)| {
+            m == "sendMessage"
+                && body["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("en öne alındı"))
+        }),
+        "expected the interrupt confirmation reply"
+    );
+
+    main.agent().set_busy_for_test(false);
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn telegram_interrupt_idle_starts_normal_turn_without_queueing() {
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = crate::main_agent::MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig::default(),
+        crate::main_agent::MainAgentOptions::default(),
+    )
+    .unwrap();
+    let outcome = main
+        .interrupt(
+            "urgent but idle",
+            crate::admin::auth::AdminPrincipal {
+                level: AdminLevel::Operator,
+                token_id: "t".into(),
+                token_name: "tg".into(),
+            },
+            "telegram",
+            None,
+        )
+        .await;
+    assert!(
+        matches!(outcome, Ok(crate::main_agent::PromptOutcome::Started)),
+        "{outcome:?}"
+    );
+    assert!(main.queue_list().is_empty());
+    let _ = main.cancel().await;
+}
+
+#[tokio::test]
+async fn telegram_interrupt_from_notify_chat_is_denied() {
+    let (base, calls) = start_recording_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = crate::main_agent::MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig::default(),
+        crate::main_agent::MainAgentOptions::default(),
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+    main.agent().set_busy_for_test(true);
+
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-1234567890".into());
+    cfg.webhook_path_id = Some("testpath".into());
+    cfg.api_base = base;
+    cfg.route = crate::telegram::config::TelegramRoute::Main;
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+
+    for (i, text) in ["/steer! hijack", "/interrupt hijack"]
+        .into_iter()
+        .enumerate()
+    {
+        hub.process_inbound_update(interrupt_test_update(
+            700 + i as i64,
+            json!({ "id": -10099999, "type": "supergroup" }),
+            text,
+        ))
+        .await;
+    }
+    assert_eq!(main.status().queued, 0, "Notify chat must not interrupt");
+    assert!(
+        !calls.lock().unwrap().iter().any(|(_, body)| body["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("durduruldu"))),
+        "Notify chat must not get an interrupt confirmation"
+    );
+
+    main.agent().set_busy_for_test(false);
+    hub.shutdown().await;
+}

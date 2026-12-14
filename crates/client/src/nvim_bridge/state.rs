@@ -1,5 +1,41 @@
 use super::*;
 
+const QUEUE_PREVIEW_CHARS: usize = 160;
+
+/// Single-line display preview for a queued prompt.
+pub(super) fn queue_preview(text: &str) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in single.chars().enumerate() {
+        if i >= QUEUE_PREVIEW_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats one or more queued prompts as a single merged prompt (`[queued i/n from=user]`).
+pub(super) fn format_queued_prompts(items: &[String]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let messages: Vec<InboxMessage> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, text)| InboxMessage {
+            id: idx as u64 + 1,
+            from: "user".to_string(),
+            kind: InboxKind::Queued,
+            text: text.clone(),
+            ts: 0,
+            untrusted_data: false,
+        })
+        .collect();
+    format_merged_prompt(&messages)
+}
+
 /// Human-readable label of the account & quota pool consumed by the current prompt
 /// (e.g. `"efe-gemini · Gemini"`, `"efe-gemini · Claude/GPT"`, `"efe · Claude"`, `"DeepSeek"`).
 pub(super) fn quota_source_label(
@@ -64,7 +100,9 @@ impl TabState {
             connecting: false,
             turn: 0,
             turn_started_at: None,
-            pending_prompt: None,
+            pending_queue: VecDeque::new(),
+            inbox: Arc::new(AgentInbox::with_defaults()),
+            last_queue_len: 0,
             done_tx: None,
             tasks: Vec::new(),
             approvals: BTreeMap::new(),
@@ -171,6 +209,7 @@ impl TabState {
             account_active.as_deref(),
             account,
         );
+        let (queued, queued_items) = self.effective_queue_json();
         json!({
             "account": account,
             "account_active": account_active,
@@ -183,8 +222,8 @@ impl TabState {
             "session_id": s.session_id,
             "busy": s.busy,
             "connecting": self.connecting,
-            "queued": s.queued,
-            "queued_items": s.queued_items,
+            "queued": queued,
+            "queued_items": queued_items,
             "server": self.server(),
             "profile": self.profile,
             "show_thoughts": self.show_thoughts,
@@ -202,6 +241,63 @@ impl TabState {
                 "native_compact": settings.native_compact,
             },
         })
+    }
+
+    /// Pending prompts in every queue source (core, bridge pending, session inbox).
+    pub(super) fn effective_queue_json(&self) -> (usize, Vec<Value>) {
+        let mut count = self.status.queued;
+        let mut items: Vec<Value> = self
+            .status
+            .queued_items
+            .iter()
+            .map(|q| json!({"id": q.id, "text": q.text}))
+            .collect();
+        for (idx, text) in self.pending_queue.iter().enumerate() {
+            items.push(json!({
+                "id": PENDING_QUEUE_ID_BASE + idx as u64,
+                "text": queue_preview(text),
+            }));
+            count += 1;
+        }
+        if let Some(inbox) = self.session.as_ref().and_then(|s| s.inbox()) {
+            let pending = inbox.peek();
+            for msg in &pending {
+                items.push(json!({
+                    "id": INBOX_QUEUE_ID_BASE + msg.id,
+                    "text": queue_preview(&msg.text),
+                }));
+            }
+            count += pending.len();
+        }
+        (count, items)
+    }
+
+    pub(super) fn effective_queue_len(&self) -> usize {
+        self.status.queued
+            + self.pending_queue.len()
+            + self
+                .session
+                .as_ref()
+                .and_then(|s| s.inbox())
+                .map_or(0, |i| i.len())
+    }
+
+    pub(super) fn pending_queue_push(&mut self, text: String) -> Result<usize, String> {
+        if self.pending_queue.len() >= MAX_PENDING_QUEUE {
+            return Err(format!(
+                "queue is full ({MAX_PENDING_QUEUE}); wait for the turn to end or clear it with :MhQueueClear"
+            ));
+        }
+        self.pending_queue.push_back(text);
+        Ok(self.pending_queue.len())
+    }
+
+    pub(super) fn take_pending_front(&mut self) -> Option<String> {
+        self.pending_queue.pop_front()
+    }
+
+    pub(super) fn drain_pending_prompts(&mut self) -> Vec<String> {
+        self.pending_queue.drain(..).collect()
     }
 
     pub(super) fn active_model(&self) -> Option<&str> {
