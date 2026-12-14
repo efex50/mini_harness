@@ -182,7 +182,7 @@ pub enum BackendPurpose { Direct, Role, Picker, WorkerProbe, Settings }
 ### First three patches (both reviewers agree)
 
 1. S1 — `SubagentAction` enum + drift fixes + independent inventory tests.
-2. S3 — `crates/harness-wire` + `TokenView` + `ts-rs` freshness check (restores the dropped token fields).
+2. S3 — `crates/harness-wire` + `TokenView` shared by server and Rust client, no TS generation (restores the dropped token fields).
 3. S4 — vertical `read` pilot as the architectural gate (then S5 brings it to the Main Agent through the worker adapter).
 
 Full reviews: kept in the session scratchpad only; their substance is recorded above.
