@@ -426,6 +426,9 @@ For implementation patches run the repository gates in order — format check, w
 
 ## 8. Questions for approval
 
+> **Approved by the user on 2026-12-14 with the proposed defaults:** (1) explicit `worker_` prefix for Main Agent remote tools; (2) shared account health/usage views read the latest sanitized snapshot and show its age or "unavailable"; (3) legacy `fleet` keeps authorized multi-worker fan-out with every target pinned, new proxies are single-target; (4) FullAuto resolves only newly submitted eligible broker requests, pending Ask-era requests need a separate review.
+
+
 1. Should Main use `worker_read`-style names for remote tools? Proposed default is the explicit worker prefix.
 2. Should shared Main account health and usage views always use the latest sanitized snapshot? Proposed default is yes, with age or unavailable status.
 3. Should the legacy Main fleet tool retain authorized multi-worker fan-out? Proposed default is yes, with every target pinned. New proxies are single-target.
