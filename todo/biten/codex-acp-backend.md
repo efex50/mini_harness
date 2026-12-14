@@ -1,7 +1,7 @@
 # Codex / ChatGPT Backend'i (`codex-acp` → `codex app-server` → `codex exec` geri düşüşü) + `chatgpt` Hesap Ailesi
 
-- **Durum:** açık
-- **Tarih:** 2026-12-13 (araştırma güncellemesi aynı gün)
+- **Durum:** tamamlandı
+- **Tarih:** 2026-12-13 (araştırma güncellemesi aynı gün) · kapanış 2026-12-14
 
 ## Bağlam
 
@@ -68,13 +68,14 @@ Kullanıcı isteği (2026-12-13):
 
 ## Yapılacaklar / Doğrulama
 
-- [ ] İnsan: `npm i -g @openai/codex` (+ `codex-acp`) kurulumu onayı; Plus hesabıyla `mini_harness account add <ad> --backend chatgpt` → device-auth girişi.
-- [ ] Canlı keşif (kod öncesi): `codex --version`, `codex login status` çıktı biçimi, `codex app-server generate-json-schema` → `account/rateLimits/read` yanıt alanları, `codex-acp` `initialize` yetenekleri (`loadSession`, `sessionCapabilities.resume`, görsel girdi), dosya-modu kimlik anahtarı.
-- [ ] `AccountBackend::Chatgpt` + `account_cli` (add/login/check/usage) + `usage.rs` rate-limit okuyucu + `isolation` env temizliği + testler (`cfg!(test)` ile host erişimi kapalı).
-- [ ] Kademe A: `BackendPreset::Codex` + `backends/codex.rs` + mock ACP testleri + canlı smoke (prompt, araç çağrısı, MCP araçları, `session/load`, subagent, hesap seçimi).
-- [ ] Kademe B/C: yalnız A'da eksik çıkan yetenekler için; önce app-server adaptörü, sonra exec.
-- [ ] (İsteğe bağlı hızlı deneme) opencode ile ChatGPT girişi + `openai/*` modelleri; hesap başına `XDG_DATA_HOME` izolasyonu araştırması.
-- [ ] Dokümanlar: `crates/harness-agent/architecture.md`, `AGENTS.md` gotchas (Codex kimliği, `CODEX_HOME`, geri düşüş merdiveni).
+- [x] İnsan: `codex` + `codex-acp` kuruldu; `efe-gpt` hesabı device-auth ile eklendi ve etkin.
+- [x] Canlı keşif: `codex login status` stderr'e yazıyor, `account/rateLimits/read` 5h/7d alanları, `codex-acp` `initialize` yetenekleri.
+- [x] `AccountBackend::Chatgpt` + `account_cli` + kota okuyucu + izolasyon env temizliği + testler (Dilim 2; `c2a3256` kota düzeltmesi).
+- [x] Kademe A: `BackendPreset::Codex` + `backends/codex.rs` + mock ACP testleri + canlı smoke (prompt, MCP araçları, rol ajanı, hesap seçimi) — Dilim 1/3.
+- [x] Dokümanlar: `crates/harness-agent/ARCHITECTURE.md` / `API.md`, `AGENTS.md` gotchas (`CODEX_HOME`, stderr, device-auth).
+- [~] Kademe B/C (app-server / exec adaptörü): **gerek görülmedi** — Kademe A eksiksiz çalışıyor; ihtiyaç doğarsa yeni todo açılır.
+- [~] (İsteğe bağlı) opencode ile ChatGPT girişi: **yapılmadı**, codex backend yeterli.
+- Açık kalan güvenlik notu: `bug/007` (Codex seçili profilini görebiliyor) ayrı bug kaydında takip ediliyor.
 
 ## Kaynaklar
 

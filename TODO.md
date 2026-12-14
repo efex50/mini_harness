@@ -12,11 +12,11 @@
 - [OIDC / SSO Canlı Doğrulama](todo/açık/oidc-sso-canli-dogrulama.md)
 - [Gerçek Backend Canlı Doğrulama](todo/açık/gercek-backend-canli-dogrulama.md)
 - [Ajan Mesaj Kuyruğu Revizyonu: Kuyruk + Anında Mesaj + Otomatik Okuma + Bitirmeden Önce Kontrol](todo/açık/ajan-mesaj-kuyrugu-ve-aninda-mesaj.md)
-- [Yeni Dokümantasyon Şeması: `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`](todo/açık/yeni-dokumantasyon-semasi.md)
-- [Codex / ChatGPT Backend'i + `chatgpt` Hesap Ailesi](todo/açık/codex-acp-backend.md)
 - [Script Tabanlı Araç Çağrısı ("Code Mode") — `run_script`](todo/açık/script-tabanli-arac-cagrisi-code-mode.md)
 
 ### [`todo/biten/`](todo/biten/) — Tamamlanan İşler
+- [Yeni Dokümantasyon Şeması: `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`](todo/biten/yeni-dokumantasyon-semasi.md)
+- [Codex / ChatGPT Backend'i + `chatgpt` Hesap Ailesi](todo/biten/codex-acp-backend.md)
 - [Rol Aday Listeleri (`role_candidates`): `backend/model-seviye` Sıralı Seçim ve Kota Geçişi](todo/biten/coder-agy-sonnet-ve-backend-failover-sirasi.md)
 - [Rol Aday Listesini Main Agent JSON Dosyasına Taşı](todo/biten/rol-adaylari-main-agent-json.md)
 - [Hesap İzolasyonu: `bwrap` Varsayılan Olarak Yalnız Dotfile (tmpfs Yok)](todo/biten/hesap-bwrap-yalniz-dotfile.md)

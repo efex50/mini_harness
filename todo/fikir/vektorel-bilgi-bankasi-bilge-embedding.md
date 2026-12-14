@@ -2,7 +2,7 @@
 
 - **Durum:** fikir — `ONAYSIZ BAŞLAMA`
 - **Tarih:** 2026-12-12
-- **İlgili:** `todo/açık/yeni-dokumantasyon-semasi.md` (API.md / ARCHITECTURE.md aramaları), `todo/fikir/modul-karti-ve-sub-manager-hafizasi.md`
+- **İlgili:** `todo/biten/yeni-dokumantasyon-semasi.md` (API.md / ARCHITECTURE.md aramaları), `todo/fikir/modul-karti-ve-sub-manager-hafizasi.md`
 
 > **⚠️ ONAYSIZ BAŞLAMA:** Kullanıcı açıkça onay vermeden şema değişikliği, kodlama veya bağımlılık ekleme yapılmaz. (Model indirme ve deneme kullanıcı onayıyla 2026-12-12'de yapıldı — aşağıya bak.) Orijinal model gated; HF token gerekirse **yalnızca insan** tutar, ajanlara verilmez.
 
