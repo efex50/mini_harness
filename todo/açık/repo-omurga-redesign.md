@@ -60,13 +60,53 @@ The user's request (2026-12-14, paraphrased and expanded so nothing is lost):
 
 The audit found 11 `pub trait`s, each with a clear local home (`BackendProvider`, `Escalator`, `KnowledgeSink`, `TgReplySink`, `Closeable`, `Warm`, `CompletionProvider`, `Workflow`, `TelegramCommand`, `GhRunner`, `ServerStream`) — none should move wholesale. What *is* repeated is unnamed behavior: private store load/save, RPC envelopes, descriptor lookups, redact-then-serialize, "list for UI". These become the new core contracts (e.g. `Descriptor` lookup trait for catalogs, `PrivateStore<T>` for load/save with atomic write, `RpcMethod` typed descriptor, `Redacted<T>` serialize wrapper). Exact names are decided in step R0.
 
+## 2.5 User decisions after the review (2026-12-14) — these override §2 and §5 where they differ
+
+1. **Approval as a trait wrapping tool trait objects (trait objects are welcome).** The user's (deliberately primitive) idea, to be refined in S2: tools are `dyn Tool` trait objects, and approval/permission is itself a trait that **wraps** a tool trait object (decorator), so permissions are set by what wraps the tool rather than by name lists scattered across crates. Sketch:
+
+   ```rust
+   pub trait Tool: Send + Sync {
+       fn meta(&self) -> &ToolMeta;                       // id, aliases, summary, schema
+       fn plane(&self) -> ExecutionPlane;                 // Workspace | Agent | Server
+       async fn call(&self, ctx: &CallCtx, args: Value) -> ToolResult;
+   }
+
+   /// Approval is a trait too; a guarded tool is a tool wrapped by a policy.
+   pub trait ApprovalPolicy: Send + Sync {
+       /// Fail-closed: unknown action / invalid args / unauthorized target => Err before any approval is created.
+       fn classify(&self, ctx: &CallCtx, args: &Value) -> Result<ApprovalRequirement, Denied>;
+   }
+
+   pub struct Guarded { pub tool: Arc<dyn Tool>, pub policy: Arc<dyn ApprovalPolicy> }
+   impl Tool for Guarded { /* classify -> ask/approve per mode -> recheck live authority -> self.tool.call(...) */ }
+
+   // policies are reusable objects: AutoSafe, AutoAll, PrivilegedAdminOnly, HumanOnly,
+   // ByAction(Box<dyn Fn(&Value) -> ...>), WorkerLease(...), ... ; surfaces register Arc<dyn Tool> = Guarded.
+   ```
+
+   - A surface (CLI, MCP, ACP, Main Agent, Telegram, Neovim) holds a registry of `Arc<dyn Tool>`; **only `Guarded` tools** may be registered on privileged surfaces (enforced by the registry API / a type like `GuardedTool` that cannot be built without a policy).
+   - The `ApprovalPolicy` trait replaces the `AutoAll` denylist and the `None`-for-unknown default (§5 P0); `MainApprovalMode` (`Ask`/`AutoSafe`/`AutoAll`/`FullAuto`) is an input to the guard, not to each tool.
+   - Plane separation from §5 stays: `plane()` + surface registration rules guarantee a workspace tool is never executed on the server host; the Main Agent gets workspace tools only through the worker-target adapter.
+   - S2 decides between this dynamic (`dyn`) form and the static descriptor tables in §5; the user prefers trait objects.
+
+2. **What "a CLI feature should reach the Main Agent" means.** It was an example of *one shared implementation*, not literally "scan `src/main.rs`": e.g. the `mini_harness account …` subcommand and the Main Agent's account tool should be **the same operation object** (same code, same schema, same output), registered on both surfaces with different policies. The CLI is just another surface adapter over the registry.
+   - Security invariant stays: account add/remove/enable/disable/tag/priority/login are **human-only**. The shared `account` operation is registered for the Main Agent with a policy that exposes only read actions (`list`, `usage`, `check`, `role` view) and denies every mutation (`HumanOnly`); the CLI registers the same object with the human CLI policy.
+   - Same pattern for other pairs: `tool read` ↔ MCP `read`, `docs check`, `role`/role candidates view, `sessions`, `skills`, `update` (Main Agent: `update_request` policy), `bug` report, `account usage`.
+
+3. **Web UI is cancelled for now — Telegram made it largely redundant.**
+   - No new Web work in this redesign: remove Web/TypeScript codegen (`ts-rs`) from the plan; `harness-wire` stays as the shared Rust DTO crate for server ↔ Rust client (`admin_http`, `main_client`, Neovim bridge).
+   - Separate follow-up (needs its own small decision before removal): stop serving `web/dist` (feature-gate or remove the embedded Web UI and its build gate), **keep** the admin HTTP/SSE API because the Rust client and Neovim bridge use it; drop Web-only endpoints after checking consumers. Until then the Web UI is frozen (no fixes, no new views).
+   - Steps touching Web (S3 TS generation, S8/S9 "Web gets it over HTTP", S10 generated TS) drop their Web parts.
+
+4. **Clap strategy (open choice in §5) is decided: Neon's path.** Shared `*Args` structs in `harness-core` with `#[derive(clap::Args, serde::Deserialize, schemars::JsonSchema)]`, flattened into the CLI; per-field `#[arg]`/`#[serde]` attributes cover today's CLI differences. Astra's dynamic clap-builder approach is saved as an idea: [`todo/fikir/clap-dinamik-arac-alt-komutlari.md`](../fikir/clap-dinamik-arac-alt-komutlari.md).
+
 ## 3. Steps (revised order after review; each small, independently shippable, gated)
 
 Every step: `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo check -p worker --no-default-features`, `cargo check -p worker-lite` (standalone, feature unification can hide violations), affected tests (big steps: `cargo test --workspace`), Web build / headless Neovim when touched, `mini_harness docs check`. Each step updates its crate's `API.md` and inventory tests **in the same patch** (old R11/R12 folded in). Work is split for 2–3 parallel coders on disjoint files; large analysis goes to a coder middle manager with 4–5 fast subagents.
 
 - [ ] **S1 — Drift fixes + independent inventory tests (old R1, ship now, parallel to S2):** `SubagentAction` enum drives subagent schema, dispatcher and `-h agent` (fixes `spawn`→`run`); `architecture.md` backend flag list gets `codex`; Neovim `settings_model.lua` fallback gets `xhigh`. Inventory tests compare **independent expected behaviour** against actual discovery + invocation (not two lists generated from the same table).
-- [ ] **S2 — Design freeze (old R0):** freeze plane-separated descriptor types, `ApprovalPolicy`, `ExecutionTarget`, `crates/harness-wire`, `ts-rs` + `schemars` split, clap strategy (see §5 open choice), surface opt-in model; add the boundary rules to `AGENTS.md` now. Output: `docs/research/repo-backbone-design.md`; user approves.
-- [ ] **S3 — `crates/harness-wire` + `TokenView` pilot (old R2):** new tiny crate (`serde`, `serde_json`, optional `ts-rs` behind a `ts` feature; never in worker-lite's graph). Fixtures first (managed, CLI, legacy; absent vs `null`, enum spelling, unknown values), then move public `TokenView` + its value enums, replace client `AdminToken`, generate `web/src/types/generated/TokenView.ts`, byte-for-byte freshness test in `cargo test`. Restores `effective_status` / `expiring_soon` on both clients. Follow-ups: `CreateTokenRequest`, worker inventory view.
+- [ ] **S2 — Design freeze (old R0):** freeze the `Tool` / `ApprovalPolicy` / `Guarded` trait-object design (§2.5.1) vs static descriptor tables, plane separation, `ExecutionTarget`, `crates/harness-wire` (Rust-only, no TS codegen), `schemars` for tool schemas, clap = Neon's shared-`Args` path (§2.5.4), shared CLI ↔ Main Agent operation objects (§2.5.2), surface registration rules; add the boundary rules to `AGENTS.md` now. Output: `docs/research/repo-backbone-design.md`; user approves.
+- [ ] **S3 — `crates/harness-wire` + `TokenView` pilot (old R2):** new tiny crate (`serde`, `serde_json`; never in worker-lite's graph; **no TS generation — Web UI is cancelled, §2.5.3**). Fixtures first (managed, CLI, legacy; absent vs `null`, enum spelling, unknown values), then move public `TokenView` + its value enums and replace client `AdminToken`. Restores `effective_status` / `expiring_soon` in the Rust client. Follow-ups: `CreateTokenRequest`, worker inventory view.
 - [ ] **S4 — Vertical `read` pilot = architectural acceptance gate (old R3 + R6a):** `WorkspaceToolDescriptor` in `harness-core`; split `CORE_WORKSPACE_TOOLS` (the 5 worker-lite-safe tools) from `subagent`/`fleet`/extra tools in `HARNESS_TOOL_NAMES`; `read` derived end-to-end in CLI, local MCP, ACP (name canonicalization + shared permission classification, Plan mode and child-session restrictions kept), `-h agent`, worker-lite tool list. **Gate:** adding a second read-like tool must need only descriptor + executor; otherwise revise the abstraction before migrating more.
 - [ ] **S5 — Main Agent reaches workspace tools through an authorized worker (old R5a + R6b — the user's headline example):** a generic server adapter exposes opted-in workspace tools to the Main Agent **only** via `ExecutionTarget::Worker` (validated worker/project, token action checks, availability, path policy, leases, approval, untrusted-output wrapping) — reusing the existing internal `fleet(action="tool")` route, which must itself enforce surface restrictions. Never executes on the server host filesystem. After this, a new workspace tool appears in CLI, MCP, ACP **and** the Main Agent with no server edit.
 - [ ] **S6 — Remaining workspace tools + agent tools (old R3 rest + R4):** `ls`, `edit`, `search`, `shell`; then `AgentToolDescriptor` for `subagent`, `inbox`, `knowledge`, `tg_reply`, `scope_request`, design, `container`/`web`/`browser` extras; conditional offers stay in `harness-agent`; ACP-only entries vanish at compile time without the `acp` feature.
@@ -76,6 +116,7 @@ Every step: `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo
 - [ ] **S10 — Typed public events (old R9):** typed `MainEvent` payloads with `Unknown` fallback and the fleet alert projection in `harness-wire`, generated TS; audience/replay tests first; `MainAgentHub` still never subscribes to `admin_events_tx`.
 - [ ] **S11 — Account family contract (old R8, last feature refactor, separate security review):** one `AccountFamily` impl per family (login plan, status, quota reader, isolation, DB codec); Codex confinement (bug 007) and pool tests must stay green.
 - [ ] **S12 — Infra primitives (old R10 + R11, independent, can run in parallel anytime):** `write_private_atomic` store by store (fleet `store_util` first; settings, tokens, pending updates separately); path precedence resolver; shared RPC envelope serialization + one typed internal namespace; retry delay helper where semantics match; localize only stable cross-crate leaks (`harness-core::tls` builders + `server::tls` glob re-export, escalation receiver handles). `PrivateStore<T>` / `Redacted<T>` only after several migrations prove a common lifecycle / a tested serialization contract.
+- [ ] **S12b — Web UI retirement (needs a short go/no-go from the user first):** stop embedding/serving `web/dist`, drop the `bun run build` gate and Web-only endpoints after checking consumers; keep admin HTTP/SSE used by the Rust client and Neovim.
 - [ ] **S13 — Extension recipes & coverage audit (old R12b):** `AGENTS.md` "add a tool / backend / DTO field / server op" recipes; final count of edit sites vs §4 targets.
 
 ## 4. Acceptance (whole redesign)
@@ -83,7 +124,8 @@ Every step: `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo
 - Add a workspace tool: **≤ 2** edit sites (descriptor + executor). It is visible on CLI, local MCP, ACP, `-h agent`, docs, worker (if worker-safe) **and** the Main Agent through the authorized worker adapter — and nowhere it is not opted in or not allowed.
 - Add a server operation: one `ServerOpDescriptor` (schema + prevalidate + execute + mandatory approval policy) → Main Agent and Admin MCP; it cannot compile without an approval policy.
 - Add a backend: provider impl + **1** catalog entry (+ `AccountFamily` impl if it has accounts); no UI list edits (Web/Neovim/Telegram read the catalog).
-- Add a public API field: **1** Rust DTO change in `harness-wire`; Rust client uses the same type; Web type regenerated (freshness test fails otherwise).
+- Add a public API field: **1** Rust DTO change in `harness-wire`; server and Rust client use the same type.
+- A CLI subcommand and its Main Agent counterpart (e.g. `account`) are the same operation object, registered twice with different policies.
 - Inventory tests turn drift into a test failure; `main_tool_schemas()` / `admin_tool_schemas()` contain zero workspace-local tools; worker-lite advertised tools ⊆ `CORE_WORKSPACE_TOOLS`.
 - No security invariant from `AGENTS.md` §3 is weakened; approval, lease, RBAC and account-isolation tests unchanged or extended.
 
