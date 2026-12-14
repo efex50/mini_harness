@@ -1,0 +1,40 @@
+<!-- synced_at: 61aa028 -->
+# Fleet internals
+
+`proto.rs` owns the versioned wire types, capability flags, error codes and
+limits. [Wire and Rust contract](../../API.md#fleetproto)
+
+## Connection flow
+
+1. A worker or controller sends a typed hello line. The receiving daemon parses
+   `FirstLine` to choose the hello type and checks the protocol version.
+2. Worker authentication can use legacy tokens, activation, an existing
+   Ed25519 key, key rotation or TLS-only pairing. Challenge responses prove
+   key possession. `identity` signs or verifies a domain-separated transcript
+   binding worker ID, challenge and nonce. Rotation also binds the replacement
+   public key. Pairing uses a dedicated transcript ID, then pending/wait
+   messages while the server handles human approval. Token storage, approval
+   and decision state belong to the server.
+3. A successful `Welcome` is followed by JSON-RPC over capped NDJSON.
+   `WorkerCaps` gates optional calls and task fields. Exec and PTY output,
+   approvals, tunnels, files, sessions, lifecycle, Telegram and knowledge
+   relays use the shared contracts. Desktop tunnel ports trigger consent on
+   the worker. Health travels back with heartbeat replies.
+
+## Identity and diagnostics
+
+- A credential file is local, versioned and saved atomically with mode 0600 on
+  Unix. Loading checks private permissions and compares the stored public key
+  with the key derived from its PKCS#8 value in constant time. The default
+  path follows `MINI_HARNESS_CONFIG_DIR`, `XDG_CONFIG_HOME/mini_harness`,
+  `HOME/.config/mini_harness`, then `./.mini_harness`.
+- Registered IDs combine sanitized worker and host labels with a CSPRNG
+  suffix. Selectors support literal IDs, `all`, tags and comma-separated
+  unions. Upload IDs and session IDs have their own validators.
+- `health` samples Linux proc files and disk capacity on Unix. Missing
+  measurements are optional. `hints` adds idempotent next-step messages.
+  `redact` removes private key blocks, sensitive key/value forms, bearer
+  tokens, known token prefixes and Telegram bot tokens from diagnostic text.
+- A line over its byte cap is connection-fatal. Tunnel data is base64 and must
+  decode to a nonempty chunk within the protocol cap. Shell and tunnel credit,
+  replay, message and lifetime bounds are declared alongside their payloads.

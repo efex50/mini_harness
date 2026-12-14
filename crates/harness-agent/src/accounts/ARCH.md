@@ -1,0 +1,79 @@
+<!-- synced_at: 61aa028 -->
+# accounts — Internal ARCH
+
+Owns the named-account registry, routing, quota snapshots, per-account isolation and launch planning. Public contract: [`../../API.md`](../../API.md). Detailed rationale below is moved from the old crate overview.
+
+## Files
+
+| File | Responsibility |
+|---|---|
+| `mod.rs` | `AccountStore` (registry/state/usage/quota under `<data>/accounts`), `Account`, `AccountSummary`, `AffinityEntry`, name/priority validation. Mutations are human-only. |
+| `router.rs` | Strategies, session bindings, cooldown/health, `select*` entry points, affinity hints. |
+| `weight.rs` | Weighted `cache_robin`: weights, rendezvous score, caps, reserves, candidate tier/score evaluation, explanation tables. |
+| `usage.rs` | Quota buckets/snapshots, in-band quota detection, usage windows, provider fetchers, health probes, text formatting. |
+| `launch.rs` | One local/remote launch path: quota refresh, account selection, command wrapping, pinned-account validation. |
+| `isolation.rs` | bwrap launch plans per account backend and login/status probes. |
+| `chatgpt.rs` | Codex app-server quota fetch and `codex login status` parsing. |
+
+## State files
+
+`registry.json` (accounts), `state.json` (session→account bindings, round-robin counter, account/group cooldowns, affinities), `usage.json` (hourly windows), `quota.json` (cached provider buckets, no secrets). `.lock` guards writes; never take the lock while already holding it. All files are read/merged under the store lock and written atomically.
+
+## Account selection
+
+Strategies: `failover` (registry order), `least_loaded` (in-flight, then 5h tokens), `round_robin`, `highest_quota` (5-point buckets, then in-flight, then priority), `cache_robin` (default, sticky affinity). `select*` uses pinned first, keeps a resume's bound account even while cooling, and otherwise picks among enabled, non-cooling, non-excluded accounts. Backends without a family get no account.
+
+### Weighted `cache_robin`
+Key `"{family}:{model_class}:{fnv1a64(cwd)}"`. A key stays bound while used within `ttl_secs` (sliding) or holding a live lease; subagents may inherit an eligible parent account.
+
+```
+w               = priority_factor × quota_factor × urgency_boost      (finite, > 0)
+priority_factor = 100 / max(priority, 1)
+quota_factor    = max(min(q5h, q7d) / 100, 0.02)   // unknown/stale → 1.0
+urgency_boost   = 1 + α · clamp(ratio − 1, 0, 2)
+  ratio         = (q7d / max(hours_until_7d_reset, 1)) / reference_burn
+  reference_burn= 100 % / urgency_reference_hours   // even weekly pace
+```
+
+- **Rendezvous:** `score = −w / ln(u)`, `u = hash(key, account) ∈ (0,1)`; highest wins. Deterministic per key; a weight change moves a proportional fraction. Ties break by priority then name; the round-robin counter is unused in weighted mode.
+- **Health gate:** healthy = fresh combined score ≥ `low_quota_pct` (10), or unknown. Exhausted (< 1 %) and cooling accounts are filtered earlier.
+- **Reserves:** `priority ≥ reserve_priority` (9999). Pool order: healthy non-reserve → healthy (incl. reserves) → all. A key bound to a reserve migrates back once a healthy non-reserve exists; spillover never enters reserves while one exists. Parent inheritance may still reuse a reserve parent (cache reuse wins).
+- **Permanent migration:** bound account gone/cooling/excluded, low while a healthy exists, or a releasable reserve. Replacement is the weighted-rendezvous winner of the active pool.
+- **Overload spillover** (keeps affinity): `cap_i = max(min_cap, ceil(overload_factor · (L+1) · w_i/Σw))`, `L` = total in-flight. Equal weights reproduce `(L+1)/n`.
+- **Legacy mode** (`weighted = false`): round-robin cold allocation, unweighted rendezvous, old cap, no reserves.
+- **Tunables** in `settings.json` → `cache_robin` (`weighted`, `urgency_alpha_pct` 50, `urgency_reference_hours` 168, `reserve_priority` 9999, `parent_affinity_min_quota_pct` 25); `CacheRobinTuning::effective()` reads them, defaults under `cfg!(test)`. Fixed: `ttl_secs` 300, `min_cap` 4, `overload_factor` 1.25, `low_quota_pct` 10.
+- **Explanation:** `mini_harness account usage -v` appends `explain_cache_robin` “Routing weights” tables (split by agy group so displayed percentages match routing) plus a “Role candidates” section with source and selection.
+
+### Dynamic role ranking
+`evaluate_account_candidate_in_store` returns a `CandidateTier` (`primary` → `reserve` → `default` → `low` → `unavailable` → `missing`) and the winning account's effective weight as `score` (0.0 unavailable/missing, 1.0 untracked default login). Pure read of registry/state/quota. Role candidate precedence: `<config>/server/main_agent/role_candidates.json` → `settings.role_candidates` → built-in defaults. Priority and all mutations stay human-only.
+
+## In-band quota and resume rebinding
+
+- An `agy` turn may end “successfully” with a warning (`⚠ Individual quota reached. ... Resets in 2h9m7s.`). `AcpSession::send_prompt` checks the last `⚠` line with `in_band_quota_warning_text`, calls `note_failure` and returns `InBandQuotaError`. The cooldown persists in `state.json`; `parse_reset_time` parses the reset. `-p` exits `QUOTA_EXIT_CODE` (75).
+- Every strategy skips accounts whose fresh (≤ 30 min) `quota.json` is below 1 % while a healthy family account exists (`exhausted_accounts`; read only). With no model hint the lower of the default and Gemini groups counts. If all are exhausted, prior behavior is kept.
+- An unpinned `-r <session>` bound to a cooling/exhausted account moves to another healthy same-family account; `session/load` then fails on that home, so the ACP layer falls back to `session/new` + JSONL replay and a status event names both accounts. A pinned account or no healthy alternative keeps the binding.
+
+## Health probes
+
+`probe_account_health` runs zero-LLM-token `isolation::check` per enabled account, classifies via `classify_check` (parses Claude `loginExpiresAt`, discards raw PII), returns `AccountHealth`, and records the refresh time so `refresh_idle_accounts` does not double-run. Never spawns host processes under `cfg!(test)`.
+
+## Account isolation modes
+
+`settings/account_isolation.rs` builds the bwrap prefix policy. `HarnessSettings.account_isolation` defaults to `dotfiles`; `strict` is opt-in. With `B0 = --die-with-parent --unshare-pid --bind / / --dev-bind /dev /dev --proc /proc`, `R = root`, `Hm = home`, `C = Hm/codex`, `U = user_home`:
+
+| Target | `dotfiles` (default) | `strict` |
+|---|---|---|
+| `Host` | direct (`None`) | direct if `!has_accounts`, else `B0 --tmpfs R` |
+| `Claude` | direct (`None`) | `B0 --tmpfs R --bind Hm Hm --tmpfs U/.claude` |
+| `Gemini` | `B0 --bind Hm U/.gemini` | `B0 --tmpfs R --bind Hm U/.gemini` |
+| `Codex` | direct (`None`) | `B0 --tmpfs R --bind C C --tmpfs U/.codex` |
+
+- Wrapped rows fail closed when bwrap or a required path (`R`, `Hm`, `U`) is missing or not UTF-8; direct rows need no bwrap.
+- Native-tool risk: `dotfiles` has no `--tmpfs R` mask, so agent built-in tools running as the same OS user can read other profiles. `strict` restores the mask and masks host `~/.claude` / `~/.codex`.
+- `WorkspaceGuard::check_scope` (hard-deny `<data>/accounts`) and the core shell sandbox are unchanged.
+
+### Mandatory Codex confinement (bug 007)
+Every local `BackendPreset::Codex` launch (direct or pooled, named or unnamed, either isolation mode, outside-workspace regardless) is wrapped by `backends::codex::confine_codex` inside `acp::account_launch`, after account selection and before spawn. It starts from an empty bwrap root (never the `--bind / /` B0), binds the workspace read-only (read-write only for `auto-all`), masks the shared secret policy, and clears the inherited environment. Codex therefore bypasses the warm process pool.
+
+## Launch
+`plan_account_launch` / `plan_account_launch_with_store` unify local and remote selection, quota-cache refresh and command wrapping; `validate_pinned_account` validates a pinned name/family/enabled without leasing (for the remote handshake). `launch_plan`/`login_plan`/`check` build and run per-backend commands; named launches scrub `NAMED_ENV_REMOVE`.
