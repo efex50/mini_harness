@@ -85,6 +85,11 @@ Bütün API'yi sistem prompt'una gömmek yerine ajan ihtiyaç duydukça keşfede
 - `search_all_features("gdrive'a nasıl dosya yüklerim")` → bir **fast** ajan `list_all_features()` kataloğunu okuyup soruya uyan birkaç özelliği (imza + kısa örnek) döndürür; ana ajanın belleği şişmez.
 - Harici MCP sunucularının araçları da `mh.mcp.<sunucu>.<araç>` altında aynı katalogdan keşfedilir; kullanılmayan MCP şemaları ana ajanın araç listesine hiç girmez.
 - Katalog harness tarafında üretilir (güvenilir kaynak); MCP araç açıklamaları güvenilmeyen veri olarak `<data>` içinde verilir.
+- **Sınıf yapısı (kullanıcı kararı):** her modül (`mh.fs`, `mh.shell`, `mh.subagent`, `mh.kb`, `mh.desktop`, `mh.mcp.<sunucu>` …) ortak bir `Help` taban sınıfından türeyen bir sınıftır. Taban sınıf tek tip bir arayüz sağlar:
+  - `help()` → modül açıklaması + üyelerinin tek satırlık listesi; `help("read")` / `help(mh.fs.read)` → üye ayrıntısı (imza, parametreler, dönüş, örnek, gereken onay modu).
+  - `features()` → `list_all_features()` kataloğuna giren makine-okur kayıtlar (`name`, `signature`, `summary`, `permission`, `tags`).
+  - Alt modüller iç içe sınıf olabilir (`mh.mcp.gdrive`); global `help(x)` her nesnede `x.help()`'e yönlenir, `list_all_features()` ağacı bu arayüzle dolaşır.
+  - Açıklamalar tek kaynaktan gelir (sınıf/metot docstring'i veya harness araç şeması); `help` çıktısı ile gerçek imza ayrışamaz (testle doğrulanır).
 
 ## Yapılacaklar (Yalnızca Onay Sonrası)
 
