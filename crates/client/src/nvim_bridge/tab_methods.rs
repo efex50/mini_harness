@@ -797,21 +797,24 @@ impl UiActor {
                         lines.push("# no tokens (press r to refresh)".into());
                     } else {
                         for t in &self.state.admin_tokens {
-                            let lvl = t
-                                .admin_level
-                                .as_deref()
-                                .map(|l| format!("/{l}"))
-                                .unwrap_or_default();
+                            let lvl = t.admin_level.map(|l| format!("/{l}")).unwrap_or_default();
                             let exp = if t.expired {
                                 "expired".to_string()
                             } else if let Some(ts) = t.expires_at {
-                                format!("exp={}", utc_time(ts))
+                                let soon = if t.expiring_soon { " (soon)" } else { "" };
+                                format!("exp={}{soon}", utc_time(ts))
                             } else {
                                 "no-expiry".to_string()
                             };
+                            // `effective_status` (expired/exhausted) is absent from old servers.
+                            let status = if t.effective_status.is_empty() {
+                                t.status.to_string()
+                            } else {
+                                t.effective_status.clone()
+                            };
                             lines.push(format!(
-                                "{}  {}  {}{lvl}  {}  conns={}  {exp}",
-                                t.id, t.name, t.role, t.status, t.active_connections
+                                "{}  {}  {}{lvl}  {status}  conns={}  {exp}",
+                                t.id, t.name, t.role, t.active_connections
                             ));
                         }
                     }

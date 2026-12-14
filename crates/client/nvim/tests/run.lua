@@ -2985,6 +2985,8 @@ do
     eq(rows[2].key, 'show_thoughts')
     eq(rows[2].value, false)
     ok(settings_model.find(nil, 'skills_repo'), 'fallback schema is missing')
+    local reasoning = settings_model.find(nil, 'default_reasoning').field
+    eq(settings_model.cycle_enum(reasoning, 'high', 1), 'xhigh')
     ok(not settings_model.is_loaded(nil))
     local enum = settings_model.find(mock_view(), 'account_strategy').field
     eq(settings_model.cycle_enum(enum, 'failover', 1), 'round_robin')

@@ -53,7 +53,8 @@ use crate::fleet::task_history::{
 };
 use crate::fleet::tokens::{
     ActivationError, ActivationTokenOpts, BindError, BindOutcome, CreateTokenOpts, CreatedToken,
-    INTERNAL_MAIN_AGENT_TOKEN_ID, Role, TokenScope, TokenStatus, TokenStore, TokenView,
+    INTERNAL_MAIN_AGENT_TOKEN_ID, Role, TokenScope, TokenScopeExt, TokenStatus, TokenStore,
+    TokenView,
 };
 use crate::profile::ProfileDefaults;
 use crate::projects::EscapeMode;

@@ -1821,12 +1821,12 @@ async fn admin_http_rpc_methods_and_panels_roundtrip() {
                             ("GET", "/api/tokens") => (
                                 200,
                                 "application/json",
-                                br#"{"tokens":[{"id":"tk_a","name":"ci","role":"ctl","status":"active","active_connections":2}]}"#.to_vec(),
+                                br#"{"tokens":[{"id":"tk_a","name":"ci","role":"ctl","status":"active","effective_status":"active","source":"managed","created_at":1,"last_used_at":null,"last_used_peer":null,"active_connections":2,"connected_ids":[],"expires_at":null,"expired":false,"expiring_soon":false,"scope":null,"enroll":false,"uses_count":0,"exhausted":false,"debug_unlimited":false,"activation":false}]}"#.to_vec(),
                             ),
                             ("POST", "/api/tokens") => (
                                 201,
                                 "application/json",
-                                format!(r#"{{"token":{{"id":"tk_new","name":"ops","role":"ctl","status":"active"}},"secret":"{created_secret}"}}"#).into_bytes(),
+                                format!(r#"{{"token":{{"id":"tk_new","name":"ops","role":"ctl","status":"active","effective_status":"active","source":"managed","created_at":1,"last_used_at":null,"last_used_peer":null,"active_connections":0,"connected_ids":[],"expires_at":null,"expired":false,"expiring_soon":false,"scope":null,"enroll":false,"uses_count":0,"exhausted":false,"debug_unlimited":false,"activation":false}},"secret":"{created_secret}"}}"#).into_bytes(),
                             ),
                             ("POST", "/api/tokens/tk_a/freeze") => {
                                 (200, "application/json", br#"{"token":{"id":"tk_a","status":"frozen"},"kicked":1}"#.to_vec())

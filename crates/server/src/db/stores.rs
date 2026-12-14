@@ -635,9 +635,12 @@ impl ServerDb {
             )?;
             let rows = stmt.query_map(params![], |row| {
                 let level_raw: String = row.get(7)?;
-                let level: AdminLevel = level_raw
-                    .parse()
-                    .map_err(|e: anyhow::Error| invalid_text_col(7, e.to_string()))?;
+                let level: AdminLevel =
+                    level_raw
+                        .parse()
+                        .map_err(|e: harness_wire::tokens::ParseEnumError| {
+                            invalid_text_col(7, e.to_string())
+                        })?;
                 let interval_raw: Option<i64> = row.get(4)?;
                 Ok(MainSchedule {
                     id: row.get(0)?,
@@ -747,9 +750,12 @@ impl ServerDb {
             let rows = stmt.query_map(params![], |row| {
                 let role_raw: String = row.get(2)?;
                 let status_raw: String = row.get(3)?;
-                let role: Role = role_raw
-                    .parse()
-                    .map_err(|e: anyhow::Error| invalid_text_col(2, e.to_string()))?;
+                let role: Role =
+                    role_raw
+                        .parse()
+                        .map_err(|e: harness_wire::tokens::ParseEnumError| {
+                            invalid_text_col(2, e.to_string())
+                        })?;
                 let status = parse_token_status(&status_raw)?;
                 let last_used_raw: Option<i64> = row.get(6)?;
                 let expires_raw: Option<i64> = row.get(8)?;

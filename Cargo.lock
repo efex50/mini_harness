@@ -161,6 +161,7 @@ dependencies = [
  "harness-agent",
  "harness-core",
  "harness-diag",
+ "harness-wire",
  "libc",
  "repl-core",
  "ring",
@@ -402,6 +403,14 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "harness-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -816,6 +825,7 @@ dependencies = [
  "futures-util",
  "harness-agent",
  "harness-core",
+ "harness-wire",
  "libc",
  "rcgen",
  "ring",

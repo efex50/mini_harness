@@ -1,0 +1,11 @@
+[package]
+name = "harness-wire"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Public wire DTOs shared by the server, the Rust client and the Neovim bridge (serde only)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

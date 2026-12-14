@@ -1,5 +1,9 @@
 //! Concise, high-signal CLI reference tailored for AI agents invoking `mini_harness`.
 
+use std::fmt::Write as _;
+
+use mini_harness::tools::SubagentAction;
+
 /// Returns `true` if `args` (including `argv[0]`) requests the agent help guide.
 ///
 /// Recognized forms:
@@ -22,14 +26,29 @@ pub fn is_agent_help_request(args: &[String]) -> bool {
 /// Prints the agent guide to stdout if requested and returns `true`.
 pub fn maybe_print_agent_help(args: &[String]) -> bool {
     if is_agent_help_request(args) {
-        print!("{AGENT_HELP}");
+        print!("{}", agent_help());
         true
     } else {
         false
     }
 }
 
-pub const AGENT_HELP: &str = r#"mini_harness — AI Agent Usage Guide
+fn agent_help() -> String {
+    let mut help = String::from(AGENT_HELP_INTRO);
+    for action in SubagentAction::ALL {
+        writeln!(
+            help,
+            "  - action=\"{}\"  {}",
+            action.as_str(),
+            action.description()
+        )
+        .unwrap();
+    }
+    help.push_str(AGENT_HELP_REST);
+    help
+}
+
+const AGENT_HELP_INTRO: &str = r#"mini_harness — AI Agent Usage Guide
 ===================================
 
 1. ONE-SHOT AUTOMATION (non-interactive)
@@ -68,20 +87,17 @@ Key flags:
 
 2. SUBAGENT ORCHESTRATION (`subagent` MCP tool)
 -----------------------------------------------
-Inside a harness session (default MCP enabled), the agent can spawn child agents
-in parallel using the `subagent` MCP tool:
-  - action="spawn":   Start a background subagent. Params: prompt, role ("fast"|"coder"|"designer"|"research"),
-                      backend ("claude"|"agy"|"opencode"|"codex"), model, cwd, scope_grants,
-                      account, account_policy ("auto"|"parent"|"spread").
-  - action="wait":    Wait for one or more spawned subagents to finish.
-  - action="status":  Inspect running/completed subagents.
-  - action="message": Send a message to a running background subagent. Params: job_id, prompt,
-                      mode ("queue" default; "steer" next tool result; "interrupt" cancel turn and
-                      continue in the same session, or queue if idle).
-  - action="cancel":  Cancel a running subagent.
-  - action="advise":  Read-only senior advisor consultation (no file edits).
+Inside a harness session (default MCP enabled), use the `subagent` MCP tool to delegate tasks.
+"#;
+
+const AGENT_HELP_REST: &str = r#"
 
 Tips:
+  - For a new run, pass a prompt and select a role. You can also pass backend, model, cwd,
+    and scope_grants.
+  - Send a message with job_id and prompt. Queue is the default delivery mode. Steer delivers
+    on the next tool result. Interrupt cancels the current turn and continues in the same session,
+    or queues the message if the job is idle.
   - Assign disjoint file sets when spawning parallel subagents to avoid edit conflicts.
   - Pass account_policy="spread" to use other accounts' quota (default "auto" inherits the
     parent account while 5h and 7d quota remain >= 25%), or account="<name>" to pin an account.
@@ -188,6 +204,25 @@ mod tests {
         ])));
         assert!(is_agent_help_request(&s(&["mini_harness", "-h", "AGENTS"])));
         assert!(is_agent_help_request(&s(&["mini_harness", "--help-agent"])));
+    }
+
+    #[test]
+    fn documented_subagent_actions_parse() {
+        let help = agent_help();
+        let (_, rest) = help.split_once("2. SUBAGENT ORCHESTRATION").unwrap();
+        let (section, _) = rest.split_once("3. BUILT-IN HARNESS TOOLS").unwrap();
+        let names: Vec<_> = section
+            .split("action=\"")
+            .skip(1)
+            .map(|rest| rest.split_once('"').unwrap().0)
+            .collect();
+        assert!(names.contains(&"run"));
+        for name in names {
+            assert!(
+                SubagentAction::parse(name).is_ok(),
+                "unsupported action in agent help: {name}"
+            );
+        }
     }
 
     #[test]

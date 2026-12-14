@@ -29,7 +29,7 @@ M.FALLBACK_SCHEMA = {
   field('default_model', 'Model', 'Varsayılan model', 'Boş bırakılırsa backend varsayılanı kullanılır.',
     { kind = 'str', max_len = 128 }, '', 'next_session'),
   field('default_reasoning', 'Model', 'Varsayılan akıl yürütme', 'Akıl yürütme seviyesi.',
-    enum('auto', 'low', 'medium', 'high', 'max'), 'auto', 'next_session'),
+    enum('auto', 'low', 'medium', 'high', 'xhigh', 'max'), 'auto', 'next_session'),
   field('account_strategy', 'Hesaplar', 'Hesap seçme stratejisi', 'Birden çok hesap varken hangisinin seçileceği.',
     enum('failover', 'least_loaded', 'round_robin', 'highest_quota', 'cache_robin'), 'failover', 'next_session'),
   field('show_thoughts', 'Görünüm', 'Düşünceleri göster', 'Ajanın düşünce akışını transkriptte gösterir.',

@@ -404,11 +404,7 @@ impl UiActor {
                             } else {
                                 created.token.name
                             };
-                            let trole = if created.token.role.is_empty() {
-                                role
-                            } else {
-                                created.token.role
-                            };
+                            let trole = created.token.role.to_string();
                             let secret_tuple = created
                                 .secret
                                 .map(|s| (id.clone(), tname, trole, s.as_str().to_string()));

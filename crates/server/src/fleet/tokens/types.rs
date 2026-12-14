@@ -1,108 +1,5 @@
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Worker,
-    Client,
-    Ctl,
-    /// Admin API (bearer) credential; carries an [`AdminLevel`]. Never valid on the
-    /// fleet worker/client/ctl handshakes (and vice versa).
-    Admin,
-}
-
-/// Privilege level of an admin-panel credential (`viewer < operator < admin`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdminLevel {
-    Viewer,
-    Operator,
-    Admin,
-}
-
-impl fmt::Display for AdminLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl AdminLevel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Viewer => "viewer",
-            Self::Operator => "operator",
-            Self::Admin => "admin",
-        }
-    }
-}
-
-impl FromStr for AdminLevel {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "viewer" => Ok(Self::Viewer),
-            "operator" => Ok(Self::Operator),
-            "admin" => Ok(Self::Admin),
-            other => bail!("unknown admin level `{other}` (expected viewer, operator, or admin)"),
-        }
-    }
-}
-
-impl fmt::Display for Role {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Worker => "worker",
-            Self::Client => "client",
-            Self::Ctl => "ctl",
-            Self::Admin => "admin",
-        };
-        f.write_str(s)
-    }
-}
-
-impl FromStr for Role {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "worker" => Ok(Self::Worker),
-            "client" => Ok(Self::Client),
-            "ctl" => Ok(Self::Ctl),
-            "admin" => Ok(Self::Admin),
-            other => {
-                bail!("unknown token role `{other}` (expected worker, client, ctl, or admin)")
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TokenStatus {
-    Active,
-    Frozen,
-    Revoked,
-}
-
-impl fmt::Display for TokenStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Active => "active",
-            Self::Frozen => "frozen",
-            Self::Revoked => "revoked",
-        };
-        f.write_str(s)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TokenSource {
-    Managed,
-    Cli,
-}
-
 /// Minimum / maximum accepted token TTL in seconds (1 minute .. 365 days).
 pub const MIN_TOKEN_TTL_SECS: u64 = 60;
 /// U10: tokens expiring within this window are flagged in listings.
@@ -155,27 +52,19 @@ pub fn action_for_tool(name: &str) -> &'static str {
 }
 const MAX_SCOPE_TERMS: usize = 64;
 
-/// Restricts what a ctl token may do. Empty lists mean "no restriction" on that axis.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TokenScope {
-    /// Worker selector terms (`w-1`, `tag:web`); a worker is in scope if it matches any term.
-    #[serde(default)]
-    pub workers: Vec<String>,
-    /// Subset of [`SCOPE_ACTIONS`]; empty = all (legacy tokens stay allow-all, which already
-    /// includes `exec`). `files` covers file list/stat/read; `files.write` (upload) is a
-    /// separate action, and the worker must additionally run `--allow-remote-upload`.
-    #[serde(default)]
-    pub actions: Vec<String>,
-    /// Allowlist of harness tool names usable through `fleet/tool` (see
-    /// `crate::tools::HARNESS_TOOL_NAMES`); empty = any tool the action set allows.
-    #[serde(default)]
-    pub tools: Vec<String>,
-}
-
-impl TokenScope {
+/// Server-only behaviour of the wire [`TokenScope`] (needs `fleet::proto` selectors and the
+/// harness tool registry, which `harness-wire` must not depend on).
+pub trait TokenScopeExt: Sized {
     /// Validates and normalizes (trim, lowercase actions, dedupe). Returns `None` when the
     /// scope is empty (= unrestricted).
-    pub fn normalized(self) -> anyhow::Result<Option<TokenScope>> {
+    fn normalized(self) -> anyhow::Result<Option<TokenScope>>;
+
+    /// Whether `info` matches any of the scope's worker selector terms (empty = all).
+    fn allows_worker(&self, info: &crate::fleet::proto::WorkerInfo) -> bool;
+}
+
+impl TokenScopeExt for TokenScope {
+    fn normalized(self) -> anyhow::Result<Option<TokenScope>> {
         let mut workers: Vec<String> = Vec::new();
         for raw in self.workers {
             for term in raw.split(',') {
@@ -238,22 +127,7 @@ impl TokenScope {
         }))
     }
 
-    /// Whether `action` (`list`, `exec`, ...) is permitted.
-    pub fn allows_action(&self, action: &str) -> bool {
-        self.actions.is_empty() || self.actions.iter().any(|a| a == action)
-    }
-
-    /// Whether the harness tool `name` may be invoked via `fleet/tool` (empty list = any).
-    pub fn allows_tool(&self, name: &str) -> bool {
-        self.tools.is_empty()
-            || self
-                .tools
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(name.trim()))
-    }
-
-    /// Whether `info` matches any of the scope's worker selector terms (empty = all).
-    pub fn allows_worker(&self, info: &crate::fleet::proto::WorkerInfo) -> bool {
+    fn allows_worker(&self, info: &crate::fleet::proto::WorkerInfo) -> bool {
         self.workers.is_empty()
             || self.workers.iter().any(|t| {
                 crate::fleet::proto::Selector::parse(t)
@@ -309,55 +183,6 @@ pub struct TokenRecord {
     pub reactivate_worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_approval: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TokenView {
-    pub id: String,
-    pub name: String,
-    pub role: Role,
-    pub status: TokenStatus,
-    /// What the token can actually do now: `status`, except that an `active` token past its
-    /// expiry or use limit reads `expired` / `exhausted`.
-    #[serde(default)]
-    pub effective_status: String,
-    pub source: TokenSource,
-    pub created_at: u64,
-    pub last_used_at: Option<u64>,
-    pub last_used_peer: Option<String>,
-    pub active_connections: usize,
-    pub connected_ids: Vec<String>,
-    #[serde(default)]
-    pub expires_at: Option<u64>,
-    #[serde(default)]
-    pub expired: bool,
-    /// Still valid but expiring within [`EXPIRING_SOON_SECS`].
-    #[serde(default)]
-    pub expiring_soon: bool,
-    #[serde(default)]
-    pub scope: Option<TokenScope>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admin_level: Option<AdminLevel>,
-    #[serde(default)]
-    pub enroll: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bound_worker: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_uses: Option<u32>,
-    #[serde(default)]
-    pub uses_count: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remaining_uses: Option<u32>,
-    #[serde(default)]
-    pub exhausted: bool,
-    #[serde(default)]
-    pub debug_unlimited: bool,
-    #[serde(default)]
-    pub activation: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reactivate_worker_id: Option<String>,
 }
 
 /// Optional parameters for [`TokenStore::create_activation`].

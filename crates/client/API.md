@@ -112,17 +112,9 @@ pub struct AdminRecording {
 ### AdminToken
 
 ```rust
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AdminToken {
-    pub id: String,
-    pub name: String,
-    pub role: String,
-    pub status: String,
-    pub active_connections: usize,
-    pub expires_at: Option<u64>,
-    pub expired: bool,
-    pub admin_level: Option<String>,
-}
+/// Type alias; the struct lives in `harness-wire` (→ crates/harness-wire/API.md#TokenView) and is
+/// shared with the server, so `effective_status`, `expiring_soon`, `scope`, use limits, ... are kept.
+pub type AdminToken = harness_wire::tokens::TokenView;
 ```
 
 ### CreateTokenRequest

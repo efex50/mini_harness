@@ -264,6 +264,45 @@ async fn background_status_and_validation_work() {
     assert!(wait_err.to_string().contains("requires job_id"));
 }
 
+#[test]
+fn subagent_action_schema_matches_dispatcher_inventory() {
+    use crate::tools::{SubagentAction, tool_schemas};
+
+    let expected = [
+        ("advise", SubagentAction::Advise),
+        ("cancel", SubagentAction::Cancel),
+        ("deny", SubagentAction::Deny),
+        ("grant", SubagentAction::Grant),
+        ("list", SubagentAction::List),
+        ("list_backends", SubagentAction::ListBackends),
+        ("message", SubagentAction::Message),
+        ("primer", SubagentAction::Primer),
+        ("run", SubagentAction::Run),
+        ("status", SubagentAction::Status),
+        ("wait", SubagentAction::Wait),
+    ];
+    let schemas = tool_schemas();
+    let schema = schemas
+        .iter()
+        .find(|schema| schema["name"] == "subagent")
+        .unwrap();
+    let mut actions: Vec<_> = schema["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    actions.sort_unstable();
+
+    let expected_names = expected.map(|(name, _)| name);
+    assert_eq!(actions.as_slice(), expected_names.as_slice());
+    for (name, action) in expected {
+        assert_eq!(SubagentAction::parse(name).unwrap(), action);
+    }
+    assert_eq!(SubagentAction::parse(" \t").unwrap(), SubagentAction::Run);
+    assert!(SubagentAction::parse("spawn").is_err());
+}
+
 #[tokio::test]
 async fn background_list_and_unknown_action_work() {
     let dir = tempfile::tempdir().unwrap();
@@ -272,7 +311,7 @@ async fn background_list_and_unknown_action_work() {
     let listed = run_subagent(
         &guard,
         SubagentArgs {
-            action: Some("list".to_string()),
+            action: Some(" LiSt ".to_string()),
             ..Default::default()
         },
     )

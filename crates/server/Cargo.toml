@@ -10,6 +10,7 @@ description = "Fleet/ACP bridge server with the bearer-authenticated Admin API"
 harness-core.workspace = true
 harness-agent.workspace = true
 workflow-core.workspace = true
+harness-wire.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 futures-util.workspace = true

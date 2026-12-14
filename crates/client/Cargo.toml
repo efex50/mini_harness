@@ -11,6 +11,7 @@ harness-core.workspace = true
 harness-agent.workspace = true
 harness-diag.workspace = true
 repl-core.workspace = true
+harness-wire.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true

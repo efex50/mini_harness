@@ -66,7 +66,20 @@ pub fn extra_tool_schema(name: &str) -> Option<serde_json::Value> {
 pub use crate::skills::SKILL_READ_TOOL;
 pub use subagent::{AdvisorRuntime, RemoteSubagentTarget};
 
+#[path = "subagent/action.rs"]
+mod subagent_action;
+pub use subagent_action::SubagentAction;
+
 pub fn tool_schemas() -> Vec<serde_json::Value> {
+    let actions: Vec<_> = SubagentAction::ALL
+        .iter()
+        .map(|action| action.as_str())
+        .collect();
+    let action_description = SubagentAction::ALL
+        .iter()
+        .map(|action| format!("{} — {}", action.as_str(), action.description()))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut schemas = core_tool_schemas();
     schemas.extend(vec![
         serde_json::json!({
@@ -77,7 +90,8 @@ pub fn tool_schemas() -> Vec<serde_json::Value> {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Subagent action: 'run' (default), 'message' (send a queued, steer, or interrupt message to a background subagent), 'advise' (consult parent-enabled senior advisor when stuck), 'list' (list background jobs), 'list_backends' (list backends & models), 'status', 'wait', 'cancel', 'grant' or 'deny' (answer a pending scope escalation of your background subagent), or 'primer' (project primer; prompt is 'status', 'show' or 'refresh')."
+                        "enum": actions,
+                        "description": action_description
                     },
                     "job_id": {
                         "type": "string",

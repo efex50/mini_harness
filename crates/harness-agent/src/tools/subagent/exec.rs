@@ -1,5 +1,5 @@
 use super::*;
-use crate::tools::{browser, web};
+use crate::tools::{SubagentAction, browser, web};
 
 pub fn current_depth_from_env() -> usize {
     parse_env_usize(DEPTH_ENV)
@@ -46,39 +46,35 @@ pub async fn run_subagent_with_allowed(
     advisor_runtime: Option<Arc<AdvisorRuntime>>,
     parent_allowed_tools: Option<Vec<String>>,
 ) -> anyhow::Result<String> {
-    let action = args
-        .action
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("run")
-        .to_ascii_lowercase();
+    let action = SubagentAction::parse(args.action.as_deref().unwrap_or_default())?;
 
-    match action.as_str() {
-        "list" => handle_background_list_jobs().await,
-        "primer" => match args.prompt.trim() {
+    match action {
+        SubagentAction::List => handle_background_list_jobs().await,
+        SubagentAction::Primer => match args.prompt.trim() {
             arg @ ("" | "status" | "show" | "refresh") => primer::command(guard.root(), arg),
             _ => bail!("action \"primer\" accepts prompt 'status', 'show' or 'refresh'"),
         },
-        "list_backends" => format_backend_catalog(guard, &args, remote.as_ref()),
-        "status" => subagent_status(args.job_id.as_deref()).await,
-        "wait" => subagent_wait(args.job_id.as_deref(), args.timeout_ms).await,
-        "cancel" => subagent_cancel(args.job_id.as_deref()).await,
-        "message" => {
+        SubagentAction::ListBackends => format_backend_catalog(guard, &args, remote.as_ref()),
+        SubagentAction::Status => subagent_status(args.job_id.as_deref()).await,
+        SubagentAction::Wait => subagent_wait(args.job_id.as_deref(), args.timeout_ms).await,
+        SubagentAction::Cancel => subagent_cancel(args.job_id.as_deref()).await,
+        SubagentAction::Message => {
             subagent_message(args.job_id.as_deref(), &args.prompt, args.mode.as_deref()).await
         }
-        "grant" | "deny" => {
+        SubagentAction::Grant | SubagentAction::Deny => {
             let request_id = non_empty_opt(args.request_id.as_deref())
-                .with_context(|| format!("action \"{action}\" requires request_id"))?;
+                .with_context(|| format!("action \"{}\" requires request_id", action.as_str()))?;
             subagent_broker::broker().decide(
                 &request_id,
                 subagent_broker::current_task(),
                 guard,
-                action == "grant",
+                action == SubagentAction::Grant,
             )
         }
-        "advise" => handle_advise(guard, &args, current_depth, remote, advisor_runtime).await,
-        "run" => {
+        SubagentAction::Advise => {
+            handle_advise(guard, &args, current_depth, remote, advisor_runtime).await
+        }
+        SubagentAction::Run => {
             if args.dry_run == Some(true) {
                 return format_backend_catalog(guard, &args, remote.as_ref());
             }
@@ -159,9 +155,6 @@ pub async fn run_subagent_with_allowed(
             }
             execute_prepared_run(prepared, None).await
         }
-        other => bail!(
-            "unknown subagent action `{other}` (expected 'run', 'message', 'advise', 'list', 'list_backends', 'status', 'wait', 'cancel', 'grant', 'deny', or 'primer')"
-        ),
     }
 }
 

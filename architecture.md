@@ -35,6 +35,8 @@ hand.
 | `harness-core` | [src/tools/web/ARCH.md](crates/harness-core/src/tools/web/ARCH.md) | Web tool internals: read-only fetch/search and the egress proxy. |
 | `harness-diag` | [ARCHITECTURE.md](crates/harness-diag/ARCHITECTURE.md) | Diagnostics: `tracing-subscriber` stack, redacting log layer, `LogStore`, panic hook, stdio guard. |
 | `harness-diag` | [API.md](crates/harness-diag/API.md) | Diagnostics capture/query API contract. |
+| `harness-wire` | [ARCHITECTURE.md](crates/harness-wire/ARCHITECTURE.md) | Shared public wire DTOs (server ↔ Rust client); `serde` only, never in worker/worker-lite. |
+| `harness-wire` | [API.md](crates/harness-wire/API.md) | Token view DTOs (`TokenView`, `Role`, `TokenStatus`, `TokenSource`, `TokenScope`, `AdminLevel`). |
 | `repl-core` | [ARCHITECTURE.md](crates/repl-core/ARCHITECTURE.md) | Sans-IO REPL core: reducer, slash registry, hash-bound approval queue. |
 | `repl-core` | [API.md](crates/repl-core/API.md) | `ReplCore`, effects, slash specs and approval queue contract. |
 | `workflow-core` | [ARCHITECTURE.md](crates/workflow-core/ARCHITECTURE.md) | Sans-IO workflow state machines (`direct`, `design_loop`). |
@@ -166,7 +168,7 @@ It shuts down the subagent session pool before exiting. With
 | `settings` | always | `show`, `compact-model`, `compact-reasoning`, `advisor-model`, `reset`. |
 | `tool` | always | Direct local `ls`, `read`, `edit`, `shell`, `subagent`, `search`. |
 
-Global client flags cover backend selection (`--backend agy|gemini|claude|claude-adapter|opencode|custom`,
+Global client flags cover backend selection (`--backend agy|gemini|claude|claude-adapter|opencode|codex|custom`,
 `--cmd`, `--model`, `--reasoning`), workspace and policy (`--cwd`, `--permission`,
 `--allow-agent-tools`, `--allow-outside-workspace`, `--no-mcp`), sessions (`--prompt/-p`,
 `--repl`, `--resume/-r`, `--continue/-c`, `--no-history`), and output (`--output-filter`,

@@ -200,24 +200,9 @@ pub struct AdminRecording {
     pub height: u16,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AdminToken {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub role: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub active_connections: usize,
-    #[serde(default)]
-    pub expires_at: Option<u64>,
-    #[serde(default)]
-    pub expired: bool,
-    #[serde(default)]
-    pub admin_level: Option<String>,
-}
+/// Public token view shared with the server (`harness-wire`); keeps `effective_status`,
+/// `expiring_soon`, scope, use limits, ... that the former client-local struct dropped.
+pub type AdminToken = harness_wire::tokens::TokenView;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateTokenRequest {
@@ -1257,12 +1242,12 @@ mod tests {
                 ("GET", "/api/tokens") => (
                     200,
                     "application/json",
-                    br#"{"tokens":[{"id":"tk_1","name":"ops","role":"admin","status":"active","active_connections":1}]}"#.to_vec(),
+                    br#"{"tokens":[{"id":"tk_1","name":"ops","role":"admin","status":"active","effective_status":"expired","source":"managed","created_at":1,"last_used_at":null,"last_used_peer":null,"active_connections":1,"connected_ids":["c-1"],"expires_at":2,"expired":true,"expiring_soon":false,"scope":null,"admin_level":"operator","enroll":false,"uses_count":0,"exhausted":false,"debug_unlimited":false,"activation":false}]}"#.to_vec(),
                 ),
                 ("POST", "/api/tokens") => (
                     201,
                     "application/json",
-                    br#"{"token":{"id":"tk_2","name":"newtok","role":"ctl","status":"active"},"secret":"mh_ctl_FRESH_SECRET"}"#.to_vec(),
+                    br#"{"token":{"id":"tk_2","name":"newtok","role":"ctl","status":"active","effective_status":"active","source":"managed","created_at":1,"last_used_at":null,"last_used_peer":null,"active_connections":0,"connected_ids":[],"expires_at":3601,"expired":false,"expiring_soon":false,"scope":null,"enroll":false,"uses_count":0,"exhausted":false,"debug_unlimited":false,"activation":false},"secret":"mh_ctl_FRESH_SECRET"}"#.to_vec(),
                 ),
                 ("POST", "/api/tokens/tk_1/freeze") => (
                     200,
@@ -1333,6 +1318,13 @@ mod tests {
 
         let tokens = client.list_tokens().await.unwrap();
         assert_eq!(tokens[0].id, "tk_1");
+        // Fields the old client-local struct dropped now survive.
+        assert_eq!(tokens[0].effective_status, "expired");
+        assert_eq!(
+            tokens[0].admin_level,
+            Some(harness_wire::tokens::AdminLevel::Operator)
+        );
+        assert!(tokens[0].expired && !tokens[0].expiring_soon);
         let created = client
             .create_token(&CreateTokenRequest {
                 name: "newtok".into(),

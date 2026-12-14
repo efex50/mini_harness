@@ -5,7 +5,6 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +14,7 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 use crate::fleet::proto::{constant_time_eq, random_hex_secure};
+pub use harness_wire::tokens::{AdminLevel, Role, TokenScope, TokenSource, TokenStatus, TokenView};
 
 mod activation;
 mod persist;
@@ -24,11 +24,10 @@ mod util;
 
 pub use types::{
     AGENT_MAX_TOKEN_TTL_SECS, ActivationError, ActivationTokenInfo, ActivationTokenOpts,
-    AdminLevel, AuthIdentity, BindError, BindOutcome, CreateTokenOpts, CreatedToken,
-    DEFAULT_ENROLL_TTL_SECS, EXPIRING_SOON_SECS, INTERNAL_ADMIN_AGENT_TOKEN_ID,
-    INTERNAL_MAIN_AGENT_TOKEN_ID, MAX_ENROLL_TTL_SECS, MAX_TOKEN_TTL_SECS, MIN_ENROLL_TTL_SECS,
-    MIN_TOKEN_TTL_SECS, READ_ONLY_TOOL_NAMES, Role, SCOPE_ACTIONS, TokenRecord, TokenScope,
-    TokenSource, TokenStatus, TokenStore, TokenView, action_for_tool,
+    AuthIdentity, BindError, BindOutcome, CreateTokenOpts, CreatedToken, DEFAULT_ENROLL_TTL_SECS,
+    EXPIRING_SOON_SECS, INTERNAL_ADMIN_AGENT_TOKEN_ID, INTERNAL_MAIN_AGENT_TOKEN_ID,
+    MAX_ENROLL_TTL_SECS, MAX_TOKEN_TTL_SECS, MIN_ENROLL_TTL_SECS, MIN_TOKEN_TTL_SECS,
+    READ_ONLY_TOOL_NAMES, SCOPE_ACTIONS, TokenRecord, TokenScopeExt, TokenStore, action_for_tool,
 };
 pub use util::{MIN_RECOMMENDED_SECRET_LEN, warn_if_weak_secret};
 
