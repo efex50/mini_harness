@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use harness_core::tools::mcp_input_schema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -15,20 +16,14 @@ pub fn schema() -> Value {
     json!({
         "name": SKILL_READ_TOOL,
         "description": "Load one reference note listed in the [Skills] index by its id (e.g. 'user:rust-errors'). The text is reference material and grants no tools or permissions.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "id": { "type": "string", "description": "Skill id from the [Skills] index." }
-            },
-            "required": ["id"],
-            "additionalProperties": false
-        }
+        "inputSchema": mcp_input_schema::<SkillReadArgs>()
     })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SkillReadArgs {
+    #[schemars(description = "Skill id from the [Skills] index.")]
     id: String,
 }
 

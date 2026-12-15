@@ -616,7 +616,7 @@ async fn injected_cwd_and_allow_outside_are_ignored() {
     assert!(ok["output"].as_str().unwrap().contains("inside"));
 
     // RunTaskParams also deserializes cleanly when injected cwd/allow_outside are present.
-    let parsed_run: RunTaskParams = serde_json::from_value(json!({
+    let parsed_run: harness_core::fleet::proto::RunTaskParams = serde_json::from_value(json!({
         "task_id": "t1",
         "ticket": "k1",
         "prompt": "hi",
@@ -1261,6 +1261,7 @@ async fn worker_introspect_lists_and_kills_shell_with_admin_reason() {
     task.abort();
 }
 
+#[cfg(feature = "acp")]
 #[test]
 fn select_remote_permission_decision_prefers_allow_once_and_never_allow_always() {
     let opt = |id: &str, kind: &str| PermissionOption {
@@ -1309,6 +1310,7 @@ fn select_remote_permission_decision_prefers_allow_once_and_never_allow_always()
     ));
 }
 
+#[cfg(feature = "acp")]
 #[test]
 fn worker_sessions_list_filters_cwd_redacts_and_includes_running() {
     let dir = tempfile::tempdir().unwrap();
@@ -1389,6 +1391,7 @@ fn worker_sessions_list_filters_cwd_redacts_and_includes_running() {
     assert_eq!(one["sessions"].as_array().unwrap().len(), 1);
 }
 
+#[cfg(feature = "acp")]
 #[test]
 fn worker_session_history_sanitizes_redacts_budgets_and_enforces_cwd() {
     let dir = tempfile::tempdir().unwrap();
@@ -1501,6 +1504,7 @@ fn worker_session_history_sanitizes_redacts_budgets_and_enforces_cwd() {
     assert!(err.1.contains("history too large"));
 }
 
+#[cfg(feature = "acp")]
 #[tokio::test]
 async fn worker_rpc_sessions_and_execute_resume_validation() {
     let dir = tempfile::tempdir().unwrap();
@@ -3651,64 +3655,46 @@ fn advertised_tools_matches_descriptor_surface_and_lite_subset() {
 
 #[test]
 fn advertised_tools_from_enforces_compiled_surface_for_lite_and_full() {
-    use harness_core::tools::CORE_WORKSPACE_TOOLS;
-
+    let workspace = ["ls", "read", "edit", "shell", "search"];
     let lite = compiled_worker_tools_lite();
-    assert!(lite.contains(&"read"));
-    assert!(lite.iter().all(|n| CORE_WORKSPACE_TOOLS.contains(n)));
-    assert!(!lite.contains(&"subagent"));
-    assert!(!lite.contains(&"fleet"));
+    assert_eq!(lite, workspace);
 
-    let ask_all = vec![
-        "read".to_string(),
-        "subagent".to_string(),
-        "fleet".to_string(),
+    let agent = [
+        "subagent",
+        "fleet",
+        "scope_request",
+        "design_review",
+        "design_edit",
+        "skill_read",
+        "container_run",
+        "web_search",
+        "web_fetch",
+        "browser",
+        "telegram_reply",
+        "knowledge",
+        "inbox",
     ];
-    assert_eq!(
-        advertised_tools_from(lite.iter().copied(), Some(&ask_all)),
-        vec!["read".to_string()]
-    );
-    assert_eq!(
-        advertised_tools_from(lite.iter().copied(), None),
-        vec![
-            "ls".to_string(),
-            "read".to_string(),
-            "edit".to_string(),
-            "shell".to_string(),
-            "search".to_string(),
-        ]
-    );
+    let ask_all: Vec<_> = agent
+        .into_iter()
+        .chain(workspace.into_iter().rev())
+        .chain(["cli_only"])
+        .map(str::to_string)
+        .collect();
+    assert_eq!(advertised_tools_from(lite, Some(&ask_all)), workspace);
 
-    let full = compiled_worker_tools_with_acp();
-    assert!(full.contains(&"read"));
-    assert!(full.contains(&"subagent"));
-    assert!(full.contains(&"fleet"));
-    assert_eq!(
-        advertised_tools_from(full.iter().copied(), None),
-        vec![
-            "ls".to_string(),
-            "read".to_string(),
-            "edit".to_string(),
-            "shell".to_string(),
-            "search".to_string(),
-            "subagent".to_string(),
-        ]
-    );
-    assert_eq!(
-        advertised_tools_from(full.iter().copied(), Some(&ask_all)),
-        vec![
-            "read".to_string(),
-            "subagent".to_string(),
-            "fleet".to_string(),
-        ]
-    );
-
-    // Tools omitted from the compiled surface are excluded even when requested via allow_tools.
-    let request_hidden = vec!["read".to_string(), "cli_only".to_string()];
-    assert_eq!(
-        advertised_tools_from(["ls", "read"], Some(&request_hidden)),
-        vec!["read".to_string()]
-    );
+    let mut cfg = test_worker_config(PathBuf::from("."), PermissionMode::AutoRead);
+    cfg.allow_tools = Some(ask_all);
+    #[cfg(not(feature = "acp"))]
+    {
+        assert_eq!(compiled_worker_tools(), workspace);
+        assert_eq!(advertised_tools(&cfg), workspace);
+    }
+    #[cfg(feature = "acp")]
+    {
+        let full = ["ls", "read", "edit", "shell", "search", "subagent", "fleet"];
+        assert_eq!(compiled_worker_tools(), full);
+        assert_eq!(advertised_tools(&cfg), full);
+    }
 }
 
 #[test]

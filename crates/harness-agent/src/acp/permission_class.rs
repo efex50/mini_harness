@@ -13,9 +13,9 @@ use serde_json::Value;
 
 use crate::acp::types::{codex_harness_mcp_call, is_harness_mcp_tool};
 use crate::config::PermissionMode;
-use crate::tools::browser::BROWSER_TOOL;
-use crate::tools::container::CONTAINER_RUN_TOOL;
-use crate::tools::{EXTRA_TOOL_NAMES, SCOPE_REQUEST_TOOL};
+use crate::tools::{
+    AccessClass, AgentAccess, WorkspaceSurface, agent_tool_descriptor, workspace_tool_descriptor,
+};
 
 /// Error text returned when `subagent(action="advise")` is called without an enabled advisor.
 pub(super) const ADVISOR_DISABLED_DENIAL: &str = "Advisor capability is disabled for this subagent (parent did not set advisor=true). Return your findings or blockers directly in your output to the parent agent.";
@@ -180,12 +180,21 @@ pub(super) fn is_subagent_advise_call(args: &Value) -> bool {
         .is_some_and(|a| a.eq_ignore_ascii_case("advise"))
 }
 
-/// Plan mode allows only pure reads, `subagent` (child forced to plan) and `fleet list`.
+fn is_workspace_read(name: &str, surface: WorkspaceSurface) -> bool {
+    workspace_tool_descriptor(name).is_some_and(|descriptor| {
+        descriptor.meta.name == name
+            && descriptor.supports(surface)
+            && descriptor.meta.access == AccessClass::Read
+    })
+}
+
+/// Plan mode allows workspace reads, `subagent` (child forced to plan) and `fleet list`.
 pub(super) fn is_plan_allowed_harness_call(name: &str, args: &Value) -> bool {
-    match name {
-        "ls" | "read" | "search" | "subagent" => true,
-        "fleet" => is_fleet_list_call(args),
-        _ => false,
+    match agent_tool_descriptor(name).map(|descriptor| descriptor.access) {
+        Some(AgentAccess::Subagent) => true,
+        Some(AgentAccess::Fleet) => is_fleet_list_call(args),
+        Some(AgentAccess::Extra { .. }) => false,
+        None => is_workspace_read(name, WorkspaceSurface::Acp),
     }
 }
 
@@ -200,7 +209,7 @@ fn is_fleet_list_call(args: &Value) -> bool {
     }
 }
 
-/// The worker read rule: `fleet list` and `fleet tool` of `ls`/`read`/`search`.
+/// The worker read rule admits `fleet list` and exact workspace read tools on `fleet tool`.
 pub(super) fn is_fleet_call_read_only(args: &Value) -> bool {
     let action = match args.get("action") {
         None | Some(Value::Null) => "list".to_string(),
@@ -216,10 +225,10 @@ pub(super) fn is_fleet_call_read_only(args: &Value) -> bool {
     };
     match action.as_str() {
         "list" => true,
-        "tool" => matches!(
-            args.get("tool_name").and_then(Value::as_str).map(str::trim),
-            Some("ls" | "read" | "search")
-        ),
+        "tool" => args
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| is_workspace_read(name.trim(), WorkspaceSurface::FleetWorker)),
         _ => false,
     }
 }
@@ -267,14 +276,13 @@ pub(super) fn classify(input: &ClassifyInput<'_>) -> PermissionClass {
         }
     };
 
-    // Opt-in tools carry their own approval (`scope_request`, `container_run`, `browser`) or
-    // have no side effect. Plan mode denies the mutating/executing opt-in tools.
-    if let Some(name) = harness_name
-        && EXTRA_TOOL_NAMES.contains(&name)
-    {
-        return if mode == PermissionMode::Plan
-            && matches!(name, SCOPE_REQUEST_TOOL | CONTAINER_RUN_TOOL | BROWSER_TOOL)
-        {
+    let agent_access = harness_name
+        .and_then(agent_tool_descriptor)
+        .map(|descriptor| descriptor.access);
+
+    // Opt-in tools carry their own approval or have no side effect.
+    if let Some(AgentAccess::Extra { plan_allowed }) = agent_access {
+        return if mode == PermissionMode::Plan && !plan_allowed {
             PermissionClass::Deny(DenyReason::PlanMode)
         } else {
             PermissionClass::Allow(AllowReason::ExtraTool)
@@ -285,7 +293,7 @@ pub(super) fn classify(input: &ClassifyInput<'_>) -> PermissionClass {
     // disabled advice and invalid permission values fail closed without prompting or mutating args.
     let mut valid_advise = false;
     let mut child_perm: Option<PermissionMode> = None;
-    if harness_name == Some("subagent") {
+    if agent_access == Some(AgentAccess::Subagent) {
         if is_subagent_advise_call(args) {
             if !input.advisor_enabled {
                 return PermissionClass::Deny(DenyReason::AdvisorDisabled);
@@ -304,7 +312,7 @@ pub(super) fn classify(input: &ClassifyInput<'_>) -> PermissionClass {
         return match harness_name {
             Some(name) if is_plan_allowed_harness_call(name, args) => {
                 PermissionClass::PlanReadOnly {
-                    force_child_plan: name == "subagent" && !valid_advise,
+                    force_child_plan: agent_access == Some(AgentAccess::Subagent) && !valid_advise,
                 }
             }
             None if builtin_kind == Some("read") => PermissionClass::PlanReadOnly {
@@ -314,18 +322,18 @@ pub(super) fn classify(input: &ClassifyInput<'_>) -> PermissionClass {
         };
     }
 
-    let read_only = match harness_name {
-        Some("ls" | "read" | "search") => true,
-        Some("subagent") => {
+    let read_only = match (agent_access, harness_name) {
+        (Some(AgentAccess::Subagent), _) => {
             valid_advise
                 || matches!(
                     child_perm,
                     Some(PermissionMode::AutoRead | PermissionMode::Plan)
                 )
         }
-        Some("fleet") => is_fleet_call_read_only(args),
-        Some(_) => false,
-        None => builtin_kind == Some("read"),
+        (Some(AgentAccess::Fleet), _) => is_fleet_call_read_only(args),
+        (Some(AgentAccess::Extra { .. }), _) => false,
+        (None, Some(name)) => is_workspace_read(name, WorkspaceSurface::Acp),
+        (None, None) => builtin_kind == Some("read"),
     };
 
     if input.skill_edit {
@@ -357,11 +365,9 @@ pub(super) fn classify(input: &ClassifyInput<'_>) -> PermissionClass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
-    use crate::tools::{
-        DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, INBOX_TOOL, KNOWLEDGE_TOOL, SKILL_READ_TOOL,
-        TELEGRAM_REPLY_TOOL,
-    };
+    use crate::tools::browser::BROWSER_TOOL;
+    use crate::tools::container::CONTAINER_RUN_TOOL;
+    use crate::tools::{SCOPE_REQUEST_TOOL, SKILL_READ_TOOL};
     use serde_json::json;
 
     const ALL_MODES: [PermissionMode; 4] = [
@@ -920,37 +926,158 @@ mod tests {
         }
     }
 
-    // --- extra (opt-in) tools ---
-
     #[test]
-    fn extra_tools_table_across_modes() {
-        let all_extra = [
-            SCOPE_REQUEST_TOOL,
-            CONTAINER_RUN_TOOL,
-            BROWSER_TOOL,
-            SKILL_READ_TOOL,
-            WEB_SEARCH_TOOL,
-            WEB_FETCH_TOOL,
-            INBOX_TOOL,
-            KNOWLEDGE_TOOL,
-            TELEGRAM_REPLY_TOOL,
-            DESIGN_REVIEW_TOOL,
-            DESIGN_EDIT_TOOL,
+    fn harness_permission_parity_by_tool_mode_and_child_session() {
+        // Each row pins Plan, Ask, AutoAll, and AutoRead (parent and child) independently
+        // of the descriptors. Only AutoRead can have a different result in a child session.
+        let plan_denied = deny(DenyReason::PlanMode);
+        let auto_all = allow(AllowReason::AutoAll);
+        let auto_read = allow(AllowReason::AutoRead);
+        let extra = allow(AllowReason::ExtraTool);
+        let read = [
+            plan(false),
+            ask(AskScope::Read, true),
+            auto_all.clone(),
+            auto_read.clone(),
+            auto_read,
         ];
-        for mode in ALL_MODES {
-            for name in all_extra {
-                let denied_in_plan = mode == PermissionMode::Plan
-                    && matches!(name, SCOPE_REQUEST_TOOL | CONTAINER_RUN_TOOL | BROWSER_TOOL);
-                let expected = if denied_in_plan {
-                    deny(DenyReason::PlanMode)
-                } else {
-                    allow(AllowReason::ExtraTool)
-                };
-                assert_eq!(
-                    Case::harness(name, json!({}), mode).class(),
-                    expected,
-                    "{name} {mode:?}"
-                );
+        let mut child_read = read.clone();
+        child_read[0] = plan(true);
+        let mutating = [
+            plan_denied.clone(),
+            ask(AskScope::Mutating, true),
+            auto_all,
+            ask(AskScope::Mutating, false),
+            ask(AskScope::Mutating, true),
+        ];
+        let mut child_mutating = mutating.clone();
+        child_mutating[0] = plan(true);
+        let mut fleet_read = read.clone();
+        fleet_read[0] = plan_denied.clone();
+        let extra_any = std::array::from_fn(|_| extra.clone());
+        let extra_non_plan = [
+            plan_denied,
+            extra.clone(),
+            extra.clone(),
+            extra.clone(),
+            extra,
+        ];
+        let bad_permission = std::array::from_fn(|_| invalid("bogus"));
+        let advisor_disabled = std::array::from_fn(|_| deny(DenyReason::AdvisorDisabled));
+
+        let child_args = |permission: Value| json!({"permission": permission});
+        let advice = json!({"action": " Advise ", "permission": "bogus"});
+        let rows = [
+            ("ls", json!({}), false, &read),
+            ("read", json!({}), false, &read),
+            ("search", json!({}), false, &read),
+            ("edit", json!({}), false, &mutating),
+            ("shell", json!({}), false, &mutating),
+            ("fleet", json!({}), false, &read),
+            ("fleet", json!({"action": null}), false, &read),
+            ("fleet", json!({"action": " "}), false, &read),
+            ("fleet", json!({"action": " LiST "}), false, &read),
+            (
+                "fleet",
+                json!({"action": "tool", "tool_name": 3}),
+                false,
+                &mutating,
+            ),
+            ("fleet", json!({"action": "tool"}), false, &mutating),
+            (
+                "fleet",
+                json!({"action": "exec", "worker": "w"}),
+                false,
+                &mutating,
+            ),
+            ("fleet", json!({"action": "prompt"}), false, &mutating),
+            ("fleet", json!({"action": 3}), false, &mutating),
+            ("subagent", json!({}), false, &child_read),
+            ("subagent", child_args(Value::Null), false, &child_read),
+            ("subagent", child_args(json!(" ")), false, &child_read),
+            (
+                "subagent",
+                child_args(json!(" Auto-Read ")),
+                false,
+                &child_read,
+            ),
+            ("subagent", child_args(json!("plan")), false, &child_read),
+            ("subagent", child_args(json!("ask")), false, &child_mutating),
+            (
+                "subagent",
+                child_args(json!("auto-all")),
+                false,
+                &child_mutating,
+            ),
+            (
+                "subagent",
+                child_args(json!("bogus")),
+                false,
+                &bad_permission,
+            ),
+            ("subagent", advice.clone(), true, &read),
+            ("subagent", advice, false, &advisor_disabled),
+            ("scope_request", json!({}), false, &extra_non_plan),
+            ("container_run", json!({}), false, &extra_non_plan),
+            ("browser", json!({}), false, &extra_non_plan),
+            ("skill_read", json!({}), false, &extra_any),
+            ("web_search", json!({}), false, &extra_any),
+            ("web_fetch", json!({}), false, &extra_any),
+            ("inbox", json!({}), false, &extra_any),
+            ("knowledge", json!({}), false, &extra_any),
+            ("telegram_reply", json!({}), false, &extra_any),
+            ("design_review", json!({}), false, &extra_any),
+            ("design_edit", json!({}), false, &extra_any),
+        ];
+        let nested_fleet = [
+            ("ls", &fleet_read),
+            ("read", &fleet_read),
+            (" search ", &fleet_read),
+            ("edit", &mutating),
+            ("shell", &mutating),
+            ("READ", &mutating),
+            ("worker_read", &mutating),
+            ("subagent", &mutating),
+        ]
+        .into_iter()
+        .map(|(name, expected)| {
+            (
+                "fleet",
+                json!({"action": " TOOL ", "tool_name": name}),
+                false,
+                expected,
+            )
+        });
+
+        for name in crate::tools::workspace_tool_names(WorkspaceSurface::Acp).chain(
+            crate::tools::AGENT_TOOL_DESCRIPTORS
+                .iter()
+                .map(|descriptor| descriptor.name),
+        ) {
+            assert!(
+                rows.iter().any(|row| row.0 == name),
+                "missing fixture for {name}"
+            );
+        }
+
+        for (name, args, advisor_enabled, expected) in rows.into_iter().chain(nested_fleet) {
+            for child_session in [false, true] {
+                let auto_read_index = if child_session { 4 } else { 3 };
+                for (mode, index) in [
+                    (PermissionMode::Plan, 0),
+                    (PermissionMode::Ask, 1),
+                    (PermissionMode::AutoAll, 2),
+                    (PermissionMode::AutoRead, auto_read_index),
+                ] {
+                    let mut case = Case::harness(name, args.clone(), mode);
+                    case.child_session = child_session;
+                    case.advisor_enabled = advisor_enabled;
+                    assert_eq!(
+                        case.class(),
+                        expected[index],
+                        "{name} {args} {mode:?} child={child_session} advisor={advisor_enabled}"
+                    );
+                }
             }
         }
     }
@@ -961,85 +1088,6 @@ mod tests {
             .always()
             .skill();
         assert_eq!(c.class(), allow(AllowReason::ExtraTool));
-    }
-
-    // --- non-plan harness tools ---
-
-    #[test]
-    fn read_tools_by_mode() {
-        for name in ["ls", "read", "search"] {
-            for (mode, expected) in [
-                (PermissionMode::AutoRead, allow(AllowReason::AutoRead)),
-                (PermissionMode::AutoAll, allow(AllowReason::AutoAll)),
-                (PermissionMode::Ask, ask(AskScope::Read, true)),
-            ] {
-                assert_eq!(
-                    Case::harness(name, json!({}), mode).class(),
-                    expected,
-                    "{name} {mode:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mutating_tools_by_mode() {
-        for name in ["edit", "shell"] {
-            for (mode, expected) in [
-                (PermissionMode::AutoRead, ask(AskScope::Mutating, false)),
-                (PermissionMode::AutoAll, allow(AllowReason::AutoAll)),
-                (PermissionMode::Ask, ask(AskScope::Mutating, true)),
-            ] {
-                assert_eq!(
-                    Case::harness(name, json!({}), mode).class(),
-                    expected,
-                    "{name} {mode:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn fleet_by_mode_and_autoread_uses_worker_read_rule_for_nested_tools() {
-        for (args, read_only) in [
-            (json!({}), true),
-            (json!({ "action": "list" }), true),
-            (json!({ "action": "tool", "tool_name": "ls" }), true),
-            (json!({ "action": "tool", "tool_name": "read" }), true),
-            (json!({ "action": "tool", "tool_name": "search" }), true),
-            (json!({ "action": "tool", "tool_name": "edit" }), false),
-            (json!({ "action": "tool", "tool_name": "shell" }), false),
-            (json!({ "action": "tool", "tool_name": "subagent" }), false),
-            (json!({ "action": "exec", "worker": "w" }), false),
-            (json!({ "action": "prompt" }), false),
-        ] {
-            let auto_read = Case::harness("fleet", args.clone(), PermissionMode::AutoRead);
-            assert_eq!(
-                auto_read.class(),
-                if read_only {
-                    allow(AllowReason::AutoRead)
-                } else {
-                    ask(AskScope::Mutating, false)
-                },
-                "{args}"
-            );
-            let in_ask = Case::harness("fleet", args.clone(), PermissionMode::Ask);
-            assert_eq!(
-                in_ask.class(),
-                ask(
-                    if read_only {
-                        AskScope::Read
-                    } else {
-                        AskScope::Mutating
-                    },
-                    true
-                )
-            );
-            assert_eq!(
-                Case::harness("fleet", args.clone(), PermissionMode::AutoAll).class(),
-                allow(AllowReason::AutoAll)
-            );
-        }
     }
 
     // --- subagent permission / advice ---

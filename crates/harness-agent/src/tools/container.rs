@@ -11,6 +11,7 @@ use harness_core::net_policy::{NetMode, PodmanLimits, PodmanPolicy};
 use harness_core::tools::container::{
     ContainerRunRequest, run_container, validate_container_env, validate_image,
 };
+use harness_core::tools::mcp_input_schema;
 use serde_json::{Value, json};
 
 use super::WorkspaceGuard;
@@ -26,22 +27,24 @@ const APPROVAL_LINE_CHARS: usize = 200;
 const APPROVAL_MAX_CHARS: usize = 1500;
 
 pub fn container_run_tool_schema() -> Value {
+    let mut input = mcp_input_schema::<ContainerRunRequest>();
+    let props = &mut input["properties"];
+    props["image"]["description"] = json!(
+        "Fully qualified image from an allowed registry, e.g. docker.io/library/python:3.12-slim."
+    );
+    props["argv"]["minItems"] = json!(1);
+    props["argv"]["maxItems"] = json!(64);
+    props["argv"]["description"] = json!("Command and arguments.");
+    props["workdir"]["description"] = json!("Directory relative to the workspace root.");
+    props["timeout_secs"]["description"] =
+        json!("Timeout in seconds (0 = unlimited, subject to project max_timeout_secs).");
+    props["want_net"]["description"] =
+        json!("Attach network, only if network access is already allowed.");
+
     json!({
         "name": CONTAINER_RUN_TOOL,
         "description": "Run one command in a throwaway rootless Podman container with the workspace mounted at /workspace. The project policy may require human approval; keep argv short (put long scripts in a workspace file).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "image": { "type": "string", "description": "Fully qualified image from an allowed registry, e.g. docker.io/library/python:3.12-slim." },
-                "argv": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64, "description": "Command and arguments." },
-                "workdir": { "type": "string", "description": "Directory relative to the workspace root." },
-                "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                "timeout_secs": { "type": "integer", "minimum": 0, "description": "Timeout in seconds (0 = unlimited, subject to project max_timeout_secs)." },
-                "want_net": { "type": "boolean", "description": "Attach network, only if network access is already allowed." }
-            },
-            "required": ["image", "argv"],
-            "additionalProperties": false
-        }
+        "inputSchema": input
     })
 }
 

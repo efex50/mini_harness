@@ -366,6 +366,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pemfile",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",

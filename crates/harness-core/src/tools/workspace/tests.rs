@@ -266,7 +266,6 @@ async fn cli_and_mcp_read_keep_hash_crlf_clamps_and_truncation() {
 #[tokio::test]
 async fn adding_a_read_like_row_registers_cli_schema_and_executor() {
     assert!(CORE_WORKSPACE_TOOLS.contains(&"read_upper"));
-    assert!(HARNESS_TOOL_NAMES.contains(&"read_upper"));
     let names: Vec<_> = WORKSPACE_TOOL_DESCRIPTORS
         .iter()
         .map(|row| row.meta.name)

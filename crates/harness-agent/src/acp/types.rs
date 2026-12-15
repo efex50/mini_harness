@@ -368,10 +368,9 @@ fn extract_plan_text(update: &Value) -> String {
 fn canonical_harness_tool(name: &str) -> Option<&'static str> {
     let name = name.trim().to_ascii_lowercase();
     crate::tools::canonical_acp_tool_name(&name).or_else(|| {
-        crate::tools::EXTRA_TOOL_NAMES
-            .iter()
-            .copied()
-            .find(|tool| *tool == name.as_str())
+        crate::tools::agent_tool_descriptor(&name)
+            .filter(|descriptor| descriptor.is_extra())
+            .map(|descriptor| descriptor.name)
     })
 }
 

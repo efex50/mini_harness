@@ -3,8 +3,10 @@ use std::sync::OnceLock;
 
 use anyhow::bail;
 
-use super::workspace::workspace_tool_group;
-use super::{CORE_WORKSPACE_TOOLS, HARNESS_TOOL_NAMES, canonical_workspace_tool_name};
+use super::workspace::{
+    CORE_WORKSPACE_TOOLS, canonical_workspace_tool_name, workspace_tool_group,
+    workspace_with_defaults,
+};
 
 /// Escalation tool, offered only when a decider exists. Not part of [`HARNESS_TOOL_NAMES`].
 pub const SCOPE_REQUEST_TOOL: &str = "scope_request";
@@ -16,6 +18,9 @@ pub const DESIGN_EDIT_TOOL: &str = "design_edit";
 pub const SKILL_READ_TOOL: &str = "skill_read";
 
 const ADMIN_TOOL_NAMES: &[&str] = &["admin_tokens", "admin_connections"];
+const SUBAGENT_TOOL_NAME: &str = "subagent";
+const FLEET_TOOL_NAME: &str = "fleet";
+pub(super) const RESERVED_WORKSPACE_NAMES: &[&str] = &[SUBAGENT_TOOL_NAME, FLEET_TOOL_NAME];
 
 /// Logical grouping of built-in harness and admin tools.
 #[derive(
@@ -41,8 +46,8 @@ impl ToolGroup {
             Self::WorkspaceRead => "workspace-read",
             Self::WorkspaceWrite => "workspace-write",
             Self::Exec => "exec",
-            Self::Subagent => "subagent",
-            Self::Fleet => "fleet",
+            Self::Subagent => SUBAGENT_TOOL_NAME,
+            Self::Fleet => FLEET_TOOL_NAME,
             Self::Admin => "admin",
             Self::DesignReview => "design-review",
             Self::DesignEdit => "design-edit",
@@ -55,8 +60,8 @@ impl ToolGroup {
             "workspace-read" | "fs-read" => Some(Self::WorkspaceRead),
             "workspace-write" | "fs-write" => Some(Self::WorkspaceWrite),
             "exec" => Some(Self::Exec),
-            "subagent" => Some(Self::Subagent),
-            "fleet" => Some(Self::Fleet),
+            SUBAGENT_TOOL_NAME => Some(Self::Subagent),
+            FLEET_TOOL_NAME => Some(Self::Fleet),
             "admin" => Some(Self::Admin),
             "telegram" => Some(Self::Telegram),
             _ => None,
@@ -68,8 +73,8 @@ impl ToolGroup {
             Self::WorkspaceRead => workspace_group_tools(self, &WORKSPACE_READ_TOOLS),
             Self::WorkspaceWrite => workspace_group_tools(self, &WORKSPACE_WRITE_TOOLS),
             Self::Exec => workspace_group_tools(self, &EXEC_TOOLS),
-            Self::Subagent => &["subagent"],
-            Self::Fleet => &["fleet"],
+            Self::Subagent => &[SUBAGENT_TOOL_NAME],
+            Self::Fleet => &[FLEET_TOOL_NAME],
             Self::Admin => ADMIN_TOOL_NAMES,
             Self::DesignReview => &[DESIGN_REVIEW_TOOL],
             Self::DesignEdit => &[DESIGN_EDIT_TOOL],
@@ -77,6 +82,11 @@ impl ToolGroup {
         }
     }
 }
+
+/// Historical harness names for toolset parsing and diagnostics, in canonical order.
+pub const HARNESS_TOOL_NAMES: &[&str] = &workspace_with_defaults::<
+    { CORE_WORKSPACE_TOOLS.len() + RESERVED_WORKSPACE_NAMES.len() },
+>(RESERVED_WORKSPACE_NAMES);
 
 static WORKSPACE_READ_TOOLS: OnceLock<Vec<&'static str>> = OnceLock::new();
 static WORKSPACE_WRITE_TOOLS: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -466,7 +476,10 @@ mod tests {
         let err = canonicalize_harness_tools(&["read".into(), "admin_tokens".into()])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("admin_tokens"), "{err}");
+        assert_eq!(
+            err,
+            "unknown harness tool `admin_tokens`; valid tools: ls, read, edit, shell, search, subagent, fleet"
+        );
     }
 
     #[test]

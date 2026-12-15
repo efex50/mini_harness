@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use harness_core::fleet::proto::{TG_RELAY_MAX_CHARS, TgSendError};
-use harness_core::tools::ToolResult;
+use harness_core::tools::{ToolResult, mcp_input_schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -36,9 +36,10 @@ pub fn current_tg_reply() -> Option<Arc<dyn TgReplySink>> {
     OPENING_TG_REPLY.try_with(Clone::clone).ok().flatten()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TgReplyArgs {
+    #[schemars(description = "Message text to send to the originating Telegram chat.")]
     text: String,
 }
 
@@ -49,17 +50,7 @@ pub fn schema() -> Value {
         "description": format!(
             "Send a message back to the originating Telegram chat for this task. Text is trimmed and truncated to {TG_RELAY_MAX_CHARS} characters."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "text": {
-                    "type": "string",
-                    "description": "Message text to send to the originating Telegram chat."
-                }
-            },
-            "required": ["text"],
-            "additionalProperties": false
-        }
+        "inputSchema": mcp_input_schema::<TgReplyArgs>()
     })
 }
 

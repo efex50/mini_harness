@@ -14,6 +14,7 @@ use harness_core::net_policy::{
     BROWSER_GRANT_MAX_ACTIONS, BROWSER_GRANT_MAX_TTL_SECS, BrowserGrant, NET_GRANT_MAX_TTL_SECS,
     NetGrant, NetPolicy, PodmanPolicy,
 };
+use harness_core::tools::mcp_input_schema;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
@@ -31,13 +32,15 @@ const BROWSER_DEFAULT_TTL_SECS: u64 = 300;
 const BROWSER_DEFAULT_ACTIONS: u32 = 50;
 
 /// Arguments of `kind = "browser"`; `kind` itself is already stripped.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct BrowserRequestArgs {
     reason: String,
     #[serde(default)]
     ttl_secs: Option<u64>,
     #[serde(default)]
+    #[schemars(description = "kind 'browser' only: action budget.")]
+    #[schemars(range(min = 1, max = BROWSER_GRANT_MAX_ACTIONS))]
     max_actions: Option<u32>,
 }
 
@@ -50,33 +53,42 @@ struct NetRequestArgs {
     ttl_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeRequestArgs {
+    #[schemars(
+        description = "Existing file or directory (no symlinks), absolute or relative to the workspace root."
+    )]
     pub path: String,
+    #[schemars(schema_with = "scope_access_schema")]
     pub access: ScopeAccess,
+    #[schemars(description = "Why the task needs it.")]
     pub reason: String,
     #[serde(default)]
+    #[schemars(description = "Lifetime of the grant (default 600).")]
+    #[schemars(range(min = 1, max = SCOPE_GRANT_MAX_TTL_SECS))]
     pub ttl_secs: Option<u64>,
 }
 
+pub(super) fn scope_access_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "type": "string", "enum": ["read", "write"] })
+}
+
 pub fn schema() -> Value {
+    // MCP advertises a single object for the dispatcher's three argument shapes.
+    let mut input = mcp_input_schema::<ScopeRequestArgs>();
+    let mut browser = mcp_input_schema::<BrowserRequestArgs>();
+    input["required"] = json!(["reason"]);
+    input["properties"]["max_actions"] = browser["properties"]["max_actions"].take();
+    input["properties"]["kind"] = json!({
+        "type": "string",
+        "enum": ["path", "net", "browser"],
+        "description": "'path' (default) needs path and access. 'net' asks for network access and takes only reason and ttl_secs (1..=3600). 'browser' asks for the browser tool and takes only reason, ttl_secs (default 300, max 900) and max_actions (default 50, max 200)."
+    });
     json!({
         "name": SCOPE_REQUEST_TOOL,
         "description": "Ask for temporary access to one existing file or directory outside your workspace (kind 'path', default), for network access (kind 'net') or to use the isolated browser tool (kind 'browser'). A parent agent or a human decides; a denial is final for this task. Request the narrowest access you need.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "kind": { "type": "string", "enum": ["path", "net", "browser"], "description": "'path' (default) needs path and access. 'net' asks for network access and takes only reason and ttl_secs (1..=3600). 'browser' asks for the browser tool and takes only reason, ttl_secs (default 300, max 900) and max_actions (default 50, max 200)." },
-                "max_actions": { "type": "integer", "minimum": 1, "maximum": BROWSER_GRANT_MAX_ACTIONS, "description": "kind 'browser' only: action budget." },
-                "path": { "type": "string", "description": "Existing file or directory (no symlinks), absolute or relative to the workspace root." },
-                "access": { "type": "string", "enum": ["read", "write"] },
-                "reason": { "type": "string", "description": "Why the task needs it." },
-                "ttl_secs": { "type": "integer", "minimum": 1, "maximum": SCOPE_GRANT_MAX_TTL_SECS, "description": "Lifetime of the grant (default 600)." }
-            },
-            "required": ["reason"],
-            "additionalProperties": false
-        }
+        "inputSchema": input
     })
 }
 

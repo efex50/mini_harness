@@ -8,35 +8,87 @@ use crate::fleet::ctl::{
 };
 use crate::tools::RemoteSubagentTarget;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct FleetToolArgs {
     #[serde(default)]
+    #[schemars(
+        description = "Fleet action: 'list' (default), 'exec' (shell fan-out), 'tool' (harness tool fan-out), or 'prompt' (run agent prompt on a single worker)."
+    )]
     pub action: String,
+    #[schemars(
+        description = "Worker selector: 'all', 'tag:<name>', '<worker_id>', or comma-separated unions (required for 'exec', 'tool', and 'prompt'; optional filter for 'list')."
+    )]
     pub selector: Option<String>,
+    #[schemars(description = "Shell command to execute when action='exec'.")]
     pub command: Option<String>,
+    #[schemars(
+        description = "Harness tool name ('ls', 'read', 'edit', 'shell', 'search', etc.) when action='tool'."
+    )]
     pub tool_name: Option<String>,
+    #[schemars(
+        description = "JSON arguments object for the target harness tool when action='tool'."
+    )]
+    #[schemars(default, schema_with = "tool_args_schema")]
     pub tool_args: Option<Value>,
+    #[schemars(description = "Task prompt to send to the matched worker when action='prompt'.")]
     pub prompt: Option<String>,
+    #[schemars(
+        description = "Optional ACP backend preset for action='prompt' (e.g. 'agy', 'claude')."
+    )]
     pub backend: Option<String>,
     /// Optional role (`coder`/`designer`/`fast`/`custom`, or `role/backend`) for action='prompt'.
     #[serde(default)]
+    #[schemars(
+        description = "Optional role for action='prompt': 'coder', 'designer', 'fast' or 'custom' (also 'role/backend', e.g. 'coder/claude'). Resolved locally to backend/model/reasoning from settings; explicit model/reasoning override the role defaults."
+    )]
     pub role: Option<String>,
+    #[schemars(description = "Optional model identifier for action='prompt'.")]
     pub model: Option<String>,
+    #[schemars(description = "Optional reasoning / thinking effort level for action='prompt'.")]
     pub reasoning: Option<String>,
+    #[schemars(
+        description = "Optional working directory relative to each worker's workspace root for action='exec'."
+    )]
     pub cwd: Option<String>,
+    #[schemars(
+        description = "Timeout in milliseconds (default 30000 for 'exec'/'tool'; for 'prompt', converted to seconds with 1800s default, or 0 for unlimited / no timeout)."
+    )]
     pub timeout_ms: Option<u64>,
+    #[schemars(description = "Maximum concurrent workers for 'exec'/'tool' fan-out (default 64).")]
+    #[schemars(range(min = 1, max = 128))]
     pub parallel: Option<usize>,
+    #[schemars(
+        description = "Optional fleet server address override (host[:port], defaults to MINI_HARNESS_SERVER or 127.0.0.1:7878)."
+    )]
     pub server: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Opt-in to enable a senior technical advisor for action='prompt' via subagent(action=\"advise\") (default false)."
+    )]
     pub advisor: Option<bool>,
     #[serde(default)]
+    #[schemars(description = "Optional backend override for the remote prompt's advisor.")]
     pub advisor_backend: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Optional model override for the remote prompt's advisor.")]
     pub advisor_model: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Optional role ('coder', 'designer', 'fast') selecting the remote prompt's advisor backend/model/reasoning."
+    )]
     pub advisor_role: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Maximum advisor calls allowed for action='prompt' (1..=5, default 3)."
+    )]
+    #[schemars(range(min = 1, max = 5))]
     pub advisor_max_calls: Option<usize>,
+}
+
+// The target tool supplies the shape of this open argument object.
+fn tool_args_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "type": "object" })
 }
 
 fn env_nonempty(name: &str) -> Option<String> {

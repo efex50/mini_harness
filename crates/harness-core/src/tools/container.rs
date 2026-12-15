@@ -37,7 +37,7 @@ fn default_timeout() -> u32 {
     DEFAULT_TIMEOUT_SECS
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerRunRequest {
     pub image: String,

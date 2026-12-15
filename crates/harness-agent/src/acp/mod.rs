@@ -26,15 +26,14 @@ use crate::history::{HistoryEntry, HistoryStore};
 use crate::primer::Primer;
 use crate::rpc::RpcClient;
 use crate::skills::{SkillIndex, SkillTier};
-use crate::tools::browser::BROWSER_TOOL;
-use crate::tools::container::CONTAINER_RUN_TOOL;
+#[cfg(all(test, unix))]
+use crate::tools::DESIGN_REVIEW_TOOL;
 use crate::tools::subagent_broker;
 use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
-use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
 use crate::tools::{
-    DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, HARNESS_MCP_SERVER_NAME, INBOX_TOOL, KNOWLEDGE_TOOL,
-    MCP_EXTRA_TOOLS_ENV, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL,
-    TELEGRAM_REPLY_TOOL, WorkspaceGuard, parse_extra_tools,
+    AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, DESIGN_EDIT_TOOL,
+    HARNESS_MCP_SERVER_NAME, INBOX_TOOL, KNOWLEDGE_TOOL, MCP_EXTRA_TOOLS_ENV, RemoteSubagentTarget,
+    SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, WorkspaceGuard, agent_tool_descriptor, parse_extra_tools,
 };
 use crate::usage::{self, UsageKind};
 use harness_core::inbox::AgentInbox;
@@ -977,12 +976,11 @@ impl AcpSession {
         offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
         offer_knowledge(config, &mut extra_tools, knowledge.is_some());
         offer_inbox(config, &mut extra_tools, inbox.is_some());
-        if !config.disable_mcp
-            && crate::skills::current_skill_index().is_some_and(|idx| !idx.is_empty())
-            && !extra_tools.contains(&crate::tools::SKILL_READ_TOOL)
-        {
-            extra_tools.push(crate::tools::SKILL_READ_TOOL);
-        }
+        offer_remote_skill_read(
+            config,
+            &mut extra_tools,
+            crate::skills::current_skill_index().as_deref(),
+        );
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
         let inbox_tool = extra_tools.contains(&INBOX_TOOL);
@@ -1983,9 +1981,41 @@ fn effective_allowed_tools(config: &HarnessConfig) -> Option<Vec<String>> {
     }
 }
 
-/// Opt-in tools of a new session: those requested through [`MCP_EXTRA_TOOLS_ENV`] in
-/// `extra_env`, plus `scope_request` when a root decider exists. `scope_request` is withheld
-/// from plan-mode and read-only sessions, the design tools from non-design toolsets.
+fn requested_extra_tools(extra_env: &[(String, String)]) -> Vec<&'static str> {
+    extra_env
+        .iter()
+        .find(|(k, _)| k == MCP_EXTRA_TOOLS_ENV)
+        .map(|(_, v)| parse_extra_tools(v))
+        .unwrap_or_default()
+}
+
+fn extra_descriptor_for_offer(offer: AgentOffer) -> Option<&'static AgentToolDescriptor> {
+    AGENT_TOOL_DESCRIPTORS
+        .iter()
+        .find(|descriptor| descriptor.offer == offer && descriptor.is_extra())
+}
+
+fn has_offer(tools: &[&str], offer: AgentOffer) -> bool {
+    tools
+        .iter()
+        .filter_map(|name| agent_tool_descriptor(name))
+        .any(|descriptor| descriptor.offer == offer)
+}
+
+fn is_design_session(tools: &[&str]) -> bool {
+    has_offer(tools, AgentOffer::RequestedDesignReview)
+        || has_offer(tools, AgentOffer::RequestedDesignEdit)
+}
+
+fn extra_allowed_in_mode(descriptor: &AgentToolDescriptor, mode: PermissionMode) -> bool {
+    match descriptor.access {
+        AgentAccess::Extra { plan_allowed } => plan_allowed || mode != PermissionMode::Plan,
+        _ => false,
+    }
+}
+
+/// Initial extras come from the session environment or its escalation context. The remaining
+/// offer kinds require additional session resources or project policy checks.
 fn session_extra_tools(
     config: &HarnessConfig,
     extra_env: &[(String, String)],
@@ -1994,104 +2024,82 @@ fn session_extra_tools(
     if config.disable_mcp {
         return Vec::new();
     }
-    let mut tools = extra_env
-        .iter()
-        .find(|(k, _)| k == MCP_EXTRA_TOOLS_ENV)
-        .map(|(_, v)| parse_extra_tools(v))
-        .unwrap_or_default();
-    if has_context && !tools.contains(&SCOPE_REQUEST_TOOL) {
-        tools.insert(0, SCOPE_REQUEST_TOOL);
-    }
+    let requested = requested_extra_tools(extra_env);
     let can_act = config.canonical_allowed_tools().is_none_or(|list| {
         list.iter()
             .any(|t| matches!(t.as_str(), "edit" | "shell" | "subagent"))
     });
-    let is_design = tools
+    let is_design = is_design_session(&requested);
+    AGENT_TOOL_DESCRIPTORS
         .iter()
-        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
-    tools.retain(|t| {
-        // Only `offer_container_run` may add it: asking for it by name is not enough.
-        *t != CONTAINER_RUN_TOOL
-            // Only `offer_tg_reply` may add it, when a TgReplySink is attached.
-            && *t != TELEGRAM_REPLY_TOOL
-            // Only `offer_knowledge` may add it, when a KnowledgeSink is attached.
-            && *t != KNOWLEDGE_TOOL
-            // Only `offer_inbox` may add it, when an AgentInbox is attached.
-            && *t != INBOX_TOOL
-            // Only `offer_web_tools` may add these, after checking the project policy.
-            && !matches!(*t, WEB_SEARCH_TOOL | WEB_FETCH_TOOL | BROWSER_TOOL)
-            && (*t != SCOPE_REQUEST_TOOL
-                || (can_act && !is_design && config.permission != PermissionMode::Plan))
-    });
-    tools
+        .filter(|descriptor| extra_allowed_in_mode(descriptor, config.permission))
+        .filter(|descriptor| match descriptor.offer {
+            AgentOffer::ScopeRequest => {
+                can_act && !is_design && (has_context || requested.contains(&descriptor.name))
+            }
+            AgentOffer::RequestedDesignReview | AgentOffer::RequestedDesignEdit => {
+                requested.contains(&descriptor.name)
+            }
+            _ => false,
+        })
+        .map(|descriptor| descriptor.name)
+        .collect()
 }
 
-/// Adds `telegram_reply` only when a [`crate::tools::TgReplySink`] is attached to this session.
-/// Withheld when MCP is disabled, the toolset is empty, or the session is design-only.
+/// Attached session resources are independent of the environment requests.
+fn offer_attached_tool(
+    config: &HarnessConfig,
+    tools: &mut Vec<&'static str>,
+    offer: AgentOffer,
+    attached: bool,
+) {
+    let Some(descriptor) = extra_descriptor_for_offer(offer) else {
+        return;
+    };
+    tools.retain(|t| *t != descriptor.name);
+    if attached
+        && extra_allowed_in_mode(descriptor, config.permission)
+        && !matches!(effective_allowed_tools(config).as_deref(), Some([]))
+        && !is_design_session(tools)
+    {
+        tools.push(descriptor.name);
+    }
+}
+
 fn offer_tg_reply(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_tg_reply: bool) {
-    tools.retain(|t| *t != TELEGRAM_REPLY_TOOL);
-    let no_mcp =
-        config.disable_mcp || matches!(effective_allowed_tools(config).as_deref(), Some([]));
-    let is_design = tools
-        .iter()
-        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
-    if has_tg_reply && !no_mcp && !is_design {
-        tools.push(TELEGRAM_REPLY_TOOL);
-    }
+    offer_attached_tool(config, tools, AgentOffer::TelegramSink, has_tg_reply);
 }
 
-/// Adds `knowledge` only when a [`crate::tools::KnowledgeSink`] is attached to this session.
-/// Withheld when MCP is disabled, the toolset is empty, or the session is design-only.
 fn offer_knowledge(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_knowledge: bool) {
-    tools.retain(|t| *t != KNOWLEDGE_TOOL);
-    let no_mcp =
-        config.disable_mcp || matches!(effective_allowed_tools(config).as_deref(), Some([]));
-    let is_design = tools
-        .iter()
-        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
-    if has_knowledge && !no_mcp && !is_design {
-        tools.push(KNOWLEDGE_TOOL);
-    }
+    offer_attached_tool(config, tools, AgentOffer::KnowledgeSink, has_knowledge);
 }
 
-/// Adds `inbox` only when an [`AgentInbox`] is attached to this session.
-/// Withheld when MCP is disabled, the toolset is empty, or the session is design-only.
 fn offer_inbox(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_inbox: bool) {
-    tools.retain(|t| *t != INBOX_TOOL);
-    let no_mcp =
-        config.disable_mcp || matches!(effective_allowed_tools(config).as_deref(), Some([]));
-    let is_design = tools
-        .iter()
-        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
-    if has_inbox && !no_mcp && !is_design {
-        tools.push(INBOX_TOOL);
-    }
+    offer_attached_tool(config, tools, AgentOffer::SessionInbox, has_inbox);
 }
 
-/// Adds `container_run` to local sessions that may execute commands, when the project enables
-/// containers. Remote sessions are not offered it.
+/// Local sessions need shell access and a project policy that permits containers.
 fn offer_container_run(
     config: &HarnessConfig,
     tools: &mut Vec<&'static str>,
     guard: &WorkspaceGuard,
 ) {
-    let can_execute = !config.disable_mcp
-        && effective_allowed_tools(config).is_none_or(|list| list.iter().any(|t| t == "shell"));
-    let is_design = tools
-        .iter()
-        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
+    let Some(descriptor) = extra_descriptor_for_offer(AgentOffer::LocalContainerPolicy) else {
+        return;
+    };
+    let can_execute =
+        effective_allowed_tools(config).is_none_or(|list| list.iter().any(|t| t == "shell"));
     if can_execute
-        && !is_design
-        && config.permission != PermissionMode::Plan
+        && !is_design_session(tools)
+        && extra_allowed_in_mode(descriptor, config.permission)
         && guard.scope().podman_policy() != PodmanPolicy::Off
     {
-        tools.push(CONTAINER_RUN_TOOL);
+        tools.push(descriptor.name);
     }
 }
 
-/// Adds the web tools the project policy leaves room for, to local sessions that may execute
-/// commands or whose harness asked for them in `extra_env` (the `research` role). `browser`
-/// brings `scope_request` with it, which is the only way to get its grant.
+/// Local web offers require project network policy plus shell access or an explicit request.
+/// Browser also requires the container policy and brings scope_request for obtaining its grant.
 fn offer_web_tools(
     config: &HarnessConfig,
     extra_env: &[(String, String)],
@@ -2099,60 +2107,80 @@ fn offer_web_tools(
     guard: &WorkspaceGuard,
 ) {
     let allowed = effective_allowed_tools(config);
-    let is_design = tools
-        .iter()
-        .any(|t| matches!(*t, DESIGN_REVIEW_TOOL | DESIGN_EDIT_TOOL));
     if matches!(allowed.as_deref(), Some([]))
-        || is_design
+        || is_design_session(tools)
         || guard.scope().net_policy() == NetPolicy::Off
     {
         return;
     }
-    let requested = extra_env
-        .iter()
-        .find(|(k, _)| k == MCP_EXTRA_TOOLS_ENV)
-        .map(|(_, v)| parse_extra_tools(v))
-        .unwrap_or_default();
+    let requested = requested_extra_tools(extra_env);
     let can_execute = allowed.is_none_or(|list| list.iter().any(|t| t == "shell"));
-    for name in [WEB_SEARCH_TOOL, WEB_FETCH_TOOL] {
-        if can_execute || requested.contains(&name) {
-            tools.push(name);
+    for descriptor in AGENT_TOOL_DESCRIPTORS {
+        if !extra_allowed_in_mode(descriptor, config.permission)
+            || !(can_execute || requested.contains(&descriptor.name))
+        {
+            continue;
         }
-    }
-    if (can_execute || requested.contains(&BROWSER_TOOL))
-        && config.permission != PermissionMode::Plan
-        && guard.scope().podman_policy() != PodmanPolicy::Off
-    {
-        if !tools.contains(&SCOPE_REQUEST_TOOL) {
-            tools.insert(0, SCOPE_REQUEST_TOOL);
+        match descriptor.offer {
+            AgentOffer::LocalWebPolicy => tools.push(descriptor.name),
+            AgentOffer::LocalBrowserPolicy
+                if guard.scope().podman_policy() != PodmanPolicy::Off =>
+            {
+                let Some(scope) = extra_descriptor_for_offer(AgentOffer::ScopeRequest) else {
+                    continue;
+                };
+                if !tools.contains(&scope.name) {
+                    tools.insert(0, scope.name);
+                }
+                tools.push(descriptor.name);
+            }
+            _ => {}
         }
-        tools.push(BROWSER_TOOL);
     }
 }
 
-/// Adds `skill_read` when there is something to read, and returns what it may serve. The tool
-/// is withheld from design-review sessions, and design-edit sessions never see repo skills.
-/// Remote sessions are not offered it: the server's MCP proxy does not forward it.
+/// Adds the local skill offer and returns the index it may serve. A design-edit session sees only
+/// non-repo skills, and a design-review session has no skill offer.
 fn offer_skill_read(
     config: &HarnessConfig,
     tools: &mut Vec<&'static str>,
     index: Option<Arc<SkillIndex>>,
 ) -> Option<Arc<SkillIndex>> {
-    // Requesting the tool by name without an index must not enable it.
-    tools.retain(|t| *t != SKILL_READ_TOOL);
-    let no_mcp = matches!(effective_allowed_tools(config).as_deref(), Some([]));
-    if no_mcp || tools.contains(&DESIGN_REVIEW_TOOL) {
+    let descriptor = extra_descriptor_for_offer(AgentOffer::SkillIndex)?;
+    tools.retain(|t| *t != descriptor.name);
+    if matches!(effective_allowed_tools(config).as_deref(), Some([]))
+        || !extra_allowed_in_mode(descriptor, config.permission)
+        || has_offer(tools, AgentOffer::RequestedDesignReview)
+    {
         return None;
     }
     let mut index = index?;
-    if tools.contains(&DESIGN_EDIT_TOOL) {
+    if has_offer(tools, AgentOffer::RequestedDesignEdit) {
         index = Arc::new(index.without_tier(SkillTier::Repo));
     }
     if index.is_empty() {
         return None;
     }
-    tools.push(SKILL_READ_TOOL);
+    tools.push(descriptor.name);
     Some(index)
+}
+
+/// A nonempty index may be advertised in the remote handshake when MCP is enabled.
+fn offer_remote_skill_read(
+    config: &HarnessConfig,
+    tools: &mut Vec<&'static str>,
+    index: Option<&SkillIndex>,
+) {
+    let Some(descriptor) = extra_descriptor_for_offer(AgentOffer::SkillIndex) else {
+        return;
+    };
+    if !config.disable_mcp
+        && extra_allowed_in_mode(descriptor, config.permission)
+        && index.is_some_and(|index| !index.is_empty())
+        && !tools.contains(&descriptor.name)
+    {
+        tools.push(descriptor.name);
+    }
 }
 
 /// Codex launches are always bubblewrap-confined (bug 007).
@@ -3573,6 +3601,10 @@ mod remote_handshake_tests {
         server_task.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "tests/descriptor_offers.rs"]
+mod descriptor_offers;
 
 #[cfg(all(test, unix))]
 mod pool_tests;

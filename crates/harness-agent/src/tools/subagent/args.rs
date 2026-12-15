@@ -26,57 +26,149 @@ pub struct RemoteSubagentTarget {
     pub parent_account: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct SubagentArgs {
     pub action: Option<String>,
+    #[schemars(
+        description = "ACP backend preset: primary backends 'agy' (default), 'claude', 'opencode' and 'codex' (alias 'codex-acp'), with aliases 'gemini'/'gemini-acp' (-> 'agy') and 'claude-adapter'/'claude-agent-acp' (-> 'claude'), or 'custom' (with cmd)."
+    )]
     pub backend: Option<String>,
     /// Subagent role: `coder`, `designer`, `fast`, `advisor`, `research`, `custom` (also
     /// `role/backend`, e.g. `coder/claude`). Absent means `custom` (free backend/model/reasoning).
     #[serde(default)]
+    #[schemars(
+        description = "Subagent role, resolved to a backend-specific model and reasoning level from role_candidates.json / settings. 'coder': write or fix code and tests. 'designer': architecture, specs, UI/UX and design decisions. 'fast': quick searches, summaries, mechanical edits. 'advisor': senior technical review, second opinion and hard trade-offs. 'research': read-only web research (web_search, web_fetch, grant-gated browser; local only). 'custom' (default when role is omitted): special needs, you choose backend/model/reasoning freely. Short form 'role/backend' (e.g. 'coder/claude', 'fast/agy', 'advisor/claude') is accepted. With a role, 'backend' is optional (role_candidates.json / settings default with quota-aware failover; the result states the role, backend, model and reasoning actually used), and an explicit 'model' or 'reasoning' overrides that role's default. Unknown roles fail with an error."
+    )]
     pub role: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Task prompt to send to the subagent (required for 'run' unless dry_run=true, and for 'advise')."
+    )]
     pub prompt: String,
+    #[schemars(
+        description = "Optional model identifier to select on the subagent session (use dry_run=true to inspect available models). Passing an explicit model is recommended (e.g. 'haiku' or 'sonnet' on 'claude', 'gemini-4-hydrogen' on 'agy') to avoid running on a backend's default model; unknown model values fail with an error."
+    )]
     pub model: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Optional reasoning / thinking effort level (e.g. 'low', 'medium', 'high', 'xhigh', 'max', 'default')."
+    )]
     pub reasoning: Option<String>,
+    #[schemars(description = "Working directory relative to the workspace root (default '.').")]
     pub cwd: Option<String>,
+    #[schemars(
+        description = "Permission mode for the subagent: 'auto-read' (default), 'plan' (read-only, no edits or commands) or 'auto-all'."
+    )]
     pub permission: Option<String>,
+    #[schemars(
+        description = "Timeout in milliseconds (0 = unlimited / no timeout; positive values minimum 1000). Default 120000 for foreground runs; background runs have no timeout unless this is set. The upper bound is configurable (settings subagent_max_timeout_ms, default 3600000; 0 disables upper bound)."
+    )]
     pub timeout_ms: Option<u64>,
+    #[schemars(
+        description = "Allow the subagent's built-in tools instead of strictly enforcing mini-harness MCP tools (default false)."
+    )]
     pub allow_agent_tools: Option<bool>,
+    #[schemars(description = "Optional custom ACP command override.")]
     pub cmd: Option<String>,
+    #[schemars(
+        description = "Optional prior ACP session ID to resume for follow-up turns; unknown resume_session values fail with an error."
+    )]
     pub resume_session: Option<String>,
+    #[schemars(
+        description = "Launch the subagent asynchronously and return a job_id immediately (default false)."
+    )]
     pub background: Option<bool>,
+    #[schemars(
+        description = "Background subagent job ID for 'status', 'wait', 'cancel', or 'message' actions."
+    )]
     pub job_id: Option<String>,
     /// Delivery mode for `action="message"`: `"queue"` (default), `"steer"` (next tool result),
     /// or `"interrupt"` (cancel the current turn and continue in the same session, or queue if idle).
     #[serde(default)]
+    #[schemars(
+        description = "Delivery mode for action='message': 'queue' (default; delivered when the current turn ends or when the subagent calls inbox), 'steer' (injected into the subagent's next tool result as <queued_messages>), or 'interrupt' (cancel the current turn and start a follow-up in the same session, or queue if idle)."
+    )]
     pub mode: Option<String>,
+    #[schemars(
+        description = "Inspect installed backends, resolution details, and models without executing a prompt (default false)."
+    )]
     pub dry_run: Option<bool>,
     #[serde(default)]
+    #[schemars(
+        description = "Optional connected fleet worker ID to execute this subagent on remotely via the fleet server."
+    )]
     pub worker: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Opt-in to enable a senior technical advisor for this subagent via subagent(action=\"advise\") (default false)."
+    )]
     pub advisor: Option<bool>,
     #[serde(default)]
+    #[schemars(
+        description = "Optional backend override for the subagent's advisor (e.g. 'claude', 'agy')."
+    )]
     pub advisor_backend: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Optional model override for the subagent's advisor (e.g. 'opus', 'gemini-4-neon')."
+    )]
     pub advisor_model: Option<String>,
     /// Optional role (`advisor`/`coder`/`designer`/`fast`) used to pick the advisor's backend/model.
     #[serde(default)]
+    #[schemars(
+        description = "Optional role ('advisor', 'coder', 'designer', 'fast') to pick the advisor's backend, model and reasoning from role_candidates.json / the role table."
+    )]
     pub advisor_role: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Maximum advisor calls allowed for this subagent (1..=5, default 3)."
+    )]
+    #[schemars(range(min = 1, max = 5))]
     pub advisor_max_calls: Option<usize>,
     /// Pending escalation answered by `action: "grant" | "deny"`.
     #[serde(default)]
+    #[schemars(
+        description = "Pending escalation ID for 'grant' or 'deny' actions (shown by 'status' and 'wait')."
+    )]
     pub request_id: Option<String>,
     /// Paths delegated to the child at spawn; each must be within the caller's own scope.
     #[serde(default, deserialize_with = "deserialize_scope_grants")]
+    #[schemars(
+        description = "Paths outside the subagent's cwd to delegate at spawn. Each must be within your own scope."
+    )]
+    #[schemars(schema_with = "scope_grants_schema")]
     pub scope_grants: Option<Vec<ScopeGrantSpec>>,
     /// Optional existing account name to pin this subagent to (select-only).
     #[serde(default)]
+    #[schemars(
+        description = "Optional existing account name to pin this subagent to (select-only; never mutates accounts)."
+    )]
     pub account: Option<String>,
     /// Parent-account routing policy: `auto` (default), `parent`, or `spread`.
     #[serde(default)]
+    #[schemars(
+        description = "Parent-account routing policy when `account` is not set: 'auto' (default: inherit parent account while both 5h and 7d remaining quota >= 25%, else spread across eligible accounts), 'parent' (stick to parent account while healthy), or 'spread' (ignore parent account and use other accounts' quota via cache_robin)."
+    )]
     pub account_policy: Option<String>,
+}
+
+// The MCP contract exposes the caller-facing grant fields, while ScopeGrantSpec
+// also contains harness-assigned fields.
+fn scope_grants_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "access": super::super::scope::scope_access_schema(generator),
+                "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 3600 }
+            },
+            "required": ["path", "access"],
+            "additionalProperties": false
+        }
+    })
 }
 
 pub(super) const MAX_SPAWN_GRANTS: usize = 16;

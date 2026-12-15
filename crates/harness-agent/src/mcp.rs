@@ -4,16 +4,12 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::rpc::RpcClient;
-use crate::tools::inbox::{INBOX_TOOL, run_inbox, schema as inbox_schema};
-use crate::tools::knowledge::{
-    KNOWLEDGE_TOOL, KnowledgeSink, run_knowledge, schema as knowledge_schema,
-};
-use crate::tools::tg_reply::{
-    TELEGRAM_REPLY_TOOL, TgReplySink, run_tg_reply, schema as tg_reply_schema,
-};
+use crate::tools::inbox::{INBOX_TOOL, run_inbox};
+use crate::tools::knowledge::{KNOWLEDGE_TOOL, KnowledgeSink, run_knowledge};
+use crate::tools::tg_reply::{TELEGRAM_REPLY_TOOL, TgReplySink, run_tg_reply};
 use crate::tools::{
-    MCP_EXTRA_TOOLS_ENV, WorkspaceGuard, execute_tool, extra_tool_schema, parse_extra_tools,
-    tool_schemas,
+    AGENT_TOOL_DESCRIPTORS, AgentOffer, MCP_EXTRA_TOOLS_ENV, WorkspaceGuard, execute_tool,
+    extra_tool_schema, parse_extra_tools, tool_schemas,
 };
 use harness_core::inbox::{AgentInbox, format_steer_injection};
 
@@ -47,15 +43,18 @@ fn resolve_local_schemas(config: &McpConfig) -> anyhow::Result<(Vec<Value>, bool
         Some(names) => (select_tool_schemas(names)?, true),
         None => (tool_schemas(), false),
     };
-    if config.tg_reply.is_some() {
-        schemas.push(tg_reply_schema());
-    }
-    if config.knowledge.is_some() {
-        schemas.push(knowledge_schema());
-    }
-    if config.inbox.is_some() {
-        schemas.push(inbox_schema());
-    }
+    schemas.extend(
+        AGENT_TOOL_DESCRIPTORS
+            .iter()
+            .filter(|descriptor| descriptor.is_extra())
+            .filter(|descriptor| match descriptor.offer {
+                AgentOffer::TelegramSink => config.tg_reply.is_some(),
+                AgentOffer::KnowledgeSink => config.knowledge.is_some(),
+                AgentOffer::SessionInbox => config.inbox.is_some(),
+                _ => false,
+            })
+            .map(|descriptor| (descriptor.schema)()),
+    );
     Ok((schemas, restrict))
 }
 

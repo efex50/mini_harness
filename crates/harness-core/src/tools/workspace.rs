@@ -14,6 +14,7 @@ use super::ls::{LsArgs, run_ls};
 use super::read::{ReadArgs, run_read};
 use super::search::{SearchArgs, SearchCliArgs, run_search};
 use super::shell::{ShellArgs, ShellCliArgs, run_shell};
+use super::toolset::RESERVED_WORKSPACE_NAMES;
 use super::{ToolGroup, ToolResult, WorkspaceGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +98,8 @@ pub struct WorkspaceRequest {
     pub arguments: Value,
 }
 
-fn schema_for<A: JsonSchema>() -> Value {
+/// Generates the normalized MCP input schema for a typed argument object.
+pub fn mcp_input_schema<A: JsonSchema>() -> Value {
     let mut schema = json!(schemars::schema_for!(A));
     assert!(schema.is_object(), "workspace Args object schema");
     normalize_schema(&mut schema);
@@ -554,7 +556,7 @@ macro_rules! workspace_tools_emit {
                         summary: $summary,
                         input_schema: || {
                             static SCHEMA: OnceLock<Value> = OnceLock::new();
-                            SCHEMA.get_or_init(schema_for::<$args>).clone()
+                            SCHEMA.get_or_init(mcp_input_schema::<$args>).clone()
                         },
                         output: OutputKind::$output,
                         access: AccessClass::$access,
@@ -591,11 +593,8 @@ macro_rules! workspace_tools_emit {
         ];
 
         pub const CORE_WORKSPACE_TOOLS: &[&str] = &[$($name),+];
-        pub const HARNESS_TOOL_NAMES: &[&str] = &[$($name,)+ "subagent", "fleet"];
     };
 }
-
-const RESERVED_WORKSPACE_NAMES: &[&str] = &["subagent", "fleet"];
 
 // The acceptance fixture extends the production inventory with one extra row.
 macro_rules! workspace_inventory {
@@ -675,6 +674,29 @@ macro_rules! workspace_inventory {
 }
 
 workspace_inventory!();
+
+/// Concatenates the core workspace names and surface defaults in canonical order.
+pub const fn workspace_with_defaults<const N: usize>(
+    defaults: &[&'static str],
+) -> [&'static str; N] {
+    let workspace_len = CORE_WORKSPACE_TOOLS.len();
+    assert!(N == workspace_len + defaults.len());
+
+    let mut names = [""; N];
+    let mut index = 0;
+    while index < workspace_len {
+        names[index] = CORE_WORKSPACE_TOOLS[index];
+        index += 1;
+    }
+
+    let mut index = 0;
+    while index < defaults.len() {
+        names[workspace_len + index] = defaults[index];
+        index += 1;
+    }
+
+    names
+}
 
 #[cfg(test)]
 mod tests;

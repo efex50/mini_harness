@@ -39,7 +39,8 @@ const NAME_PREFIX: &str = "mh-browser-";
 const SOCKET_DIR_DST: &str = "/run/egress";
 const SOCKET_FILE: &str = "egress.sock";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[schemars(inline)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserAction {
     Open,
@@ -53,7 +54,7 @@ pub enum BrowserAction {
     Close,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserArgs {
     pub action: BrowserAction,

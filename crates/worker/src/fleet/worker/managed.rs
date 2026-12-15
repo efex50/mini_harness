@@ -241,13 +241,18 @@ pub(super) fn compiled_worker_tools_lite() -> Vec<&'static str> {
     workspace_tool_names(WorkspaceSurface::FleetWorker).collect()
 }
 
-/// Canonical tool names compiled into an ACP-enabled worker build: the `FleetWorker` workspace
-/// tools plus ACP agent tools from [`harness_core::tools::HARNESS_TOOL_NAMES`].
-#[cfg(any(feature = "acp", test))]
+/// Canonical tool names compiled into an ACP-enabled worker build.
+#[cfg(feature = "acp")]
 pub(super) fn compiled_worker_tools_with_acp() -> Vec<&'static str> {
+    use harness_agent::tools::{AGENT_TOOL_DESCRIPTORS, CORE_WORKSPACE_TOOLS};
+
     let mut tools = compiled_worker_tools_lite();
-    for &name in harness_core::tools::HARNESS_TOOL_NAMES {
-        if !harness_core::tools::CORE_WORKSPACE_TOOLS.contains(&name) && !tools.contains(&name) {
+    for descriptor in AGENT_TOOL_DESCRIPTORS
+        .iter()
+        .filter(|desc| !desc.is_extra())
+    {
+        let name = descriptor.name;
+        if !CORE_WORKSPACE_TOOLS.contains(&name) && !tools.contains(&name) {
             tools.push(name);
         }
     }
