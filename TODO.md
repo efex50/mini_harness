@@ -56,3 +56,4 @@
 - [Modül Kartı + Sub-Manager Hafızası](todo/fikir/modul-karti-ve-sub-manager-hafizasi.md)
 - [Vektörel Bilgi Bankası: Bilge-embedding-1B + Karma Arama](todo/fikir/vektorel-bilgi-bankasi-bilge-embedding.md)
 - [Worker Ayar Profili: Kısıtlamasız VM Worker (root + saf bash + dnf)](todo/fikir/worker-ayar-profili-kisitlamasiz-vm-worker.md)
+- [Canlı Ses / Mikrofon Desteği (agy + MCP köprüsü, Discord ses odası)](todo/fikir/canli-ses.md) — **ONAYSIZ BAŞLAMA**
