@@ -78,8 +78,8 @@ use crate::tools::subagent_broker::{
     EscalationBinding, EscalationContext, with_escalation_context,
 };
 use crate::tools::{
-    GrantOrigin, HARNESS_TOOL_NAMES, ScopeAccess, ScopeGrant, ScopeGrantSpec, ScopeSet, Toolset,
-    WorkspaceGuard,
+    GrantOrigin, ScopeAccess, ScopeGrant, ScopeGrantSpec, ScopeSet, Toolset, WorkerRule,
+    WorkspaceGuard, WorkspaceSurface, workspace_tool_descriptor, workspace_tool_names,
 };
 use harness_core::fleet::proto::ScopeGrantRpcParams;
 

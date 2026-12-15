@@ -20,7 +20,7 @@ pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink};
 pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink};
 
 /// Env var on an MCP server entry naming the opt-in tools of that session. The `--tools` flag
-/// cannot carry them: it only accepts [`HARNESS_TOOL_NAMES`].
+/// selects only the default catalog from [`tool_schemas`].
 pub const MCP_EXTRA_TOOLS_ENV: &str = "MINI_HARNESS_MCP_EXTRA_TOOLS";
 
 /// Tools served only to sessions that ask for them; never part of [`tool_schemas`].
@@ -70,6 +70,23 @@ pub use subagent::{AdvisorRuntime, RemoteSubagentTarget};
 mod subagent_action;
 pub use subagent_action::SubagentAction;
 
+/// Resolves a normalized name from the default ACP catalog.
+pub(crate) fn canonical_acp_tool_name(name: &str) -> Option<&'static str> {
+    if EXTRA_TOOL_NAMES.contains(&name) {
+        return None;
+    }
+    if let Some(descriptor) = workspace_tool_descriptor(name) {
+        return descriptor
+            .supports(WorkspaceSurface::Acp)
+            .then_some(descriptor.meta.name);
+    }
+    HARNESS_TOOL_NAMES
+        .iter()
+        .copied()
+        .find(|tool| *tool == name)
+}
+
+/// Lists the core LocalMcp schemas and the default agent tool schemas.
 pub fn tool_schemas() -> Vec<serde_json::Value> {
     let actions: Vec<_> = SubagentAction::ALL
         .iter()
@@ -415,13 +432,37 @@ mod tests {
     }
 
     #[test]
+    fn tool_schemas_follow_workspace_descriptor_metadata() {
+        let schemas = tool_schemas();
+        for descriptor in WORKSPACE_TOOL_DESCRIPTORS {
+            let meta = descriptor.meta;
+            let schema = schemas.iter().find(|schema| schema["name"] == meta.name);
+            if descriptor.supports(WorkspaceSurface::LocalMcp) {
+                assert_eq!(
+                    schema,
+                    Some(&serde_json::json!({
+                        "name": meta.name,
+                        "description": meta.summary,
+                        "inputSchema": (meta.input_schema)(),
+                    }))
+                );
+            } else {
+                assert!(schema.is_none(), "unexpected MCP tool {}", meta.name);
+            }
+        }
+    }
+
+    #[test]
     fn tool_schemas_cover_all_tools() {
         let schemas = tool_schemas();
         let names: Vec<&str> = schemas
             .iter()
             .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(names, HARNESS_TOOL_NAMES);
+        let expected: Vec<_> = workspace_tool_names(WorkspaceSurface::LocalMcp)
+            .chain(["subagent", "fleet"])
+            .collect();
+        assert_eq!(names, expected);
 
         let edit_props =
             schemas.iter().find(|s| s["name"] == "edit").unwrap()["inputSchema"]["properties"]

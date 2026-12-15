@@ -235,19 +235,61 @@ pub fn default_worker_id() -> String {
     }
 }
 
-pub(super) fn advertised_tools(cfg: &WorkerConfig) -> Vec<String> {
-    let base = match cfg.allow_tools {
-        Some(ref allowed) => HARNESS_TOOL_NAMES
-            .iter()
+/// Canonical tool names compiled into a worker-lite build (strictly a subset of
+/// [`harness_core::tools::CORE_WORKSPACE_TOOLS`] filtered to [`WorkspaceSurface::FleetWorker`]).
+pub(super) fn compiled_worker_tools_lite() -> Vec<&'static str> {
+    workspace_tool_names(WorkspaceSurface::FleetWorker).collect()
+}
+
+/// Canonical tool names compiled into an ACP-enabled worker build: the `FleetWorker` workspace
+/// tools plus ACP agent tools from [`harness_core::tools::HARNESS_TOOL_NAMES`].
+#[cfg(any(feature = "acp", test))]
+pub(super) fn compiled_worker_tools_with_acp() -> Vec<&'static str> {
+    let mut tools = compiled_worker_tools_lite();
+    for &name in harness_core::tools::HARNESS_TOOL_NAMES {
+        if !harness_core::tools::CORE_WORKSPACE_TOOLS.contains(&name) && !tools.contains(&name) {
+            tools.push(name);
+        }
+    }
+    tools
+}
+
+/// Canonical tool names compiled into this worker build, in catalog order.
+pub(super) fn compiled_worker_tools() -> Vec<&'static str> {
+    #[cfg(feature = "acp")]
+    {
+        compiled_worker_tools_with_acp()
+    }
+    #[cfg(not(feature = "acp"))]
+    {
+        compiled_worker_tools_lite()
+    }
+}
+
+pub(super) fn advertised_tools_from<'a>(
+    compiled: impl IntoIterator<Item = &'a str>,
+    allow_tools: Option<&[String]>,
+) -> Vec<String> {
+    let compiled: Vec<&'a str> = compiled.into_iter().collect();
+    match allow_tools {
+        Some(allowed) => compiled
+            .into_iter()
             .filter(|name| allowed.iter().any(|a| a == *name))
-            .map(|name| (*name).to_string())
+            .map(str::to_string)
             .collect(),
-        None => Toolset::Worker.harness_tools(),
-    };
-    base.into_iter()
-        // worker-lite has no agent tools (subagent / fleet).
-        .filter(|name| cfg!(feature = "acp") || !matches!(name.as_str(), "subagent" | "fleet"))
-        .collect()
+        None => {
+            let default_tools = Toolset::Worker.tool_names();
+            compiled
+                .into_iter()
+                .filter(|name| default_tools.contains(name))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+}
+
+pub(super) fn advertised_tools(cfg: &WorkerConfig) -> Vec<String> {
+    advertised_tools_from(compiled_worker_tools(), cfg.allow_tools.as_deref())
 }
 
 /// Agent backends installed on this host.

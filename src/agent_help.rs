@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use harness_core::tools::{WorkspaceSurface, workspace_tool_names};
+use harness_core::tools::{
+    Toolset, WorkspaceSurface, workspace_tool_descriptor, workspace_tool_names,
+};
 use mini_harness::tools::SubagentAction;
 
 /// Returns `true` if `args` (including `argv[0]`) requests the agent help guide.
@@ -34,7 +36,7 @@ pub fn maybe_print_agent_help(args: &[String]) -> bool {
     }
 }
 
-fn agent_help() -> String {
+fn format_agent_help(mcp_tools: &[&str], cli_tools: &[&str], read_only_tools: &[&str]) -> String {
     let mut help = String::from(AGENT_HELP_INTRO);
     for action in SubagentAction::ALL {
         writeln!(
@@ -45,18 +47,30 @@ fn agent_help() -> String {
         )
         .unwrap();
     }
-    let mcp_tools = workspace_tool_names(WorkspaceSurface::LocalMcp)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let cli_tools = workspace_tool_names(WorkspaceSurface::Cli)
-        .collect::<Vec<_>>()
-        .join("|");
+    let mcp_tools = mcp_tools.join(", ");
+    let cli_tools = cli_tools.join("|");
+    let read_only_tools = read_only_tools.join(",");
     help.push_str(
         &AGENT_HELP_REST
             .replace("{workspace_mcp_tools}", &mcp_tools)
-            .replace("{workspace_cli_tools}", &cli_tools),
+            .replace("{workspace_cli_tools}", &cli_tools)
+            .replace("{read_only_tools}", &read_only_tools),
     );
     help
+}
+
+fn agent_help() -> String {
+    let mcp_tools: Vec<&str> = workspace_tool_names(WorkspaceSurface::LocalMcp).collect();
+    let cli_tools: Vec<&str> = workspace_tool_names(WorkspaceSurface::Cli).collect();
+    let read_only_tools: Vec<&str> = Toolset::ReadOnly
+        .tool_names()
+        .into_iter()
+        .filter(|name| {
+            workspace_tool_descriptor(name)
+                .is_none_or(|entry| entry.supports(WorkspaceSurface::LocalMcp))
+        })
+        .collect();
+    format_agent_help(&mcp_tools, &cli_tools, &read_only_tools)
 }
 
 const AGENT_HELP_INTRO: &str = r#"mini_harness — AI Agent Usage Guide
@@ -123,7 +137,7 @@ MCP tools exposed to the agent by default:
 
 Restrict capabilities per run:
   --toolset <read-only|worker|cli|interactive|all>
-  --tools <spec>       Comma-separated tools/groups/toolsets (e.g. "ls,read,search")
+  --tools <spec>       Comma-separated tools/groups/toolsets (e.g. "{read_only_tools}")
   --no-mcp             Disable harness MCP server completely
   --allow-agent-tools  Also allow the backend's own native tools alongside harness MCP
 
@@ -234,6 +248,90 @@ mod tests {
                 "unsupported action in agent help: {name}"
             );
         }
+    }
+
+    #[test]
+    fn documented_workspace_tools_match_surfaces_and_parse() {
+        use harness_core::tools::{
+            CORE_WORKSPACE_TOOLS, WORKSPACE_TOOL_DESCRIPTORS, parse_harness_tool_spec,
+        };
+
+        let help = agent_help();
+        assert!(!help.contains("{workspace_mcp_tools}"));
+        assert!(!help.contains("{workspace_cli_tools}"));
+        assert!(!help.contains("{read_only_tools}"));
+
+        let (_, rest) = help.split_once("3. BUILT-IN HARNESS TOOLS").unwrap();
+        let (section, _) = rest.split_once("4. SPECIALIZED SUBCOMMANDS").unwrap();
+
+        let mcp_line = section
+            .lines()
+            .find(|line| line.contains(", subagent (+"))
+            .expect("MCP tools line missing from agent help");
+        let mcp_prefix = mcp_line.trim().split(", subagent").next().unwrap();
+        let documented_mcp: Vec<&str> = mcp_prefix.split(", ").collect();
+        assert_eq!(documented_mcp, ["ls", "read", "edit", "shell", "search"]);
+        for desc in WORKSPACE_TOOL_DESCRIPTORS {
+            assert_eq!(
+                documented_mcp.contains(&desc.meta.name),
+                desc.supports(WorkspaceSurface::LocalMcp),
+                "LocalMcp help mismatch for {}",
+                desc.meta.name
+            );
+        }
+
+        let cli_line = section
+            .lines()
+            .find(|line| line.contains("mini_harness tool <"))
+            .expect("CLI tool line missing from agent help");
+        let cli_spec = cli_line
+            .split_once("mini_harness tool <")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        let cli_prefix = cli_spec.strip_suffix("|subagent").unwrap();
+        let documented_cli: Vec<&str> = cli_prefix.split('|').collect();
+        assert_eq!(documented_cli, ["ls", "read", "edit", "shell", "search"]);
+        for desc in WORKSPACE_TOOL_DESCRIPTORS {
+            assert_eq!(
+                documented_cli.contains(&desc.meta.name),
+                desc.supports(WorkspaceSurface::Cli),
+                "Cli help mismatch for {}",
+                desc.meta.name
+            );
+        }
+        assert!(
+            documented_cli
+                .iter()
+                .all(|name| CORE_WORKSPACE_TOOLS.contains(name))
+        );
+
+        let tools_example = section
+            .split_once("(e.g. \"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        assert_eq!(tools_example, "ls,read,search");
+        assert_eq!(
+            parse_harness_tool_spec(tools_example).unwrap(),
+            Toolset::ReadOnly.harness_tools()
+        );
+    }
+
+    #[test]
+    fn format_agent_help_reflects_custom_descriptor_surface_lists() {
+        let help = format_agent_help(
+            &["ls", "read", "read_extra"],
+            &["ls", "read"],
+            &["ls", "read", "read_extra"],
+        );
+        assert!(help.contains("  ls, read, read_extra, subagent (+"));
+        assert!(help.contains("mini_harness tool <ls|read|subagent>"));
+        assert!(help.contains("(e.g. \"ls,read,read_extra\")"));
     }
 
     #[test]

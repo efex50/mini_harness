@@ -13,6 +13,26 @@ use super::*;
 
 type Denial = (i64, String);
 
+/// Resolves the local policy rule for a `harness/tool_call` target.
+///
+/// Migrated workspace tools derive their rule from [`WorkspaceToolDescriptor::worker_rule`]
+/// when they opt into [`WorkspaceSurface::FleetWorker`]; unmigrated legacy tools keep their
+/// explicit fallback arms until S6.
+pub(super) fn worker_rule_for(name: &str) -> Option<WorkerRule> {
+    if let Some(desc) = workspace_tool_descriptor(name) {
+        return desc
+            .supports(WorkspaceSurface::FleetWorker)
+            .then_some(desc.worker_rule)
+            .flatten();
+    }
+    match name {
+        "edit" => Some(WorkerRule::EditPath),
+        "shell" => Some(WorkerRule::Shell),
+        "ls" | "search" => Some(WorkerRule::Traverse),
+        _ => None,
+    }
+}
+
 fn denied(msg: impl std::fmt::Display) -> Denial {
     (ERR_DENIED, format!("denied by worker policy: {msg}"))
 }
@@ -287,25 +307,25 @@ impl WorkerRuntime {
             params["arguments"] = json!({});
         }
         let args = &mut params["arguments"];
-        match name.as_str() {
-            "read" => {
+        match worker_rule_for(name.as_str()) {
+            Some(WorkerRule::ReadPath) => {
                 str_param(args, "path")?;
                 self.gate_path(host, policy, args, &[PathAccess::Read])?;
                 self.use_lease(policy, CAP_FILES_READ, reference.as_ref())?;
             }
-            "edit" => {
+            Some(WorkerRule::EditPath) => {
                 str_param(args, "path")?;
                 // The edit result echoes file content, so read access is needed too.
                 self.gate_path(host, policy, args, &[PathAccess::Read, PathAccess::Write])?;
                 self.use_lease(policy, CAP_FILES_WRITE, reference.as_ref())?;
             }
-            "shell" => {
+            Some(WorkerRule::Shell) => {
                 self.require_flag(policy.allow_free_exec, CAP_SHELL, "allow_free_exec")?;
                 if let Some(used) = self.use_lease(policy, CAP_SHELL, reference.as_ref())? {
                     clamp_timeout(args, used.deadline);
                 }
             }
-            "ls" | "search" => {
+            Some(WorkerRule::Traverse) => {
                 // Recursive output cannot be filtered, so no protected or denied path may be
                 // reachable. `files/list` and `files/read` work with path rules.
                 let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
@@ -326,7 +346,7 @@ impl WorkerRuntime {
                 )?;
                 self.use_lease(policy, CAP_FILES_READ, reference.as_ref())?;
             }
-            _ => {
+            None => {
                 self.full_trust_leases(policy)?;
             }
         }

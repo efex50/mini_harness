@@ -112,15 +112,16 @@ impl HarnessConfig {
 
     pub fn canonical_allowed_tools(&self) -> Option<Vec<String>> {
         let list = self.allowed_tools.as_ref()?;
-        let normalized: Vec<String> = list
+        let selected: Vec<_> = list
             .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
+            .filter_map(|name| {
+                crate::tools::canonical_acp_tool_name(&name.trim().to_ascii_lowercase())
+            })
             .collect();
         let canonical = crate::tools::HARNESS_TOOL_NAMES
             .iter()
             .copied()
-            .filter(|name| normalized.iter().any(|n| n == name))
+            .filter(|name| selected.contains(name))
             .map(str::to_string)
             .collect();
         Some(canonical)
@@ -530,7 +531,8 @@ mod tests {
         let custom = HarnessConfig::default().with_allowed_tools(Some(vec![
             " SHELL ".into(),
             "unknown_tool".into(),
-            "read".into(),
+            crate::tools::INBOX_TOOL.into(),
+            " READ ".into(),
             "read".into(),
         ]));
         assert_eq!(

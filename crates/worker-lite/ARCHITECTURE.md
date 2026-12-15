@@ -79,9 +79,12 @@ it has no ACP subagent pool.
 
 Feature-sensitive wiring inside `worker`:
 - `handle_tool_call`: with `acp`, forward to `CallbackHandler`; without, `execute_core_tool_call`
-  runs `harness_core::tools::execute_core_tool` directly and applies `PermissionMode`.
-- `advertised_tools`: starts from `HARNESS_TOOL_NAMES` and, without `acp`, filters out `subagent`
-  and `fleet`; the lite worker advertises `ls`, `read`, `edit`, `shell`, `search`.
+  runs `harness_core::tools::execute_workspace_tool(WorkspaceSurface::FleetWorker, ...)` directly
+  and applies `PermissionMode` (deriving read/shell classification from workspace descriptors).
+- `advertised_tools`: without `acp`, derives compiled tools directly from
+  `workspace_tool_names(WorkspaceSurface::FleetWorker)` (strictly a subset of `CORE_WORKSPACE_TOOLS`,
+  currently `ls`, `read`, `edit`, `shell`, `search`) intersected with `allow_tools` or
+  `Toolset::Worker`.
 - Capabilities: `prompt = false`, `sessions = false`, `shell_pty`/`shell_reattach = false`,
   `exec_stream = true`, `introspect = true`, `files = true`, `ed25519_auth = true`,
   `remote_approval = (permission == Ask)`, `upload = allow_remote_upload`, `configure = managed`.

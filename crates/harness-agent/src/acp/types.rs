@@ -366,31 +366,13 @@ fn extract_plan_text(update: &Value) -> String {
 }
 
 fn canonical_harness_tool(name: &str) -> Option<&'static str> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "ls" => Some("ls"),
-        "read" => Some("read"),
-        "edit" => Some("edit"),
-        "search" => Some("search"),
-        "shell" => Some("shell"),
-        "subagent" => Some("subagent"),
-        "fleet" => Some("fleet"),
-        crate::tools::container::CONTAINER_RUN_TOOL => {
-            Some(crate::tools::container::CONTAINER_RUN_TOOL)
-        }
-        crate::tools::SCOPE_REQUEST_TOOL => Some(crate::tools::SCOPE_REQUEST_TOOL),
-        crate::tools::DESIGN_REVIEW_TOOL => Some(crate::tools::DESIGN_REVIEW_TOOL),
-        crate::tools::DESIGN_EDIT_TOOL => Some(crate::tools::DESIGN_EDIT_TOOL),
-        crate::tools::SKILL_READ_TOOL => Some(crate::tools::SKILL_READ_TOOL),
-        crate::tools::web::WEB_SEARCH_TOOL => Some(crate::tools::web::WEB_SEARCH_TOOL),
-        crate::tools::web::WEB_FETCH_TOOL => Some(crate::tools::web::WEB_FETCH_TOOL),
-        crate::tools::browser::BROWSER_TOOL => Some(crate::tools::browser::BROWSER_TOOL),
-        crate::tools::tg_reply::TELEGRAM_REPLY_TOOL => {
-            Some(crate::tools::tg_reply::TELEGRAM_REPLY_TOOL)
-        }
-        crate::tools::knowledge::KNOWLEDGE_TOOL => Some(crate::tools::knowledge::KNOWLEDGE_TOOL),
-        crate::tools::inbox::INBOX_TOOL => Some(crate::tools::inbox::INBOX_TOOL),
-        _ => None,
-    }
+    let name = name.trim().to_ascii_lowercase();
+    crate::tools::canonical_acp_tool_name(&name).or_else(|| {
+        crate::tools::EXTRA_TOOL_NAMES
+            .iter()
+            .copied()
+            .find(|tool| *tool == name.as_str())
+    })
 }
 
 fn is_harness_server_name(name: &str) -> bool {
@@ -477,9 +459,8 @@ pub fn codex_harness_mcp_call<'a>(
     Some((canonical, raw.get("arguments").unwrap_or(&Value::Null)))
 }
 
-/// Strictly determines whether an ACP tool call belongs to our `mini-harness`
-/// MCP server (`ls`, `read`, `edit`, `search`, `shell`, `subagent`, `fleet`),
-/// returning `None` for agent built-ins.
+/// Resolves a known ACP tool name from `mini-harness` MCP metadata or a
+/// recognized MCP title. Session policy determines whether the tool is enabled.
 pub fn is_harness_mcp_tool(title: &str, raw_input: &Value, meta: &Value) -> Option<&'static str> {
     if let Some((tool, _)) = codex_harness_mcp_call(raw_input, meta) {
         return Some(tool);
@@ -1336,6 +1317,39 @@ mod tests {
         let m2 = parse_session_modes(&both);
         assert_eq!(m2.current.as_deref(), Some("default"));
         assert_eq!(m2.available.len(), 1);
+    }
+
+    #[test]
+    fn acp_mcp_name_resolution_follows_workspace_descriptors() {
+        use crate::tools::{WORKSPACE_TOOL_DESCRIPTORS, WorkspaceSurface};
+
+        for descriptor in WORKSPACE_TOOL_DESCRIPTORS {
+            let meta = descriptor.meta;
+            let expected = descriptor
+                .supports(WorkspaceSurface::Acp)
+                .then_some(meta.name);
+            for name in std::iter::once(meta.name).chain(meta.aliases.iter().copied()) {
+                let title = format!("mcp__mini-harness__{}", name.to_ascii_uppercase());
+                assert_eq!(
+                    is_harness_mcp_tool(&title, &Value::Null, &Value::Null),
+                    expected
+                );
+                assert_eq!(is_harness_mcp_tool(name, &Value::Null, &Value::Null), None);
+
+                let marker = json!({ "is_mcp_tool_call": true });
+                let mut raw = json!({
+                    "server": "mini_harness",
+                    "tool": name,
+                    "arguments": { "path": "a.txt" }
+                });
+                assert_eq!(
+                    codex_harness_mcp_call(&raw, &marker),
+                    expected.map(|canonical| (canonical, &raw["arguments"]))
+                );
+                raw["server"] = json!("other_server");
+                assert_eq!(codex_harness_mcp_call(&raw, &marker), None);
+            }
+        }
     }
 
     #[test]

@@ -84,8 +84,9 @@ Capabilities advertised by the lite build (`cfg!(feature = "acp") == false`,
 | `scope`, `skills` | `false` |
 | `subdir` | advertised, but subdir tasks run through `fleet/run_task` (unsupported here) |
 
-Advertised tools: `ls`, `read`, `edit`, `shell`, `search` (the `subagent` and `fleet` tools are
-filtered out without `acp`). RPC methods such as `worker/ping`, `worker/inventory_collect`,
+Advertised tools: derived from `harness_core::tools::workspace_tool_names(WorkspaceSurface::FleetWorker)`
+(strictly a subset of `CORE_WORKSPACE_TOOLS`: currently `ls`, `read`, `edit`, `shell`, `search`;
+no ACP agent tools are compiled into `worker-lite`). RPC methods such as `worker/ping`, `worker/inventory_collect`,
 `fleet/exec_stream`, `files/list`, `files/stat`, `files/read`, and `files/write` (only with
 `--allow-remote-upload`) are implemented by the `worker` crate → crates/worker/API.md.
 

@@ -2880,6 +2880,237 @@ fn advertised_tools_respects_explicit_allow_tools() {
     );
 }
 
+#[test]
+fn advertised_tools_matches_descriptor_surface_and_lite_subset() {
+    use harness_core::tools::WORKSPACE_TOOL_DESCRIPTORS;
+
+    let mut cfg = test_worker_config(PathBuf::from("."), PermissionMode::AutoRead);
+    let default_tools = advertised_tools(&cfg);
+    for desc in WORKSPACE_TOOL_DESCRIPTORS {
+        assert_eq!(
+            default_tools.iter().any(|t| t == desc.meta.name),
+            desc.supports(WorkspaceSurface::FleetWorker),
+            "FleetWorker advertisement mismatch for {}",
+            desc.meta.name
+        );
+    }
+
+    #[cfg(not(feature = "acp"))]
+    {
+        use harness_core::tools::CORE_WORKSPACE_TOOLS;
+
+        let expected: Vec<String> = workspace_tool_names(WorkspaceSurface::FleetWorker)
+            .map(str::to_string)
+            .collect();
+        assert_eq!(default_tools, expected);
+        assert!(
+            default_tools
+                .iter()
+                .all(|t| CORE_WORKSPACE_TOOLS.contains(&t.as_str()))
+        );
+
+        cfg.allow_tools = Some(vec![
+            "read".to_string(),
+            "subagent".to_string(),
+            "fleet".to_string(),
+        ]);
+        assert_eq!(advertised_tools(&cfg), vec!["read".to_string()]);
+    }
+
+    #[cfg(feature = "acp")]
+    {
+        assert!(default_tools.iter().any(|t| t == "subagent"));
+        assert!(!default_tools.iter().any(|t| t == "fleet"));
+
+        cfg.allow_tools = Some(vec!["read".to_string(), "fleet".to_string()]);
+        assert_eq!(
+            advertised_tools(&cfg),
+            vec!["read".to_string(), "fleet".to_string()]
+        );
+    }
+}
+
+#[test]
+fn advertised_tools_from_enforces_compiled_surface_for_lite_and_full() {
+    use harness_core::tools::CORE_WORKSPACE_TOOLS;
+
+    let lite = compiled_worker_tools_lite();
+    assert!(lite.contains(&"read"));
+    assert!(lite.iter().all(|n| CORE_WORKSPACE_TOOLS.contains(n)));
+    assert!(!lite.contains(&"subagent"));
+    assert!(!lite.contains(&"fleet"));
+
+    let ask_all = vec![
+        "read".to_string(),
+        "subagent".to_string(),
+        "fleet".to_string(),
+    ];
+    assert_eq!(
+        advertised_tools_from(lite.iter().copied(), Some(&ask_all)),
+        vec!["read".to_string()]
+    );
+    assert_eq!(
+        advertised_tools_from(lite.iter().copied(), None),
+        vec![
+            "ls".to_string(),
+            "read".to_string(),
+            "edit".to_string(),
+            "shell".to_string(),
+            "search".to_string(),
+        ]
+    );
+
+    let full = compiled_worker_tools_with_acp();
+    assert!(full.contains(&"read"));
+    assert!(full.contains(&"subagent"));
+    assert!(full.contains(&"fleet"));
+    assert_eq!(
+        advertised_tools_from(full.iter().copied(), None),
+        vec![
+            "ls".to_string(),
+            "read".to_string(),
+            "edit".to_string(),
+            "shell".to_string(),
+            "search".to_string(),
+            "subagent".to_string(),
+        ]
+    );
+    assert_eq!(
+        advertised_tools_from(full.iter().copied(), Some(&ask_all)),
+        vec![
+            "read".to_string(),
+            "subagent".to_string(),
+            "fleet".to_string(),
+        ]
+    );
+
+    // Tools omitted from the compiled surface are excluded even when requested via allow_tools.
+    let request_hidden = vec!["read".to_string(), "cli_only".to_string()];
+    assert_eq!(
+        advertised_tools_from(["ls", "read"], Some(&request_hidden)),
+        vec!["read".to_string()]
+    );
+}
+
+#[test]
+fn worker_rule_and_read_classification_derive_from_descriptors() {
+    use harness_core::tools::{AccessClass, WORKSPACE_TOOL_DESCRIPTORS};
+    use policy_gate::worker_rule_for;
+
+    assert_eq!(worker_rule_for("read"), Some(WorkerRule::ReadPath));
+    assert_eq!(worker_rule_for("edit"), Some(WorkerRule::EditPath));
+    assert_eq!(worker_rule_for("shell"), Some(WorkerRule::Shell));
+    assert_eq!(worker_rule_for("ls"), Some(WorkerRule::Traverse));
+    assert_eq!(worker_rule_for("search"), Some(WorkerRule::Traverse));
+    assert_eq!(worker_rule_for("subagent"), None);
+    assert_eq!(worker_rule_for("fleet"), None);
+    assert_eq!(worker_rule_for("unknown"), None);
+
+    assert!(is_worker_read_tool("read"));
+    assert!(is_worker_read_tool("ls"));
+    assert!(is_worker_read_tool("search"));
+    assert!(!is_worker_read_tool("edit"));
+    assert!(!is_worker_read_tool("shell"));
+    assert!(!is_worker_read_tool("subagent"));
+    assert!(!is_worker_read_tool("unknown"));
+
+    assert!(is_worker_shell_tool("shell"));
+    assert!(!is_worker_shell_tool("read"));
+    assert!(!is_worker_shell_tool("edit"));
+
+    for desc in WORKSPACE_TOOL_DESCRIPTORS {
+        if desc.supports(WorkspaceSurface::FleetWorker) {
+            assert_eq!(worker_rule_for(desc.meta.name), desc.worker_rule);
+            assert_eq!(
+                is_worker_read_tool(desc.meta.name),
+                desc.meta.access == AccessClass::Read
+            );
+            assert_eq!(
+                is_worker_shell_tool(desc.meta.name),
+                desc.worker_rule == Some(WorkerRule::Shell)
+            );
+        } else {
+            assert_eq!(worker_rule_for(desc.meta.name), None);
+            assert!(!is_worker_read_tool(desc.meta.name));
+            assert!(!is_worker_shell_tool(desc.meta.name));
+        }
+    }
+}
+
+#[cfg(not(feature = "acp"))]
+#[tokio::test]
+async fn worker_lite_rejects_acp_tools_and_enforces_read_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ok.txt"), "hello\n").unwrap();
+    std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+
+    // Even when allow_tools lists ACP tools, worker-lite rejects them and allows descriptor read.
+    let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Plan);
+    cfg.allow_tools = Some(vec![
+        "read".to_string(),
+        "subagent".to_string(),
+        "fleet".to_string(),
+    ]);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    for blocked in ["subagent", "fleet"] {
+        let denied = peer
+            .request(
+                "harness/tool_call",
+                json!({ "name": blocked, "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied["isError"], true);
+        assert_eq!(
+            denied["output"],
+            format!("tool '{blocked}' is disabled on this worker")
+        );
+    }
+
+    let ok = peer
+        .request(
+            "harness/tool_call",
+            json!({ "name": "read", "arguments": { "path": "ok.txt" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["isError"], false);
+    assert!(ok["output"].as_str().unwrap().contains("hello"));
+
+    // Secret-file denylist still blocks `.env` through the FleetWorker surface dispatch.
+    let secret = peer
+        .request(
+            "harness/tool_call",
+            json!({ "name": "read", "arguments": { "path": ".env" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret["isError"], true);
+    let out = secret["output"].as_str().unwrap().to_ascii_lowercase();
+    assert!(out.contains("secret"));
+    task.abort();
+
+    // In lite Ask mode, non-shell calls (including read) are denied; only exec approvals forward.
+    let ask_cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Ask);
+    let (ask_peer, ask_task) = spawn_test_runtime(ask_cfg).await;
+    let ask_read = ask_peer
+        .request(
+            "harness/tool_call",
+            json!({ "name": "read", "arguments": { "path": "ok.txt" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask_read["isError"], true);
+    assert!(
+        ask_read["output"]
+            .as_str()
+            .unwrap()
+            .contains("worker-lite only forwards exec approvals")
+    );
+    ask_task.abort();
+}
+
 #[tokio::test]
 async fn default_worker_rejects_fleet_tool_call() {
     let dir = tempfile::tempdir().unwrap();

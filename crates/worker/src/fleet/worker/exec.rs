@@ -1,5 +1,22 @@
 use super::*;
 
+#[cfg(any(not(feature = "acp"), test))]
+pub(super) fn is_worker_read_tool(name: &str) -> bool {
+    if let Some(desc) = workspace_tool_descriptor(name) {
+        return desc.supports(WorkspaceSurface::FleetWorker)
+            && desc.meta.access == harness_core::tools::AccessClass::Read;
+    }
+    matches!(name, "ls" | "search")
+}
+
+pub(super) fn is_worker_shell_tool(name: &str) -> bool {
+    if let Some(desc) = workspace_tool_descriptor(name) {
+        return desc.supports(WorkspaceSurface::FleetWorker)
+            && desc.worker_rule == Some(WorkerRule::Shell);
+    }
+    name == "shell"
+}
+
 fn tool_call_exec_task_id(exec_id: Option<&str>) -> String {
     match exec_id
         .map(str::trim)
@@ -50,7 +67,8 @@ impl WorkerRuntime {
         }
 
         #[cfg(feature = "acp")]
-        if params.name == "shell" && self.permission_mode().await == PermissionMode::Ask {
+        if is_worker_shell_tool(&params.name) && self.permission_mode().await == PermissionMode::Ask
+        {
             let command = params
                 .arguments
                 .get("command")
@@ -78,9 +96,13 @@ impl WorkerRuntime {
                     .await;
                 return;
             }
-            let res =
-                harness_core::tools::execute_core_tool(&self.guard, &params.name, params.arguments)
-                    .await;
+            let res = harness_core::tools::execute_workspace_tool(
+                WorkspaceSurface::FleetWorker,
+                &self.guard,
+                &params.name,
+                params.arguments,
+            )
+            .await;
             let _ = req
                 .responder
                 .ok(json!({ "output": res.output, "isError": res.is_error }))
@@ -126,7 +148,7 @@ impl WorkerRuntime {
         let denied = |msg: String| json!({ "output": msg, "isError": true });
         let permission = self.permission_mode().await;
         if permission == PermissionMode::Ask {
-            if name != "shell" {
+            if !is_worker_shell_tool(name) {
                 return denied(with_hint(format!(
                     "tool '{name}' requires approval in ask mode (worker-lite only forwards exec approvals)"
                 )));
@@ -152,15 +174,19 @@ impl WorkerRuntime {
                     "permission denied for shell: remote approval was denied or timed out",
                 ));
             }
-            let res = harness_core::tools::execute_core_tool(&self.guard, name, args).await;
+            let res = harness_core::tools::execute_workspace_tool(
+                WorkspaceSurface::FleetWorker,
+                &self.guard,
+                name,
+                args,
+            )
+            .await;
             return json!({ "output": res.output, "isError": res.is_error });
         }
-        let allowed = match (permission, name) {
-            (_, "ls" | "read" | "search") => true,
-            (PermissionMode::AutoAll, _) => true,
-            (PermissionMode::AutoRead, _) => false,
-            (PermissionMode::Plan, _) => false,
-            (PermissionMode::Ask, _) => false,
+        let allowed = match permission {
+            _ if is_worker_read_tool(name) => true,
+            PermissionMode::AutoAll => true,
+            PermissionMode::AutoRead | PermissionMode::Plan | PermissionMode::Ask => false,
         };
         if !allowed {
             return denied(format!(
@@ -168,7 +194,13 @@ impl WorkerRuntime {
                 permission
             ));
         }
-        let res = harness_core::tools::execute_core_tool(&self.guard, name, args).await;
+        let res = harness_core::tools::execute_workspace_tool(
+            WorkspaceSurface::FleetWorker,
+            &self.guard,
+            name,
+            args,
+        )
+        .await;
         json!({ "output": res.output, "isError": res.is_error })
     }
 
