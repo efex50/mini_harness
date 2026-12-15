@@ -404,3 +404,10 @@ Three disjoint coder slices, all within the server crate. Freeze interfaces firs
 **Acceptance criterion:** adding a server operation requires one descriptor/binding, a mandatory reviewed policy and its tests. No independent name list, approval switch, mode denylist, schema inventory or ACP recognition edit remains.
 
 This was a read-only design review. No files were modified, and no Cargo or Git commands were run.
+
+## 7. Sign-off decision (2026-12-16, user)
+
+- **Scope reduced to a behaviour-preserving consolidation.** The registry unifies names, schemas, ACP recognition and approval classification into one descriptor per operation, but the current approval behaviour is kept. Tightenings 1–8 in §5 are **not** applied as behaviour changes.
+- **No default blocking of new operations.** A newly added operation is not auto-blocked or rejected just because it is missing from a list; AutoAll keeps covering new operations unless a descriptor explicitly excludes them (today's semantics).
+- **FullAuto = skip all permissions** (`--dangerously-skip-permissions` semantics): it auto-approves every Main Agent tool and worker approval, **including advancing provision broker requests**. Restart still drops to `Ask`, and enabling it stays human-only (Admin bearer `confirm: "full-auto"` or Telegram Admin DM step-up). Account mutation/login stays human-only in every mode.
+- P0/P1 findings in §3 are not filed as `bug/` entries.
