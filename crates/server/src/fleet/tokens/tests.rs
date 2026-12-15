@@ -584,13 +584,29 @@ fn scope_action_for_tool_maps_read_only_and_mutating_tools_g6() {
     assert_eq!(crate::fleet::tokens::action_for_tool("search"), "tool");
     assert_eq!(crate::fleet::tokens::action_for_tool("shell"), "exec");
     assert_eq!(crate::fleet::tokens::action_for_tool("edit"), "edit");
+    // Every proxy name derives its action from the descriptor rule.
+    assert_eq!(crate::fleet::tokens::action_for_tool("worker_ls"), "tool");
+    assert_eq!(
+        crate::fleet::tokens::action_for_tool("worker_search"),
+        "tool"
+    );
+    assert_eq!(crate::fleet::tokens::action_for_tool("worker_edit"), "edit");
+    assert_eq!(
+        crate::fleet::tokens::action_for_tool("worker_shell"),
+        "exec"
+    );
     assert_eq!(
         crate::fleet::tokens::action_for_tool("subagent"),
         "subagent"
     );
     // Unknown and non-descriptor `worker_*` tools fail closed: they require `exec`.
-    assert_eq!(crate::fleet::tokens::action_for_tool("mystery"), "exec");
-    assert_eq!(crate::fleet::tokens::action_for_tool("worker_ls"), "exec");
+    for name in ["mystery", "worker_subagent", "worker_unknown"] {
+        assert_eq!(
+            crate::fleet::tokens::action_for_tool(name),
+            "exec",
+            "{name}"
+        );
+    }
 }
 
 #[test]

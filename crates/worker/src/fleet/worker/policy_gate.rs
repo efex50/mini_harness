@@ -15,22 +15,15 @@ type Denial = (i64, String);
 
 /// Resolves the local policy rule for a `harness/tool_call` target.
 ///
-/// Migrated workspace tools derive their rule from [`WorkspaceToolDescriptor::worker_rule`]
-/// when they opt into [`WorkspaceSurface::FleetWorker`]; unmigrated legacy tools keep their
-/// explicit fallback arms until S6.
+/// Every workspace tool is descriptor-backed: the rule comes from
+/// [`WorkspaceToolDescriptor::worker_rule`] when the tool opts into
+/// [`WorkspaceSurface::FleetWorker`]. No legacy fallback arms remain, so any other name
+/// (`subagent`, `fleet`, unknown tools) has no rule.
 pub(super) fn worker_rule_for(name: &str) -> Option<WorkerRule> {
-    if let Some(desc) = workspace_tool_descriptor(name) {
-        return desc
-            .supports(WorkspaceSurface::FleetWorker)
-            .then_some(desc.worker_rule)
-            .flatten();
-    }
-    match name {
-        "edit" => Some(WorkerRule::EditPath),
-        "shell" => Some(WorkerRule::Shell),
-        "ls" | "search" => Some(WorkerRule::Traverse),
-        _ => None,
-    }
+    let desc = workspace_tool_descriptor(name)?;
+    desc.supports(WorkspaceSurface::FleetWorker)
+        .then_some(desc.worker_rule)
+        .flatten()
 }
 
 fn denied(msg: impl std::fmt::Display) -> Denial {

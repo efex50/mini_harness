@@ -141,7 +141,7 @@ impl WorkerRuntime {
             {
                 Ok(())
             }
-            _ => bail!("tool denied in worker permission mode {permission}"),
+            _ => bail!("permission denied: tool denied in worker permission mode {permission}"),
         }
     }
 
@@ -167,7 +167,9 @@ fn scoped_tool_target(
     let path = |key| args.get(key).and_then(Value::as_str);
     let raw = match rule {
         WorkerRule::ReadPath | WorkerRule::EditPath => path("path").context("missing path")?,
-        WorkerRule::Traverse => path("path").unwrap_or("."),
+        WorkerRule::Traverse => path("path")
+            .filter(|raw| !raw.trim().is_empty())
+            .unwrap_or("."),
         WorkerRule::Shell => {
             if args.get("sandbox").and_then(Value::as_bool) == Some(false) {
                 bail!("scoped shell requires a sandbox");
@@ -184,7 +186,7 @@ fn scoped_tool_target(
         {
             bail!("target is a symlink");
         }
-        guard.resolve_for_write(raw)?
+        guard.resolve_for_write_with(raw, false)?
     } else {
         guard.resolve_existing_with(raw, false)?
     };
@@ -194,9 +196,10 @@ fn scoped_tool_target(
     }
     match rule {
         WorkerRule::ReadPath if !target.is_file() => bail!("target must be a regular file"),
-        WorkerRule::Traverse | WorkerRule::Shell if !target.is_dir() => {
-            bail!("target must be a directory");
+        WorkerRule::Traverse if !target.is_dir() && !target.is_file() => {
+            bail!("target must be a file or directory");
         }
+        WorkerRule::Shell if !target.is_dir() => bail!("target must be a directory"),
         _ => Ok(target),
     }
 }

@@ -854,19 +854,26 @@ impl WorkspaceGuard {
     }
 
     pub fn resolve_for_write(&self, raw: &str) -> anyhow::Result<PathBuf> {
-        self.resolve_for_write_inner(raw, false)
+        self.resolve_for_write_inner(raw, false, true)
+    }
+
+    /// `consume = false` runs every write check (scope, accounts dir, secret and protected
+    /// paths) without spending a grant use.
+    pub fn resolve_for_write_with(&self, raw: &str, consume: bool) -> anyhow::Result<PathBuf> {
+        self.resolve_for_write_inner(raw, false, consume)
     }
 
     /// Like [`WorkspaceGuard::resolve_for_write`], but permits writes into `.mini_harness/skills`
     /// and `.mini_harness/manager/skills` inside the workspace after explicit human approval.
     pub fn resolve_for_skill_write(&self, raw: &str) -> anyhow::Result<PathBuf> {
-        self.resolve_for_write_inner(raw, true)
+        self.resolve_for_write_inner(raw, true, true)
     }
 
     fn resolve_for_write_inner(
         &self,
         raw: &str,
         allow_skill_write: bool,
+        consume: bool,
     ) -> anyhow::Result<PathBuf> {
         if raw.trim().is_empty() {
             bail!("path cannot be empty");
@@ -882,7 +889,7 @@ impl WorkspaceGuard {
                         &canonical,
                         ScopeAccess::Write,
                         raw,
-                        true,
+                        consume,
                         allow_skill_write,
                     )?;
                     return Ok(canonical);
@@ -925,7 +932,13 @@ impl WorkspaceGuard {
             resolved.push(part);
         }
         // Checked on the full path so a new `.git/hooks/...` tail cannot slip through a grant.
-        self.check_scope_inner(&resolved, ScopeAccess::Write, raw, true, allow_skill_write)?;
+        self.check_scope_inner(
+            &resolved,
+            ScopeAccess::Write,
+            raw,
+            consume,
+            allow_skill_write,
+        )?;
         Ok(resolved)
     }
 
@@ -1094,195 +1107,7 @@ pub fn content_hash(bytes: &[u8]) -> String {
 }
 
 pub fn core_tool_schemas() -> Vec<serde_json::Value> {
-    let mut schemas = legacy_tool_schemas();
-    schemas.extend(workspace_tool_schemas(WorkspaceSurface::LocalMcp));
-    schemas.sort_by_key(|schema| {
-        CORE_WORKSPACE_TOOLS
-            .iter()
-            .position(|name| schema["name"].as_str() == Some(*name))
-    });
-    schemas
-}
-
-fn legacy_tool_schemas() -> Vec<serde_json::Value> {
-    vec![
-        serde_json::json!({
-            "name": "ls",
-            "description": "List files and directories inside the workspace in tree order (or inspect a single file, returning 1 entry), respecting .gitignore and skipping .git/target/node_modules/__pycache__ by default.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Directory or single file path relative to the workspace root (default '.'); passing a file returns 1 entry."
-                    },
-                    "depth": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 4,
-                        "description": "Maximum directory traversal depth (1..=4, default 1)."
-                    },
-                    "show_hidden": {
-                        "type": "boolean",
-                        "description": "Include dotfiles and dot-directories (default false; ignored paths like .git remain excluded unless respect_ignore=false)."
-                    },
-                    "max_entries": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 2000,
-                        "description": "Maximum entries to return (1..=2000, default 200)."
-                    },
-                    "respect_ignore": {
-                        "type": "boolean",
-                        "description": "Respect .gitignore and default ignored directories (.git, target, node_modules, __pycache__, .venv, .hg, .svn) (default true)."
-                    }
-                },
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "edit",
-            "description": "Edit an existing file via single or atomic multi-edit replacements (edits[]), or overwrite/create a file atomically (overwrite/content). Supports expected_hash staleness checks, CRLF auto-normalization/preservation, rejects no-op edits (old_text == new_text), and returns byte delta, new hash=<hex>, and a two-column unified diff preview.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "File path to edit or create."
-                    },
-                    "old_text": {
-                        "type": "string",
-                        "description": "Exact existing text to replace (empty when creating with create_if_missing=true or using overwrite/edits)."
-                    },
-                    "new_text": {
-                        "type": "string",
-                        "description": "Replacement text (or initial content when creating/overwriting if content is omitted)."
-                    },
-                    "replace_all": {
-                        "type": "boolean",
-                        "description": "Replace all occurrences of old_text instead of requiring a unique match (default false)."
-                    },
-                    "create_if_missing": {
-                        "type": "boolean",
-                        "description": "Create the file with new_text when it does not exist and old_text is empty (default false)."
-                    },
-                    "overwrite": {
-                        "type": "boolean",
-                        "description": "Explicitly overwrite an existing file or create a new file atomically using content (or new_text) (default false)."
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Full file content to write when overwrite=true (falls back to new_text)."
-                    },
-                    "expected_hash": {
-                        "type": "string",
-                        "description": "Optional 16-char hex content hash from read (hash=<hex>) for optimistic staleness verification; fails if the file changed or is missing."
-                    },
-                    "edits": {
-                        "type": "array",
-                        "description": "Apply multiple {old_text, new_text, replace_all?} replacements atomically in sequence; fails all if any edit fails.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "old_text": { "type": "string" },
-                                "new_text": { "type": "string" },
-                                "replace_all": { "type": "boolean" }
-                            },
-                            "required": ["old_text", "new_text"],
-                            "additionalProperties": false
-                        }
-                    }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "shell",
-            "description": "Run a shell command via `sh -c` with cwd inside the workspace, LC_ALL=C for predictable English errors, timeout (default 30s), and a 20 KiB per-stream head+tail line-aware output cap (configurable via max_output). When workspace confinement is enabled, sandbox defaults to true and passing sandbox=false is REJECTED unless started with --allow-outside-workspace. Under bwrap sandbox: read-only /usr, /bin, /sbin, /lib, /lib64, /etc/ssl, /etc/ca-certificates, /etc/resolv.conf, /etc/hosts, /etc/alternatives; /dev, /proc, /tmp; workspace bound read-write with .git/hooks and .git/config protected read-only; --unshare-net network isolation when supported; /home and /etc/passwd omitted. Do NOT invoke external agent CLIs via `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke them if explicitly requested by the user/prompt, and otherwise use the `subagent` tool.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Shell command string to execute via `sh -c`."
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Working directory relative to the workspace root (default '.')."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 100,
-                        "maximum": 300000,
-                        "description": "Timeout in milliseconds (100..=300000, default 30000)."
-                    },
-                    "max_output": {
-                        "type": "integer",
-                        "minimum": 1024,
-                        "maximum": 262144,
-                        "description": "Maximum captured output bytes per stream (stdout and stderr each capped up to max_output; default 20480)."
-                    },
-                    "sandbox": {
-                        "type": "boolean",
-                        "description": "Confine the command via bwrap (read-only /usr, /bin, /sbin, /lib, /lib64, /etc/ssl, /etc/ca-certificates, /etc/resolv.conf, /etc/hosts, /etc/alternatives; /dev, /proc, /tmp; workspace read-write with .git/hooks and .git/config protected read-only; --unshare-net network isolation when supported; /home and /etc/passwd omitted). Defaults to true when workspace confinement is enabled; passing sandbox=false is rejected unless started with --allow-outside-workspace."
-                    }
-                },
-                "required": ["command"],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "search",
-            "description": "Search workspace files by content (plain substring by default, or regular expression with regex=true) and/or relative file path glob, respecting .gitignore and default ignore rules. Supports context_lines and files_only modes.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Pattern to search for inside text files (plain substring by default, or regular expression when regex=true; case-insensitive by default)."
-                    },
-                    "glob": {
-                        "type": "string",
-                        "description": "File path glob filter (e.g. '*.rs', 'src/**/*.rs')."
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "Directory or file path relative to the workspace root (default '.')."
-                    },
-                    "case_sensitive": {
-                        "type": "boolean",
-                        "description": "Perform case-sensitive matching for query (default false)."
-                    },
-                    "regex": {
-                        "type": "boolean",
-                        "description": "Treat query as a regular expression instead of a plain substring (default false)."
-                    },
-                    "context_lines": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 10,
-                        "description": "Number of surrounding context lines to include before and after each match in grep mode (0..=10, default 0)."
-                    },
-                    "files_only": {
-                        "type": "boolean",
-                        "description": "In grep mode, return matching relative file paths with match counts instead of matching lines (default false)."
-                    },
-                    "max_results": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 500,
-                        "description": "Maximum matches or files to return (1..=500, default 50)."
-                    },
-                    "respect_ignore": {
-                        "type": "boolean",
-                        "description": "Respect .gitignore and default ignored directories (default true)."
-                    }
-                },
-                "additionalProperties": false
-            }
-        }),
-    ]
+    workspace_tool_schemas(WorkspaceSurface::LocalMcp)
 }
 
 pub async fn execute_core_tool(
@@ -1300,52 +1125,11 @@ pub async fn execute_workspace_tool(
     name: &str,
     args: serde_json::Value,
 ) -> ToolResult {
-    if let Some(entry) = workspace_tool_descriptor(name) {
-        if !entry.supports(surface) {
-            return Denied::new(format!("unknown tool: {name}")).into_result();
+    match workspace_tool_descriptor(name) {
+        Some(entry) if entry.supports(surface) => {
+            workspace::dispatch(surface, guard, name, args).await
         }
-        return workspace::dispatch(surface, guard, name, args).await;
-    }
-
-    let result = match name {
-        "ls" => {
-            let parsed: ls::LsArgs = if args.is_null() {
-                ls::LsArgs::default()
-            } else {
-                match serde_json::from_value(args) {
-                    Ok(v) => v,
-                    Err(e) => return ToolResult::err(format!("invalid arguments for ls: {e}")),
-                }
-            };
-            ls::run_ls(guard, parsed)
-        }
-        "edit" => {
-            let parsed: edit::EditArgs = match serde_json::from_value(args) {
-                Ok(v) => v,
-                Err(e) => return ToolResult::err(format!("invalid arguments for edit: {e}")),
-            };
-            edit::run_edit(guard, parsed)
-        }
-        "shell" => {
-            let parsed: shell::ShellArgs = match serde_json::from_value(args) {
-                Ok(v) => v,
-                Err(e) => return ToolResult::err(format!("invalid arguments for shell: {e}")),
-            };
-            shell::run_shell(guard, parsed).await
-        }
-        "search" => {
-            let parsed: search::SearchArgs = match serde_json::from_value(args) {
-                Ok(v) => v,
-                Err(e) => return ToolResult::err(format!("invalid arguments for search: {e}")),
-            };
-            search::run_search(guard, parsed)
-        }
-        _ => return ToolResult::err(format!("unknown tool: {name}")),
-    };
-
-    match result {
-        Ok(output) => ToolResult::ok(output),
-        Err(err) => ToolResult::err(format!("{err:#}")),
+        _ => Denied::new(format!("unknown tool: {name}")).into_result(),
     }
 }
 

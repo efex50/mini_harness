@@ -1,18 +1,37 @@
 use std::path::Path;
 
 use anyhow::Context;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::WorkspaceGuard;
 use super::ignore::IgnoreMatcher;
 
 const OMITTED_COUNT_CAP: usize = 10_000;
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, clap::Args, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LsArgs {
+    /// Directory or single file path relative to the workspace root (default '.'); passing a file returns 1 entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Maximum directory traversal depth (1..=4, default 1).
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 4))]
     pub depth: Option<usize>,
+    /// Include dotfiles and dot-directories (default false; ignored paths like .git remain excluded unless respect_ignore=false).
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub show_hidden: Option<bool>,
+    /// Maximum entries to return (1..=2000, default 200).
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 2000))]
     pub max_entries: Option<usize>,
+    /// Respect .gitignore and default ignored directories (.git, target, node_modules, __pycache__, .venv, .hg, .svn) (default true).
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub respect_ignore: Option<bool>,
 }
 

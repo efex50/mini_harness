@@ -5,6 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use harness_core::fleet::proto::{
+    METHOD_TOOL_CALL_V1, METHOD_TOOL_PREFLIGHT_V1, ScopedToolCallParams,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -565,7 +568,10 @@ async fn e2e_fleet_exec_tool_selectors_and_permissions() {
         "expected `hi` in w-all output: {}",
         r_all["output"]
     );
-    assert_eq!(r_ro["status"], "denied");
+    assert_eq!(
+        r_ro["status"], "denied",
+        "expected w-ro to report a permission denial: {r_ro}"
+    );
     assert_eq!(r_ro["isError"], true);
 
     // 2. `fleet exec tag:prod -- sh -c "echo ok; exit 3"`: hits ONLY w-all, exitCode 3, ctl exits 1.
@@ -644,7 +650,7 @@ async fn e2e_fleet_hung_worker_isolation_and_heartbeat_eviction() {
         ],
     );
 
-    // Raw-TCP fake worker `w-hung`: sends worker_hello, reads welcome, then never replies again.
+    // Raw-TCP fake worker `w-hung`: accepts scoped preflight but ignores tool calls and pings.
     let hung_stream = TcpStream::connect(&addr).await.unwrap();
     let (hung_read, mut hung_write) = hung_stream.into_split();
     let hello = json!({
@@ -666,6 +672,7 @@ async fn e2e_fleet_hung_worker_isolation_and_heartbeat_eviction() {
             "prompt": true,
             "max_tasks": 1,
             "max_inflight": 4,
+            "scoped_tool_call": true,
         }
     });
     let mut hello_line = serde_json::to_string(&hello).unwrap();
@@ -684,7 +691,7 @@ async fn e2e_fleet_hung_worker_isolation_and_heartbeat_eviction() {
     // Note: server adds a 5s RPC grace window (`timeout_ms + 5000ms`), so `--timeout 2s`
     // resolves in ~7s (well below the 30s default) and exits 124.
     let started = Instant::now();
-    let exec_out = run_fleet_cmd(
+    let exec = run_fleet_cmd(
         &addr,
         Some("sec"),
         &[
@@ -698,9 +705,42 @@ async fn e2e_fleet_hung_worker_isolation_and_heartbeat_eviction() {
             "echo",
             "fast",
         ],
-    )
-    .await;
+    );
+    let mut hung_lines = hung_reader.lines();
+    let mut saw_scoped_shell = false;
+    let exec_out = tokio::select! {
+        output = exec => output,
+        () = async {
+            while let Some(line) = hung_lines.next_line().await.unwrap() {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                match request["method"].as_str() {
+                    Some(METHOD_TOOL_PREFLIGHT_V1) => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": { "output": "", "isError": false },
+                        });
+                        hung_write
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    Some(METHOD_TOOL_CALL_V1) => {
+                        let params: ScopedToolCallParams =
+                            serde_json::from_value(request["params"].clone()).unwrap();
+                        assert_eq!(params.name, "shell");
+                        saw_scoped_shell = true;
+                    }
+                    _ => {}
+                }
+            }
+        } => panic!("w-hung connection closed before fleet exec completed"),
+    };
     let elapsed = started.elapsed();
+    assert!(
+        saw_scoped_shell,
+        "w-hung never received the scoped shell call"
+    );
 
     assert_eq!(
         exec_out.status.code(),
@@ -742,7 +782,7 @@ async fn e2e_fleet_hung_worker_isolation_and_heartbeat_eviction() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    drop(hung_reader);
+    drop(hung_lines);
     drop(hung_write);
 }
 

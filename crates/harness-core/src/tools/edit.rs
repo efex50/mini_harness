@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::WorkspaceGuard;
 
@@ -13,26 +15,70 @@ const DIFF_CONTEXT_LINES: usize = 2;
 const DIFF_PREVIEW_MAX_LINES: usize = 40;
 const DIFF_LCS_CELL_LIMIT: usize = 250_000;
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TextEdit {
     pub old_text: String,
     pub new_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub replace_all: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EditArgs {
+    /// File path to edit or create.
     pub path: String,
-    #[serde(default)]
+    /// Exact existing text to replace (empty when creating with create_if_missing=true or using overwrite/edits).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub old_text: String,
-    #[serde(default)]
+    /// Replacement text (or initial content when creating/overwriting if content is omitted).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub new_text: String,
+    /// Replace all occurrences of old_text instead of requiring a unique match (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub replace_all: Option<bool>,
+    /// Create the file with new_text when it does not exist and old_text is empty (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub create_if_missing: Option<bool>,
+    /// Explicitly overwrite an existing file or create a new file atomically using content (or new_text) (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub overwrite: Option<bool>,
+    /// Full file content to write when overwrite=true (falls back to new_text).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Optional 16-char hex content hash from read (hash=<hex>) for optimistic staleness verification; fails if the file changed or is missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_hash: Option<String>,
+    /// Apply multiple {old_text, new_text, replace_all?} replacements atomically in sequence; fails all if any edit fails.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub edits: Option<Vec<TextEdit>>,
+}
+
+/// CLI form of `edit`: one exact replacement that may create a missing file.
+#[derive(Debug, Clone, clap::Args)]
+pub struct EditCliArgs {
+    pub path: String,
+    #[arg(long = "old")]
+    pub old_text: String,
+    #[arg(long = "new")]
+    pub new_text: String,
+}
+
+impl EditCliArgs {
+    pub fn into_args(self) -> EditArgs {
+        EditArgs {
+            path: self.path,
+            old_text: self.old_text,
+            new_text: self.new_text,
+            replace_all: None,
+            create_if_missing: Some(true),
+            overwrite: None,
+            content: None,
+            expected_hash: None,
+            edits: None,
+        }
+    }
 }
 
 pub fn write_atomic(guard: &WorkspaceGuard, path: &str, content: &str) -> anyhow::Result<PathBuf> {

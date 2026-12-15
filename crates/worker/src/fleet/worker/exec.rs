@@ -2,19 +2,16 @@ use super::*;
 
 #[cfg(any(not(feature = "acp"), test))]
 pub(super) fn is_worker_read_tool(name: &str) -> bool {
-    if let Some(desc) = workspace_tool_descriptor(name) {
-        return desc.supports(WorkspaceSurface::FleetWorker)
-            && desc.meta.access == harness_core::tools::AccessClass::Read;
-    }
-    matches!(name, "ls" | "search")
+    workspace_tool_descriptor(name).is_some_and(|desc| {
+        desc.supports(WorkspaceSurface::FleetWorker)
+            && desc.meta.access == harness_core::tools::AccessClass::Read
+    })
 }
 
 pub(super) fn is_worker_shell_tool(name: &str) -> bool {
-    if let Some(desc) = workspace_tool_descriptor(name) {
-        return desc.supports(WorkspaceSurface::FleetWorker)
-            && desc.worker_rule == Some(WorkerRule::Shell);
-    }
-    name == "shell"
+    workspace_tool_descriptor(name).is_some_and(|desc| {
+        desc.supports(WorkspaceSurface::FleetWorker) && desc.worker_rule == Some(WorkerRule::Shell)
+    })
 }
 
 fn tool_call_exec_task_id(exec_id: Option<&str>) -> String {

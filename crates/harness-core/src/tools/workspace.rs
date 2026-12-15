@@ -9,7 +9,11 @@ use super::contract::{
     AccessClass, ApprovalPolicy, BoxCall, CallCtx, Decision, Denied, ExecutionPlane, Gate, Guarded,
     GuardedTool, OutputKind, Registry, RegistryError, Tool, ToolMeta,
 };
+use super::edit::{EditArgs, EditCliArgs, run_edit};
+use super::ls::{LsArgs, run_ls};
 use super::read::{ReadArgs, run_read};
+use super::search::{SearchArgs, SearchCliArgs, run_search};
+use super::shell::{ShellArgs, ShellCliArgs, run_shell};
 use super::{ToolGroup, ToolResult, WorkspaceGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,27 +99,41 @@ pub struct WorkspaceRequest {
 
 fn schema_for<A: JsonSchema>() -> Value {
     let mut schema = json!(schemars::schema_for!(A));
-    let root = schema
-        .as_object_mut()
-        .expect("workspace Args object schema");
-    root.remove("$schema");
-    root.remove("title");
-    if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
-        // MCP has historically advertised omittable, non-null scalar fields.
-        for property in properties.values_mut().filter_map(Value::as_object_mut) {
-            if let Some(types) = property.get_mut("type").and_then(Value::as_array_mut) {
-                types.retain(|ty| ty.as_str() != Some("null"));
-                if let [ty] = types.as_slice() {
-                    let ty = ty.clone();
-                    property.insert("type".into(), ty);
-                }
-            }
-            if property.get("type").and_then(Value::as_str) == Some("integer") {
-                property.remove("format");
-            }
+    assert!(schema.is_object(), "workspace Args object schema");
+    normalize_schema(&mut schema);
+    schema
+}
+
+/// Rewrites a generated schema into the shape MCP has historically advertised: omittable,
+/// non-null scalars without schemars-only annotations (`format`, `default`, `title`).
+fn normalize_schema(node: &mut Value) {
+    let Some(object) = node.as_object_mut() else {
+        return;
+    };
+    object.remove("$schema");
+    object.remove("title");
+    object.remove("default");
+    let mut single = None;
+    if let Some(types) = object.get_mut("type").and_then(Value::as_array_mut) {
+        types.retain(|ty| ty.as_str() != Some("null"));
+        if let [ty] = types.as_slice() {
+            single = Some(ty.clone());
         }
     }
-    schema
+    if let Some(ty) = single {
+        object.insert("type".into(), ty);
+    }
+    if object.get("type").and_then(Value::as_str) == Some("integer") {
+        object.remove("format");
+    }
+    for key in ["properties", "$defs", "definitions"] {
+        if let Some(children) = object.get_mut(key).and_then(Value::as_object_mut) {
+            children.values_mut().for_each(normalize_schema);
+        }
+    }
+    if let Some(items) = object.get_mut("items") {
+        normalize_schema(items);
+    }
 }
 
 fn decode<A: DeserializeOwned>(name: &str, raw: Value) -> Result<A, Denied> {
@@ -133,12 +151,12 @@ fn encode<A: Serialize>(name: &str, args: A) -> Result<Value, Denied> {
         .map_err(|err| Denied::new(format!("invalid arguments for {name}: {err}")))
 }
 
-struct ReadBinding<A> {
+struct SyncBinding<A> {
     meta: &'static ToolMeta,
     execute: fn(&WorkspaceGuard, A) -> anyhow::Result<String>,
 }
 
-impl<A: Send + 'static> Tool<A> for ReadBinding<A> {
+impl<A: Send + 'static> Tool<A> for SyncBinding<A> {
     fn meta(&self) -> &ToolMeta {
         self.meta
     }
@@ -161,9 +179,44 @@ impl<A: Send + 'static> Tool<A> for ReadBinding<A> {
     }
 }
 
-struct LocalRead;
+/// Boxed executor so async tools (`shell`) share one binding shape.
+type AsyncExecute<A> = for<'a> fn(&'a WorkspaceGuard, A) -> BoxCall<'a, anyhow::Result<String>>;
 
-impl<A> ApprovalPolicy<A, ()> for LocalRead {
+struct AsyncBinding<A> {
+    meta: &'static ToolMeta,
+    execute: AsyncExecute<A>,
+}
+
+impl<A: Send + 'static> Tool<A> for AsyncBinding<A> {
+    fn meta(&self) -> &ToolMeta {
+        self.meta
+    }
+
+    fn plane(&self) -> ExecutionPlane {
+        ExecutionPlane::Workspace
+    }
+
+    fn call<'a>(&'a self, ctx: &'a CallCtx<'_>, args: A) -> BoxCall<'a, ToolResult> {
+        Box::pin(async move {
+            let guard = match ctx.workspace() {
+                Ok(guard) => guard,
+                Err(denied) => return denied.into_result(),
+            };
+            match (self.execute)(guard, args).await {
+                Ok(output) => ToolResult::ok(output),
+                Err(err) => Denied::new(format!("{err:#}")).into_result(),
+            }
+        })
+    }
+}
+
+fn boxed_shell(guard: &WorkspaceGuard, args: ShellArgs) -> BoxCall<'_, anyhow::Result<String>> {
+    Box::pin(run_shell(guard, args))
+}
+
+struct LocalPolicy;
+
+impl<A> ApprovalPolicy<A, ()> for LocalPolicy {
     fn classify(&self, _: &CallCtx<'_>, _: &A) -> Result<(), Denied> {
         Ok(())
     }
@@ -217,8 +270,8 @@ fn bind_read<A: DeserializeOwned + Send + Sync + 'static>(
     path: fn(&A) -> &str,
 ) -> GuardedTool {
     Guarded::new(
-        Arc::new(ReadBinding { meta, execute }),
-        Arc::new(LocalRead),
+        Arc::new(SyncBinding { meta, execute }),
+        Arc::new(LocalPolicy),
         Arc::new(LocalReadGate {
             name: meta.name,
             path,
@@ -228,9 +281,226 @@ fn bind_read<A: DeserializeOwned + Send + Sync + 'static>(
     .into_entry()
 }
 
+fn into_denied(err: anyhow::Error) -> Denied {
+    Denied::new(format!("{err:#}"))
+}
+
+/// Semantic pre-check shared by the local gate and the remote validator.
+fn validate_edit(args: &EditArgs) -> Result<(), Denied> {
+    if args.path.trim().is_empty() {
+        return Err(Denied::new(
+            "invalid arguments for edit: 'path' cannot be empty",
+        ));
+    }
+    let has_edits = args.edits.as_ref().is_some_and(|edits| !edits.is_empty());
+    if args.overwrite == Some(true) && has_edits {
+        return Err(Denied::new("cannot combine overwrite=true with edits"));
+    }
+    if let Some(edits) = &args.edits {
+        if edits.is_empty() {
+            return Err(Denied::new("edits array cannot be empty"));
+        }
+        if !args.old_text.is_empty() {
+            return Err(Denied::new(
+                "cannot combine old_text with edits; place all replacements inside edits",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shell(args: &ShellArgs) -> Result<(), Denied> {
+    if args.command.trim().is_empty() {
+        return Err(Denied::new("command cannot be empty"));
+    }
+    Ok(())
+}
+
+fn validate_search(args: &SearchArgs) -> Result<(), Denied> {
+    let query = args.query.as_deref().filter(|query| !query.is_empty());
+    let glob = args
+        .glob
+        .as_deref()
+        .map(str::trim)
+        .filter(|glob| !glob.is_empty());
+    if query.is_none() && glob.is_none() {
+        return Err(Denied::new(
+            "search requires at least one of 'query' or 'glob'",
+        ));
+    }
+    Ok(())
+}
+
+fn check_ls(guard: &WorkspaceGuard, args: &LsArgs) -> Result<(), Denied> {
+    // `ls` lists names only, so it deliberately skips the secret deny-list.
+    let raw = args
+        .path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or(".");
+    guard
+        .resolve_existing_with(raw, false)
+        .map_err(into_denied)?;
+    Ok(())
+}
+
+fn check_search(guard: &WorkspaceGuard, args: &SearchArgs) -> Result<(), Denied> {
+    validate_search(args)?;
+    let raw = args
+        .path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or(".");
+    let target = guard
+        .resolve_existing_with(raw, false)
+        .map_err(into_denied)?;
+    guard.check_not_secret(&target, raw).map_err(into_denied)
+}
+
+fn check_edit(guard: &WorkspaceGuard, args: &EditArgs) -> Result<(), Denied> {
+    validate_edit(args)?;
+    // Every write check runs here without spending a grant use; `run_edit` spends it.
+    guard
+        .resolve_for_write_with(&args.path, false)
+        .map_err(into_denied)?;
+    Ok(())
+}
+
+fn check_shell(guard: &WorkspaceGuard, args: &ShellArgs) -> Result<(), Denied> {
+    validate_shell(args)?;
+    if !guard.allow_outside() && args.sandbox == Some(false) {
+        return Err(Denied::new(
+            "sandbox=false is not allowed while workspace confinement is enabled (start mini_harness with --allow-outside-workspace to allow unsandboxed shell commands)",
+        ));
+    }
+    let raw_cwd = args.cwd.as_deref().unwrap_or(".");
+    let cwd = guard
+        .resolve_existing_with(raw_cwd, false)
+        .map_err(into_denied)?;
+    if !cwd.is_dir() {
+        return Err(Denied::new(format!(
+            "cwd is not a directory: {}",
+            guard.display_rel(&cwd)
+        )));
+    }
+    Ok(())
+}
+
+struct LocalGate<A> {
+    name: &'static str,
+    check: fn(&WorkspaceGuard, &A) -> Result<(), Denied>,
+}
+
+impl<A: DeserializeOwned + Send + Sync + 'static> Gate<A, ()> for LocalGate<A> {
+    fn prepare<'a>(&'a self, ctx: &'a CallCtx<'_>, raw: Value) -> BoxCall<'a, Result<A, Denied>> {
+        Box::pin(async move {
+            let args = decode(self.name, raw)?;
+            (self.check)(ctx.workspace()?, &args)?;
+            Ok(args)
+        })
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        _: &'a CallCtx<'_>,
+        _: &'a A,
+        _: &'a (),
+    ) -> BoxCall<'a, Result<Decision, Denied>> {
+        Box::pin(async { Ok(Decision::approved()) })
+    }
+
+    fn recheck<'a>(
+        &'a self,
+        _: &'a CallCtx<'_>,
+        _: &'a A,
+        _: &'a (),
+        _: &'a Decision,
+    ) -> BoxCall<'a, Result<(), Denied>> {
+        // The executor resolves again and spends a grant use; `prepare` never does.
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn bind_checked<A: DeserializeOwned + Send + Sync + 'static>(
+    meta: &'static ToolMeta,
+    tool: impl Tool<A> + 'static,
+    check: fn(&WorkspaceGuard, &A) -> Result<(), Denied>,
+) -> GuardedTool {
+    Guarded::new(
+        Arc::new(tool),
+        Arc::new(LocalPolicy),
+        Arc::new(LocalGate {
+            name: meta.name,
+            check,
+        }),
+        *meta,
+    )
+    .into_entry()
+}
+
+fn bind_ls(
+    meta: &'static ToolMeta,
+    execute: fn(&WorkspaceGuard, LsArgs) -> anyhow::Result<String>,
+) -> GuardedTool {
+    bind_checked(meta, SyncBinding { meta, execute }, check_ls)
+}
+
+fn bind_search(
+    meta: &'static ToolMeta,
+    execute: fn(&WorkspaceGuard, SearchArgs) -> anyhow::Result<String>,
+) -> GuardedTool {
+    bind_checked(meta, SyncBinding { meta, execute }, check_search)
+}
+
+fn bind_edit(
+    meta: &'static ToolMeta,
+    execute: fn(&WorkspaceGuard, EditArgs) -> anyhow::Result<String>,
+) -> GuardedTool {
+    bind_checked(meta, SyncBinding { meta, execute }, check_edit)
+}
+
+fn bind_shell(meta: &'static ToolMeta, execute: AsyncExecute<ShellArgs>) -> GuardedTool {
+    bind_checked(meta, AsyncBinding { meta, execute }, check_shell)
+}
+
+// Entry point: rows are `Variant(Args) => {..}` (the Args type doubles as the clap type) or
+// `Variant(Args, cli: CliArgs => CliArgs::into_args) => {..}`. `workspace_tools_norm!` rewrites
+// the shorthand so `workspace_tools_emit!` (and the clap derive) only ever see concrete types.
 macro_rules! workspace_tools {
+    ($($rows:tt)*) => {
+        workspace_tools_norm! { [] $($rows)* }
+    };
+}
+
+macro_rules! workspace_tools_norm {
+    ([$($done:tt)*]) => {
+        workspace_tools_emit! { $($done)* }
+    };
+    (
+        [$($done:tt)*]
+        $variant:ident($args:ty, cli: $cli:ty => $from_cli:path) => $body:tt
+        $(, $($rest:tt)*)?
+    ) => {
+        workspace_tools_norm! {
+            [$($done)* $variant($args, cli: $cli => $from_cli) => $body,]
+            $($($rest)*)?
+        }
+    };
+    (
+        [$($done:tt)*]
+        $variant:ident($args:ty) => $body:tt
+        $(, $($rest:tt)*)?
+    ) => {
+        workspace_tools_norm! {
+            [$($done)* $variant($args, cli: $args => std::convert::identity) => $body,]
+            $($($rest)*)?
+        }
+    };
+}
+
+macro_rules! workspace_tools_emit {
     ($(
-        $variant:ident($args:ty) => {
+        $variant:ident($args:ty, cli: $cli:ty => $from_cli:path) => {
             name: $name:literal,
             aliases: [$($alias:literal),* $(,)?],
             about: $about:literal,
@@ -243,6 +513,7 @@ macro_rules! workspace_tools {
             project_remote: $project_remote:expr,
             bind: $bind:ident($executor:path $(, $binding_arg:expr)*),
             $(normalize: $normalize:path,)?
+            $(validate: $validate:path,)?
         }
     ),+ $(,)?) => {
         #[derive(Debug, clap::Subcommand)]
@@ -251,7 +522,7 @@ macro_rules! workspace_tools {
                 #[command(name = $name, about = $about $(, alias = $alias)*)]
                 $variant {
                     #[command(flatten)]
-                    args: $args,
+                    args: $cli,
                 },
             )+
         }
@@ -261,6 +532,7 @@ macro_rules! workspace_tools {
                 match self {
                     $(
                         Self::$variant { args } => {
+                            let args = $from_cli(args);
                             $(let args = $normalize(args);)?
                             Ok(WorkspaceRequest {
                                 name: $name,
@@ -292,6 +564,7 @@ macro_rules! workspace_tools {
                     const PROJECT_REMOTE: bool = $project_remote;
                     const VALIDATE: fn(Value) -> Result<Value, Denied> = |raw| {
                         let args = decode::<$args>($name, raw)?;
+                        $($validate(&args)?;)?
                         $(let args = $normalize(args);)?
                         encode($name, args)
                     };
@@ -317,33 +590,30 @@ macro_rules! workspace_tools {
             )+
         ];
 
-        pub const CORE_WORKSPACE_TOOLS: &[&str] = &[
-            LEGACY_LS, $($name,)+ LEGACY_EDIT, LEGACY_SHELL, LEGACY_SEARCH,
-        ];
-        pub const HARNESS_TOOL_NAMES: &[&str] = &[
-            LEGACY_LS, $($name,)+ LEGACY_EDIT, LEGACY_SHELL, LEGACY_SEARCH, "subagent", "fleet",
-        ];
+        pub const CORE_WORKSPACE_TOOLS: &[&str] = &[$($name),+];
+        pub const HARNESS_TOOL_NAMES: &[&str] = &[$($name,)+ "subagent", "fleet"];
     };
 }
 
-const LEGACY_LS: &str = "ls";
-const LEGACY_EDIT: &str = "edit";
-const LEGACY_SHELL: &str = "shell";
-const LEGACY_SEARCH: &str = "search";
-const LEGACY_WORKSPACE_TOOLS: &[&str] = &[LEGACY_LS, LEGACY_EDIT, LEGACY_SHELL, LEGACY_SEARCH];
-const RESERVED_WORKSPACE_NAMES: &[&str] = &[
-    LEGACY_LS,
-    LEGACY_EDIT,
-    LEGACY_SHELL,
-    LEGACY_SEARCH,
-    "subagent",
-    "fleet",
-];
+const RESERVED_WORKSPACE_NAMES: &[&str] = &["subagent", "fleet"];
 
 // The acceptance fixture extends the production inventory with one extra row.
 macro_rules! workspace_inventory {
     ($($extra:tt)*) => {
         workspace_tools! {
+            Ls(LsArgs) => {
+                name: "ls",
+                aliases: [],
+                about: "List directory contents",
+                summary: "List files and directories inside the workspace in tree order (or inspect a single file, returning 1 entry), respecting .gitignore and skipping .git/target/node_modules/__pycache__ by default.",
+                output: Text,
+                access: Read,
+                group: WorkspaceRead,
+                surfaces: [Cli, LocalMcp, Acp, FleetWorker],
+                worker_rule: Some(WorkerRule::Traverse),
+                project_remote: true,
+                bind: bind_ls(run_ls),
+            },
             Read(ReadArgs) => {
                 name: "read",
                 aliases: [],
@@ -356,6 +626,48 @@ macro_rules! workspace_inventory {
                 worker_rule: Some(WorkerRule::ReadPath),
                 project_remote: true,
                 bind: bind_read(run_read, |args: &ReadArgs| &args.path),
+            },
+            Edit(EditArgs, cli: EditCliArgs => EditCliArgs::into_args) => {
+                name: "edit",
+                aliases: [],
+                about: "Edit a file via exact string replacement",
+                summary: "Edit an existing file via single or atomic multi-edit replacements (edits[]), or overwrite/create a file atomically (overwrite/content). Supports expected_hash staleness checks, CRLF auto-normalization/preservation, rejects no-op edits (old_text == new_text), and returns byte delta, new hash=<hex>, and a two-column unified diff preview.",
+                output: Text,
+                access: Write,
+                group: WorkspaceWrite,
+                surfaces: [Cli, LocalMcp, Acp, FleetWorker],
+                worker_rule: Some(WorkerRule::EditPath),
+                project_remote: true,
+                bind: bind_edit(run_edit),
+                validate: validate_edit,
+            },
+            Shell(ShellArgs, cli: ShellCliArgs => ShellCliArgs::into_args) => {
+                name: "shell",
+                aliases: [],
+                about: "Execute a shell command inside workspace",
+                summary: "Run a shell command via `sh -c` with cwd inside the workspace, LC_ALL=C for predictable English errors, timeout (default 30s), and a 20 KiB per-stream head+tail line-aware output cap (configurable via max_output). When workspace confinement is enabled, sandbox defaults to true and passing sandbox=false is REJECTED unless started with --allow-outside-workspace. Under bwrap sandbox: read-only /usr, /bin, /sbin, /lib, /lib64, /etc/ssl, /etc/ca-certificates, /etc/resolv.conf, /etc/hosts, /etc/alternatives; /dev, /proc, /tmp; workspace bound read-write with .git/hooks and .git/config protected read-only; --unshare-net network isolation when supported; /home and /etc/passwd omitted. Do NOT invoke external agent CLIs via `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke them if explicitly requested by the user/prompt, and otherwise use the `subagent` tool.",
+                output: Text,
+                access: Execute,
+                group: Exec,
+                surfaces: [Cli, LocalMcp, Acp, FleetWorker],
+                worker_rule: Some(WorkerRule::Shell),
+                project_remote: true,
+                bind: bind_shell(boxed_shell),
+                validate: validate_shell,
+            },
+            Search(SearchArgs, cli: SearchCliArgs => SearchCliArgs::into_args) => {
+                name: "search",
+                aliases: [],
+                about: "Search files in workspace (grep/glob)",
+                summary: "Search workspace files by content (plain substring by default, or regular expression with regex=true) and/or relative file path glob, respecting .gitignore and default ignore rules. Supports context_lines and files_only modes.",
+                output: Text,
+                access: Read,
+                group: WorkspaceRead,
+                surfaces: [Cli, LocalMcp, Acp, FleetWorker],
+                worker_rule: Some(WorkerRule::Traverse),
+                project_remote: true,
+                bind: bind_search(run_search),
+                validate: validate_search,
             },
             $($extra)*
         }
@@ -420,32 +732,21 @@ pub fn workspace_tool_descriptor(name: &str) -> Option<&'static WorkspaceToolDes
         .find(|entry| entry.meta.name == name || entry.meta.aliases.contains(&name))
 }
 
-/// Returns the exact canonical public name for either a migrated or legacy workspace tool.
+/// Returns the exact canonical public name for a workspace tool name or alias.
 pub fn canonical_workspace_tool_name(name: &str) -> Option<&'static str> {
-    workspace_tool_descriptor(name)
-        .map(|entry| entry.meta.name)
-        .or_else(|| {
-            LEGACY_WORKSPACE_TOOLS
-                .iter()
-                .copied()
-                .find(|legacy| *legacy == name)
-        })
+    workspace_tool_descriptor(name).map(|entry| entry.meta.name)
 }
 
 pub(super) fn workspace_tool_group(name: &str) -> Option<ToolGroup> {
-    match name {
-        LEGACY_LS | LEGACY_SEARCH => Some(ToolGroup::WorkspaceRead),
-        LEGACY_EDIT => Some(ToolGroup::WorkspaceWrite),
-        LEGACY_SHELL => Some(ToolGroup::Exec),
-        _ => workspace_tool_descriptor(name).map(|entry| entry.group),
-    }
+    workspace_tool_descriptor(name).map(|entry| entry.group)
 }
 
-/// Lists canonical names offered by a workspace adapter, including legacy entries.
+/// Lists canonical names offered by a workspace adapter, in descriptor order.
 pub fn workspace_tool_names(surface: WorkspaceSurface) -> impl Iterator<Item = &'static str> {
-    CORE_WORKSPACE_TOOLS.iter().copied().filter(move |name| {
-        workspace_tool_descriptor(name).is_none_or(|entry| entry.supports(surface))
-    })
+    WORKSPACE_TOOL_DESCRIPTORS
+        .iter()
+        .filter(move |entry| entry.supports(surface))
+        .map(|entry| entry.meta.name)
 }
 
 pub(super) async fn dispatch(

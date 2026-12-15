@@ -2200,13 +2200,25 @@ mod tests {
             assert!(is_main_tool(op), "{op}");
         }
         let specs: Vec<&RemoteSpec> = remote_workspace_tools().collect();
-        assert!(!specs.is_empty(), "read must opt into remote execution");
+        assert_eq!(
+            specs.len(),
+            5,
+            "all five workspace tools opt into remote execution"
+        );
         for spec in &specs {
             assert!(spec.proxy_name.starts_with("worker_"));
             assert!(is_main_tool(spec.proxy_name), "{}", spec.proxy_name);
         }
         assert_eq!(names.len(), MAIN_TOOL_NAMES.len() + specs.len());
-        assert!(is_main_tool("worker_read"));
+        for proxy in [
+            "worker_ls",
+            "worker_read",
+            "worker_edit",
+            "worker_shell",
+            "worker_search",
+        ] {
+            assert!(is_main_tool(proxy), "{proxy}");
+        }
 
         // Inner names, aliases, case and whitespace variants and unknown proxies are not tools.
         for bad in [
@@ -2216,7 +2228,10 @@ mod tests {
             "edit",
             "search",
             "worker_",
+            "worker_subagent",
             "worker_unknown",
+            "WORKER_EDIT",
+            " worker_shell",
             "WORKER_READ",
             " worker_read",
             "worker_read ",
@@ -2295,6 +2310,131 @@ mod tests {
             "principal",
         ] {
             assert!(!all.contains(forbidden), "`{forbidden}` leaked into {all}");
+        }
+    }
+
+    /// Collects every property name declared anywhere in a JSON schema (nesting and `$defs`).
+    fn schema_property_names(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::Object(props)) = map.get("properties") {
+                    out.extend(props.keys().cloned());
+                }
+                for child in map.values() {
+                    schema_property_names(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    schema_property_names(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn proxy_schema(name: &str) -> Value {
+        worker_proxy_schemas()
+            .into_iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("{name} proxy"))
+    }
+
+    #[test]
+    fn all_five_workspace_proxies_are_registered_and_advertised() {
+        let expected = [
+            "worker_ls",
+            "worker_read",
+            "worker_edit",
+            "worker_shell",
+            "worker_search",
+        ];
+        let proxies: Vec<&str> = remote_workspace_tools().map(|s| s.proxy_name).collect();
+        assert_eq!(proxies, expected);
+
+        let names: Vec<&str> = main_tool_names().collect();
+        for proxy in expected {
+            assert!(names.contains(&proxy), "{proxy}");
+            assert!(is_main_tool(proxy), "{proxy}");
+        }
+
+        let schema_names: Vec<String> = worker_proxy_schemas()
+            .iter()
+            .filter_map(|s| s["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(schema_names, expected);
+
+        let main = main_tool_schemas();
+        for proxy in expected {
+            let count = main.iter().filter(|s| s["name"] == proxy).count();
+            assert_eq!(count, 1, "{proxy} advertised exactly once");
+        }
+    }
+
+    #[test]
+    fn worker_edit_proxy_schema_hoists_text_edit_definition_to_the_root() {
+        let schema = proxy_schema("worker_edit");
+        let root = &schema["inputSchema"];
+        assert!(root["$defs"]["TextEdit"].is_object(), "{root}");
+        for key in ["old_text", "new_text"] {
+            assert!(
+                root["$defs"]["TextEdit"]["properties"][key].is_object(),
+                "TextEdit.{key} in {root}"
+            );
+        }
+
+        let args = &root["properties"]["arguments"];
+        assert_eq!(args["type"], "object");
+        assert!(args.get("$defs").is_none(), "{args}");
+        assert_eq!(args["properties"]["path"]["type"], "string");
+        assert!(args["properties"]["edits"].is_object(), "{args}");
+        // The `$ref` is root-relative, so it resolves against the hoisted definition.
+        assert!(
+            args["properties"]["edits"]
+                .to_string()
+                .contains("#/$defs/TextEdit"),
+            "{args}"
+        );
+    }
+
+    #[test]
+    fn worker_shell_proxy_schema_requires_command_and_exposes_the_shell_options() {
+        let schema = proxy_schema("worker_shell");
+        let args = &schema["inputSchema"]["properties"]["arguments"];
+        assert_eq!(args["type"], "object");
+        assert!(
+            args["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("command")),
+            "{args}"
+        );
+        assert_eq!(args["properties"]["command"]["type"], "string");
+        for key in ["timeout_ms", "max_output", "sandbox", "cwd"] {
+            assert!(args["properties"][key].is_object(), "{key} in {args}");
+        }
+    }
+
+    #[test]
+    fn no_server_reserved_field_leaks_into_any_proxy_schema() {
+        let schemas = worker_proxy_schemas();
+        assert_eq!(schemas.len(), 5);
+        for schema in &schemas {
+            let mut props = Vec::new();
+            schema_property_names(&schema["inputSchema"], &mut props);
+            assert!(!props.is_empty(), "{schema}");
+            for forbidden in [
+                "project_root",
+                "lease",
+                "dispatch_id",
+                "exec_id",
+                "principal",
+            ] {
+                assert!(
+                    !props.iter().any(|p| p == forbidden),
+                    "`{forbidden}` leaked into {schema}"
+                );
+            }
         }
     }
 

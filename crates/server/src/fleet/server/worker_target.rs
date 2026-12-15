@@ -256,8 +256,9 @@ pub enum AdmittedTool {
     /// Migrated descriptor-backed remote workspace tool (`remote_workspace_tool`).
     /// Always routes through `METHOD_TOOL_PREFLIGHT_V1` / `METHOD_TOOL_CALL_V1`.
     Remote(&'static RemoteSpec),
-    /// Explicit pre-S6 legacy workspace tool (`ls`, `search`, `edit`, `shell`) or separately
-    /// authorized `subagent`. Never reached when a migrated `WorkspaceToolDescriptor` exists.
+    /// Separately authorized `subagent`, the only non-workspace tool left on the legacy
+    /// `harness/tool_call` route until S6 part 2. All five workspace tools (`ls`, `read`, `edit`,
+    /// `shell`, `search`) are `Remote`; a migrated `WorkspaceToolDescriptor` never reaches this arm.
     Legacy {
         canonical_name: &'static str,
         action: &'static str,
@@ -306,11 +307,13 @@ impl AdmittedTool {
                 WorkerRule::ReadPath | WorkerRule::Traverse => AdminLevel::Viewer,
                 WorkerRule::EditPath | WorkerRule::Shell => AdminLevel::Operator,
             },
-            Self::Legacy { canonical_name, .. } => match canonical_name {
-                "ls" | "search" => AdminLevel::Viewer,
-                "edit" | "shell" | "subagent" => AdminLevel::Operator,
-                _ => AdminLevel::Admin,
-            },
+            Self::Legacy { canonical_name, .. } => {
+                if canonical_name == "subagent" {
+                    AdminLevel::Operator
+                } else {
+                    AdminLevel::Admin
+                }
+            }
         }
     }
 
@@ -321,19 +324,16 @@ impl AdmittedTool {
                 WorkerRule::EditPath => CAP_FILES_WRITE,
                 WorkerRule::Shell => CAP_SHELL,
             }),
-            Self::Legacy { canonical_name, .. } => match canonical_name {
-                "ls" | "search" => Some(CAP_FILES_READ),
-                "edit" => Some(CAP_FILES_WRITE),
-                "shell" => Some(CAP_SHELL),
-                _ => None,
-            },
+            // Every workspace tool is `Remote`; `subagent` carries no workspace lease capability.
+            Self::Legacy { .. } => None,
         }
     }
 
     pub fn is_read_only(self) -> bool {
         match self {
             Self::Remote(spec) => matches!(spec.rule, WorkerRule::ReadPath | WorkerRule::Traverse),
-            Self::Legacy { canonical_name, .. } => matches!(canonical_name, "ls" | "search"),
+            // Every read-only workspace tool is `Remote`; the remaining legacy `subagent` mutates.
+            Self::Legacy { .. } => false,
         }
     }
 
@@ -351,8 +351,8 @@ impl AdmittedTool {
 ///   the canonical inner name, registered aliases, or the `worker_`-prefixed proxy name).
 /// - Migrated workspace descriptors that opted out of remote execution are denied and NEVER
 ///   fall back to legacy handling.
-/// - Pre-S6 legacy tools (`ls`, `search`, `edit`, `shell`) and `subagent` keep their explicit
-///   routes until S6.
+/// - All five workspace tools (`ls`, `read`, `edit`, `shell`, `search`) are descriptor-backed
+///   `Remote` tools; only `subagent` keeps its explicit legacy route until S6 part 2.
 /// - Recursive `fleet` and unknown tools are always rejected, even for unrestricted scopes.
 pub fn admit_ctl_tool(raw_name: &str) -> Result<AdmittedTool, Denied> {
     let trimmed = raw_name.trim();
@@ -375,22 +375,6 @@ pub fn admit_ctl_tool(raw_name: &str) -> Result<AdmittedTool, Denied> {
         )));
     }
     match lower.as_str() {
-        "ls" => Ok(AdmittedTool::Legacy {
-            canonical_name: "ls",
-            action: "tool",
-        }),
-        "search" => Ok(AdmittedTool::Legacy {
-            canonical_name: "search",
-            action: "tool",
-        }),
-        "edit" => Ok(AdmittedTool::Legacy {
-            canonical_name: "edit",
-            action: "edit",
-        }),
-        "shell" => Ok(AdmittedTool::Legacy {
-            canonical_name: "shell",
-            action: "exec",
-        }),
         "subagent" => Ok(AdmittedTool::Legacy {
             canonical_name: "subagent",
             action: "subagent",

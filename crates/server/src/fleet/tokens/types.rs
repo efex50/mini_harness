@@ -42,9 +42,10 @@ pub const READ_ONLY_TOOL_NAMES: &[&str] = &["ls", "read", "search"];
 
 /// Maps a harness tool name to the scope action it requires via `fleet/tool`.
 ///
-/// Migrated workspace descriptors always take precedence over legacy fallbacks:
+/// Every workspace tool (`ls`, `read`, `edit`, `shell`, `search`) is descriptor-backed:
 /// remote-eligible descriptors derive their action from [`harness_core::tools::required_scope_action`],
-/// while migrated descriptors that opted out of remote execution never fall back to legacy rules.
+/// while migrated descriptors that opted out of remote execution map to `exec`. Only `subagent`
+/// keeps an explicit action until S6 part 2; every other name fails closed to `exec`.
 pub fn action_for_tool(name: &str) -> &'static str {
     let lower = name.trim().to_ascii_lowercase();
     if let Some(spec) = harness_core::tools::remote_workspace_tool(&lower) {
@@ -57,10 +58,7 @@ pub fn action_for_tool(name: &str) -> &'static str {
         return "exec";
     }
     match lower.as_str() {
-        "shell" => "exec",
-        "edit" => "edit",
         "subagent" => "subagent",
-        "ls" | "search" => "tool",
         _ => "exec",
     }
 }

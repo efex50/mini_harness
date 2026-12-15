@@ -3,6 +3,8 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, bail};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::WorkspaceGuard;
 use super::ignore::{IgnoreMatcher, glob_match};
@@ -11,17 +13,75 @@ const BINARY_CHECK_BYTES: usize = 8192;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const OMITTED_COUNT_CAP: usize = 10_000;
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchArgs {
+    /// Pattern to search for inside text files (plain substring by default, or regular expression when regex=true; case-insensitive by default).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    /// File path glob filter (e.g. '*.rs', 'src/**/*.rs').
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
+    /// Directory or file path relative to the workspace root (default '.').
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Perform case-sensitive matching for query (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub case_sensitive: Option<bool>,
+    /// Treat query as a regular expression instead of a plain substring (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regex: Option<bool>,
+    /// Number of surrounding context lines to include before and after each match in grep mode (0..=10, default 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 10))]
     pub context_lines: Option<usize>,
+    /// In grep mode, return matching relative file paths with match counts instead of matching lines (default false).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files_only: Option<bool>,
+    /// Maximum matches or files to return (1..=500, default 50).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 500))]
     pub max_results: Option<usize>,
+    /// Respect .gitignore and default ignored directories (default true).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub respect_ignore: Option<bool>,
+}
+
+/// CLI form of `search`; the remaining [`SearchArgs`] fields stay MCP-only.
+#[derive(Debug, Clone, clap::Args)]
+pub struct SearchCliArgs {
+    #[arg(long)]
+    pub query: Option<String>,
+    #[arg(long)]
+    pub glob: Option<String>,
+    #[arg(long)]
+    pub path: Option<String>,
+    #[arg(long, default_value_t = false)]
+    pub case_sensitive: bool,
+    #[arg(long)]
+    pub max_results: Option<usize>,
+    #[arg(long, default_value_t = false)]
+    pub regex: bool,
+    #[arg(short = 'C', long = "context")]
+    pub context_lines: Option<usize>,
+    #[arg(long, default_value_t = false)]
+    pub files_only: bool,
+}
+
+impl SearchCliArgs {
+    pub fn into_args(self) -> SearchArgs {
+        SearchArgs {
+            query: self.query,
+            glob: self.glob,
+            path: self.path,
+            case_sensitive: Some(self.case_sensitive),
+            regex: Some(self.regex),
+            context_lines: self.context_lines,
+            files_only: Some(self.files_only),
+            max_results: self.max_results,
+            respect_ignore: None,
+        }
+    }
 }
 
 pub fn run_search(guard: &WorkspaceGuard, args: SearchArgs) -> anyhow::Result<String> {

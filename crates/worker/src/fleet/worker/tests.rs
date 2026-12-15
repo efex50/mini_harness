@@ -2499,10 +2499,11 @@ async fn scoped_tool_rejects_invalid_frames_and_respects_allowlist() {
 
     for name in [
         "worker_read",
-        "ls",
-        "search",
-        "edit",
-        "shell",
+        "worker_ls",
+        "worker_search",
+        "worker_edit",
+        "worker_shell",
+        "subagent",
         "fleet",
         "unknown",
     ] {
@@ -2699,6 +2700,390 @@ async fn scoped_tool_rejects_project_replacement_during_approval() {
             .contains("project root changed"),
         "{result}"
     );
+    task.abort();
+}
+
+fn scoped_tool_request(name: &str, project_root: &str, arguments: Value) -> Value {
+    json!({
+        "name": name,
+        "arguments": arguments,
+        "exec_id": format!("scoped-{name}"),
+        "project_root": project_root,
+    })
+}
+
+fn scoped_lease_ref(task: &str, lease: &str) -> Value {
+    json!({"task_id": task, "principal": "user:alice", "lease_id": lease})
+}
+
+async fn scoped_tool_result(peer: &RpcClient, method: &str, request: &Value) -> Value {
+    peer.request(method, request.clone()).await.unwrap()
+}
+
+fn scoped_output(result: &Value) -> &str {
+    assert_eq!(result["isError"], false, "{result}");
+    result["output"].as_str().unwrap()
+}
+
+fn assert_scoped_denied(result: &Value, expected: &str) {
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["output"].as_str().unwrap().contains(expected),
+        "expected `{expected}` in {result}"
+    );
+}
+
+/// Preflight and execution must both reject the request with the same reason.
+async fn assert_scoped_denied_both(peer: &RpcClient, request: &Value, expected: &str) {
+    for method in [METHOD_TOOL_PREFLIGHT_V1, METHOD_TOOL_CALL_V1] {
+        let result = scoped_tool_result(peer, method, request).await;
+        assert_scoped_denied(&result, expected);
+    }
+}
+
+const SCOPED_OPEN_FILES_POLICY: &str = r#"
+serial = 1
+max_lease_ttl_secs = 60
+allow_free_files = true
+require_lease = []
+"#;
+
+const SCOPED_SHELL_POLICY: &str = r#"
+serial = 1
+max_lease_ttl_secs = 60
+allow_free_exec = true
+require_lease = ["shell"]
+"#;
+
+#[tokio::test]
+async fn scoped_ls_and_search_run_in_read_modes_and_skip_secret_files() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("project/sub")).unwrap();
+    std::fs::write(root.join("project/a.txt"), "needle-from-a\n").unwrap();
+    std::fs::write(root.join("project/sub/b.txt"), "plain\n").unwrap();
+    std::fs::write(root.join("project/.env"), "needle-from-env\n").unwrap();
+    std::fs::write(root.join("outside.txt"), "needle-outside\n").unwrap();
+
+    for mode in [PermissionMode::AutoRead, PermissionMode::Plan] {
+        let (peer, task) = spawn_test_runtime(test_worker_config(root.clone(), mode)).await;
+
+        let ls = scoped_tool_request("ls", "project", json!({}));
+        let preflight = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &ls).await;
+        assert_eq!(preflight, json!({"output": "", "isError": false}));
+        let result = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &ls).await;
+        let output = scoped_output(&result);
+        assert!(
+            output.contains("a.txt") && output.contains("sub"),
+            "{output}"
+        );
+        // Listings carry names and sizes only, never file contents or paths outside the project.
+        assert!(!output.contains("needle-from-a"), "{output}");
+        assert!(!output.contains("outside.txt"), "{output}");
+
+        // An empty or blank `path` behaves like `.`.
+        for path in ["", "  ", "."] {
+            let request = scoped_tool_request("ls", "project", json!({ "path": path }));
+            for method in [METHOD_TOOL_PREFLIGHT_V1, METHOD_TOOL_CALL_V1] {
+                let result = scoped_tool_result(&peer, method, &request).await;
+                assert_eq!(result["isError"], false, "{path:?}: {result}");
+            }
+            let result = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &request).await;
+            assert!(
+                scoped_output(&result).contains("a.txt"),
+                "{path:?}: {result}"
+            );
+        }
+
+        // Traverse accepts a single file as well as a directory.
+        let file = scoped_tool_request("ls", "project", json!({ "path": "a.txt" }));
+        let result = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &file).await;
+        assert!(scoped_output(&result).contains("a.txt"), "{result}");
+        let sub = scoped_tool_request("ls", "project", json!({ "path": "sub" }));
+        let result = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &sub).await;
+        assert!(scoped_output(&result).contains("b.txt"), "{result}");
+
+        let search = scoped_tool_request(
+            "search",
+            "project",
+            json!({ "query": "needle", "respect_ignore": false }),
+        );
+        let preflight = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &search).await;
+        assert_eq!(preflight, json!({"output": "", "isError": false}));
+        let result = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &search).await;
+        let output = scoped_output(&result);
+        assert!(output.contains("a.txt"), "{output}");
+        assert!(!output.contains("needle-from-env"), "{output}");
+        assert!(!output.contains(".env"), "{output}");
+        assert!(!output.contains("outside.txt"), "{output}");
+
+        for (name, path, expected) in [
+            ("ls", ".env", "secret file"),
+            ("search", ".env", "secret file"),
+            ("ls", "../outside.txt", "escapes workspace root"),
+            ("search", "../outside.txt", "escapes workspace root"),
+        ] {
+            let arguments = if name == "search" {
+                json!({ "query": "needle", "path": path })
+            } else {
+                json!({ "path": path })
+            };
+            let request = scoped_tool_request(name, "project", arguments);
+            assert_scoped_denied_both(&peer, &request, expected).await;
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn scoped_traversal_respects_deny_rules_protected_paths_and_leases() {
+    let ls = scoped_tool_request("ls", "pub", json!({}));
+    let search = scoped_tool_request("search", "pub", json!({ "query": "hello" }));
+
+    // Any deny rule closes recursive traversal: its output cannot be filtered.
+    let (_work, _state, cfg, _root) = policy_config(BASE_POLICY);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    for request in [&ls, &search] {
+        assert_scoped_denied_both(&peer, request, "local policy").await;
+    }
+    task.abort();
+
+    // Without deny rules and with free files the same traversal is allowed.
+    let (_work, _state, cfg, _root) = policy_config(SCOPED_OPEN_FILES_POLICY);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    for request in [&ls, &search] {
+        for method in [METHOD_TOOL_PREFLIGHT_V1, METHOD_TOOL_CALL_V1] {
+            let result = scoped_tool_result(&peer, method, request).await;
+            assert_eq!(result["isError"], false, "{result}");
+        }
+    }
+    let result = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &search).await;
+    assert!(scoped_output(&result).contains("a.txt"), "{result}");
+    task.abort();
+
+    // A required files.read lease must be named exactly.
+    let leased =
+        SCOPED_OPEN_FILES_POLICY.replace("require_lease = []", "require_lease = [\"files.read\"]");
+    let (_work, _state, cfg, _root) = policy_config(&leased);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    assert_scoped_denied_both(&peer, &ls, "exact lease reference is required").await;
+    peer.request("worker/lease_grant", test_lease("r1", "t1", "files.read"))
+        .await
+        .unwrap();
+    let mut with_lease = ls.clone();
+    with_lease["lease"] = scoped_lease_ref("t1", "r1");
+    let result = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &with_lease).await;
+    assert_eq!(result["isError"], false, "{result}");
+    task.abort();
+
+    // Worker secrets and policy material inside the project block traversal even without a policy.
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("project")).unwrap();
+    std::fs::write(root.join("project/a.txt"), "hello").unwrap();
+    let mut cfg = test_worker_config(root.clone(), PermissionMode::AutoRead);
+    cfg.identity_file = Some(root.join("project/identity.json"));
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    let ls = scoped_tool_request("ls", "project", json!({}));
+    let search = scoped_tool_request("search", "project", json!({ "query": "hello" }));
+    for request in [&ls, &search] {
+        assert_scoped_denied_both(&peer, request, "protected worker path").await;
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn scoped_edit_is_denied_in_read_only_permission_modes() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("project")).unwrap();
+    std::fs::write(root.join("project/a.txt"), "hello").unwrap();
+    let request = scoped_tool_request(
+        "edit",
+        "project",
+        json!({ "path": "a.txt", "old_text": "hello", "new_text": "howdy" }),
+    );
+    for mode in [PermissionMode::AutoRead, PermissionMode::Plan] {
+        let (peer, task) = spawn_test_runtime(test_worker_config(root.clone(), mode)).await;
+        assert_scoped_denied_both(&peer, &request, "tool denied in worker permission mode").await;
+        task.abort();
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("project/a.txt")).unwrap(),
+        "hello"
+    );
+}
+
+#[tokio::test]
+async fn scoped_edit_needs_read_and_write_paths_and_a_write_lease() {
+    let edit = scoped_tool_request(
+        "edit",
+        "pub",
+        json!({ "path": "a.txt", "old_text": "hello", "new_text": "howdy" }),
+    );
+
+    // Read-only and write-only path rules both fall short: edit echoes content.
+    const READ_ONLY: &str = r#"
+serial = 1
+max_lease_ttl_secs = 60
+require_lease = []
+[paths]
+read = ["ROOT/pub", "ROOT/pub/**"]
+"#;
+    const WRITE_ONLY: &str = r#"
+serial = 1
+max_lease_ttl_secs = 60
+require_lease = []
+[paths]
+write = ["ROOT/pub/**"]
+"#;
+    for policy in [READ_ONLY, WRITE_ONLY] {
+        let (_work, _state, cfg, root) = policy_config(policy);
+        let (peer, task) = spawn_test_runtime(cfg).await;
+        assert_scoped_denied_both(&peer, &edit, "local policy").await;
+        assert_eq!(
+            std::fs::read_to_string(root.join("pub/a.txt")).unwrap(),
+            "hello"
+        );
+        task.abort();
+    }
+
+    let (_work, state, cfg, root) = policy_config(BASE_POLICY);
+    std::fs::write(root.join("pub/.env"), "TOKEN=1").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("pub/a.txt"), root.join("pub/link.txt")).unwrap();
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    // Deny rules win over the allowed pub/** write glob; secrets and symlinks never pass.
+    for (path, expected) in [
+        ("secret.txt", "local policy"),
+        (".env", "secret file"),
+        #[cfg(unix)]
+        ("link.txt", "target is a symlink"),
+    ] {
+        let request = scoped_tool_request(
+            "edit",
+            "pub",
+            json!({ "path": path, "old_text": "hello", "new_text": "howdy" }),
+        );
+        assert_scoped_denied_both(&peer, &request, expected).await;
+    }
+
+    // The policy requires a lease for files.write.
+    assert_scoped_denied_both(&peer, &edit, "exact lease reference is required").await;
+    let mut read_lease = test_lease("r1", "t1", "files.read");
+    read_lease["max_uses"] = json!(1);
+    peer.request("worker/lease_grant", read_lease)
+        .await
+        .unwrap();
+    let mut request = edit.clone();
+    request["lease"] = scoped_lease_ref("t1", "r1");
+    assert_eq!(
+        scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &request).await["isError"],
+        true
+    );
+    assert_eq!(
+        scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &request).await["isError"],
+        true
+    );
+
+    let mut write_lease = test_lease("w1", "t2", "files.write");
+    write_lease["max_uses"] = json!(1);
+    peer.request("worker/lease_grant", write_lease)
+        .await
+        .unwrap();
+    request["lease"] = scoped_lease_ref("t2", "w1");
+    for _ in 0..2 {
+        let result = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &request).await;
+        assert_eq!(result, json!({"output": "", "isError": false}));
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("pub/a.txt")).unwrap(),
+        "hello",
+        "preflight must not write"
+    );
+
+    let result = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &request).await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("pub/a.txt")).unwrap(),
+        "howdy"
+    );
+
+    // max_uses = 1: the lease is spent and a second edit is refused before touching the file.
+    let mut again = request.clone();
+    again["arguments"] = json!({ "path": "a.txt", "old_text": "howdy", "new_text": "again" });
+    assert_scoped_denied_both(&peer, &again, "lease").await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("pub/a.txt")).unwrap(),
+        "howdy"
+    );
+    let audit = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
+    assert_eq!(audit.matches("\"lease_used\"").count(), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn scoped_shell_is_denied_in_read_only_permission_modes() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("project")).unwrap();
+    let request = scoped_tool_request("shell", "project", json!({ "command": "echo hi" }));
+    for mode in [PermissionMode::AutoRead, PermissionMode::Plan] {
+        let (peer, task) = spawn_test_runtime(test_worker_config(root.clone(), mode)).await;
+        assert_scoped_denied_both(&peer, &request, "tool denied in worker permission mode").await;
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn scoped_shell_rejects_unsandboxed_and_empty_commands_and_enforces_local_policy() {
+    // Input checks run before any policy decision, so they hold under every policy.
+    let (_work, _state, cfg, _root) = policy_config(SCOPED_SHELL_POLICY);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    for (arguments, expected) in [
+        (
+            json!({ "command": "echo hi", "sandbox": false }),
+            "scoped shell requires a sandbox",
+        ),
+        (json!({ "command": "   " }), "command cannot be empty"),
+        (json!({ "command": "" }), "command cannot be empty"),
+    ] {
+        let request = scoped_tool_request("shell", "pub", arguments);
+        assert_scoped_denied_both(&peer, &request, expected).await;
+    }
+
+    // allow_free_exec is on and the shell lease is required: exact reference or nothing.
+    let shell = scoped_tool_request("shell", "pub", json!({ "command": "echo hi" }));
+    assert_scoped_denied_both(&peer, &shell, "exact lease reference is required").await;
+    peer.request("worker/lease_grant", test_lease("s1", "t1", "shell"))
+        .await
+        .unwrap();
+    let mut leased = shell.clone();
+    leased["lease"] = scoped_lease_ref("t1", "s1");
+    for _ in 0..2 {
+        let result = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &leased).await;
+        assert_eq!(result, json!({"output": "", "isError": false}));
+    }
+    let mut wrong = shell.clone();
+    wrong["lease"] = scoped_lease_ref("t2", "s1");
+    assert_eq!(
+        scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &wrong).await["isError"],
+        true
+    );
+    task.abort();
+
+    // Without allow_free_exec the local policy refuses every scoped shell command.
+    let (_work, _state, cfg, _root) = policy_config(BASE_POLICY);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    assert_scoped_denied_both(&peer, &shell, "local policy").await;
+    task.abort();
+
+    // Deny rules cannot be enforced inside a shell, so they disable it as well.
+    let denying = format!("{SCOPED_SHELL_POLICY}[paths]\ndeny = [\"**/secret.txt\"]\n");
+    let (_work, _state, cfg, _root) = policy_config(&denying);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    assert_scoped_denied_both(&peer, &shell, "local policy").await;
     task.abort();
 }
 
@@ -3339,6 +3724,19 @@ fn worker_rule_and_read_classification_derive_from_descriptors() {
     assert_eq!(worker_rule_for("subagent"), None);
     assert_eq!(worker_rule_for("fleet"), None);
     assert_eq!(worker_rule_for("unknown"), None);
+    // Proxy names belong to the Main Agent; the worker only knows canonical tool names.
+    for proxy in ["worker_read", "worker_ls", "worker_edit", "worker_shell"] {
+        assert_eq!(worker_rule_for(proxy), None, "{proxy}");
+        assert!(!is_worker_read_tool(proxy), "{proxy}");
+        assert!(!is_worker_shell_tool(proxy), "{proxy}");
+    }
+
+    // Every core workspace tool is descriptor-backed: no legacy name falls back to a rule.
+    for name in ["ls", "read", "edit", "shell", "search"] {
+        let desc = workspace_tool_descriptor(name).unwrap_or_else(|| panic!("{name} descriptor"));
+        assert!(desc.supports(WorkspaceSurface::FleetWorker), "{name}");
+        assert!(worker_rule_for(name).is_some(), "{name}");
+    }
 
     assert!(is_worker_read_tool("read"));
     assert!(is_worker_read_tool("ls"));
@@ -3346,11 +3744,17 @@ fn worker_rule_and_read_classification_derive_from_descriptors() {
     assert!(!is_worker_read_tool("edit"));
     assert!(!is_worker_read_tool("shell"));
     assert!(!is_worker_read_tool("subagent"));
+    assert!(!is_worker_read_tool("fleet"));
     assert!(!is_worker_read_tool("unknown"));
 
     assert!(is_worker_shell_tool("shell"));
     assert!(!is_worker_shell_tool("read"));
+    assert!(!is_worker_shell_tool("ls"));
+    assert!(!is_worker_shell_tool("search"));
     assert!(!is_worker_shell_tool("edit"));
+    assert!(!is_worker_shell_tool("subagent"));
+    assert!(!is_worker_shell_tool("fleet"));
+    assert!(!is_worker_shell_tool("unknown"));
 
     for desc in WORKSPACE_TOOL_DESCRIPTORS {
         if desc.supports(WorkspaceSurface::FleetWorker) {

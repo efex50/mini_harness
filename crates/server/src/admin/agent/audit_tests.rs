@@ -1838,22 +1838,30 @@ async fn ordinary_admin_agent_is_excluded_from_worker_proxies_and_main_auto_mode
     );
     set_principal(&ordinary, AdminLevel::Admin);
 
-    // Ordinary Admin inventory stays unchanged: worker proxies are unknown.
-    let proxy = ordinary
-        .handle_admin_tool_call(&json!({
-            "name": "worker_read",
-            "arguments": { "worker_id": "w1", "arguments": { "path": "Cargo.toml" } }
-        }))
-        .await
-        .unwrap();
-    assert_eq!(proxy["isError"], true);
-    assert!(
-        proxy["output"]
-            .as_str()
-            .unwrap()
-            .contains("unknown admin tool: worker_read"),
-        "{proxy}"
-    );
+    // Ordinary Admin inventory stays unchanged: every worker proxy is unknown.
+    for name in [
+        "worker_ls",
+        "worker_read",
+        "worker_edit",
+        "worker_shell",
+        "worker_search",
+    ] {
+        let proxy = ordinary
+            .handle_admin_tool_call(&json!({
+                "name": name,
+                "arguments": { "worker_id": "w1", "arguments": { "path": "Cargo.toml" } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(proxy["isError"], true, "{name}");
+        assert!(
+            proxy["output"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("unknown admin tool: {name}")),
+            "{proxy}"
+        );
+    }
 
     // Even with `worker_call=true` and `autoapprove=true` while Main is in FullAuto, an ordinary
     // AdminAgent never inherits Main's approval mode.
@@ -1890,6 +1898,151 @@ async fn ordinary_admin_agent_is_excluded_from_worker_proxies_and_main_auto_mode
     let exec_out = exec_run.await.unwrap();
     assert_eq!(exec_out["isError"], true);
     assert_eq!(exec_out["output"], "Action denied by operator.");
+}
+
+/// Registers a mock worker that advertises every workspace tool. The returned stream is the
+/// worker's end of the wire: keep it alive, or the server drops the worker.
+async fn connect_workspace_worker(state: &Arc<FleetState>, id: &str) -> tokio::io::DuplexStream {
+    use crate::fleet::proto::{FLEET_PROTO_VERSION, WorkerCaps, WorkerHello};
+
+    let (srv_w, cli_w) = tokio::io::duplex(64 * 1024);
+    let (wr, ww) = tokio::io::split(srv_w);
+    let hello = WorkerHello {
+        msg_type: "worker_hello".to_string(),
+        proto: FLEET_PROTO_VERSION,
+        token: None,
+        id: id.to_string(),
+        nonce: format!("n-{id}"),
+        version: "0.1.0".to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        hostname: "node-a".to_string(),
+        cwd: "/work".to_string(),
+        tags: vec!["gpu".to_string()],
+        permission: "auto-read".to_string(),
+        allow_outside_workspace: false,
+        caps: WorkerCaps {
+            tools: ["ls", "read", "edit", "shell", "search"]
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            prompt: true,
+            max_tasks: 2,
+            max_inflight: 4,
+            scoped_tool_call: true,
+            ..WorkerCaps::default()
+        },
+        auth_mode: None,
+        pubkey: None,
+        new_pubkey: None,
+        worker_name: None,
+    };
+    let peer = "127.0.0.1:55001".parse().unwrap();
+    let fleet = Arc::clone(state);
+    tokio::spawn(async move {
+        let _ = crate::fleet::server::handle_worker(wr, ww, peer, fleet, hello).await;
+    });
+    for _ in 0..100 {
+        if state.worker(id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(state.worker(id).is_some(), "mock worker must register");
+    cli_w
+}
+
+#[tokio::test]
+async fn main_worker_edit_and_shell_validate_strictly_and_need_operator_approval() {
+    use crate::main_agent::workspace::{
+        WorkerCall, approval_level, prepare_worker, worker_proxy_spec,
+    };
+
+    // Ordinary Admin (`main_tools == false`) never sees any workspace proxy.
+    let (_ordinary_state, ordinary) = agent(false);
+    set_principal(&ordinary, AdminLevel::Admin);
+    for name in ["worker_edit", "worker_shell"] {
+        let out = ordinary
+            .handle_admin_tool_call(&json!({
+                "name": name,
+                "arguments": { "worker_id": "w-ws", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(out["isError"], true, "{name}");
+        assert!(
+            out["output"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("unknown admin tool: {name}")),
+            "{out}"
+        );
+    }
+
+    let (_dir, state, hub) = main_hub_fixture();
+    let main = Arc::clone(hub.agent());
+    *main.active_principal.lock().unwrap() = Some(AdminPrincipal {
+        level: AdminLevel::Admin,
+        token_id: "cli:admin".to_string(),
+        token_name: "cli-admin".to_string(),
+    });
+    // The worker is ONLINE and advertises every tool, so a malformed call that slipped past
+    // admission would otherwise reach an approval prompt.
+    let _wire = connect_workspace_worker(&state, "w-ws").await;
+    let (replay, mut rx) = main.subscribe(None);
+    let sentinel = "mht_deadbeefcafe0123456789abcdef";
+
+    let invalid_cases = [
+        json!({ "name": "worker_edit", "arguments": { "worker_id": "w-ws", "arguments": { "path": "" } } }),
+        json!({ "name": "worker_edit", "arguments": { "worker_id": "w-ws", "arguments": { "path": "  ", "old_text": "a", "new_text": "b" } } }),
+        json!({ "name": "worker_edit", "arguments": { "worker_id": "w-ws", "arguments": { "path": "a.rs", "old_text": "a", "new_text": "b", "bogus": 1 } } }),
+        json!({ "name": "worker_edit", "arguments": { "worker_id": "w-ws", "arguments": { "path": "a.rs", "old_text": "a", "new_text": "b", "lease": sentinel } } }),
+        json!({ "name": "worker_edit", "arguments": { "worker_id": "w-ws", "principal": sentinel, "arguments": { "path": "a.rs", "old_text": "a", "new_text": "b" } } }),
+        json!({ "name": "worker_shell", "arguments": { "worker_id": "w-ws", "arguments": {} } }),
+        json!({ "name": "worker_shell", "arguments": { "worker_id": "w-ws", "arguments": { "command": "" } } }),
+        json!({ "name": "worker_shell", "arguments": { "worker_id": "w-ws", "arguments": { "command": "   " } } }),
+        json!({ "name": "worker_shell", "arguments": { "worker_id": "w-ws", "arguments": { "command": "id", "timeout_ms": "x" } } }),
+        json!({ "name": "worker_shell", "arguments": { "worker_id": "w-ws", "arguments": { "command": "id", "project_root": sentinel } } }),
+        json!({ "name": "worker_shell", "arguments": { "worker_id": "w-ws", "lease": sentinel, "arguments": { "command": "id" } } }),
+        json!({ "name": "fleet", "arguments": { "action": "tool", "selector": "w-ws", "tool_name": "edit", "tool_args": {} } }),
+        json!({ "name": "fleet", "arguments": { "action": "tool", "selector": "w-ws", "tool_name": "shell", "tool_args": { "command": "  " } } }),
+    ];
+    for (idx, params) in invalid_cases.iter().enumerate() {
+        let out = tokio::time::timeout(Duration::from_secs(5), main.handle_admin_tool_call(params))
+            .await
+            .expect("invalid Main worker call must fail without waiting")
+            .unwrap();
+        assert_eq!(out["isError"], true, "invalid case {idx}: {params}");
+        let msg = out["output"].as_str().unwrap();
+        assert!(!msg.contains("deadbeefcafe0123456789"), "{msg}");
+    }
+    // ZERO approval prompts, records or events for any malformed call.
+    assert!(main.pending_approvals.lock().unwrap().is_empty());
+    assert!(records(&state, "admin_agent.approval").is_empty());
+    assert_no_approval_request_event(&replay, &mut rx);
+
+    // Well-formed calls pass admission: only the mutating tools need Operator approval, while
+    // `ls`, `read` and `search` stay autonomous.
+    let authority = main.worker_authority().unwrap();
+    let prepare = |name: &str, arguments: Value| {
+        let spec = worker_proxy_spec(name).expect("registered proxy");
+        let args = json!({ "worker_id": "w-ws", "arguments": arguments });
+        prepare_worker(&state, &authority, WorkerCall::Proxy { spec, args: &args })
+            .unwrap_or_else(|e| panic!("{name} must prepare: {e}"))
+    };
+    let edit = prepare(
+        "worker_edit",
+        json!({ "path": "a.rs", "old_text": "a", "new_text": "b" }),
+    );
+    assert_eq!(approval_level(&edit), Some(AdminLevel::Operator));
+    let shell = prepare("worker_shell", json!({ "command": "id" }));
+    assert_eq!(approval_level(&shell), Some(AdminLevel::Operator));
+    let ls = prepare("worker_ls", json!({}));
+    assert_eq!(approval_level(&ls), None);
+    let search = prepare("worker_search", json!({ "query": "main" }));
+    assert_eq!(approval_level(&search), None);
+    let read = prepare("worker_read", json!({ "path": "a.rs" }));
+    assert_eq!(approval_level(&read), None);
 }
 
 #[tokio::test]

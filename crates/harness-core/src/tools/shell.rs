@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
@@ -147,13 +149,46 @@ pub struct BwrapCaps {
 #[cfg(target_os = "linux")]
 static BWRAP_CAPS: std::sync::OnceLock<BwrapCaps> = std::sync::OnceLock::new();
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShellArgs {
+    /// Shell command string to execute via `sh -c`.
     pub command: String,
+    /// Working directory relative to the workspace root (default '.').
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Timeout in milliseconds (100..=300000, default 30000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 100, max = 300000))]
     pub timeout_ms: Option<u64>,
+    /// Maximum captured output bytes per stream (stdout and stderr each capped up to max_output; default 20480).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1024, max = 262144))]
     pub max_output: Option<usize>,
+    /// Confine the command via bwrap (read-only /usr, /bin, /sbin, /lib, /lib64, /etc/ssl, /etc/ca-certificates, /etc/resolv.conf, /etc/hosts, /etc/alternatives; /dev, /proc, /tmp; workspace read-write with .git/hooks and .git/config protected read-only; --unshare-net network isolation when supported; /home and /etc/passwd omitted). Defaults to true when workspace confinement is enabled; passing sandbox=false is rejected unless started with --allow-outside-workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
+}
+
+/// CLI form of `shell`: the words are joined with single spaces.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ShellCliArgs {
+    #[arg(value_name = "COMMAND", required = true, num_args = 1..)]
+    pub command: Vec<String>,
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl ShellCliArgs {
+    pub fn into_args(self) -> ShellArgs {
+        ShellArgs {
+            command: self.command.join(" "),
+            cwd: None,
+            timeout_ms: self.timeout_secs.map(|secs| secs.saturating_mul(1000)),
+            max_output: None,
+            sandbox: None,
+        }
+    }
 }
 
 pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Result<String> {

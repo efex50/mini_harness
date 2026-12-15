@@ -91,9 +91,8 @@ pub(crate) fn prepare_worker(
         }
         WorkerCall::FleetTool { args } => {
             let parsed = parse_fleet_tool(args)?;
-            let admitted = admit_ctl_tool(&parsed.tool_name)?;
+            admit_ctl_tool(&parsed.tool_name)?;
             reject_reserved_keys(&parsed.tool_args)?;
-            require_legacy_fields(admitted, &parsed.tool_args)?;
             let prepared = prepare_admitted_worker_call(
                 state,
                 authority,
@@ -268,24 +267,16 @@ fn dispatch_meta(admitted: AdmittedTool) -> ToolMeta {
             output: spec.meta.output,
             access: spec.meta.access,
         },
-        AdmittedTool::Legacy { canonical_name, .. } => {
-            let (id, access) = match canonical_name {
-                "ls" => ("main.fleet.ls", AccessClass::Read),
-                "search" => ("main.fleet.search", AccessClass::Read),
-                "edit" => ("main.fleet.edit", AccessClass::Write),
-                "shell" => ("main.fleet.shell", AccessClass::Execute),
-                _ => ("main.fleet.subagent", AccessClass::Execute),
-            };
-            ToolMeta {
-                id,
-                name: canonical_name,
-                aliases: &[],
-                summary: "Legacy worker tool dispatched through authorized fleet fanout",
-                input_schema: legacy_schema,
-                output: OutputKind::Text,
-                access,
-            }
-        }
+        // Only `subagent` is still legacy (until S6 part 2); every workspace tool is `Remote`.
+        AdmittedTool::Legacy { canonical_name, .. } => ToolMeta {
+            id: "main.fleet.subagent",
+            name: canonical_name,
+            aliases: &[],
+            summary: "Legacy worker tool dispatched through authorized fleet fanout",
+            input_schema: legacy_schema,
+            output: OutputKind::Text,
+            access: AccessClass::Execute,
+        },
     }
 }
 
@@ -491,45 +482,6 @@ fn reject_reserved_keys(args: &Value) -> Result<(), Denied> {
                 )));
             }
         }
-    }
-    Ok(())
-}
-
-/// Legacy (pre-S6) tools are only shape-checked by slice B. Decode them into the real argument
-/// types here so a malformed `edit`/`shell`/`ls`/`search` never reaches an approval prompt.
-fn require_legacy_fields(admitted: AdmittedTool, tool_args: &Value) -> Result<(), Denied> {
-    let AdmittedTool::Legacy { canonical_name, .. } = admitted else {
-        return Ok(());
-    };
-    fn decode<T: serde::de::DeserializeOwned>(name: &str, args: &Value) -> Result<T, Denied> {
-        serde_json::from_value::<T>(args.clone())
-            .map_err(|err| Denied::new(format!("invalid tool_args for fleet tool `{name}`: {err}")))
-    }
-    let nonempty = |field: &str, value: &str| -> Result<(), Denied> {
-        if value.trim().is_empty() {
-            Err(Denied::new(format!(
-                "fleet tool `{canonical_name}` requires non-empty '{field}' in tool_args"
-            )))
-        } else {
-            Ok(())
-        }
-    };
-    match canonical_name {
-        "edit" => {
-            let parsed: harness_core::tools::edit::EditArgs = decode(canonical_name, tool_args)?;
-            nonempty("path", &parsed.path)?;
-        }
-        "shell" => {
-            let parsed: harness_core::tools::shell::ShellArgs = decode(canonical_name, tool_args)?;
-            nonempty("command", &parsed.command)?;
-        }
-        "ls" => {
-            decode::<harness_core::tools::ls::LsArgs>(canonical_name, tool_args)?;
-        }
-        "search" => {
-            decode::<harness_core::tools::search::SearchArgs>(canonical_name, tool_args)?;
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -834,24 +786,78 @@ mod tests {
     }
 
     #[test]
-    fn legacy_edit_and_shell_need_their_required_field() {
-        let shell = admit_ctl_tool("shell").unwrap();
-        let edit = admit_ctl_tool("edit").unwrap();
-        let ls = admit_ctl_tool("ls").unwrap();
-        assert!(require_legacy_fields(shell, &json!({})).is_err());
-        assert!(require_legacy_fields(shell, &json!({ "command": "  " })).is_err());
-        require_legacy_fields(shell, &json!({ "command": "id" })).unwrap();
-        assert!(require_legacy_fields(edit, &json!({ "old_text": "a" })).is_err());
-        require_legacy_fields(edit, &json!({ "path": "a" })).unwrap();
-        require_legacy_fields(ls, &json!({})).unwrap();
-        // Types are decoded, not merely checked for presence.
-        assert!(
-            require_legacy_fields(shell, &json!({ "command": "id", "timeout_ms": "x" })).is_err()
-        );
-        assert!(require_legacy_fields(shell, &json!({ "command": 5 })).is_err());
-        assert!(require_legacy_fields(edit, &json!({ "path": "a", "replace_all": "y" })).is_err());
-        assert!(require_legacy_fields(edit, &json!({ "path": "   " })).is_err());
-        assert!(require_legacy_fields(ls, &json!({ "depth": "deep" })).is_err());
+    fn only_subagent_stays_legacy_and_workspace_tools_validate_before_approval() {
+        for name in ["ls", "read", "search", "edit", "shell"] {
+            for candidate in [name.to_string(), format!("worker_{name}")] {
+                let admitted = admit_ctl_tool(&candidate).unwrap();
+                assert!(matches!(admitted, AdmittedTool::Remote(_)), "{candidate}");
+                assert_eq!(admitted.canonical_name(), name, "{candidate}");
+            }
+        }
+        let subagent = admit_ctl_tool("subagent").unwrap();
+        assert!(matches!(subagent, AdmittedTool::Legacy { .. }));
+        assert_eq!(subagent.canonical_name(), "subagent");
+        // Legacy dispatch metadata only exists for `subagent`.
+        assert_eq!(dispatch_meta(subagent).id, "main.fleet.subagent");
+        assert!(admit_ctl_tool("worker_subagent").is_err());
+
+        // Admission validates strictly through the descriptor, so malformed input never reaches
+        // an approval prompt.
+        let validate = |name: &str, args: Value| -> Result<Value, Denied> {
+            let spec = admit_ctl_tool(name).unwrap().remote_spec().expect("remote");
+            (spec.validate)(args)
+        };
+        validate("shell", json!({ "command": "id" })).unwrap();
+        validate(
+            "edit",
+            json!({ "path": "a", "old_text": "x", "new_text": "y" }),
+        )
+        .unwrap();
+        validate("ls", json!({})).unwrap();
+        validate("search", json!({ "query": "x" })).unwrap();
+        validate("read", json!({ "path": "a" })).unwrap();
+
+        let bad_cases = [
+            ("shell", json!({})),
+            ("shell", json!({ "command": "  " })),
+            ("shell", json!({ "command": 5 })),
+            // Types are decoded, not merely checked for presence.
+            ("shell", json!({ "command": "id", "timeout_ms": "x" })),
+            ("edit", json!({ "old_text": "a" })),
+            ("edit", json!({ "path": "   " })),
+            ("edit", json!({ "path": "a", "replace_all": "y" })),
+            ("ls", json!({ "depth": "deep" })),
+            ("search", json!({})),
+            ("read", json!({ "path": 5 })),
+        ];
+        for (name, args) in bad_cases {
+            assert!(
+                validate(name, args.clone()).is_err(),
+                "{name} must reject {args}"
+            );
+        }
+
+        // Unknown and server-reserved fields are rejected on all five tools.
+        let base = [
+            ("shell", json!({ "command": "id" })),
+            (
+                "edit",
+                json!({ "path": "a", "old_text": "x", "new_text": "y" }),
+            ),
+            ("ls", json!({})),
+            ("search", json!({ "query": "x" })),
+            ("read", json!({ "path": "a" })),
+        ];
+        for (name, args) in base {
+            for key in ["bogus", "project_root", "lease", "principal", "dispatch_id"] {
+                let mut with_extra = args.clone();
+                with_extra[key] = json!("x");
+                assert!(
+                    validate(name, with_extra).is_err(),
+                    "{name} must reject unknown/reserved `{key}`"
+                );
+            }
+        }
     }
 
     #[test]

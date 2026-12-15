@@ -71,12 +71,8 @@ use mini_harness::tls::TlsClientOptions;
 use mini_harness::tls::generate_self_signed_cert;
 #[cfg(feature = "client")]
 use mini_harness::tools::Toolset;
-use mini_harness::tools::edit::{EditArgs, run_edit};
-use mini_harness::tools::ls::{LsArgs, run_ls};
 #[cfg(feature = "client")]
 use mini_harness::tools::roles::{self, BackendHealth, ModelSource, SubagentRole};
-use mini_harness::tools::search::{SearchArgs, run_search};
-use mini_harness::tools::shell::{ShellArgs, run_shell};
 use mini_harness::tools::subagent::{SubagentArgs, run_subagent};
 use mini_harness::tools::{WorkspaceGuard, parse_harness_tool_spec};
 #[cfg(feature = "worker")]
@@ -997,28 +993,8 @@ struct ToolCli {
 
 #[derive(Subcommand, Debug)]
 enum ToolSubcommand {
-    /// List directory contents
-    Ls {
-        #[arg(default_value = None)]
-        path: Option<String>,
-    },
     #[command(flatten)]
     Workspace(harness_core::tools::WorkspaceCommand),
-    /// Edit a file via exact string replacement
-    Edit {
-        path: String,
-        #[arg(long = "old")]
-        old_text: String,
-        #[arg(long = "new")]
-        new_text: String,
-    },
-    /// Execute a shell command inside workspace
-    Shell {
-        #[arg(required = true, num_args = 1..)]
-        command: Vec<String>,
-        #[arg(long)]
-        timeout_secs: Option<u64>,
-    },
     /// Run a one-shot subagent
     Subagent {
         /// Backend (default `gemini`, or the role's default backend when --role is given)
@@ -1043,25 +1019,6 @@ enum ToolSubcommand {
         advisor_model: Option<String>,
         #[arg(required = true, num_args = 1..)]
         prompt: Vec<String>,
-    },
-    /// Search files in workspace (grep/glob)
-    Search {
-        #[arg(long)]
-        query: Option<String>,
-        #[arg(long)]
-        glob: Option<String>,
-        #[arg(long)]
-        path: Option<String>,
-        #[arg(long, default_value_t = false)]
-        case_sensitive: bool,
-        #[arg(long)]
-        max_results: Option<usize>,
-        #[arg(long, default_value_t = false)]
-        regex: bool,
-        #[arg(short = 'C', long = "context")]
-        context_lines: Option<usize>,
-        #[arg(long, default_value_t = false)]
-        files_only: bool,
     },
 }
 
@@ -1943,13 +1900,6 @@ async fn run_interactive_or_oneshot(
 async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
     let guard = WorkspaceGuard::new(tool_cli.cwd, tool_cli.allow_outside_workspace)?;
     let output = match tool_cli.subcommand {
-        ToolSubcommand::Ls { path } => run_ls(
-            &guard,
-            LsArgs {
-                path,
-                ..Default::default()
-            },
-        )?,
         ToolSubcommand::Workspace(command) => {
             use harness_core::tools::{WorkspaceSurface, execute_workspace_tool};
 
@@ -1965,40 +1915,6 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
                 anyhow::bail!("{}", result.output);
             }
             result.output
-        }
-        ToolSubcommand::Edit {
-            path,
-            old_text,
-            new_text,
-        } => run_edit(
-            &guard,
-            EditArgs {
-                path,
-                old_text,
-                new_text,
-                replace_all: None,
-                create_if_missing: Some(true),
-                overwrite: None,
-                content: None,
-                edits: None,
-                expected_hash: None,
-            },
-        )?,
-        ToolSubcommand::Shell {
-            command,
-            timeout_secs,
-        } => {
-            run_shell(
-                &guard,
-                ShellArgs {
-                    command: command.join(" "),
-                    cwd: None,
-                    timeout_ms: timeout_secs.map(|s| s.saturating_mul(1000)),
-                    max_output: None,
-                    sandbox: None,
-                },
-            )
-            .await?
         }
         ToolSubcommand::Subagent {
             backend,
@@ -2049,29 +1965,6 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
             )
             .await?
         }
-        ToolSubcommand::Search {
-            query,
-            glob,
-            path,
-            case_sensitive,
-            max_results,
-            regex,
-            context_lines,
-            files_only,
-        } => run_search(
-            &guard,
-            SearchArgs {
-                query,
-                glob,
-                path,
-                case_sensitive: Some(case_sensitive),
-                max_results,
-                respect_ignore: None,
-                regex: Some(regex),
-                context_lines,
-                files_only: Some(files_only),
-            },
-        )?,
     };
     println!("{output}");
     Ok(())
@@ -4564,5 +4457,86 @@ done
         .await
         .expect("run_interactive_or_oneshot must not hang waiting on switcher.events_tx");
         res.expect("oneshot run should succeed");
+    }
+}
+
+#[cfg(test)]
+mod tool_cli_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Parses `mini_harness tool <args...>` and returns the descriptor request it resolves to.
+    fn workspace_request(args: &[&str]) -> (&'static str, Value) {
+        let mut argv = vec!["mini_harness", "tool"];
+        argv.extend_from_slice(args);
+        let cli = Cli::try_parse_from(argv).expect("tool command should parse");
+        let Some(Commands::Tool(tool)) = cli.command else {
+            panic!("expected `tool` subcommand");
+        };
+        let ToolSubcommand::Workspace(command) = tool.subcommand else {
+            panic!("expected a workspace tool subcommand");
+        };
+        let request = command.into_request().expect("request should serialize");
+        (request.name, request.arguments)
+    }
+
+    #[test]
+    fn tool_ls_parses_without_and_with_path() {
+        let (name, args) = workspace_request(&["ls"]);
+        assert_eq!(name, "ls");
+        assert_eq!(args.get("path").filter(|v| !v.is_null()), None);
+
+        let (name, args) = workspace_request(&["ls", "src"]);
+        assert_eq!(name, "ls");
+        assert_eq!(args["path"], json!("src"));
+    }
+
+    #[test]
+    fn tool_read_parses_offset_and_limit() {
+        let (name, args) =
+            workspace_request(&["read", "Cargo.toml", "--offset", "2", "--limit", "5"]);
+        assert_eq!(name, "read");
+        assert_eq!(args["path"], json!("Cargo.toml"));
+        assert_eq!(args["offset"], json!(2));
+        assert_eq!(args["limit"], json!(5));
+    }
+
+    #[test]
+    fn tool_edit_parses_old_new_and_creates_when_missing() {
+        let (name, args) = workspace_request(&["edit", "f.txt", "--old", "a", "--new", "b"]);
+        assert_eq!(name, "edit");
+        assert_eq!(args["path"], json!("f.txt"));
+        assert_eq!(args["old_text"], json!("a"));
+        assert_eq!(args["new_text"], json!("b"));
+        assert_eq!(args["create_if_missing"], json!(true));
+    }
+
+    #[test]
+    fn tool_shell_joins_command_and_converts_timeout_to_millis() {
+        let (name, args) =
+            workspace_request(&["shell", "echo", "hi", "there", "--timeout-secs", "12"]);
+        assert_eq!(name, "shell");
+        assert_eq!(args["command"], json!("echo hi there"));
+        assert_eq!(args["timeout_ms"], json!(12_000));
+    }
+
+    #[test]
+    fn tool_search_parses_flags_and_omits_respect_ignore() {
+        let (name, args) = workspace_request(&[
+            "search",
+            "--query",
+            "foo",
+            "-C",
+            "2",
+            "--regex",
+            "--files-only",
+        ]);
+        assert_eq!(name, "search");
+        assert_eq!(args["query"], json!("foo"));
+        assert_eq!(args["case_sensitive"], json!(false));
+        assert_eq!(args["regex"], json!(true));
+        assert_eq!(args["files_only"], json!(true));
+        assert_eq!(args["context_lines"], json!(2));
+        assert_eq!(args.get("respect_ignore").filter(|v| !v.is_null()), None);
     }
 }

@@ -463,8 +463,9 @@ fn normalized_action(arguments: &Value) -> Option<String> {
 }
 
 /// Read-only classification of a remote workspace tool via the shared descriptor-first
-/// admission (`ReadPath`/`Traverse` rules and the legacy `ls`/`search` routes). Opted-out,
-/// recursive and unknown tools are never read-only.
+/// admission (`ReadPath`/`Traverse` rules cover `ls`/`read`/`search`; `EditPath`/`Shell` rules
+/// and the legacy `subagent` route are never read-only). Opted-out, recursive and unknown tools
+/// are never read-only.
 fn admitted_tool_is_read_only(raw_name: &str) -> bool {
     crate::fleet::server::admit_ctl_tool(raw_name).is_ok_and(|admitted| admitted.is_read_only())
 }
@@ -898,13 +899,24 @@ mod tests {
             json!({ "worker_id": "w1", "arguments": {}, "action": "exec" }),
             json!({ "action": 7 }),
         ] {
-            assert!(is_admin_tool_read_only("worker_read", &args), "{args}");
+            for name in ["worker_ls", "worker_read", "worker_search"] {
+                assert!(is_admin_tool_read_only(name, &args), "{name}: {args}");
+            }
+            // The mutating proxies are never read-only, whatever the arguments claim.
+            for name in ["worker_edit", "worker_shell"] {
+                assert!(!is_admin_tool_read_only(name, &args), "{name}: {args}");
+            }
         }
         // Only the exact canonical proxy name is a direct tool.
         for name in [
             "read",
+            "edit",
+            "shell",
             "WORKER_READ",
             " worker_read",
+            "WORKER_EDIT",
+            " worker_shell",
+            "worker_subagent",
             "worker_unknown",
             "worker_",
         ] {
@@ -916,7 +928,15 @@ mod tests {
 
         // Nested `fleet(action=tool)` goes through the same admission, so aliases, case and
         // whitespace resolve exactly as the executor resolves them.
-        for tool_name in ["read", " Read ", "worker_read", "ls", "search"] {
+        for tool_name in [
+            "read",
+            " Read ",
+            "worker_read",
+            "ls",
+            "worker_ls",
+            "search",
+            "worker_search",
+        ] {
             assert!(
                 is_admin_tool_read_only(
                     "fleet",
@@ -927,10 +947,14 @@ mod tests {
         }
         for tool_name in [
             "edit",
+            " Edit ",
+            "worker_edit",
             "shell",
-            "subagent",
-            "fleet",
+            " Shell ",
             "worker_shell",
+            "subagent",
+            "worker_subagent",
+            "fleet",
             "worker_",
             "nope",
             "",
@@ -1033,7 +1057,30 @@ mod tests {
         let null = Value::Null;
         assert!(crate::main_agent::tools::MAIN_TOOL_NAMES.contains(&"knowledge"));
 
-        assert!(crate::main_agent::tools::is_main_tool("worker_read"));
+        for proxy in [
+            "worker_ls",
+            "worker_read",
+            "worker_edit",
+            "worker_shell",
+            "worker_search",
+        ] {
+            assert!(crate::main_agent::tools::is_main_tool(proxy), "{proxy}");
+        }
+        // Inner, aliased, cased and non-descriptor names are not Main tools.
+        for name in [
+            "ls",
+            "read",
+            "edit",
+            "shell",
+            "search",
+            "WORKER_EDIT",
+            " worker_shell",
+            "worker_subagent",
+            "worker_unknown",
+            "worker_",
+        ] {
+            assert!(!crate::main_agent::tools::is_main_tool(name), "{name}");
+        }
 
         for tool in ADMIN_TOOL_NAMES
             .iter()

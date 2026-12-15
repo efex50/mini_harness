@@ -882,7 +882,8 @@ async fn fleet_exec_audit_record_lists_matched_worker_ids() {
     let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
     let peer: SocketAddr = "127.0.0.1:50010".parse().unwrap();
 
-    // Worker side: answers harness/tool_call.
+    // Worker side: answers `harness/tool_call` and the scoped `METHOD_TOOL_CALL_V1`
+    // (`fleet/exec` is admitted as the descriptor-backed `shell` tool).
     let (srv_w, cli_w) = duplex(65536);
     let (wr, ww) = tokio::io::split(srv_w);
     let (cli_wr, mut cli_ww) = tokio::io::split(cli_w);
@@ -899,7 +900,7 @@ async fn fleet_exec_audit_record_lists_matched_worker_ids() {
             let msg: Value = serde_json::from_str(&line).unwrap();
             let result = match msg.get("method").and_then(Value::as_str) {
                 Some("ping") => json!({ "ok": true }),
-                Some("harness/tool_call") => {
+                Some("harness/tool_call") | Some(METHOD_TOOL_CALL_V1) => {
                     json!({ "output": "hi", "isError": false, "exitCode": 0 })
                 }
                 _ => continue,
@@ -4549,7 +4550,9 @@ async fn full_auto_ctl_exec_binds_server_exec_id_isolates_web_admin_and_expires_
     let rpc_for_worker = worker_rpc.clone();
     let worker_task = tokio::spawn(async move {
         while let Some(req) = worker_reqs.recv().await {
-            if req.method != "harness/tool_call" {
+            // `fleet/exec` is admitted as the descriptor-backed `shell` tool, so it arrives over
+            // the scoped `METHOD_TOOL_CALL_V1`; the legacy method stays accepted for old workers.
+            if req.method != "harness/tool_call" && req.method != METHOD_TOOL_CALL_V1 {
                 let _ = req.responder.ok(json!({})).await;
                 continue;
             }
@@ -4562,7 +4565,7 @@ async fn full_auto_ctl_exec_binds_server_exec_id_isolates_web_admin_and_expires_
             seen_ref.lock().unwrap().push(exec_id.clone());
 
             if stall_ref.swap(false, Ordering::SeqCst) {
-                // Simulate a worker that times out before answering `harness/tool_call`.
+                // Simulate a worker that times out before answering the scoped tool call.
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     drop(req);
@@ -4697,7 +4700,7 @@ async fn full_auto_ctl_exec_binds_server_exec_id_isolates_web_admin_and_expires_
     let mut events = deny_web.await.unwrap();
     while events.try_recv().is_ok() {}
 
-    // 3. Timed-out Main `harness/tool_call` removes its `exec_id` on timeout; late permission
+    // 3. Timed-out Main `harness/tool_call_v1` removes its `exec_id` on timeout; late permission
     //    requests reusing that id MUST ask and are never treated as Main.
     stall_next.store(true, Ordering::SeqCst);
     let timeout_res = tokio::time::timeout(
@@ -5708,6 +5711,8 @@ async fn s5_spawn_recording_worker(
 
 #[test]
 fn s5_admit_ctl_tool_and_scope_check_action_rules() {
+    use crate::fleet::tokens::AdminLevel;
+
     let read = admit_ctl_tool("read").unwrap();
     assert_eq!(read.canonical_name(), "read");
     assert_eq!(read.required_action(), "tool");
@@ -5720,17 +5725,48 @@ fn s5_admit_ctl_tool_and_scope_check_action_rules() {
     let mixed = admit_ctl_tool(" Read ").unwrap();
     assert_eq!(mixed.canonical_name(), "read");
 
-    for legacy in ["ls", "search", "edit", "shell", "subagent"] {
-        let admitted = admit_ctl_tool(legacy).unwrap();
-        assert!(admitted.remote_spec().is_none(), "{legacy}");
-        assert_eq!(admitted.canonical_name(), legacy);
+    // All five workspace tools are descriptor-backed `Remote` tools, reachable by both the
+    // canonical inner name and the `worker_` proxy name.
+    let expected = [
+        ("ls", "worker_ls", "tool", AdminLevel::Viewer, true),
+        ("read", "worker_read", "tool", AdminLevel::Viewer, true),
+        ("edit", "worker_edit", "edit", AdminLevel::Operator, false),
+        ("shell", "worker_shell", "exec", AdminLevel::Operator, false),
+        ("search", "worker_search", "tool", AdminLevel::Viewer, true),
+    ];
+    for (inner, proxy_name, action, level, read_only) in expected {
+        for name in [inner, proxy_name] {
+            let admitted = admit_ctl_tool(name).unwrap();
+            assert!(matches!(admitted, AdmittedTool::Remote(_)), "{name}");
+            assert_eq!(admitted.canonical_name(), inner, "{name}");
+            assert_eq!(
+                admitted.remote_spec().unwrap().proxy_name,
+                proxy_name,
+                "{name}"
+            );
+            assert_eq!(admitted.required_action(), action, "{name}");
+            assert_eq!(admitted.required_admin_level(), level, "{name}");
+            assert_eq!(admitted.is_read_only(), read_only, "{name}");
+            assert!(admitted.required_lease_capability().is_some(), "{name}");
+        }
     }
+
+    // Only `subagent` stays on the legacy route until S6 part 2.
+    let subagent = admit_ctl_tool("subagent").unwrap();
+    assert!(matches!(subagent, AdmittedTool::Legacy { .. }));
+    assert!(subagent.remote_spec().is_none());
+    assert_eq!(subagent.canonical_name(), "subagent");
+    assert_eq!(subagent.required_action(), "subagent");
+    assert_eq!(subagent.required_admin_level(), AdminLevel::Operator);
+    assert!(!subagent.is_read_only());
+    assert!(subagent.required_lease_capability().is_none());
 
     for rejected in [
         "",
         "   ",
         "fleet",
-        "worker_ls",
+        "worker_subagent",
+        "worker_unknown",
         "mystery",
         "read_upper",
         "worker_read_upper",
@@ -5740,7 +5776,7 @@ fn s5_admit_ctl_tool_and_scope_check_action_rules() {
 
     // Unrestricted and `None` scopes still reject unknown and recursive tools.
     let unrestricted = TokenScope::default();
-    for bad in ["mystery", "fleet", "worker_ls"] {
+    for bad in ["mystery", "fleet", "worker_subagent", "worker_unknown"] {
         assert_eq!(
             scope_check_action(Some(&unrestricted), "fleet/tool", &json!({ "name": bad }))
                 .unwrap()
@@ -5769,6 +5805,23 @@ fn s5_admit_ctl_tool_and_scope_check_action_rules() {
         )
         .is_none()
     );
+    // A `tool`-scoped token reaches only the read-only proxies, never `worker_edit`/`worker_shell`.
+    let tool_only = TokenScope {
+        actions: vec!["tool".into()],
+        ..Default::default()
+    };
+    for name in ["worker_ls", "worker_read", "worker_search"] {
+        let req = json!({ "name": name });
+        assert!(
+            scope_check_action(Some(&tool_only), "fleet/tool", &req).is_none(),
+            "{name}"
+        );
+    }
+    for name in ["worker_edit", "worker_shell"] {
+        let req = json!({ "name": name });
+        let denied = scope_check_action(Some(&tool_only), "fleet/tool", &req);
+        assert_eq!(denied.map(|d| d.0), Some(ERR_DENIED), "{name}");
+    }
     // Scoped ctl tokens can never invoke `fleet/tool_bound`.
     assert_eq!(
         scope_check_action(
@@ -5941,17 +5994,96 @@ async fn s5_worker_target_authority_project_pinning_and_recheck() {
         );
     }
 
-    // Legacy tools cannot run with project confinement.
+    // The only remaining legacy tool (`subagent`) cannot run with project confinement. An
+    // unrestricted admin isolates the confinement rule from token-scope denials.
+    let admin_auth = InvocationAuthority::new(AdminPrincipal {
+        level: AdminLevel::Admin,
+        token_id: "cli:admin".into(),
+        token_name: "admin".into(),
+    });
+    let legacy_err = prepare_admitted_worker_call(
+        &state,
+        &admin_auth,
+        "subagent",
+        TargetSelector::Project("proj-a".into()),
+        json!({}),
+    )
+    .unwrap_err();
     assert!(
-        prepare_admitted_worker_call(
-            &state,
-            &auth,
-            "ls",
-            TargetSelector::Project("proj-a".into()),
-            json!({}),
-        )
-        .is_err()
+        legacy_err.to_string().contains("project confinement"),
+        "{legacy_err}"
     );
+
+    // Every workspace tool is descriptor-backed, so `ls`/`search` (and the mutating tools) DO
+    // prepare under project confinement once the worker advertises them.
+    let w_a_ws = state.worker("w-a").unwrap();
+    let ws_orig_caps = w_a_ws.caps();
+    let mut ws_caps = ws_orig_caps.clone();
+    ws_caps.tools = vec![
+        "ls".into(),
+        "read".into(),
+        "edit".into(),
+        "shell".into(),
+        "search".into(),
+    ];
+    w_a_ws.set_caps(ws_caps);
+    let project_calls = [
+        ("ls", json!({})),
+        ("search", json!({ "query": "main" })),
+        (
+            "edit",
+            json!({ "path": "a.rs", "old_text": "a", "new_text": "b" }),
+        ),
+        ("shell", json!({ "command": "id" })),
+    ];
+    for (name, args) in &project_calls {
+        let prepared_ws = prepare_admitted_worker_call(
+            &state,
+            &admin_auth,
+            name,
+            TargetSelector::Project("proj-a".into()),
+            args.clone(),
+        )
+        .unwrap_or_else(|e| panic!("{name} must prepare under confinement: {e}"));
+        assert_eq!(prepared_ws.tool_name(), *name);
+        assert!(prepared_ws.spec().is_some(), "{name}");
+    }
+
+    // A `Plan`-mode project still admits the read-only tools but denies `edit` and `shell`.
+    let plan_orig_perm = state.projects.get("proj-a").unwrap().permission;
+    state
+        .projects
+        .set_permission(
+            "proj-a",
+            ProjectPermission {
+                mode: PermissionMode::Plan,
+                unattended_until: None,
+            },
+        )
+        .unwrap();
+    for (name, args) in &project_calls {
+        let res = prepare_admitted_worker_call(
+            &state,
+            &admin_auth,
+            name,
+            TargetSelector::Project("proj-a".into()),
+            args.clone(),
+        );
+        match *name {
+            "edit" | "shell" => {
+                let err = res.unwrap_err().to_string();
+                assert!(err.contains("plan mode"), "{name}: {err}");
+            }
+            _ => {
+                res.unwrap_or_else(|e| panic!("{name} must stay allowed in plan mode: {e}"));
+            }
+        }
+    }
+    state
+        .projects
+        .set_permission("proj-a", plan_orig_perm)
+        .unwrap();
+    w_a_ws.set_caps(ws_orig_caps);
 
     // Stale project binding: pause, permission change, and escape-policy change invalidate recheck.
     state
@@ -6523,7 +6655,7 @@ async fn s5_ctl_fleet_tool_and_tool_bound_end_to_end() {
     assert!(rec_old.lock().unwrap().is_empty());
 
     // Unrestricted external ctl token still rejects unknown/recursive/non-descriptor `worker_*`.
-    for bad in ["mystery", "fleet", "worker_ls"] {
+    for bad in ["mystery", "fleet", "worker_subagent", "worker_unknown"] {
         let r = ext
             .call(
                 "fleet/tool",
@@ -6533,11 +6665,54 @@ async fn s5_ctl_fleet_tool_and_tool_bound_end_to_end() {
         assert_eq!(r["error"]["code"], ERR_DENIED, "{bad}: {r}");
     }
 
-    // Legacy `ls` keeps using `harness/tool_call` on old workers, and rejects reserved keys.
+    // Every workspace tool is descriptor-backed: `ls`, `edit`, `shell` and `worker_search` never
+    // fall back to legacy `harness/tool_call` on an old worker and cost ZERO RPCs.
+    for (name, arguments) in [
+        ("ls", json!({ "path": "." })),
+        (
+            "edit",
+            json!({ "path": "a.rs", "old_text": "a", "new_text": "b" }),
+        ),
+        ("shell", json!({ "command": "id" })),
+        ("worker_search", json!({ "query": "x" })),
+    ] {
+        let r = ext
+            .call(
+                "fleet/tool",
+                json!({ "selector": "w-old", "name": name, "arguments": arguments }),
+            )
+            .await;
+        assert_eq!(r["error"]["code"], ERR_DENIED, "{name}: {r}");
+    }
+    assert!(rec_old.lock().unwrap().is_empty());
+
+    // Remote tools strictly decode their arguments: server-reserved keys are rejected before
+    // any worker is contacted.
+    for name in ["ls", "edit", "shell"] {
+        let r = ext
+            .call(
+                "fleet/tool",
+                json!({
+                    "selector": "w-old",
+                    "name": name,
+                    "arguments": { "project_root": "escape" }
+                }),
+            )
+            .await;
+        assert_eq!(r["error"]["code"], ERR_INVALID_PARAMS, "{name}: {r}");
+    }
+    assert!(rec_old.lock().unwrap().is_empty());
+
+    // Legacy `subagent` (until S6 part 2) keeps using `harness/tool_call` on old workers, and
+    // still rejects reserved keys.
     let r = ext
         .call(
             "fleet/tool",
-            json!({ "selector": "w-old", "name": "ls", "arguments": { "path": "." } }),
+            json!({
+                "selector": "w-old",
+                "name": "subagent",
+                "arguments": { "prompt": "hi" }
+            }),
         )
         .await;
     assert_eq!(r["result"]["ok"], 1, "{r}");
@@ -6547,12 +6722,13 @@ async fn s5_ctl_fleet_tool_and_tool_bound_end_to_end() {
             "fleet/tool",
             json!({
                 "selector": "w-old",
-                "name": "ls",
+                "name": "subagent",
                 "arguments": { "project_root": "escape" }
             }),
         )
         .await;
     assert_eq!(r["error"]["code"], ERR_INVALID_PARAMS, "{r}");
+    assert_eq!(rec_old.lock().unwrap().len(), 1);
 
     // Bound dispatch flow: external ctl denied, extra field rejected, internal main succeeds once,
     // replay denied, audit omits raw dispatch_id and redacts secrets.

@@ -1802,7 +1802,7 @@ Server-side target resolution, live caller-grant intersection, worker pinning, n
 - `pub struct AuthorizedWorkerTarget` — read-only getters: `worker_id`, `conn_id`, `project`, `action`, `lease`
 - `pub enum TargetSelector { Project(String), Worker(String), Fanout(String) }`
 - `pub struct InvocationAuthority` — server-trusted caller provenance (`principal`, `ctl_scope`, `bound_project_id`, `allow_worker_wide`, `lease_task_id`, `lease_id`, `main_origin`, `approval_receipt`) with `new` and `with_*` builders
-- `pub enum AdmittedTool { Remote(&'static RemoteSpec), Legacy { canonical_name: &'static str, action: &'static str } }`
+- `pub enum AdmittedTool { Remote(&'static RemoteSpec), Legacy { canonical_name: &'static str, action: &'static str } }` — all five workspace tools (`ls`, `read`, `edit`, `shell`, `search`; canonical name or `worker_<tool>` proxy name) are `Remote`; `Legacy` is reserved for `subagent` until S6 part 2 (it carries no lease capability, is never read-only, requires `Operator`, and cannot run with project confinement)
 - `pub struct PreparedWorkerCall` — read-only getters plus `with_timeout_ms`, `with_parallel`, `attach_approval_receipt`
 - `pub struct WorkerTargetOutcome` and `pub struct WorkerCallOutcome` (`any_failed: bool`, redacted `report: String`)
 
@@ -1817,7 +1817,7 @@ pub fn create_bound_dispatch(state: &FleetState, prepared: PreparedWorkerCall) -
 pub fn discard_bound_dispatch(state: &FleetState, dispatch_id: &str) -> bool;
 ```
 
-`fleet/tool` applies descriptor-first admission even for unrestricted or `scope: None` controllers (rejecting unknown tools, recursive `fleet`, and opted-out descriptors), routes remote descriptors strictly over `harness/tool_call_v1` (never falling back to `harness/tool_call`), preserves legacy routes for `ls`/`search`/`edit`/`shell`/`subagent`, redacts secrets before truncation/storage in audit/approval/history records, and includes `any_failed` in summary responses. `fleet/tool_bound` accepts only `{ "dispatch_id": "..." }` (`deny_unknown_fields`) from internal server agent controller tokens (`INTERNAL_MAIN_AGENT_TOKEN_ID` / `INTERNAL_ADMIN_AGENT_TOKEN_ID`), consumes the record atomically once, re-checks all live invariants immediately before send, and never records raw `dispatch_id` in audit logs.
+`fleet/tool` applies descriptor-first admission even for unrestricted or `scope: None` controllers (rejecting unknown tools, recursive `fleet`, and opted-out descriptors), routes remote descriptors strictly over `harness/tool_call_v1` (never falling back to `harness/tool_call`) — this covers all five workspace tools (`ls`/`read`/`edit`/`shell`/`search`) and `fleet/exec` (admitted as `shell`), so a worker without `scoped_tool_call` or without the advertised tool is denied with zero RPCs — keeps the legacy `harness/tool_call` route only for `subagent` (until S6 part 2), strictly decodes remote arguments (`deny_unknown_fields`, server-reserved keys rejected as invalid params), redacts secrets before truncation/storage in audit/approval/history records, and includes `any_failed` in summary responses. `fleet/tool_bound` accepts only `{ "dispatch_id": "..." }` (`deny_unknown_fields`) from internal server agent controller tokens (`INTERNAL_MAIN_AGENT_TOKEN_ID` / `INTERNAL_ADMIN_AGENT_TOKEN_ID`), consumes the record atomically once, re-checks all live invariants immediately before send, and never records raw `dispatch_id` in audit logs.
 
 ### fleet::store_util
 
@@ -2059,7 +2059,7 @@ pub fn warn_if_weak_secret(label: &str, secret: &str);
 
 - `SCOPE_ACTIONS` — Actions a scoped ctl token may be limited to.  `tool` covers only the read-only harness tools (`ls`, `read`, `search`); the mutating tools have their own actions (`edit`, `subagent`) and `shell` always requires `exec` (see `scope_check_action`), so a `tool`-scoped token can no longer write files or spawn subagents (G6).
 - `READ_ONLY_TOOL_NAMES` — Harness tool names considered read-only for the ctl `tool` action.
-- `action_for_tool` — Maps a harness tool name to the scope action it requires via `fleet/tool`. Remote-eligible migrated workspace descriptors (canonical name, alias, or `worker_`-prefixed proxy name) derive their action from `harness_core::tools::required_scope_action(spec.rule)`; opted-out descriptors and unknown tools fail closed to `"exec"` (and `admit_ctl_tool` rejects them outright).
+- `action_for_tool` — Maps a harness tool name to the scope action it requires via `fleet/tool`. Remote-eligible migrated workspace descriptors (canonical name, alias, or `worker_`-prefixed proxy name) derive their action from `harness_core::tools::required_scope_action(spec.rule)` (`ls`/`read`/`search` → `tool`, `edit` → `edit`, `shell` → `exec`); only `subagent` keeps an explicit `"subagent"` action until S6 part 2. Opted-out descriptors, non-descriptor `worker_*` names and unknown tools fail closed to `"exec"` (and `admit_ctl_tool` rejects them outright).
 
 #### LiveTokenGrant
 
