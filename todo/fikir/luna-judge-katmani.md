@@ -59,4 +59,38 @@ Todo maddeleri + ilgili git log → `{done: bool, missing: [string]}`; yalnızca
 ## Açık Sorular
 - Backend başına structured output desteği (codex-acp, agy, claude-agent-acp): şema zorlaması mı, "yalnız JSON" prompt + doğrulama + 1 yeniden deneme mi?
 - Gecikme bütçesi (ör. 3 sn) ve kota maliyeti; önbellek (aynı girdi → aynı karar).
-- Neon / Astra danışması + fast ajan taraması ile ek kullanım yerleri (2026-12-15 başlatıldı; sonuçlar bu dosyaya eklenecek).
+
+## Danışma Sonuçları (Neon + Astra, 2026-12-15)
+
+Ham raporlar: `docs/research/luna-judge-consult-2026-12-15.md` (her biri 4-5 fast ajanla ayrık tarama, salt okunur).
+
+### Ortak bulgular (ikisi de aynı şeyi söylüyor)
+- **Native structured output yok:** codex-acp / agy / claude-agent-acp / opencode backend'lerinde şema zorlaması yok → şema prompt'a gömülür, tüm yanıt katı JSON olarak parse edilir, `deny_unknown_fields` + sınırlı enum'lar, hata → anında fallback (en fazla 1 yeniden deneme, bütçe içinde).
+- **Serbest metin alanı yok:** `reason` / `hint` / `summary` gibi alanlar yapılandırılmış sınırı deler (Astra) → enum kodlar + açıklamayı Rust tarafı yerel olarak üretir. Bool / küçük enum tercih.
+- **#4 (Telegram durum):** v1'de luna cevap **yazmaz**; deterministik Türkçe şablon. Kanca: `crates/server/src/telegram/dispatch.rs` `ChatTarget::Main` dalı, `run_main_prompt`'tan önce (yetki ve kanal-token kontrollerinden sonra; onay yönlendirmesine dokunma). Ön filtre: medya yok, kısa (≤160 karakter), komut/yol/kod yok; açık durum ifadeleri deterministik yakalanır, luna yalnız belirsiz kalanlara. Şema: `{intent: "status"|"mixed"|"other", scope: "current"|"named"|"all"}`; iş kimliği deterministik çözülür. Veri: `MainAgentHub::status` (busy, pending_approvals, asks, queued) + handoff listesi + subagent/watchdog tabloları — **tüm nesneyi serileştirme**, sohbet/topic/proje görünürlüğünü ayrıca uygula. İlk aşama **gölge mod** (yanlış yakalama oranını ölç).
+- **#5 (rol seçimi):** Kanca: `harness-agent/src/tools/subagent/exec.rs` (dry-run'dan sonra, worker/yerel dallanmadan önce) → `prepare.rs` `select_role`. `role="auto"` şu an doğrulamada reddediliyor (`settings.rs`) → açık opt-in sentinel olarak eklenmeli. Şema (Astra): `{size: "small"|"medium"|"large", kind: "scan"|"implementation"|"design", parallelizable: bool}`; öneri eşlemesi Rust'ta (büyük + paralel + çok crate → coder MM + ayrık fast işçiler). Açık rol/backend/model/izin/hesap **asla** ezilmez; yalnız not eklenir. Ek işçi otomatik açılmaz. Fallback: mevcut seçim.
+- **Reddedilenler:** onay/RBAC/ACL/consent, hesap/kota/scope, sır tarama/redaksiyon, design-loop uzlaşma kapıları (luna sahte uzlaşma üretebilir), otomatik interrupt/preempt (yalnız öneri/düğme), handoff yeniden deneme kararı (yan etki tekrarı).
+- **Yeri:** `workflow-core` Sans-IO kalır (gerekirse `Effect`), `worker-lite` ACP'siz kalır. Neon: saf tipler + `trait Judge` `harness-core`'da, `AcpJudge` `harness-agent`'ta. Astra: hepsi `harness-agent::judge`, kapalı task/verdict enum'u. **Karar bekliyor.**
+- **Çağrı yolu:** `roles::resolve_role_with_eval` + kota yönlendirmesi, `oneshot` profiline benzer araçsız yürütme (plan modu, `allow_agent_tools=false`, MCP kapalı); normal subagent açma.
+- **Önbellek/bütçe/audit:** bellek içi LRU (`task + şema sürümü + model + redakte girdi hash'i`), TTL 30 sn–5 dk; canlı watchdog kararları önbelleğe alınmaz. Bütçe: etkileşimli 1,5–3 sn, arka plan 3–8 sn. Audit yalnız meta veri: `{task, verdict, fallback_reason, latency_ms, model, cache_hit, input_hash}`.
+
+### Riskler (yeni)
+- **Luna soğuk başlangıç (Neon):** `gpt-6-luna` yalnız codex'te ve confined codex için havuz yeniden kullanımı kapalı (`acp/mod.rs` `pool_reuse_allowed`) → her karar için yeni `codex-acp` süreci 3 sn bütçeyi kaçırır. Ya araçsız sıcak bir judge havuzu, ya da zaten havuzlu `fast` adayları (haiku, agy flash).
+- **`fast` ≠ luna (Astra):** Astra'nın 5 taramasının hepsi aday politikasıyla Haiku'ya gitti → backend başına gerçek gecikme, maliyet ve sınıflandırma doğruluğu ölçülmeden otomatik kısayol açılmamalı.
+- **Araç izolasyonu doğrulanmalı (Astra):** claude-agent-acp strict modda `ToolSearch` meta verisi görünüyor → boş araç kümesi zorlanmalı; codex/agy/opencode için yerel araçların gerçekten kapalı olduğu doğrulanmadan backend kullanılmamalı. Normal plan-yazma yönergesi judge prompt'undan çıkarılmalı.
+- **Özyineleme / fırtına (Neon):** judge çağrıları `is_judge_call` işareti taşır (watchdog/döngü/done/rol kararlarına girmez, derinlik sayacını artırmaz) + dakikalık devre kesici (açıkken anında fallback).
+- **Watchdog teslimi (Astra):** steer araç sonucuyla teslim ediliyor (`acp/callbacks.rs`) → kalıcı olarak takılı bir araç için ayrı bir bildirim yolu gerekir.
+- **#1 "bitti" kontrolü (Neon):** her tur sonunda çalıştırma; yalnız deterministik hata işaretleri (exit≠0, `FAILED`, `error[`) varsa, tur başına en fazla 1 steer.
+- **`<data>` kaçışı (Neon):** her yerde ASCII büyük/küçük harf duyarsız `escape_data_close`; `harness-core/src/inbox.rs` şu an yalnız küçük harf `</data>` kaçırıyor → ayrıca düzeltilmeli (küçük güvenlik bulgusu).
+- **Neovim (Neon):** `nvim_bridge/tab_methods.rs` `repl/steer`'i `Submit`'e eşliyor olabilir (`SubmitNow` değil) → doğrula.
+
+### Yeni kullanım yeri adayları (öneri sırası, hepsi yalnız öneri/annotasyon)
+1. **Handoff özeti (Neon, yüksek tasarruf):** temiz biten handoff için tam Main Agent turu yerine `{needs_main_turn: bool}`; false → tek satırlık deterministik özet. Fallback: tam tur.
+2. **Bozuk manager raporu (Astra):** `main_agent/workflow.rs` biçimsiz MM raporlarını hep başarısız sayıyor → `{needs_human: bool}`; başarısızlık korunur, yalnız "insana bak" teşhisi eklenir.
+3. **Bug tekrarı (Neon):** `server/bugs/store.rs` parmak izi kaçırınca aynı bileşendeki açık hatalar → `{duplicate_of, high_confidence}`; yalnız "olası tekrar" notu, rapor asla düşürülmez.
+4. **Design-loop tekrarlayan itiraz (Astra + Neon):** yeniden ifade edilmiş itirazlar çıkmazı kaçırıyor → `{repeat_of: index|null}`; yalnız UI'da "olası tekrar", uzlaşma kuralları değişmez.
+5. **Kapsam isteği tutarsızlığı (Astra):** `client/escalation.rs` scope isteğinde gerekçe ile gerçek hedef/erişim çelişiyor mu → `{mismatch: bool}`; yalnız sabit uyarı, asla onay önermez, render'ı geciktirmez.
+6. **Skill sıralaması (Neon) / bilgi bankası eşit skorlar (Astra):** Türkçe/çekimli tetikleyicileri kaçıran ASCII eşleşme veya BM25 beraberliği → en fazla 3 id önerisi; yalnız sıralama/işaret. (Astra: skill için tekrar eden gecikme değmez — düşük öncelik.)
+7. **Bilinmeyen hata sınıfı (Neon):** `harness-core/src/error.rs` `classify_error_text` → `Unknown` iken `{transient: bool}` yalnız yeniden deneme ipucu; auth/kota asla.
+8. **Shell risk rozeti (Neon):** yalnız politika zaten `Ask` iken `{risk: low|med|high}` rozeti; politikayı asla gevşetmez.
+9. **Kuyruktaki eski prompt (Neon):** tur bitince kuyruktaki mesaj zaten cevaplanmış mı → yalnız UI rozeti, otomatik silme yok.
