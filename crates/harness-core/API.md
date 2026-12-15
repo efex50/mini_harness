@@ -573,6 +573,8 @@ pub struct WorkerCaps {
     #[serde(default)]
     pub subdir: bool,
     #[serde(default)]
+    pub scoped_tool_call: bool,
+    #[serde(default)]
     pub scope: bool,
     #[serde(default)]
     pub tg_relay: bool,
@@ -740,6 +742,28 @@ pub struct ToolCallParams {
     pub exec_id: Option<String>,
 }
 ```
+
+### ScopedToolCallParams
+
+`METHOD_TOOL_PREFLIGHT_V1` is `harness/tool_preflight_v1`.
+`METHOD_TOOL_CALL_V1` is `harness/tool_call_v1`.
+Both use `ScopedToolCallParams` and return `{"output": String, "isError": bool}`.
+
+```rust
+#[serde(deny_unknown_fields)]
+pub struct ScopedToolCallParams {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    pub exec_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<crate::lease::LeaseRef>,
+}
+```
+
+`name` is the canonical inner tool name. The server supplies `exec_id`, the optional trusted relative project root, and the optional exact lease reference. Preflight checks admission without executing the tool or spending a lease use. Older capability frames decode `scoped_tool_call` as `false`.
 
 ### AdvisorPolicy
 
@@ -2083,6 +2107,7 @@ pub fn grant(
     now_unix: u64,
     now: Instant,
 ) -> anyhow::Result<Instant>;
+pub fn check(&self, capability: &str, reference: &LeaseRef, now: Instant) -> anyhow::Result<()>;
 pub fn authorize(
     &mut self,
     capability: &str,
@@ -2870,7 +2895,23 @@ Construct a guard with a canonicalizable root. Supply an attenuated scope for a 
 
 `ScopeGrantSpec::to_grant` caps TTL at 3600 s and rejects zero. `resolve_for_skill_write` requires explicit human approval from the caller. Directly constructing a `ScopeGrant` bypasses TTL conversion. Insert validates path, origin, IDs, budget and capacity (64). The scope implementation takes the roots lock before the grants lock for registration and insertion. Callers use public operations without acquiring locks. A clone shares state. An attenuated child has local storage and can consult live parent grants, sharing their use budget. Session-bound network/browser grants are handled through `NetGrant`, `BrowserGrant` and inherited policy limits. Off or unavailable effective ceilings can reject grants, and revocation invalidates descendant session grants.
 
-[Source](src/tools/mod.rs)
+### Remote workspace tools
+
+```rust
+pub struct RemoteSpec {
+    pub meta: &'static ToolMeta,
+    pub proxy_name: &'static str,
+    pub rule: WorkerRule,
+    pub validate: fn(serde_json::Value) -> Result<serde_json::Value, Denied>,
+}
+pub fn remote_workspace_tools() -> impl Iterator<Item = &'static RemoteSpec>;
+pub fn remote_workspace_tool(name: &str) -> Option<&'static RemoteSpec>;
+pub fn required_scope_action(rule: WorkerRule) -> &'static str;
+```
+
+The descriptor inventory generates these entries for tools that support `FleetWorker`, opt into project-remote execution and declare a worker rule consistent with their access class. Lookup accepts inner names, registered aliases and canonical `worker_` proxy names. `ReadPath` and `Traverse` require the token action `tool`, `EditPath` requires `edit`, and `Shell` requires `exec`. [Source](src/tools/workspace.rs)
+
+`WorkspaceGuard::confined_child` accepts a canonical directory under the parent root. The child starts with outside access disabled and an empty scope. It applies the parent secret policy to parent-relative paths alongside the child secret policy. `resolve_existing_with(raw, false)` checks path access without spending scope uses. [Source](src/tools/mod.rs)
 
 Related types in this crate include [`BrowserGrant`](#browsergrant), [`GitPolicy`](#gitpolicy), [`NetGrant`](#netgrant), [`NetMode`](#netmode), [`NetPolicy`](#netpolicy), [`PodmanLimits`](#podmanlimits), [`PodmanPolicy`](#podmanpolicy), [`SecretPolicy`](#secretpolicy).
 
@@ -3043,7 +3084,9 @@ pub fn has_active_grants(&self) -> bool;
 pub fn can_delegate(&self, canonical_path: &Path, access: ScopeAccess) -> bool;
 pub fn root(&self) -> &Path;
 pub fn allow_outside(&self) -> bool;
+pub fn confined_child(&self, root: &Path) -> anyhow::Result<Self>;
 pub fn resolve_existing(&self, raw: &str) -> anyhow::Result<PathBuf>;
+pub fn resolve_existing_with(&self, raw: &str, consume: bool) -> anyhow::Result<PathBuf>;
 pub fn resolve_for_write(&self, raw: &str) -> anyhow::Result<PathBuf>;
 pub fn resolve_for_skill_write(&self, raw: &str) -> anyhow::Result<PathBuf>;
 pub fn display_rel(&self, abs: &Path) -> String;

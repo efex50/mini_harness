@@ -302,6 +302,9 @@ pub struct WorkerCaps {
     /// Worker honors `RunTaskParams.subdir`.
     #[serde(default)]
     pub subdir: bool,
+    /// Worker implements the dedicated scoped workspace tool RPCs.
+    #[serde(default)]
+    pub scoped_tool_call: bool,
     /// Worker honors `RunTaskParams.scope_grants` and `scope/grant`.
     #[serde(default)]
     pub scope: bool,
@@ -444,6 +447,25 @@ pub struct WorkerView {
     pub token_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<WorkerHealth>,
+}
+
+pub const METHOD_TOOL_PREFLIGHT_V1: &str = "harness/tool_preflight_v1";
+pub const METHOD_TOOL_CALL_V1: &str = "harness/tool_call_v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedToolCallParams {
+    /// Canonical inner workspace tool name.
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    /// Server-generated execution identifier.
+    pub exec_id: String,
+    /// Trusted relative subdirectory under the worker root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<crate::lease::LeaseRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1680,7 +1702,32 @@ mod tests {
                 && !caps.remote_approval
                 && !caps.files
                 && !caps.upload
+                && !caps.scoped_tool_call
         );
+    }
+
+    #[test]
+    fn scoped_tool_call_params_are_strict() {
+        let raw = serde_json::json!({
+            "name": "read", "arguments": {"path": "file.txt"}, "exec_id": "exec1",
+            "project_root": "project",
+            "lease": {"lease_id": "l1", "principal": "user:alice", "task_id": "t1"}
+        });
+        let parsed: ScopedToolCallParams = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), raw);
+
+        let minimal = serde_json::json!({"name": "read", "exec_id": "exec1"});
+        let parsed: ScopedToolCallParams = serde_json::from_value(minimal).unwrap();
+        assert!(parsed.arguments.is_null());
+        assert!(parsed.project_root.is_none());
+        assert!(parsed.lease.is_none());
+
+        let mut with_extra = raw.clone();
+        with_extra["project_id"] = serde_json::json!("untrusted");
+        assert!(serde_json::from_value::<ScopedToolCallParams>(with_extra).is_err());
+        let mut missing_id = raw;
+        missing_id.as_object_mut().unwrap().remove("exec_id");
+        assert!(serde_json::from_value::<ScopedToolCallParams>(missing_id).is_err());
     }
 
     #[test]

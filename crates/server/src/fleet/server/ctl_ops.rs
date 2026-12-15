@@ -10,31 +10,47 @@ pub(super) fn scope_check_action(
     method: &str,
     params: &Value,
 ) -> Option<(i64, String)> {
+    if method == "fleet/tool" {
+        let raw_name = params.get("name").and_then(Value::as_str);
+        match raw_name {
+            Some(name) => {
+                // Descriptor-first admission applies to every caller, including unrestricted or
+                // `scope: None` controllers: unknown tools, recursive `fleet`, and opted-out
+                // descriptors are always denied and never fall back to legacy handling.
+                let admitted = match admit_ctl_tool(name) {
+                    Ok(admitted) => admitted,
+                    Err(denied) => return Some((ERR_DENIED, denied.to_string())),
+                };
+                let scope = scope?;
+                let canonical = admitted.canonical_name();
+                if !scope.allows_tool(canonical) {
+                    return Some((
+                        ERR_DENIED,
+                        format!("token scope does not permit tool `{canonical}`"),
+                    ));
+                }
+                let required = admitted.required_action();
+                if !scope.allows_action(required) {
+                    return Some((
+                        ERR_DENIED,
+                        format!(
+                            "token scope does not permit tool `{canonical}` (requires action `{required}`)"
+                        ),
+                    ));
+                }
+                return None;
+            }
+            None => {
+                let scope = scope?;
+                if !scope.tools.is_empty() || !scope.actions.is_empty() {
+                    return Some((ERR_DENIED, "missing tool name".to_string()));
+                }
+                return None;
+            }
+        }
+    }
     let scope = scope?;
     let raw_action = method.strip_prefix("fleet/")?;
-    if method == "fleet/tool" {
-        // G6: the required action is derived from the harness tool itself — `shell` needs
-        // `exec`, `edit` needs `edit`, `subagent` needs `subagent`, and only the read-only
-        // tools (`ls`/`read`/`search`) are covered by the `tool` action.
-        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-        if !scope.allows_tool(name) {
-            return Some((
-                ERR_DENIED,
-                format!("token scope does not permit tool `{}`", name.trim()),
-            ));
-        }
-        let required = crate::fleet::tokens::action_for_tool(name);
-        if !scope.allows_action(required) {
-            return Some((
-                ERR_DENIED,
-                format!(
-                    "token scope does not permit tool `{}` (requires action `{required}`)",
-                    name.trim()
-                ),
-            ));
-        }
-        return None;
-    }
     let action = match raw_action {
         "approve" => "prompt",
         "files_list" | "files_stat" | "files_read" => "files",
@@ -517,6 +533,68 @@ pub(super) struct FanoutWorkerOutcome {
     duration_ms: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundToolCallParams {
+    dispatch_id: String,
+}
+
+/// `fleet/tool_bound`: executes a pre-authorized, single-use server dispatch record.
+///
+/// Only internal server agent controller tokens may invoke this method; external controllers
+/// (even unscoped ones) are rejected, and unknown/extra fields are rejected by `deny_unknown_fields`.
+pub(super) async fn handle_ctl_tool_bound(
+    req: &IncomingRequest,
+    state: Arc<FleetState>,
+    ctl_rpc: RpcClient,
+    actor: &AuditActor,
+) -> std::result::Result<Value, (i64, String)> {
+    let caller_token_id = actor.token_id.as_deref().unwrap_or("");
+    let is_internal_main = constant_time_eq(
+        caller_token_id.as_bytes(),
+        INTERNAL_MAIN_AGENT_TOKEN_ID.as_bytes(),
+    );
+    let is_internal_admin = constant_time_eq(
+        caller_token_id.as_bytes(),
+        crate::fleet::tokens::INTERNAL_ADMIN_AGENT_TOKEN_ID.as_bytes(),
+    );
+    if !is_internal_main && !is_internal_admin {
+        return Err((
+            ERR_DENIED,
+            "fleet/tool_bound is restricted to internal server agents".to_string(),
+        ));
+    }
+
+    let parsed: BoundToolCallParams = serde_json::from_value(req.params.clone()).map_err(|e| {
+        (
+            ERR_INVALID_PARAMS,
+            format!("invalid bound tool params: {e}"),
+        )
+    })?;
+    if parsed.dispatch_id.trim().is_empty() {
+        return Err((ERR_INVALID_PARAMS, "missing `dispatch_id`".to_string()));
+    }
+
+    let prepared = state
+        .dispatch_records
+        .take(&parsed.dispatch_id, caller_token_id)
+        .map_err(|d| (ERR_DENIED, d.to_string()))?;
+
+    let req_id = serde_json::to_value(&req.id).unwrap_or(Value::Null);
+    let executed = execute_prepared_on_workers(
+        &state,
+        prepared,
+        Some(CtlFanoutSink {
+            ctl_rpc,
+            req_id,
+            actor: actor.clone(),
+        }),
+    )
+    .await
+    .map_err(|d| (ERR_DENIED, d.to_string()))?;
+    Ok(executed.summary_json)
+}
+
 pub(super) async fn handle_ctl_tool_fanout(
     req: &IncomingRequest,
     state: Arc<FleetState>,
@@ -532,7 +610,7 @@ pub(super) async fn handle_ctl_tool_fanout(
     let selector = Selector::parse(raw_sel).map_err(|e| (ERR_INVALID_PARAMS, e.to_string()))?;
 
     let is_exec = req.method == "fleet/exec";
-    let (tool_name, arguments, timeout_ms, kind, task_text) = if is_exec {
+    let (admitted, tool_name, arguments, timeout_ms, kind, task_text) = if is_exec {
         let command = req
             .params
             .get("command")
@@ -552,30 +630,57 @@ pub(super) async fn handle_ctl_tool_fanout(
                 .expect("object")
                 .insert("cwd".to_string(), json!(cwd));
         }
+        let admitted = admit_ctl_tool("shell").map_err(|d| (ERR_DENIED, d.to_string()))?;
         (
+            admitted,
             "shell".to_string(),
             args,
             timeout_ms,
             TaskKind::Exec,
-            command.to_string(),
+            redact_secrets(command),
         )
     } else {
         let parsed: ToolCallParams = serde_json::from_value(req.params.clone())
             .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid tool call params: {e}")))?;
+        let admitted = admit_ctl_tool(&parsed.name).map_err(|d| (ERR_DENIED, d.to_string()))?;
+        if let Some(scope) = scope {
+            let canonical = admitted.canonical_name();
+            if !scope.allows_tool(canonical) {
+                return Err((
+                    ERR_DENIED,
+                    format!("token scope does not permit tool `{canonical}`"),
+                ));
+            }
+            let required = admitted.required_action();
+            if !scope.allows_action(required) {
+                return Err((
+                    ERR_DENIED,
+                    format!(
+                        "token scope does not permit tool `{canonical}` (requires action `{required}`)"
+                    ),
+                ));
+            }
+        }
+        let normalized_args = validate_and_normalize_args(admitted, parsed.arguments)
+            .map_err(|d| (ERR_INVALID_PARAMS, d.to_string()))?;
         let timeout_ms = req
             .params
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .unwrap_or(30_000);
-        let text = format!("{} {}", parsed.name, parsed.arguments);
+        let canonical = admitted.canonical_name().to_string();
+        let redacted_args = redact_json_value(&normalized_args);
+        let text = redact_secrets(&format!("{canonical} {redacted_args}"));
         (
-            parsed.name,
-            parsed.arguments,
+            admitted,
+            canonical,
+            normalized_args,
             timeout_ms,
             TaskKind::Tool,
             text,
         )
     };
+    let is_remote = admitted.remote_spec().is_some();
 
     let parallel = req
         .params
@@ -584,7 +689,7 @@ pub(super) async fn handle_ctl_tool_fanout(
         .unwrap_or(state.cfg.max_parallel as u64)
         .clamp(1, state.cfg.max_parallel.max(1) as u64) as usize;
 
-    let matched = state.snapshot_workers(&selector);
+    let matched = state.matching_workers(&selector);
     if matched.is_empty() {
         return Err((
             ERR_NO_WORKERS,
@@ -593,6 +698,37 @@ pub(super) async fn handle_ctl_tool_fanout(
     }
     scope_check_workers(scope, &matched)?;
 
+    // Descriptor-backed remote workspace tools must NEVER fall back to legacy `harness/tool_call`.
+    if is_remote {
+        for worker in &matched {
+            if worker.is_draining() {
+                return Err((
+                    ERR_DENIED,
+                    format!("worker `{}` is draining", worker.info.id),
+                ));
+            }
+            let caps = worker.caps();
+            if !caps.tools.iter().any(|t| t == &tool_name) {
+                return Err((
+                    ERR_DENIED,
+                    format!(
+                        "worker `{}` does not advertise tool `{tool_name}`",
+                        worker.info.id
+                    ),
+                ));
+            }
+            if !caps.scoped_tool_call {
+                return Err((
+                    ERR_DENIED,
+                    format!(
+                        "worker `{}` does not support scoped tool calls (`{METHOD_TOOL_CALL_V1}`)",
+                        worker.info.id
+                    ),
+                ));
+            }
+        }
+    }
+
     let total = matched.len();
     let mut worker_ids: Vec<String> = matched.iter().map(|w| w.info.id.clone()).collect();
     worker_ids.sort();
@@ -600,14 +736,18 @@ pub(super) async fn handle_ctl_tool_fanout(
     let fan_id = format!("f-{}", state.task_seq.fetch_add(1, Ordering::Relaxed));
     let task_params = if is_exec {
         json!({
-            "cwd": req.params.get("cwd").and_then(Value::as_str),
+            "cwd": req
+                .params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(redact_secrets),
             "timeout_ms": timeout_ms,
             "parallel": parallel,
         })
     } else {
         json!({
             "name": tool_name,
-            "arguments": arguments,
+            "arguments": redact_json_value(&arguments),
         })
     };
     let mut rec = TaskRecord::start(
@@ -642,6 +782,35 @@ pub(super) async fn handle_ctl_tool_fanout(
         join_set.spawn(async move {
             let _fan_permit = fan_permit;
             let started = Instant::now();
+            if is_remote
+                && (worker.is_draining()
+                    || !state_clone
+                        .worker(&worker.info.id)
+                        .is_some_and(|live| live.conn_id == worker.conn_id))
+            {
+                let msg = "worker is draining or connection changed".to_string();
+                let _ = ctl_rpc_clone
+                    .notify(
+                        "fleet/result",
+                        json!({
+                            "req": req_id_clone,
+                            "worker": worker.info.id,
+                            "status": "offline",
+                            "output": msg,
+                            "isError": true,
+                            "exitCode": Value::Null,
+                            "duration_ms": 0,
+                        }),
+                    )
+                    .await;
+                return FanoutWorkerOutcome {
+                    worker: worker.info.id.clone(),
+                    status: "offline",
+                    output: msg,
+                    exit_code: None,
+                    duration_ms: 0,
+                };
+            }
             let Ok(_inflight_permit) = worker.inflight.clone().try_acquire_owned() else {
                 let msg = "worker busy (max_inflight reached)".to_string();
                 let _ = ctl_rpc_clone
@@ -672,9 +841,60 @@ pub(super) async fn handle_ctl_tool_fanout(
                 state_clone.task_seq.fetch_add(1, Ordering::Relaxed),
                 random_hex(8)
             );
-            let main_exec_guard = (is_main_actor_clone && tool_name_clone == "shell").then(|| {
-                state_clone.register_main_tool_exec(&exec_id, &worker.info.id, worker.conn_id)
-            });
+            let main_exec_guard =
+                (is_main_actor_clone && (is_remote || tool_name_clone == "shell")).then(|| {
+                    state_clone.register_main_tool_exec(&exec_id, &worker.info.id, worker.conn_id)
+                });
+
+            let rpc_call = if is_remote {
+                let scoped = ScopedToolCallParams {
+                    name: tool_name_clone.clone(),
+                    arguments: args_clone,
+                    exec_id: exec_id.clone(),
+                    project_root: None,
+                    lease: None,
+                };
+                match serde_json::to_value(&scoped) {
+                    Ok(params) => Some((METHOD_TOOL_CALL_V1, params)),
+                    Err(err) => {
+                        drop(main_exec_guard);
+                        let msg =
+                            redact_secrets(&format!("failed to encode scoped tool params: {err}"));
+                        let duration_ms = started.elapsed().as_millis() as u64;
+                        let _ = ctl_rpc_clone
+                            .notify(
+                                "fleet/result",
+                                json!({
+                                    "req": req_id_clone,
+                                    "worker": worker.info.id,
+                                    "status": "failed",
+                                    "output": msg,
+                                    "isError": true,
+                                    "exitCode": Value::Null,
+                                    "duration_ms": duration_ms,
+                                }),
+                            )
+                            .await;
+                        return FanoutWorkerOutcome {
+                            worker: worker.info.id.clone(),
+                            status: "failed",
+                            output: msg,
+                            exit_code: None,
+                            duration_ms,
+                        };
+                    }
+                }
+            } else {
+                Some((
+                    "harness/tool_call",
+                    json!({
+                        "name": tool_name_clone,
+                        "arguments": args_clone,
+                        "exec_id": exec_id,
+                    }),
+                ))
+            };
+            let (rpc_method, rpc_params) = rpc_call.expect("rpc call constructed above");
 
             let call_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
             // A pending human approval on this worker connection extends the deadline
@@ -684,14 +904,7 @@ pub(super) async fn handle_ctl_tool_fanout(
                     &worker.info.id,
                     worker.conn_id,
                     call_timeout,
-                    worker.rpc.request(
-                        "harness/tool_call",
-                        json!({
-                            "name": tool_name_clone,
-                            "arguments": args_clone,
-                            "exec_id": exec_id,
-                        }),
-                    ),
+                    worker.rpc.request(rpc_method, rpc_params),
                 )
                 .await;
             drop(main_exec_guard);
@@ -703,7 +916,11 @@ pub(super) async fn handle_ctl_tool_fanout(
                         .and_then(Value::as_str)
                         .map(ToString::to_string)
                         .unwrap_or_else(|| val.to_string());
-                    let mut is_error = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    let mut is_error = if is_remote {
+                        val.get("isError").and_then(Value::as_bool).unwrap_or(true)
+                    } else {
+                        val.get("isError").and_then(Value::as_bool).unwrap_or(false)
+                    };
                     let exit_code = if tool_name_clone == "shell" {
                         val.get("exitCode")
                             .and_then(Value::as_i64)
@@ -738,10 +955,9 @@ pub(super) async fn handle_ctl_tool_fanout(
                 Err(_) => ("timeout", "tool call timed out".to_string(), true, None),
             };
 
-            // G11 (neon review): the raw `fleet/tool` output stays unmodified here so
-            // programmatic ctl callers get faithful data (transport caps still apply);
-            // the untrusted banner + size cap are applied at the LLM boundary in
-            // admin/agent.rs, covering both tool and exec output.
+            // Redact secrets on outward notifications and persisted task history while keeping
+            // programmatic controller framing intact (no untrusted LLM banner/cap here).
+            let safe_output = redact_secrets(&output);
 
             let duration_ms = started.elapsed().as_millis() as u64;
             let _ = ctl_rpc_clone
@@ -751,7 +967,7 @@ pub(super) async fn handle_ctl_tool_fanout(
                         "req": req_id_clone,
                         "worker": worker.info.id,
                         "status": status,
-                        "output": output,
+                        "output": safe_output,
                         "isError": is_error,
                         "exitCode": exit_code,
                         "duration_ms": duration_ms,
@@ -762,7 +978,7 @@ pub(super) async fn handle_ctl_tool_fanout(
             FanoutWorkerOutcome {
                 worker: worker.info.id.clone(),
                 status,
-                output,
+                output: safe_output,
                 exit_code,
                 duration_ms,
             }
@@ -810,7 +1026,14 @@ pub(super) async fn handle_ctl_tool_fanout(
     }
 
     worker_results.sort_by(|a, b| a.worker.cmp(&b.worker));
-    let final_status = if ok_count == total {
+    let any_failed = total == 0
+        || ok_count < total
+        || failed_count > 0
+        || denied_count > 0
+        || busy_count > 0
+        || timeout_count > 0
+        || offline_count > 0;
+    let final_status = if ok_count == total && !any_failed {
         "ok"
     } else if ok_count == 0 {
         "failed"
@@ -847,5 +1070,6 @@ pub(super) async fn handle_ctl_tool_fanout(
         "busy": busy_count,
         "timeout": timeout_count,
         "offline": offline_count,
+        "any_failed": any_failed,
     }))
 }

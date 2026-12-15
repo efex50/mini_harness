@@ -107,6 +107,20 @@ pub struct ActiveLease {
     pub uses: u32,
 }
 
+impl ActiveLease {
+    fn permits(&self, capability: &str, reference: Option<&LeaseRef>, now: Instant) -> bool {
+        self.deadline > now
+            && self.lease.capability == capability
+            && self.lease.scope.is_none()
+            && self.lease.max_uses.is_none_or(|max| self.uses < max)
+            && reference.is_none_or(|r| {
+                r.lease_id == self.lease.lease_id
+                    && r.task_id == self.lease.task_id
+                    && r.principal == self.lease.principal
+            })
+    }
+}
+
 /// Outcome of a successful [`LeaseStore::authorize`].
 #[derive(Debug, Clone)]
 pub struct LeaseUse {
@@ -215,6 +229,22 @@ impl LeaseStore {
         Ok(deadline)
     }
 
+    /// Checks a live capability lease by exact reference without spending a use.
+    pub fn check(
+        &self,
+        capability: &str,
+        reference: &LeaseRef,
+        now: Instant,
+    ) -> anyhow::Result<()> {
+        self.by_task
+            .get(&reference.task_id)
+            .into_iter()
+            .flatten()
+            .any(|active| active.permits(capability, Some(reference), now))
+            .then_some(())
+            .ok_or_else(|| anyhow!("no active lease for `{capability}`"))
+    }
+
     /// Consumes one use of a live lease for `capability`. With a `reference`, task, principal
     /// and lease id must all match exactly.
     pub fn authorize(
@@ -227,16 +257,7 @@ impl LeaseStore {
             .by_task
             .values_mut()
             .flatten()
-            .filter(|a| {
-                a.deadline > now && a.lease.capability == capability && a.lease.scope.is_none()
-            })
-            .filter(|a| {
-                reference.is_none_or(|r| {
-                    r.lease_id == a.lease.lease_id
-                        && r.task_id == a.lease.task_id
-                        && r.principal == a.lease.principal
-                })
-            })
+            .filter(|a| a.permits(capability, reference, now))
             .min_by_key(|a| a.deadline)
             .ok_or_else(|| anyhow!("no active lease for `{capability}`"))?;
         found.uses = found.uses.saturating_add(1);
@@ -459,6 +480,39 @@ mod tests {
         r.principal = "user:alice".into();
         r.task_id = "t2".into();
         assert!(s.authorize("shell", Some(&r), now).is_err());
+    }
+
+    #[test]
+    fn exact_check_preserves_uses_and_rejects_unavailable_leases() {
+        let mut store = LeaseStore::new();
+        let now = Instant::now();
+        let mut limited = lease("l1", "t1", "files.read");
+        limited.max_uses = Some(1);
+        let deadline = grant(&mut store, limited, now).unwrap();
+        grant(&mut store, lease("l2", "t2", "files.read"), now).unwrap();
+        let mut reference = LeaseRef {
+            task_id: "t2".into(),
+            principal: "user:alice".into(),
+            lease_id: "l1".into(),
+        };
+        assert!(store.check("files.read", &reference, now).is_err());
+        reference.task_id = "t1".into();
+        assert!(store.check("files.read", &reference, deadline).is_err());
+        assert!(store.check("files.read", &reference, now).is_ok());
+        assert!(store.check("files.read", &reference, now).is_ok());
+        assert!(
+            store
+                .authorize("files.read", Some(&reference), now)
+                .unwrap()
+                .exhausted
+        );
+        assert!(store.check("files.read", &reference, now).is_err());
+
+        reference.task_id = "t2".into();
+        reference.lease_id = "l2".into();
+        assert!(store.check("files.read", &reference, now).is_ok());
+        store.revoke("l2").unwrap();
+        assert!(store.check("files.read", &reference, now).is_err());
     }
 
     #[test]

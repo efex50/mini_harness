@@ -216,6 +216,7 @@ struct HostSecretsFile {
 pub struct SecretPolicy {
     deny: Vec<SecretPattern>,
     allow: Vec<SecretPattern>,
+    parent: Option<(PathBuf, std::sync::Arc<SecretPolicy>)>,
 }
 
 impl Default for SecretPolicy {
@@ -240,6 +241,7 @@ impl SecretPolicy {
         Self {
             deny,
             allow: Vec::new(),
+            parent: None,
         }
     }
 
@@ -346,6 +348,10 @@ impl SecretPolicy {
         }
     }
 
+    pub(super) fn inherit(&mut self, root: PathBuf, policy: std::sync::Arc<Self>) {
+        self.parent = Some((root, policy));
+    }
+
     /// Returns `true` when `path` matches the secret deny-list and is not explicitly exempted by
     /// a host-owned `allow` override.
     pub fn is_secret(&self, workspace_root: &Path, path: &Path) -> bool {
@@ -357,6 +363,12 @@ impl SecretPolicy {
         // Harness credential directories are never allow-listed.
         if crate::paths::is_account_path(path) || crate::paths::is_telegram_path(path) {
             return Some("**/accounts/**");
+        }
+
+        if let Some((root, parent)) = &self.parent
+            && let Some(pattern) = parent.matched_pattern(root, path)
+        {
+            return Some(pattern);
         }
 
         let rel_segments: Option<Vec<String>> =

@@ -50,6 +50,75 @@ struct Cli {
 }
 
 #[test]
+fn remote_specs_are_gated_by_surface_opt_in_and_access() {
+    let rules = [
+        (WorkerRule::ReadPath, AccessClass::Read, "tool"),
+        (WorkerRule::Traverse, AccessClass::Read, "tool"),
+        (WorkerRule::EditPath, AccessClass::Write, "edit"),
+        (WorkerRule::Shell, AccessClass::Execute, "exec"),
+    ];
+    for (rule, expected, action) in rules {
+        assert_eq!(required_scope_action(rule), action);
+        for access in [AccessClass::Read, AccessClass::Write, AccessClass::Execute] {
+            assert_eq!(
+                remote_rule(&[WorkspaceSurface::FleetWorker], true, Some(rule), access),
+                (access == expected).then_some(rule),
+            );
+        }
+        assert_eq!(
+            remote_rule(&[WorkspaceSurface::Cli], true, Some(rule), expected),
+            None
+        );
+        assert_eq!(
+            remote_rule(
+                &[WorkspaceSurface::FleetWorker],
+                false,
+                Some(rule),
+                expected
+            ),
+            None,
+        );
+        assert_eq!(
+            remote_rule(&[WorkspaceSurface::FleetWorker], true, None, expected),
+            None
+        );
+    }
+}
+
+#[test]
+fn remote_inventory_uses_unique_static_names() {
+    let specs = build_remote_specs(WORKSPACE_TOOL_DESCRIPTORS).unwrap();
+    assert_eq!(specs.len(), 1);
+    let read = remote_workspace_tools().next().unwrap();
+    assert_eq!(specs[0].proxy_name, read.proxy_name);
+    assert_eq!(read.meta.name, "read");
+    assert_eq!(read.proxy_name, "worker_read");
+    assert_eq!(read.rule, WorkerRule::ReadPath);
+    assert!(std::ptr::eq(remote_workspace_tool("read").unwrap(), read));
+    assert!(std::ptr::eq(
+        remote_workspace_tool("worker_read").unwrap(),
+        read
+    ));
+    assert_eq!(
+        (read.validate)(json!({"path": "a.txt"})).unwrap(),
+        json!({"path": "a.txt"})
+    );
+    assert!((read.validate)(json!({"path": "a.txt", "exec_id": "injected"})).is_err());
+    for name in [
+        "read_upper",
+        "read-up",
+        "ls",
+        "edit",
+        "search",
+        "shell",
+        "worker_shell",
+    ] {
+        assert!(remote_workspace_tool(name).is_none(), "{name}");
+    }
+    assert!(build_remote_specs([&WORKSPACE_TOOL_DESCRIPTORS[0]; 2]).is_none());
+}
+
+#[test]
 fn read_schema_matches_wire_contract() {
     let schema = core_tool_schemas()
         .into_iter()

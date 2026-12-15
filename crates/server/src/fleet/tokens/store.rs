@@ -340,6 +340,110 @@ impl TokenStore {
             .is_some_and(|r| r.status == TokenStatus::Revoked)
     }
 
+    /// Returns a live, secret-free grant snapshot for managed token `id`, if it exists.
+    pub fn live_managed_grant(&self, id: &str) -> Option<LiveTokenGrant> {
+        self.live_managed_grant_at(id, now_secs())
+    }
+
+    /// Like [`Self::live_managed_grant`] with an explicit clock (unix seconds), for tests.
+    pub fn live_managed_grant_at(&self, id: &str, now: u64) -> Option<LiveTokenGrant> {
+        let inner = self.inner.lock().expect("token store lock poisoned");
+        let rec = inner.records.get(id)?;
+        let active = rec.status == TokenStatus::Active && rec.expires_at.is_none_or(|e| now < e);
+        Some(LiveTokenGrant {
+            token_id: rec.id.clone(),
+            token_name: rec.name.clone(),
+            role: rec.role,
+            active,
+            scope: rec.scope.clone(),
+            admin_level: rec.admin_level,
+        })
+    }
+
+    /// Re-verifies caller provenance for remote worker dispatch: fails closed on missing,
+    /// internal (`internal:*`), revoked, frozen, expired, or unrecognized principals.
+    ///
+    /// Returns `Ok(Some(grant))` for an active managed token, or `Ok(None)` for a recognized
+    /// active non-managed principal (`cli:admin`, active `cli:ctl`/`cli:legacy`, `tg:<id>`,
+    /// `open:ctl`).
+    pub fn verify_principal_token(
+        &self,
+        token_id: &str,
+    ) -> Result<Option<LiveTokenGrant>, &'static str> {
+        self.verify_principal_token_at(token_id, now_secs())
+    }
+
+    /// Like [`Self::verify_principal_token`] with an explicit clock (unix seconds), for tests.
+    pub fn verify_principal_token_at(
+        &self,
+        token_id: &str,
+        now: u64,
+    ) -> Result<Option<LiveTokenGrant>, &'static str> {
+        let id = token_id.trim();
+        if id.is_empty() || id.starts_with("internal:") || id == "main-inbox" {
+            return Err("missing or disallowed caller provenance");
+        }
+        let inner = self.inner.lock().expect("token store lock poisoned");
+        match id {
+            "cli:admin" => return Ok(None),
+            "cli:ctl" => {
+                return match inner.cli_ctl.as_ref() {
+                    Some(e) if e.status == TokenStatus::Active => Ok(None),
+                    Some(_) => Err("token_frozen"),
+                    None => Err("token_not_found"),
+                };
+            }
+            "cli:legacy" => {
+                return match inner.cli_legacy.as_ref() {
+                    Some(e) if e.status == TokenStatus::Active => Ok(None),
+                    Some(_) => Err("token_frozen"),
+                    None => Err("token_not_found"),
+                };
+            }
+            "cli:worker" => return Err("worker token cannot invoke worker tools"),
+            "open:ctl" => {
+                let has_ctl_auth = inner.cli_ctl.is_some()
+                    || inner.cli_legacy.is_some()
+                    || inner.records.values().any(|r| r.role == Role::Ctl);
+                return if has_ctl_auth {
+                    Err("open mode disabled")
+                } else {
+                    Ok(None)
+                };
+            }
+            _ => {}
+        }
+        if let Some(rest) = id.strip_prefix("tg:") {
+            return if !rest.is_empty() {
+                Ok(None)
+            } else {
+                Err("invalid telegram principal")
+            };
+        }
+        if let Some(rec) = inner.records.get(id) {
+            match rec.status {
+                TokenStatus::Active => {}
+                TokenStatus::Frozen => return Err("token_frozen"),
+                TokenStatus::Revoked => return Err("token_revoked"),
+            }
+            if rec.expires_at.is_some_and(|e| now >= e) {
+                return Err("token_expired");
+            }
+            return Ok(Some(LiveTokenGrant {
+                token_id: rec.id.clone(),
+                token_name: rec.name.clone(),
+                role: rec.role,
+                active: true,
+                scope: rec.scope.clone(),
+                admin_level: rec.admin_level,
+            }));
+        }
+        if id.starts_with("tk_") {
+            return Err("token_not_found");
+        }
+        Err("unrecognized caller provenance")
+    }
+
     /// Creates a new managed token for `role`, persists it atomically, and returns the
     /// one-time plaintext wire secret (`mht_<id>_<64hex>`).
     pub fn create(&self, name: &str, role: Role) -> anyhow::Result<CreatedToken> {

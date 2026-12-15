@@ -125,8 +125,18 @@ Persistent reconnect loop. Returns an exit code (`0` drained shutdown, `75` upda
 `130` second signal, `WORKER_RESTART_EXIT_CODE` for restart). Errors: invalid worker id, `--pair`
 without TLS, invalid/failed policy load, I/O and identity errors. Advertises tools, prompt
 (`acp`+`allow_prompt`), limits, remote control, exec stream, shell/resume, introspection, remote
-approval (`ask`), sessions (`acp`+history), files, upload, Ed25519, configure; `subdir` always,
-`scope`/`skills` only with `acp`.
+approval (`ask`), sessions (`acp`+history), files, upload, Ed25519 and configure.
+Both builds advertise `subdir` and `scoped_tool_call`. The `acp` feature enables `scope` and `skills`.
+
+### Scoped workspace calls
+
+Both builds answer `harness/tool_preflight_v1` and `harness/tool_call_v1` with the
+[scoped request contract](../harness-core/API.md#scopedtoolcallparams). The request names a
+canonical remote workspace tool. The worker confines execution to the requested project directory
+or worker root and applies the tool allowlist, inherited secret rules, local policy and permission
+mode. Preflight returns empty output on success and spends no lease use. Calls in `ask` mode
+request approval using the server-issued execution ID. The worker checks current authority
+before executing and spends one use of the exact lease when needed or supplied.
 
 ```rust
 pub enum MaxProjectEscape { None, Read, Write } // Default = None

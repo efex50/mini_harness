@@ -2368,6 +2368,340 @@ async fn rpc_err(peer: &RpcClient, method: &str, params: Value) -> String {
     }
 }
 
+fn scoped_read(project_root: &str, path: &str) -> Value {
+    json!({
+        "name": "read",
+        "arguments": { "path": path },
+        "exec_id": "scoped-read",
+        "project_root": project_root,
+    })
+}
+
+#[tokio::test]
+async fn scoped_tool_confines_reads_and_inherits_secret_policy() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("project")).unwrap();
+    std::fs::create_dir(root.join(".mini_harness")).unwrap();
+    std::fs::write(
+        root.join(".mini_harness/secrets.json"),
+        r#"{"deny":["project/custom.txt"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("project/.mini_harness")).unwrap();
+    std::fs::write(
+        root.join("project/.mini_harness/secrets.json"),
+        r#"{"deny":["child-only.txt"]}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("file.txt"), "worker-root sentinel").unwrap();
+    let token = "mht_scopedToolRedactionSentinel123456789";
+    std::fs::write(
+        root.join("project/file.txt"),
+        format!("project sentinel\n{token}"),
+    )
+    .unwrap();
+    for name in ["custom.txt", "child-only.txt", ".env"] {
+        std::fs::write(root.join("project").join(name), "secret sentinel").unwrap();
+    }
+
+    let outside = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(outside.path(), root.join("outside-project")).unwrap();
+        symlink(root.join("project"), root.join("aliased-project")).unwrap();
+        symlink(root.join("file.txt"), root.join("project/escape.txt")).unwrap();
+    }
+
+    let mut cfg = test_worker_config(root.clone(), PermissionMode::AutoRead);
+    cfg.allow_outside_workspace = true;
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    let request = scoped_read("project", "file.txt");
+    let preflight = peer
+        .request(METHOD_TOOL_PREFLIGHT_V1, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(preflight, json!({"output": "", "isError": false}));
+    let result = peer.request(METHOD_TOOL_CALL_V1, request).await.unwrap();
+    assert_eq!(result["isError"], false, "{result}");
+    let output = result["output"].as_str().unwrap();
+    assert!(output.contains("project sentinel"));
+    assert!(!output.contains("worker-root sentinel"));
+    assert!(!output.contains(token));
+    assert!(output.contains("[REDACTED]"));
+
+    for (request, expected) in [
+        (scoped_read("project", "custom.txt"), "secret file"),
+        (scoped_read("project", "child-only.txt"), "secret file"),
+        (scoped_read("project", ".env"), "secret file"),
+        (
+            scoped_read("project", "../file.txt"),
+            "escapes workspace root",
+        ),
+        (
+            scoped_read("project", root.join("file.txt").to_str().unwrap()),
+            "escapes workspace root",
+        ),
+        (
+            scoped_read("project/../project", "file.txt"),
+            "relative path",
+        ),
+        (
+            scoped_read(root.to_str().unwrap(), "file.txt"),
+            "relative path",
+        ),
+        (scoped_read("project", "."), "regular file"),
+    ] {
+        for method in [METHOD_TOOL_PREFLIGHT_V1, METHOD_TOOL_CALL_V1] {
+            let result = peer.request(method, request.clone()).await.unwrap();
+            assert_eq!(result["isError"], true, "{result}");
+            assert!(
+                result["output"].as_str().unwrap().contains(expected),
+                "{result}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    for (request, expected) in [
+        (scoped_read("outside-project", "file.txt"), "escapes"),
+        (scoped_read("project", "escape.txt"), "escapes"),
+        (
+            scoped_read("aliased-project", "file.txt"),
+            "different directory",
+        ),
+    ] {
+        let result = peer.request(METHOD_TOOL_CALL_V1, request).await.unwrap();
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(
+            result["output"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+    }
+    drop(outside);
+    task.abort();
+}
+
+#[tokio::test]
+async fn scoped_tool_rejects_invalid_frames_and_respects_allowlist() {
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("file.txt"), "sample").unwrap();
+    let mut cfg = test_worker_config(work.path().to_path_buf(), PermissionMode::AutoRead);
+    cfg.allow_tools = Some(vec!["ls".into()]);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    let base = scoped_read(".", "file.txt");
+    let blocked = peer
+        .request(METHOD_TOOL_PREFLIGHT_V1, base.clone())
+        .await
+        .unwrap();
+    assert_eq!(blocked["isError"], true, "{blocked}");
+
+    for name in [
+        "worker_read",
+        "ls",
+        "search",
+        "edit",
+        "shell",
+        "fleet",
+        "unknown",
+    ] {
+        let mut invalid = base.clone();
+        invalid["name"] = json!(name);
+        let result = peer.request(METHOD_TOOL_CALL_V1, invalid).await.unwrap();
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("canonical remote workspace tool"),
+            "{result}"
+        );
+    }
+    let mut extra = base;
+    extra["scope_grants"] = json!([]);
+    let result = peer.request(METHOD_TOOL_PREFLIGHT_V1, extra).await.unwrap();
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["output"].as_str().unwrap().contains("unknown field"),
+        "{result}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn scoped_tool_preflight_preserves_exact_lease_and_execution_spends_one_use() {
+    let (_work, state, cfg, _root) = policy_config(BASE_POLICY);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    let mut lease = test_lease("r1", "t1", "files.read");
+    lease["max_uses"] = json!(1);
+    peer.request("worker/lease_grant", lease).await.unwrap();
+    peer.request("worker/lease_grant", test_lease("r2", "t2", "files.read"))
+        .await
+        .unwrap();
+
+    let mut request = scoped_read("pub", "a.txt");
+    let result = peer
+        .request(METHOD_TOOL_CALL_V1, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("exact lease reference")
+    );
+
+    request["lease"] = json!({"task_id": "t2", "principal": "user:alice", "lease_id": "r1"});
+    let result = peer
+        .request(METHOD_TOOL_PREFLIGHT_V1, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(result["isError"], true, "{result}");
+
+    request["lease"]["task_id"] = json!("t1");
+    let mut denied_path = request.clone();
+    denied_path["arguments"]["path"] = json!("secret.txt");
+    let result = peer
+        .request(METHOD_TOOL_CALL_V1, denied_path)
+        .await
+        .unwrap();
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["output"].as_str().unwrap().contains("local policy"),
+        "{result}"
+    );
+
+    for _ in 0..2 {
+        let result = peer
+            .request(METHOD_TOOL_PREFLIGHT_V1, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"output": "", "isError": false}));
+    }
+    let mut second = request.clone();
+    second["exec_id"] = json!("scoped-read-2");
+    let (first, second) = tokio::join!(
+        peer.request(METHOD_TOOL_CALL_V1, request.clone()),
+        peer.request(METHOD_TOOL_CALL_V1, second),
+    );
+    let results = [first.unwrap(), second.unwrap()];
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result["isError"] == false)
+            .count(),
+        1
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result["output"].as_str().unwrap().contains("hello"))
+    );
+
+    let exhausted = peer
+        .request(METHOD_TOOL_PREFLIGHT_V1, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(exhausted["isError"], true, "{exhausted}");
+    request["lease"] = json!({"task_id": "t2", "principal": "user:alice", "lease_id": "r2"});
+    peer.request("worker/lease_revoke", json!({"lease_id": "r2"}))
+        .await
+        .unwrap();
+    let revoked = peer.request(METHOD_TOOL_CALL_V1, request).await.unwrap();
+    assert_eq!(revoked["isError"], true, "{revoked}");
+    let audit = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
+    assert_eq!(audit.matches("\"lease_used\"").count(), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn scoped_tool_rechecks_lease_after_approval() {
+    let (_work, _state, mut cfg, _root) = policy_config(BASE_POLICY);
+    cfg.permission = PermissionMode::Ask;
+    let (peer, mut requests, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+    peer.request("worker/lease_grant", test_lease("r1", "t1", "files.read"))
+        .await
+        .unwrap();
+    let mut request = scoped_read("pub", "a.txt");
+    request["lease"] = json!({"task_id": "t1", "principal": "user:alice", "lease_id": "r1"});
+    let result = peer
+        .request(METHOD_TOOL_PREFLIGHT_V1, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(requests.try_recv().is_err());
+
+    let call = {
+        let peer = peer.clone();
+        tokio::spawn(async move { peer.request(METHOD_TOOL_CALL_V1, request).await.unwrap() })
+    };
+    let approval = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(approval.method, "fleet/permission_request");
+    assert_eq!(approval.params["task_id"], "exec:scoped-read");
+    peer.request("worker/lease_revoke", json!({"lease_id": "r1"}))
+        .await
+        .unwrap();
+    approval
+        .responder
+        .ok(json!({"decision": "allow"}))
+        .await
+        .unwrap();
+    let result = call.await.unwrap();
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("no active lease"),
+        "{result}"
+    );
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scoped_tool_rejects_project_replacement_during_approval() {
+    let work = tempfile::tempdir().unwrap();
+    let project = work.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("file.txt"), "original file").unwrap();
+    let cfg = test_worker_config(work.path().to_path_buf(), PermissionMode::Ask);
+    let (peer, mut requests, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+    let call = tokio::spawn(async move {
+        peer.request(METHOD_TOOL_CALL_V1, scoped_read("project", "file.txt"))
+            .await
+            .unwrap()
+    });
+    let approval = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(approval.method, "fleet/permission_request");
+    std::fs::rename(&project, work.path().join("original")).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("file.txt"), "replaced file").unwrap();
+    approval
+        .responder
+        .ok(json!({"decision": "allow"}))
+        .await
+        .unwrap();
+    let result = call.await.unwrap();
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("project root changed"),
+        "{result}"
+    );
+    task.abort();
+}
+
 #[tokio::test]
 async fn policy_denies_free_access_and_gates_paths_with_leases() {
     let (_work, state, cfg, _root) = policy_config(BASE_POLICY);

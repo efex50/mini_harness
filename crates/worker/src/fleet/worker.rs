@@ -41,14 +41,14 @@ use crate::fleet::proto::{
     ExecCancelParams, ExecStreamParams, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES,
     FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS, FILE_UPLOAD_MAX_BYTES,
     FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams, FileReadParams,
-    FileStatParams, FileWriteParams, FirstLine, LogLine, PAIR_AUTH_TRANSCRIPT_ID,
-    PAIR_CODE_TTL_SECS, PAIR_READ_TIMEOUT_SECS, PROBE_SUBDIR, PairPending, PermissionRequestParams,
-    ProbeOutcome, ProbeSubdirParams, ProbeSubdirResult, ShellCloseParams, ToolCallParams,
-    WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519, WORKER_AUTH_PAIR, WORKER_AUTH_ROTATE,
-    WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps, WorkerConfigureParams, WorkerConfigureResult,
-    WorkerHello, WorkerKillParams, WorkerLogsParams, WorkerProcess, b64_decode, b64_encode,
-    backoff_delay, constant_time_eq, digest_hex, random_hex, read_line_capped, validate_upload_id,
-    validate_worker_id,
+    FileStatParams, FileWriteParams, FirstLine, LogLine, METHOD_TOOL_CALL_V1,
+    METHOD_TOOL_PREFLIGHT_V1, PAIR_AUTH_TRANSCRIPT_ID, PAIR_CODE_TTL_SECS, PAIR_READ_TIMEOUT_SECS,
+    PROBE_SUBDIR, PairPending, PermissionRequestParams, ProbeOutcome, ProbeSubdirParams,
+    ProbeSubdirResult, ShellCloseParams, ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519,
+    WORKER_AUTH_PAIR, WORKER_AUTH_ROTATE, WORKER_RESTART_EXIT_CODE, Welcome, WorkerCaps,
+    WorkerConfigureParams, WorkerConfigureResult, WorkerHello, WorkerKillParams, WorkerLogsParams,
+    WorkerProcess, b64_decode, b64_encode, backoff_delay, constant_time_eq, digest_hex, random_hex,
+    read_line_capped, validate_upload_id, validate_worker_id,
 };
 #[cfg(feature = "acp")]
 use crate::fleet::proto::{
@@ -233,6 +233,7 @@ mod fleet_task;
 mod knowledge_relay;
 mod managed;
 mod pty_shell;
+mod scoped_tool;
 mod sessions;
 mod state;
 #[cfg(feature = "acp")]
@@ -672,6 +673,10 @@ impl WorkerRuntime {
             }
             "harness/tool_call" => {
                 self.handle_tool_call(req).await;
+            }
+            METHOD_TOOL_PREFLIGHT_V1 | METHOD_TOOL_CALL_V1 => {
+                let preflight = req.method == METHOD_TOOL_PREFLIGHT_V1;
+                self.handle_scoped_tool_call(req, preflight).await;
             }
             #[cfg(feature = "acp")]
             "fleet/run_task" => {

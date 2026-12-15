@@ -579,6 +579,8 @@ fn worker_cli_token_never_authenticates_as_client_g5() {
 fn scope_action_for_tool_maps_read_only_and_mutating_tools_g6() {
     assert_eq!(crate::fleet::tokens::action_for_tool("ls"), "tool");
     assert_eq!(crate::fleet::tokens::action_for_tool("read"), "tool");
+    assert_eq!(crate::fleet::tokens::action_for_tool(" Read "), "tool");
+    assert_eq!(crate::fleet::tokens::action_for_tool("worker_read"), "tool");
     assert_eq!(crate::fleet::tokens::action_for_tool("search"), "tool");
     assert_eq!(crate::fleet::tokens::action_for_tool("shell"), "exec");
     assert_eq!(crate::fleet::tokens::action_for_tool("edit"), "edit");
@@ -586,8 +588,108 @@ fn scope_action_for_tool_maps_read_only_and_mutating_tools_g6() {
         crate::fleet::tokens::action_for_tool("subagent"),
         "subagent"
     );
-    // Unknown tools fail closed: they require `exec`.
+    // Unknown and non-descriptor `worker_*` tools fail closed: they require `exec`.
     assert_eq!(crate::fleet::tokens::action_for_tool("mystery"), "exec");
+    assert_eq!(crate::fleet::tokens::action_for_tool("worker_ls"), "exec");
+}
+
+#[test]
+fn verify_principal_token_checks_provenance_lifecycle_and_open_mode() {
+    let store = TokenStore::new(None, None, None, None).unwrap();
+    // Open mode permits `open:ctl` until a managed ctl token exists.
+    assert!(
+        store
+            .verify_principal_token_at("open:ctl", 1_000)
+            .unwrap()
+            .is_none()
+    );
+
+    // Internal, empty, worker, and malformed principals always fail closed.
+    for denied in [
+        "",
+        "   ",
+        "internal:main-agent",
+        "internal:admin-agent",
+        "main-inbox",
+        "cli:worker",
+        "cli:ctl",
+        "cli:legacy",
+        "tg:",
+        "tk_missing",
+        "unknown-principal",
+    ] {
+        assert!(
+            store.verify_principal_token_at(denied, 1_000).is_err(),
+            "principal `{denied}` must be rejected"
+        );
+    }
+    assert!(
+        store
+            .verify_principal_token_at("cli:admin", 1_000)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .verify_principal_token_at("tg:12345", 1_000)
+            .unwrap()
+            .is_none()
+    );
+
+    let ctl = store
+        .create_with_at(
+            "ctl-main",
+            Role::Ctl,
+            CreateTokenOpts {
+                ttl_secs: Some(60),
+                scope: Some(TokenScope {
+                    actions: vec!["tool".into()],
+                    tools: vec!["read".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+    // Adding a managed ctl token disables `open:ctl`.
+    assert_eq!(
+        store
+            .verify_principal_token_at("open:ctl", 1_000)
+            .unwrap_err(),
+        "open mode disabled"
+    );
+    let grant = store
+        .verify_principal_token_at(&ctl.view.id, 1_059)
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.role, Role::Ctl);
+    assert!(grant.active);
+    assert_eq!(grant.scope.as_ref().unwrap().tools, vec!["read"]);
+    // Expiry.
+    assert_eq!(
+        store
+            .verify_principal_token_at(&ctl.view.id, 1_060)
+            .unwrap_err(),
+        "token_expired"
+    );
+    // Freeze and revoke.
+    store.set_status(&ctl.view.id, TokenStatus::Frozen).unwrap();
+    assert_eq!(
+        store
+            .verify_principal_token_at(&ctl.view.id, 1_010)
+            .unwrap_err(),
+        "token_frozen"
+    );
+    store
+        .set_status(&ctl.view.id, TokenStatus::Revoked)
+        .unwrap();
+    assert_eq!(
+        store
+            .verify_principal_token_at(&ctl.view.id, 1_010)
+            .unwrap_err(),
+        "token_revoked"
+    );
 }
 
 #[test]

@@ -29,6 +29,47 @@ pub enum WorkerRule {
     Shell,
 }
 
+/// Executor-free projection for authorized remote workspace calls.
+pub struct RemoteSpec {
+    pub meta: &'static ToolMeta,
+    pub proxy_name: &'static str,
+    pub rule: WorkerRule,
+    pub validate: fn(Value) -> Result<Value, Denied>,
+}
+
+/// Token action required by a worker rule.
+pub fn required_scope_action(rule: WorkerRule) -> &'static str {
+    match rule {
+        WorkerRule::ReadPath | WorkerRule::Traverse => "tool",
+        WorkerRule::EditPath => "edit",
+        WorkerRule::Shell => "exec",
+    }
+}
+
+const fn remote_rule(
+    surfaces: &[WorkspaceSurface],
+    project_remote: bool,
+    rule: Option<WorkerRule>,
+    access: AccessClass,
+) -> Option<WorkerRule> {
+    if !project_remote {
+        return None;
+    }
+    let mut index = 0;
+    while index < surfaces.len() {
+        if matches!(surfaces[index], WorkspaceSurface::FleetWorker) {
+            return match (rule, access) {
+                (Some(WorkerRule::ReadPath | WorkerRule::Traverse), AccessClass::Read)
+                | (Some(WorkerRule::EditPath), AccessClass::Write)
+                | (Some(WorkerRule::Shell), AccessClass::Execute) => rule,
+                _ => None,
+            };
+        }
+        index += 1;
+    }
+    None
+}
+
 pub struct WorkspaceToolDescriptor {
     pub meta: &'static ToolMeta,
     pub surfaces: &'static [WorkspaceSurface],
@@ -37,6 +78,7 @@ pub struct WorkspaceToolDescriptor {
     pub project_remote: bool,
     pub bind_local: fn() -> GuardedTool,
     pub validate: fn(Value) -> Result<Value, Denied>,
+    remote_spec: Option<RemoteSpec>,
 }
 
 impl WorkspaceToolDescriptor {
@@ -86,9 +128,8 @@ fn decode<A: DeserializeOwned>(name: &str, raw: Value) -> Result<A, Denied> {
         .map_err(|err| Denied::new(format!("invalid arguments for {name}: {err}")))
 }
 
-fn validate<A: DeserializeOwned + Serialize>(name: &str, raw: Value) -> Result<Value, Denied> {
-    let parsed = decode::<A>(name, raw)?;
-    serde_json::to_value(parsed)
+fn encode<A: Serialize>(name: &str, args: A) -> Result<Value, Denied> {
+    serde_json::to_value(args)
         .map_err(|err| Denied::new(format!("invalid arguments for {name}: {err}")))
 }
 
@@ -246,14 +287,31 @@ macro_rules! workspace_tools {
                         output: OutputKind::$output,
                         access: AccessClass::$access,
                     };
+                    const SURFACES: &[WorkspaceSurface] = &[$(WorkspaceSurface::$surface),*];
+                    const RULE: Option<WorkerRule> = $worker_rule;
+                    const PROJECT_REMOTE: bool = $project_remote;
+                    const VALIDATE: fn(Value) -> Result<Value, Denied> = |raw| {
+                        let args = decode::<$args>($name, raw)?;
+                        $(let args = $normalize(args);)?
+                        encode($name, args)
+                    };
                     WorkspaceToolDescriptor {
                         meta: &META,
-                        surfaces: &[$(WorkspaceSurface::$surface),*],
+                        surfaces: SURFACES,
                         group: ToolGroup::$group,
-                        worker_rule: $worker_rule,
-                        project_remote: $project_remote,
+                        worker_rule: RULE,
+                        project_remote: PROJECT_REMOTE,
                         bind_local: || $bind(&META, $executor $(, $binding_arg)*),
-                        validate: |raw| validate::<$args>($name, raw),
+                        validate: VALIDATE,
+                        remote_spec: match remote_rule(SURFACES, PROJECT_REMOTE, RULE, AccessClass::$access) {
+                            Some(rule) => Some(RemoteSpec {
+                                meta: &META,
+                                proxy_name: concat!("worker_", $name),
+                                rule,
+                                validate: VALIDATE,
+                            }),
+                            None => None,
+                        },
                     }
                 },
             )+
@@ -308,6 +366,52 @@ workspace_inventory!();
 
 #[cfg(test)]
 mod tests;
+
+fn build_remote_specs(
+    entries: impl IntoIterator<Item = &'static WorkspaceToolDescriptor>,
+) -> Option<Vec<&'static RemoteSpec>> {
+    let mut names: std::collections::HashSet<_> =
+        RESERVED_WORKSPACE_NAMES.iter().copied().collect();
+    let mut specs = Vec::new();
+    for entry in entries {
+        for name in [entry.meta.id, entry.meta.name]
+            .into_iter()
+            .chain(entry.meta.aliases.iter().copied())
+        {
+            if name.is_empty()
+                || name.trim() != name
+                || name.to_ascii_lowercase() != name
+                || name.starts_with("worker_")
+                || !names.insert(name)
+            {
+                return None;
+            }
+        }
+        if let Some(spec) = &entry.remote_spec {
+            if !names.insert(spec.proxy_name) {
+                return None;
+            }
+            specs.push(spec);
+        }
+    }
+    Some(specs)
+}
+
+/// Lists descriptor-backed tools that opt into authorized remote execution.
+pub fn remote_workspace_tools() -> impl Iterator<Item = &'static RemoteSpec> {
+    static REMOTE: OnceLock<Vec<&'static RemoteSpec>> = OnceLock::new();
+    REMOTE
+        .get_or_init(|| build_remote_specs(WORKSPACE_TOOL_DESCRIPTORS).unwrap_or_default())
+        .iter()
+        .copied()
+}
+
+/// Accepts the canonical inner name, a registered alias, or the `worker_`-prefixed proxy name.
+pub fn remote_workspace_tool(name: &str) -> Option<&'static RemoteSpec> {
+    remote_workspace_tools().find(|spec| {
+        spec.meta.name == name || spec.meta.aliases.contains(&name) || spec.proxy_name == name
+    })
+}
 
 /// Looks up an exact public name or registered alias for a migrated workspace tool.
 pub fn workspace_tool_descriptor(name: &str) -> Option<&'static WorkspaceToolDescriptor> {

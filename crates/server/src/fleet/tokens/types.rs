@@ -41,12 +41,26 @@ pub const SCOPE_ACTIONS: [&str; 11] = [
 pub const READ_ONLY_TOOL_NAMES: &[&str] = &["ls", "read", "search"];
 
 /// Maps a harness tool name to the scope action it requires via `fleet/tool`.
+///
+/// Migrated workspace descriptors always take precedence over legacy fallbacks:
+/// remote-eligible descriptors derive their action from [`harness_core::tools::required_scope_action`],
+/// while migrated descriptors that opted out of remote execution never fall back to legacy rules.
 pub fn action_for_tool(name: &str) -> &'static str {
-    match name.trim().to_ascii_lowercase().as_str() {
+    let lower = name.trim().to_ascii_lowercase();
+    if let Some(spec) = harness_core::tools::remote_workspace_tool(&lower) {
+        return harness_core::tools::required_scope_action(spec.rule);
+    }
+    let inner = lower.strip_prefix("worker_").unwrap_or(&lower);
+    if harness_core::tools::workspace_tool_descriptor(&lower).is_some()
+        || harness_core::tools::workspace_tool_descriptor(inner).is_some()
+    {
+        return "exec";
+    }
+    match lower.as_str() {
         "shell" => "exec",
         "edit" => "edit",
         "subagent" => "subagent",
-        t if READ_ONLY_TOOL_NAMES.contains(&t) => "tool",
+        "ls" | "search" => "tool",
         _ => "exec",
     }
 }
@@ -253,6 +267,17 @@ pub struct AuthIdentity {
     pub scope: Option<TokenScope>,
     pub admin_level: Option<AdminLevel>,
     pub enroll: bool,
+}
+
+/// Live, secret-free authorization snapshot of a managed token in [`TokenStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTokenGrant {
+    pub token_id: String,
+    pub token_name: String,
+    pub role: Role,
+    pub active: bool,
+    pub scope: Option<TokenScope>,
+    pub admin_level: Option<AdminLevel>,
 }
 
 /// Outcome of [`TokenStore::bind_enrollment_checked`].

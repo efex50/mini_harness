@@ -732,6 +732,14 @@ impl WorkspaceGuard {
     pub fn with_scope(root: PathBuf, allow_outside: bool, scope: ScopeSet) -> anyhow::Result<Self> {
         let canonical = std::fs::canonicalize(&root)
             .with_context(|| format!("failed to canonicalize workspace root {}", root.display()))?;
+        Self::from_canonical(canonical, allow_outside, scope)
+    }
+
+    fn from_canonical(
+        canonical: PathBuf,
+        allow_outside: bool,
+        scope: ScopeSet,
+    ) -> anyhow::Result<Self> {
         if crate::paths::is_account_path(&canonical) {
             bail!(
                 "access to accounts directory is forbidden: {}",
@@ -752,6 +760,20 @@ impl WorkspaceGuard {
             scope,
             secret_policy,
         })
+    }
+
+    /// Creates a confined guard rooted at a canonical directory inside this workspace.
+    /// Inherits secret restrictions and starts with an empty set of scope grants.
+    pub fn confined_child(&self, root: &Path) -> anyhow::Result<Self> {
+        let canonical = root.canonicalize()?;
+        if canonical != root || !canonical.starts_with(&self.root) || !canonical.is_dir() {
+            bail!("invalid confined workspace root: {}", root.display());
+        }
+        self.check_not_secret(&canonical, &root.to_string_lossy())?;
+        let mut child = Self::from_canonical(canonical, false, ScopeSet::new())?;
+        Arc::make_mut(&mut child.secret_policy)
+            .inherit(self.root.clone(), Arc::clone(&self.secret_policy));
+        Ok(child)
     }
 
     pub fn secret_policy(&self) -> &secrets::SecretPolicy {
@@ -806,11 +828,7 @@ impl WorkspaceGuard {
     }
 
     /// `consume = false` checks grants without spending a use.
-    pub(crate) fn resolve_existing_with(
-        &self,
-        raw: &str,
-        consume: bool,
-    ) -> anyhow::Result<PathBuf> {
+    pub fn resolve_existing_with(&self, raw: &str, consume: bool) -> anyhow::Result<PathBuf> {
         if raw.trim().is_empty() {
             bail!("path cannot be empty");
         }

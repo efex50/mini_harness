@@ -774,7 +774,7 @@ GC invariants: pinned and `live_ids` entries and anything younger than `grace_se
 `pub use harness_core::fleet::*;` (proto/health/hints/ticket types).
 
 ### fleet::ctl
-Re-exports: `FleetClientTarget`, `connect_ctl`, `normalize_fleet_server_addr`, `resolve_fleet_client_target`, `tls_options_from_env`, `call_fleet_exec`, `call_fleet_tool`, `run_fleet_exec`, `run_fleet_tool`, `parse_octal_mode`, `parse_worker_path`, `run_fleet_cp/ls/pull/push`, `forward_connections`, `run_fleet_forward`, `FleetListSnapshot`, `fetch_fleet_list`, `run_fleet_list`, `call_fleet_prompt`, `run_fleet_cancel`, `run_fleet_prompt`.
+Re-exports: `FleetClientTarget`, `connect_ctl`, `normalize_fleet_server_addr`, `resolve_fleet_client_target`, `tls_options_from_env`, `call_fleet_exec`, `call_fleet_tool`, `call_fleet_tool_bound`, `run_fleet_exec`, `run_fleet_tool`, `parse_octal_mode`, `parse_worker_path`, `run_fleet_cp/ls/pull/push`, `forward_connections`, `run_fleet_forward`, `FleetListSnapshot`, `fetch_fleet_list`, `run_fleet_list`, `call_fleet_prompt`, `run_fleet_cancel`, `run_fleet_prompt`.
 
 ```rust
 pub const EXIT_OK: i32 = 0;      pub const EXIT_FAILED: i32 = 1;
@@ -798,6 +798,7 @@ pub async fn run_fleet_exec(server, token, tls, selector: String, command: Strin
 pub async fn run_fleet_tool(server, token, tls, selector: String, name: String, arguments: Value, timeout_ms: u64, parallel: usize, format: OutputFormat) -> i32;
 pub async fn call_fleet_exec(target: &FleetClientTarget, selector: &str, command: &str, cwd: Option<&str>, timeout_ms: u64, parallel: usize) -> Result<(String, bool)>;
 pub async fn call_fleet_tool(target: &FleetClientTarget, selector: &str, name: &str, arguments: Value, timeout_ms: u64, parallel: usize) -> Result<(String, bool)>;
+pub async fn call_fleet_tool_bound(target: &FleetClientTarget, dispatch_id: &str) -> Result<(String, bool)>; // calls `fleet/tool_bound` with only the opaque single-use `dispatch_id`; propagates server `any_failed`
 
 pub async fn run_fleet_prompt(server, token, tls, selector: String, prompt: String, backend: Option<String>, model: Option<String>, reasoning: Option<String>, timeout_secs: u64, queue_secs: u64, show_thoughts: bool, json_out: bool, advisor: Option<AdvisorPolicy>, resume_session: Option<String>) -> i32;
 pub async fn call_fleet_prompt(target: &FleetClientTarget, selector: &str, prompt: &str, backend: Option<&str>, model: Option<&str>, reasoning: Option<&str>, timeout_secs: u64, queue_secs: u64, advisor: Option<AdvisorPolicy>) -> Result<String>;

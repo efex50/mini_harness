@@ -315,7 +315,7 @@ pub(super) fn ctl_audit_detail(method: &str, params: &Value) -> Value {
         params
             .get(key)
             .and_then(Value::as_str)
-            .map(|s| Value::String(truncate_detail(s)))
+            .map(|s| Value::String(truncate_detail(&redact_secrets(s))))
             .unwrap_or(Value::Null)
     };
     match method {
@@ -328,9 +328,11 @@ pub(super) fn ctl_audit_detail(method: &str, params: &Value) -> Value {
             "tool": text("name"),
             "arguments": params
                 .get("arguments")
-                .map(|a| Value::String(truncate_detail(&a.to_string())))
+                .map(|a| Value::String(truncate_detail(&redact_secrets(&a.to_string()))))
                 .unwrap_or(Value::Null),
         }),
+        // Never record the raw single-use `dispatch_id` capability in audit logs.
+        "fleet/tool_bound" => json!({ "bound": true }),
         "fleet/prompt" => json!({
             "prompt": text("prompt"),
             "backend": text("backend"),
@@ -358,7 +360,7 @@ pub(super) async fn handle_ctl_request(
     let is_files = req.method.starts_with("fleet/files_");
     let audited = matches!(
         req.method.as_str(),
-        "fleet/exec" | "fleet/tool" | "fleet/prompt" | "fleet/cancel"
+        "fleet/exec" | "fleet/tool" | "fleet/tool_bound" | "fleet/prompt" | "fleet/cancel"
     );
     let action = req.method.replace('/', ".");
     let target = req
@@ -392,6 +394,9 @@ pub(super) async fn handle_ctl_request(
                     &actor,
                 )
                 .await
+            }
+            "fleet/tool_bound" => {
+                handle_ctl_tool_bound(&req, Arc::clone(&state), ctl_rpc.clone(), &actor).await
             }
             "fleet/prompt" => {
                 handle_ctl_prompt(
@@ -444,11 +449,11 @@ pub(super) async fn handle_ctl_request(
             Err((code, msg)) if *code == ERR_DENIED => {
                 state
                     .audit
-                    .denied(&action, actor, target, detail, msg.clone())
+                    .denied(&action, actor, target, detail, redact_secrets(msg))
             }
             Err((_, msg)) => state
                 .audit
-                .error(&action, actor, target, detail, msg.clone()),
+                .error(&action, actor, target, detail, redact_secrets(msg)),
         }
     }
 

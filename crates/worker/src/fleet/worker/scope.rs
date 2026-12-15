@@ -159,7 +159,6 @@ pub(super) fn probe_subdir_sync(root: &Path, subdir: &str, create: bool) -> Prob
 }
 
 /// Resolves a project directory strictly inside the worker root.
-#[cfg(feature = "acp")]
 pub(super) fn resolve_subdir(guard: &WorkspaceGuard, rel: &str) -> anyhow::Result<PathBuf> {
     let path = Path::new(rel);
     if rel.trim().is_empty()
@@ -174,7 +173,7 @@ pub(super) fn resolve_subdir(guard: &WorkspaceGuard, rel: &str) -> anyhow::Resul
             "subdir must be a relative path without `..`: `{rel}`"
         ));
     }
-    let resolved = guard.resolve_existing(rel)?;
+    let resolved = guard.resolve_existing_with(rel, false)?;
     // The worker guard may allow outside paths; a project never does.
     if !resolved.starts_with(guard.root()) {
         return Err(anyhow!("subdir escapes the worker root: `{rel}`"));

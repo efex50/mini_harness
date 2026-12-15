@@ -60,7 +60,8 @@ use crate::profile::ProfileDefaults;
 use crate::projects::EscapeMode;
 use crate::rpc::{IncomingRequest, RpcClient};
 use crate::server_settings::{ServerSettings, SettingsStore};
-use harness_core::fleet::proto::ScopeGrantRpcParams;
+use harness_core::fleet::proto::{METHOD_TOOL_CALL_V1, ScopeGrantRpcParams, ScopedToolCallParams};
+use harness_core::fleet::redact::redact_secrets;
 use harness_core::permission::PermissionMode;
 use harness_core::tools::{GrantOrigin, ScopeAccess, ScopeGrantSpec};
 
@@ -76,6 +77,7 @@ mod shell;
 mod tasks;
 mod tg_relay;
 mod transport;
+mod worker_target;
 
 #[allow(unused_imports)]
 use admin::*;
@@ -99,6 +101,18 @@ use shell::*;
 use tasks::*;
 #[allow(unused_imports)]
 use transport::*;
+pub use worker_target::{
+    AdmittedTool, AuthorizedWorkerTarget, BOUND_DISPATCH_TTL, ExecutionTarget, InvocationAuthority,
+    PreparedWorkerCall, ProjectBinding, TargetSelector, WorkerCallOutcome, WorkerTargetOutcome,
+    admit_ctl_tool, create_bound_dispatch, discard_bound_dispatch, dispatch_worker_call,
+    preflight_worker_call, prepare_admitted_worker_call, prepare_worker_call,
+    recheck_prepared_call,
+};
+#[allow(unused_imports)]
+use worker_target::{
+    CtlFanoutSink, DispatchRecordStore, execute_prepared_on_workers, redact_json_value,
+    validate_and_normalize_args,
+};
 
 const RTT_UNSET: u32 = u32::MAX;
 const EVENT_CHANNEL_BOUND: usize = 512;
@@ -126,6 +140,10 @@ pub struct FleetState {
     pub rmm: Arc<crate::fleet::rmm::Rmm>,
     /// Signs task leases (G15); persisted next to the token store.
     pub(super) lease_key: super::leases::LeaseKey,
+    /// In-memory ledger of server-issued lease grants for exact trusted `LeaseRef` resolution.
+    pub(super) lease_ledger: super::leases::LeaseLedger,
+    /// Private single-use, expiring server-side bound dispatch records for `fleet/tool_bound`.
+    pub(super) dispatch_records: DispatchRecordStore,
     workers: std::sync::Mutex<HashMap<String, Arc<WorkerHandle>>>,
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     approvals: std::sync::Mutex<HashMap<String, ApprovalEntry>>,
@@ -555,6 +573,8 @@ impl FleetState {
             runbooks,
             rmm,
             lease_key,
+            lease_ledger: Default::default(),
+            dispatch_records: Default::default(),
             workers: std::sync::Mutex::new(HashMap::new()),
             tasks: std::sync::Mutex::new(HashMap::new()),
             approvals: std::sync::Mutex::new(HashMap::new()),

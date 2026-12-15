@@ -1790,6 +1790,35 @@ Related server types — [`ActivationTokenOpts`](#activationtokenopts), [`AuditA
 
 Workspace types → [crates/harness-core/API.md#AdvisorPolicy](../../../harness-core/API.md#advisorpolicy), [crates/harness-core/API.md#ControlAction](../../../harness-core/API.md#controlaction), [crates/harness-core/API.md#CtlHello](../../../harness-core/API.md#ctlhello), [crates/harness-core/API.md#FileWriteParams](../../../harness-core/API.md#filewriteparams), [crates/harness-core/API.md#FleetServerConfig](../../../harness-core/API.md#fleetserverconfig), [crates/harness-core/API.md#GitPolicy](../../../harness-core/API.md#gitpolicy), [crates/harness-core/API.md#NetPolicy](../../../harness-core/API.md#netpolicy), [crates/harness-core/API.md#OriginRef](../../../harness-core/API.md#originref), [crates/harness-core/API.md#PermissionMode](../../../harness-core/API.md#permissionmode), [crates/harness-core/API.md#PodmanLimits](../../../harness-core/API.md#podmanlimits), [crates/harness-core/API.md#PodmanPolicy](../../../harness-core/API.md#podmanpolicy), [crates/harness-core/API.md#ProbeOutcome](../../../harness-core/API.md#probeoutcome), [crates/harness-core/API.md#RpcClient](../../../harness-core/API.md#rpcclient), [crates/harness-core/API.md#ScopeAccess](../../../harness-core/API.md#scopeaccess), [crates/harness-core/API.md#Selector](../../../harness-core/API.md#selector), [crates/harness-core/API.md#WorkerCaps](../../../harness-core/API.md#workercaps), [crates/harness-core/API.md#WorkerHello](../../../harness-core/API.md#workerhello), [crates/harness-core/API.md#WorkerInfo](../../../harness-core/API.md#workerinfo).
 
+### fleet::server::worker_target (re-exported from `fleet::server`)
+
+[Source](../../src/fleet/server/worker_target.rs)
+
+Server-side target resolution, live caller-grant intersection, worker pinning, non-consuming scoped preflight, and single-use expiring bound dispatch records (`fleet/tool_bound`) for remote workspace tool execution (S5 Slice B). Constructors of `ProjectBinding`, `AuthorizedWorkerTarget`, and `PreparedWorkerCall` are private to this module. Admin-granted leases (`POST /api/workers/:id/leases`) are resolved against `LeaseLedger` using `principal = "admin:<token_id>"`.
+
+- `pub const BOUND_DISPATCH_TTL: Duration` (60s)
+- `pub enum ExecutionTarget { Worker(AuthorizedWorkerTarget) }`
+- `pub struct ProjectBinding` — read-only getters: `project_id`, `worker_id`, `subdir`, `effective_permission`, `config_digest`
+- `pub struct AuthorizedWorkerTarget` — read-only getters: `worker_id`, `conn_id`, `project`, `action`, `lease`
+- `pub enum TargetSelector { Project(String), Worker(String), Fanout(String) }`
+- `pub struct InvocationAuthority` — server-trusted caller provenance (`principal`, `ctl_scope`, `bound_project_id`, `allow_worker_wide`, `lease_task_id`, `lease_id`, `main_origin`, `approval_receipt`) with `new` and `with_*` builders
+- `pub enum AdmittedTool { Remote(&'static RemoteSpec), Legacy { canonical_name: &'static str, action: &'static str } }`
+- `pub struct PreparedWorkerCall` — read-only getters plus `with_timeout_ms`, `with_parallel`, `attach_approval_receipt`
+- `pub struct WorkerTargetOutcome` and `pub struct WorkerCallOutcome` (`any_failed: bool`, redacted `report: String`)
+
+```rust
+pub fn admit_ctl_tool(raw_name: &str) -> Result<AdmittedTool, Denied>;
+pub fn prepare_worker_call(state: &FleetState, authority: &InvocationAuthority, spec: &'static RemoteSpec, target_selector: TargetSelector, args: Value) -> Result<PreparedWorkerCall, Denied>;
+pub fn prepare_admitted_worker_call(state: &FleetState, authority: &InvocationAuthority, tool_name: &str, target_selector: TargetSelector, args: Value) -> Result<PreparedWorkerCall, Denied>;
+pub fn recheck_prepared_call(state: &FleetState, prepared: &PreparedWorkerCall) -> Result<Vec<Arc<WorkerHandle>>, Denied>;
+pub async fn preflight_worker_call(state: &Arc<FleetState>, prepared: &PreparedWorkerCall) -> Result<(), Denied>;
+pub async fn dispatch_worker_call(state: &Arc<FleetState>, prepared: PreparedWorkerCall) -> Result<WorkerCallOutcome, Denied>;
+pub fn create_bound_dispatch(state: &FleetState, prepared: PreparedWorkerCall) -> Result<String, Denied>;
+pub fn discard_bound_dispatch(state: &FleetState, dispatch_id: &str) -> bool;
+```
+
+`fleet/tool` applies descriptor-first admission even for unrestricted or `scope: None` controllers (rejecting unknown tools, recursive `fleet`, and opted-out descriptors), routes remote descriptors strictly over `harness/tool_call_v1` (never falling back to `harness/tool_call`), preserves legacy routes for `ls`/`search`/`edit`/`shell`/`subagent`, redacts secrets before truncation/storage in audit/approval/history records, and includes `any_failed` in summary responses. `fleet/tool_bound` accepts only `{ "dispatch_id": "..." }` (`deny_unknown_fields`) from internal server agent controller tokens (`INTERNAL_MAIN_AGENT_TOKEN_ID` / `INTERNAL_ADMIN_AGENT_TOKEN_ID`), consumes the record atomically once, re-checks all live invariants immediately before send, and never records raw `dispatch_id` in audit logs.
+
 ### fleet::store_util
 
 [Source](../../src/fleet/store_util.rs)
@@ -2030,7 +2059,22 @@ pub fn warn_if_weak_secret(label: &str, secret: &str);
 
 - `SCOPE_ACTIONS` — Actions a scoped ctl token may be limited to.  `tool` covers only the read-only harness tools (`ls`, `read`, `search`); the mutating tools have their own actions (`edit`, `subagent`) and `shell` always requires `exec` (see `scope_check_action`), so a `tool`-scoped token can no longer write files or spawn subagents (G6).
 - `READ_ONLY_TOOL_NAMES` — Harness tool names considered read-only for the ctl `tool` action.
-- `action_for_tool` — Maps a harness tool name to the scope action it requires via `fleet/tool`.
+- `action_for_tool` — Maps a harness tool name to the scope action it requires via `fleet/tool`. Remote-eligible migrated workspace descriptors (canonical name, alias, or `worker_`-prefixed proxy name) derive their action from `harness_core::tools::required_scope_action(spec.rule)`; opted-out descriptors and unknown tools fail closed to `"exec"` (and `admit_ctl_tool` rejects them outright).
+
+#### LiveTokenGrant
+
+Secret-free live authorization snapshot returned by `TokenStore::live_managed_grant*` and `TokenStore::verify_principal_token*`.
+
+```rust
+pub struct LiveTokenGrant {
+    pub token_id: String,
+    pub token_name: String,
+    pub role: Role,
+    pub active: bool,
+    pub scope: Option<TokenScope>,
+    pub admin_level: Option<AdminLevel>,
+}
+```
 
 #### Role
 
@@ -2408,6 +2452,10 @@ impl TokenStore {
     pub fn authenticate( &self, expected_role: Role, presented: Option<&str>, peer: SocketAddr, ) -> Result<AuthIdentity, &'static str>;
     pub fn is_token_active(&self, token_id: &str) -> bool;
     pub fn is_token_revoked(&self, token_id: &str) -> bool;
+    pub fn live_managed_grant(&self, id: &str) -> Option<LiveTokenGrant>;
+    pub fn live_managed_grant_at(&self, id: &str, now: u64) -> Option<LiveTokenGrant>;
+    pub fn verify_principal_token(&self, token_id: &str) -> Result<Option<LiveTokenGrant>, &'static str>;
+    pub fn verify_principal_token_at(&self, token_id: &str, now: u64) -> Result<Option<LiveTokenGrant>, &'static str>;
     pub fn create(&self, name: &str, role: Role) -> anyhow::Result<CreatedToken>;
     pub fn create_with( &self, name: &str, role: Role, opts: CreateTokenOpts, ) -> anyhow::Result<CreatedToken>;
     pub fn set_status(&self, id: &str, new_status: TokenStatus) -> anyhow::Result<TokenRecord>;

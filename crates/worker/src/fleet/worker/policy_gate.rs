@@ -131,7 +131,7 @@ fn str_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, Denial> {
 }
 
 /// Lowers `timeout_ms` so a leased command cannot outlive its lease.
-fn clamp_timeout(params: &mut Value, deadline: Instant) {
+pub(super) fn clamp_timeout(params: &mut Value, deadline: Instant) {
     let left = deadline
         .saturating_duration_since(Instant::now())
         .as_millis()
@@ -182,6 +182,14 @@ impl WorkerRuntime {
             .lease_state()
             .store
             .authorize(capability, reference, Instant::now());
+        self.audit_lease_use(capability, result)
+    }
+
+    fn audit_lease_use(
+        &self,
+        capability: &str,
+        result: anyhow::Result<LeaseUse>,
+    ) -> Result<Option<LeaseUse>, Denial> {
         match result {
             Ok(used) => {
                 self.audit(
@@ -353,6 +361,89 @@ impl WorkerRuntime {
         Ok(())
     }
 
+    /// Applies the live local ceiling to paths already resolved by the confined guard.
+    /// Policy updates, exact lease checks and consumption share the same lease lock.
+    pub(super) fn gate_scoped_tool(
+        &self,
+        rule: WorkerRule,
+        root: &Path,
+        target: &Path,
+        reference: Option<&LeaseRef>,
+        consume: bool,
+    ) -> Result<Option<Instant>, Denial> {
+        let host = self.host.as_deref();
+        let protected_paths;
+        let protected = if let Some(host) = host {
+            &host.protected
+        } else {
+            protected_paths = scope::protected_paths(&self.cfg);
+            &protected_paths
+        };
+        let overlaps = |path: &Path| {
+            protected
+                .iter()
+                .any(|p| p.starts_with(path) || path.starts_with(p))
+        };
+        let protected_target = match rule {
+            WorkerRule::Shell => overlaps(root),
+            WorkerRule::Traverse => overlaps(target),
+            _ => protected.iter().any(|p| target.starts_with(p)),
+        };
+        if protected_target {
+            return Err(denied("target overlaps a protected worker path"));
+        }
+
+        let Some(host) = host else {
+            return if reference.is_some() {
+                Err(denied("leases need a local policy (--policy-file)"))
+            } else {
+                Ok(None)
+            };
+        };
+        let mut state = self.lease_state();
+        let policy = host.policy();
+        let (allowed, capability) = match rule {
+            WorkerRule::ReadPath => (policy.allows_path(target, PathAccess::Read), CAP_FILES_READ),
+            WorkerRule::EditPath => (
+                policy.allows_path(target, PathAccess::Read)
+                    && policy.allows_path(target, PathAccess::Write),
+                CAP_FILES_WRITE,
+            ),
+            WorkerRule::Traverse => (
+                policy.allow_free_files && policy.paths.deny.is_empty(),
+                CAP_FILES_READ,
+            ),
+            WorkerRule::Shell => (
+                policy.allow_free_exec && policy.paths.deny.is_empty(),
+                CAP_SHELL,
+            ),
+        };
+        if !allowed {
+            return Err(denied("target or tool is not allowed by the local policy"));
+        }
+        let Some(reference) = reference else {
+            return if policy.requires_lease(capability) {
+                Err(denied("an exact lease reference is required"))
+            } else {
+                Ok(None)
+            };
+        };
+
+        let now = Instant::now();
+        if !consume {
+            state
+                .store
+                .check(capability, reference, now)
+                .map_err(denied)?;
+            return Ok(None);
+        }
+        let used = state.store.authorize(capability, Some(reference), now);
+        drop(state);
+        Ok(self
+            .audit_lease_use(capability, used)?
+            .map(|used| used.deadline))
+    }
+
     /// U3: panel configuration can never raise the worker above the local policy.
     fn gate_configure(&self, policy: &WorkerPolicy, params: &Value) -> Result<(), Denial> {
         let enabled = |key: &str| params.get(key).and_then(Value::as_bool) == Some(true);
@@ -418,6 +509,8 @@ impl WorkerRuntime {
                 Ok(())
             }
             "harness/tool_call" => self.gate_tool_call(&host, &policy, &mut req.params),
+            // The scoped handlers check the live policy against their confined guard.
+            METHOD_TOOL_PREFLIGHT_V1 | METHOD_TOOL_CALL_V1 => Ok(()),
             "sessions/list" | "sessions/history" => {
                 self.full_trust_leases(&policy)?;
                 Ok(())

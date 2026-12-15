@@ -38,7 +38,9 @@ pub use self::connect::{
     FleetClientTarget, connect_ctl, normalize_fleet_server_addr, resolve_fleet_client_target,
     tls_options_from_env,
 };
-pub use self::fanout::{call_fleet_exec, call_fleet_tool, run_fleet_exec, run_fleet_tool};
+pub use self::fanout::{
+    call_fleet_exec, call_fleet_tool, call_fleet_tool_bound, run_fleet_exec, run_fleet_tool,
+};
 pub use self::files::{
     parse_octal_mode, parse_worker_path, run_fleet_cp, run_fleet_ls, run_fleet_pull, run_fleet_push,
 };

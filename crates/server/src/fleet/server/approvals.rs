@@ -104,8 +104,14 @@ impl FleetState {
                 "reason": "invalid params",
             });
         };
-        let title = truncate_chars_plain(&req.title, APPROVAL_TITLE_MAX_CHARS);
-        let summary = truncate_chars_plain(&req.summary, APPROVAL_SUMMARY_MAX_CHARS);
+        let title = truncate_chars_plain(
+            &harness_core::fleet::redact::redact_secrets(&req.title),
+            APPROVAL_TITLE_MAX_CHARS,
+        );
+        let summary = truncate_chars_plain(
+            &harness_core::fleet::redact::redact_secrets(&req.summary),
+            APPROVAL_SUMMARY_MAX_CHARS,
+        );
         let timeout_secs = req
             .timeout_secs
             .unwrap_or(APPROVAL_DEFAULT_TIMEOUT_SECS)
@@ -169,7 +175,8 @@ impl FleetState {
                         });
                     }
                     // Streamed execs are registered in `execs`; Main-origin `harness/tool_call`
-                    // shell execs are registered in `main_tool_execs`. Unknown `exec:*` ids may
+                    // shell execs and `harness/tool_call_v1` remote workspace tool execs are
+                    // registered in `main_tool_execs`. Unknown `exec:*` ids may
                     // still queue a human approval on the worker's authenticated connection,
                     // while full-auto auto-allow requires an exact server-issued Main-origin entry.
                     (TaskOwner::Admin(0), None)

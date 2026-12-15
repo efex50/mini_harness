@@ -24,10 +24,10 @@ impl FanoutStats {
             .get("ok")
             .and_then(Value::as_bool)
             .unwrap_or_else(|| {
-                status == Some("ok")
-                    || (is_error != Some(true)
-                        && params.get("error").is_none_or(Value::is_null)
-                        && exit_code.unwrap_or(0) == 0)
+                is_error != Some(true)
+                    && params.get("error").is_none_or(Value::is_null)
+                    && exit_code.unwrap_or(0) == 0
+                    && status.is_none_or(|s| s == "ok")
             });
         if ok {
             self.ok += 1;
@@ -424,7 +424,14 @@ pub(super) async fn call_fleet_fanout(
     params: Value,
 ) -> Result<(String, bool)> {
     Selector::parse(selector)?;
+    call_fleet_fanout_raw(target, method, params).await
+}
 
+pub(super) async fn call_fleet_fanout_raw(
+    target: &FleetClientTarget,
+    method: &str,
+    params: Value,
+) -> Result<(String, bool)> {
     let (rpc, mut notif_rx, _server_info) =
         connect_ctl(&target.server, target.token.clone(), target.tls.as_ref()).await?;
 
@@ -466,7 +473,8 @@ pub(super) async fn call_fleet_fanout(
 
     let res = rpc_res.with_context(|| format!("{method} failed"))?;
     let counts = stats.resolve_counts(&res);
-    let any_failed = counts.any_failed();
+    let any_failed =
+        counts.any_failed() || res.get("any_failed").and_then(Value::as_bool) == Some(true);
 
     let mut out = blocks.join("");
     if !out.is_empty() && !out.ends_with('\n') {
@@ -517,4 +525,23 @@ pub async fn call_fleet_tool(
         "parallel": parallel,
     });
     call_fleet_fanout(target, selector, "fleet/tool", params).await
+}
+
+/// Invokes a server-bound, pre-authorized fleet tool dispatch by opaque `dispatch_id`
+/// and returns `(report, any_failed)`.
+///
+/// Carries only the opaque `dispatch_id` on the wire; targets, tool name, validated arguments,
+/// project confinement, grants, and leases are bound server-side.
+pub async fn call_fleet_tool_bound(
+    target: &FleetClientTarget,
+    dispatch_id: &str,
+) -> Result<(String, bool)> {
+    let trimmed = dispatch_id.trim();
+    if trimmed.is_empty() {
+        bail!("dispatch_id cannot be empty");
+    }
+    let params = json!({
+        "dispatch_id": trimmed,
+    });
+    call_fleet_fanout_raw(target, "fleet/tool_bound", params).await
 }

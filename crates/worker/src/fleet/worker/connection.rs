@@ -372,6 +372,7 @@ pub(super) async fn run_worker_connection(
         ed25519_auth: true,
         configure: cfg.managed,
         subdir: true,
+        scoped_tool_call: true,
         scope: cfg!(feature = "acp"),
         skills: cfg!(feature = "acp"),
         tg_relay: cfg!(feature = "acp"),
