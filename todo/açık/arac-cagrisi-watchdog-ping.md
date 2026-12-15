@@ -28,11 +28,23 @@
 - **Kapsam:** Main Agent, Middle Manager, subagent'lar (parent'a da bildirim), fleet worker işleri; Neovim/Telegram'da görünür ("⏱ watchdog: … 20 dk").
 - **Güvenlik:** ping yalnızca durum bilgisi taşır; araç çıktısından alıntı `<data>` içinde ve redakte edilmiş; watchdog hiçbir zaman kendiliğinden süreç öldürmez (kullanıcı kuralı: "20 dakika sınır koyma, timer kur ve kontrol et"), kararı ajan/insan verir.
 
+## Luna Kararı (kullanıcı, 2026-12-15)
+
+Timer ping'i bastırırken absürt uzun timer'ları yakalamak için küçük model hakemi (genel yapı: `todo/fikir/luna-judge-katmani.md`):
+
+1. **Önce sabit kurallar:** timer yok → 20. dk'da ping; bekleyen çağrı çıktı üretiyor / CPU kullanıyor → ping yok; `ls`/`read`/`search` gibi saniyelik araçlar için beklenen süre tablosu.
+2. **Luna yalnızca şu durumda:** 20 dk doldu, ajan timer kurmuş ve timer ping'i hâlâ bastırıyor. Girdi: bekleyen + biten çağrılar (ad, kısaltılmış argüman, süre, son çıktı zamanı, CPU), timer süresi, ajanın yazdığı gerekçe.
+3. **Çıktı yalnızca şemalı:** `bool` (ping at / atma) veya `{verdict: "ping"|"wait", recheck_after_secs, reason}`. Örnek: `ls` bitti + `timer(1 saat)` ve beklenecek bir şey yok → ping; `cargo build` %100 CPU + timer 30 dk → wait.
+4. **Güvenli varsayılan:** luna hata/zaman aşımı/şema dışı → **ping** (ping zararsız).
+5. **Sınır:** luna en fazla N kez "wait" diyebilir; toplam üst eşik (ör. 2 saat) dolunca karardan bağımsız ping. Luna araçsız, hiçbir şeyi iptal edemez/öldüremez; girdiler `<data>` + `redact_secrets`.
+6. **Görünürlük:** karar + gerekçe Neovim/Telegram'da tek satır (`⏱ luna: wait (build %95 CPU)`) ve audit'te.
+
 ## Yapılacaklar / Doğrulama
 
 - [ ] Tasarım danışmanlığı (codex designer + agy Gemini): ACP'de araç beklerken turu uyandırmanın backend başına yolu (claude-agent-acp, agy, codex-acp, opencode), steer ile ilişkisi.
 - [ ] Çağrı izleme kaydı + eşik + timer/expected bildirimi (`harness-agent` ACP katmanı; harness araçları için `Tool` sözleşmesine `expected_secs` meta alanı — redesign ile uyumlu).
 - [ ] Ping teslimi (inbox steer) + süreç sağlığı özeti (CPU, son çıktı, alt süreçler).
+- [ ] Luna kararı (timer bastırırken 20. dk), sabit kural tablosu, güvenli varsayılan = ping, "wait" sınırı.
 - [ ] Tekrar politikası + Main Agent/Telegram/Neovim bildirimi.
 - [ ] Testler: 20 dk (test saatinde kısaltılmış) sessiz çağrı → ping; timer kurulu çağrı → ping yok, timer dolunca ping; çıktı akan çağrı → ping yok; watchdog süreç öldürmez; redaksiyon.
 - [ ] Dokümanlar: `mini_harness -h agent`, AGENTS.md, ilgili crate dokümanları.
