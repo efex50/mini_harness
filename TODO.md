@@ -10,6 +10,7 @@
 
 ### [`todo/açık/`](todo/açık/) — Aktif İşler & Canlı Doğrulama
 - [Repo Omurga Redesign: Merkezi Kayıtlar, Ortak Trait'ler, Kendiliğinden Yayılan Özellikler (SIRADAKİ İŞ)](todo/açık/repo-omurga-redesign.md)
+- [Araç Çağrısı Watchdog'u: 20 dk Sessiz Çağrıda Ajana Otomatik Ping](todo/açık/arac-cagrisi-watchdog-ping.md)
 - [Gerçek Backend Canlı Doğrulama](todo/açık/gercek-backend-canli-dogrulama.md)
 - [Ajan Mesaj Kuyruğu Revizyonu: Kuyruk + Anında Mesaj + Otomatik Okuma + Bitirmeden Önce Kontrol](todo/açık/ajan-mesaj-kuyrugu-ve-aninda-mesaj.md)
 - [Script Tabanlı Araç Çağrısı ("Code Mode") — `run_script`](todo/açık/script-tabanli-arac-cagrisi-code-mode.md)
