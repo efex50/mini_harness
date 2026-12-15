@@ -94,3 +94,7 @@ Ham raporlar: `docs/research/luna-judge-consult-2026-12-15.md` (her biri 4-5 fas
 7. **Bilinmeyen hata sınıfı (Neon):** `harness-core/src/error.rs` `classify_error_text` → `Unknown` iken `{transient: bool}` yalnız yeniden deneme ipucu; auth/kota asla.
 8. **Shell risk rozeti (Neon):** yalnız politika zaten `Ask` iken `{risk: low|med|high}` rozeti; politikayı asla gevşetmez.
 9. **Kuyruktaki eski prompt (Neon):** tur bitince kuyruktaki mesaj zaten cevaplanmış mı → yalnız UI rozeti, otomatik silme yok.
+
+### Kullanıcı kararları (2026-12-15)
+- **Judge modeli:** haiku ve luna arasında **rastgele seçim** (ikisi de `fast`); ölçüm aşamasında hangi modelin karar verdiği audit'e yazılır (gecikme/doğruluk karşılaştırması).
+- **Codex havuzu:** codex ACP süreçleri bug 007 gereği havuzlanmıyor (`acp/mod.rs` `pool_reuse_allowed`: bwrap maskeleri ve workspace bind'i — salt okunur / `AutoAll` yazılabilir — başlatmada sabitleniyor, paylaşım yanlış sınırı sunabilir). Judge için güvenli çözüm: **anahtarlı havuz** — yeniden kullanım yalnız `(backend, hesap, workspace kökü, yazma modu, maske kümesi hash'i)` birebir aynıysa. Judge için sabit profil: araçsız, plan modu, boş geçici cwd, salt okunur bind → hesap başına sıcak tek bir judge süreci güvenle tutulabilir. Aynı anahtar fikri normal codex oturumlarına da genellenebilir (ayrı iş; bug 007 artık risk notu ile birlikte değerlendirilmeli).
