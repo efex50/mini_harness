@@ -1,4 +1,5 @@
 use anyhow::bail;
+use harness_core::tools::remote_workspace_tools;
 use serde_json::{Value, json};
 
 pub const ADMIN_BRIDGE_SECRET_ENV: &str = "MINI_HARNESS_ADMIN_BRIDGE_SECRET";
@@ -264,9 +265,11 @@ pub(crate) async fn exec_telegram_tool(
 
 fn canonical_admin_tool(name: &str) -> Option<&'static str> {
     let lower = name.trim().to_ascii_lowercase();
-    for &tool in ADMIN_TOOL_NAMES
+    // `main_tool_names()` includes the descriptor-derived `worker_*` proxies.
+    for tool in ADMIN_TOOL_NAMES
         .iter()
-        .chain(crate::main_agent::tools::MAIN_TOOL_NAMES.iter())
+        .copied()
+        .chain(crate::main_agent::tools::main_tool_names())
     {
         if tool == lower {
             return Some(tool);
@@ -459,8 +462,20 @@ fn normalized_action(arguments: &Value) -> Option<String> {
     }
 }
 
+/// Read-only classification of a remote workspace tool via the shared descriptor-first
+/// admission (`ReadPath`/`Traverse` rules and the legacy `ls`/`search` routes). Opted-out,
+/// recursive and unknown tools are never read-only.
+fn admitted_tool_is_read_only(raw_name: &str) -> bool {
+    crate::fleet::server::admit_ctl_tool(raw_name).is_ok_and(|admitted| admitted.is_read_only())
+}
+
 /// Returns `true` iff invoking `name` with `arguments` is strictly read-only.
 pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool {
+    // Direct `worker_*` proxies are classified by their descriptor rule alone; only the exact
+    // canonical proxy name qualifies, never an inner name or alias.
+    if remote_workspace_tools().any(|spec| spec.proxy_name == name) {
+        return admitted_tool_is_read_only(name);
+    }
     let Some(action) = normalized_action(arguments) else {
         return false;
     };
@@ -470,13 +485,10 @@ pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool {
         "telegram" => is_telegram_read_action(arguments),
         "fleet" => match action.as_str() {
             "list" => true,
-            "tool" => matches!(
-                arguments
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .map(str::trim),
-                Some("ls" | "read" | "search")
-            ),
+            "tool" => arguments
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .is_some_and(admitted_tool_is_read_only),
             _ => false,
         },
         _ => false,
@@ -514,17 +526,26 @@ pub async fn run_admin_mcp_stdio_with_opts(
     })
     .to_string();
 
-    let schemas = if std::env::var(ADMIN_MCP_PROFILE_ENV).is_ok_and(|v| v == "main") {
-        crate::main_agent::tools::main_tool_schemas()
-    } else {
-        let mut schemas = admin_tool_schemas_with_opts(opts);
-        if std::env::var(ADMIN_MCP_TELEGRAM_ENV).is_ok_and(|v| v == "1") {
-            schemas.push(telegram_tool_schema());
-        }
-        schemas
-    };
+    let schemas = admin_mcp_schemas(
+        std::env::var(ADMIN_MCP_PROFILE_ENV).is_ok_and(|v| v == "main"),
+        opts,
+        std::env::var(ADMIN_MCP_TELEGRAM_ENV).is_ok_and(|v| v == "1"),
+    );
 
     crate::mcp::run_mcp_proxy_stdio_with_schemas(connect_addr, schemas, Some(auth_line)).await
+}
+
+/// Schemas served by `admin-mcp`: the Main inventory (including the `worker_*` proxies) for the
+/// `main` profile, otherwise the ordinary Admin tools, which never list workspace proxies.
+fn admin_mcp_schemas(main_profile: bool, opts: AdminMcpOptions, telegram: bool) -> Vec<Value> {
+    if main_profile {
+        return crate::main_agent::tools::main_tool_schemas();
+    }
+    let mut schemas = admin_tool_schemas_with_opts(opts);
+    if telegram {
+        schemas.push(telegram_tool_schema());
+    }
+    schemas
 }
 
 #[cfg(test)]
@@ -869,13 +890,155 @@ mod tests {
     }
 
     #[test]
+    fn read_only_classification_follows_shared_worker_admission() {
+        // Direct proxies: classified by descriptor rule, independent of the arguments.
+        for args in [
+            json!({}),
+            json!({ "project_id": "api", "arguments": { "path": "a" } }),
+            json!({ "worker_id": "w1", "arguments": {}, "action": "exec" }),
+            json!({ "action": 7 }),
+        ] {
+            assert!(is_admin_tool_read_only("worker_read", &args), "{args}");
+        }
+        // Only the exact canonical proxy name is a direct tool.
+        for name in [
+            "read",
+            "WORKER_READ",
+            " worker_read",
+            "worker_unknown",
+            "worker_",
+        ] {
+            assert!(
+                !is_admin_tool_read_only(name, &json!({})),
+                "`{name}` must not be a read-only direct tool"
+            );
+        }
+
+        // Nested `fleet(action=tool)` goes through the same admission, so aliases, case and
+        // whitespace resolve exactly as the executor resolves them.
+        for tool_name in ["read", " Read ", "worker_read", "ls", "search"] {
+            assert!(
+                is_admin_tool_read_only(
+                    "fleet",
+                    &json!({ "action": "tool", "selector": "w1", "tool_name": tool_name })
+                ),
+                "nested `{tool_name}` is read-only"
+            );
+        }
+        for tool_name in [
+            "edit",
+            "shell",
+            "subagent",
+            "fleet",
+            "worker_shell",
+            "worker_",
+            "nope",
+            "",
+        ] {
+            assert!(
+                !is_admin_tool_read_only(
+                    "fleet",
+                    &json!({ "action": "tool", "selector": "w1", "tool_name": tool_name })
+                ),
+                "nested `{tool_name}` is not read-only"
+            );
+        }
+        for args in [
+            json!({ "action": "tool" }),
+            json!({ "action": "tool", "tool_name": 5 }),
+            json!({ "action": "exec", "tool_name": "read" }),
+            json!({ "action": "prompt", "tool_name": "read" }),
+        ] {
+            assert!(!is_admin_tool_read_only("fleet", &args), "{args}");
+        }
+    }
+
+    #[test]
+    fn worker_proxy_names_parse_from_every_acp_title_form() {
+        let null = Value::Null;
+        let tool = "worker_read";
+        for title in [
+            format!("mcp__mini-harness-admin__{tool}"),
+            format!("mcp_mini-harness-admin_{tool}"),
+            format!("mini-harness-admin/{tool}"),
+            format!("mcp(mini-harness-admin/{tool})"),
+            format!("Run mcp(mini-harness-admin/{tool})"),
+            format!("MCP Tool {tool}"),
+            format!("MCP__MINI_HARNESS_ADMIN__{}", tool.to_uppercase()),
+        ] {
+            assert_eq!(
+                is_admin_mcp_tool(&title, &null, None),
+                Some(tool),
+                "`{title}`"
+            );
+        }
+        // Bare names and other servers never classify as ours.
+        for title in [
+            tool.to_string(),
+            format!("mcp__mini-harness__{tool}"),
+            format!("mcp__other__{tool}"),
+            format!("mini-harness-admin/{tool} && id"),
+            "mini-harness-admin/worker_".to_string(),
+            "mini-harness-admin/worker_unknown".to_string(),
+            "mini-harness-admin/read".to_string(),
+        ] {
+            assert_eq!(is_admin_mcp_tool(&title, &null, None), None, "`{title}`");
+        }
+    }
+
+    #[test]
+    fn admin_mcp_schema_profiles_expose_proxies_only_for_main() {
+        let names = |schemas: &[Value]| -> Vec<String> {
+            schemas
+                .iter()
+                .filter_map(|s| s["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        let proxies: Vec<&str> = remote_workspace_tools().map(|s| s.proxy_name).collect();
+        assert!(!proxies.is_empty());
+
+        let main = names(&admin_mcp_schemas(true, AdminMcpOptions::default(), false));
+        for proxy in &proxies {
+            let count = main.iter().filter(|n| n.as_str() == *proxy).count();
+            assert_eq!(count, 1, "{proxy}");
+        }
+
+        for (opts, telegram) in [
+            (AdminMcpOptions::default(), false),
+            (AdminMcpOptions::default(), true),
+            (
+                AdminMcpOptions {
+                    telegram_safe: true,
+                    with_ask_human: true,
+                },
+                true,
+            ),
+        ] {
+            let ordinary = names(&admin_mcp_schemas(false, opts, telegram));
+            assert!(!ordinary.is_empty());
+            assert!(
+                ordinary.iter().all(|n| !n.starts_with("worker_")),
+                "ordinary Admin profile lists {ordinary:?}"
+            );
+        }
+        // The ordinary profile is byte-identical to the pre-S5 schema list.
+        assert_eq!(
+            admin_mcp_schemas(false, AdminMcpOptions::default(), false),
+            admin_tool_schemas()
+        );
+    }
+
+    #[test]
     fn all_main_and_admin_tools_recognized_by_is_admin_mcp_tool() {
         let null = Value::Null;
         assert!(crate::main_agent::tools::MAIN_TOOL_NAMES.contains(&"knowledge"));
 
-        for &tool in ADMIN_TOOL_NAMES
+        assert!(crate::main_agent::tools::is_main_tool("worker_read"));
+
+        for tool in ADMIN_TOOL_NAMES
             .iter()
-            .chain(crate::main_agent::tools::MAIN_TOOL_NAMES.iter())
+            .copied()
+            .chain(crate::main_agent::tools::main_tool_names())
         {
             assert_eq!(
                 is_admin_mcp_tool(&format!("mcp(mini-harness-admin/{tool})"), &null, None),

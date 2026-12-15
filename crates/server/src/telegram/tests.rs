@@ -3711,7 +3711,7 @@ async fn main_agent_approval_card_is_sent_while_tool_call_blocks() {
 
     let task = bug005_fleet_call(
         &fx.main,
-        json!({ "action": "exec", "selector": "w1", "command": "true" }),
+        json!({ "action": "prompt", "selector": "w1", "prompt": "status" }),
     );
     let req_id = bug005_wait_pending(&fx.main).await;
 
@@ -3809,7 +3809,7 @@ async fn forwarder_never_posts_buttons_to_notify_chats() {
 
     let task = bug005_fleet_call(
         &fx.main,
-        json!({ "action": "exec", "selector": "w1", "command": "true" }),
+        json!({ "action": "prompt", "selector": "w1", "prompt": "status" }),
     );
     let req_id = bug005_wait_pending(&fx.main).await;
     // Give the forwarder time to (wrongly) post, then check nothing reached the Notify chat.
@@ -3847,7 +3847,7 @@ async fn forwarder_dedups_card_per_chat() {
 
     let task = bug005_fleet_call(
         &fx.main,
-        json!({ "action": "exec", "selector": "w1", "command": "true" }),
+        json!({ "action": "prompt", "selector": "w1", "prompt": "status" }),
     );
     let req_id = bug005_wait_pending(&fx.main).await;
     let card = bug005_wait_card(&fx.calls, &req_id).await;
@@ -3929,7 +3929,7 @@ async fn attached_approval_forwarder_never_subscribes_to_admin_events() {
     let admin = bug005_principal(AdminLevel::Admin, "bug005-admin");
     let task = bug005_fleet_call(
         &fx.main,
-        json!({ "action": "exec", "selector": "w1", "command": "true" }),
+        json!({ "action": "prompt", "selector": "w1", "prompt": "status" }),
     );
     let req_id = bug005_wait_pending(&fx.main).await;
     bug005_wait_card(&fx.calls, &req_id).await;

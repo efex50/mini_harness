@@ -4,6 +4,16 @@ use super::*;
 
 const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIDGE_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Reserved prefix of the Main Agent's descriptor-derived worker workspace proxies.
+const WORKER_PROXY_PREFIX: &str = "worker_";
+
+/// Whether an ACP permission request for the recognized admin MCP tool `name` may be allowed
+/// for an agent with `main_tools`. Worker workspace proxies exist only on the Main Agent; every
+/// other agent (Admin, Telegram) must never auto-allow them. All other recognized names keep
+/// their historical behavior (the call itself is still admitted or refused by the tool handler).
+pub(super) fn acp_permission_admits(main_tools: bool, name: &str) -> bool {
+    main_tools || !name.starts_with(WORKER_PROXY_PREFIX)
+}
 
 impl AdminAgent {
     pub(super) fn spawn_acp_dispatcher(
@@ -123,7 +133,9 @@ impl AdminAgent {
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
 
-                let resp = if is_admin_mcp_tool(title, raw_input, meta).is_some() {
+                let resp = if is_admin_mcp_tool(title, raw_input, meta)
+                    .is_some_and(|name| acp_permission_admits(self.cfg.policy.main_tools, name))
+                {
                     allow_permission_response(&options)
                 } else {
                     let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("-");
@@ -169,9 +181,13 @@ impl AdminAgent {
         }
     }
 
+    /// Spawns the loopback MCP bridge of one ACP session. `bridge_epoch` is the `session_epoch`
+    /// at spawn time: every tool call relayed through this bridge is dispatched against it, so a
+    /// bridge that outlives its session (reset, recycle, discard) can only be refused.
     pub(super) async fn spawn_admin_mcp_bridge(
         self: &Arc<Self>,
         expected_secret: String,
+        bridge_epoch: u64,
     ) -> Result<(String, JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?.to_string();
@@ -245,9 +261,15 @@ impl AdminAgent {
 
                         let agent_req = Arc::clone(&agent_conn);
                         let tx = out_tx.clone();
+                        // Turn generation is captured when the request arrives, before the
+                        // handler task is spawned, so a turn that starts later cannot adopt it.
+                        let turn_gen = agent_req.turn_generation.load(Ordering::SeqCst);
                         tokio::spawn(async move {
                             let resp = if method == "harness/tool_call" {
-                                match agent_req.handle_admin_tool_call(&params).await {
+                                match agent_req
+                                    .handle_admin_tool_call_at(&params, bridge_epoch, turn_gen)
+                                    .await
+                                {
                                     Ok(result) => json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
@@ -293,4 +315,96 @@ pub(super) fn loopback_dial_addr(raw: &str) -> String {
         return format!("[::1]:{port}");
     }
     norm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::FleetServerConfig;
+    use crate::fleet::server::FleetState;
+
+    fn test_agent() -> Arc<AdminAgent> {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        AdminAgent::new(
+            state.admin_core(),
+            AdminAgentConfig {
+                default_backend: BackendPreset::Custom,
+                custom_cmd: Some("cat".to_string()),
+                fleet_addr: "127.0.0.1:1".to_string(),
+                fleet_tls: None,
+                ..AdminAgentConfig::default()
+            },
+        )
+    }
+
+    /// One authenticated `harness/tool_call` over a fresh loopback bridge connection.
+    async fn bridge_call(addr: &str, secret: &str, name: &str, arguments: Value) -> Value {
+        let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (reader, mut writer) = stream.into_split();
+        let auth = json!({ "type": "admin_bridge_auth", "secret": secret });
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "harness/tool_call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        writer
+            .write_all(format!("{auth}\n{request}\n").as_bytes())
+            .await
+            .expect("write");
+        let mut lines = BufReader::new(reader).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("bridge reply in time")
+            .expect("read")
+            .expect("reply line");
+        serde_json::from_str(&line).expect("json reply")
+    }
+
+    fn refused(resp: &Value) -> bool {
+        resp.get("error").is_some() || resp["result"]["isError"] == true
+    }
+
+    #[test]
+    fn worker_proxies_are_never_auto_allowed_for_non_main_agents() {
+        assert!(!acp_permission_admits(false, "worker_read"));
+        assert!(acp_permission_admits(true, "worker_read"));
+        assert!(acp_permission_admits(false, "fleet"));
+    }
+
+    #[tokio::test]
+    async fn bridge_outliving_its_session_epoch_is_refused() {
+        let agent = test_agent();
+        let epoch = agent.session_epoch.load(Ordering::SeqCst);
+        let (addr, task) = agent
+            .spawn_admin_mcp_bridge("bridge-secret".to_string(), epoch)
+            .await
+            .expect("bridge");
+
+        let live = bridge_call(&addr, "bridge-secret", "inbox", json!({ "action": "peek" })).await;
+        assert!(!refused(&live), "live bridge must serve: {live}");
+
+        // reset / recycle / discard all bump the epoch; the old bridge is now stale.
+        agent.session_epoch.fetch_add(1, Ordering::SeqCst);
+        let stale = bridge_call(&addr, "bridge-secret", "inbox", json!({ "action": "peek" })).await;
+        assert!(refused(&stale), "stale bridge must be refused: {stale}");
+
+        // A bridge spawned for the new epoch works again.
+        let new_epoch = agent.session_epoch.load(Ordering::SeqCst);
+        let (addr2, task2) = agent
+            .spawn_admin_mcp_bridge("bridge-secret-2".to_string(), new_epoch)
+            .await
+            .expect("bridge");
+        let fresh = bridge_call(
+            &addr2,
+            "bridge-secret-2",
+            "inbox",
+            json!({ "action": "peek" }),
+        )
+        .await;
+        assert!(!refused(&fresh), "{fresh}");
+
+        task.abort();
+        task2.abort();
+    }
 }

@@ -130,6 +130,10 @@ pub(super) struct ActiveAdminSession {
     pub(super) session_id: String,
     pub(super) backend: BackendPreset,
     pub(super) account_name: Option<String>,
+    /// `session_epoch` captured when this session's MCP bridge was spawned. Tool calls arriving
+    /// through that bridge carry it, so a bridge outliving a reset/recycle/discard can never
+    /// authorize anything against a newer session.
+    pub(super) bridge_epoch: u64,
     pub(super) _account_lease: Option<harness_agent::accounts::AccountLease>,
     pub(super) first_turn: AtomicBool,
     pub(super) child: Option<Child>,
@@ -164,7 +168,9 @@ pub struct AdminAgent {
     pub(super) events_tx: broadcast::Sender<AdminAgentEvent>,
     pub(super) admin_events_tx: broadcast::Sender<AdminAgentEvent>,
     pub(super) pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
-    /// Principal that submitted the prompt of the active turn.
+    /// Principal that submitted the prompt of the active turn. Set only after any session
+    /// switch/reset of that prompt completed; cleared on reset and when the turn ends. `None`
+    /// means "no provenance": nothing may derive worker authority from it.
     pub(super) active_principal: Mutex<Option<AdminPrincipal>>,
     pub(super) next_approval_id: AtomicU64,
     pub(super) session: tokio::sync::Mutex<Option<ActiveAdminSession>>,

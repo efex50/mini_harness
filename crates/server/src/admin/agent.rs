@@ -39,7 +39,6 @@ use crate::fleet::tokens::{
     AdminLevel, INTERNAL_ADMIN_AGENT_TOKEN_ID, INTERNAL_MAIN_AGENT_TOKEN_ID, Role,
 };
 use crate::main_agent::MainAgentHub;
-use crate::main_agent::tools::MAIN_TOOL_NAMES;
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 use crate::tls::TlsClientOptions;
 

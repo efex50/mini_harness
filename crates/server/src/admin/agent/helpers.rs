@@ -1,3 +1,5 @@
+use harness_core::fleet::redact::redact_secrets;
+
 use super::*;
 
 pub(super) async fn cleanup_failed_spawn(child: &mut Child, mut tasks: Vec<JoinHandle<()>>) {
@@ -212,13 +214,23 @@ pub(super) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..idx]
 }
 
-/// G11 (neon review): worker-sourced `fleet exec`/`fleet tool` output is untrusted LLM
-/// input. The banner and size cap are applied here — at the LLM boundary — so raw
-/// `fleet/tool` ctl RPC results stay untouched for programmatic callers, and exec output
-/// is covered too (it previously kept no marker).
+/// G11 (neon review): worker-sourced `fleet exec`/`fleet tool` and `worker_*` output is
+/// untrusted LLM input. Applied at the LLM boundary so raw `fleet/tool` ctl RPC results stay
+/// untouched for programmatic callers. The body is redacted, any case-variant `</data` is
+/// escaped, the UTF-8-safe cap is applied, and a complete `<data source="worker">` envelope
+/// follows the banner. Worker-originated errors must pass through here too.
 pub(super) fn format_untrusted_worker_report(report: &str) -> String {
-    format!(
-        "[untrusted worker output]\n{}",
-        truncate_utf8_bytes(report, ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES)
-    )
+    const HEAD: &str = "[untrusted worker output]\n<data source=\"worker\">\n";
+    const TAIL: &str = "\n</data>";
+    const MARKER: &str = "\n[output truncated]";
+    let redacted = redact_secrets(report);
+    let escaped = crate::knowledge::sanitize::escape_data_close(&redacted);
+    // The whole formatted envelope (header, body, marker and closing tag) fits the cap.
+    let framing = HEAD.len() + TAIL.len();
+    if framing + escaped.len() <= ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES {
+        return format!("{HEAD}{escaped}{TAIL}");
+    }
+    let budget = ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES.saturating_sub(framing + MARKER.len());
+    let body = truncate_utf8_bytes(&escaped, budget);
+    format!("{HEAD}{body}{MARKER}{TAIL}")
 }

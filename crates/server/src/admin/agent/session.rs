@@ -385,10 +385,8 @@ impl AdminAgent {
         {
             bail!("Admin agent is already running a turn");
         }
-        *self
-            .active_principal
-            .lock()
-            .expect("active_principal lock poisoned") = Some(principal);
+        // The principal is published only after any session switch below: `reset_inner` clears
+        // provenance, so setting it first would leave the admitted turn without a principal.
         self.cancel_requested.store(false, Ordering::SeqCst);
 
         let requested_backend =
@@ -404,16 +402,26 @@ impl AdminAgent {
                     .as_deref()
                     .is_some_and(|req| cur_account.as_deref() != Some(req))
         });
-        if needs_session_switch && let Err(err) = self.reset_inner(false).await {
-            *self
-                .active_principal
-                .lock()
-                .expect("active_principal lock poisoned") = None;
-            self.busy.store(false, Ordering::SeqCst);
-            return Err(err);
+        if needs_session_switch {
+            // The reset below wipes pending attachments; they belong to this prompt.
+            let carried = std::mem::take(&mut *lock_or_recover(&self.attachments, "attachments"));
+            let reset = self.reset_inner(false).await;
+            *lock_or_recover(&self.attachments, "attachments") = carried;
+            if let Err(err) = reset {
+                *self
+                    .active_principal
+                    .lock()
+                    .expect("active_principal lock poisoned") = None;
+                self.busy.store(false, Ordering::SeqCst);
+                return Err(err);
+            }
         }
 
         let turn_gen = self.turn_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *self
+            .active_principal
+            .lock()
+            .expect("active_principal lock poisoned") = Some(principal);
         self.current_turn.store(turn_gen, Ordering::SeqCst);
         self.turn_started_at_ms.store(now_ms(), Ordering::SeqCst);
         self.emit(json!({ "kind": "user", "text": text }));
@@ -465,7 +473,13 @@ impl AdminAgent {
             if self.busy.load(Ordering::SeqCst) {
                 return false;
             }
-            guard.take()
+            let old = guard.take();
+            if old.is_some() {
+                // The dropped session's MCP bridge may still be connected; its captured epoch
+                // must no longer match.
+                self.session_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            old
         };
         if let Some(hub) = self.main_hub() {
             hub.clear_persisted_acp_session();
@@ -695,6 +709,15 @@ impl AdminAgent {
         model_hint: Option<&str>,
     ) -> Result<(RpcClient, String, bool)> {
         let mut guard = self.session.lock().await;
+        // A live session whose bridge epoch no longer matches was invalidated by a concurrent
+        // reset/recycle that has not removed it yet: never reuse it.
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.bridge_epoch != self.session_epoch.load(Ordering::SeqCst))
+            && let Some(stale) = guard.take()
+        {
+            stale.shutdown().await;
+        }
         if let Some(ref existing) = *guard {
             let is_first = existing.first_turn.swap(false, Ordering::SeqCst);
             return Ok((existing.rpc.clone(), existing.session_id.clone(), is_first));
@@ -708,11 +731,32 @@ impl AdminAgent {
         Ok((rpc, session_id, is_first))
     }
 
+    /// Starts a new ACP session with its own MCP bridge. Every attempt gets a fresh, distinct
+    /// `session_epoch` for its bridge, and a failed attempt bumps it again: an authenticated
+    /// bridge connection can outlive its (aborted) listener, so neither a failed nor a replaced
+    /// session's bridge may ever match the current epoch.
     pub(super) async fn spawn_session(
         self: &Arc<Self>,
         backend: BackendPreset,
         account: Option<&str>,
         model_hint: Option<&str>,
+    ) -> Result<ActiveAdminSession> {
+        let bridge_epoch = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let res = self
+            .spawn_session_with_epoch(backend, account, model_hint, bridge_epoch)
+            .await;
+        if res.is_err() {
+            self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        res
+    }
+
+    async fn spawn_session_with_epoch(
+        self: &Arc<Self>,
+        backend: BackendPreset,
+        account: Option<&str>,
+        model_hint: Option<&str>,
+        bridge_epoch: u64,
     ) -> Result<ActiveAdminSession> {
         let admin_dir = std::env::temp_dir().join("mini_harness_admin");
         std::fs::create_dir_all(&admin_dir).with_context(|| {
@@ -734,7 +778,9 @@ impl AdminAgent {
         let label_program = plan.label_program.clone();
 
         let bridge_secret = random_hex_secure(24)?;
-        let (bridge_addr, bridge_task) = self.spawn_admin_mcp_bridge(bridge_secret.clone()).await?;
+        let (bridge_addr, bridge_task) = self
+            .spawn_admin_mcp_bridge(bridge_secret.clone(), bridge_epoch)
+            .await?;
 
         let mut cmd = Command::new(&plan.program);
         cmd.args(&plan.args)
@@ -928,6 +974,7 @@ impl AdminAgent {
             session_id,
             backend,
             account_name,
+            bridge_epoch,
             _account_lease: account_lease,
             first_turn: AtomicBool::new(!resumed),
             child: Some(child),
@@ -1108,5 +1155,186 @@ mod tests {
             vec!["session/load", "session/new"]
         );
         task.abort();
+    }
+
+    fn test_agent() -> Arc<AdminAgent> {
+        let state = Arc::new(crate::fleet::server::FleetState::new(
+            crate::fleet::proto::FleetServerConfig::default(),
+            None,
+        ));
+        AdminAgent::new(
+            state.admin_core(),
+            AdminAgentConfig {
+                default_backend: BackendPreset::Custom,
+                custom_cmd: Some("cat".to_string()),
+                fleet_addr: "127.0.0.1:1".to_string(),
+                fleet_tls: None,
+                ..AdminAgentConfig::default()
+            },
+        )
+    }
+
+    /// Installs an inert ACP session (no child process) tagged with `bridge_epoch`.
+    async fn install_fake_session(
+        agent: &Arc<AdminAgent>,
+        backend: BackendPreset,
+        bridge_epoch: u64,
+    ) {
+        let (rpc, _task) =
+            mock_rpc(|req| json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }));
+        let (kill_tx, _kill_rx) = watch::channel(false);
+        let conn_guard = agent.admin.registry.register(ConnEntry {
+            conn_id: agent.admin.fleet.next_conn_id(),
+            kind: ConnKind::AdminAgent,
+            peer: "127.0.0.1:0".parse().expect("valid loopback addr"),
+            token_id: INTERNAL_ADMIN_AGENT_TOKEN_ID.to_string(),
+            token_name: "Admin Agent".to_string(),
+            connected_at: Instant::now(),
+            kill: kill_tx,
+        });
+        *agent.session.lock().await = Some(ActiveAdminSession {
+            rpc,
+            session_id: "fake-session".to_string(),
+            backend,
+            account_name: None,
+            bridge_epoch,
+            _account_lease: None,
+            first_turn: AtomicBool::new(false),
+            child: None,
+            tasks: Vec::new(),
+            _conn_guard: conn_guard,
+            prompt_capabilities: Value::Null,
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+        });
+    }
+
+    fn real_principal(level: AdminLevel) -> AdminPrincipal {
+        AdminPrincipal {
+            level,
+            token_id: "tk_session_test".to_string(),
+            token_name: "session-test".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_after_session_switch_keeps_the_initiating_principal() {
+        let agent = test_agent();
+        install_fake_session(
+            &agent,
+            BackendPreset::Claude,
+            agent.session_epoch.load(Ordering::SeqCst),
+        )
+        .await;
+        let epoch_before = agent.session_epoch.load(Ordering::SeqCst);
+        let generation_before = agent.turn_generation.load(Ordering::SeqCst);
+
+        // Requested backend differs from the live session: the prompt resets it first.
+        let principal = real_principal(AdminLevel::Operator);
+        agent
+            .prompt_with_account(
+                "switch backends",
+                Some(BackendPreset::Custom),
+                None,
+                None,
+                None,
+                principal.clone(),
+            )
+            .await
+            .expect("prompt admitted");
+
+        assert!(
+            agent.session_epoch.load(Ordering::SeqCst) > epoch_before,
+            "the switch must invalidate the old session"
+        );
+        assert!(agent.turn_generation.load(Ordering::SeqCst) > generation_before);
+        assert_eq!(
+            agent.active_principal_snapshot(),
+            Some(principal),
+            "the reset must not erase the principal of the turn it admits"
+        );
+        assert!(agent.worker_authority().is_ok());
+
+        agent.reset().await.expect("reset");
+        assert!(agent.active_principal_snapshot().is_none());
+        assert!(agent.worker_authority().is_err());
+    }
+
+    #[tokio::test]
+    async fn prompt_without_a_session_switch_records_the_principal() {
+        let agent = test_agent();
+        let principal = real_principal(AdminLevel::Admin);
+        agent
+            .prompt("plain turn", None, None, None, principal.clone())
+            .await
+            .expect("prompt admitted");
+        assert_eq!(agent.active_principal_snapshot(), Some(principal));
+        agent.reset().await.expect("reset");
+    }
+
+    #[tokio::test]
+    async fn recycle_session_invalidates_the_old_bridge_epoch() {
+        let agent = test_agent();
+        let bridge_epoch = agent.session_epoch.load(Ordering::SeqCst);
+        install_fake_session(&agent, BackendPreset::Custom, bridge_epoch).await;
+
+        // A busy agent keeps its session and its epoch.
+        agent.set_busy_for_test(true);
+        assert!(!agent.recycle_session().await);
+        assert_eq!(agent.session_epoch.load(Ordering::SeqCst), bridge_epoch);
+        agent.set_busy_for_test(false);
+
+        assert!(agent.recycle_session().await);
+        assert_ne!(
+            agent.session_epoch.load(Ordering::SeqCst),
+            bridge_epoch,
+            "a bridge spawned for the recycled session must now be stale"
+        );
+        assert!(agent.session.lock().await.is_none());
+        // Nothing to recycle: the epoch stays put.
+        let epoch = agent.session_epoch.load(Ordering::SeqCst);
+        assert!(!agent.recycle_session().await);
+        assert_eq!(agent.session_epoch.load(Ordering::SeqCst), epoch);
+    }
+
+    #[tokio::test]
+    async fn every_spawn_attempt_gets_a_distinct_epoch_even_when_startup_fails() {
+        let state = Arc::new(crate::fleet::server::FleetState::new(
+            crate::fleet::proto::FleetServerConfig::default(),
+            None,
+        ));
+        let agent = AdminAgent::new(
+            state.admin_core(),
+            AdminAgentConfig {
+                default_backend: BackendPreset::Custom,
+                custom_cmd: Some("/nonexistent/mini-harness-no-such-agent".to_string()),
+                fleet_addr: "127.0.0.1:1".to_string(),
+                fleet_tls: None,
+                ..AdminAgentConfig::default()
+            },
+        );
+        let mut seen = vec![agent.session_epoch.load(Ordering::SeqCst)];
+        for _ in 0..2 {
+            let res = agent.spawn_session(BackendPreset::Custom, None, None).await;
+            assert!(res.is_err(), "the agent binary does not exist");
+            let now = agent.session_epoch.load(Ordering::SeqCst);
+            // One bump for the attempt's bridge, one more for its failure: whatever bridge
+            // that attempt left behind cannot match the current epoch.
+            assert!(now >= seen.last().unwrap() + 2, "{seen:?} -> {now}");
+            seen.push(now);
+        }
+        assert!(agent.session.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reset_invalidates_the_session_and_clears_provenance() {
+        let agent = test_agent();
+        let bridge_epoch = agent.session_epoch.load(Ordering::SeqCst);
+        install_fake_session(&agent, BackendPreset::Custom, bridge_epoch).await;
+        agent.set_active_principal_for_test(real_principal(AdminLevel::Admin));
+
+        agent.reset().await.expect("reset");
+        assert_ne!(agent.session_epoch.load(Ordering::SeqCst), bridge_epoch);
+        assert!(agent.session.lock().await.is_none());
+        assert!(agent.active_principal_snapshot().is_none());
     }
 }

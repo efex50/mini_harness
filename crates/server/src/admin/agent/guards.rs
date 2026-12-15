@@ -165,6 +165,40 @@ impl AdminAgent {
             .map(|p| p.level)
     }
 
+    /// Snapshot of the principal that initiated the active turn; `None` when the turn has no
+    /// provenance (idle, reset, or never recorded).
+    pub(crate) fn active_principal_snapshot(&self) -> Option<AdminPrincipal> {
+        self.active_principal
+            .lock()
+            .expect("active_principal lock poisoned")
+            .clone()
+    }
+
+    /// Caller authority for worker workspace calls (`worker_*` proxies and nested
+    /// `fleet(action="tool")`), derived from the REAL principal that initiated the active turn.
+    ///
+    /// Fails closed when there is no principal, or when it is internal / synthesized
+    /// provenance (`internal:*`, the queue placeholder, empty or unattributed ids): such turns
+    /// can never reach a worker. Worker-wide targeting is requested for genuine callers; the
+    /// fleet resolver still re-verifies the live token, level, ctl scope, group bindings and
+    /// project binding on every prepare and again right before dispatch, so a managed `ctl`
+    /// principal keeps its live scope and narrower authority always wins.
+    pub(super) fn worker_authority(&self) -> Result<crate::fleet::server::InvocationAuthority> {
+        let Some(principal) = self.active_principal_snapshot() else {
+            bail!(
+                "worker tools require the initiating principal of the active turn; none is recorded"
+            );
+        };
+        if !has_real_provenance(&principal) {
+            bail!(
+                "worker tools are unavailable: this turn was not initiated by an authenticated principal"
+            );
+        }
+        Ok(crate::fleet::server::InvocationAuthority::new(principal)
+            .with_main_origin(self.cfg.policy.main_tools)
+            .with_allow_worker_wide(true))
+    }
+
     #[cfg(test)]
     pub(crate) fn set_active_principal_for_test(&self, principal: AdminPrincipal) {
         *self
@@ -302,5 +336,112 @@ impl AdminAgent {
                 "unknown admin_tokens action `{other}`; expected 'list', 'freeze', 'unfreeze', or 'revoke'"
             ),
         }
+    }
+}
+
+/// Whether `principal` names a real authenticated caller, as opposed to server-internal or
+/// synthesized provenance (`internal:*` agent tokens, the inbox placeholder, unattributed ids).
+/// Only real principals may seed worker authority; the fleet resolver additionally verifies the
+/// live token behind the id.
+pub(crate) fn has_real_provenance(principal: &AdminPrincipal) -> bool {
+    let id = principal.token_id.as_str();
+    !id.is_empty()
+        && id == id.trim()
+        && !id.starts_with("internal:")
+        && id != "main-inbox"
+        && id != "unknown"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::FleetServerConfig;
+    use crate::fleet::server::FleetState;
+
+    fn test_agent(main: bool) -> Arc<AdminAgent> {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        AdminAgent::new(
+            state.admin_core(),
+            AdminAgentConfig {
+                default_backend: BackendPreset::Custom,
+                custom_cmd: Some("cat".to_string()),
+                fleet_addr: "127.0.0.1:1".to_string(),
+                fleet_tls: None,
+                policy: if main {
+                    AdminToolPolicy::main()
+                } else {
+                    AdminToolPolicy::default()
+                },
+                ..AdminAgentConfig::default()
+            },
+        )
+    }
+
+    fn principal(id: &str, level: AdminLevel) -> AdminPrincipal {
+        AdminPrincipal {
+            level,
+            token_id: id.to_string(),
+            token_name: format!("{id}-name"),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_authority_refuses_missing_and_internal_provenance() {
+        let agent = test_agent(true);
+        let err = agent.worker_authority().unwrap_err().to_string();
+        assert!(err.contains("none is recorded"), "{err}");
+
+        for id in [
+            "",
+            " tk_padded",
+            "internal:main-agent",
+            "internal:admin-agent",
+            "main-inbox",
+            "unknown",
+        ] {
+            agent.set_active_principal_for_test(principal(id, AdminLevel::Admin));
+            assert!(
+                agent.worker_authority().is_err(),
+                "provenance `{id}` must never yield worker authority"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_authority_uses_the_real_initiating_principal() {
+        let agent = test_agent(true);
+        let operator = principal("tk_operator", AdminLevel::Operator);
+        agent.set_active_principal_for_test(operator.clone());
+        let auth = agent.worker_authority().expect("real principal");
+        assert_eq!(auth.principal, operator);
+        assert!(auth.main_origin);
+        assert!(auth.allow_worker_wide);
+        assert!(auth.bound_project_id.is_none());
+        assert!(
+            auth.ctl_scope.is_none(),
+            "scope is re-read live by the resolver"
+        );
+
+        // A different caller on the same agent gets its own authority, never the previous one.
+        let viewer = principal("tk_viewer", AdminLevel::Viewer);
+        agent.set_active_principal_for_test(viewer.clone());
+        let other = agent.worker_authority().expect("real principal");
+        assert_eq!(other.principal, viewer);
+        assert_ne!(other.principal, auth.principal);
+
+        // Non-Main agents never claim Main origin.
+        let plain = test_agent(false);
+        plain.set_active_principal_for_test(operator);
+        assert!(!plain.worker_authority().unwrap().main_origin);
+    }
+
+    #[tokio::test]
+    async fn worker_authority_is_gone_once_provenance_is_cleared() {
+        let agent = test_agent(true);
+        agent.set_active_principal_for_test(principal("tk_admin", AdminLevel::Admin));
+        assert!(agent.worker_authority().is_ok());
+        *agent.active_principal.lock().unwrap() = None;
+        assert!(agent.worker_authority().is_err());
+        assert!(agent.active_principal_snapshot().is_none());
     }
 }

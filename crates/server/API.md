@@ -68,7 +68,7 @@ The worker request dispatcher also accepts `fleet/tg_send` and `fleet/knowledge_
 |---|---|
 | `admin_tokens` | `list` (default), `freeze`, `unfreeze`, `revoke`. Mutations take `id`. Main exposes `list` only. Token creation and renewal are human-operated Admin HTTP operations. |
 | `admin_connections` | `list` or `disconnect`, which requires `conn_id` (integer ≥1). |
-| `fleet` | `list`, `exec`, `tool`, `prompt`. Fields `selector,command,tool_name,prompt,backend,model,reasoning,cwd`; `tool_args` (object), `timeout_ms` (integer ≥0), `parallel` (integer 1–128). |
+| `fleet` | `list`, `exec`, `tool`, `prompt`. Fields `selector,command,tool_name,prompt,backend,model,reasoning,cwd`; `tool_args` (object), `timeout_ms` (integer ≥0), `parallel` (integer 1–128). `action=tool` resolves `tool_name` through the same descriptor-first admission as the `worker_*` proxies (canonical name, alias, or proxy name; case and surrounding whitespace ignored); opted-out descriptors, recursive `fleet` and unknown tools are rejected. |
 | `ask_human` | Main and optionally enabled for the Admin agent. Requires `question` and `options` (1–8 strings). Optional `timeout_secs` (integer 5–3600). The Admin agent schema also allows `chat_id` (integer, approved Admin chat). |
 | `provision` | `request,status,cancel`. Fields `id,kind,name,profile,worker_id,note`, `tags` (string array), and `ttl_secs` (positive integer). Kind `worker,reactivate`, profile `restricted,full`. |
 | `update_request` | `request`. Fields `mode` (`source,binary`), `pull` (boolean), `source,sha256,worker_lite_source,worker_lite_sha256`. The handler accepts an older `build_web` input as a no-op. Source paths and binary sources are operator-controlled. |
@@ -81,6 +81,19 @@ The worker request dispatcher also accepts `fleet/tg_send` and `fleet/knowledge_
 | `diagnostics` | `overview,worker_logs,handoff_detail,config`; `worker_id,id`, `limit` (integer 1–200). |
 | `telegram` | Requires `action` (`status,get_commands,set_commands,force_sync_commands,notify`); `commands` (up to 30 objects with required string `command,description`), `chat_id` (integer), `text` (for `notify`). Applicable approval mode and Admin authority govern mutations. |
 | `skill_read` | Schema from → [crates/harness-agent/API.md#skills](../harness-agent/API.md#skills-crateskills). Requires a string `id` from the session's skill index. The server derives the skill tier and scope. |
+| `worker_<tool>` | Main profile only. One proxy per workspace descriptor that opts into remote execution (`FleetWorker` surface, `project_remote`, a valid worker rule); today `worker_read`. Input `{ project_id \| worker_id, arguments }`: exactly one of `project_id` (registered active project, confines the call to its worker subdirectory) or `worker_id` (exact worker ID, requires worker-wide authority), plus `arguments` matching the descriptor's own input schema. Anything else is rejected, including `project_root`, leases, dispatch IDs and principals, which are server-owned. Execution happens on the worker; the server never reads its own workspace for these calls. Read rules need no approval; edit and exec rules need an operator. |
+
+### Main tool registry and recognition
+
+`main_agent::tools` is the single source for the Main inventory:
+
+- `MAIN_TOOL_NAMES` lists only the static operations.
+- `main_tool_names() -> impl Iterator<Item = &'static str>` chains them with each remote spec's canonical `worker_<name>` (from `harness_core::tools::remote_workspace_tools()`); `is_main_tool(&str) -> bool` is its exact (case- and whitespace-sensitive) membership test.
+- `worker_proxy_schemas() -> Vec<Value>` generates one strict schema per spec: an object with `project_id`, `worker_id` and `arguments` (the descriptor schema, with `$defs`/`definitions` hoisted to the root), `required: ["arguments"]`, `oneOf: [{required: ["project_id"]}, {required: ["worker_id"]}]` and `additionalProperties: false`. `main_tool_schemas()` appends them. Adding a descriptor that opts in is enough to advertise it; nothing here is edited.
+
+The ordinary Admin MCP profile (`admin_tool_schemas*`, `admin-mcp` without the `main` profile) is unchanged and never lists `worker_*`. `admin-mcp` serves `main_tool_schemas()` only when `MINI_HARNESS_ADMIN_MCP_PROFILE=main`, and its proxy rejects any call whose name is not in the served list before forwarding.
+
+ACP permission recognition (`is_admin_mcp_tool`) accepts `worker_*` names in every title form that other Admin tools accept. `is_admin_tool_read_only` classifies an exact `worker_*` proxy name by its descriptor rule alone and `fleet(action=tool)` by `fleet::server::admit_ctl_tool(tool_name)`, so direct and nested calls cannot disagree: `ReadPath`/`Traverse` rules and the legacy `ls`/`search` routes are read-only; edit, exec, `subagent`, opted-out and unknown tools are not. Whether a read-only call needs approval is decided by the approval gate, not by this classification.
 
 ## Rust library
 

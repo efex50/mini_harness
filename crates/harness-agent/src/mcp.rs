@@ -1037,4 +1037,146 @@ mod tests {
         assert!(inbox_text.contains("after turn"));
         assert!(inbox.is_empty());
     }
+
+    #[test]
+    fn local_workspace_inventory_never_advertises_worker_proxies() {
+        let local = tool_schemas();
+        assert!(
+            local
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .all(|name| !name.starts_with("worker_")),
+            "workspace MCP must stay local-only"
+        );
+        let err = select_tool_schemas(&["worker_read".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown MCP tool `worker_read`"), "{err}");
+    }
+
+    /// The Main profile serves a custom schema list; only names in that list may reach the
+    /// bridge, and the nested proxy arguments are forwarded untouched.
+    #[tokio::test]
+    async fn proxy_forwards_only_listed_worker_proxies_with_nested_arguments() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let forwarded = json!({
+            "name": "worker_read",
+            "arguments": {
+                "project_id": "api",
+                "arguments": { "path": "src/lib.rs", "limit": 5 }
+            }
+        });
+
+        let expected = forwarded.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let auth: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(auth["type"], "admin_bridge_auth");
+
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req["method"], "harness/tool_call");
+            assert_eq!(req["params"], expected);
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "output": "worker says hi", "isError": false }
+            });
+            writer
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // Blocked calls were rejected locally, so nothing else may arrive.
+            let extra =
+                tokio::time::timeout(std::time::Duration::from_millis(300), lines.next_line())
+                    .await;
+            assert!(
+                !matches!(extra, Ok(Ok(Some(_)))),
+                "unlisted tool reached the bridge: {extra:?}"
+            );
+        });
+
+        let schemas = vec![json!({
+            "name": "worker_read",
+            "description": "Read on a remote worker",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "worker_id": { "type": "string" },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["arguments"],
+                "oneOf": [{ "required": ["project_id"] }, { "required": ["worker_id"] }],
+                "additionalProperties": false
+            }
+        })];
+        let auth_line = json!({ "type": "admin_bridge_auth", "secret": "sec-xyz" }).to_string();
+        let (mut stdin_writer, stdin_reader) = tokio::io::duplex(8192);
+        let (stdout_writer, stdout_reader) = tokio::io::duplex(8192);
+        let proxy = tokio::spawn(async move {
+            run_mcp_proxy_io_with_schemas(
+                &addr,
+                schemas,
+                Some(auth_line),
+                stdin_reader,
+                stdout_writer,
+            )
+            .await
+            .unwrap();
+        });
+
+        let call = |id: u64, name: &str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+        };
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let requests = [
+            list,
+            call(
+                2,
+                "worker_shell",
+                json!({ "worker_id": "w1", "arguments": {} }),
+            ),
+            call(3, "read", json!({ "path": "src/lib.rs" })),
+            call(4, "worker_read", forwarded["arguments"].clone()),
+        ];
+        let mut payload = String::new();
+        for request in &requests {
+            payload.push_str(&format!("{request}\n"));
+        }
+        stdin_writer.write_all(payload.as_bytes()).await.unwrap();
+        stdin_writer.flush().await.unwrap();
+        drop(stdin_writer);
+
+        let mut out = BufReader::new(stdout_reader).lines();
+        let mut responses = Vec::new();
+        for _ in 0..requests.len() {
+            let line = out.next_line().await.unwrap().unwrap();
+            responses.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        let tools = responses[0]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "worker_read");
+        for (resp, id) in responses[1..3].iter().zip([2, 3]) {
+            assert_eq!(resp["id"], id);
+            assert_eq!(resp["error"]["code"], -32602, "{resp}");
+            assert!(resp.get("result").is_none());
+        }
+        let ok = &responses[3];
+        assert_eq!(ok["id"], 4);
+        assert_eq!(ok["result"]["isError"], false);
+        assert_eq!(ok["result"]["content"][0]["text"], "worker says hi");
+
+        proxy.await.unwrap();
+        server.await.unwrap();
+    }
 }

@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail};
 use harness_core::fleet::proto::{FILE_CHUNK_BYTES, ProbeOutcome, b64_decode};
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::tools::{RemoteSpec, remote_workspace_tools};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -91,6 +92,8 @@ fn collect_remote_docs(
     }
 }
 
+/// Static Main Agent operations. The complete advertised inventory, including the
+/// descriptor-derived `worker_*` workspace proxies, is [`main_tool_names`].
 pub const MAIN_TOOL_NAMES: &[&str] = &[
     "admin_tokens",
     "fleet",
@@ -109,8 +112,70 @@ pub const MAIN_TOOL_NAMES: &[&str] = &[
     "inbox",
 ];
 
+/// Every tool name the Main Agent may call: the static operations plus one canonical
+/// `worker_<name>` proxy for each descriptor that opts into remote execution
+/// ([`remote_workspace_tools`]).
+pub fn main_tool_names() -> impl Iterator<Item = &'static str> {
+    MAIN_TOOL_NAMES
+        .iter()
+        .copied()
+        .chain(remote_workspace_tools().map(|spec| spec.proxy_name))
+}
+
+/// Exact (case- and whitespace-sensitive) membership test for [`main_tool_names`].
+pub fn is_main_tool(name: &str) -> bool {
+    main_tool_names().any(|tool| tool == name)
+}
+
 /// Largest tool result built from worker or ledger content.
 const MAX_DIAGNOSTIC_BYTES: usize = 32 * 1024;
+
+fn worker_proxy_schema(spec: &RemoteSpec) -> Value {
+    let mut arguments = (spec.meta.input_schema)();
+    // Definitions referenced through root-relative `$ref`s must live at the new root.
+    let mut defs = serde_json::Map::new();
+    if let Some(root) = arguments.as_object_mut() {
+        for key in ["$defs", "definitions"] {
+            if let Some(found) = root.remove(key) {
+                defs.insert(key.to_string(), found);
+            }
+        }
+    }
+    let mut input = json!({
+        "type": "object",
+        "properties": {
+            "project_id": {
+                "type": "string",
+                "description": "Registered active project whose worker subdirectory confines the call."
+            },
+            "worker_id": {
+                "type": "string",
+                "description": "Exact worker ID for a worker-wide call; requires explicit worker-wide authority."
+            },
+            "arguments": arguments
+        },
+        "required": ["arguments"],
+        "oneOf": [{ "required": ["project_id"] }, { "required": ["worker_id"] }],
+        "additionalProperties": false
+    });
+    if let Some(root) = input.as_object_mut() {
+        root.extend(defs);
+    }
+    json!({
+        "name": spec.proxy_name,
+        "description": format!(
+            "{} Runs on the selected remote worker, never on this server. Pass exactly one of \
+             `project_id` or `worker_id`, and the tool's own parameters under `arguments`.",
+            spec.meta.summary
+        ),
+        "inputSchema": input
+    })
+}
+
+/// One strict `worker_<name>` proxy schema per remote-eligible workspace descriptor.
+pub fn worker_proxy_schemas() -> Vec<Value> {
+    remote_workspace_tools().map(worker_proxy_schema).collect()
+}
 
 fn schema(name: &str, description: &str, actions: &[&str], mut props: Value) -> Value {
     props["action"] = json!({ "type": "string", "enum": actions });
@@ -315,6 +380,7 @@ pub fn main_tool_schemas() -> Vec<Value> {
     ));
     out.push(crate::admin::tools::telegram_tool_schema());
     out.push(harness_agent::skills::schema());
+    out.extend(worker_proxy_schemas());
     out
 }
 
@@ -2100,7 +2166,7 @@ mod tests {
             .filter_map(|s| s["name"].as_str().map(str::to_string))
             .collect();
         names.sort();
-        let mut expected = MAIN_TOOL_NAMES.to_vec();
+        let mut expected: Vec<&str> = main_tool_names().collect();
         expected.sort_unstable();
         assert_eq!(names, expected);
         let tokens = main_tool_schemas()
@@ -2120,6 +2186,157 @@ mod tests {
             json!(["list", "start", "status", "cancel", "reply", "transcript"])
         );
         assert!(handoff["inputSchema"]["properties"]["limit"].is_object());
+    }
+
+    #[test]
+    fn registry_chains_static_operations_and_descriptor_proxies() {
+        let names: Vec<&str> = main_tool_names().collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "duplicate Main tool names");
+
+        for &op in MAIN_TOOL_NAMES {
+            assert!(is_main_tool(op), "{op}");
+        }
+        let specs: Vec<&RemoteSpec> = remote_workspace_tools().collect();
+        assert!(!specs.is_empty(), "read must opt into remote execution");
+        for spec in &specs {
+            assert!(spec.proxy_name.starts_with("worker_"));
+            assert!(is_main_tool(spec.proxy_name), "{}", spec.proxy_name);
+        }
+        assert_eq!(names.len(), MAIN_TOOL_NAMES.len() + specs.len());
+        assert!(is_main_tool("worker_read"));
+
+        // Inner names, aliases, case and whitespace variants and unknown proxies are not tools.
+        for bad in [
+            "read",
+            "ls",
+            "shell",
+            "edit",
+            "search",
+            "worker_",
+            "worker_unknown",
+            "WORKER_READ",
+            " worker_read",
+            "worker_read ",
+            "worker_worker_read",
+            "",
+        ] {
+            assert!(!is_main_tool(bad), "`{bad}` must not be a Main tool");
+        }
+    }
+
+    #[test]
+    fn worker_proxy_schemas_are_generated_strictly_from_descriptors() {
+        let schemas = worker_proxy_schemas();
+        let specs: Vec<&RemoteSpec> = remote_workspace_tools().collect();
+        assert_eq!(schemas.len(), specs.len());
+
+        for (schema, spec) in schemas.iter().zip(&specs) {
+            assert_eq!(schema["name"], spec.proxy_name);
+            let description = schema["description"].as_str().unwrap();
+            assert!(description.contains(spec.meta.summary), "{description}");
+            assert!(description.contains("never on this server"));
+
+            let input = &schema["inputSchema"];
+            assert_eq!(input["type"], "object");
+            assert_eq!(input["additionalProperties"], json!(false));
+            assert_eq!(input["required"], json!(["arguments"]));
+            assert_eq!(
+                input["oneOf"],
+                json!([{ "required": ["project_id"] }, { "required": ["worker_id"] }])
+            );
+            let props = input["properties"].as_object().unwrap();
+            let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["arguments", "project_id", "worker_id"]);
+            assert_eq!(props["project_id"]["type"], "string");
+            assert_eq!(props["worker_id"]["type"], "string");
+
+            // The nested schema is the descriptor's own schema; hoisted definitions aside.
+            let mut expected = (spec.meta.input_schema)();
+            let mut actual = props["arguments"].clone();
+            for key in ["$defs", "definitions"] {
+                if let Some(hoisted) = expected.as_object_mut().and_then(|o| o.remove(key)) {
+                    assert_eq!(input[key], hoisted, "{key} must be hoisted to the root");
+                }
+                assert!(actual.as_object_mut().unwrap().remove(key).is_none());
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn worker_read_proxy_schema_matches_independent_expectation() {
+        let schema = worker_proxy_schemas()
+            .into_iter()
+            .find(|s| s["name"] == "worker_read")
+            .expect("worker_read proxy");
+        let args = &schema["inputSchema"]["properties"]["arguments"];
+        assert_eq!(args["type"], "object");
+        assert_eq!(args["properties"]["path"]["type"], "string");
+        assert!(
+            args["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("path"))
+        );
+        for key in ["offset", "limit", "max_line_chars"] {
+            assert_eq!(args["properties"][key]["type"], "integer", "{key}");
+        }
+        // Authority and confinement are server-owned and never advertised as model parameters.
+        let all = schema.to_string();
+        for forbidden in [
+            "project_root",
+            "lease",
+            "dispatch_id",
+            "exec_id",
+            "principal",
+        ] {
+            assert!(!all.contains(forbidden), "`{forbidden}` leaked into {all}");
+        }
+    }
+
+    #[test]
+    fn main_schemas_include_proxies_and_ordinary_admin_schemas_do_not() {
+        let main = main_tool_schemas();
+        for spec in remote_workspace_tools() {
+            let count = main.iter().filter(|s| s["name"] == spec.proxy_name).count();
+            assert_eq!(count, 1, "{} advertised exactly once", spec.proxy_name);
+            assert!(
+                main.iter().all(|s| s["name"] != spec.meta.name),
+                "bare `{}` must stay unadvertised",
+                spec.meta.name
+            );
+        }
+
+        for schemas in [
+            crate::admin::tools::admin_tool_schemas(),
+            crate::admin::tools::admin_tool_schemas_with_opts(
+                crate::admin::tools::AdminMcpOptions {
+                    telegram_safe: true,
+                    with_ask_human: true,
+                },
+            ),
+        ] {
+            for schema in &schemas {
+                let name = schema["name"].as_str().unwrap();
+                assert!(!name.starts_with("worker_"), "ordinary Admin lists {name}");
+            }
+        }
+        // The inherited `fleet` schema is unchanged by the proxy registry.
+        let fleet = |schemas: &[Value]| {
+            schemas
+                .iter()
+                .find(|s| s["name"] == "fleet")
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            fleet(&main),
+            fleet(&crate::admin::tools::admin_tool_schemas())
+        );
     }
 
     #[tokio::test]
