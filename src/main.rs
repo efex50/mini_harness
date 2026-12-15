@@ -73,7 +73,6 @@ use mini_harness::tls::generate_self_signed_cert;
 use mini_harness::tools::Toolset;
 use mini_harness::tools::edit::{EditArgs, run_edit};
 use mini_harness::tools::ls::{LsArgs, run_ls};
-use mini_harness::tools::read::{ReadArgs, run_read};
 #[cfg(feature = "client")]
 use mini_harness::tools::roles::{self, BackendHealth, ModelSource, SubagentRole};
 use mini_harness::tools::search::{SearchArgs, run_search};
@@ -1003,14 +1002,8 @@ enum ToolSubcommand {
         #[arg(default_value = None)]
         path: Option<String>,
     },
-    /// Read file lines
-    Read {
-        path: String,
-        #[arg(long)]
-        offset: Option<usize>,
-        #[arg(long)]
-        limit: Option<usize>,
-    },
+    #[command(flatten)]
+    Workspace(harness_core::tools::WorkspaceCommand),
     /// Edit a file via exact string replacement
     Edit {
         path: String,
@@ -1957,19 +1950,22 @@ async fn run_local_tool(tool_cli: ToolCli) -> anyhow::Result<()> {
                 ..Default::default()
             },
         )?,
-        ToolSubcommand::Read {
-            path,
-            offset,
-            limit,
-        } => run_read(
-            &guard,
-            ReadArgs {
-                path,
-                offset,
-                limit,
-                max_line_chars: None,
-            },
-        )?,
+        ToolSubcommand::Workspace(command) => {
+            use harness_core::tools::{WorkspaceSurface, execute_workspace_tool};
+
+            let request = command.into_request()?;
+            let result = execute_workspace_tool(
+                WorkspaceSurface::Cli,
+                &guard,
+                request.name,
+                request.arguments,
+            )
+            .await;
+            if result.is_error {
+                anyhow::bail!("{}", result.output);
+            }
+            result.output
+        }
         ToolSubcommand::Edit {
             path,
             old_text,

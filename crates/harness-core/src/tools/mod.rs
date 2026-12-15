@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod container;
+mod contract;
 pub mod edit;
 pub mod ignore;
 pub mod ls;
@@ -10,8 +11,11 @@ pub mod shell;
 mod shell_chain;
 pub mod toolset;
 pub mod web;
+mod workspace;
 
+pub use contract::*;
 pub use toolset::*;
+pub use workspace::*;
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -27,8 +31,6 @@ use crate::net_policy::{
 };
 
 pub const HARNESS_MCP_SERVER_NAME: &str = "mini-harness";
-pub const HARNESS_TOOL_NAMES: &[&str] =
-    &["ls", "read", "edit", "shell", "search", "subagent", "fleet"];
 
 /// Upper bounds shared by the core file-oriented tools.
 ///
@@ -1074,6 +1076,17 @@ pub fn content_hash(bytes: &[u8]) -> String {
 }
 
 pub fn core_tool_schemas() -> Vec<serde_json::Value> {
+    let mut schemas = legacy_tool_schemas();
+    schemas.extend(workspace_tool_schemas(WorkspaceSurface::LocalMcp));
+    schemas.sort_by_key(|schema| {
+        CORE_WORKSPACE_TOOLS
+            .iter()
+            .position(|name| schema["name"].as_str() == Some(*name))
+    });
+    schemas
+}
+
+fn legacy_tool_schemas() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({
             "name": "ls",
@@ -1106,38 +1119,6 @@ pub fn core_tool_schemas() -> Vec<serde_json::Value> {
                         "description": "Respect .gitignore and default ignored directories (.git, target, node_modules, __pycache__, .venv, .hg, .svn) (default true)."
                     }
                 },
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "read",
-            "description": "Read a UTF-8 text file with 1-based line numbers, CRLF/mixed line-ending header marker when applicable, hash=<hex> for edit.expected_hash, and per-line character truncation (max_line_chars).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "File path to read."
-                    },
-                    "offset": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "1-based starting line number (default 1)."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 2000,
-                        "description": "Maximum number of lines to return (1..=2000, default 200)."
-                    },
-                    "max_line_chars": {
-                        "type": "integer",
-                        "minimum": 40,
-                        "maximum": 10000,
-                        "description": "Maximum characters per line before truncating with '... (+N chars)' (40..=10000, default 500)."
-                    }
-                },
-                "required": ["path"],
                 "additionalProperties": false
             }
         }),
@@ -1291,6 +1272,23 @@ pub async fn execute_core_tool(
     name: &str,
     args: serde_json::Value,
 ) -> ToolResult {
+    execute_workspace_tool(WorkspaceSurface::LocalMcp, guard, name, args).await
+}
+
+/// Runs a workspace tool through the selected adapter's binding.
+pub async fn execute_workspace_tool(
+    surface: WorkspaceSurface,
+    guard: &WorkspaceGuard,
+    name: &str,
+    args: serde_json::Value,
+) -> ToolResult {
+    if let Some(entry) = workspace_tool_descriptor(name) {
+        if !entry.supports(surface) {
+            return Denied::new(format!("unknown tool: {name}")).into_result();
+        }
+        return workspace::dispatch(surface, guard, name, args).await;
+    }
+
     let result = match name {
         "ls" => {
             let parsed: ls::LsArgs = if args.is_null() {
@@ -1302,13 +1300,6 @@ pub async fn execute_core_tool(
                 }
             };
             ls::run_ls(guard, parsed)
-        }
-        "read" => {
-            let parsed: read::ReadArgs = match serde_json::from_value(args) {
-                Ok(v) => v,
-                Err(e) => return ToolResult::err(format!("invalid arguments for read: {e}")),
-            };
-            read::run_read(guard, parsed)
         }
         "edit" => {
             let parsed: edit::EditArgs = match serde_json::from_value(args) {

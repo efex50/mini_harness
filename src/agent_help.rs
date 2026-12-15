@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use harness_core::tools::{WorkspaceSurface, workspace_tool_names};
 use mini_harness::tools::SubagentAction;
 
 /// Returns `true` if `args` (including `argv[0]`) requests the agent help guide.
@@ -44,7 +45,17 @@ fn agent_help() -> String {
         )
         .unwrap();
     }
-    help.push_str(AGENT_HELP_REST);
+    let mcp_tools = workspace_tool_names(WorkspaceSurface::LocalMcp)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cli_tools = workspace_tool_names(WorkspaceSurface::Cli)
+        .collect::<Vec<_>>()
+        .join("|");
+    help.push_str(
+        &AGENT_HELP_REST
+            .replace("{workspace_mcp_tools}", &mcp_tools)
+            .replace("{workspace_cli_tools}", &cli_tools),
+    );
     help
 }
 
@@ -107,7 +118,7 @@ Tips:
 3. BUILT-IN HARNESS TOOLS & TOOLSETS
 ------------------------------------
 MCP tools exposed to the agent by default:
-  ls, read, edit, search, shell, subagent (+ scope_request, skill_read, design_review)
+  {workspace_mcp_tools}, subagent (+ scope_request, skill_read, design_review)
   Optional per-session inbox tool: inbox(action="peek"|"read") inspects or drains queued/steer messages.
 
 Restrict capabilities per run:
@@ -117,7 +128,7 @@ Restrict capabilities per run:
   --allow-agent-tools  Also allow the backend's own native tools alongside harness MCP
 
 Direct deterministic tool execution (no LLM turn):
-  mini_harness tool <ls|read|edit|search|shell|subagent> [args...]
+  mini_harness tool <{workspace_cli_tools}|subagent> [args...]
 
 4. SPECIALIZED SUBCOMMANDS FOR AGENTS
 -------------------------------------

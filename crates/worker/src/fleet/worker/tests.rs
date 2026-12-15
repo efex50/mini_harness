@@ -566,11 +566,37 @@ async fn injected_cwd_and_allow_outside_are_ignored() {
         .await
         .unwrap();
     assert_eq!(res["isError"], true);
+    // Typed `ReadArgs` (deny_unknown_fields) now rejects the injected keys before any path
+    // resolution; either way the call must fail closed.
+    let out = res["output"].as_str().unwrap();
+    assert!(
+        out.contains("unknown field") || out.contains("escapes workspace root"),
+        "{out}"
+    );
+
+    // Top-level injected cwd/allow_outside (outside `arguments`) are ignored and the escaping
+    // path is still rejected by the workspace guard.
+    let res = peer
+        .request(
+            "harness/tool_call",
+            json!({
+                "name": "read",
+                "cwd": outside.to_string_lossy(),
+                "allow_outside": true,
+                "allow_outside_workspace": true,
+                "arguments": { "path": "../outside/secret.txt" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["isError"], true);
     assert!(
         res["output"]
             .as_str()
             .unwrap()
-            .contains("escapes workspace root")
+            .contains("escapes workspace root"),
+        "{}",
+        res["output"]
     );
 
     // Reading a file inside the worker's fixed workspace still succeeds even with injected cwd.

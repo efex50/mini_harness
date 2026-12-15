@@ -3,6 +3,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 use anyhow::{Context, bail};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::WorkspaceGuard;
 
@@ -10,11 +12,25 @@ const BINARY_CHECK_BYTES: usize = 8192;
 const RAW_SLICE_MAX_BYTES: usize = 256 * 1024;
 const DEFAULT_MAX_LINE_CHARS: usize = 500;
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, clap::Args, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadArgs {
+    /// File path to read.
     pub path: String,
+    /// 1-based starting line number (default 1).
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub offset: Option<usize>,
+    /// Maximum number of lines to return (1..=2000, default 200).
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 2000))]
     pub limit: Option<usize>,
+    /// Maximum characters per line before truncating with '... (+N chars)' (40..=10000, default 500).
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 40, max = 10000))]
     pub max_line_chars: Option<usize>,
 }
 

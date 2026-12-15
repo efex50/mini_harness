@@ -1,4 +1,5 @@
 pub mod callbacks;
+mod permission_class;
 pub mod process;
 pub mod types;
 

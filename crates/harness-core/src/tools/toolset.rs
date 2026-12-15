@@ -1,8 +1,10 @@
 use std::fmt;
+use std::sync::OnceLock;
 
 use anyhow::bail;
 
-use super::HARNESS_TOOL_NAMES;
+use super::workspace::workspace_tool_group;
+use super::{CORE_WORKSPACE_TOOLS, HARNESS_TOOL_NAMES, canonical_workspace_tool_name};
 
 /// Escalation tool, offered only when a decider exists. Not part of [`HARNESS_TOOL_NAMES`].
 pub const SCOPE_REQUEST_TOOL: &str = "scope_request";
@@ -63,9 +65,9 @@ impl ToolGroup {
 
     pub fn tools(self) -> &'static [&'static str] {
         match self {
-            Self::WorkspaceRead => &["ls", "read", "search"],
-            Self::WorkspaceWrite => &["edit"],
-            Self::Exec => &["shell"],
+            Self::WorkspaceRead => workspace_group_tools(self, &WORKSPACE_READ_TOOLS),
+            Self::WorkspaceWrite => workspace_group_tools(self, &WORKSPACE_WRITE_TOOLS),
+            Self::Exec => workspace_group_tools(self, &EXEC_TOOLS),
             Self::Subagent => &["subagent"],
             Self::Fleet => &["fleet"],
             Self::Admin => ADMIN_TOOL_NAMES,
@@ -74,6 +76,23 @@ impl ToolGroup {
             Self::Telegram => &["telegram"],
         }
     }
+}
+
+static WORKSPACE_READ_TOOLS: OnceLock<Vec<&'static str>> = OnceLock::new();
+static WORKSPACE_WRITE_TOOLS: OnceLock<Vec<&'static str>> = OnceLock::new();
+static EXEC_TOOLS: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+fn workspace_group_tools(
+    group: ToolGroup,
+    cache: &'static OnceLock<Vec<&'static str>>,
+) -> &'static [&'static str] {
+    cache.get_or_init(|| {
+        CORE_WORKSPACE_TOOLS
+            .iter()
+            .copied()
+            .filter(|name| workspace_tool_group(name) == Some(group))
+            .collect()
+    })
 }
 
 impl fmt::Display for ToolGroup {
@@ -219,7 +238,13 @@ pub fn canonicalize_harness_tools(names: &[String]) -> anyhow::Result<Vec<String
         if lower.is_empty() {
             continue;
         }
-        let Some(&canonical) = HARNESS_TOOL_NAMES.iter().find(|&&t| t == lower) else {
+        let canonical = canonical_workspace_tool_name(&lower).or_else(|| {
+            HARNESS_TOOL_NAMES
+                .iter()
+                .copied()
+                .find(|&name| name == lower)
+        });
+        let Some(canonical) = canonical else {
             bail!(
                 "unknown harness tool `{}`; valid tools: {}",
                 raw.trim(),
@@ -299,6 +324,8 @@ pub fn parse_tool_spec(spec: &str) -> anyhow::Result<Vec<String>> {
         } else if matches!(lower.as_str(), "workspace" | "fs") {
             push_group(&mut out, ToolGroup::WorkspaceRead);
             push_group(&mut out, ToolGroup::WorkspaceWrite);
+        } else if let Some(name) = canonical_workspace_tool_name(&lower) {
+            push_unique(&mut out, name);
         } else if is_known_tool(&lower) {
             push_unique(&mut out, &lower);
         } else {

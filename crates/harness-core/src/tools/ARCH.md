@@ -6,8 +6,11 @@ output limits and grant state. [Schemas and Rust contract](../../API.md#tools)
 
 ## Resolve and dispatch
 
-1. `execute_core_tool` decodes JSON into the selected tool's argument type.
-   It converts a decode or execution error to `ToolResult::err`.
+1. The workspace inventory generates the `read` descriptor, CLI subcommand and
+   MCP schema. `execute_workspace_tool` selects the adapter's registry and a
+   migrated call goes through prepare, classify, resolve and recheck before
+   execution. `execute_core_tool` selects the local MCP adapter. The `ls`,
+   `edit`, `search`, and `shell` entries use their legacy decoders and executors.
 2. `WorkspaceGuard` resolves the requested path against a canonical root.
    It checks lexical traversal before canonical resolution and checks scope
    again on the resolved target. For a new write, it canonicalizes the

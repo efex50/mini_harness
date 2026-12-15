@@ -11,9 +11,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::acp::permission_class::{
+    ADVISOR_DISABLED_DENIAL, AllowReason, AskScope, CachedToolCall, ClassifyInput, DenyReason,
+    PermissionClass, Target, cached_lookup_id, classify, resolve_permission_request,
+};
 use crate::acp::types::{
-    PermissionOption, SessionModels, SessionUpdateEvent, UsageStats, codex_harness_mcp_call,
-    is_harness_mcp_tool, parse_session_update, parse_usage_update,
+    PermissionOption, SessionModels, SessionUpdateEvent, UsageStats, parse_session_update,
+    parse_usage_update,
 };
 use crate::config::PermissionMode;
 use crate::fleet::proto::AdvisorPolicy;
@@ -153,15 +157,7 @@ pub struct CallbackHandler {
     broker_task: std::sync::atomic::AtomicU64,
     /// Title, input and `_meta` of recent `tool_call` updates by `toolCallId`, for agents whose
     /// `session/request_permission` carries only the id (codex-acp). Bounded.
-    tool_call_info: StdMutex<HashMap<String, ToolCallInfo>>,
-}
-
-/// What a `tool_call` session update said about one call.
-#[derive(Debug, Clone)]
-struct ToolCallInfo {
-    title: String,
-    raw_input: Value,
-    meta: Value,
+    tool_call_info: StdMutex<HashMap<String, CachedToolCall>>,
 }
 
 /// Upper bound on remembered tool calls; the map is cleared when it is reached.
@@ -227,7 +223,7 @@ impl CallbackHandler {
         let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
             return;
         };
-        let info = ToolCallInfo {
+        let info = CachedToolCall {
             title: update
                 .get("title")
                 .and_then(Value::as_str)
@@ -482,16 +478,19 @@ impl CallbackHandler {
         }
     }
 
-    /// Subagent sessions treat an ACP approval as covering the matching local call in
-    /// `auto-read` too, so one action is not escalated twice.
-    fn preapproval_applies(&self, mode: PermissionMode) -> bool {
-        mode == PermissionMode::Ask
-            || (mode == PermissionMode::AutoRead
-                && self
-                    .escalation
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some())
+    /// True when this session is itself a subagent child attached to an escalation binding.
+    fn is_child_session(&self) -> bool {
+        self.escalation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// True when the parent enabled `subagent(action="advise")` for this session.
+    fn advisor_enabled(&self) -> bool {
+        self.advisor_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.policy.enabled)
     }
 
     fn is_tool_allowed(&self, name: &str) -> bool {
@@ -778,138 +777,78 @@ impl CallbackHandler {
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
         // Some agents (codex-acp) send only `toolCallId` here; the title and input were in the
         // preceding `tool_call` session update. Fill them in from that record.
-        let cached = if tool_call.get("title").is_none() && tool_call.get("rawInput").is_none() {
-            tool_call
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .and_then(|id| {
-                    self.tool_call_info
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(id)
-                        .cloned()
-                })
-        } else {
-            None
-        };
-        let title = match &cached {
-            Some(info) => info.title.as_str(),
-            None => tool_call
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("tool"),
-        };
-        let kind = tool_call
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let raw_input = match &cached {
-            Some(info) => &info.raw_input,
-            None => tool_call.get("rawInput").unwrap_or(&Value::Null),
-        };
-        let meta = match &cached {
-            Some(info) => &info.meta,
-            None => tool_call.get("_meta").unwrap_or(&Value::Null),
-        };
+        let cached = cached_lookup_id(tool_call).and_then(|id| {
+            self.tool_call_info
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned()
+        });
+        let resolved = resolve_permission_request(tool_call, cached.as_ref());
         let options: Vec<PermissionOption> = params
             .get("options")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
 
-        let matched_harness = is_harness_mcp_tool(title, raw_input, meta);
-        // Codex nests the real tool input under `rawInput.arguments`.
-        let raw_input = match codex_harness_mcp_call(raw_input, meta) {
-            Some((_, args)) => args,
-            None => raw_input,
-        };
-
-        // Strict built-in tool blocking when agent built-in tools are disabled.
-        if !self.allow_agent_tools && matched_harness.is_none() {
-            self.emit(HarnessEvent::BlockedBuiltinTool {
-                title: title.to_string(),
-            });
-            return Ok(reject_permission_response(&options));
-        }
-
-        if let Some(name) = matched_harness
-            && !self.is_tool_allowed(name)
-        {
-            self.emit(HarnessEvent::BlockedBuiltinTool {
-                title: title.to_string(),
-            });
-            return Ok(reject_permission_response(&options));
-        }
-
         let mode = *self.permission_mode.read().await;
-        // Opt-in tools carry their own approval (`scope_request`) or have no side effect.
-        if let Some(name) = matched_harness
-            && EXTRA_TOOL_NAMES.contains(&name)
-        {
-            return Ok(
-                if mode == PermissionMode::Plan
-                    && matches!(name, SCOPE_REQUEST_TOOL | CONTAINER_RUN_TOOL | BROWSER_TOOL)
-                {
-                    reject_permission_response(&options)
-                } else {
-                    allow_permission_response(&options)
-                },
-            );
-        }
-        if mode == PermissionMode::Plan {
-            // Plan mode never prompts and ignores "allow always" grants from other modes.
-            let allowed = match matched_harness {
-                Some(name) => is_plan_allowed_harness_call(name, raw_input),
-                None => kind.as_deref() == Some("read"),
-            };
-            return Ok(if allowed {
-                allow_permission_response(&options)
-            } else {
-                reject_permission_response(&options)
-            });
-        }
-
-        let tool_key = matched_harness.unwrap_or(title).to_string();
+        let tool_key = resolved.harness.unwrap_or(resolved.title).to_string();
         let skill_edit_rel = extract_skill_edit_target(
-            title,
-            kind.as_deref(),
-            matched_harness,
-            raw_input,
+            resolved.title,
+            resolved.kind,
+            resolved.harness,
+            resolved.args,
             tool_call,
             self.guard.root(),
         );
         let is_skill_edit = skill_edit_rel.is_some();
-
-        if !is_skill_edit && self.always_allowed.lock().await.contains(&tool_key) {
-            return Ok(allow_permission_response(&options));
-        }
-
-        let auto_allow = if is_skill_edit {
-            false
-        } else {
-            match mode {
-                PermissionMode::Plan => unreachable!("plan handled above"),
-                PermissionMode::AutoAll => true,
-                PermissionMode::AutoRead => match matched_harness {
-                    Some("ls" | "read" | "search") => true,
-                    Some("subagent") => {
-                        is_subagent_advise_call(raw_input)
-                            || matches!(
-                                raw_input.get("permission").and_then(Value::as_str),
-                                None | Some("auto-read" | "plan")
-                            )
-                    }
-                    Some("fleet") => is_fleet_call_read_only(raw_input),
-                    Some(_) => false,
-                    None => kind.as_deref() == Some("read"),
-                },
-                PermissionMode::Ask => false,
-            }
+        let always_granted = self.always_allowed.lock().await.contains(&tool_key);
+        let target = match resolved.harness {
+            Some(name) => Target::Harness {
+                name,
+                registered: true,
+                enabled: self.is_tool_allowed(name),
+            },
+            None => Target::Builtin {
+                kind: resolved.kind,
+            },
         };
 
-        if auto_allow {
-            return Ok(allow_permission_response(&options));
-        }
+        let class = classify(&ClassifyInput {
+            target,
+            args: resolved.args,
+            mode,
+            allow_agent_tools: self.allow_agent_tools,
+            skill_edit: is_skill_edit,
+            always_granted,
+            child_session: self.is_child_session(),
+            advisor_enabled: self.advisor_enabled(),
+        });
+
+        let (scope, preapproval_eligible) = match class {
+            PermissionClass::Allow(_) | PermissionClass::PlanReadOnly { .. } => {
+                return Ok(allow_permission_response(&options));
+            }
+            PermissionClass::Deny(
+                DenyReason::BuiltinDisabled | DenyReason::UnknownTool | DenyReason::ToolNotEnabled,
+            ) => {
+                self.emit(HarnessEvent::BlockedBuiltinTool {
+                    title: resolved.title.to_string(),
+                });
+                return Ok(reject_permission_response(&options));
+            }
+            PermissionClass::Deny(
+                DenyReason::PlanMode
+                | DenyReason::AdvisorDisabled
+                | DenyReason::InvalidPermission(_),
+            ) => {
+                return Ok(reject_permission_response(&options));
+            }
+            PermissionClass::Ask {
+                scope,
+                preapproval_eligible,
+            } => (scope, preapproval_eligible),
+        };
 
         if !self.interactive.load(Ordering::SeqCst) {
             return Ok(reject_permission_response(&options));
@@ -918,14 +857,14 @@ impl CallbackHandler {
         let (tx, rx) = oneshot::channel();
         let prompt_title = match &skill_edit_rel {
             Some(rel) => format!("Edit skill file: {rel}"),
-            None => title.to_string(),
+            None => resolved.title.to_string(),
         };
-        let prompt_kind = if is_skill_edit && kind.is_none() {
+        let prompt_kind = if scope == AskScope::SkillEdit && resolved.kind.is_none() {
             Some("edit".to_string())
         } else {
-            kind
+            resolved.kind.map(ToString::to_string)
         };
-        let summary = summarize_json(raw_input);
+        let summary = summarize_json(resolved.args);
         let prompt = PendingPermission {
             title: prompt_title,
             kind: prompt_kind,
@@ -944,22 +883,20 @@ impl CallbackHandler {
 
         match rx.await {
             Ok(PermissionDecision::AllowAlways(opt_id)) => {
-                if !is_skill_edit {
+                if scope != AskScope::SkillEdit {
                     self.always_allowed.lock().await.insert(tool_key);
                 }
-                if (is_skill_edit || self.preapproval_applies(mode))
-                    && let Some(name) = matched_harness
-                {
-                    self.remember_preapproval(name, raw_input);
+                if preapproval_eligible && let Some(name) = resolved.harness {
+                    self.remember_preapproval(name, resolved.args);
                 }
                 Ok(selected_response(&opt_id))
             }
             Ok(PermissionDecision::SelectOption(opt_id)) => {
-                if (is_skill_edit || self.preapproval_applies(mode))
+                if preapproval_eligible
                     && !opt_id.starts_with("reject")
-                    && let Some(name) = matched_harness
+                    && let Some(name) = resolved.harness
                 {
-                    self.remember_preapproval(name, raw_input);
+                    self.remember_preapproval(name, resolved.args);
                 }
                 Ok(selected_response(&opt_id))
             }
@@ -1000,35 +937,58 @@ impl CallbackHandler {
         force_ask: bool,
     ) -> Result<(), (i64, String)> {
         let mode = *self.permission_mode.read().await;
-        if mode == PermissionMode::Plan {
-            return if is_read_only {
-                Ok(())
-            } else {
-                Err((-32000, PLAN_MODE_DENIAL.to_string()))
-            };
-        }
-        if !force_ask && self.always_allowed.lock().await.contains(tool_key) {
-            return Ok(());
-        }
-
-        let auto_allow = if force_ask {
-            false
-        } else {
-            match mode {
-                PermissionMode::AutoAll => true,
-                PermissionMode::AutoRead => is_read_only,
-                PermissionMode::Plan | PermissionMode::Ask => false,
+        let always_granted = self.always_allowed.lock().await.contains(tool_key);
+        let class = classify(&ClassifyInput {
+            target: Target::Builtin {
+                kind: if is_read_only {
+                    Some("read")
+                } else {
+                    Some("edit")
+                },
+            },
+            args: input,
+            mode,
+            allow_agent_tools: true,
+            skill_edit: force_ask,
+            always_granted,
+            child_session: self.is_child_session(),
+            advisor_enabled: self.advisor_enabled(),
+        });
+        match class {
+            PermissionClass::Allow(_) | PermissionClass::PlanReadOnly { .. } => Ok(()),
+            PermissionClass::Deny(reason) => Err((-32000, denial_message(&reason))),
+            PermissionClass::Ask {
+                scope,
+                preapproval_eligible,
+            } => {
+                self.prompt_local_action(
+                    tool_key,
+                    title,
+                    kind,
+                    summary,
+                    input,
+                    scope == AskScope::SkillEdit,
+                    preapproval_eligible,
+                )
+                .await
             }
-        };
-        if auto_allow {
-            return Ok(());
         }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn prompt_local_action(
+        &self,
+        tool_key: &str,
+        title: &str,
+        kind: Option<&str>,
+        summary: String,
+        input: &Value,
+        force_ask: bool,
+        preapproval_eligible: bool,
+    ) -> Result<(), (i64, String)> {
         // D7: an ACP `session/request_permission` approval for the same harness tool and
         // arguments is a one-shot pre-approval; consume it instead of prompting again.
-        if (force_ask || self.preapproval_applies(mode))
-            && self.consume_preapproval(tool_key, input)
-        {
+        if preapproval_eligible && self.consume_preapproval(tool_key, input) {
             return Ok(());
         }
 
@@ -1264,55 +1224,15 @@ impl CallbackHandler {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'name' parameter".to_string()))?
             .to_string();
-        if !HARNESS_TOOL_NAMES.contains(&name.as_str()) && !self.extra_tools.contains(name.as_str())
-        {
-            return Err((-32602, format!("unknown harness tool: {name}")));
-        }
-        if !self.is_tool_allowed(&name) {
-            return Err((
-                -32602,
-                format!("tool `{name}` is not enabled in the active toolset"),
-            ));
-        }
+        let registered =
+            HARNESS_TOOL_NAMES.contains(&name.as_str()) || self.extra_tools.contains(name.as_str());
+        let enabled = self.is_tool_allowed(&name);
         let mut arguments = params
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        let plan_mode = *self.permission_mode.read().await == PermissionMode::Plan;
-        if EXTRA_TOOL_NAMES.contains(&name.as_str()) {
-            let mut payload = self
-                .handle_extra_tool(name.clone(), arguments, plan_mode)
-                .await;
-            self.attach_pending_steers(&name, &mut payload);
-            return Ok(payload);
-        }
-        if plan_mode
-            && name == "subagent"
-            && !is_subagent_advise_call(&arguments)
-            && let Some(obj) = arguments.as_object_mut()
-        {
-            // A child session can never hold more permission than plan.
-            obj.insert("permission".to_string(), json!("plan"));
-        }
-
-        let is_read_only = if plan_mode {
-            is_plan_allowed_harness_call(&name, &arguments)
-        } else {
-            match name.as_str() {
-                "ls" | "read" | "search" => true,
-                "subagent" => {
-                    is_subagent_advise_call(&arguments)
-                        || arguments
-                            .get("permission")
-                            .and_then(Value::as_str)
-                            .unwrap_or("auto-read")
-                            != "auto-all"
-                }
-                "fleet" => is_fleet_call_read_only(&arguments),
-                _ => false,
-            }
-        };
+        let mode = *self.permission_mode.read().await;
         let skill_rel = if name == "edit" {
             arguments
                 .get("path")
@@ -1323,33 +1243,97 @@ impl CallbackHandler {
             None
         };
         let is_skill_edit = skill_rel.is_some();
-        let perm_title = match &skill_rel {
-            Some(rel) => format!("Edit skill file: {rel}"),
-            None => format!("mini-harness/{name}"),
-        };
+        let always_granted = self.always_allowed.lock().await.contains(&name);
+
+        let class = classify(&ClassifyInput {
+            target: Target::Harness {
+                name: &name,
+                registered,
+                enabled,
+            },
+            args: &arguments,
+            mode,
+            allow_agent_tools: self.allow_agent_tools,
+            skill_edit: is_skill_edit,
+            always_granted,
+            child_session: self.is_child_session(),
+            advisor_enabled: self.advisor_enabled(),
+        });
 
         let summary = summarize_json(&arguments);
-        if let Err((_, denial)) = self
-            .authorize_local_action_gated(
-                &name,
-                &perm_title,
-                Some(if is_read_only { "read" } else { "edit" }),
-                summary.clone(),
-                &arguments,
-                is_read_only,
-                is_skill_edit,
-            )
-            .await
-        {
-            self.emit(HarnessEvent::HarnessToolExecuted {
-                name,
-                summary: denial.clone(),
-                is_error: true,
-            });
-            return Ok(json!({
-                "output": denial,
-                "isError": true
-            }));
+        match class {
+            PermissionClass::Deny(DenyReason::UnknownTool) => {
+                return Err((-32602, format!("unknown harness tool: {name}")));
+            }
+            PermissionClass::Deny(DenyReason::ToolNotEnabled) => {
+                return Err((
+                    -32602,
+                    format!("tool `{name}` is not enabled in the active toolset"),
+                ));
+            }
+            PermissionClass::Deny(reason) => {
+                let denial = denial_message(&reason);
+                self.emit(HarnessEvent::HarnessToolExecuted {
+                    name,
+                    summary: denial.clone(),
+                    is_error: true,
+                });
+                return Ok(json!({
+                    "output": denial,
+                    "isError": true
+                }));
+            }
+            PermissionClass::Allow(AllowReason::ExtraTool) => {
+                let mut payload = self
+                    .handle_extra_tool(name.clone(), arguments, mode == PermissionMode::Plan)
+                    .await;
+                self.attach_pending_steers(&name, &mut payload);
+                return Ok(payload);
+            }
+            PermissionClass::PlanReadOnly { force_child_plan } => {
+                if force_child_plan && let Some(obj) = arguments.as_object_mut() {
+                    // A child session can never hold more permission than plan.
+                    obj.insert("permission".to_string(), json!("plan"));
+                }
+            }
+            PermissionClass::Allow(
+                AllowReason::AlwaysGranted | AllowReason::AutoAll | AllowReason::AutoRead,
+            ) => {}
+            PermissionClass::Ask {
+                scope,
+                preapproval_eligible,
+            } => {
+                let perm_title = match &skill_rel {
+                    Some(rel) => format!("Edit skill file: {rel}"),
+                    None => format!("mini-harness/{name}"),
+                };
+                let kind = match scope {
+                    AskScope::Read => Some("read"),
+                    AskScope::Mutating | AskScope::SkillEdit => Some("edit"),
+                };
+                if let Err((_, denial)) = self
+                    .prompt_local_action(
+                        &name,
+                        &perm_title,
+                        kind,
+                        summary.clone(),
+                        &arguments,
+                        scope == AskScope::SkillEdit,
+                        preapproval_eligible,
+                    )
+                    .await
+                {
+                    self.emit(HarnessEvent::HarnessToolExecuted {
+                        name,
+                        summary: denial.clone(),
+                        is_error: true,
+                    });
+                    return Ok(json!({
+                        "output": denial,
+                        "isError": true
+                    }));
+                }
+            }
         }
 
         let res = if is_skill_edit {
@@ -2144,11 +2128,17 @@ fn reject_permission_response(options: &[PermissionOption]) -> Value {
     }
 }
 
-fn is_subagent_advise_call(args: &Value) -> bool {
-    args.get("action")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|a| a.eq_ignore_ascii_case("advise"))
+fn denial_message(reason: &DenyReason) -> String {
+    match reason {
+        DenyReason::PlanMode => PLAN_MODE_DENIAL.to_string(),
+        DenyReason::AdvisorDisabled => ADVISOR_DISABLED_DENIAL.to_string(),
+        DenyReason::InvalidPermission(raw) => format!(
+            "unknown permission mode `{raw}` (expected 'auto-read', 'plan', 'ask', or 'auto-all')"
+        ),
+        DenyReason::BuiltinDisabled => "built-in agent tools are disabled".to_string(),
+        DenyReason::UnknownTool => "unknown harness tool".to_string(),
+        DenyReason::ToolNotEnabled => "tool is not enabled in the active toolset".to_string(),
+    }
 }
 
 fn extract_header_kv(header: &str, key: &str) -> Option<String> {
@@ -2230,49 +2220,6 @@ fn record_parent_subagent_metadata(
         "completed",
         role.as_deref(),
     );
-}
-
-/// Plan mode allows only pure reads, `subagent` (child forced to plan) and `fleet list`.
-fn is_plan_allowed_harness_call(name: &str, args: &Value) -> bool {
-    match name {
-        "ls" | "read" | "search" | "subagent" => true,
-        "fleet" => is_fleet_list_call(args),
-        _ => false,
-    }
-}
-
-fn is_fleet_list_call(args: &Value) -> bool {
-    match args.get("action") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            t.is_empty() || t.eq_ignore_ascii_case("list")
-        }
-        Some(_) => false,
-    }
-}
-
-fn is_fleet_call_read_only(args: &Value) -> bool {
-    let action = match args.get("action") {
-        None | Some(Value::Null) => "list".to_string(),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                "list".to_string()
-            } else {
-                trimmed.to_ascii_lowercase()
-            }
-        }
-        Some(_) => return false,
-    };
-    match action.as_str() {
-        "list" => true,
-        "tool" => matches!(
-            args.get("tool_name").and_then(Value::as_str).map(str::trim),
-            Some("ls" | "read" | "search")
-        ),
-        _ => false,
-    }
 }
 
 fn summarize_json(val: &Value) -> String {
@@ -2489,6 +2436,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::acp::permission_class::{is_fleet_call_read_only, is_plan_allowed_harness_call};
 
     #[tokio::test]
     async fn suppress_replay_drops_replayed_chunks_and_resumes() {
@@ -3667,5 +3615,285 @@ mod tests {
             }
             other => panic!("expected Status event, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn stricter_subagent_child_permission_parity_across_acp_and_local_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handler, mut rx) =
+            interactive_handler_in_mode(dir.path(), PermissionMode::AutoRead, false);
+
+        // Omitted / auto-read / plan auto-allow in AutoRead on both surfaces.
+        for args in [
+            json!({ "dry_run": true, "prompt": "x" }),
+            json!({ "dry_run": true, "prompt": "x", "permission": "auto-read" }),
+            json!({ "dry_run": true, "prompt": "x", "permission": "plan" }),
+        ] {
+            let perm = handler
+                .handle_request_permission(&permission_request(
+                    "mini-harness/subagent",
+                    "execute",
+                    args.clone(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(perm["outcome"]["optionId"], "allow_once", "{args}");
+
+            let res = handler
+                .handle_harness_tool_call(&json!({ "name": "subagent", "arguments": args }))
+                .await
+                .unwrap();
+            assert_eq!(res["isError"], false, "{res}");
+            assert_no_permission_prompt(&mut rx);
+        }
+
+        // Explicit `ask` (previously inconsistent across the two checks) now prompts on BOTH.
+        for perm_arg in ["ask", "auto-all"] {
+            let args = json!({ "dry_run": true, "prompt": "x", "permission": perm_arg });
+
+            let h1 = Arc::clone(&handler);
+            let req = permission_request("mini-harness/subagent", "execute", args.clone());
+            let t1 = tokio::spawn(async move { h1.handle_request_permission(&req).await.unwrap() });
+            let pending = recv_permission(&mut rx).await;
+            pending.reply.send(PermissionDecision::Reject).unwrap();
+            let resp = t1.await.unwrap();
+            assert_eq!(resp["outcome"]["optionId"], "reject_once", "{perm_arg}");
+
+            let h2 = Arc::clone(&handler);
+            let call = json!({ "name": "subagent", "arguments": args });
+            let t2 = tokio::spawn(async move { h2.handle_harness_tool_call(&call).await.unwrap() });
+            let pending = recv_permission(&mut rx).await;
+            pending.reply.send(PermissionDecision::Reject).unwrap();
+            let res = t2.await.unwrap();
+            assert_eq!(res["isError"], true, "{perm_arg}: {res}");
+        }
+
+        // Invalid permission values reject immediately without prompting on BOTH surfaces.
+        for bad in [json!("bogus"), json!(5), json!(true)] {
+            let args = json!({ "dry_run": true, "prompt": "x", "permission": bad });
+            let perm = handler
+                .handle_request_permission(&permission_request(
+                    "mini-harness/subagent",
+                    "execute",
+                    args.clone(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(perm["outcome"]["optionId"], "reject_once", "{bad}");
+
+            let res = handler
+                .handle_harness_tool_call(&json!({ "name": "subagent", "arguments": args }))
+                .await
+                .unwrap();
+            assert_eq!(res["isError"], true, "{bad}: {res}");
+            assert!(
+                res["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown permission mode"),
+                "{res}"
+            );
+            assert_no_permission_prompt(&mut rx);
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_advise_respects_advisor_flag_across_modes_and_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Without an enabled advisor policy, `advise` is denied without prompting even in Ask.
+        for mode in [
+            PermissionMode::AutoRead,
+            PermissionMode::Plan,
+            PermissionMode::Ask,
+            PermissionMode::AutoAll,
+        ] {
+            let (handler, mut rx) = interactive_handler_in_mode(dir.path(), mode, false);
+            let args = json!({ "action": "advise", "prompt": "help" });
+
+            let perm = handler
+                .handle_request_permission(&permission_request(
+                    "mini-harness/subagent",
+                    "execute",
+                    args.clone(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(perm["outcome"]["optionId"], "reject_once", "{mode:?}");
+
+            let res = handler
+                .handle_harness_tool_call(&json!({ "name": "subagent", "arguments": args }))
+                .await
+                .unwrap();
+            assert_eq!(res["isError"], true, "{mode:?}: {res}");
+            assert_eq!(res["output"], ADVISOR_DISABLED_DENIAL, "{mode:?}");
+            assert_no_permission_prompt(&mut rx);
+        }
+
+        // With an enabled advisor policy, `advise` auto-allows in AutoRead and Plan (without
+        // forcing child permission), and prompts in Ask.
+        let advisor_policy = AdvisorPolicy {
+            enabled: true,
+            ..Default::default()
+        };
+        for mode in [PermissionMode::AutoRead, PermissionMode::Plan] {
+            let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let handler = CallbackHandler::new(
+                guard,
+                Arc::new(RwLock::new(mode)),
+                Arc::new(RwLock::new(SessionModels::default())),
+                false,
+                tx,
+                true,
+                Arc::new(Mutex::new(String::new())),
+                None,
+                0,
+            )
+            .with_advisor_policy(Some(advisor_policy.clone()));
+
+            let perm = handler
+                .handle_request_permission(&permission_request(
+                    "mini-harness/subagent",
+                    "execute",
+                    json!({ "action": "advise", "prompt": "help", "permission": "auto-all" }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(perm["outcome"]["optionId"], "allow_once", "{mode:?}");
+            assert_no_permission_prompt(&mut rx);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_id_only_nested_fleet_and_subagent_follow_unified_classifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::AutoRead)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            false,
+            tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        );
+        let options = json!([
+            { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+        ]);
+        let record = |id: &str, tool: &str, arguments: Value| {
+            handler.remember_tool_call(&json!({ "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "kind": "execute",
+                "title": format!("mini-harness: {tool}"),
+                "rawInput": {
+                    "server": "mini-harness",
+                    "tool": tool,
+                    "arguments": arguments
+                },
+                "_meta": { "is_mcp_tool_call": true }
+            }}));
+        };
+        let ask = |id: &str| {
+            json!({
+                "toolCall": { "toolCallId": id, "kind": "execute", "status": "pending" },
+                "_meta": { "is_mcp_tool_approval": true },
+                "options": options
+            })
+        };
+
+        record(
+            "f-read",
+            "fleet",
+            json!({ "action": "tool", "tool_name": "read", "tool_args": { "path": "a.txt" } }),
+        );
+        record(
+            "f-edit",
+            "fleet",
+            json!({ "action": "tool", "tool_name": "edit", "tool_args": { "path": "a.txt" } }),
+        );
+        record("s-ask", "subagent", json!({ "permission": "ask" }));
+        record("s-bad", "subagent", json!({ "permission": "bogus" }));
+
+        for (id, expected) in [
+            ("f-read", "allow_once"),
+            ("f-edit", "reject_once"),
+            ("s-ask", "reject_once"),
+            ("s-bad", "reject_once"),
+        ] {
+            let resp = handler.handle_request_permission(&ask(id)).await.unwrap();
+            assert_eq!(resp["outcome"]["optionId"], expected, "{id}");
+        }
+        assert_no_permission_prompt(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn child_session_autoread_consumes_single_use_preapproval_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
+        let (handler, mut rx) =
+            interactive_handler_in_mode(dir.path(), PermissionMode::AutoRead, false);
+        handler.set_escalation(EscalationBinding::top_level(handler.guard().clone(), None));
+        // A context-less binding marks the session non-interactive; this test drives the
+        // prompts itself, so turn interactivity back on (otherwise every Ask is rejected).
+        handler.interactive.store(true, Ordering::SeqCst);
+
+        let args = json!({
+            "path": "a.txt",
+            "old_text": "before",
+            "new_text": "after"
+        });
+        let h_perm = Arc::clone(&handler);
+        let req = permission_request("mini-harness/edit", "edit", args.clone());
+        let approving =
+            tokio::spawn(async move { h_perm.handle_request_permission(&req).await.unwrap() });
+        let pending =
+            tokio::time::timeout(std::time::Duration::from_secs(5), recv_permission(&mut rx))
+                .await
+                .expect("first permission prompt");
+        pending
+            .reply
+            .send(PermissionDecision::SelectOption("allow_once".into()))
+            .unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), approving)
+            .await
+            .expect("approving")
+            .unwrap();
+        assert_eq!(resp["outcome"]["optionId"], "allow_once");
+
+        // Consumes single-use preapproval without prompting again.
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handler.handle_harness_tool_call(&json!({ "name": "edit", "arguments": args.clone() })),
+        )
+        .await
+        .expect("consume preapproval")
+        .unwrap();
+        assert_eq!(res["isError"], false, "{res}");
+        assert_no_permission_prompt(&mut rx);
+
+        // Second identical call must prompt again (single-use).
+        let h_second = Arc::clone(&handler);
+        let second = tokio::spawn(async move {
+            h_second
+                .handle_harness_tool_call(&json!({ "name": "edit", "arguments": args }))
+                .await
+                .unwrap()
+        });
+        let pending =
+            tokio::time::timeout(std::time::Duration::from_secs(5), recv_permission(&mut rx))
+                .await
+                .expect("second prompt");
+        pending.reply.send(PermissionDecision::Reject).unwrap();
+        let rejected = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("second result")
+            .unwrap();
+        assert_eq!(rejected["isError"], true);
     }
 }
