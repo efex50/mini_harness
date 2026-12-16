@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: 023f97c -->
 # tools/subagent — Internal ARCH
 
 Subagent delegation, its pools, background jobs, advisor and the tree-wide broker. Public contract: [`../../../API.md`](../../../API.md). Details moved from the old crate overview.
@@ -13,7 +13,7 @@ Subagent delegation, its pools, background jobs, advisor and the tree-wide broke
 | `exec.rs` | Admission, remote/pooled/fresh connection choice, event collection, output formatting, recursive-depth guard. |
 | `jobs.rs` | Background jobs: status/wait/cancel, message delivery (`queue`/`steer`/`interrupt`), live output/tool snapshot, `queued=N`, escalation grant/deny. |
 | `advisor.rs` | Lazy advisor session shared per subagent run, policy building, call cap. |
-| `collect.rs` / `format.rs` / `progress.rs` | Event snapshot, header/usage formatting, progress plumbing. |
+| `collect.rs` / `format.rs` / `progress.rs` | Event snapshot, header/usage formatting, `list_backends` catalog view (`backends::{picker,all}_backends`), progress plumbing. |
 | `subagent_pool.rs` | Idle session `Pool`, warm `ProcPool`, leases/parking, occupancy, `StaggerGate`. |
 | `subagent_broker/` | Tree budget/admission, Unix-socket server, nested client, escalations, task tree. |
 

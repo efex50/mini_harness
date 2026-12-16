@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 023f97c -->
 
 ### bugs
 
@@ -6,7 +6,7 @@
 
 `pub use autofix::{ActiveFix, AutoFixCoordinator, AutoFixPrompt, DiffVerification}`
 
-`pub use github::{ GH_TIMEOUT, GhOutput, GhRunner, RealGhRunner, close_issue, format_issue_body, parse_issue_url, post_comment, sanitize_home_paths, sync_pending_bug, }`
+`pub use github::{ FakeGhRunner, GH_TIMEOUT, GhOutput, GhRunner, RealGhRunner, close_issue, format_issue_body, parse_issue_url, post_comment, sanitize_home_paths, sync_pending_bug, }`
 
 `pub use policy::{ AUTOFIX_COOLDOWN_SECS, MAX_AUTOFIX_ATTEMPTS, is_eligible_for_autofix, is_protected_component, touches_protected_path, }`
 
@@ -464,6 +464,46 @@ impl GhRunner for RealGhRunner {
 }
 ```
 
+#### FakeGhCall
+
+Recorded invocation captured by `FakeGhRunner`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeGhCall {
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+}
+```
+
+#### FakeGhRunner
+
+Deterministic in-memory `GhRunner` for unit tests.
+
+```rust
+pub struct FakeGhRunner { /* opaque */ }
+```
+
+```rust
+impl Default for FakeGhRunner {
+    fn default() -> Self;
+}
+```
+
+```rust
+impl FakeGhRunner {
+    pub fn new() -> Self;
+    pub fn push_response(&self, resp: anyhow::Result<GhOutput>);
+    pub fn calls(&self) -> Vec<FakeGhCall>;
+}
+```
+
+```rust
+impl GhRunner for FakeGhRunner {
+    fn run<'a>( &'a self, args: &'a [String], stdin: Option<&'a str>, ) -> BoxFuture<'a, anyhow::Result<GhOutput>>;
+}
+```
+
 Related server types — [`Bug`](#bug), [`BugStore`](#bugstore).
 
 ### bugs::policy
@@ -548,6 +588,7 @@ impl std::fmt::Debug for BugStore {
 impl BugStore {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self>;
     pub fn open_with_gh_sync( path: impl AsRef<Path>, default_gh_sync: GhSync, ) -> anyhow::Result<Self>;
+    pub fn open_in_memory() -> anyhow::Result<Self>;
     pub fn path(&self) -> Option<&Path>;
     pub fn report( &self, input: BugReportInput, reporter: &str, now: u64, ) -> anyhow::Result<ReportResult>;
     pub fn list(&self, filter: BugListFilter) -> anyhow::Result<Vec<Bug>>;

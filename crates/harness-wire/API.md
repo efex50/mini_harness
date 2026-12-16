@@ -1,4 +1,4 @@
-<!-- synced_at: a6594c5 -->
+<!-- synced_at: 023f97c -->
 # harness-wire — API
 
 Public contract, verified from `crates/harness-wire/src`. Everything is under `harness_wire::tokens`. All JSON uses `snake_case` enum spellings.

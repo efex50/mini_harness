@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 023f97c -->
 # Workspace tool internals
 
 `tools/mod.rs` owns the core MCP registry, dispatch, workspace resolution, shared
@@ -6,11 +6,14 @@ output limits and grant state. [Schemas and Rust contract](../../API.md#tools)
 
 ## Resolve and dispatch
 
-1. The workspace inventory generates the `read` descriptor, CLI subcommand and
-   MCP schema. `execute_workspace_tool` selects the adapter's registry and a
-   migrated call goes through prepare, classify, resolve and recheck before
-   execution. `execute_core_tool` selects the local MCP adapter. The `ls`,
-   `edit`, `search`, and `shell` entries use their legacy decoders and executors.
+1. `workspace_tools!` generates `WorkspaceToolDescriptor` rows, `WorkspaceCommand`
+   CLI subcommands, `schemars`-derived MCP schemas and `RemoteSpec`s for all five
+   tools (`ls`, `read`, `edit`, `shell`, `search`). `execute_workspace_tool`
+   selects the adapter's cached `Registry` and every call runs `Guarded`
+   (`prepare`, `classify`, `resolve`, `recheck`) before execution;
+   `execute_core_tool` selects `WorkspaceSurface::LocalMcp`. Semantic argument
+   checks and non-consuming path checks run in `prepare`; `ls` resolves paths
+   without applying the secret deny-list because it lists names only.
 2. `WorkspaceGuard` resolves the requested path against a canonical root.
    It checks lexical traversal before canonical resolution and checks scope
    again on the resolved target. For a new write, it canonicalizes the

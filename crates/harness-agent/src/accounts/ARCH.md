@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 023f97c -->
 # accounts — Internal ARCH
 
 Owns the named-account registry, routing, quota snapshots, per-account isolation and launch planning. Public contract: [`../../API.md`](../../API.md). Detailed rationale below is moved from the old crate overview.
@@ -7,7 +7,7 @@ Owns the named-account registry, routing, quota snapshots, per-account isolation
 
 | File | Responsibility |
 |---|---|
-| `mod.rs` | `AccountStore` (registry/state/usage/quota under `<data>/accounts`), `Account`, `AccountSummary`, `AffinityEntry`, name/priority validation. Mutations are human-only. |
+| `mod.rs` | `AccountStore` (registry/state/usage/quota under `<data>/accounts`), `AccountBackend` (`from_preset`, `label`, `quota_max_age`, `requires_local_device_login`), `Account`, `AccountSummary`, `AffinityEntry`, name/priority validation. Mutations are human-only. |
 | `router.rs` | Strategies, session bindings, cooldown/health, `select*` entry points, affinity hints. |
 | `weight.rs` | Weighted `cache_robin`: weights, rendezvous score, caps, reserves, candidate tier/score evaluation, explanation tables. |
 | `usage.rs` | Quota buckets/snapshots, in-band quota detection, usage windows, provider fetchers, health probes, text formatting. |

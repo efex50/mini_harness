@@ -1,11 +1,11 @@
-<!-- synced_at: 28fec41 -->
+<!-- synced_at: 023f97c -->
 # harness-agent — Architecture
 
-**Crate:** `crates/harness-agent` (`harness-agent` 0.1.0, edition 2024, `publish = false`). Library only, no binary. Public API: [`API.md`](API.md).
+**Crate:** `crates/harness-agent` (`0.1.0`, edition 2024, library only). Public API: [`API.md`](API.md).
 
 ## 1. Purpose
 
-The agent-facing runtime of mini_harness. It owns ACP integration and the harness tool surface: backend presets; ACP session lifecycle and routing; the MCP tool plane; subagents, roles, advisors, pools and the nested-task broker; escalations; skills; one-shot fallback; fleet controller; settings, history, primer and usage; accounts, routing and isolation.
+The agent-facing runtime: ACP integration, backend catalog (`backends::{catalog, selection, preferences}`), MCP tool plane, subagents/roles/advisors/pools/broker, escalations, skills, oneshot, fleet ctl, settings, history, primer, usage, accounts and isolation.
 
 Consumed by the root CLI, `client`, `server` and `worker`, which re-export its modules; `worker` calls `shutdown_session_pool`.
 
@@ -23,16 +23,16 @@ Does **not** implement filesystem tools, shell sandboxing, RPC framing or TLS; t
 
 | Layer | Modules |
 |---|---|
-| Config/registries | `config`, `backends`, `settings` (+ `account_isolation`, `role_candidates`), `capabilities` |
+| Config/registries | `config`, `backends::{catalog, selection, preferences, claude, codex, gemini, opencode}`, `settings` (+ `account_isolation`, `role_candidates`), `capabilities` |
 | ACP/MCP | `acp::{mod, process, callbacks, types}`, `mcp` (+ per-session bridge) |
-| Tool plane | `tools::{mod, roles, role_catalog, subagent, subagent_pool, subagent_broker, inbox, scope, design, fleet, browser, container, knowledge, tg_reply, web}` |
+| Tool plane | `tools::{mod, descriptor, roles, role_catalog, schemas, subagent, subagent_pool, subagent_broker, inbox, scope, design, fleet, browser, container, knowledge, tg_reply, web}` |
 | Accounts/agents | `accounts::{mod, router, weight, usage, launch, isolation}`, `agy_store`, `skills`, `oneshot`, `primer` |
 | Fleet/telemetry | `fleet::{ctl, profiles}`, `usage`, `history` |
 
 ## 4. Core flows
 
 ### 4.1 ACP client & process
-`AcpSession` owns an `RpcClient`, session identity, shared permission/model state, event sender, turn buffer, optional history recorder, a private `AcpProcess` / pooled `Lease` / `Parked` claim, plus primer/plan/replay/advisor/usage and an account lease. `connect_local*` spawns privately; `connect_pooled` takes a warm slot; `connect_remote*` runs over TLS/plain TCP. `AcpProcess` owns child/RPC/init result/`SessionRouter`; `open_lock` serializes `session/new|load|fork`. `prompt` assembles the strict-tools directive, primer, remote notice, plan directives, JSONL replay and user text. Native `session/load` is preferred, else a new session + bounded replay.
+`AcpSession` owns an `RpcClient`, session id, permission/model state, event sender, turn buffer, history recorder, `AcpProcess`/pooled `Lease`/`Parked` claim, primer/plan/replay/advisor/usage and account lease. `connect_local*`/`connect_pooled`/`connect_remote*` spawn privately, reuse warm slots, or connect over TLS/TCP. `AcpProcess` owns child/RPC/init/`SessionRouter`; `open_lock` serializes `session/new|load|fork`. `prompt` prepends strict-tools, primer, remote notice, plan directives and replay; prefers native `session/load`.
 
 ### 4.2 Pooling & cache
 `PoolKey` = backend, model, reasoning, canonical cwd, permission, account, `cfg_hash` (program/args/sorted env/allow flags). Acquire picks the fullest live process with a free slot under a per-key lock; caps 5 (claude/opencode/agy) or 1 custom, max 8 warm, recycle after 32 sessions, idle TTL 300 s. Lease/park/unpark/discard manage slots; a stale process is retried once. The session pool keeps 4 idle sessions (300 s).
@@ -40,7 +40,7 @@ Does **not** implement filesystem tools, shell sandboxing, RPC framing or TLS; t
 Cache work: deterministic primer (8 KiB/file, 32 KiB total, regenerated on source-hash change); primer-forked base session when `session/fork` exists (failure falls back to static prefix); `StaggerGate` makes same-key subagents wait for the leader's first chunk (20 s); usage tracks cache hit %, forks/fallbacks.
 
 ### 4.3 MCP & tools
-Three pieces: a stdio `mcp` server over NDJSON with an optional allowlist; a stdio proxy forwarding `tools/call` as `harness/tool_call`; a per-session loopback bridge launching `mcp-proxy --connect`. `CallbackHandler::handle_harness_tool_call` validates `HARNESS_TOOL_NAMES`, applies plan/permission checks, calls `execute_tool_full`, records history and emits `HarnessToolExecuted`. Opt-in `EXTRA_TOOL_NAMES` are served on request; ACP `fs/*`/`terminal/*` are blocked in strict mode. Opt-in `inbox` (`peek|read`, via `tools::inbox::with_inbox`) joins extra tools; `Steer` messages append as `<queued_messages>` to non-`inbox` tool results; `prompt_with_blocks` auto-drains unread messages into up to 8 turns; interrupt cancels and follows up in the same session.
+Stdio `mcp` server (NDJSON, optional allowlist), stdio proxy (`tools/call` → `harness/tool_call`), and per-session loopback bridge (`mcp-proxy --connect`). `tools::descriptor` (`agent_tools!`) defines `AgentToolDescriptor` for defaults (`subagent`, `fleet`) and opt-in `EXTRA_TOOL_NAMES`, alongside core's `WorkspaceToolDescriptor`; `strict_tools_directive_with_extras` renders active MCP tools (plus `EXTERNAL_CLI_AGENT_POLICY` with `shell`). `CallbackHandler::handle_harness_tool_call` validates `HARNESS_TOOL_NAMES`/extras, checks plan/permission, runs `execute_tool_full`, records history and emits `HarnessToolExecuted`; ACP `fs/*`/`terminal/*` are blocked in strict mode. Opt-in `inbox` (`peek|read`) joins extras; `Steer` appends `<queued_messages>` to tool results; `prompt_with_blocks` drains up to 8 turns; interrupt cancels and continues.
 
 ### 4.4 Subagent broker
 One tree shares one pool and budget (`max_depth` 2, `max_tasks`/`max_tokens` 0=unlimited, `max_concurrent` 8). `admit` checks budgets, creates a node and waits for a permit; a parent waiting on a child releases its permit and re-acquires after the last child ends. `Ticket::finish` rolls usage up; dropping without finishing cancels the subtree. Root exposes a Unix socket (or per-UID temp) with 0700 dir, 0600 socket and a 128-bit constant-time token; forwarded roots must be canonical and covered, outside only if allowed. `BrokerClient` forwards `broker/run`; `Unreachable` falls back locally, `Failed` is not retried. `broker/message` delivers `queue|steer|interrupt` to a running task's inbox (ancestor callers only).
@@ -64,9 +64,9 @@ One tree shares one pool and budget (`max_depth` 2, `max_tasks`/`max_tokens` 0=u
 
 ## 6. Decisions & gotchas
 
-Decisions: reuse the core tool plane (one sandbox policy; `worker-lite` never links this crate); two-level pools by launch identity; broker parent-permit release; weighted rendezvous over round-robin; strict-tools default; fallback over failure.
+Decisions: reuse core's tool plane (one sandbox policy; `worker-lite` never links this crate); two-level pools by launch identity; broker parent-permit release; weighted rendezvous routing; strict-tools default; fallback over failure.
 
-Gotchas: `MainAgentHub::turn` (server) is non-reentrant; `mod` in `worker`'s `fleet/worker.rs` must follow `macro_rules! wlog`; tokio `fs` is disabled; keep `subagent_broker::token_matches` XOR fold and `is_loopback` cfg branches; host-reading helpers early-return under `cfg!(test)`.
+Gotchas: `MainAgentHub::turn` (server) is non-reentrant; `worker` `fleet/worker.rs` `mod`s must follow `macro_rules! wlog`; tokio `fs` is disabled; keep `subagent_broker::token_matches` XOR fold and `is_loopback` cfg branches; host-reading helpers early-return under `cfg!(test)`.
 
 ## 7. Testing
 

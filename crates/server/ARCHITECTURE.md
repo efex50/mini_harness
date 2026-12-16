@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: 023f97c -->
 # server crate architecture
 
 `server` hosts the fleet and legacy ACP bridge, the bearer-only Admin HTTP/SSE API, and the Server Main Agent. The library supports the root `mini_harness` binary and workspace integration tests. The standalone `server` binary exposes `serve` and `tls-keygen`. Most operations are authorized and relayed to workers. The Admin API assistant and Main Agent are server-side ACP sessions with bounded MCP surfaces.
@@ -17,7 +17,7 @@
 | Transport | `tls` applies the trusted PROXY policy before optional TLS. `remote` reads the fleet hello and dispatches to worker, controller or legacy ACP handlers. |
 | Fleet | `FleetState` owns connections, tokens, inventory, task/exec/shell/tunnel state and ACP capacity. `AdminCore` exposes the same state to the admin listener and agents. The RMM loop handles inventory, due jobs, usage, expiry and notifications. |
 | Access | The admin listener serves bearer-authenticated JSON and four SSE streams. Telegram verifies the principal before dispatch and relays to authorized projects. |
-| Ops registry | `ops` (`catalog`, `registry`, `policy`) owns static server MCP tool names, surface exposure (`Main`, `AdminMcp`, `TelegramAdmin`), schemas, ACP admission, read-only/approval classifiers, and `AutoModePolicy` (default `Covered`). `admin/tools` and `main_agent/tools` are thin wrappers; `MAIN_DIRECTIVE` and `ADMIN_SYSTEM_DIRECTIVE` render tool lists from it. |
+| Ops registry | `ops` (`catalog`, `registry`, `policy`) owns static server MCP tool names, surface exposure (`Main`, `AdminMcp`, `TelegramAdmin`), schemas, ACP admission, read-only/approval classifiers, and `AutoModePolicy` (default `Covered`). `admin/tools` and `main_agent/tools` are thin wrappers; `MAIN_DIRECTIVE` and `render_admin_system_directive` render tool lists from it. |
 | Orchestration | `main_agent` composes `AdminAgent` with the Main policy, drives Sans-IO workflows, and owns handoffs, design state, schedules and skills. `projects` owns the human-authored policy, `provision` brokers worker enrollment, `knowledge` owns the FTS5 wiki, `bugs` tracks reports and GitHub sync, and `update` verifies and applies staged server updates. |
 
 `harness-core` owns protocol types, JSON-RPC framing, PROXY/TLS plumbing, HTTP client and asciicast v2 format. `harness-agent` owns ACP, provider routing and the agent tool registry. `workflow-core` owns the pure workflow state machines. Workers and clients communicate over the wire.
@@ -36,7 +36,7 @@ Remote account routing uses server configuration and can allow explicit pins. Ac
 
 - Worker, controller, client and admin credentials are distinct. Ed25519 worker identity and TLS-only pairing bind activation to proof of possession. The server never accepts a legacy worker credential for an ID bound to an Ed25519 identity.
 - Admin HTTP checks a bearer credential, Host and Origin, then enforces RBAC and group scope. Audit and output boundaries redact secrets, cap payloads and coalesce repeated unauthenticated denials. Telegram retains step-up for sensitive bot actions.
-- `MainAgentHub` reads its own redacted event stream and never subscribes to `admin_events_tx`. `AutoModePolicy::ExcludedFromAutoAll` keeps human gates on `admin_tokens`, `provision` and `update_request` under `auto-all`. Admins enable `full-auto` through Telegram private Admin step-up or bearer `PUT /api/main/mode` with `"confirm": "full-auto"`. Project policy remains human-owned and subject to worker constraints.
+- `MainAgentHub` reads its own redacted event stream and never subscribes to `admin_events_tx`. `AutoModePolicy::ExcludedFromAutoAll` keeps human gates on `admin_tokens`, `provision` and `update_request` under `auto-all`. Admins enable `full-auto` through Telegram private Admin step-up or bearer `PUT /api/main/mode` with `"confirm": "full-auto"`; `full-auto` also auto-approves newly created `provision` requests, `update_request` and Main-origin worker/scope approvals. Project policy remains human-owned and subject to worker constraints.
 - An Admin bearer caller claims one-worker provisioning secrets after approval. The API reads existing recording archives and lists or closes native `fleet forward` tunnels. The device ownership store remains in `device_owners.json` and is implemented by `admin/device_owners.rs`.
 - File-backed stores generally derive paths from the token store and use owner-only atomic replacements. Audit and task history use append-only logs. SQLite is used by the knowledge and bug stores, and `db` provides shared SQLite migrations and legacy import. Task history marks interrupted running records as aborted after restart.
 

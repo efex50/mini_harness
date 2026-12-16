@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 023f97c -->
 
 ### db
 
@@ -59,6 +59,7 @@ impl std::fmt::Debug for ServerDb {
 ```rust
 impl ServerDb {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self>;
+    pub fn open_in_memory() -> anyhow::Result<Self>;
     pub fn path(&self) -> Option<&Path>;
     pub fn with_conn<T>( &self, f: impl FnOnce(&Connection) -> anyhow::Result<T>, ) -> anyhow::Result<T>;
     pub fn with_conn_mut<T>( &self, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>, ) -> anyhow::Result<T>;
@@ -68,6 +69,24 @@ impl ServerDb {
 Related server types — [`AclFile`](../telegram/API.md#aclfile), [`AuditQuery`](../fleet/API.md#auditquery), [`AuditRecord`](../fleet/API.md#auditrecord), [`ChatTargetEntry`](../telegram/API.md#chattargetentry), [`Handoff`](../main_agent/API.md#handoff), [`MainSchedule`](../main_agent/API.md#mainschedule), [`Project`](../projects/API.md#project), [`TokenRecord`](../fleet/API.md#tokenrecord).
 
 Workspace types → [crates/harness-agent/API.md#Account](../../../harness-agent/API.md#accounts-mod).
+
+### db::audit
+
+[Source](../../src/db/audit.rs)
+
+`audit.jsonl` remains the append-only authoritative log; this module indexes entries into SQLite `audit_index` for fast filtered queries.
+
+```rust
+impl AuditLog {
+    pub fn open_with_db(path: impl Into<PathBuf>, db: Arc<ServerDb>) -> anyhow::Result<Self>;
+    pub fn attach_db(&self, db: Arc<ServerDb>) -> anyhow::Result<usize>;
+    pub fn sync_index_with_db(&self, db: &ServerDb) -> anyhow::Result<usize>;
+    pub fn query_indexed(&self, q: &AuditQuery) -> anyhow::Result<Vec<AuditRecord>>;
+    pub fn query_indexed_with_db( &self, db: &ServerDb, q: &AuditQuery, ) -> anyhow::Result<Vec<AuditRecord>>;
+}
+```
+
+Related server types — [`AuditLog`](../fleet/API.md#auditlog), [`AuditQuery`](../fleet/API.md#auditquery), [`AuditRecord`](../fleet/API.md#auditrecord), [`ServerDb`](#serverdb).
 
 ### db::import
 

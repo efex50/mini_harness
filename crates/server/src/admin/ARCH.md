@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: 023f97c -->
 # Admin server internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Admin HTTP contract](../../API.md#admin-http)
@@ -9,7 +9,7 @@
 
 `GET /` returns JSON 404. Telegram webhook ingress uses the configured Telegram webhook secret. For Admin requests the listener validates Host, authenticates the bearer and checks Origin when supplied. It charges the per-token request budget, checks the central RBAC and group-scope table, dispatches the request, and audits mutations and denials. Authentication failures have a separate limiter.
 
-Routes are split between `api/routes_*.rs`, `main_api` and `rmm_api`. `main_api` handles Main Agent control, projects, skills and provisioning. `rmm_api` handles inventory, usage, roles/accounts, jobs, groups, webhooks and device owners.
+Routes are split between `api/routes_*.rs`, `main_api` and `rmm_api`. `main_api` handles Main Agent control (`PATCH /api/main/config` validates `subagent_default_backend` via `harness_agent::backends::selection::settings_ids()`), projects, skills and provisioning. `rmm_api` handles inventory, usage, roles/accounts, jobs, groups, webhooks and device owners. `api/helpers.rs` (`build_agent_config_payload`) populates `GET /api/agent/config` backends and models from `crate::backends` (`picker_backends()`, `merge_models`, `catalog_models_for`, `reasoning_levels_for_model`).
 
 ## Roles and claims
 
@@ -25,6 +25,6 @@ Native `fleet forward` opens a TCP tunnel over controller RPC. Admin HTTP lists 
 
 ## Agent isolation
 
-`AdminAgent` uses the authenticated loopback MCP bridge. Server operation names, surface exposure (`ServerSurface::{Main, AdminMcp, TelegramAdmin}`, `SurfaceOffers`), schemas, ACP tool admission, read-only classification and approval levels live in `crate::ops` (`src/ops/`). `admin/tools.rs` is a thin wrapper over `ops`, and `admin/agent.rs` / `admin/agent/session.rs` render `ADMIN_SYSTEM_DIRECTIVE` (`render_admin_system_directive`) from `ops::profile_tool_names(ServerSurface::AdminMcp, ...)` so the system prompt lists exactly the active MCP tools.
+`AdminAgent` uses the authenticated loopback MCP bridge. Server operation names, surface exposure (`ServerSurface::{Main, AdminMcp, TelegramAdmin}`, `SurfaceOffers`), schemas, ACP tool admission, read-only classification and approval levels live in `crate::ops` (`src/ops/`). `admin/tools.rs` is a thin wrapper over `ops`, and `admin/agent.rs` / `admin/agent/session.rs` call `render_admin_system_directive` from `ops::profile_tool_names(ServerSurface::AdminMcp, ...)` so the system prompt lists exactly the active MCP tools.
 
-`AdminAgent` dispatch (`admin/agent/tools.rs`) computes surface/offers via `ops::surface_for_policy`, checks `ops::is_tool_admitted` and `ops::is_main_orchestration`, and resolves `ops::required_approval`. Loopback ACP permission handling (`admin/agent/bridge.rs`) uses `acp_permission_admits(main_tools, name)` so non-Main sessions never auto-allow `worker_*` proxies. The Admin token tool lists, freezes, unfreezes and revokes tokens; Main policy exposes only the list operation (`AutoModePolicy::ExcludedFromAutoAll`). Token creation and renewal go through human-operated Admin HTTP. The assistant stream carries redacted events and the Main Agent keeps zero subscribers on `admin_events_tx`.
+`AdminAgent` dispatch (`admin/agent/tools.rs`) computes surface/offers via `ops::surface_for_policy`, checks `ops::is_tool_admitted` and `ops::is_main_orchestration`, and resolves `ops::required_approval`. `run_approval_gate` caps human-prompted turns at `prompting_level()` even under `full-auto`, while internal/system turns without a prompter fall back to `full_auto_enabled_by()` Admin level. Loopback ACP permission handling (`admin/agent/bridge.rs`) uses `acp_permission_admits(main_tools, name)` so non-Main sessions never auto-allow `worker_*` proxies. The Admin token tool lists, freezes, unfreezes and revokes tokens; Main policy exposes only the list operation (`AutoModePolicy::ExcludedFromAutoAll`). Token creation and renewal go through human-operated Admin HTTP. The assistant stream carries redacted events and the Main Agent keeps zero subscribers on `admin_events_tx`.

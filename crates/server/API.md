@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: 023f97c -->
 # server API
 
 [Architecture](ARCHITECTURE.md) · [CLI](#cli) · [Admin HTTP](#admin-http) · [Fleet and ACP RPC](#fleet-and-acp-rpc) · [MCP](#mcp) · [Rust library](#rust-library)
@@ -70,7 +70,8 @@ The worker request dispatcher also accepts `fleet/tg_send` and `fleet/knowledge_
 | `admin_connections` | `list` or `disconnect`, which requires `conn_id` (integer ≥1). |
 | `fleet` | `list`, `exec`, `tool`, `prompt`. Fields `selector,command,tool_name,prompt,backend,model,reasoning,cwd`; `tool_args` (object), `timeout_ms` (integer ≥0), `parallel` (integer 1–128). `action=tool` resolves `tool_name` through the same descriptor-first admission as the `worker_*` proxies (canonical name, alias, or proxy name; case and surrounding whitespace ignored); opted-out descriptors, recursive `fleet` and unknown tools are rejected. |
 | `ask_human` | Main and optionally enabled for the Admin agent. Requires `question` and `options` (1–8 strings). Optional `timeout_secs` (integer 5–3600). The Admin agent schema also allows `chat_id` (integer, approved Admin chat). |
-| `provision` | `request,status,cancel`. Fields `id,kind,name,profile,worker_id,note`, `tags` (string array), and `ttl_secs` (positive integer). Kind `worker,reactivate`, profile `restricted,full`. |
+| `inbox` | Exposed on Main, Admin, and Telegram Admin when enabled (`OfferCondition::Inbox`; schema from `harness_agent::tools::inbox::schema`). Actions `peek, read` (read-only); lets an agent inspect pending queued/steer inbox messages. |
+| `provision` | `request,status,cancel`. Fields `id,kind,name,profile,worker_id,note`, `tags` (string array), and `ttl_secs` (positive integer). Kind `worker,reactivate`, profile `restricted,full`. Excluded from `AutoAll`, but under Admin-enabled `FullAuto`, `request` immediately auto-approves the newly created request under the enabling Admin principal. |
 | `update_request` | `request`. Fields `mode` (`source,binary`), `pull` (boolean), `source,sha256,worker_lite_source,worker_lite_sha256`. The handler accepts an older `build_web` input as a no-op. Source paths and binary sources are operator-controlled. |
 | `project` | `list,show,create,pause,archive,annotate,approvals_list`; `id,name,worker_id,subdir,approval_id,note`. Human-owned permission and escape policy are enforced by the registry. |
 | `handoff` | `list,start,status,cancel,reply,transcript`; `id,project_id,title,spec,workflow,panel,text`, `acceptance` (string array), `limit` (integer 1–200), `timeout_secs` (integer ≥0). Workflow `direct,design_loop`. |
@@ -143,11 +144,24 @@ pub enum OfferCondition { Always, AskHuman, TelegramBridge, Inbox }
 pub enum AutoModePolicy { Covered /* default */, ExcludedFromAutoAll }
 pub struct SurfaceExposure { pub surface: ServerSurface, pub condition: OfferCondition, pub schema: fn() -> Value }
 pub struct SurfaceOffers { pub with_ask_human: bool, pub with_telegram: bool, pub with_inbox: bool }
+impl SurfaceOffers {
+    pub const fn main() -> Self;
+    pub const fn admin(opts: AdminMcpOptions, with_telegram: bool) -> Self;
+    pub const fn telegram_admin(with_telegram: bool) -> Self;
+    pub const fn matches(self, condition: OfferCondition) -> bool;
+}
 pub struct ServerOpDescriptor {
     pub id: &'static str, pub name: &'static str, pub aliases: &'static [&'static str],
     pub surfaces: &'static [SurfaceExposure], pub admin_base: bool, pub is_main_orchestration: bool,
     pub read_only: fn(&Value) -> bool, pub approval: fn(ServerSurface, &Value) -> Option<AdminLevel>,
     pub auto_safe: fn(&Value) -> bool, pub auto_mode: AutoModePolicy,
+}
+impl ServerOpDescriptor {
+    pub const fn is_admin_base(&self) -> bool;
+    pub const fn is_main(&self) -> bool;
+    pub fn exposure(&self, surface: ServerSurface) -> Option<&'static SurfaceExposure>;
+    pub fn is_offered(&self, surface: ServerSurface, offers: SurfaceOffers) -> bool;
+    pub fn matches_normalized(&self, lower: &str) -> bool;
 }
 pub enum OpRegistryError { /* InvalidId, DuplicateId, InvalidName, DuplicateNameOrAlias, ReservedWorkerPrefix, WorkerProxyCollision, AccidentalAgentOverlap, StaleIntentionalOverlap, EmptySurfaces, DuplicateSurface, InvalidSchema */ }
 

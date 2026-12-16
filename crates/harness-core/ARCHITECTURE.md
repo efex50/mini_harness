@@ -1,4 +1,4 @@
-<!-- synced_at: 28fec41 -->
+<!-- synced_at: 023f97c -->
 # harness-core architecture
 
 `harness-core` supplies the shared wire types and local mechanics used by the
@@ -16,7 +16,7 @@ installation to the application.
 | Fleet | `fleet` defines hello/authentication and RPC payloads, worker identity, health sampling, diagnostic hints and redaction. [Fleet internals](src/fleet/ARCH.md) |
 | Transport | `proxy_proto` restores the effective peer behind an explicitly trusted proxy. `tls` wraps caller-owned TCP streams. `rpc` multiplexes requests, responses and notifications over newline-delimited JSON. `httpc` is a small HTTP/1.1 client over TCP or rustls. |
 | Local policy | `policy` validates file and action rules and verifies signed policy updates. `lease` grants narrowly scoped, time-limited capabilities and maintains the worker audit chain. `net_policy` defines session grants and network, Podman and Git ceilings. |
-| Workspace tools | `tools` resolves paths and dispatches file and process operations under a shared guard. Optional container, browser and web functions are composed by callers. [Tool internals](src/tools/ARCH.md) |
+| Workspace tools | `tools` defines the `Guarded`/`ApprovalPolicy`/`Gate` tool contract and `WorkspaceToolDescriptor` inventory (`ls`, `read`, `edit`, `shell`, `search`) plus `RemoteSpec` projections under a shared guard. Optional container, browser and web functions are composed by callers. [Tool internals](src/tools/ARCH.md) |
 | Local state | `kvkk` defines transparency defaults and retention for the worker's access log. `paths` resolves config/data paths and recognizes protected state. `update` verifies manifests and fetched binaries. `inbox` is a bounded FIFO message queue (`Queued`/`Steer`) with source authorization, `<data>` wrapping, redacted previews and atomic owner-only snapshots. |
 | Support | `cast` provides bounded asciicast v2 I/O. `inventory_detail` bounds inventory and hashes its stable fields. `console`, `error`, `mcp_ident`, `permission` and `sync` share diagnostic, tool naming, approval and lock handling conventions. |
 
@@ -61,11 +61,7 @@ See [API.md](API.md) for signatures, wire payloads, schemas and limits.
   keys and validate freshness, version policy, target, artifact size and hash.
   Signing happens offline. The current all-zero key slots are ignored, so
   release builds need configured keys to accept updates.
-- Workspace tools combine lexical path checks with canonical checks. Grants
-  can widen a task's path scope within explicit bounds. Account and Telegram
-  state, human-owned policy files, protected skill paths and secret paths have
-  separate guards. Configurable output limits and bounded shell buffers limit
-  how much text leaves the tools.
+- Workspace tools share one `workspace_tools!` descriptor inventory driving CLI subcommands (`WorkspaceCommand`), `schemars`-backed MCP schemas, `Guarded` surface dispatch (`Cli`, `LocalMcp`, `Acp`, `FleetWorker`), and opt-in `RemoteSpec` (`worker_*`) projections. Lexical path checks combine with canonical checks, and `ScopedToolCallParams` (`harness/tool_{preflight,call}_v1`) brings those confined checks to fleet workers. Grants can widen a task's path scope within explicit bounds. Account and Telegram state, human-owned policy files, protected skill paths and secret paths have separate guards. Configurable output limits and bounded shell buffers limit how much text leaves the tools.
 - Asciicast reading validates a v2 header and terminal size, bounds input and
   stops at the first malformed event. Best-effort recording reserves room for a
   truncation marker. Inventory strips control characters and hashes data without

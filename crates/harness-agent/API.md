@@ -1,11 +1,11 @@
-<!-- synced_at: 28fec41 -->
+<!-- synced_at: 023f97c -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.
 
 Cross-crate types are linked, not redefined:
 `PermissionMode` → [harness-core API](../harness-core/API.md#PermissionMode);
-`WorkspaceGuard`, `ScopeSet`, `ScopeAccess`, `ScopeGrantSpec`, `GrantOrigin`, `ToolResult`, `Toolset`, `HARNESS_TOOL_NAMES`, `SCOPE_REQUEST_TOOL`, `DESIGN_REVIEW_TOOL`, `DESIGN_EDIT_TOOL`, `SCOPE_GRANT_MAX_TTL_SECS` → [harness-core API](../harness-core/API.md);
+`WorkspaceGuard`, `ScopeSet`, `ScopeAccess`, `ScopeGrantSpec`, `GrantOrigin`, `ToolResult`, `Toolset`, `CORE_WORKSPACE_TOOLS`, `WORKSPACE_TOOL_DESCRIPTORS`, `WorkspaceSurface`, `WorkspaceToolDescriptor`, `RemoteSpec`, `Tool`, `ApprovalPolicy`, `Gate`, `Guarded`, `Registry`, `execute_workspace_tool`, `SCOPE_REQUEST_TOOL`, `DESIGN_REVIEW_TOOL`, `DESIGN_EDIT_TOOL`, `SKILL_READ_TOOL`, `SCOPE_GRANT_MAX_TTL_SECS` → [harness-core API](../harness-core/API.md);
 `RpcClient`, `IncomingNotification` → [harness-core API](../harness-core/API.md#RpcClient);
 `TlsClientOptions` → [harness-core API](../harness-core/API.md#TlsClientOptions);
 `AdvisorPolicy`, `FleetTicket`, `WorkerView`, `PredefinedSelector`/`Selector`, `TgSendError`, `TG_RELAY_MAX_CHARS` → [harness-core API](../harness-core/API.md#fleet);
@@ -15,10 +15,11 @@ Cross-crate types are linked, not redefined:
 ## config (`crate::config`)
 
 ### BackendPreset
+Re-exported from `crate::backends::catalog` (`register_backends!`).
 `#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]` (`serde(rename_all = "kebab-case")`).
-Variants: `Agy`, `Gemini`, `Claude`, `ClaudeAdapter`, `OpenCode`, `Codex` (`#[value(name = "codex", alias = "codex-acp")]`), `Custom`. `Display` prints `agy|gemini|claude|claude-adapter|opencode|codex|custom`.
+Variants: `Agy`, `Gemini`, `Claude`, `ClaudeAdapter`, `OpenCode`, `Codex` (`#[value(name = "codex", alias = "codex-acp")]`), `Custom`. `Display` prints `backends::preset_id(*self)` (`agy|gemini|claude|claude-adapter|opencode|codex|custom`).
 
-`pub fn parse_backend_name(s: &str) -> anyhow::Result<BackendPreset>` — trims, matches a registered provider id/alias (case-insensitive) or `custom`; else errors listing the presets.
+`pub fn parse_backend_name(s: &str) -> anyhow::Result<BackendPreset>` — trims, matches `"custom"` or a registered provider id/alias via `backends::find_backend` (case-insensitive); else errors listing `backends::cli_ids()`.
 
 ### HarnessConfig
 ```rust
@@ -64,7 +65,7 @@ Fields: `image: bool`, `audio: bool`, `video: bool`, `pdf: bool`.
 
 ## backends (`crate::backends`)
 
-`pub mod {claude, codex, gemini, opencode}`.
+`pub mod {claude, codex, gemini, opencode, preferences, selection};` (internal `catalog` module re-exported at `backends`).
 
 ### CatalogModel
 ```rust
@@ -87,17 +88,39 @@ pub struct CatalogModel {
 - `fn reasoning_levels_for_model(&self, model_id: Option<&str>) -> &'static [&'static str]` — default: model entry, else defaults.
 - `fn resolve_command(&self) -> anyhow::Result<(String, Vec<String>)>`
 
-Functions:
+Functions (re-exported from `catalog` and `mod`):
 - `pub fn all_backends() -> Vec<&'static dyn BackendProvider>` — agy, gemini, claude, claude-adapter, opencode, codex.
 - `pub fn picker_backends() -> Vec<&'static dyn BackendProvider>` — agy, claude, codex.
+- `pub fn primary_backends() -> Vec<&'static dyn BackendProvider>` — agy, claude, opencode, codex.
+- `pub fn auto_backends() -> Vec<&'static dyn BackendProvider>` — claude, agy, opencode, codex.
 - `pub fn provider_for(preset: BackendPreset) -> Option<&'static dyn BackendProvider>`
 - `pub fn find_backend(name: &str) -> Option<&'static dyn BackendProvider>`
+- `pub fn preset_id(preset: BackendPreset) -> &'static str` — provider id or `"custom"`.
+- `pub fn role_id(preset: BackendPreset) -> Option<&'static str>` — canonical role id (`Gemini` → `"agy"`, `ClaudeAdapter` → `"claude"`, `None` for `Custom`).
+- `pub fn account_family(preset: BackendPreset) -> Option<AccountBackend>`
+- `pub fn cli_ids() -> Vec<&'static str>` — all backend ids followed by `"custom"`.
 - `pub fn catalog_models_for(preset: BackendPreset) -> Vec<ModelInfo>`
 - `pub fn merge_models(live: Vec<ModelInfo>, preset: BackendPreset) -> Vec<ModelInfo>` — de-duped live ids, else the catalog.
 - `pub fn reasoning_levels_for(preset: BackendPreset, model_id: Option<&str>) -> Vec<ModelInfo>`
 - `pub fn default_reasoning_levels_for(preset: BackendPreset) -> Vec<ModelInfo>`
 
-Per-backend items (all `pub`): `claude::{CLAUDE_FULL_REASONING_LEVELS, CLAUDE_LEGACY_REASONING_LEVELS, CLAUDE_MODELS, claude_reasoning_levels_for_model, ClaudeBackend, ClaudeAdapterBackend, CLAUDE_BACKEND, CLAUDE_ADAPTER_BACKEND}`; `gemini::{GEMINI_XHIGH_REASONING_LEVELS, GEMINI_STANDARD_REASONING_LEVELS, GEMINI_MODELS, gemini_reasoning_levels_for_model, AgyBackend, GeminiBackend, AGY_BACKEND, GEMINI_BACKEND}`; `opencode::{OPENCODE_REASONING_LEVELS, OPENCODE_MODELS, OpenCodeBackend, OPENCODE_BACKEND}`; `codex::{CODEX_DEFAULT_MODEL = "gpt-6.3-astra", CODEX_DEFAULT_EFFORT = "medium", CODEX_REASONING_LEVELS, CODEX_MODELS, CodexBackend, CODEX_BACKEND}`.
+Per-backend items (all `pub`): `claude::{CLAUDE_ID, CLAUDE_CLI_EXAMPLES, CLAUDE_FULL_REASONING_LEVELS, CLAUDE_LEGACY_REASONING_LEVELS, CLAUDE_MODELS, claude_reasoning_levels_for_model, ClaudeBackend, ClaudeAdapterBackend, CLAUDE_BACKEND, CLAUDE_ADAPTER_BACKEND}`; `gemini::{AGY_ID, AGY_CLI_EXAMPLES, GEMINI_XHIGH_REASONING_LEVELS, GEMINI_STANDARD_REASONING_LEVELS, GEMINI_MODELS, gemini_reasoning_levels_for_model, AgyBackend, GeminiBackend, AGY_BACKEND, GEMINI_BACKEND}`; `opencode::{OPENCODE_REASONING_LEVELS, OPENCODE_MODELS, OpenCodeBackend, OPENCODE_BACKEND}`; `codex::{CODEX_ID, CODEX_CLI_EXAMPLES, CODEX_DEFAULT_MODEL = "gpt-6.3-astra", CODEX_DEFAULT_EFFORT = "medium", CODEX_REASONING_LEVELS, CODEX_MODELS, CodexBackend, CODEX_BACKEND}`.
+
+### backends::selection
+- `pub fn settings_role_id(raw: &str) -> Option<&'static str>` — normalizes a role/subagent backend token.
+- `pub fn cap_id(raw: &str) -> &'static str` — normalizes a backend name to a session cap key (`"custom"` fallback).
+- `pub fn cap_ids() -> Vec<&'static str>` — `["claude", "opencode", "agy", "custom", "codex"]`.
+- `pub fn agent_help_ids() -> Vec<&'static str>` — `["agy", "claude", "claude-adapter", "opencode", "codex", "gemini", "custom"]`.
+- `pub fn settings_ids() -> Vec<&'static str>` — `"auto"` followed by `auto_backends()`.
+- `pub fn settings_levels() -> Vec<&'static str>` — `["auto", "low", "medium", "high", "xhigh", "max"]`.
+- `pub fn telegram_account_family(raw: &str) -> Option<AccountBackend>`
+- `pub fn remote_account_families() -> Vec<AccountBackend>` — families without local-only device login (`Claude`, `Agy`).
+- `pub const EXTERNAL_CLI_EXAMPLES: &str` — `` "`agy -p`, `claude -p`, `codex -p`, `codex exec`" ``.
+
+### backends::preferences
+- `pub fn role_default(role: &str, preset: BackendPreset) -> Option<(&'static str, &'static str)>`
+- `pub fn advisor_default(preset: BackendPreset) -> (Option<&'static str>, Option<&'static str>)`
+- `pub fn fallback_fragments(role: &str, preset: BackendPreset) -> &'static [(&'static str, Option<&'static str>)]`
 
 ## acp (`crate::acp`)
 
@@ -274,6 +297,8 @@ pub fn event_to_json(ev: &HarnessEvent) -> Option<Value>;
 ```rust
 pub const STRICT_TOOLS_DIRECTIVE: &str;
 pub fn strict_tools_directive(allowed_tools: Option<&[String]>) -> std::borrow::Cow<'static, str>;
+pub fn strict_tools_directive_with_extras(allowed_tools: Option<&[String]>, extra_tools: &[&str]) -> std::borrow::Cow<'static, str>;
+pub fn remote_workspace_notice(client_ws: &str, allowed_tools: Option<&[String]>, extra_tools: &[&str]) -> String;
 pub const INTERACTIVE_PROGRESS_DIRECTIVE: &str;
 pub fn progress_directive(interactive: bool, allow_agent_tools: bool, now_plan: bool, is_fork: bool) -> Option<&'static str>;
 pub const PLAN_MODE_DIRECTIVE: &str;
@@ -441,7 +466,7 @@ pub struct RoleModel { pub model: String, pub reasoning: Option<String> }
 ```
 
 ### Constants
-`CONFIG_DIR_ENV = "MINI_HARNESS_CONFIG_DIR"`, `STATE_DIR_ENV = "MINI_HARNESS_STATE_DIR"`, `DEFAULT_COMPACT_MAX_CHARS = 60_000`, `DEFAULT_COMPACT_TIMEOUT_SECS = 120`, `MAIN_ROLE = "main"`, `SUBAGENT_ROLES = ["coder","designer","fast","advisor","research","custom"]`, `CONFIGURABLE_ROLE_CANDIDATES = ["main","coder","designer","fast","advisor","research"]`, `ROLE_BACKENDS = ["agy","claude","opencode","codex"]`, `DEFAULT_SUBAGENT_SESSION_TTL_SECS = 300`, `DEFAULT_SUBAGENT_MAX_TIMEOUT_MS = 3_600_000`, `DEFAULT_SUBAGENT_MAX_POOL_SIZE = 8`, `DEFAULT_SUBAGENT_MAX_SESSIONS_SERVED = 32`, `SESSION_CAP_BACKENDS = ["claude","opencode","agy","custom","codex"]`, `DEFAULT_REPLAY_RESUME_CHARS = 12_000`, `DEFAULT_REPLAY_SUBAGENT_CHARS = 12_000`, `REPLAY_CHARS_PER_TOKEN = 4`.
+`CONFIG_DIR_ENV = "MINI_HARNESS_CONFIG_DIR"`, `STATE_DIR_ENV = "MINI_HARNESS_STATE_DIR"`, `DEFAULT_COMPACT_MAX_CHARS = 60_000`, `DEFAULT_COMPACT_TIMEOUT_SECS = 120`, `MAIN_ROLE = "main"`, `SUBAGENT_ROLES = ["coder","designer","fast","advisor","research","custom"]`, `CONFIGURABLE_ROLE_CANDIDATES = ["main","coder","designer","fast","advisor","research"]`, `pub static ROLE_BACKENDS: LazyLock<Vec<&'static str>>` (primary backends: `["agy","claude","opencode","codex"]`), `DEFAULT_SUBAGENT_SESSION_TTL_SECS = 300`, `DEFAULT_SUBAGENT_MAX_TIMEOUT_MS = 3_600_000`, `DEFAULT_SUBAGENT_MAX_POOL_SIZE = 8`, `DEFAULT_SUBAGENT_MAX_SESSIONS_SERVED = 32`, `pub static SESSION_CAP_BACKENDS: LazyLock<Vec<&'static str>>` (`cap_ids()`: `["claude","opencode","agy","custom","codex"]`), `DEFAULT_REPLAY_RESUME_CHARS = 12_000`, `DEFAULT_REPLAY_SUBAGENT_CHARS = 12_000`, `REPLAY_CHARS_PER_TOKEN = 4`.
 
 ### Functions
 - `pub fn session_cap_backend(backend: &str) -> &'static str` — normalizes aliases to cap keys.
@@ -513,6 +538,7 @@ impl AccountBackend {
     pub fn from_preset(preset: BackendPreset) -> Option<Self>;
     pub fn label(self) -> &'static str;
     pub fn quota_max_age(self) -> std::time::Duration;
+    pub fn requires_local_device_login(self) -> bool;
 }
 
 pub struct Account { pub name: String, pub backend: AccountBackend, pub tags: BTreeSet<String>, pub enabled: bool, pub created_at: u64, pub priority: i32 }
@@ -899,11 +925,32 @@ Skill text is reference only and never grants tools. Parsing refuses BOM, NUL, b
 
 ## tools (`crate::tools`)
 
-`pub use harness_core::tools::*;` (so core tool fns/types are also available here). `pub use inbox::{INBOX_TOOL, current_inbox, with_inbox}; pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink}; pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink}; pub use crate::skills::SKILL_READ_TOOL; pub use subagent::{AdvisorRuntime, RemoteSubagentTarget};`
+`pub use harness_core::tools::*;` (so core tool fns/types are also available here). `pub use descriptor::{AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, agent_tool_descriptor}; pub use inbox::{INBOX_TOOL, current_inbox, with_inbox}; pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink}; pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink}; pub use crate::skills::SKILL_READ_TOOL; pub use subagent::{AdvisorRuntime, RemoteSubagentTarget}; pub use subagent_action::SubagentAction;`
 
-### tools (mod)
+### tools (mod & descriptor)
 ```rust
+pub enum AgentAccess { Subagent, Fleet, Extra { plan_allowed: bool } }
+pub enum AgentOffer {
+    Default, ScopeRequest, RequestedDesignReview, RequestedDesignEdit, SkillIndex,
+    LocalContainerPolicy, LocalWebPolicy, LocalBrowserPolicy, TelegramSink, KnowledgeSink, SessionInbox,
+}
+pub struct AgentToolDescriptor {
+    pub name: &'static str, pub access: AgentAccess, pub offer: AgentOffer, pub schema: fn() -> Value,
+}
+impl AgentToolDescriptor { pub const fn is_extra(&self) -> bool; }
+pub static AGENT_TOOL_DESCRIPTORS: &[AgentToolDescriptor];
+pub fn agent_tool_descriptor(name: &str) -> Option<&'static AgentToolDescriptor>;
+
+pub enum SubagentAction { Run, Message, Advise, List, ListBackends, Status, Wait, Cancel, Grant, Deny, Primer }
+impl SubagentAction {
+    pub const ALL: &'static [Self];
+    pub const fn as_str(self) -> &'static str;
+    pub const fn description(self) -> &'static str;
+    pub fn parse(input: &str) -> anyhow::Result<Self>;
+}
+
 pub const MCP_EXTRA_TOOLS_ENV: &str = "MINI_HARNESS_MCP_EXTRA_TOOLS";
+pub const HARNESS_TOOL_NAMES: &[&str] = &["ls", "read", "edit", "shell", "search", "subagent", "fleet"];
 pub const EXTRA_TOOL_NAMES: &[&str] = &[
     SCOPE_REQUEST_TOOL, DESIGN_REVIEW_TOOL, DESIGN_EDIT_TOOL, SKILL_READ_TOOL,
     container::CONTAINER_RUN_TOOL, web::WEB_SEARCH_TOOL, web::WEB_FETCH_TOOL,

@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: 023f97c -->
 # Main Agent internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Main Agent API](API.md#main_agent)
@@ -25,6 +25,6 @@ Modes are `ask`, `auto-safe`, `auto-all` and `full-auto`. `MainApprovalMode::all
 
 The project registry stores worker directory ownership and human-authored permissions and escape policy in `projects.json`. A human controls outside-workspace permission through its dedicated setter. The worker still enforces its own flag and the account-directory hard-deny. The option can permit an L2 auto-grant during scope triage. L3 still requires human approval and scope-path deny rules apply.
 
-The provision broker persists requests in `provision.json`. Agents request enrollment and humans decide it. An Admin bearer caller claims the newly minted activation secret for one worker or one reactivation. Legacy batch requests remain readable and unclaimable. Persisted records, events and audit omit the secret itself.
+The provision broker persists requests in `provision.json`. Agents request enrollment and humans decide it, except under Admin-enabled `MainApprovalMode::FullAuto`, where `provision(action="request")` immediately approves the newly created request under the enabling Admin principal (leaving prior `PendingHuman` requests pending). An Admin bearer caller claims the newly minted activation secret for one worker or one reactivation. Legacy batch requests remain readable and unclaimable. Persisted records, events and audit omit the secret itself.
 
 Role candidates are human-owned and kept under the Main Agent data area with owner-only permissions and WorkspaceGuard write protection. Schedule, skill and history persistence use owner-only storage. Treat handoff text, skills and knowledge content as untrusted even when they came from an approved project.

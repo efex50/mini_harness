@@ -1,4 +1,4 @@
-<!-- synced_at: 5c1165e -->
+<!-- synced_at: 023f97c -->
 # mini_harness Workspace Architecture
 
 > Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the per-crate documents under
@@ -52,7 +52,11 @@ hand.
 | `worker-lite` | [ARCHITECTURE.md](crates/worker-lite/ARCHITECTURE.md) | Minimal daemon reusing `worker` with ACP/PTY compiled out. |
 | `worker-lite` | [API.md](crates/worker-lite/API.md) | CLI and served fleet-protocol contract. |
 | `server` | [ARCHITECTURE.md](crates/server/ARCHITECTURE.md) | Fleet hub and admin server overview. |
-| `server` | [API.md](crates/server/API.md) | Fleet/server/admin API contract. |
+| `server` | [API.md](crates/server/API.md) | Fleet/server/admin API contract (links per-module `src/*/API.md` references). |
+| `server` | [src/admin/ARCH.md](crates/server/src/admin/ARCH.md) | Admin listener, bearer auth, RBAC, AdminAgent MCP bridge and SSE streams. |
+| `server` | [src/fleet/server/ARCH.md](crates/server/src/fleet/server/ARCH.md) | Fleet hub internals: worker/ctl RPC, approvals, leases and origin relay. |
+| `server` | [src/main_agent/ARCH.md](crates/server/src/main_agent/ARCH.md) | Main Agent hub, mode/provision gating, handoffs, projects and workflows. |
+| `server` | [src/telegram/ARCH.md](crates/server/src/telegram/ARCH.md) | Telegram Bot API dispatch, ACL, step-up approvals, queues and media. |
 | `client` | [ARCHITECTURE.md](crates/client/ARCHITECTURE.md) | Operator frontends: terminal REPL, one-shot and the Neovim UI. |
 | `client` | [API.md](crates/client/API.md) | Client library and frontend contract. |
 | `client` | [src/nvim_bridge/ARCH.md](crates/client/src/nvim_bridge/ARCH.md) | Neovim bridge and runtime: tabs, actor, orchestrator. |
@@ -134,11 +138,11 @@ directly with `cargo build -p worker-lite`; it is not exposed as a root feature.
 
 | Re-export | Gate | Source |
 |---|---|---|
-| `acp, backends, config, history, mcp, primer, settings, tools, usage` | always | `harness-agent` |
+| `accounts, acp, backends, config, history, mcp, primer, settings, tools, usage` | always | `harness-agent` |
 | `permission, proxy_proto, rpc` | always | `harness-core` |
 | `update`, `tls` modules | always | `harness-core` (plus `server::tls::generate_self_signed_cert` under `server`) |
-| `admin, profile, remote, serve_cli, serve_config, server_settings` | `server` | `server` |
-| `diag, nvim_bridge, nvim_launcher, repl, session` | `client` | `client` |
+| `admin, main_agent, profile, projects, provision, remote, serve_cli, serve_config, server_settings, telegram` | `server` | `server` |
+| `admin_http, design, diag, escalation, main_client, nvim_bridge, nvim_launcher, repl, session` | `client` | `client` |
 | `worker_cli, worker_install, worker_policy_cli` | `worker` | `worker` |
 | `fleet` | mixed | `harness-agent::fleet`; adds `server::fleet` under `server`, `worker::fleet` under `worker`, `pty` under `shell-pty` |
 
@@ -156,25 +160,33 @@ It shuts down the subagent session pool before exiting. With
 | `ui [bridge options] [-- nvim args]` | `client` | Isolated Neovim UI; `--debug-cinema[=<path>]` records the session (Unix). |
 | `nvim-bridge` | `client` | JSON-RPC stdio bridge spawned by the Lua UI. |
 | `connect HOST[:PORT]` | `client` | Remote ACP client (`--role`, `--account` for server-side account routing); default port 7878. |
+| `main HOST[:PORT]` | `client` | Attach to the server-hosted Main Agent. |
+| `design [BRIEF \| -p PROMPT]` | `client` | Run a `DesignLoop` design panel (`--panel`, `--panelist`, `--chair`, `--out`). |
+| `advise` | `client` | One-shot advisor query (`--role`, `--backend`, `--model`, `--reasoning`, `--fallback`, `--read-only`). |
 | `update` | `server` | Self-update (`status`, `source`, `binary`, `rollback`; human-only, refused inside subagents). |
+| `version [--json]` | `server` | Print the build version. |
 | `history` | `client` | List saved conversation sessions. |
 | `fleet` | `client` | `login`, `profiles`, `logout`, `list`, `exec`, `tool`, `prompt`, `cancel`, `forward`, `ls`, `cp`, `pull`, `push`. |
-| `serve` | `server` | Start the fleet/ACP bridge and optional admin listener. |
+| `serve` | `server` | Start the fleet/ACP bridge and optional admin listener, or manage server skills (`serve skills`). |
 | `tls-keygen` | `server` | Generate a self-signed certificate and key. |
 | `worker` | `worker` | Run the daemon, or `policy-keygen`, `policy-sign`, `access-log`, `install`, `uninstall`. |
 | `admin-mcp` | `server` (hidden) | Internal MCP bridge for the Admin agent. |
 | `mcp-serve` | always | Local stdio MCP server rooted at `--root`. |
 | `mcp-proxy` | always | Proxy stdio MCP to a remote TCP MCP bridge. |
 | `settings` | always | `show`, `compact-model`, `compact-reasoning`, `advisor-model`, `reset`. |
+| `role` | always | Inspect or edit Main Agent `role_candidates.json` (`<role> list\|add\|remove\|move\|clear`, `migrate`). |
+| `account` | `client` or `server` | Manage isolated provider accounts (human-only; refused inside subagents). |
+| `sessions` | always | Manage tracked `agy` sessions (`list`, `show`, `export`, `pin`, `prune`). |
+| `docs` | always | Validate documentation freshness and links (`docs check [--root PATH] [--strict]`). |
 | `tool` | always | Direct local `ls`, `read`, `edit`, `shell`, `subagent`, `search`. |
 
-Global client flags cover backend selection (`--backend agy|gemini|claude|claude-adapter|opencode|codex|custom`,
-`--cmd`, `--model`, `--reasoning`), workspace and policy (`--cwd`, `--permission`,
-`--allow-agent-tools`, `--allow-outside-workspace`, `--no-mcp`), sessions (`--prompt/-p`,
+Global client flags cover role/backend selection (`--role`, `--backend` via catalog IDs `agy|gemini|claude|claude-adapter|opencode|codex|custom`,
+`--account`, `--cmd`, `--model`, `--reasoning`), workspace and policy (`--cwd`, `--permission`, `--toolset`, `--tools`,
+`--allow-agent-tools`, `--allow-outside-workspace`, `--net`, `--dangerously-skip-permissions`, `--no-mcp`), sessions (`--prompt/-p`,
 `--repl`, `--resume/-r`, `--continue/-c`, `--no-history`), and output (`--output-filter`,
 `--final-only`, `--quiet-tools`, `--show-thoughts`, `--rtk`, `--no-rtk`). `connect`,
 `worker`, and `fleet` also accept `--tls`, `--tls-ca`, `--tls-server-name`, and
-`--tls-insecure`.
+`--tls-insecure`. (`-h agent` prints the agent CLI guide from `src/agent_help.rs`.)
 
 ### Features
 
@@ -196,10 +208,10 @@ Global client flags cover backend selection (`--backend agy|gemini|claude|claude
 | `harness-diag` — lib | [crates/harness-diag/ARCHITECTURE.md](crates/harness-diag/ARCHITECTURE.md) | Diagnostics | `tracing-subscriber` stack, redacting `LogLayer`, bounded `LogStore` (ring + broadcast), capture filter, panic hook, Unix `stdio_guard`. |
 | `repl-core` — lib | [crates/repl-core/ARCHITECTURE.md](crates/repl-core/ARCHITECTURE.md) | Frontend-independent REPL logic | Sans-IO `ReplCore`, `TranscriptReducer`, `SlashSpec` registry/completion, hash-bound `ApprovalQueue`; separate I/O helpers `SessionLock`, `PathConfiner`, `EventRecorder`. |
 | `workflow-core` — lib | [crates/workflow-core/ARCHITECTURE.md](crates/workflow-core/ARCHITECTURE.md) | Workflow state machines | Sans-IO `Workflow` trait, `direct` and `design_loop` machines, registry; executors live in `server`, `client` and `harness-agent`. |
-| `harness-agent` — lib | [crates/harness-agent/ARCHITECTURE.md](crates/harness-agent/ARCHITECTURE.md) | Agent runtime | ACP v1 client, `agy`/`gemini`, `claude`, `opencode` and custom backend presets/catalogs, `AcpSession` and process/session pools, MCP server/proxy/bridge, session inbox/steer injection, subagent pool, broker and roles, settings/history, project primer, usage, `skills/`, escalation and scope requests, fleet controller client and profiles. |
+| `harness-agent` — lib | [crates/harness-agent/ARCHITECTURE.md](crates/harness-agent/ARCHITECTURE.md) | Agent runtime | ACP v1 client, shared backend catalog (`backends::{catalog, selection, preferences}` covering `agy`/`gemini`, `claude`, `opencode`, `codex`, and custom), `AcpSession` and process/session pools, MCP server/proxy/bridge, session inbox/steer injection, subagent pool, broker and roles, `accounts/` isolation (`claude`, `agy`, `chatgpt`), settings/history, project primer, usage, `skills/`, escalation and scope requests, fleet controller client and profiles. |
 | `worker` — lib + bin `worker` (bin requires `acp`) | [crates/worker/ARCHITECTURE.md](crates/worker/ARCHITECTURE.md) | Full fleet daemon | Outbound connect/authenticate, exec/files/health/inventory/introspection, optional ACP prompt tasks and PTY shells, local policy/lease/audit/KVKK, desktop consent, tunnels, signed self-update. `fleet/worker/` is split into 14 submodules (connection, control, escalation, exec, files, fleet_task, managed, policy_gate, pty_shell, scope, sessions, state, tunnel, tests); `subdir` confinement, `ScopeSet`/`TaskLease` v2, pushed skills, auto-compact on resume. |
 | `worker-lite` — bin only | [crates/worker-lite/ARCHITECTURE.md](crates/worker-lite/ARCHITECTURE.md) | Minimal fleet daemon | Reuses `worker` with ACP and PTY compiled out: exec, files, health, inventory, introspection, policy and updates for restricted machines; advertises `skills = false`, `scope = false`. |
-| `server` — lib + bin `server` | [crates/server/ARCHITECTURE.md](crates/server/ARCHITECTURE.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, and a bearer-only Admin HTTP/SSE API with RBAC and group scope. `fleet/server/` (admin, admin_remote, approvals, connection, ctl, ctl_ops, exec, shell, tasks, transport) and `admin/api/` (audit, handlers, helpers, `routes_*`, sse) are split into submodules; also `main_agent/` (workflow, schedule, tools, skills; `MainApprovalMode`), `projects.rs`, `provision.rs`, and `telegram/` (`/mode`, `media_reader`, commands). |
+| `server` — lib + bin `server` | [crates/server/ARCHITECTURE.md](crates/server/ARCHITECTURE.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, and a bearer-only Admin HTTP/SSE API with RBAC and group scope. `ops/` (`catalog`, `registry`, `policy`) owns static server MCP operations, surface admission, and `AutoModePolicy`. `fleet/server/` (admin, admin_remote, approvals, connection, ctl, ctl_ops, exec, origin, shell, tasks, tg_relay, transport, worker_target) and `admin/api/` (audit, handlers, helpers, `routes_*`, sse) are split into submodules; also `main_agent/` (workflow, schedule, tools, workspace, skills; `MainApprovalMode`), `projects.rs`, `provision.rs`, `bugs/`, `db/`, `knowledge/`, `update/`, and `telegram/` (`/mode`, `/role`, `/accounts` via `backends::selection`, `media_reader`, commands). |
 | `client` — lib + bin `client` | [crates/client/ARCHITECTURE.md](crates/client/ARCHITECTURE.md) | Operator frontend | Standalone terminal REPL and one-shot prompt, Neovim Native Buffer UI v2 with multi-tab `nvim-bridge`, session switching/compaction, approvals, client-side file transfer, fleet presentation. |
 
 The root package itself is a facade and unified CLI; its modules are described in section 2.
@@ -207,10 +219,10 @@ The root package itself is a facade and unified CLI; its modules are described i
 ### Client frontends
 
 - **Terminal REPL** (`crates/client/src/repl.rs` plus `repl/{args,commands,display,input,line_editor,local_cmds,model_cmd,suggestions,turn,tests}.rs`) remains standalone, with its own command
-  handling. It does **not** use `repl-core` yet.
-- **`nvim-bridge`** (`crates/client/src/nvim_bridge.rs` plus `nvim_bridge/{actor,admin,helpers,media,orchestrator,runtime,slash,state,tab_methods,tab_session,tab_view,tests}.rs`) drives `repl-core`, one `ReplCore` per
-  tab (at most 16). A legacy single-session `ui/action` protocol also remains in the bridge.
-- **Neovim UI** embeds 35 Lua files with `include_str!`, including the vendored `nvzone/volt`
+  handling. It does **not** use `repl-core` yet; `suggestions` and `model_cmd` populate pickers from `backends::picker_backends()`.
+- **`nvim-bridge`** (`crates/client/src/nvim_bridge.rs` plus `nvim_bridge/{actor,admin,helpers,media,orchestrator,runtime,settings,slash,state,tab_methods,tab_session,tab_view,tests}.rs`) drives `repl-core`, one `ReplCore` per
+  tab (at most 16). `settings.rs` serves `settings/get`/`settings/update` using `backends::selection::{settings_ids, settings_levels}`, and `state.rs`/`tab_view.rs` emit live `catalog/update` notifications from `backends::primary_backends()`. A legacy single-session `ui/action` protocol also remains in the bridge.
+- **Neovim UI** embeds 50 Lua files with `include_str!`, including the vendored `nvzone/volt`
   runtime. It has a Mini-Elm chrome store (`store.lua`), a grouped model/reasoning picker, a
   Rofi-style command palette, a keep-alive floating terminal, a Volt dashboard and a saved-session
   picker.
@@ -237,7 +249,7 @@ mini_harness [ui | REPL | -p ...]
                                                                     | JSON-RPC
                                                                     v
                                                           ACP backend process
-                                                 (agy/gemini, claude, opencode, custom)
+                                           (agy/gemini, claude, opencode, codex, custom)
                                                                     |
                                         loopback MCP bridge <-------'
                                         mini_harness mcp-proxy
@@ -311,7 +323,7 @@ The Vue Web UI was retired on 2026-12-14 and its source is on branch `web`. The 
 | **Workspace & shell** | `WorkspaceGuard` canonicalizes the root and rejects traversal and symlink escapes. `edit` protects `.git/config` and `.git/hooks`. Confined shell uses `bwrap` with read-only system/CA/resolver mounts, a read-write workspace, protected Git files, a tmpfs `/tmp`, `--unshare-pid`, `--die-with-parent`, and `--unshare-net` when supported. Without `bwrap`, shell falls back to env-only mode; confined interactive shells fail closed. |
 | **Policy & leases** | Worker policy parsing is fail-closed; `deny` wins over read/write/free-file rules; named actions execute without a shell, validate every argv element, and clear the environment. Signed `PolicyEnvelope` updates verify key, signature, worker binding, strictly increasing serial, skew, and expiry. Leases are in-memory, Ed25519-signed, deadline-bound to monotonic time, use-capped, and audited in a hash-chained JSONL log. Server-side leases use `lease-key.pk8`. |
 | **Privacy & desktop consent** | KVKK policy and an employee-viewable, hash-chained access log live on the worker. Desktop ports 5900/3389 require local consent via unattended opt-in, a hook command, or an interactive prompt; consent is never decided by the server. |
-| **Server/admin** | Token roles, RBAC levels (`viewer < operator < admin`), group-scope tags, Host/Origin checks on bearer requests, bearer failure budgets and authenticated request budgets, and `dev`/`lan`/`internet` profiles. Telegram retains step-up for sensitive bot actions. An Admin bearer can enable Main Agent `full-auto` with `PUT /api/main/mode` and `"confirm": "full-auto"`. Device ownership persists in `device_owners.json` and is managed by `admin/device_owners.rs`. Webhooks enforce HTTPS and public-IP checks (SSRF guard); audit records are redacted and rotated. Main Agent queues are bounded/persisted (`inbox.json`), previews are secret-redacted, and Notify chats cannot enqueue. |
+| **Server/admin** | Token roles, RBAC levels (`viewer < operator < admin`), group-scope tags, Host/Origin checks on bearer requests, bearer failure budgets and authenticated request budgets, and `dev`/`lan`/`internet` profiles. Telegram retains private Admin DM step-up for sensitive bot actions (including `/accounts`, `/role`, `/update`, `/yolo`, `/mode main full-auto`). An Admin bearer (`PUT /api/main/mode` with `"confirm": "full-auto"`) or Telegram Admin step-up enables Main Agent `full-auto`, which also auto-approves newly created `provision(action="request")` requests under the enabling Admin principal (leaving prior `PendingHuman` requests pending), `update_request`, and Main-origin worker/scope approvals; human-prompted Admin turns cap approvals at `prompting_level()`, and `MainApprovalMode` resets to `ask` on restart. Device ownership persists in `device_owners.json` and is managed by `admin/device_owners.rs`. Webhooks enforce HTTPS and public-IP checks (SSRF guard); audit records are redacted and rotated. Main Agent queues are bounded/persisted (`inbox.json`), previews are secret-redacted, and Notify chats cannot enqueue. |
 | **Client/UI & subagents** | Neovim runs `--clean` with `noexrc nomodeline`; the extracted runtime is 0700/0600 and refuses symlinks. The bridge accepts only bounded NDJSON JSON-RPC (1 MiB lines), approvals are one-shot, and file transfers are 32 MiB / 128 KiB chunks with SHA-256 and atomic rename. Tabs merge a bounded (32-item) prompt queue with the session inbox; `<CR>` queues and `<C-CR>`/`:MhSteer` steer. The subagent broker uses a 0700 directory, 0600 socket, and 128-bit token, with depth/task/token/concurrency budgets; message delivery is ancestor-only and subagent/worker data stays in `<data>`. |
 | **REPL core & diagnostics** | `ReplCore::handle` performs no I/O and returns effects. In bridge tabs an approval must match the SHA-256 of what was shown; `SessionLock` is an advisory `flock`; `PathConfiner` classifies paths and leaves the deny decision to its caller. `harness-diag` redacts records before they enter the ring or broadcast; redaction is pattern-based, not a guarantee. |
 | **Updates** | Self-update manifests are Ed25519-signed over exact bytes and verified against compiled-in keys, with version, target, expiry, size, and SHA-256 checks; installation stages `.new`/`.old` and rolls back on an unhealthy start. With the default compiled-in key set (currently placeholders) no update key is configured, so updates are rejected unless real release keys are embedded or `--update-pubkey` supplies one. |
@@ -338,6 +350,9 @@ cargo test -p client
 
 # Headless Neovim Lua suite (not run by cargo test).
 nvim --headless -u NONE -l crates/client/nvim/tests/run.lua
+
+# Documentation freshness, size limits, and relative link/anchor checks.
+mini_harness docs check --strict
 ```
 
 `worker-lite` isolation checks (from `crates/worker-lite/ARCHITECTURE.md`):

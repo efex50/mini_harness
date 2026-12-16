@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 023f97c -->
 # Fleet internals
 
 `proto.rs` owns the versioned wire types, capability flags, error codes and
@@ -16,9 +16,10 @@ limits. [Wire and Rust contract](../../API.md#fleetproto)
    messages while the server handles human approval. Token storage, approval
    and decision state belong to the server.
 3. A successful `Welcome` is followed by JSON-RPC over capped NDJSON.
-   `WorkerCaps` gates optional calls and task fields. Exec and PTY output,
-   approvals, tunnels, files, sessions, lifecycle, Telegram and knowledge
-   relays use the shared contracts. Desktop tunnel ports trigger consent on
+   `WorkerCaps` gates optional calls and task fields (including `scoped_tool_call`
+   for `harness/tool_preflight_v1` and `harness/tool_call_v1` via
+   `ScopedToolCallParams`). Exec and PTY output, approvals, tunnels, files,
+   sessions, lifecycle, Telegram and knowledge relays use the shared contracts. Desktop tunnel ports trigger consent on
    the worker. Health travels back with heartbeat replies.
 
 ## Identity and diagnostics

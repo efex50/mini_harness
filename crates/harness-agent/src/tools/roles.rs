@@ -108,7 +108,9 @@ pub fn parse_role_candidate(raw: &str) -> anyhow::Result<RoleCandidate> {
         }
         None => (lhs, None),
     };
-    let backend = if backend_raw.eq_ignore_ascii_case("chatgpt") {
+    let backend = if account_family(BackendPreset::Codex)
+        .is_some_and(|family| backend_raw.eq_ignore_ascii_case(family.label()))
+    {
         preset_id(BackendPreset::Codex)
     } else {
         primary_backend_id(backend_raw)?
@@ -281,7 +283,7 @@ pub fn candidate_health_in_store(
     }
     if backend == preset_id(BackendPreset::OpenCode) {
         return if account.is_some() {
-            BackendHealth::Degraded("opencode: account pinning is not supported".to_string())
+            BackendHealth::Degraded(format!("{backend}: account pinning is not supported"))
         } else {
             BackendHealth::Ready
         };
@@ -364,7 +366,7 @@ pub fn candidate_eval_in_store_at(
                 score: 0.0,
                 quota_bucket,
                 best_account: None,
-                reason: Some("opencode: account pinning is not supported".to_string()),
+                reason: Some(format!("{backend}: account pinning is not supported")),
             }
         } else {
             CandidateQuotaEval {
@@ -2583,19 +2585,24 @@ mod tests {
             adv.contains(EXTERNAL_CLI_AGENT_POLICY),
             "advisor directive missing shared CLI -p policy: {adv}"
         );
-        assert_eq!(
-            backtick_spans(EXTERNAL_CLI_AGENT_POLICY),
-            [
-                "-p",
-                "agy -p",
-                "claude -p",
-                "codex -p",
-                "codex exec",
-                "mini_harness -p",
-                "-p",
-                "subagent"
-            ]
+        assert!(
+            EXTERNAL_CLI_AGENT_POLICY.contains(EXTERNAL_CLI_EXAMPLES),
+            "policy missing CLI examples: {EXTERNAL_CLI_AGENT_POLICY}"
         );
+        let cli_examples = backtick_spans(EXTERNAL_CLI_EXAMPLES);
+        assert!(!cli_examples.is_empty());
+        let expected_spans: Vec<&str> = std::iter::once("-p")
+            .chain(cli_examples.iter().copied())
+            .chain(["mini_harness -p", "-p", SUBAGENT_TOOL])
+            .collect();
+        let actual_spans = backtick_spans(EXTERNAL_CLI_AGENT_POLICY);
+        for &span in &expected_spans {
+            assert!(
+                actual_spans.contains(&span),
+                "policy missing `{span}`: {EXTERNAL_CLI_AGENT_POLICY}"
+            );
+        }
+        assert_eq!(actual_spans, expected_spans);
         for text in [mgr, adv, EXTERNAL_CLI_AGENT_POLICY] {
             assert!(!text.contains('{') && !text.contains('}'), "{text}");
         }

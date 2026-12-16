@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: 023f97c -->
 # `fleet::worker` internal architecture
 
 This directory is the worker daemon core. `worker.rs` owns `WorkerConfig`, the private
@@ -34,7 +34,7 @@ notifications ─► handle_notification (tunnel/*, shell/input|resize|ack|detac
 | `policy_gate.rs` | `PolicyHost`, `LeaseState`, audit chain, path/capability/named-action gates, signed policy swaps, lease sweep/forced close |
 | `tunnel.rs` | allowlist + consent + KVKK + access log, loopback-only connect, credit flow, idle/lifetime limits |
 | `pty_shell.rs` | `shell/open|attach|close` handlers, PTY session I/O, credit window, replay ring, detach/reattach |
-| `managed.rs` | `ManagedWorkerSettings`, permission clamping, 0600 persistence, `advertised_tools` |
+| `managed.rs` | `ManagedWorkerSettings`, permission clamping, 0600 persistence, `advertised_tools`, `installed_backends` (`backends::primary_backends`) |
 | `state.rs` | `WorkerLog` ring, `RunningTaskStore` journal, state/default-path helpers |
 | `escalation.rs` (acp) | `FleetEscalator`: root decider; tool/scope escalations become `fleet/permission_request`, never above the local ceiling |
 | `tg_relay.rs`, `knowledge_relay.rs` (acp) | bind tool calls to opaque server refs and relay replies |

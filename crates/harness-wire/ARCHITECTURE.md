@@ -1,4 +1,4 @@
-<!-- synced_at: a6594c5 -->
+<!-- synced_at: 023f97c -->
 # harness-wire crate architecture
 
 `harness-wire` holds the **public wire DTOs** that the server emits over its bearer Admin HTTP API and that Rust consumers (`client::admin_http`, the Neovim bridge, later `main_client`) decode. One Rust type is the single source of truth for the JSON shape, so adding a public field is one edit instead of a server struct plus a hand-copied client struct (the old client `AdminToken` silently dropped `effective_status` / `expiring_soon`).

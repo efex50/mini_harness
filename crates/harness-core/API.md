@@ -1,4 +1,4 @@
-<!-- synced_at: 28fec41 -->
+<!-- synced_at: 023f97c -->
 # harness-core API
 
 The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Types show public fields and variant payloads. Method signatures appear under their owning types. The crate declares no feature flags or workspace-crate dependencies. Platform gates are called out where they affect the contract. HTTP server endpoints are owned by consuming crates. Core supplies the HTTP client, Fleet payloads and local tool APIs.
@@ -308,7 +308,7 @@ The following RPC names are used by the worker/server adapters. The typed result
 
 | Direction | Methods and core payloads |
 |---|---|
-| Server → worker | `harness/tool_call` → [ToolCallParams](#toolcallparams), `fleet/run_task` → [RunTaskParams](#runtaskparams), `fleet/cancel` → [CancelTaskParams](#canceltaskparams). `fleet/run_task` and `sessions/list`, `sessions/history` require the worker's `acp` feature. |
+| Server → worker | `harness/tool_call` → [ToolCallParams](#toolcallparams), `harness/tool_preflight_v1`, `harness/tool_call_v1` → [ScopedToolCallParams](#scopedtoolcallparams), `fleet/run_task` → [RunTaskParams](#runtaskparams), `fleet/cancel` → [CancelTaskParams](#canceltaskparams). `fleet/run_task` and `sessions/list`, `sessions/history` require the worker's `acp` feature. |
 | Server → worker | `fleet/exec_stream` → [ExecStreamParams](#execstreamparams), `fleet/exec_cancel` → [ExecCancelParams](#execcancelparams). Worker emits `fleet/exec_out` notifications. |
 | Server → worker | `files/list`, `files/stat`, `files/read`, `files/write` → [FileListParams](#filelistparams), [FileStatParams](#filestatparams), [FileReadParams](#filereadparams), [FileWriteParams](#filewriteparams). Chunked writes use stable upload IDs and are opt-in via `--allow-remote-upload`. |
 | Server → worker | `shell/open`, `shell/attach`, `shell/close` are requests. `shell/input`, `shell/resize`, `shell/ack`, `shell/detach` are notifications. See [ShellOpenParams](#shellopenparams), [ShellAttachParams](#shellattachparams), [ShellCloseParams](#shellcloseparams), [ShellInputParams](#shellinputparams), [ShellResizeParams](#shellresizeparams), [ShellAckParams](#shellackparams), [ShellDetachParams](#shelldetachparams). The worker sends `shell/output`. PTY support requires Unix and `shell-pty`. |
@@ -352,6 +352,8 @@ pub const TG_RELAY_MAX_CHARS: usize = 3500;
 pub const TG_SEND: &str = "fleet/tg_send";
 pub const KNOWLEDGE_CALL: &str = "fleet/knowledge_call";
 pub const PROBE_SUBDIR: &str = "worker/probe_subdir";
+pub const METHOD_TOOL_PREFLIGHT_V1: &str = "harness/tool_preflight_v1";
+pub const METHOD_TOOL_CALL_V1: &str = "harness/tool_call_v1";
 pub const EXEC_CHUNK_BYTES: usize = 16 * 1024;
 pub const EXEC_DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const EXEC_HARD_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -2921,8 +2923,10 @@ Public constants
 
 ```rust
 pub const HARNESS_MCP_SERVER_NAME: &str = "mini-harness";
+pub const CORE_WORKSPACE_TOOLS: &[&str] = &["ls", "read", "edit", "shell", "search"];
 pub const HARNESS_TOOL_NAMES: &[&str] =
     &["ls", "read", "edit", "shell", "search", "subagent", "fleet"];
+pub static WORKSPACE_TOOL_DESCRIPTORS: &[WorkspaceToolDescriptor];
 pub const SCOPE_GRANT_MAX_TTL_SECS: u64 = 3600;
 pub const SCOPE_MAX_GRANTS: usize = 64;
 ```
@@ -2933,12 +2937,188 @@ Free functions
 pub fn tool_output_limits() -> ToolOutputLimits;
 pub fn set_tool_output_limits(limits: ToolOutputLimits);
 pub fn content_hash(bytes: &[u8]) -> String;
+pub fn mcp_input_schema<A: schemars::JsonSchema>() -> serde_json::Value;
+pub const fn workspace_with_defaults<const N: usize>(defaults: &[&'static str]) -> [&'static str; N];
+pub fn workspace_tool_descriptor(name: &str) -> Option<&'static WorkspaceToolDescriptor>;
+pub fn canonical_workspace_tool_name(name: &str) -> Option<&'static str>;
+pub fn workspace_tool_names(surface: WorkspaceSurface) -> impl Iterator<Item = &'static str>;
+pub fn workspace_tool_schemas(surface: WorkspaceSurface) -> Vec<serde_json::Value>;
 pub fn core_tool_schemas() -> Vec<serde_json::Value>;
 pub async fn execute_core_tool(
     guard: &WorkspaceGuard,
     name: &str,
     args: serde_json::Value,
 ) -> ToolResult;
+pub async fn execute_workspace_tool(
+    surface: WorkspaceSurface,
+    guard: &WorkspaceGuard,
+    name: &str,
+    args: serde_json::Value,
+) -> ToolResult;
+```
+
+### WorkspaceSurface
+
+Implements `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`.
+
+```rust
+pub enum WorkspaceSurface {
+    Cli,
+    LocalMcp,
+    Acp,
+    FleetWorker,
+}
+```
+
+### WorkerRule
+
+Implements `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`.
+
+```rust
+pub enum WorkerRule {
+    ReadPath,
+    EditPath,
+    Traverse,
+    Shell,
+}
+```
+
+### WorkspaceToolDescriptor
+
+```rust
+pub struct WorkspaceToolDescriptor {
+    pub meta: &'static ToolMeta,
+    pub surfaces: &'static [WorkspaceSurface],
+    pub group: ToolGroup,
+    pub worker_rule: Option<WorkerRule>,
+    pub project_remote: bool,
+    pub bind_local: fn() -> GuardedTool,
+    pub validate: fn(serde_json::Value) -> Result<serde_json::Value, Denied>,
+    /* private fields */
+}
+```
+
+Public methods
+
+```rust
+pub fn supports(&self, surface: WorkspaceSurface) -> bool;
+```
+
+### WorkspaceRequest
+
+Implements `Debug`.
+
+```rust
+pub struct WorkspaceRequest {
+    pub name: &'static str,
+    pub arguments: serde_json::Value,
+}
+```
+
+### WorkspaceCommand
+
+Implements `Debug`, `clap::Subcommand`.
+
+```rust
+pub enum WorkspaceCommand {
+    Ls { args: LsArgs },
+    Read { args: ReadArgs },
+    Edit { args: EditCliArgs },
+    Shell { args: ShellCliArgs },
+    Search { args: SearchCliArgs },
+}
+```
+
+Public methods
+
+```rust
+pub fn into_request(self) -> Result<WorkspaceRequest, serde_json::Error>;
+```
+
+### Tool contract (`tools::contract` re-exports)
+
+```rust
+pub type BoxCall<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionPlane { Workspace, Agent, Server }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessClass { Read, Write, Execute }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind { Text, Json }
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolMeta {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub summary: &'static str,
+    pub input_schema: fn() -> serde_json::Value,
+    pub output: OutputKind,
+    pub access: AccessClass,
+}
+
+pub struct CallCtx<'a> { /* private fields */ }
+impl<'a> CallCtx<'a> {
+    pub fn with_workspace(guard: &'a WorkspaceGuard) -> Self;
+    pub fn without_workspace() -> Self;
+    pub fn workspace(&self) -> Result<&'a WorkspaceGuard, Denied>;
+}
+
+pub trait Tool<A = serde_json::Value>: Send + Sync {
+    fn meta(&self) -> &ToolMeta;
+    fn plane(&self) -> ExecutionPlane;
+    fn call<'a>(&'a self, ctx: &'a CallCtx<'_>, args: A) -> BoxCall<'a, ToolResult>;
+}
+
+#[derive(Debug)]
+pub struct Denied(/* private */);
+impl Denied {
+    pub fn new(reason: impl Into<String>) -> Self;
+    pub fn into_result(self) -> ToolResult;
+}
+
+pub struct Decision(/* private */);
+impl Decision { pub fn approved() -> Self; }
+
+pub trait ApprovalPolicy<A, R>: Send + Sync {
+    fn classify(&self, ctx: &CallCtx<'_>, call: &A) -> Result<R, Denied>;
+}
+
+pub trait Gate<A, R>: Send + Sync {
+    fn prepare<'a>(&'a self, ctx: &'a CallCtx<'_>, raw: serde_json::Value) -> BoxCall<'a, Result<A, Denied>>;
+    fn resolve<'a>(&'a self, ctx: &'a CallCtx<'_>, call: &'a A, need: &'a R) -> BoxCall<'a, Result<Decision, Denied>>;
+    fn recheck<'a>(&'a self, ctx: &'a CallCtx<'_>, call: &'a A, need: &'a R, decision: &'a Decision) -> BoxCall<'a, Result<(), Denied>>;
+}
+
+pub struct Guarded<A, R> { /* private fields */ }
+impl<A: Send + Sync + 'static, R: Send + Sync + 'static> Guarded<A, R> {
+    pub fn new(
+        inner: std::sync::Arc<dyn Tool<A>>,
+        policy: std::sync::Arc<dyn ApprovalPolicy<A, R>>,
+        gate: std::sync::Arc<dyn Gate<A, R>>,
+        view: ToolMeta,
+    ) -> Self;
+    pub fn into_entry(self) -> GuardedTool;
+}
+
+pub struct GuardedTool(/* private */);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegistryError {
+    WrongPlane { expected: ExecutionPlane, actual: ExecutionPlane },
+    InvalidName(&'static str),
+    Collision(&'static str),
+}
+
+pub struct Registry { /* private fields */ }
+impl Registry {
+    pub fn new(plane: ExecutionPlane, reserved_names: &[&str]) -> Self;
+    pub fn register(&mut self, entry: GuardedTool) -> Result<(), RegistryError>;
+    pub fn dispatch<'a>(&'a self, ctx: &'a CallCtx<'_>, name: &str, raw: serde_json::Value) -> BoxCall<'a, ToolResult>;
+}
 ```
 
 ### ToolOutputLimits
@@ -3183,7 +3363,7 @@ pub fn read_raw_slice(
 
 ### ReadArgs
 
-Implements `Debug`, `Clone`, `Default`, `serde::Deserialize`.
+Implements `Debug`, `Clone`, `Default`, `clap::Args`, `serde::Deserialize`, `serde::Serialize`, `schemars::JsonSchema`. Unknown fields are rejected and `None` fields are omitted when serialized.
 
 ```rust
 pub struct ReadArgs {

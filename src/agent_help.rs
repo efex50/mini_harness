@@ -571,19 +571,147 @@ mod tests {
     }
 
     #[test]
-    fn backend_help_preserves_order_and_codex_metadata() {
+    fn documented_backends_and_codex_metadata_match_registries() {
+        use mini_harness::config::parse_backend_name;
+
         let help = agent_help();
-        assert!(
-            help.contains("--backend <agy|claude|claude-adapter|opencode|codex|gemini|custom>")
-        );
-        assert!(help.contains("Codex: low, medium, high, xhigh, max, ultra, persistent"));
-        assert!(help.contains(concat!(
-            "Codex backend defaults: coder=gpt-6.2-sol (high), designer/advisor=gpt-6.3-astra (high),\n",
-            "  fast=gpt-6-luna (medium), research=gpt-6.3-astra (medium). ChatGPT accounts serve codex."
-        )));
-        assert!(
-            help.contains("Provider families: claude, agy, chatgpt (serves the codex backend).")
-        );
+
+        let backend_line = help
+            .lines()
+            .find(|line| line.trim_start().starts_with("--backend <"))
+            .expect("--backend line missing from agent help");
+        let backend_spec = backend_line
+            .split_once("--backend <")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        let documented_backends: Vec<&str> = backend_spec.split('|').collect();
+        let expected_backends = agent_help_ids();
+        assert_eq!(documented_backends, expected_backends);
+        for &id in &expected_backends {
+            assert!(
+                documented_backends.contains(&id),
+                "missing backend in agent help: {id}"
+            );
+        }
+        for &id in &documented_backends {
+            assert!(
+                expected_backends.contains(&id),
+                "unexpected backend in agent help: {id}"
+            );
+            assert!(
+                parse_backend_name(id).is_ok(),
+                "documented backend `{id}` does not parse"
+            );
+        }
+
+        let codex_backend = preset_id(BackendPreset::Codex);
+        let codex_levels_line = help
+            .lines()
+            .find(|line| line.trim_start().starts_with("Codex: "))
+            .expect("Codex reasoning levels line missing from agent help");
+        let levels_spec = codex_levels_line
+            .trim_start()
+            .strip_prefix("Codex: ")
+            .unwrap();
+        let documented_levels: Vec<&str> = levels_spec.split(", ").collect();
+        let expected_levels = provider_for(BackendPreset::Codex)
+            .expect("Codex provider")
+            .default_reasoning_levels();
+        assert_eq!(documented_levels.as_slice(), expected_levels);
+        for &lvl in expected_levels {
+            assert!(
+                documented_levels.contains(&lvl),
+                "missing Codex reasoning level in agent help: {lvl}"
+            );
+        }
+        for &lvl in &documented_levels {
+            assert!(
+                expected_levels.contains(&lvl),
+                "unexpected Codex reasoning level in agent help: {lvl}"
+            );
+        }
+
+        let (_, after_codex_defaults) = help
+            .split_once("Codex backend defaults: ")
+            .expect("Codex backend defaults line missing from agent help");
+        let (defaults_spec, after_defaults_sentence) = after_codex_defaults
+            .split_once(". ChatGPT accounts serve ")
+            .expect("ChatGPT accounts suffix missing from agent help");
+        let (served_backend, _) = after_defaults_sentence
+            .split_once('.')
+            .expect("ChatGPT accounts period missing");
+        assert_eq!(served_backend, codex_backend);
+
+        let expected_cli_roles = default_cli_roles();
+        let normalized_defaults = defaults_spec.replace(",\n  ", ", ");
+        let mut documented_roles = Vec::new();
+        for entry in normalized_defaults.split(", ") {
+            let (roles_part, model_spec) = entry
+                .split_once('=')
+                .expect("Codex default entry missing '='");
+            for role in roles_part.split('/') {
+                assert!(
+                    expected_cli_roles.contains(&role),
+                    "unexpected role in Codex defaults: {role}"
+                );
+                let defaults = default_role_model(role, codex_backend).expect("Codex default");
+                let expected_spec = match defaults.reasoning {
+                    Some(level) => format!("{} ({level})", defaults.model),
+                    None => defaults.model,
+                };
+                assert_eq!(
+                    model_spec,
+                    expected_spec.as_str(),
+                    "Codex default mismatch for role `{role}`"
+                );
+                documented_roles.push(role);
+            }
+        }
+        for &role in &expected_cli_roles {
+            assert!(
+                documented_roles.contains(&role),
+                "missing role in Codex defaults: {role}"
+            );
+        }
+        assert_eq!(documented_roles.len(), expected_cli_roles.len());
+
+        let codex_family = account_family(BackendPreset::Codex)
+            .expect("Codex account family")
+            .label();
+        let mut expected_families = Vec::new();
+        for family in auto_backends()
+            .into_iter()
+            .filter_map(|provider| account_family(provider.preset()))
+        {
+            if !expected_families.contains(&family) {
+                expected_families.push(family);
+            }
+        }
+        let expected_family_entries: Vec<String> = expected_families
+            .iter()
+            .map(|family| {
+                let label = family.label();
+                if label == codex_family {
+                    format!("{label} (serves the {codex_backend} backend)")
+                } else {
+                    label.to_owned()
+                }
+            })
+            .collect();
+        let (_, after_families) = help
+            .split_once("Provider families: ")
+            .expect("Provider families missing from agent help");
+        let (families_spec, _) = after_families
+            .split_once('.')
+            .expect("Provider families period missing");
+        let documented_families: Vec<&str> = families_spec.split(", ").collect();
+        let expected_family_refs: Vec<&str> =
+            expected_family_entries.iter().map(String::as_str).collect();
+        assert_eq!(documented_families, expected_family_refs);
+        assert!(help.contains(&format!("--backend {codex_family}")));
     }
 
     #[test]

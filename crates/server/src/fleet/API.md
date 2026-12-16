@@ -1,4 +1,4 @@
-<!-- synced_at: 5c1165e -->
+<!-- synced_at: 023f97c -->
 
 ### fleet
 
@@ -203,6 +203,7 @@ impl AuditLog {
     pub fn memory() -> Self;
     pub fn open(path: impl Into<PathBuf>) -> anyhow::Result<Self>;
     pub fn open_with( path: impl Into<PathBuf>, max_bytes: u64, keep_files: usize, ) -> anyhow::Result<Self>;
+    pub fn set_denial_coalescing(&self, limit: u32, window: Duration);
     pub fn prune_rotated(&self, max_age: Duration) -> usize;
     pub fn path(&self) -> Option<PathBuf>;
     pub fn write_errors(&self) -> u64;
@@ -211,6 +212,7 @@ impl AuditLog {
     pub fn error( &self, action: &str, actor: AuditActor, target: Option<String>, detail: Value, error: impl Into<String>, );
     pub fn denied( &self, action: &str, actor: AuditActor, target: Option<String>, detail: Value, reason: impl Into<String>, );
     pub fn denied_coalesced( &self, action: &str, actor: AuditActor, ip: IpAddr, detail: Value, reason: impl Into<String>, );
+    pub fn denied_coalesced_at( &self, action: &str, actor: AuditActor, ip: IpAddr, detail: Value, reason: impl Into<String>, now: Instant, );
     pub fn recent(&self, q: &AuditQuery) -> Vec<AuditRecord>;
 }
 ```
@@ -1420,6 +1422,8 @@ impl AdminCore {
     pub async fn worker_file_write( &self, id: &str, params: FileWriteParams, ) -> std::result::Result<Value, (u16, String)>;
     pub async fn copy_worker_file( &self, src_worker: &str, src_path: &str, dst_worker: &str, dst_path: &str, overwrite: bool, mkdir: bool, ) -> std::result::Result<Value, (u16, String)>;
     pub async fn download_worker_file( &self, id: &str, path: &str, ) -> std::result::Result<(Vec<u8>, String, String), (u16, String)>;
+    pub async fn grant_lease( &self, worker_id: &str, principal: String, request: LeaseGrantRequest, ) -> Result<Value, ApiError>;
+    pub async fn revoke_lease(&self, worker_id: &str, lease_id: &str) -> Result<Value, ApiError>;
 }
 ```
 
@@ -1797,14 +1801,14 @@ Workspace types → [crates/harness-core/API.md#AdvisorPolicy](../../../harness-
 Server-side target resolution, live caller-grant intersection, worker pinning, non-consuming scoped preflight, and single-use expiring bound dispatch records (`fleet/tool_bound`) for remote workspace tool execution (S5 Slice B). Constructors of `ProjectBinding`, `AuthorizedWorkerTarget`, and `PreparedWorkerCall` are private to this module. Admin-granted leases (`POST /api/workers/:id/leases`) are resolved against `LeaseLedger` using `principal = "admin:<token_id>"`.
 
 - `pub const BOUND_DISPATCH_TTL: Duration` (60s)
-- `pub enum ExecutionTarget { Worker(AuthorizedWorkerTarget) }`
+- `pub enum ExecutionTarget { Worker(AuthorizedWorkerTarget) }` (`as_worker(&self) -> &AuthorizedWorkerTarget`)
 - `pub struct ProjectBinding` — read-only getters: `project_id`, `worker_id`, `subdir`, `effective_permission`, `config_digest`
 - `pub struct AuthorizedWorkerTarget` — read-only getters: `worker_id`, `conn_id`, `project`, `action`, `lease`
 - `pub enum TargetSelector { Project(String), Worker(String), Fanout(String) }`
-- `pub struct InvocationAuthority` — server-trusted caller provenance (`principal`, `ctl_scope`, `bound_project_id`, `allow_worker_wide`, `lease_task_id`, `lease_id`, `main_origin`, `approval_receipt`) with `new` and `with_*` builders
-- `pub enum AdmittedTool { Remote(&'static RemoteSpec), Legacy { canonical_name: &'static str, action: &'static str } }` — all five workspace tools (`ls`, `read`, `edit`, `shell`, `search`; canonical name or `worker_<tool>` proxy name) are `Remote`; `Legacy` is reserved for `subagent` until S6 part 2 (it carries no lease capability, is never read-only, requires `Operator`, and cannot run with project confinement)
-- `pub struct PreparedWorkerCall` — read-only getters plus `with_timeout_ms`, `with_parallel`, `attach_approval_receipt`
-- `pub struct WorkerTargetOutcome` and `pub struct WorkerCallOutcome` (`any_failed: bool`, redacted `report: String`)
+- `pub struct InvocationAuthority` — server-trusted caller provenance (`principal`, `ctl_scope`, `bound_project_id`, `allow_worker_wide`, `lease_task_id`, `lease_id`, `main_origin`, `approval_receipt`) with `new` and builders `with_ctl_scope`, `with_bound_project`, `with_allow_worker_wide`, `with_lease_task`, `with_lease_id`, `with_main_origin`, `with_approval_receipt`
+- `pub enum AdmittedTool { Remote(&'static RemoteSpec), Legacy { canonical_name: &'static str, action: &'static str } }` — getters `canonical_name`, `required_action`, `required_admin_level`, `required_lease_capability`, `is_read_only`, `remote_spec`; all five workspace tools (`ls`, `read`, `edit`, `shell`, `search`; canonical name or `worker_<tool>` proxy name) are `Remote`; `Legacy` is reserved for `subagent` until S6 part 2 (it carries no lease capability, is never read-only, requires `Operator`, and cannot run with project confinement)
+- `pub struct PreparedWorkerCall` — getters (`spec`, `tool_name`, `required_action`, `required_admin_level`, `arguments`, `args_digest`, `selector`, `targets`, `authority`, `timeout_ms`) plus `with_timeout_ms`, `with_parallel`, `attach_approval_receipt`
+- `pub struct WorkerTargetOutcome` (`worker_id`, `status`, `output`, `is_error`, `exit_code`, `duration_ms`) and `pub struct WorkerCallOutcome` (`tool`, `results`, `any_failed: bool`, redacted `report: String`)
 
 ```rust
 pub fn admit_ctl_tool(raw_name: &str) -> Result<AdmittedTool, Denied>;
@@ -2182,10 +2186,19 @@ pub struct TokenScope {
 
 ```rust
 impl TokenScope {
-    pub fn normalized(self) -> anyhow::Result<Option<TokenScope>>;
     pub fn allows_action(&self, action: &str) -> bool;
     pub fn allows_tool(&self, name: &str) -> bool;
-    pub fn allows_worker(&self, info: &crate::fleet::proto::WorkerInfo) -> bool;
+}
+```
+
+#### TokenScopeExt
+
+Server-side validation and worker-matching extensions implemented on [`TokenScope`](#tokenscope).
+
+```rust
+pub trait TokenScopeExt: Sized {
+    fn normalized(self) -> anyhow::Result<Option<TokenScope>>;
+    fn allows_worker(&self, info: &crate::fleet::proto::WorkerInfo) -> bool;
 }
 ```
 
@@ -2432,11 +2445,16 @@ pub struct TokenStore { /* opaque */ }
 impl TokenStore {
     pub fn bind_enrollment(&self, token_id: &str, worker_id: &str) -> Result<(), BindError>;
     pub fn bind_enrollment_checked( &self, token_id: &str, worker_id: &str, ) -> Result<BindOutcome, BindError>;
+    pub fn bind_enrollment_at( &self, token_id: &str, worker_id: &str, now: u64, ) -> Result<BindOutcome, BindError>;
     pub fn create_activation( &self, name: &str, opts: ActivationTokenOpts, ) -> anyhow::Result<CreatedToken>;
+    pub fn create_activation_at( &self, name: &str, opts: ActivationTokenOpts, now: u64, ) -> anyhow::Result<CreatedToken>;
     pub fn create_debug_token( &self, name: &str, allowed_tags: Vec<String>, ) -> anyhow::Result<CreatedToken>;
+    pub fn create_debug_token_with_at( &self, name: &str, allowed_tags: Vec<String>, now: u64, ) -> anyhow::Result<CreatedToken>;
     pub fn set_debug_unlimited(&self, token_id: &str) -> anyhow::Result<TokenView>;
     pub fn verify_activation_token( &self, presented: &str, ) -> Result<ActivationTokenInfo, ActivationError>;
+    pub fn verify_activation_token_at( &self, presented: &str, now: u64, ) -> Result<ActivationTokenInfo, ActivationError>;
     pub fn redeem_activation( &self, token_id: &str, peer: SocketAddr, ) -> Result<ActivationTokenInfo, ActivationError>;
+    pub fn redeem_activation_at( &self, token_id: &str, peer: SocketAddr, now: u64, ) -> Result<ActivationTokenInfo, ActivationError>;
 }
 ```
 
@@ -2450,6 +2468,7 @@ impl TokenStore {
     pub fn register_internal_ctl_token(&self) -> anyhow::Result<String>;
     pub fn register_internal_main_ctl_token(&self) -> anyhow::Result<String>;
     pub fn authenticate( &self, expected_role: Role, presented: Option<&str>, peer: SocketAddr, ) -> Result<AuthIdentity, &'static str>;
+    pub fn authenticate_at( &self, expected_role: Role, presented: Option<&str>, peer: SocketAddr, now: u64, ) -> Result<AuthIdentity, &'static str>;
     pub fn is_token_active(&self, token_id: &str) -> bool;
     pub fn is_token_revoked(&self, token_id: &str) -> bool;
     pub fn live_managed_grant(&self, id: &str) -> Option<LiveTokenGrant>;
@@ -2458,8 +2477,10 @@ impl TokenStore {
     pub fn verify_principal_token_at(&self, token_id: &str, now: u64) -> Result<Option<LiveTokenGrant>, &'static str>;
     pub fn create(&self, name: &str, role: Role) -> anyhow::Result<CreatedToken>;
     pub fn create_with( &self, name: &str, role: Role, opts: CreateTokenOpts, ) -> anyhow::Result<CreatedToken>;
+    pub fn create_with_at( &self, name: &str, role: Role, opts: CreateTokenOpts, now: u64, ) -> anyhow::Result<CreatedToken>;
     pub fn set_status(&self, id: &str, new_status: TokenStatus) -> anyhow::Result<TokenRecord>;
     pub fn renew( &self, id: &str, ttl_secs: u64, rotate: bool, ) -> anyhow::Result<(TokenView, Option<String>)>;
+    pub fn renew_at( &self, id: &str, ttl_secs: u64, rotate: bool, now: u64, ) -> anyhow::Result<(TokenView, Option<String>)>;
     pub fn list(&self) -> Vec<TokenView>;
     pub fn expired_active_ids(&self, now: u64) -> Vec<String>;
     pub fn mark_expiry_reported(&self, id: &str) -> bool;

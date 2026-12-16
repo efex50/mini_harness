@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: 023f97c -->
 
 ### admin
 
@@ -145,7 +145,7 @@ impl AdminAgent {
 }
 ```
 
-- `AdminAgent` — First-turn system prompts for non-Main sessions render `ADMIN_SYSTEM_DIRECTIVE` dynamically from [`crate::ops::profile_tool_names`](../../API.md#ops).
+- `AdminAgent` — First-turn system prompts for non-Main sessions call `render_admin_system_directive` dynamically from [`crate::ops::profile_tool_names`](../../API.md#ops).
 - `subscribe_for` — Returns redacted buffered events after `last_event_id` and a live receiver for the authorized level.
 - `subscribe` — Subscribes to the live SSE event stream (fail-safe `Viewer` stream), returning buffered events after `last_event_id`.
 - `status` — Returns a point-in-time status snapshot for the Admin API.
@@ -444,11 +444,8 @@ pub struct HttpRequest {
 ```rust
 impl HttpRequest {
     pub fn header(&self, name: &str) -> Option<&str>;
-    pub fn headers_all(&self, name: &str) -> Vec<&str>;
 }
 ```
-
-- `headers_all` — Returns all header values matching `name` (case-insensitive).
 
 #### ParseError
 
@@ -579,6 +576,7 @@ impl TokenRateLimiter {
     pub fn summary(&self) -> (u32, u32);
     pub fn is_enabled(&self) -> bool;
     pub fn check(&self, token_id: &str, cost: u32) -> RateLimitDecision;
+    pub fn check_at(&self, token_id: &str, cost: u32, now_ms: u64) -> RateLimitDecision;
 }
 ```
 
